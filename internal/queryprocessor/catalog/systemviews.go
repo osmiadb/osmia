@@ -133,7 +133,7 @@ var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
 	Outbox:           withCategory(withSource(crossTenantOnly, SourceDualPartition), authz.Category3B),
 	Schedules:        withCategory(metaOnly, authz.Category1A),
 	ScheduleStats:    withCategory(totals, authz.Category2),
-	Jobs:             withCategory(notBuilt(dualPartitions), authz.Category4),
+	Jobs:             withCategory(dualPartitions, authz.Category4),
 	Queries:          withCategory(nodeState, authz.Category2),
 	Watches:          withCategory(nodeState, authz.Category2),
 	StatementStats:   withCategory(nodeState, authz.Category2),

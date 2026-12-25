@@ -35,7 +35,7 @@ func TestLeadSyncsThePausedPendingDDLOfTheFixupToDataShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	coord := queryprocessor.NewJobCoordinator(p)
-	jobs, err := coord.ListMetaDDLJobs(t.Context())
+	jobs, err := coord.ListActiveMetaDDLJobs(t.Context())
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("jobs = (%v, %v), want 1", jobs, err)
 	}

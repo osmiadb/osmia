@@ -298,7 +298,7 @@ func TestSystemViewBuiltMatchesTheReaders(t *testing.T) {
 			t.Errorf("catalog.SystemViewSpecOf(%s).Built = %v, want %v", v, got, want)
 		}
 	}
-	err := Read(systemviews.Jobs, newState().context(t, ""), func([]types.Value) error { return nil })
+	err := Read(systemviews.Cluster, newState().context(t, ""), func([]types.Value) error { return nil })
 	if err == nil {
 		t.Error("a read of a view that the server does not build succeeded")
 	}

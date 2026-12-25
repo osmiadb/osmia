@@ -67,6 +67,13 @@ func TestKillJobRacesFinalizeDDLJobDeterministically(t *testing.T) {
 			t.Fatalf("stalled at JobFinalizeHold = %d, want 1", got)
 		}
 
+		coord := queryprocessor.NewJobCoordinator(p)
+		jobs, err := coord.ListActiveMetaDDLJobs(t.Context())
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("jobs = (%+v, %v), want 1", jobs, err)
+		}
+		tableID := jobs[0].Spec.TableID
+
 		// KILL JOB wins the race against FinalizeDDLJob.
 		res, err := p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
 		if err != nil || res.State != "KILLED" || !res.Changed {
@@ -77,23 +84,15 @@ func TestKillJobRacesFinalizeDDLJobDeterministically(t *testing.T) {
 		testport.SetFault(testport.Disk, testport.JobFinalizeHold, false)
 		<-quiet
 
-		coord := queryprocessor.NewJobCoordinator(p)
-		jobs, err := coord.ListMetaDDLJobs(t.Context())
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("jobs = (%+v, %v), want 1", jobs, err)
-		}
-		if jobs[0].Record.State().String() != "KILLED" {
-			t.Fatalf("final job state = %s, want KILLED", jobs[0].Record.State())
-		}
-		if jobs[0].Header.IsSome() {
-			t.Fatalf("killed job left PendingDDL header: %+v", jobs[0].Header)
+		if got := systemJobState(t, p, jid); got != "KILLED" {
+			t.Fatalf("final job state = %s, want KILLED", got)
 		}
 		v, err := n.meta.machine.Views().View()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = v.Close() }()
-		desc, found, err := catalog.Get(v.Get).Descriptor(jobs[0].Spec.TableID)
+		desc, found, err := catalog.Get(v.Get).Descriptor(tableID)
 		if err != nil || !found {
 			t.Fatalf("table descriptor = (%v, %v, %v), want found", desc, found, err)
 		}
@@ -142,7 +141,7 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 		jid1, _ := ids.ParseJobID(sj1.JobID)
-		jobs1, _ := coord.ListMetaDDLJobs(t.Context())
+		jobs1, _ := coord.ListActiveMetaDDLJobs(t.Context())
 		promoted, err := coord.PromoteDDLJob(t.Context(), jid1, jobs1[0].Spec.TableID, catalog.StageDeleteOnly)
 		if err != nil {
 			t.Fatal(err)
@@ -216,17 +215,7 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		jid2, _ := ids.ParseJobID(sj2.JobID)
 		n.o.Executor.RunUntilQuiet()
 
-		jobs2, err := coord.ListMetaDDLJobs(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		var st2 string
-		for _, j := range jobs2 {
-			if j.Record.ID == jid2 {
-				st2 = j.Record.State().String()
-			}
-		}
-		if st2 != "SUCCEEDED" {
+		if st2 := systemJobState(t, p, jid2); st2 != "SUCCEEDED" {
 			t.Fatalf("second SHARED ADD INDEX state = %s, want SUCCEEDED", st2)
 		}
 		resAlpha, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "SELECT id FROM sh_cycle WHERE name = 'alpha'"}}, nil, nil)
@@ -254,4 +243,18 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 			t.Fatal("orphan 0x27 progress key for jid1 was not swept")
 		}
 	})
+}
+
+// systemJobState returns the state column of system.jobs for one job,
+// finished or not.
+func systemJobState(t *testing.T, p *queryprocessor.Processor, jid ids.JobID) string {
+	t.Helper()
+	var rows collectRows
+	if err := p.Query(t.Context(), tenant.Key{}, "SELECT state FROM system.jobs WHERE id = '"+jid.String()+"'", nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows.rows) != 1 {
+		t.Fatalf("system.jobs rows of %s = %+v, want 1", jid, rows.rows)
+	}
+	return rows.rows[0][0].AsString()
 }

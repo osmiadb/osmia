@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -34,20 +35,47 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 			sh := n.byID[shardID]
 			return sh != nil && sh.currentAdj() != nil
 		},
-		IsBackgroundPaused:       coord.IsBackgroundPaused,
-		IsDiskFull:               n.diskMon.IsDiskFull,
-		ForegroundCount:          coord.ForegroundCount,
-		ListMetaDDLJobs:          coord.ListMetaDDLJobs,
-		ListShardPendingAddIndex: coord.ListShardPendingAddIndex,
-		ReadShardProgress:        coord.ReadShardProgress,
-		SweepOrphanProgress:      coord.SweepOrphanProgress,
-		PromoteDDLJob:            coord.PromoteDDLJob,
-		FinalizeDDLJob:           coord.FinalizeDDLJob,
-		FailDDLJob:               coord.FailDDLJob,
-		UpdateJobProgress:        coord.UpdateJobProgress,
-		ExecuteAddIndexChunk:     coord.ExecuteAddIndexChunk,
-		ReportChunkError:         reportChunkError(n.o.Logger),
+		IsBackgroundPaused:        coord.IsBackgroundPaused,
+		IsDiskFull:                n.diskMon.IsDiskFull,
+		ForegroundCount:           coord.ForegroundCount,
+		ListActiveMetaDDLJobs:     coord.ListActiveMetaDDLJobs,
+		ListShardPendingAddIndex:  coord.ListShardPendingAddIndex,
+		ReadShardProgress:         coord.ReadShardProgress,
+		SweepOrphanProgress:       coord.SweepOrphanProgress,
+		PromoteDDLJob:             coord.PromoteDDLJob,
+		FinalizeDDLJob:            coord.FinalizeDDLJob,
+		FailDDLJob:                coord.FailDDLJob,
+		UpdateJobProgress:         coord.UpdateJobProgress,
+		ExecuteAddIndexChunk:      coord.ExecuteAddIndexChunk,
+		ReportChunkError:          reportChunkError(n.o.Logger),
+		ReportRetentionError:      reportRetentionError(n.o.Logger),
+		ReadShardJobSnapshot:      coord.ReadShardJobSnapshot,
+		ReadShardJobSnapshotChunk: coord.ReadShardJobSnapshotChunk,
+		DeleteShardJobs:           coord.DeleteShardJobs,
 	}
+}
+
+func jobMetrics(n *Node) ([]metrics.JobShardStats, error) {
+	if n.jobs == nil {
+		return nil, nil
+	}
+	counts, err := n.jobs.JobMetrics()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metrics.JobShardStats, len(counts))
+	for i, c := range counts {
+		out[i] = metrics.JobShardStats{
+			ShardID:     c.ShardID,
+			Running:     c.Running,
+			Paused:      c.Paused,
+			Succeeded:   c.Succeeded,
+			Failed:      c.Failed,
+			Killed:      c.Killed,
+			RecordBytes: c.RecordBytes,
+		}
+	}
+	return out, nil
 }
 
 // reportChunkError returns the report of a backfill chunk that failed and runs
@@ -61,6 +89,20 @@ func reportChunkError(logger *logging.Logger) func(context.Context, ids.ShardID,
 		logger.Debug(ctx, "backfill chunk failed",
 			slog.Any("shard_id", shardMsg(shardID)),
 			slog.Any("job_id", dberr.IdentOf(jobID)),
+			slog.Any("error", halt.DetailMsg(err)))
+	}
+}
+
+// reportRetentionError returns the report of a finished-job retention step
+// that failed and runs again with backoff. The operator has nothing to do for
+// it, so the line is at the level debug.
+func reportRetentionError(logger *logging.Logger) func(context.Context, ids.ShardID, error) {
+	return func(ctx context.Context, shardID ids.ShardID, err error) {
+		if logger == nil {
+			return
+		}
+		logger.Debug(ctx, "job retention step failed",
+			slog.Any("shard_id", shardMsg(shardID)),
 			slog.Any("error", halt.DetailMsg(err)))
 	}
 }

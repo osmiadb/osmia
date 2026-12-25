@@ -85,10 +85,8 @@ func TestStartJobReplayBeforeBindConflictLimitDryRunAndObservability(t *testing.
 	if err != nil || dryRes.JobID != "" {
 		t.Fatalf("dry_run StartJob = (%+v, %v), want empty job_id and nil err", dryRes, err)
 	}
-	coord := NewJobCoordinator(l)
-	jobs, err := coord.ListMetaDDLJobs(t.Context())
-	if err != nil || len(jobs) != 0 {
-		t.Fatalf("jobs after dry_run = (%d, %v), want 0", len(jobs), err)
+	if recs := jobRecords(t, l); len(recs) != 0 {
+		t.Fatalf("job records after dry_run = %d, want 0", len(recs))
 	}
 
 	// Start with idempotency key and tag; verify audit.job_id and stats sample.
@@ -236,7 +234,7 @@ func TestJobOwnerRoleIDDefenseAgainstSameNameRecreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	coord := NewJobCoordinator(l)
-	jobs, err := coord.ListMetaDDLJobs(t.Context())
+	jobs, err := coord.ListActiveMetaDDLJobs(t.Context())
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("jobs = (%d, %v), want 1", len(jobs), err)
 	}
@@ -277,7 +275,7 @@ func TestSharedAddIndexResidualRowIDAndChunkFenceAndOrphanSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := coord.ListMetaDDLJobs(t.Context())
+	jobs, err := coord.ListActiveMetaDDLJobs(t.Context())
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("jobs = (%d, %v), want 1", len(jobs), err)
 	}
@@ -355,7 +353,7 @@ func TestSharedAddIndexResidualRowIDAndChunkFenceAndOrphanSweep(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jid2, tblID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	jobs2, err := coord.ListMetaDDLJobs(t.Context())
+	jobs2, err := coord.ListActiveMetaDDLJobs(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

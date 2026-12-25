@@ -1722,3 +1722,24 @@ func TestQueryTargetRejectsCrossTenantWithoutCrossRef(t *testing.T) {
 		t.Fatalf("queryTarget = %v, want *dberr.Error with %v", err, reasons.Internal)
 	}
 }
+
+func TestScatterCrossScopeDeduplicatesGlobalShard(t *testing.T) {
+	e := newMultiEnv(t)
+	e.router.dataShards = append([]*instrumentedShard{e.router.global}, e.router.dataShards...)
+	obs := &inspectInFlight{e: e}
+	if err := e.query.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT * FROM system.jobs", nil, obs); err != nil {
+		t.Fatalf("CROSS TENANT system.jobs: %v", err)
+	}
+	if len(e.router.catchUpCalls) == 0 {
+		t.Fatal("expected CatchUpCatalog call for CROSS TENANT system.jobs")
+	}
+	var globalCount int
+	for _, sid := range e.router.catchUpCalls[0].shardIDs {
+		if sid == shardmap.GlobalID {
+			globalCount++
+		}
+	}
+	if globalCount != 1 {
+		t.Fatalf("CatchUpCatalog shardIDs = %v, want GlobalID once (got %d)", e.router.catchUpCalls[0].shardIDs, globalCount)
+	}
+}

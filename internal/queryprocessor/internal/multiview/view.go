@@ -442,7 +442,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 					}
 				}
 			}
-			if needs.globalShard && deps.Router.Global().ID() != metaSnap.id {
+			if needs.globalShard && deps.Router.Global().ID() != metaSnap.id && !slices.ContainsFunc(targetShards, func(sh Shard) bool { return sh.ID() == deps.Router.Global().ID() }) {
 				targetShards = append(targetShards, deps.Router.Global())
 			}
 			crossRef = sc.ref

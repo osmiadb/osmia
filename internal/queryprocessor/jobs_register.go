@@ -397,11 +397,11 @@ type accountTx = account.Transaction
 func checkMetaUnfinishedJobLimit(tx *txn.Tx) error {
 	unfinished := 0
 	err := tx.Scan(nil, keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
-		rec, derr := jobfmt.DecodeJobRecord(value)
+		sum, derr := jobfmt.DecodeJobRecordSummary(value)
 		if derr != nil {
 			return derr
 		}
-		if rec.Spec != nil && !rec.State().IsTerminal(rec.Spec.Kind()) {
+		if !sum.State.IsTerminal(sum.Kind) {
 			unfinished++
 		}
 		return nil

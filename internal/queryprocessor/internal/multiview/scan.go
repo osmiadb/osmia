@@ -383,6 +383,10 @@ func (l viewLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan)
 	return l.mv.SystemShardLookup
 }
 
+func (l viewLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan) sysview.JobsLookupFunc {
+	return l.mv.SystemJobsLookup
+}
+
 // SystemLookup scans data keys of t across the owning shards without recording
 // conflict reads.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
@@ -408,6 +412,75 @@ func (mv *MultiView) SystemShardLookup(lower, upper []byte, fn func(shardID ids.
 	return mv.lookupEachDataShard(lower, upper, global, func(id ids.ShardID) func(key, value []byte) error {
 		return func(key, value []byte) error { return fn(id, key, value) }
 	})
+}
+
+// systemJobsTargetShards returns the deduplicated shards that system.jobs
+// scans in mode. ModeTenant requires a non-nil tenantShard and returns it
+// alone. ModeNoTenant returns Meta and Global without touching Data Shards.
+// ModeCrossTenant returns Meta, Global, and every Data Shard.
+func systemJobsTargetShards(router Router, mode catalog.QueryMode, tenantShard Shard) ([]Shard, error) {
+	var raw []Shard
+	switch mode {
+	case catalog.ModeTenant:
+		if tenantShard == nil {
+			return nil, fmt.Errorf("system.jobs mode %d requires a target tenant shard", mode)
+		}
+		return []Shard{tenantShard}, nil
+	case catalog.ModeNoTenant:
+		raw = []Shard{router.Meta(), router.Global()}
+	case catalog.ModeCrossTenant:
+		data := router.DataShards()
+		raw = make([]Shard, 0, 2+len(data))
+		raw = append(raw, router.Meta(), router.Global())
+		raw = append(raw, data...)
+	default:
+		return nil, fmt.Errorf("unsupported query mode %d for system.jobs", mode)
+	}
+	out := make([]Shard, 0, len(raw))
+	seen := make(map[ids.ShardID]bool, len(raw))
+	for _, sh := range raw {
+		if sh == nil {
+			return nil, fmt.Errorf("system.jobs mode %d resolved a nil shard", mode)
+		}
+		id := sh.ID()
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, sh)
+	}
+	return out, nil
+}
+
+// SystemJobsLookup scans job record keys (0x06) in [lower, upper) across the
+// shards selected by mode, each shard at most once: ModeTenant scans only the
+// single target Tenant Shard, ModeNoTenant scans Meta and Global with zero
+// Tenant Shard access, and ModeCrossTenant scans Meta, Global, and every
+// Tenant Shard.
+func (mv *MultiView) SystemJobsLookup(mode catalog.QueryMode, lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
+	var tenantShard Shard
+	if mode == catalog.ModeTenant {
+		if len(mv.dataShards) != 1 || mv.dataShards[0] == nil {
+			return fmt.Errorf("system.jobs mode 1 expected 1 open target tenant shard, got %d", len(mv.dataShards))
+		}
+		tenantShard = mv.dataShards[0].shard
+	}
+	targets, err := systemJobsTargetShards(mv.router, mode, tenantShard)
+	if err != nil {
+		return err
+	}
+	for _, sh := range targets {
+		sn, ok := mv.byID[sh.ID()]
+		if !ok || sn == nil {
+			return fmt.Errorf("shard %q snapshot was not opened for system.jobs", sh.ID())
+		}
+		if err := mv.scanSingle(sn, lower, upper, func(key, value []byte) error {
+			return fn(sn.id, key, value)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -505,6 +578,41 @@ func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, lo
 				continue
 			}
 			seen[id] = true
+			each := func(key, value []byte) error { return fn(id, key, value) }
+			if id == localID {
+				if err := localLook(lower, upper, each); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := scanTempShard(ctx, nil, sh, lower, upper, each); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// SystemJobsLookupFunc builds a sysview.JobsLookupFunc for single-shard or
+// tenant-local query execution: ModeTenant reads only localLook on the target
+// Tenant Shard, ModeNoTenant reads Meta and Global with zero Tenant Shard
+// scans, and ModeCrossTenant reads Meta, Global, and all Data Shards, each
+// shard at most once.
+func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc {
+	localShard := router.Global()
+	if id, ok := tn.Get(); ok {
+		if sh, err := router.ShardForTenant(tn.TypeID(), id); err == nil {
+			localShard = sh
+		}
+	}
+	return func(mode catalog.QueryMode, lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
+		targets, err := systemJobsTargetShards(router, mode, localShard)
+		if err != nil {
+			return err
+		}
+		localID := localShard.ID()
+		for _, sh := range targets {
+			id := sh.ID()
 			each := func(key, value []byte) error { return fn(id, key, value) }
 			if id == localID {
 				if err := localLook(lower, upper, each); err != nil {

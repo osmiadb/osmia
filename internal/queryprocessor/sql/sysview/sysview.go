@@ -48,14 +48,19 @@
 // transaction reads too, in the modes 1 and 2: the counters are keys of the
 // one shard of the transaction, so the view reads them at its snapshot.
 //
+// The view of the jobs (system.jobs) reads the job records (0x06) of the
+// target Tenant Shard in the mode 1, of the Meta Shard and the Global Shard
+// in the mode 2 (without reading any Tenant Shard), and of the Meta Shard,
+// the Global Shard, and every Tenant Shard in the mode 3.
+//
 // The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the types, the tables, and
 // the columns, indexes, links, and constraints of the tables, the Streams,
 // and the Queues, streams.go the views of the Streams, queues.go the views
 // of the Queues, consumers.go the views of the Consumers, schedules.go the
-// views of the Schedules, tenant_fences.go the view of the fences, and
-// auto_increments.go the view of the counters, and outbox.go the view of
-// the outboxes.
+// views of the Schedules, tenant_fences.go the view of the fences,
+// auto_increments.go the view of the counters, outbox.go the view of
+// the outboxes, and jobs.go the view of the jobs.
 package sysview
 
 import (
@@ -87,6 +92,13 @@ type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value [
 // the delivery of the events of EMIT ASYNC INTO on the shard.
 type ShardLookupFunc func(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error
 
+// JobsLookupFunc scans job record keys (0x06) in [lower, upper) for the
+// QueryMode mode without recording conflict reads: the single target Tenant
+// Shard in ModeTenant, the Meta Shard and the Global Shard in ModeNoTenant
+// (with no Tenant Shard scan), and the Meta Shard, the Global Shard, and
+// every Tenant Shard in ModeCrossTenant, each shard at most once.
+type JobsLookupFunc func(mode catalog.QueryMode, lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error
+
 // Context is what a reader of a view reads, in one run of a statement.
 type Context struct {
 	// Catalog reads the definitions, and Look reads the keys, as the
@@ -100,6 +112,9 @@ type Context struct {
 	// SystemShardLookup, when non-nil, reads the keys of each shard with
 	// the ID of the shard.
 	SystemShardLookup ShardLookupFunc
+	// SystemJobsLookup, when non-nil, reads the job records of the shards
+	// selected by the QueryMode.
+	SystemJobsLookup JobsLookupFunc
 	// Mode is the mode of the Query.
 	Mode catalog.QueryMode
 	// Tenant is the tenant of the Query, or the zero Key when it has none.
@@ -405,7 +420,7 @@ func (handlers) ScheduleStats(systemviews.View) systemviews.Reader[*Context, sys
 }
 
 func (handlers) Jobs(systemviews.View) systemviews.Reader[*Context, systemviews.JobsRow[types.Value]] {
-	return nil
+	return readJobs
 }
 
 func (handlers) Queries(systemviews.View) systemviews.Reader[*Context, systemviews.QueriesRow[types.Value]] {

@@ -456,60 +456,30 @@ func DecodeJobRecord(data []byte) (JobRecord, error) {
 	}
 
 	hasFinished := msg.FinishedAtMicros != nil
-	hasFailure := msg.GetFailure() != nil
+	var rawFinished ids.EpochMicros
+	if hasFinished {
+		rawFinished = ids.EpochMicros(*msg.FinishedAtMicros)
+	}
+	finOpt, err := validateJobState(state, spec.Kind(), hasFinished, rawFinished, msg.GetFailure() != nil)
+	if err != nil {
+		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
+	}
 	var status JobStatus
 	switch state {
 	case JobStateRunning:
-		if hasFinished {
-			return JobRecord{}, errors.New("decode job record: state RUNNING must not set finished_at")
-		}
-		if hasFailure {
-			return JobRecord{}, errors.New("decode job record: state RUNNING must not set failure")
-		}
 		status = StatusRunning{}
 	case JobStatePaused:
-		if hasFinished {
-			return JobRecord{}, errors.New("decode job record: state PAUSED must not set finished_at")
-		}
-		if hasFailure {
-			return JobRecord{}, errors.New("decode job record: state PAUSED must not set failure")
-		}
 		status = StatusPaused{}
 	case JobStateSucceeded:
-		if !hasFinished {
-			return JobRecord{}, errors.New("decode job record: state SUCCEEDED requires finished_at")
-		}
-		if hasFailure {
-			return JobRecord{}, errors.New("decode job record: state SUCCEEDED must not set failure")
-		}
-		status = StatusSucceeded{FinishedAt: ids.EpochMicros(*msg.FinishedAtMicros)}
+		status = StatusSucceeded{FinishedAt: rawFinished}
 	case JobStateFailed:
-		wantFinished := JobStateFailed.IsTerminal(spec.Kind())
-		if hasFinished != wantFinished {
-			return JobRecord{}, fmt.Errorf("decode job record: state FAILED has finished_at=%t, want %t", hasFinished, wantFinished)
-		}
-		if !hasFailure {
-			return JobRecord{}, errors.New("decode job record: state FAILED requires failure")
-		}
 		f, err := failureFromProto(msg.GetFailure())
 		if err != nil {
 			return JobRecord{}, fmt.Errorf("decode job record: %w", err)
 		}
-		var finishedAt opt.Val[ids.EpochMicros]
-		if hasFinished {
-			finishedAt = opt.Some(ids.EpochMicros(*msg.FinishedAtMicros))
-		}
-		status = StatusFailed{FinishedAt: finishedAt, Failure: f}
+		status = StatusFailed{FinishedAt: finOpt, Failure: f}
 	case JobStateKilled:
-		if !hasFinished {
-			return JobRecord{}, errors.New("decode job record: state KILLED requires finished_at")
-		}
-		if hasFailure {
-			return JobRecord{}, errors.New("decode job record: state KILLED must not set failure")
-		}
-		status = StatusKilled{FinishedAt: ids.EpochMicros(*msg.FinishedAtMicros)}
-	default:
-		return JobRecord{}, fmt.Errorf("decode job record: invalid job state %d", state)
+		status = StatusKilled{FinishedAt: rawFinished}
 	}
 
 	return JobRecord{

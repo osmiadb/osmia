@@ -790,8 +790,8 @@ func closeTask(name string, t *background.Task) error {
 }
 
 // AdvanceTransitions runs due stream transitions, position retirement,
-// columnar maintenance, and outbox delivery/upkeep, then waits until the
-// executor is quiet.
+// columnar maintenance, outbox delivery/upkeep, and finished-job retention,
+// then waits until the executor is quiet.
 func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	if n.leader == nil {
 		return nil
@@ -801,6 +801,9 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	n.streamUpkeep.WakeErase()
 	n.columnar.Wake()
 	n.outbox.WakeRetry()
+	for _, sh := range n.shards {
+		n.jobs.WakeRetention(sh.id)
+	}
 	n.o.Executor.RunUntilQuiet()
 	return nil
 }

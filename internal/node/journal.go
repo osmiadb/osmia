@@ -334,14 +334,25 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 		}
 	}
 	if decErr == nil {
+		jobOrControl := slices.ContainsFunc(e.Mutations, touchesJobOrControl)
 		if sh.id == shardmap.MetaID {
 			if slices.ContainsFunc(e.Mutations, touchesControlState) {
 				n.jobs.WakeAll()
-			} else if catalogChanged || slices.ContainsFunc(e.Mutations, touchesJobOrControl) {
-				n.jobs.WakeMeta()
+			} else {
+				if catalogChanged || jobOrControl {
+					n.jobs.WakeMeta()
+				}
+				if jobOrControl {
+					n.jobs.WakeRetention(sh.id)
+				}
 			}
-		} else if catalogChanged {
-			n.jobs.WakeShard(sh.id, false)
+		} else {
+			if catalogChanged {
+				n.jobs.WakeShard(sh.id, false)
+			}
+			if jobOrControl {
+				n.jobs.WakeRetention(sh.id)
+			}
 		}
 	}
 	n.hooks.onAfterApply(lsn)

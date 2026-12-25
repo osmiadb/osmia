@@ -64,7 +64,7 @@ func TestBackfillOfASharedTableStopsAtTheSharedDataLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := coord.ListMetaDDLJobs(t.Context())
+	jobs, err := coord.ListActiveMetaDDLJobs(t.Context())
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("jobs = (%v, %v), want 1", jobs, err)
 	}

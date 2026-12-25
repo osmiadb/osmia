@@ -132,7 +132,7 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			defer f.mu.Unlock()
 			return f.foreground[sid]
 		},
-		ListMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+		ListActiveMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			return slices.Clone(f.jobs), nil
@@ -223,6 +223,16 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 				return fn(sid, task, maxRows, useAlone), nil
 			}
 			return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: true}, nil
+		},
+		ReportRetentionError: func(context.Context, ids.ShardID, error) {},
+		ReadShardJobSnapshot: func(_ context.Context, sid ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
+			return queryprocessor.JobShardSnapshot{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+		},
+		ReadShardJobSnapshotChunk: func(_ context.Context, sid ids.ShardID, _ opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+		},
+		DeleteShardJobs: func(context.Context, ids.ShardID, []ids.JobID) (int, bool, error) {
+			return 0, false, nil
 		},
 	}
 	t.Cleanup(func() {
@@ -483,7 +493,7 @@ func TestShardWorkerInvertedTableJobRoundRobin(t *testing.T) {
 	}
 
 	r, cfg := f.runner(t, v)
-	r.Start(cfg)
+	bind(r, cfg)
 	// Run a few steps directly without starving either task.
 	var picked []ids.JobID
 	for range 4 {

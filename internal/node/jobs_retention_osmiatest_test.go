@@ -1,0 +1,283 @@
+//go:build osmiatest
+
+package node
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestJobRetentionWallClockBackgroundPauseAndLeaderMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, _, codes := testHalter()
+		dir := filepath.Join(t.TempDir(), "data")
+		n, err := Open(withExecutor(t, Options{
+			FS:      vfs.OS{},
+			Dir:     dir,
+			Clock:   v,
+			Metrics: reg,
+			Stop:    h.Stop,
+		}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Lead: %v", err)
+		}
+		defer func() {
+			if cerr := n.Close(context.Background(), true); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}()
+
+		mustRun(t, p, tenant.Key{},
+			"CREATE TABLE ret_a (id INT64, k INT64, PRIMARY KEY (id))",
+			"INSERT INTO ret_a (id, k) VALUES (1, 10)",
+			"CREATE TABLE ret_b (id INT64, k INT64, PRIMARY KEY (id))",
+		)
+
+		// Finish job 1 (SUCCEEDED).
+		sj1, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB ALTER TABLE ret_a ADD INDEX (k)",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j1, err := ids.ParseJobID(sj1.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		// Pause job 2 (PAUSED) so it stays unfinished past 14 days.
+		sj2, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB ALTER TABLE ret_b ADD INDEX (k)",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := ids.ParseJobID(sj2.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+j2.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		scrape := func() string {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /metrics = %d, want 200", rec.Code)
+			}
+			return rec.Body.String()
+		}
+		m1 := scrape()
+		for _, want := range []string{
+			`osmia_jobs{shard_id="meta",state="SUCCEEDED"} 1`,
+			`osmia_jobs{shard_id="meta",state="PAUSED"} 1`,
+			`osmia_jobs{shard_id="global",state="RUNNING"} 0`,
+		} {
+			if !strings.Contains(m1, want) {
+				t.Fatalf("metrics before GC missing %q\n%s", want, m1)
+			}
+		}
+
+		// Pause background work and advance leader wall clock past 14 days:
+		// SUCCEEDED job must NOT be evicted while paused.
+		if _, err := p.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Advance(14*24*time.Hour + time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		n.jobs.WakeRetention(shardmap.MetaID)
+		n.o.Executor.RunUntilQuiet()
+
+		coord := queryprocessor.NewJobCoordinator(p)
+		before, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Counts.Succeeded != 1 || before.Counts.Paused != 1 {
+			t.Fatalf("counts while paused = %+v, want Succeeded=1 Paused=1", before.Counts)
+		}
+
+		// Resume background work: SUCCEEDED job1 is evicted; PAUSED job2 stays.
+		if _, err := p.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		after, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Counts.Succeeded != 0 || after.Counts.Paused != 1 {
+			t.Fatalf("counts after resume = %+v, want Succeeded=0 Paused=1 (j1=%s j2=%s)", after.Counts, j1, j2)
+		}
+		if after.Counts.RecordBytes >= before.Counts.RecordBytes {
+			t.Fatalf("RecordBytes did not decrease after GC: before=%d after=%d", before.Counts.RecordBytes, after.Counts.RecordBytes)
+		}
+		m2 := scrape()
+		for _, want := range []string{
+			`osmia_jobs{shard_id="meta",state="SUCCEEDED"} 0`,
+			`osmia_jobs{shard_id="meta",state="PAUSED"} 1`,
+		} {
+			if !strings.Contains(m2, want) {
+				t.Fatalf("metrics after GC missing %q\n%s", want, m2)
+			}
+		}
+	})
+}
+
+func TestJobRetention128MiBBulkEvictsOldestFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{
+			FS:    vfs.NewMem(),
+			Dir:   "mem",
+			Clock: v,
+			Stop:  h.Stop,
+		}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Lead: %v", err)
+		}
+		defer func() {
+			if cerr := n.Close(context.Background(), true); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}()
+
+		if _, err := p.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Commit 140 finished 1 MiB DDL records (> 128 MiB DefaultRetentionMaxBytes)
+		// with monotonically increasing FinishedAt so oldest records evict first.
+		const numRecords = 140
+		bigStmt := strings.Repeat("a", 1<<20)
+		baseAt := v.Now().Add(-time.Hour)
+		jobIDs := make([]ids.JobID, numRecords)
+		marshal := proto.MarshalOptions{Deterministic: true}
+		for i := range numRecords {
+			var raw [ids.JobIDSize]byte
+			raw[14] = byte((i + 1) >> 8)
+			raw[15] = byte(i + 1)
+			jid, jerr := ids.JobIDFromBytes(raw[:])
+			if jerr != nil {
+				t.Fatal(jerr)
+			}
+			jobIDs[i] = jid
+			finAt := int64(ids.EpochMicrosOf(baseAt.Add(time.Duration(i) * time.Second)))
+			enc, eerr := marshal.Marshal(&internalv1.JobRecord{
+				JobId:            raw[:],
+				Statement:        bigStmt,
+				State:            internalv1.JobState_JOB_STATE_SUCCEEDED,
+				StartedAtMicros:  int64(ids.EpochMicrosOf(baseAt)),
+				FinishedAtMicros: new(finAt),
+				Owner:            &internalv1.JobOwner{Kind: internalv1.JobOwnerKind_JOB_OWNER_KIND_USER},
+				Spec: &internalv1.JobRecord_Ddl{
+					Ddl: &internalv1.DDLJobSpec{NamespaceId: 1, TableId: 2, CatalogVersion: 1},
+				},
+			})
+			if eerr != nil {
+				t.Fatal(eerr)
+			}
+			ans, cerr := n.meta.currentAdj().Commit(t.Context(), commitrequest.Request{
+				Snapshot:           n.meta.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: enc}},
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
+			})
+			if cerr != nil || ans.Kind != commitrequest.Committed {
+				t.Fatalf("commit record %d = (%+v, %v)", i, ans, cerr)
+			}
+			<-n.meta.machine.Views().Wait(ans.LSN)
+		}
+
+		coord := queryprocessor.NewJobCoordinator(p)
+		before, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Counts.Succeeded != numRecords || int64(before.Counts.RecordBytes) <= jobrunner.DefaultRetentionMaxBytes {
+			t.Fatalf("before GC = %+v, want %d records > %d bytes", before.Counts, numRecords, jobrunner.DefaultRetentionMaxBytes)
+		}
+
+		if _, err := p.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		after, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(after.Counts.RecordBytes) > jobrunner.DefaultRetentionMaxBytes {
+			t.Fatalf("after GC RecordBytes = %d, want <= %d", after.Counts.RecordBytes, jobrunner.DefaultRetentionMaxBytes)
+		}
+		if after.Counts.Succeeded >= numRecords || after.Counts.Succeeded == 0 {
+			t.Fatalf("after GC Succeeded = %d, want between 1 and %d", after.Counts.Succeeded, numRecords-1)
+		}
+		kept := make(map[ids.JobID]bool, len(after.Finished))
+		for _, f := range after.Finished {
+			kept[f.ID] = true
+		}
+		if kept[jobIDs[0]] {
+			t.Fatalf("oldest job %s was not evicted", jobIDs[0])
+		}
+		if !kept[jobIDs[numRecords-1]] {
+			t.Fatalf("newest job %s was evicted", jobIDs[numRecords-1])
+		}
+	})
+}

@@ -444,6 +444,9 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		sysShard: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
 			return multiview.SystemShardLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
 		},
+		sysJobs: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc {
+			return multiview.SystemJobsLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
+		},
 	})
 	p.catalogs = catalogs
 	if p.router == nil {
@@ -664,6 +667,7 @@ type services struct {
 	server    sysview.Server
 	sysLookup func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
 	sysShard  func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
+	sysJobs   func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc
 }
 
 func (s services) NewV7() uuid.UUID       { return s.v7() }
@@ -682,6 +686,13 @@ func (s services) SystemShardLookup(ctx context.Context, tn tenant.Key, localLoo
 		return nil
 	}
 	return s.sysShard(ctx, tn, localLook)
+}
+
+func (s services) SystemJobsLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc {
+	if s.sysJobs == nil {
+		return nil
+	}
+	return s.sysJobs(ctx, tn, localLook)
 }
 
 func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshots.Handle, error) {

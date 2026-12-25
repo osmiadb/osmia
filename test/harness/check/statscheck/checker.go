@@ -40,6 +40,7 @@ import (
 const (
 	SceneQueryKilled                 = testport.QueryKilled
 	SceneQuerySlotBypassed           = testport.QuerySlotBypassed
+	SceneKillTargetUnmatched         = "kill_target_unmatched"
 	SceneStatementStatsFlushed       = testport.StatementStatsFlushed
 	SceneStatementStatsOverflowOther = testport.StatementStatsOverflowOther
 	SceneTenantStatsFlushed          = testport.TenantStatsFlushed
@@ -53,6 +54,7 @@ func SceneNames() []string {
 	return []string{
 		SceneQueryKilled,
 		SceneQuerySlotBypassed,
+		SceneKillTargetUnmatched,
 		SceneStatementStatsFlushed,
 		SceneStatementStatsOverflowOther,
 		SceneTenantStatsFlushed,
@@ -82,13 +84,16 @@ type DrainedQueriesCheck struct {
 
 // PurgedTenant identifies a purged tenant and its shard. When PurgeLSN is
 // absent, purge LSNs are derived strictly from WAL TableDeleteRange entries on
-// tenant_stats (0x25).
+// tenant_stats (0x25). PrePurgeMarkers holds sentinel byte sequences that must
+// never remain in CompactedRawBytes even after legitimate post-purge tenant
+// reuse.
 type PurgedTenant struct {
-	Tenant   keyspace.Tenant
-	TenantID string
-	ShardID  ids.ShardID
-	PurgeLSN opt.Val[logentry.LSN]
-	PurgeOp  opt.Val[int]
+	Tenant          keyspace.Tenant
+	TenantID        string
+	ShardID         ids.ShardID
+	PurgeLSN        opt.Val[logentry.LSN]
+	PurgeOp         opt.Val[int]
+	PrePurgeMarkers [][]byte
 }
 
 // StatsViewKind identifies the diagnostic view or control statement validated
@@ -127,7 +132,8 @@ type Input struct {
 	KillAttempts        []KillAttempt
 	DrainedQueries      []DrainedQueriesCheck
 	PurgedTenants       []PurgedTenant
-	RewrittenAfterPurge map[keyspace.Tenant]logentry.LSN
+	RewrittenAfterPurge map[keyspace.Tenant][]logentry.LSN
+	TenantTypes         map[string]ids.TenantTypeID
 	CompactedRawBytes   map[ids.ShardID][]byte
 	Reads               []StatsReadCheck
 	Findings            *checkcore.Findings
@@ -150,7 +156,7 @@ func Check(in Input) error {
 	checkCatalogVersionStability(in.CommitsByShard, in.Findings)
 	checkStatsLayers(sm, in.LayersByShard, in.Findings)
 	purges := checkTenantStatsPurgeAndErasure(in.LayersByShard, in.CommitsByShard, in.PurgedTenants, in.RewrittenAfterPurge, in.CompactedRawBytes, in.Findings)
-	checkStatsReads(in.Reads, in.Ops, in.CommitOps, in.PurgedTenants, purges, in.Findings)
+	checkStatsReads(in.Reads, in.Ops, in.CommitOps, in.PurgedTenants, purges, in.RewrittenAfterPurge, in.TenantTypes, in.Findings)
 	return nil
 }
 
@@ -179,12 +185,12 @@ func checkKillLinearizability(in Input) {
 	}
 	opByID := map[int]history.Op{}
 	uuidToTag := map[string]string{}
-	tagToOp := map[string]int{}
+	tagToOps := map[string][]int{}
 	for _, op := range in.Ops {
 		opByID[op.ID] = op
 		if op.Request != nil {
 			if tag, ok := op.Request.Tag.Get(); ok && tag != "" {
-				tagToOp[tag] = op.ID
+				tagToOps[tag] = append(tagToOps[tag], op.ID)
 			}
 		}
 		if op.Response != nil && len(op.Response.Results) > 0 {
@@ -216,8 +222,10 @@ func checkKillLinearizability(in Input) {
 		}
 	}
 
-	// Correlate pre-send ControlRequest.KillTargetUUID directly from Ops so
-	// callers do not have to pre-build KillAttempts.
+	// Correlate pre-send ControlRequest.KillTargetUUID directly from Ops only
+	// when a unique candidate op exists; ambiguous or untagged kills are
+	// counted as unmatched instead of falsely failing TX-2.
+	var unmatchedKills uint64
 	for _, op := range in.Ops {
 		if coveredKillOps[op.ID] || op.Request == nil {
 			continue
@@ -233,8 +241,8 @@ func checkKillLinearizability(in Input) {
 		targetOp, matched := uuidToTarget[targetUUID]
 		if !matched {
 			if tag, ok := uuidToTag[targetUUID]; ok {
-				if id, ok := tagToOp[tag]; ok {
-					targetOp, matched = id, true
+				if candidates := tagToOps[tag]; len(candidates) == 1 {
+					targetOp, matched = candidates[0], true
 				}
 			}
 		}
@@ -251,12 +259,9 @@ func checkKillLinearizability(in Input) {
 			})
 			continue
 		}
-		if cr, hasCtrl := op.Control.Get(); hasCtrl {
-			if changed, hasChanged := cr.Changed.Get(); hasChanged && changed {
-				in.Findings.AddViolation("TX-2", "KILL QUERY operation %d reported Changed=true for unmatched target UUID %q", op.ID, targetUUID)
-			}
-		}
+		unmatchedKills++
 	}
+	in.Findings.RecordScene(SceneKillTargetUnmatched, unmatchedKills)
 
 	for _, ka := range attempts {
 		targetOutcome := history.Unknown
@@ -550,7 +555,7 @@ func checkTenantStatsPurgeAndErasure(
 	layers map[ids.ShardID]history.Model,
 	commitsByShard map[ids.ShardID][]history.Commit,
 	purged []PurgedTenant,
-	rewritten map[keyspace.Tenant]logentry.LSN,
+	rewritten map[keyspace.Tenant][]logentry.LSN,
 	compacted map[ids.ShardID][]byte,
 	findings *checkcore.Findings,
 ) map[ids.ShardID]map[keyspace.Tenant][]purgeEntry {
@@ -594,7 +599,7 @@ func checkTenantStatsPurgeAndErasure(
 						continue
 					}
 					tid, _ := tr.Tenant.ID()
-					if rwLSN, rw := rewritten[tr.Tenant]; rw && cm.LSN >= rwLSN {
+					if rwLSN, rw := checkcore.FirstLSNInInterval(rewritten[tr.Tenant], pe.lsn, cm.LSN); rw {
 						if pPeriod, hasP := pe.period.Get(); hasP && tr.PeriodStart < pPeriod {
 							findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q wrote pre-purge period %d at LSN %d on shard %q after rewrite LSN %d (purge period %d)", tid, tr.PeriodStart, cm.LSN, sid, rwLSN, pPeriod)
 						}
@@ -630,7 +635,7 @@ func checkTenantStatsPurgeAndErasure(
 			}
 			last := list[len(list)-1]
 			tid, _ := tr.Tenant.ID()
-			if rwLSN, rw := rewritten[tr.Tenant]; rw && rwLSN > last.lsn {
+			if rwLSN, rw := checkcore.FirstLSNAfter(rewritten[tr.Tenant], last.lsn); rw {
 				if pPeriod, hasP := last.period.Get(); hasP && tr.PeriodStart < pPeriod {
 					findings.AddViolation("TN-2", "purged tenant %q still has pre-purge period %d tenant_stats key %x on shard %q after rewrite LSN %d (purge period %d)", tid, tr.PeriodStart, k, sid, rwLSN, pPeriod)
 				}
@@ -641,18 +646,34 @@ func checkTenantStatsPurgeAndErasure(
 	}
 
 	for _, p := range purged {
+		blob, hasBlob := compacted[p.ShardID]
+		if !hasBlob {
+			continue
+		}
+		var lastLSN logentry.LSN
+		list := purges[p.ShardID][p.Tenant]
+		hasLast := len(list) > 0
+		if hasLast {
+			lastLSN = list[len(list)-1].lsn
+		}
+		for _, marker := range p.PrePurgeMarkers {
+			if len(marker) > 0 && bytes.Contains(blob, marker) {
+				findings.AddViolation("SE-8", "compacted storage on shard %q still contains pre-purge marker %x of purged tenant %q after purge LSN %d", p.ShardID, marker, p.TenantID, lastLSN)
+			}
+		}
 		if !p.Tenant.HasTenant() {
+			continue
+		}
+		// Skip raw tenant-key byte checks for a tenant legitimately recreated
+		// strictly after its latest purge LSN.
+		if hasLast && checkcore.HasLSNAfter(rewritten[p.Tenant], lastLSN) {
 			continue
 		}
 		part, err := checkcore.EncodedTenantKeyPart(p.Tenant)
 		if err != nil || len(part) == 0 {
 			continue
 		}
-		var lastLSN logentry.LSN
-		if list := purges[p.ShardID][p.Tenant]; len(list) > 0 {
-			lastLSN = list[len(list)-1].lsn
-		}
-		if blob, ok := compacted[p.ShardID]; ok && bytes.Contains(blob, part) {
+		if bytes.Contains(blob, part) {
 			findings.AddViolation("SE-8", "compacted storage on shard %q still contains encoded tenant key bytes of purged tenant %q after purge LSN %d", p.ShardID, p.TenantID, lastLSN)
 		}
 	}
@@ -713,72 +734,34 @@ var (
 	}
 )
 
-type purgeWindow struct {
-	hasInterval bool
-	invoked     int
-	ended       int
-}
-
-func resolvePurgeWindows(
-	ops []history.Op,
-	commitOps map[checkcore.CommitRef]int,
-	purged []PurgedTenant,
-	walPurges map[ids.ShardID]map[keyspace.Tenant][]purgeEntry,
-) map[string][]purgeWindow {
-	opByID := make(map[int]history.Op, len(ops))
-	for _, op := range ops {
-		opByID[op.ID] = op
-	}
-	out := map[string][]purgeWindow{}
-	for _, p := range purged {
-		if p.TenantID == "" {
-			continue
-		}
-		var w purgeWindow
-		if opID, ok := p.PurgeOp.Get(); ok {
-			if op, found := opByID[opID]; found {
-				w = purgeWindow{hasInterval: true, invoked: op.Invoked, ended: op.Ended}
-			}
-		}
-		if !w.hasInterval && commitOps != nil {
-			for _, pe := range walPurges[p.ShardID][p.Tenant] {
-				if opIdx, ok := commitOps[checkcore.CommitRef{Shard: p.ShardID, LSN: pe.lsn}]; ok && opIdx >= 0 && opIdx < len(ops) {
-					op := ops[opIdx]
-					w = purgeWindow{hasInterval: true, invoked: op.Invoked, ended: op.Ended}
-					break
-				}
-			}
-		}
-		out[p.TenantID] = append(out[p.TenantID], w)
-	}
-	return out
-}
-
-func readAfterPurge(op history.Op, windows []purgeWindow) bool {
-	if len(windows) == 0 {
-		return false
-	}
-	for _, w := range windows {
-		if !w.hasInterval {
-			return true
-		}
-		if op.Ended >= 0 && op.Ended < w.invoked {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 func checkStatsReads(
 	reads []StatsReadCheck,
 	ops []history.Op,
 	commitOps map[checkcore.CommitRef]int,
 	purged []PurgedTenant,
 	walPurges map[ids.ShardID]map[keyspace.Tenant][]purgeEntry,
+	rewritten map[keyspace.Tenant][]logentry.LSN,
+	tenantTypes map[string]ids.TenantTypeID,
 	findings *checkcore.Findings,
 ) {
-	purgeWindows := resolvePurgeWindows(ops, commitOps, purged, walPurges)
+	refs := make([]checkcore.PurgeRef, 0, len(purged))
+	for _, p := range purged {
+		refs = append(refs, checkcore.PurgeRef{
+			Tenant:   p.Tenant,
+			ShardID:  p.ShardID,
+			PurgeLSN: p.PurgeLSN,
+			PurgeOp:  p.PurgeOp,
+		})
+	}
+	flatWAL := map[checkcore.ShardTenant][]logentry.LSN{}
+	for _, sid := range slices.Sorted(maps.Keys(walPurges)) {
+		for _, tn := range slices.SortedFunc(maps.Keys(walPurges[sid]), checkcore.CompareTenant) {
+			for _, pe := range walPurges[sid][tn] {
+				checkcore.RecordPurgeLSN(flatWAL, sid, tn, pe.lsn)
+			}
+		}
+	}
+	purgeWindows := checkcore.ResolvePurgeWindows(ops, commitOps, refs, flatWAL)
 	for _, r := range reads {
 		if r.Op.Outcome == history.Fail && r.Op.Reason == reasons.PermissionDenied.Reason() {
 			// Unmodelled stats/queries/KILL QUERY denials never credit verified denials.
@@ -831,13 +814,14 @@ func checkStatsReads(
 		if r.View == StatsViewTenantStats {
 			cols := indexColumns(sr.Columns)
 			tIdx, hasT := cols["tenant"]
+			ttIdx, hasTT := cols["tenant_type"]
 			oIdx, hasO := cols["is_other"]
 			wantTID, _ := r.Tenant.ID()
 			for rowNum, row := range sr.Rows {
 				isOther := hasO && oIdx < len(row) && row[oIdx].Bool != nil && *row[oIdx].Bool
 				if hasT && tIdx < len(row) {
 					if tid, ok := valueText(row[tIdx]); ok {
-						if readAfterPurge(r.Op, purgeWindows[tid]) {
+						if tenantRowAfterPurge(r, row, tid, ttIdx, hasTT, tenantTypes, purgeWindows, rewritten) {
 							findings.AddViolation("TN-2", "system.tenant_stats operation %d row %d returned purged tenant %q", r.Op.ID, rowNum, tid)
 							bad = true
 						}
@@ -856,6 +840,51 @@ func checkStatsReads(
 			findings.RecordScene(SceneStatsReadOK, 1)
 		}
 	}
+}
+
+func tenantRowAfterPurge(
+	r StatsReadCheck,
+	row []history.Value,
+	tid string,
+	ttIdx int,
+	hasTT bool,
+	tenantTypes map[string]ids.TenantTypeID,
+	purgeWindows map[keyspace.Tenant][]checkcore.PurgeWindow,
+	rewritten map[keyspace.Tenant][]logentry.LSN,
+) bool {
+	var cands []keyspace.Tenant
+	switch {
+	case r.HasTenant && !r.CrossTenant:
+		cands = []keyspace.Tenant{keyspace.ForTenant(r.Tenant.TypeID(), tid)}
+	case hasTT && ttIdx < len(row):
+		if ttName, ok := valueText(row[ttIdx]); ok {
+			if typeID, mapped := tenantTypes[ttName]; mapped {
+				cands = []keyspace.Tenant{keyspace.ForTenant(typeID, tid)}
+			}
+		}
+	case r.Tenant.HasTenant():
+		cands = []keyspace.Tenant{keyspace.ForTenant(r.Tenant.TypeID(), tid)}
+	}
+	if len(cands) == 0 {
+		for _, tn := range slices.SortedFunc(maps.Keys(purgeWindows), checkcore.CompareTenant) {
+			if id, has := tn.ID(); has && id == tid {
+				cands = append(cands, tn)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return false
+	}
+	for _, tn := range cands {
+		after := checkcore.ReadAfterPurge(r.Op, purgeWindows[tn], func(latest opt.Val[logentry.LSN]) bool {
+			lsn, ok := latest.Get()
+			return ok && checkcore.HasLSNAfter(rewritten[tn], lsn)
+		})
+		if !after {
+			return false
+		}
+	}
+	return true
 }
 
 func indexColumns(cols []history.Column) map[string]int {

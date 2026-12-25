@@ -553,7 +553,7 @@ metrics {
 metrics {
   name: "osmia_checkpoint_pending_wal_bytes"
   type: METRIC_TYPE_GAUGE
-  description: "The size of the entries that the node applied after its last checkpoint. 0 after each checkpoint"
+  description: "The size of the entries that the node applied and that are not in a checkpoint yet"
   nodes: METRIC_NODES_ALL
 }
 metrics {

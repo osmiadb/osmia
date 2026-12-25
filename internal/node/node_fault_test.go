@@ -115,7 +115,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
-	// The Journal stops passing entries, and the checkpoint by time stops,
+	// The Journal stops passing entries, and the checkpoint task stops,
 	// so that only the test calls the State Machine, and no call runs when
 	// the write fails.
 	stopBackground(t, s)
@@ -201,6 +201,7 @@ func TestTheNodeStopsWhenACheckpointWhileItRunsFails(t *testing.T) {
 	}
 	failing.Store(true)
 	applyEach(t, s, entries)
+	s.o.Executor.RunUntilQuiet()
 	stopErr := <-s.Failed()
 	if !errors.Is(stopErr, errDisk) || !errors.Is(stopErr, diskerr.ErrWriteFailed) {
 		t.Errorf("Failed received %v, want an error with %v and %v", stopErr, errDisk, diskerr.ErrWriteFailed)

@@ -99,9 +99,16 @@ type slowCheckpoint struct {
 // 2 of the Global Shard, and no hold.
 func openSlowCheckpoint(t *testing.T) *slowCheckpoint {
 	t.Helper()
+	return openSlowCheckpointAt(t, 0)
+}
+
+// openSlowCheckpointAt is openSlowCheckpoint with the amount of entries after
+// which the node makes a checkpoint, or its default for 0.
+func openSlowCheckpointAt(t *testing.T, amount int64) *slowCheckpoint {
+	t.Helper()
 	fsys := newSlowSyncFS(filepath.ToSlash(filepath.Join(ShardDir("data", shardmap.GlobalID), "kv")))
 	h, _, _ := testHalter()
-	n, err := Open(withExecutor(t, Options{FS: fsys, Dir: "data", Clock: clock.NewVirtual(clock.Real{}), Stop: h.Stop}))
+	n, err := Open(withExecutor(t, Options{FS: fsys, Dir: "data", Clock: clock.NewVirtual(clock.Real{}), Stop: h.Stop, CheckpointAmount: amount}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -190,6 +197,84 @@ func TestASlowSyncOfACheckpointHoldsNoApply(t *testing.T) {
 		}
 		if s.n.global.saved < 2 {
 			t.Fatalf("the checkpoint is at LSN %d, want at least the LSN 2 that it froze", s.n.global.saved)
+		}
+		if err := s.n.Close(t.Context(), true); err != nil {
+			t.Fatalf("close the node: %v", err)
+		}
+	})
+}
+
+// The entries after the last checkpoint reach the amount, and the sync of the
+// checkpoint that this starts waits on a slow disk. The Global Shard applies
+// the next entries all the same: the apply of the entry at the amount did not
+// make the checkpoint itself.
+func TestTheCheckpointOfTheAmountHoldsNoApply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entries, size := sizedEntries(t, 5)
+		// The third entry reaches the amount, and the five entries stay
+		// under four times the amount.
+		s := openSlowCheckpointAt(t, 3*size)
+		s.n.o.Executor.RunUntilQuiet()
+		if s.n.global.saved != 0 {
+			t.Fatalf("a checkpoint ran at LSN %d, under the amount", s.n.global.saved)
+		}
+		s.hold()
+		if err := s.apply(t.Context(), entries[2]); err != nil {
+			t.Fatal(err)
+		}
+		applied := make(chan struct{})
+		workers := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				s.n.o.Executor.RunUntilQuiet()
+				return nil
+			}
+			<-s.holding
+			for _, data := range entries[3:] {
+				if err := s.apply(t.Context(), data); err != nil {
+					return err
+				}
+			}
+			close(applied)
+			return nil
+		})
+		synctest.Wait()
+		ok := returned(applied)
+		s.open()
+		if err := workers.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Error("the Global Shard applied no entry while the sync of the checkpoint of the amount waited")
+		}
+		s.n.o.Executor.RunUntilQuiet()
+		if s.n.global.saved < 3 {
+			t.Errorf("the checkpoint is at LSN %d, want at least the LSN 3 that reached the amount", s.n.global.saved)
+		}
+		if err := s.n.Close(t.Context(), true); err != nil {
+			t.Fatalf("close the node: %v", err)
+		}
+	})
+}
+
+// The background task does not run, as on a disk that is slower than the
+// writes. At four times the amount, the apply of the Global Shard makes the
+// checkpoint itself, so the CommitLog stays bounded.
+func TestTheApplyBoundsTheCommitLogWhenTheTaskDoesNotRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entries, size := sizedEntries(t, 40)
+		s := openSlowCheckpointAt(t, 4*size)
+		defer pauseBackgroundTasks(s.n.o.Executor)()
+		limit := 4 * 4 * size
+		var most int64
+		for _, data := range entries[2:] {
+			if err := s.apply(t.Context(), data); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			most = max(most, s.n.checkpointer.Pending())
+		}
+		if most >= limit || most <= limit/2 {
+			t.Errorf("the CommitLog held up to %d bytes that wait for a checkpoint, want under the limit of %d and over half of it", most, limit)
 		}
 		if err := s.n.Close(t.Context(), true); err != nil {
 			t.Fatalf("close the node: %v", err)

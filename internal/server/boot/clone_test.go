@@ -273,7 +273,7 @@ func TestCloneIdleSegmentAgeAndPostInsertSucceeds(t *testing.T) {
 		})
 
 		// Advance past the 1-minute statement_stats flush interval first so
-		// pending stats flush into the current segment before the 30-minute
+		// pending stats flush into the current segment before the 25-minute
 		// idle checkpoint rotates the WAL to a brand-new empty segment.
 		sleepBubble(2 * time.Minute)
 		env.runBackground()
@@ -298,7 +298,7 @@ func TestCloneIdleSegmentAgeAndPostInsertSucceeds(t *testing.T) {
 			t.Fatalf("Clone immediately after INSERT following 2h idle failed: %v", err)
 		}
 
-		// (c) Pause Maintenance tasks (including checkpoint by time) so the
+		// (c) Pause Maintenance tasks (including the checkpoint task) so the
 		// framed segment ages past 1h without being rotated by background
 		// checkpointing: Clone must fail with INVALID_STATE.
 		env.ex.Pause(background.Maintenance)

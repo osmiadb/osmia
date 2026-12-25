@@ -161,11 +161,12 @@ func newCrashTxLoadWithTail(seed Seed, layout sqlmodel.TenantLayout) (workload.T
 	w2 := workload.TxWorker{Entry: history.EntryGRPC, Ops: p.CrashAlterPlan()}
 
 	// Sequential tail: CREATE/EMIT/DROP STREAM ev_crash on shard_0 followed by
-	// a 4.5 KiB write on tn's Data Shard (not shard_0), forcing a checkpoint
-	// where Meta has checkpointed DROP STREAM ev_crash while shard_0 still
-	// holds ev_crash's state at an older catalog version, and a follow-up
-	// barrier write on the same tenant shard so tn's Run loop finishes the
-	// synchronous checkpoint before SIGTERM runs Close's SyncAllTo.
+	// a 4.5 KiB write on tn's Data Shard (not shard_0), which starts a
+	// background checkpoint where Meta can checkpoint DROP STREAM ev_crash
+	// while shard_0 still holds ev_crash's state at an older catalog version,
+	// and a follow-up write on the same tenant shard, so the server also has
+	// an entry to apply while that checkpoint flushes. SIGTERM runs Close's
+	// SyncAllTo and one more checkpoint after it.
 	tailTable := p.TenantTables[0]
 	tailEmit := workload.ExecuteTxOp("", p.Marked([]history.Step{{
 		SQL:    "EMIT INTO " + workload.CrashStream + " (type, payload) VALUES ($p1, $p2)",

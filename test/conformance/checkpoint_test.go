@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -148,21 +149,21 @@ func TestTheServerMakesACheckpointAfterASetAmountOfWAL(t *testing.T) {
 					t.Fatalf("ExecuteTx of INSERT = %v, want a response", got)
 				}
 			}
-			// The commit of a batch waits for the apply of its entry, and
-			// the server applies no entry while it makes a checkpoint. So
-			// each checkpoint before the apply of the last entry is done.
-			if n := checkpoints(); n < 1 {
-				t.Errorf("the server made %v checkpoints after %d batches of %d bytes, want at least 1", n, noteBatches, noteBodyBytes)
-			}
+			// The server makes a checkpoint in the background, and commits
+			// batches while it runs.
+			eventually(t, fmt.Sprintf("a checkpoint after %d batches of %d bytes", noteBatches, noteBodyBytes), func() bool { return checkpoints() >= 1 })
 			checkNotes(t, "a Query after the checkpoints", cl)
 			if c.configuration != configSingleNode {
 				return
 			}
 
-			// SIGKILL leaves no checkpoint at the stop. The server changes
-			// the segments while it makes a checkpoint, and the checkpoint
-			// after the last entry can still run. So the test reads the WAL
-			// after the process ended.
+			// SIGKILL leaves no checkpoint at the stop, so the segments that
+			// the WAL dropped before it are those of the checkpoints at the
+			// amount.
+			eventually(t, "the drop of the first WAL segment after a checkpoint", func() bool {
+				segments := walSegments(t, s.dataDir)
+				return len(segments) > 0 && segments[0] > before[0]
+			})
 			if err := s.p.proc.Kill(); err != nil {
 				t.Fatalf("kill osmia: %v", err)
 			}
@@ -211,17 +212,17 @@ const (
 
 // osmia_checkpoint_pending_wal_bytes gives the entries that the server
 // applied after its last checkpoint. While it stays under the amount, the
-// server makes no checkpoint. The commit that takes it to the amount makes
-// one checkpoint, and the metric is then under the amount again.
+// server makes no checkpoint. The commit that takes it to the amount starts a
+// checkpoint in the background, and the metric is then under the amount
+// again.
 //
 // The commit of a batch waits until the State Machine applied its entry. The
-// server counts the entry, and makes a checkpoint, after that apply and
-// before it passes the next entry. So after a commit, the metric and the
-// checkpoints count each entry before the one of the commit, and may not
-// count that one yet. The test therefore does not look for the commit that
-// reaches the amount. It commits a fixed number of batches, so that each
-// entry point makes the same calls, and reads the metric and the checkpoints
-// where a count that is one entry late gives the same answer.
+// server counts the entry after that apply and before it passes the next
+// entry. So after a commit, the metric counts each entry before the one of
+// the commit, and may not count that one yet. The test therefore does not
+// look for the commit that reaches the amount. It commits a fixed number of
+// batches, so that each entry point makes the same calls, and then waits for
+// the checkpoint.
 func TestTheMetricOfTheCheckpointShowsTheEntriesSinceTheLastCheckpoint(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -257,20 +258,21 @@ func TestTheMetricOfTheCheckpointShowsTheEntriesSinceTheLastCheckpoint(t *testin
 			if prev <= first {
 				t.Fatalf("after %d commits, %s = %v, want more than %v, its value after the first commit", pendingUnderRows, name, prev, first)
 			}
-			pending := gauge(t, s, name)
+			eventually(t, fmt.Sprintf("a checkpoint that takes %s under %d after %d commits of %d bytes", name, smallCheckpointAmount, pendingRows, pendingBodyBytes), func() bool {
+				return checkpoints() >= 1 && gauge(t, s, name) < smallCheckpointAmount
+			})
 			maxShards := len(allShardIDs(t, s))
-			if n := checkpoints(); n < 1 || n > float64(maxShards) || pending >= smallCheckpointAmount {
-				t.Fatalf("after %d commits of %d bytes, %s = %v with %v checkpoints, want one node checkpoint (1..%d shard flushes) at %d bytes and a value under it", pendingRows, pendingBodyBytes, name, pending, n, maxShards, smallCheckpointAmount)
+			if n := checkpoints(); n > float64(maxShards) {
+				t.Fatalf("after %d commits of %d bytes, the server made %v checkpoints of a shard, want 1 to %d", pendingRows, pendingBodyBytes, n, maxShards)
 			}
 		},
 	})
 }
 
 // In the release build, a batch whose writes are at their limit takes the
-// entries after the last checkpoint over the amount by itself. After its
-// commit and the commit of one more batch, the server made a checkpoint: the
-// metric is under the amount, and the WAL no longer has the segment of the
-// first entries.
+// entries after the last checkpoint over the amount by itself, and so starts
+// a checkpoint: the metric goes under the amount, and the WAL drops the
+// segment of the first entries.
 func TestABatchAtTheLimitOfTheWritesMakesACheckpoint(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -298,19 +300,13 @@ func TestABatchAtTheLimitOfTheWritesMakesACheckpoint(t *testing.T) {
 			if got := cl.executeTx(t, sqlBatch(insertWide(ids))); got.code != 0 {
 				t.Fatalf("a batch whose writes have %d bytes = %v, want its result", maxTxWriteBytes, got)
 			}
-			// The server makes the checkpoint after the apply of the entry,
-			// and before it passes the next one, so the commit of the next
-			// batch waits for the checkpoint.
 			if got := cl.executeTx(t, sqlBatch(insertWide([]string{"b"}))); got.code != 0 {
 				t.Fatalf("a batch after the batch at the limit = %v, want its result", got)
 			}
-			if pending := gauge(t, s, name); pending >= checkpointAmount {
-				t.Errorf("after the batch, %s = %v, want a value under %d", name, pending, checkpointAmount)
-			}
-			after := walSegments(t, s.dataDir)
-			if len(after) == 0 || after[0] <= before[0] {
-				t.Errorf("the WAL segments are %v after the batch (before: %v), want the segments up to the checkpoint dropped", after, before)
-			}
+			eventually(t, fmt.Sprintf("a checkpoint that takes %s under %d and drops the first WAL segment", name, checkpointAmount), func() bool {
+				after := walSegments(t, s.dataDir)
+				return gauge(t, s, name) < checkpointAmount && len(after) > 0 && after[0] > before[0]
+			})
 		},
 	})
 }

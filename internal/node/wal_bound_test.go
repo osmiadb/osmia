@@ -79,19 +79,20 @@ func TestWALBoundAcrossShortCrashLoopsCrossingOneHour(t *testing.T) {
 		t.Fatalf("Close initial: %v", err)
 	}
 
-	// Three restarts of 25m each (< 30m checkpoint timer, 75m > 1h cumulative)
+	// Four restarts of 20m each, under checkpointTime and over 1h together,
 	// with zero post-restart writes.
-	for i := range 3 {
+	const uptime = checkpointTime - 5*time.Minute
+	for i := range 4 {
 		n, err = Open(withExecutor(t, opts))
 		if err != nil {
 			t.Fatalf("Open restart %d: %v", i, err)
 		}
-		if _, err := vc.Advance(25 * time.Minute); err != nil {
+		if _, err := vc.Advance(uptime); err != nil {
 			t.Fatal(err)
 		}
 		n.o.Executor.RunUntilQuiet()
-		if got := n.uptime.Now(); got < time.Duration(i+1)*25*time.Minute {
-			t.Fatalf("restart %d: cumulative uptime = %s, want >= %s", i, got, time.Duration(i+1)*25*time.Minute)
+		if got := n.uptime.Now(); got < time.Duration(i+1)*uptime {
+			t.Fatalf("restart %d: cumulative uptime = %s, want >= %s", i, got, time.Duration(i+1)*uptime)
 		}
 		if got := n.cluster.PendingBytes(); got != 0 {
 			t.Fatalf("restart %d: PendingBytes = %d, want 0", i, got)

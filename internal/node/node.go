@@ -61,14 +61,16 @@
 //
 // When pending CommitLog bytes reach Options.CheckpointAmount, or when
 // checkpointTime elapses on the clock of the node after the first
-// uncheckpointed entry, the node checkpoints every shard whose AppliedLSN()
-// advanced past its saved LSN and reports each shard's checkpointed LSN to
-// its ShardLog so CommitLog reclaims old segments and resets pending WAL
-// bytes to 0. A checkpoint holds the lock of the apply of a shard only to
-// read its AppliedLSN() and freeze the memtable of its KV Store; the shard
-// applies the next entries while the flush syncs.
-// internal/node/internal/checkpointer owns both triggers and serializes
-// checkpoints with snapshot installs and Close.
+// uncheckpointed entry, a background task checkpoints every shard whose
+// AppliedLSN() advanced past its saved LSN and reports each shard's
+// checkpointed LSN to its ShardLog so CommitLog reclaims old segments. A
+// checkpoint holds the lock of the apply of a shard only to read its
+// AppliedLSN() and freeze the memtable of its KV Store; the shard applies the
+// next entries while the flush syncs. The apply of a shard waits for a
+// checkpoint only when the pending bytes reach a multiple of
+// Options.CheckpointAmount, which bounds the CommitLog on a disk that is
+// slower than the writes. internal/node/internal/checkpointer owns the
+// triggers and serializes checkpoints with snapshot installs and Close.
 //
 // # Background work
 //
@@ -263,8 +265,11 @@ const (
 )
 
 // checkpointTime is the longest time from the apply of the first entry after
-// a checkpoint to the next checkpoint.
-const checkpointTime = 30 * time.Minute
+// a checkpoint to the next checkpoint. An entry that comes while a checkpoint
+// flushes keeps the CommitLog segment of the entries before it until the next
+// checkpoint. So the bytes of deleted data stay in the CommitLog for at most
+// two checkpointTime and the time of two flushes, which must be under an hour.
+const checkpointTime = 25 * time.Minute
 
 // Options are the settings of a node.
 type Options struct {
@@ -808,7 +813,8 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	return nil
 }
 
-// Failed receives the error of a stop triggered by a shard Journal before Close.
+// Failed receives the error of a stop triggered by a shard Journal or by a
+// checkpoint before Close.
 func (n *Node) Failed() <-chan error { return n.failed }
 
 // Lead waits until the node leads every shard and is ready, and the State
@@ -1019,7 +1025,7 @@ func (e expiringViews) View() (queryprocessor.View, error) {
 // Close stops the watch of the leadership of each shard, closes the tasks of
 // the leader and the dispatchers of the Consumers, drains all shard
 // processors, optionally syncs pending catalog
-// changes, stops shard Run loops, closes the checkpoint by time, optionally
+// changes, stops shard Run loops, closes the checkpoint task, optionally
 // checkpoints all dirty shards, and
 // closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {

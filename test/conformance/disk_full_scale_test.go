@@ -232,31 +232,18 @@ func assertDiskFullRefusesClient(t *testing.T, r *scaleServer, insertTable, emit
 	}
 }
 
-// settleKVBaseLevel drains global's level-0 runs to 0 and leaves global's
-// memtables empty so a subsequent single-batch update stays in one L0 run
-// without triggering an L0 merge ahead of old-version rewrite. Callers stop
+// settleKVBaseLevel runs a warmup flush to record steadyBuf, then calls
+// drainLevel0 with 4150 B probes (> small checkpoint amount 4 KiB, << small
+// memtable_size 12 KiB) so each probe flushes as one L0 run and
+// osmia_storage_write_buffer_bytes returns to steadyBuf or below. Callers stop
 // the writer process and reopen into an idle server first so no prior data
-// flush or merge runs concurrently with the probe. Each probe inserts a
-// 4150 B row (> small checkpoint amount 4 KiB) followed by a 64 B row (total
-// << small memtable_size 12 KiB) so Checkpointer.AfterApply synchronously
-// freezes both rows as exactly one L0 flush. Because
-// osmia_storage_level0_runs takes the max across all shards and ref_kv,
-// completion is detected via step_bytes_total{kind="level0_merge"} advancing
-// with write_buffer_bytes back at the idle baseline.
+// flush or merge runs concurrently with the probe. Because
+// osmia_storage_level0_runs reports the max across all stores (other stores
+// may keep one run) and osmia_storage_step_bytes_total{kind="level0_merge"}
+// is summed across all stores, this does not identify global directly.
 func settleKVBaseLevel(t *testing.T, r *scaleServer) {
 	t.Helper()
-	stepBytes := func(fams map[string]*dto.MetricFamily, kind string) float64 {
-		for _, m := range fams["osmia_storage_step_bytes_total"].GetMetric() {
-			if endpointsLabels(m)["kind"] == kind {
-				return m.GetCounter().GetValue()
-			}
-		}
-		return 0
-	}
-	nextID := int64(0)
-	insertPad := func(size int) {
-		id := nextID
-		nextID++
+	insertPad := func(id int64, size int) {
 		r.cl.batch(t, sqlStep("INSERT INTO kv_pad (id, body) VALUES ($p1, $p2)", int64Value(id), stringValue(strings.Repeat("p", size))))
 	}
 	if !procrunner.Until(processLimit, func() bool {
@@ -269,11 +256,11 @@ func settleKVBaseLevel(t *testing.T, r *scaleServer) {
 	// allocated initial memtable chunk on ref_kv or global). Each 4150 B
 	// insert crosses small checkpoint amount (4 KiB), flushing as exactly
 	// one L0 run with no trailing row in global's active memtable.
-	warmFlush := stepBytes(endpointsScrape(t, r.s), "flush")
-	insertPad(4150)
+	warmFlush := storageStepBytes(endpointsScrape(t, r.s), "flush")
+	insertPad(0, 4150)
 	if !procrunner.Until(5*time.Second, func() bool {
 		fams := endpointsScrape(t, r.s)
-		return stepBytes(fams, "flush") > warmFlush &&
+		return storageStepBytes(fams, "flush") > warmFlush &&
 			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2 &&
 			endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0
 	}) {
@@ -284,36 +271,11 @@ func settleKVBaseLevel(t *testing.T, r *scaleServer) {
 		)
 	}
 	steadyBuf := gauge(t, r.s, "osmia_storage_write_buffer_bytes")
-	for attempt := range 4 {
-		fams0 := endpointsScrape(t, r.s)
-		flushBefore := stepBytes(fams0, "flush")
-		mergeBefore := stepBytes(fams0, "level0_merge")
-		insertPad(4150)
-		if !procrunner.Until(5*time.Second, func() bool {
-			fams := endpointsScrape(t, r.s)
-			return stepBytes(fams, "flush") > flushBefore &&
-				endpointsGauge(t, fams, "osmia_storage_write_buffer_bytes") <= steadyBuf &&
-				endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2 &&
-				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0
-		}) {
-			t.Fatalf("timed out waiting for kv_pad probe %d flush and merge to settle (buf=%v steady=%v l0=%v mergePending=%v)",
-				attempt,
-				gauge(t, r.s, "osmia_storage_write_buffer_bytes"),
-				steadyBuf,
-				gauge(t, r.s, "osmia_storage_level0_runs"),
-				gauge(t, r.s, "osmia_storage_merge_pending_bytes"),
-			)
-		}
-		if stepBytes(endpointsScrape(t, r.s), "level0_merge") > mergeBefore {
-			return
-		}
-	}
-	t.Fatalf("could not trigger global level0_merge to drain level 0 (buf=%v steady=%v level0_runs=%v merge_pending=%v)",
-		gauge(t, r.s, "osmia_storage_write_buffer_bytes"),
-		steadyBuf,
-		gauge(t, r.s, "osmia_storage_level0_runs"),
-		gauge(t, r.s, "osmia_storage_merge_pending_bytes"),
-	)
+	drainLevel0(t, r.s, "kv_pad", 5*time.Second, func(attempt int) {
+		insertPad(int64(attempt+1), 4150)
+	}, func(fams map[string]*dto.MetricFamily) bool {
+		return endpointsGauge(t, fams, "osmia_storage_write_buffer_bytes") <= steadyBuf
+	})
 }
 
 func assertBatchAxes(t *testing.T, cl *client, tenant string, steps []*osmiav1.SqlStep, wantMatched, wantChanged []uint64) {
@@ -510,13 +472,13 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 			sqlStep("INSERT INTO kv_kept (id, body) VALUES ($p1, $p2)", stringValue(kbpk), stringValue(kbbody)),
 		)
 	}
-	// Mixed tenant KV .value files: pair each purged tenant's 1 MiB blob
+	// Mixed tenant KV .value files: pair each purged tenant's 2.5 MiB blob
 	// (> release large_value_threshold 16 KiB) with a kept tenant's 320 B
 	// blob (> small large_value_threshold 256 B) using sorted tenant IDs on
 	// the SAME shard so both flush into the same 64 KiB .value file and stay
-	// pinned across restart until the 12h-20h rewrite, keeping ~24 MiB of
+	// pinned across restart until the 12h-20h rewrite, keeping ~60 MiB of
 	// reclaimable space pinned above any W_KV variation across restart.
-	const mixedPurgeBytes = 1 << 20
+	const mixedPurgeBytes = 2560 << 10
 	mixedPurgeTenants := make([]string, 0, mixedPairs)
 	var mixedPurgePKs, mixedPurgeTags, mixedKeepPKs, mixedKeepTags []string
 	for i := range mixedPairs {
@@ -813,7 +775,7 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		t.Fatalf("expected >= %d shared mixed kv_tn .value files before deletion, got %d (purge=%d keep=%d)",
 			mixedPairs/2, sharedMixValues, len(mixPurgeFiles), len(mixKeepFiles))
 	}
-	const minSharedMixBytes = uint64(24 << 20)
+	const minSharedMixBytes = uint64(60 << 20)
 	if sharedMixBytes < minSharedMixBytes {
 		t.Fatalf("shared mixed kv_tn .value bytes = %d, want >= %d", sharedMixBytes, minSharedMixBytes)
 	}
@@ -1371,13 +1333,13 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 		s.cl.emitIn(t, "snd", steps...)
 	}
 
-	// Confirm retired_dedup canaries hit wal/ before the 30m checkpoint
+	// Confirm retired_dedup canaries hit wal/ before the 25m checkpoint
 	// flushes them into L0 run 1 and truncates wal/ strictly < 1h from deletion.
 	if got := scanStorageRoots(t, dir, true, retiredMarkers, ".wal").foundMarkerCount(rootWAL); got == 0 {
 		t.Fatal("pre-checkpoint retired_dedup canaries missing from wal/")
 	}
 	// Pace virtual time in 5m steps so the 1m statement_stats flush completes
-	// before the 30m checkpoint flushes retired_dedup into .data and truncates
+	// before the 25m checkpoint flushes retired_dedup into .data and truncates
 	// wal/ strictly < 1h from deletion.
 	walDeadline := deletedAt.Add(time.Hour)
 	walStepCap := walDeadline.Add(-5 * time.Minute)
@@ -1838,17 +1800,9 @@ func TestDiskFullScaleDefectGuards(t *testing.T) {
 		)
 		l0End := gauge(t, three.s, "osmia_storage_level0_runs")
 		fams := endpointsScrape(t, three.s)
-		stepBytes := func(kind string) float64 {
-			for _, m := range fams["osmia_storage_step_bytes_total"].GetMetric() {
-				if endpointsLabels(m)["kind"] == kind {
-					return m.GetCounter().GetValue()
-				}
-			}
-			return 0
-		}
 		diag := fmt.Sprintf("l0Start=%v l0End=%v flush=%v l0merge=%v pushdown=%v rewrite=%v valrewrite=%v sceneDelta=%v",
 			l0Start, l0End,
-			stepBytes("flush"), stepBytes("level0_merge"), stepBytes("push_down"), stepBytes("data_file_rewrite"), stepBytes("value_file_rewrite"),
+			storageStepBytes(fams, "flush"), storageStepBytes(fams, "level0_merge"), storageStepBytes(fams, "push_down"), storageStepBytes(fams, "data_file_rewrite"), storageStepBytes(fams, "value_file_rewrite"),
 			three.scene(t, sceneKVOldVersionRewritten)-before,
 		)
 		three.stopped(t)

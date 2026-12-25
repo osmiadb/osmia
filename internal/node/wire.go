@@ -371,11 +371,13 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			}
 			return n.cluster.PendingBytes()
 		},
-		SaveUptime:    n.uptime.Save,
-		FlushRef:      n.ref.Flush,
-		WakeDisk:      n.diskMon.Wake,
-		Shards:        cpShards,
-		StopOnFailure: n.stopOnFailure,
+		SaveUptime: n.uptime.Save,
+		FlushRef:   n.ref.Flush,
+		WakeDisk:   n.diskMon.Wake,
+		Shards:     cpShards,
+		// A checkpoint fails in the same way for the task as for an apply:
+		// the run of the Journal records the error of the stop too.
+		StopOnFailure: func(err error) { n.recordFailure(n.o.Stop(context.Background(), err)) },
 	})
 	n.columnar = colbuild.New(colbuild.Config{
 		Clock:         o.Clock,

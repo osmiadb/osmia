@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	dto "github.com/prometheus/client_model/go"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file check the storage engine of the Table / State layer
@@ -905,12 +907,28 @@ func checkDroppedTable(t *testing.T, defects ...string) dropCheck {
 			steps = append(steps, sqlStep("INSERT INTO kept (id, body) VALUES ($p1, $p2)", id, stringValue(k)), sqlStep("INSERT INTO gone (id, body) VALUES ($p1, $p2)", id, stringValue(g)))
 		}
 		one.cl.batch(t, steps...)
+		// The checkpoint and the merges run in the background. The next
+		// batch waits for them, so each run gives the same data files, and
+		// no merge of one is left to run after the drop.
+		eventually(t, "the checkpoint of a batch and the merges after it", func() bool {
+			fams := endpointsScrape(t, one.s)
+			return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") < smallCheckpointAmount &&
+				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+				endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
+		})
 	}
 	one.stopped(t)
 	var c dropCheck
 	c.full = space(engineFiles(t, dir))
 
 	two := startStorageServer(t, dir, defects...)
+	// A merge after the drop would leave out the rows of gone, so the merges
+	// that the checkpoint at the stop of one made due end before the drop.
+	eventually(t, "the merges before the drop", func() bool {
+		fams := endpointsScrape(t, two.s)
+		return endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
+	})
 	two.cl.batch(t, sqlStep("DROP TABLE gone"))
 	two.stopped(t)
 
@@ -1015,6 +1033,14 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 		}
 		r.cl.batch(t, steps...)
 	}
+	// The checkpoint and the merges run in the background. Wait for them to
+	// finish before reading the metrics.
+	eventually(t, "the checkpoint of the inserts and the merges after it", func() bool {
+		fams := endpointsScrape(t, r.s)
+		return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") < smallCheckpointAmount &&
+			endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
+	})
 	families := endpointsScrape(t, r.s)
 	value := func(name, kind string) float64 {
 		for _, m := range families[name].GetMetric() {
@@ -1055,17 +1081,13 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 
 	// A merge rewrites the files that a drop narrows, and leaves no deleted
 	// data. So the drop comes after the merges of level 0 end: with one run
-	// of level 0 left, no merge starts. The drop writes no run of level 0 at
-	// the stop, so no merge starts after it either. /metrics ends the wait
-	// when the merges end; a server that keeps merging fails the test at the
-	// limit of the time of the tests.
+	// of level 0 left, no merge starts.
 	two := startStorageServer(t, dir)
-	for {
+	eventually(t, "the merges before the drop", func() bool {
 		families := endpointsScrape(t, two.s)
-		if endpointsGauge(t, families, "osmia_storage_level0_runs") < 2 && endpointsGauge(t, families, "osmia_storage_merge_pending_bytes") == 0 {
-			break
-		}
-	}
+		return endpointsGauge(t, families, "osmia_storage_level0_runs") < 2 &&
+			endpointsGauge(t, families, "osmia_storage_merge_pending_bytes") == 0
+	})
 	two.cl.batch(t, sqlStep("DROP TABLE gone"))
 	two.stopped(t)
 
@@ -1079,6 +1101,94 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_oldest_age_seconds"); got != age.Seconds() {
 		t.Errorf("after the drop and %s on the clock of the server, osmia_storage_deleted_data_oldest_age_seconds is %v, want %v", age, got, age.Seconds())
 	}
+}
+
+func storageStepBytes(fams map[string]*dto.MetricFamily, kind string) float64 {
+	for _, m := range fams["osmia_storage_step_bytes_total"].GetMetric() {
+		if endpointsLabels(m)["kind"] == kind {
+			return m.GetCounter().GetValue()
+		}
+	}
+	return 0
+}
+
+// drainLevel0 flushes pad batches via insertPad until a scrape shows that the
+// summed osmia_storage_step_bytes_total{kind="flush"} counter advanced,
+// osmia_storage_merge_pending_bytes is 0, the max osmia_storage_level0_runs
+// across all stores is below 2, extraSettled holds, and the summed
+// osmia_storage_step_bytes_total{kind="level0_merge"} counter advanced since
+// before the batch. Callers open an idle server with no in-flight writes.
+// Other stores may keep one level-0 run, and the level0_merge advance is
+// summed across all stores rather than identifying global directly.
+func drainLevel0(t *testing.T, s *osmiaServer, label string, timeout time.Duration, insertPad func(attempt int), extraSettled func(map[string]*dto.MetricFamily) bool) {
+	t.Helper()
+	for attempt := range 4 {
+		fams0 := endpointsScrape(t, s)
+		flushBefore := storageStepBytes(fams0, "flush")
+		mergeBefore := storageStepBytes(fams0, "level0_merge")
+		insertPad(attempt)
+		var settled map[string]*dto.MetricFamily
+		if !procrunner.Until(timeout, func() bool {
+			fams := endpointsScrape(t, s)
+			if storageStepBytes(fams, "flush") <= flushBefore ||
+				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") != 0 ||
+				endpointsGauge(t, fams, "osmia_storage_level0_runs") >= 2 ||
+				!extraSettled(fams) {
+				return false
+			}
+			settled = fams
+			return true
+		}) {
+			fams := endpointsScrape(t, s)
+			t.Fatalf("pad batch %d for %s did not flush and settle within %s (pending=%v buf=%v l0=%v mergePending=%v flush=%v l0m=%v)",
+				attempt, label, timeout,
+				endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes"),
+				endpointsGauge(t, fams, "osmia_storage_write_buffer_bytes"),
+				endpointsGauge(t, fams, "osmia_storage_level0_runs"),
+				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes"),
+				storageStepBytes(fams, "flush"),
+				storageStepBytes(fams, "level0_merge"),
+			)
+		}
+		if storageStepBytes(settled, "level0_merge") > mergeBefore {
+			return
+		}
+	}
+	fams := endpointsScrape(t, s)
+	t.Fatalf("could not drain level 0 of %s (pending=%v buf=%v l0=%v mergePending=%v flush=%v l0m=%v)",
+		label,
+		endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes"),
+		endpointsGauge(t, fams, "osmia_storage_write_buffer_bytes"),
+		endpointsGauge(t, fams, "osmia_storage_level0_runs"),
+		endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes"),
+		storageStepBytes(fams, "flush"),
+		storageStepBytes(fams, "level0_merge"),
+	)
+}
+
+// drainGlobalLevel0 waits for pending WAL bytes, pending merge bytes, and L0
+// runs to settle, then calls drainLevel0 with disjoint pad batches larger than
+// smallCheckpointAmount.
+func drainGlobalLevel0(t *testing.T, r *storageServer, table string, startID int64) {
+	t.Helper()
+	eventually(t, "the merges before draining level 0", func() bool {
+		fams := endpointsScrape(t, r.s)
+		return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") == 0 &&
+			endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
+	})
+	const padRowsPerBatch = 3 * dropRowsPerBatch
+	padBody := stringValue(strings.Repeat("p", dropBodyBytes))
+	drainLevel0(t, r.s, table, consumePatience, func(attempt int) {
+		var steps []*osmiav1.SqlStep
+		for i := range padRowsPerBatch {
+			id := int64Value(startID + int64(attempt*padRowsPerBatch+i))
+			steps = append(steps, sqlStep("INSERT INTO "+table+" (id, body) VALUES ($p1, $p2)", id, padBody))
+		}
+		r.cl.batch(t, steps...)
+	}, func(fams map[string]*dto.MetricFamily) bool {
+		return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") == 0
+	})
 }
 
 func checkOverwrittenVersions(t *testing.T, defects ...string) (oldFound, newFound []string, sceneDelta float64) {
@@ -1097,18 +1207,22 @@ func checkOverwrittenVersions(t *testing.T, defects ...string) (oldFound, newFou
 			steps = append(steps, sqlStep("INSERT INTO items (id, body) VALUES ($p1, $p2)", id, stringValue(body)))
 		}
 		one.cl.batch(t, steps...)
+		// The checkpoint and the merges run in the background. Wait for them
+		// after each batch so the data files are laid out deterministically.
+		eventually(t, "the checkpoint of a batch and the merges after it", func() bool {
+			fams := endpointsScrape(t, one.s)
+			return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") < smallCheckpointAmount &&
+				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+				endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
+		})
 	}
 	one.stopped(t)
 
-	// Wait for merges to push old versions into the base level, then overwrite
-	// a small batch so the new versions stay in a single L0 run without merging.
+	// Drain global's level 0 to 0 so all initial rows are pushed down into
+	// the base level and the small update batch stays in a single L0 run in
+	// three without triggering a level 0 merge ahead of the rewrite.
 	two := startStorageServer(t, dir)
-	for {
-		families := endpointsScrape(t, two.s)
-		if endpointsGauge(t, families, "osmia_storage_level0_runs") < 2 && endpointsGauge(t, families, "osmia_storage_merge_pending_bytes") == 0 {
-			break
-		}
-	}
+	drainGlobalLevel0(t, two, "items", dropBatches*dropRowsPerBatch)
 	var updates []*osmiav1.SqlStep
 	for i := range 4 {
 		nb := randomLetters(rnd, dropBodyBytes)

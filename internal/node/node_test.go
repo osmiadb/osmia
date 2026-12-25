@@ -430,8 +430,9 @@ func walFiles(t *testing.T, dir string) []uint64 {
 	return seqs
 }
 
-// While the node runs, it makes a checkpoint when the entries that the State
-// Machine applied after the last one reach the set amount, and the WAL drops
+// While the node runs, its background task makes a checkpoint when the
+// entries that the State Machine applied after the last one reach the set
+// amount, and the WAL drops
 // the segments whose entries are all in the checkpoint. The amount then
 // counts again from zero. The next node starts at the last checkpoint, and
 // has every entry.
@@ -446,17 +447,22 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 		t.Fatalf("open the storage: %v", err)
 	}
 	applyEach(t, s, entries[:3])
+	s.o.Executor.RunUntilQuiet()
 	before := walFiles(t, filepath.Join(dir, WALDir))
 	if len(before) != 3 {
 		t.Errorf("the WAL has %d segments %v after 3 entries, under the amount of 4 entries, want 3", len(before), before)
 	}
-	// The apply of the fifth entry follows the checkpoint at the fourth.
-	applyEach(t, s, entries[3:5])
+	applyEach(t, s, entries[3:4])
+	s.o.Executor.RunUntilQuiet()
 	after4 := walFiles(t, filepath.Join(dir, WALDir))
 	if len(after4) == 0 || after4[0] <= before[len(before)-1] {
 		t.Errorf("the WAL segments are %v after the checkpoint at LSN 4 (before: %v), want segments up to LSN 4 dropped", after4, before)
 	}
-	applyEach(t, s, entries[5:9])
+	applyEach(t, s, entries[4:7])
+	s.o.Executor.RunUntilQuiet()
+	applyEach(t, s, entries[7:8])
+	s.o.Executor.RunUntilQuiet()
+	applyEach(t, s, entries[8:9])
 	if err := s.Close(t.Context(), false); err != nil {
 		t.Fatalf("close the storage: %v", err)
 	}
@@ -519,7 +525,11 @@ func TestTheNodeInMemoryMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T)
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
-	applyEach(t, s, entries)
+	applyEach(t, s, entries[:3])
+	s.o.Executor.RunUntilQuiet()
+	applyEach(t, s, entries[3:4])
+	s.o.Executor.RunUntilQuiet()
+	applyEach(t, s, entries[4:])
 	got, err := s.global.machine.Digest()
 	if err != nil {
 		t.Fatalf("digest of the state: %v", err)
@@ -606,13 +616,13 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 				t.Fatalf("initial pending() = %d, want 0", got)
 			}
 			applyEach(t, s, entries[:3])
+			s.o.Executor.RunUntilQuiet()
 			after3 := s.checkpointer.Pending()
 			if after3 <= 0 {
 				t.Fatalf("pending() after 3 entries = %d, want > 0", after3)
 			}
-			// The apply of entry 4 makes the checkpoint after Views().Wait(4)
-			// returns. The run of the Journal is caught up once that apply
-			// returned, so the executor is quiet after the checkpoint.
+			// The apply of entry 4 wakes the task of the checkpoint, so the
+			// executor is quiet after the checkpoint.
 			applyEach(t, s, entries[3:4])
 			s.o.Executor.RunUntilQuiet()
 			s.global.applyMu.Lock()

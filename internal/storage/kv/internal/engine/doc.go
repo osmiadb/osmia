@@ -230,9 +230,9 @@
 // coalesced range deletions keep the oldest origin timestamp across all
 // overlapping deletions (including later-seq deletions backdated earlier).
 // The first batch inserted into a memtable in LiveTimeline mode also records
-// oldestWrite. Because the owner checkpoints at least every 30m, each
+// oldestWrite. Because the owner checkpoints at least every 25m, each
 // memtable flushes promptly and Verified reflects the memtable's oldest
-// write (with State.newest staying within 30m of the memtable's writes at
+// write (with State.newest staying within 25m of the memtable's writes at
 // checkpoint time).
 //
 // Each DataFile and ValueFile records Verified (9-byte extension: present

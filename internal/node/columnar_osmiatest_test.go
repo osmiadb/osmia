@@ -194,7 +194,7 @@ func TestTheSmallThresholdsShortenThePassOfTheSteps(t *testing.T) {
 // checkpoint of a shard at the disk, and installs a rewrite of a file of the
 // shard meanwhile. The checkpoint makes durable the entries before it, and
 // not the batch of the install, so the old file stays on the disk. With no
-// entry after it, the checkpoint by time then flushes the batch of the
+// entry after it, the checkpoint task then flushes the batch of the
 // install, and the old file leaves the disk.
 func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -259,7 +259,7 @@ func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 		}
 		c.n.o.Executor.RunUntilQuiet()
 		if exists() || sh.machine.Unflushed() {
-			t.Error("the old file stays after the checkpoint by time, with no entry after the install")
+			t.Error("the old file stays after the checkpoint task, with no entry after the install")
 		}
 		if got := sh.log.CommittedLSN(); got != committed {
 			t.Errorf("the shard committed up to LSN %d after the install, want no entry after LSN %d", got, committed)

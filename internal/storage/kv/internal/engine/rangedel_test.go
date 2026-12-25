@@ -632,9 +632,9 @@ func deletedBytesLeave(t *testing.T) error {
 		t.Fatalf("the scan of the bytes found the marker in %q, want the two data files and the manifest", got)
 	}
 
-	// The delete waits in its memtable as long as the checkpoint by time
-	// of the node lets it. The flush stamps the narrowed file with the time
-	// of the Write, so the rewrite comes RewriteStartAge after the Write.
+	// The delete waits in its memtable until the freeze. The flush stamps
+	// the narrowed file with the time of the Write, so the rewrite comes
+	// RewriteStartAge after the Write.
 	start := c.Now()
 	mustWrite(t, e, "", delRange("m", "n"))
 	c.Advance(30 * time.Minute)

@@ -366,8 +366,8 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 }
 
 // TestPauseBackgroundTasksStopsMaintenanceAndAutonomousWindow verifies that
-// pauseBackgroundTasks holds back both Maintenance tasks (such as checkpoint
-// by time and columnar steps) and Autonomous tasks (such as stream
+// pauseBackgroundTasks holds back both Maintenance tasks (such as the
+// checkpoint task and columnar steps) and Autonomous tasks (such as stream
 // transitions) when the node clock advances past both the stream sweep
 // interval and checkpointTime, preventing background steps and KV block cache
 // misses during the paused window.
@@ -404,7 +404,7 @@ func TestPauseBackgroundTasksStopsMaintenanceAndAutonomousWindow(t *testing.T) {
 				}
 			}
 		}
-		// Write one row so checkpoint by time and columnar steps are also due
+		// Write one row so the checkpoint and the columnar steps are also due
 		// once the clock advances past checkpointTime.
 		if _, err := c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{{
 			SQL: "INSERT INTO facts (id, v, b) VALUES (100, 100, NULL)",
@@ -429,7 +429,7 @@ func TestPauseBackgroundTasksStopsMaintenanceAndAutonomousWindow(t *testing.T) {
 	if afterResume[c.n.streamUpkeep.TransitionsName()] == 0 {
 		t.Errorf("expected %q to run after resume (ran=%v)", c.n.streamUpkeep.TransitionsName(), afterResume)
 	}
-	if afterResume["checkpoint by time"] == 0 {
-		t.Errorf("expected checkpoint by time to run after resume (ran=%v)", afterResume)
+	if afterResume["checkpoint"] == 0 {
+		t.Errorf("expected the checkpoint task to run after resume (ran=%v)", afterResume)
 	}
 }

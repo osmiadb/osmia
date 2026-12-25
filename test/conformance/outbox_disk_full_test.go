@@ -283,7 +283,7 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 	}
 
 	// Pace virtual time in 5m steps (matching disk_full_scale_test.go) so the
-	// 1m statement_stats flush completes before the 30m checkpoint flushes
+	// 1m statement_stats flush completes before the 25m checkpoint flushes
 	// retired_dedup into .data, reclaims the dropped q_gap stream dirs, and
 	// truncates old WAL segments strictly within < 1h from deletion.
 	walDeadline := deletedAt.Add(time.Hour)
@@ -370,7 +370,7 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 
 	// Pace virtual time in bounded 15m steps up to 23:55 (and 1s ticks up to
 	// 23:59, strictly < 24h) so outbox upkeep, KV urgent rewrites, and periodic
-	// 30m checkpoints all run across the < 24h window under DISK_FULL with zero
+	// 25m checkpoints all run across the < 24h window under DISK_FULL with zero
 	// later client writes.
 	const (
 		erasureStep     = 15 * time.Minute

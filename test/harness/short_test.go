@@ -396,6 +396,12 @@ func TestShortRun(t *testing.T) {
 		if missing := all.Missing(check.WatchServerSceneNames()); len(missing) > 0 {
 			t.Errorf("Watch server scenes %v did not happen in the short run", missing)
 		}
+		if missing := all.Missing(check.JobServerSceneNames()); len(missing) > 0 {
+			t.Errorf("Job server scenes %v did not happen in the short run", missing)
+		}
+		if missing := all.Missing(check.JobCompletionSceneNames()); len(missing) > 0 {
+			t.Errorf("Job completion scenes %v did not happen in the short run", missing)
+		}
 	}
 	if testport.Enabled && *seedFlag == "" {
 		checkShortRunScenes(t, servers, all)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/jobcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -184,6 +185,21 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		vs = append(vs, tc.Violations()...)
 		vs = append(vs, check.CheckCatalogSync(survivingFrames, ops)...)
 		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows)...)
+		rawJobFrames, jerr := check.ExtractJobFrames(survivingFrames)
+		if jerr != nil {
+			entry.err = fmt.Errorf("extract job frames: %w", jerr)
+			return
+		}
+		jf := checkcore.NewFindings(nil, nil)
+		if jerr := jobcheck.Check(jobcheck.Input{
+			ShardMap:  shardmap.Default(),
+			RawFrames: rawJobFrames,
+			Findings:  jf,
+		}); jerr != nil {
+			entry.err = fmt.Errorf("check job invariants: %w", jerr)
+			return
+		}
+		vs = append(vs, jf.Violations()...)
 		commitsByShard := make(map[ids.ShardID][]history.Commit, len(sc.shardIDs))
 		for i, sid := range sc.shardIDs {
 			commitsByShard[sid] = sc.commitsByShard[sid][:lsns[i]]
@@ -215,6 +231,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		vs = append(vs, m33Vs...)
 		entry.vs = vs
 		entry.scenes = check.CountScenes(h, globalCommits)
+		entry.scenes.Add(jf.Scenes())
 		entry.scenes.Add(m33Scenes)
 	})
 	return entry.vs, entry.scenes, entry.err

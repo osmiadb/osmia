@@ -1080,12 +1080,14 @@ func missingTableFromError(errMsg string) (string, bool) {
 // CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.
 func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, shardLSNToGlobal map[ids.ShardID]map[logentry.LSN]logentry.LSN, err error) {
 	type tagged struct {
-		epoch logentry.LSN
-		order int
-		fe    commitlog.FrameEntry
-		sync  bool
+		epoch        logentry.LSN
+		order        int
+		fe           commitlog.FrameEntry
+		sync         bool
+		terminalJobs []ids.JobID
 	}
 	shardCatalog := make(map[ids.ShardID]logentry.LSN)
+	physicallyTerminal := make(map[ids.JobID]bool)
 	var metaItems, dataItems []tagged
 	for idx, fe := range frames {
 		e, derr := logentry.DecodeEntry(fe.LSN, fe.Data)
@@ -1095,8 +1097,10 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		if fe.ShardID == shardmap.MetaID {
 			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 				shardCatalog[shardmap.MetaID] = fe.LSN
+				observeMetaJobTerminal(physicallyTerminal, e)
 				metaItems = append(metaItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
 			} else {
+				observeMetaJobTerminal(physicallyTerminal, e)
 				dataItems = append(dataItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
 			}
 			continue
@@ -1114,7 +1118,12 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 			}
 			continue
 		}
-		dataItems = append(dataItems, tagged{epoch: shardCatalog[fe.ShardID], order: idx, fe: fe})
+		dataItems = append(dataItems, tagged{
+			epoch:        shardCatalog[fe.ShardID],
+			order:        idx,
+			fe:           fe,
+			terminalJobs: jobPhysicallyTerminalIDs(physicallyTerminal, e),
+		})
 	}
 
 	epochSet := make(map[logentry.LSN]bool)
@@ -1137,7 +1146,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 	emit := func(it tagged) {
 		g := nextLSN
 		nextLSN++
-		commits = append(commits, history.Commit{LSN: g, Data: it.fe.Data, CatalogSync: it.sync})
+		commits = append(commits, history.Commit{LSN: g, Data: it.fe.Data, CatalogSync: it.sync, TerminalJobs: it.terminalJobs})
 		shardOf[g] = it.fe.ShardID
 		localOf[g] = it.fe.LSN
 		if shardLSNToGlobal[it.fe.ShardID] == nil {

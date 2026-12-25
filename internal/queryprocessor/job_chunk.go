@@ -329,6 +329,9 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if useAlone {
 		ans, err = alone.Commit(ctx, req)
 	} else {
+		if testport.Enabled {
+			testport.Stall(testport.Disk, testport.JobChunkCommitHold)
+		}
 		ans, err = p.adj.Commit(ctx, req)
 	}
 	if err != nil {

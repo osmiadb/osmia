@@ -536,6 +536,10 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}
 	default:
 		if isJobEntry {
+			if pc, ok := jobCommit.(txmodel.JobProgressCleanupCommit); ok {
+				pc.PhysicallyTerminal = cm.TerminalJobs
+				jobCommit = pc
+			}
 			txmodel.CheckJobCommit(c.model, c.shardAt(cm.LSN), jobCommit, ch, c.findings.AddViolation)
 			break
 		}

@@ -717,6 +717,22 @@ func probeScheduledAndConsumer(
 		return nil, false, false
 	}
 
+	// While background_paused is true on Meta (after PAUSE BACKGROUND in the
+	// crash scenario), AdvanceTransitions intentionally leaves due scheduled
+	// events and inflight deliveries untouched (OP-4).
+	metaV, err := n.ShardMachine(shardmap.MetaID).Views().View()
+	if err != nil {
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the meta view before Probe 4: %v", err)}, nil), false, false
+	}
+	ctrl, err := catalog.Get(metaV.Get).ControlState()
+	err = errors.Join(err, metaV.Close())
+	if err != nil {
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read control_state before Probe 4: %v", err)}, nil), false, false
+	}
+	if ctrl.BackgroundPaused {
+		return nil, false, false
+	}
+
 	targetNow := clk.Now().Add(15 * time.Second)
 	if !maxLT.IsZero() && targetNow.Before(maxLT.Add(10*time.Second)) {
 		targetNow = maxLT.Add(10 * time.Second)

@@ -3,8 +3,11 @@ package check
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -75,4 +78,66 @@ func ExtractJobFrames(frames []commitlog.FrameEntry) ([]jobcheck.RawFrame, error
 		})
 	}
 	return out, nil
+}
+
+// observeMetaJobTerminal records every job ID whose terminal 0x06 record
+// physically committed on Meta so BuildEpochCommits can annotate subsequent
+// Data Shard ProgressCleanup entries without reordering any shard's LSN stream.
+func observeMetaJobTerminal(terminal map[ids.JobID]bool, e logentry.Entry) {
+	var last map[ids.JobID]jobfmt.JobRecord
+	for _, m := range e.Mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Job.Tag()) {
+			continue
+		}
+		jid, err := keyspace.DecodeJobKey(put.Key)
+		if err != nil {
+			continue
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err != nil || rec.Spec == nil {
+			continue
+		}
+		if last == nil {
+			last = map[ids.JobID]jobfmt.JobRecord{}
+		}
+		last[jid] = rec
+	}
+	for _, jid := range slices.SortedFunc(maps.Keys(last), func(a, b ids.JobID) int { return a.Compare(b) }) {
+		rec := last[jid]
+		if rec.State().IsTerminal(rec.Spec.Kind()) {
+			terminal[jid] = true
+		}
+	}
+}
+
+// jobPhysicallyTerminalIDs returns the sorted, deduplicated job IDs deleted by
+// a pure Data Shard 0x27 JobProgressCleanup entry whose terminal Meta 0x06
+// record physically preceded e in the CommitLog.
+func jobPhysicallyTerminalIDs(terminal map[ids.JobID]bool, e logentry.Entry) []ids.JobID {
+	if len(terminal) == 0 || len(e.Mutations) == 0 {
+		return nil
+	}
+	var seen map[ids.JobID]struct{}
+	for _, m := range e.Mutations {
+		del, ok := m.(logentry.TableDelete)
+		if !ok || !bytes.HasPrefix(del.Key, keys.JobProgress.Tag()) {
+			return nil
+		}
+		_, _, jid, err := keyspace.DecodeJobProgressKey(del.Key)
+		if err != nil {
+			return nil
+		}
+		if !terminal[jid] {
+			continue
+		}
+		if seen == nil {
+			seen = map[ids.JobID]struct{}{}
+		}
+		seen[jid] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return slices.SortedFunc(maps.Keys(seen), func(a, b ids.JobID) int { return a.Compare(b) })
 }

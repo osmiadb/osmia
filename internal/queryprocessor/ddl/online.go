@@ -17,8 +17,9 @@ import (
 
 // StageOnline attaches the pending operation spec of jobID to the table id,
 // whose name with its namespace is full. The new definition passes the limits
-// of the catalog, as putDefinition checks them. A pending tenant-type
-// conversion also records the column as a user of its type.
+// of the catalog, as putDefinition checks them. It registers nominal types
+// referenced by new staged columns and records pending tenant-type conversion
+// users.
 func StageOnline(tx Txn, id catalog.ObjectID, full string, jobID ids.JobID, spec catalog.OnlineDDLStart) error {
 	old, found, err := OnlineTable(tx, id)
 	if err != nil {
@@ -34,16 +35,56 @@ func StageOnline(tx Txn, id catalog.ObjectID, full string, jobID ids.JobID, spec
 	if err := putDefinition(tx, def, full); err != nil {
 		return err
 	}
+	if err := syncTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: old.ID, full: full, cols: old.Columns}, columnsUser{kind: catalog.KindTable, id: def.ID, full: full, cols: def.Columns}); err != nil {
+		return err
+	}
 	for _, p := range def.PendingDDL {
-		op, ok := p.(catalog.PendingSetColumnTenantType)
-		if !ok || op.DDLHeader().JobID != jobID {
+		if p == nil || p.DDLHeader().JobID != jobID {
 			continue
 		}
-		if err := addPendingTypeUser(tx, op.Target(), id, op.ColumnID, full); err != nil {
-			return err
+		switch op := p.(type) {
+		case catalog.PendingSetColumnTenantType:
+			if err := addPendingTypeUser(tx, op.Target(), id, op.ColumnID, full); err != nil {
+				return err
+			}
+		case catalog.PendingAddLink:
+			if err := addPendingIncomingLink(tx, def, id, full, op.LinkID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// addPendingIncomingLink records a StageWriteOnly IncomingTableLink on the
+// parent table descriptor of a non-self online ADD LINK ... ENFORCED.
+func addPendingIncomingLink(tx Txn, def *catalog.Table, childID catalog.ObjectID, childFull string, linkID catalog.LinkID) error {
+	l, found := def.LinkByID(linkID)
+	if !found {
+		return dberr.Internal(fmt.Errorf("pending link %d missing on table %d", linkID, childID))
+	}
+	if l.TargetTable == childID {
+		return nil
+	}
+	parent, found, err := OnlineTable(tx, l.TargetTable)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return dberr.Internal(fmt.Errorf("parent table %d for pending link %d not found", l.TargetTable, linkID))
+	}
+	cp := parent.Clone()
+	cp.AddIncomingTableLink(catalog.IncomingTableLink{
+		ChildKind:    catalog.KindTable,
+		Table:        childID,
+		Link:         l.ID,
+		TableName:    childFull,
+		LinkName:     l.Name,
+		Enforced:     true,
+		TargetUnique: l.TargetUnique,
+		Stage:        catalog.StageWriteOnly,
+	})
+	return putDefinition(tx, cp, l.TargetSchema+"."+l.TargetName)
 }
 
 // OnlineTable returns the definition of the table id, and false when the
@@ -124,6 +165,9 @@ func AbortOnline(tx Txn, id catalog.ObjectID, jobID ids.JobID) error {
 		return err
 	}
 	if err := removePendingTypeUsers(tx, old, jobID); err != nil {
+		return err
+	}
+	if err := syncTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: old.ID, cols: old.Columns}, columnsUser{kind: catalog.KindTable, id: def.ID, cols: def.Columns}); err != nil {
 		return err
 	}
 	return replaceOnline(tx, old, def, updated)

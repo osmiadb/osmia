@@ -614,6 +614,7 @@ func newLevelRun(shared runShared, acct *account.Statement) *run {
 		semis:     shared.semis,
 		wants:     shared.wants,
 		lacksLate: shared.lacksLate,
+		kvOnly:    false,
 	}
 	pages := &pageExecutor{
 		tx:      shared.tx,
@@ -1014,7 +1015,7 @@ func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 func leftOut(def *catalog.ColumnSchema, targets []int) []catalog.ColumnID {
 	var ids []catalog.ColumnID
 	for pos, c := range def.Columns {
-		if c.Generated == nil && !slices.Contains(targets, pos) {
+		if c.Stage != catalog.StageDeleteOnly && c.Generated == nil && !slices.Contains(targets, pos) {
 			ids = append(ids, c.ID)
 		}
 	}

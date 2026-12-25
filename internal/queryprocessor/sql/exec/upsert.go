@@ -40,6 +40,7 @@ type upsertOutcome uint8
 const (
 	upsertInserted upsertOutcome = iota
 	upsertUpdated
+	upsertBackfillOnly
 	upsertUnchanged
 )
 
@@ -199,19 +200,27 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
 		return err
 	}
-	next, err := encodeRow(*t, values, p.Generated, env)
+	filledWO, err := fillWriteOnlyDefaults(values, t.Def, old, set.WriteOnlyDefaults, env)
+	if err != nil {
+		return err
+	}
+	omit := writeOnlyOmitted(t.Def, old)
+	next, err := encodeRowOmit(*t, values, p.Generated, omit, env)
 	if err != nil {
 		return err
 	}
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return err
 	}
-	if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
+	publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
+	if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
 		return u.add(p, old, n, upsertUnchanged)
 	}
 	var updateRaises pendingRaises
-	if err := d.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
-		return err
+	if publicChanged {
+		if err := d.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
+			return err
+		}
 	}
 	if err := d.applyRow(p, t, u, of, rowwrite.Change{Old: &old, New: &next, N: n}); err != nil {
 		return err
@@ -222,6 +231,9 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		}
 	} else {
 		updateTarget.merge(updateRaises)
+	}
+	if !publicChanged {
+		return u.add(p, old, n, upsertBackfillOnly)
 	}
 	return u.add(p, next, n, upsertUpdated)
 }
@@ -274,7 +286,7 @@ func (u *upserted) add(p *plan.Insert, row codec.Row, i int, outcome upsertOutco
 	case upsertUpdated:
 		u.matched++
 		u.changed++
-	case upsertUnchanged:
+	case upsertBackfillOnly, upsertUnchanged:
 		u.matched++
 	}
 	if u.keys != nil {

@@ -740,11 +740,11 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			return err
 		}
 		rowKey, size = key, len(key)+len(value)
-		values, id, err := s.t.DecodeRowWithID(key, value)
+		values, id, missing, err := s.t.DecodeRowWithMissing(key, value)
 		if err != nil {
 			return err
 		}
-		row = codec.NewRow(values, key, id, false, nil)
+		row = codec.NewRow(values, key, id, false, nil).WithMissing(missing)
 	}
 	if err := s.take(g, mapBytes+int64(size), probeBytes); err != nil {
 		return err
@@ -776,7 +776,7 @@ func (s *orderScan) emit(g *orderGroup, row codec.Row, size int) error {
 	} else {
 		s.setLast(values, g)
 	}
-	row = codec.NewRow(row.Values, row.Key(), row.RowID(), row.LacksLate(), cursor)
+	row = codec.NewRow(row.Values, row.Key(), row.RowID(), row.LacksLate(), cursor).WithMissing(row.Missing())
 	s.rows++
 	mode, err := s.fn(row, size)
 	if err != nil {
@@ -939,7 +939,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		if err := s.tx.RecordReadKey(s.opts.RowSource, key); err != nil {
 			return err
 		}
-		values, id, err := s.t.DecodeRowWithID(key, value)
+		values, id, missing, err := s.t.DecodeRowWithMissing(key, value)
 		if err != nil {
 			return err
 		}
@@ -947,7 +947,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 			s.setLast(values, g)
 			return nil
 		}
-		return s.emit(g, codec.NewRow(values, bytes.Clone(key), id, false, nil), int(size))
+		return s.emit(g, codec.NewRow(values, bytes.Clone(key), id, false, nil).WithMissing(missing), int(size))
 	}
 	if s.pkDesc {
 		err = s.tx.LookupRangeReverse(lo, hi, visit)

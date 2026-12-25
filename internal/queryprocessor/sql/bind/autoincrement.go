@@ -58,11 +58,12 @@ type AutoColumn struct {
 }
 
 // insertAutoColumns returns the AUTO_INCREMENT columns of the table t of an
-// INSERT that writes the columns at the positions targets.
+// INSERT that writes the columns at the positions targets, excluding
+// StageDeleteOnly columns.
 func insertAutoColumns(t Table, targets []int) []AutoColumn {
 	var out []AutoColumn
 	for pos, col := range t.Def.Columns {
-		if col.AutoIncrement {
+		if col.AutoIncrement && col.Stage != catalog.StageDeleteOnly {
 			out = append(out, AutoColumn{Pos: pos, Written: slices.Contains(targets, pos)})
 		}
 	}
@@ -117,7 +118,7 @@ func (b dmlBinder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, 
 		return nil, err
 	}
 	pos, ok := t.Def.ColumnIndexByName(s.Column.Name)
-	if !ok {
+	if !ok || t.Def.Columns[pos].Stage != catalog.StagePublic {
 		return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(s.Column)))
 	}
 	col := t.Def.Columns[pos]

@@ -99,7 +99,6 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				{"START JOB ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", invalidRequest},
 				{"ALTER TABLE t ADD LINK p_link (p) TO parents ENFORCED", invalidRequest},
-				{"START JOB ALTER TABLE t ADD LINK p_link (p) TO parents ENFORCED", unimplemented},
 				{"ALTER TABLE t SET TTL NOW()", unimplemented},
 				{"ALTER TABLE t DROP TTL", unimplemented},
 			} {

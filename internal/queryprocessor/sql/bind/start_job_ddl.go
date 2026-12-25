@@ -81,28 +81,108 @@ type SetColumnTenantTypeJobOp struct {
 	NullChange catalog.TenantNullChange
 }
 
+// BackfillColumnJobOp binds START JOB ALTER TABLE <table> ADD COLUMN <column>
+// for a volatile DEFAULT, generated expression, or AUTO_INCREMENT column.
+type BackfillColumnJobOp struct {
+	Column catalog.Column
+}
+
+// AddLinkJobOp binds START JOB ALTER TABLE <table> ADD LINK <name> ...
+// ENFORCED.
+type AddLinkJobOp struct {
+	Link catalog.Link
+}
+
 func (AddIndexJobOp) ddlJobOp()            {}
 func (AddUniqueJobOp) ddlJobOp()           {}
 func (AddCheckJobOp) ddlJobOp()            {}
 func (SetNotNullJobOp) ddlJobOp()          {}
 func (SetColumnTenantTypeJobOp) ddlJobOp() {}
+func (BackfillColumnJobOp) ddlJobOp()      {}
+func (AddLinkJobOp) ddlJobOp()             {}
 func (RebuildIndexJobOp) ddlJobOp()        {}
 func (RebuildUniqueJobOp) ddlJobOp()       {}
 
 func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 	switch s.Action {
-	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint, syntax.AlterSetDataType:
+	case syntax.AlterAddColumn, syntax.AlterAddIndex, syntax.AlterRebuildIndex,
+		syntax.AlterRebuildConstraint, syntax.AlterSetDataType, syntax.AlterAddLink:
 		return true
 	case syntax.AlterAddConstraint:
 		return s.Constraint != nil && (s.Constraint.Kind == syntax.ConstraintUnique || s.Constraint.Kind == syntax.ConstraintCheck)
-	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
 		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterDropIndex, syntax.AlterDropConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
 		return false
 	}
 	return false
+}
+
+func bindStartJobAddColumn(b alterBinder, a *alteration, col catalog.Column) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD COLUMN"))
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op:          BackfillColumnJobOp{Column: col},
+	}, nil
+}
+
+func bindStartJobAddLink(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD LINK"))
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	if err := ddlBinder(b).addTableLink(a.def, s.Link, nil, a.full, map[uint64]int{}, a); err != nil {
+		return nil, err
+	}
+	def, err := alteredTable(a)
+	if err != nil {
+		return nil, err
+	}
+	added := def.Links[len(def.Links)-1]
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op:          AddLinkJobOp{Link: added},
+	}, nil
+}
+
+func checkPendingLinkDrop(t *catalog.Table, full, name string) error {
+	for _, p := range t.PendingDDL {
+		op, ok := p.(catalog.PendingAddLink)
+		if !ok {
+			continue
+		}
+		if slices.ContainsFunc(t.Links, func(l catalog.Link) bool { return l.ID == op.LinkID && l.Name == name }) {
+			return jobInProgressErr(op.Header.JobID, full, dberr.Sprintf("DROP LINK"))
+		}
+	}
+	return nil
 }
 
 func bindStartJobAddCheck(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {

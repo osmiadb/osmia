@@ -90,10 +90,21 @@ func defRelation(d schemaDef, schema, object string, reads *ColumnSet, everyTena
 	for i, c := range cs.Columns {
 		r.columns[i] = Column{Name: c.Name, Type: c.Type}
 		r.colIDs[i] = dberr.IdentOf(c)
+		if c.Stage != catalog.StagePublic {
+			if r.hidden == nil {
+				r.hidden = make([]bool, len(cs.Columns))
+			}
+			r.hidden[i] = true
+		}
 	}
 	if len(cs.Links) > 0 {
-		r.links = make(map[string]*catalog.Link, len(cs.Links))
 		for i := range cs.Links {
+			if cs.Links[i].Stage != catalog.StagePublic {
+				continue
+			}
+			if r.links == nil {
+				r.links = make(map[string]*catalog.Link, len(cs.Links))
+			}
 			r.links[cs.Links[i].Name] = &cs.Links[i]
 		}
 	}

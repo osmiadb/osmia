@@ -823,12 +823,18 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 			cols[c.Name] = struct{}{}
 		}
 		for _, c := range userCols {
+			if c.Stage != catalog.StagePublic {
+				continue
+			}
 			cols[c.Name] = struct{}{}
 		}
 	}
 	if len(list) > 0 {
 		links = make(map[string]*catalog.Link, len(list))
 		for i := range list {
+			if list[i].Stage != catalog.StagePublic {
+				continue
+			}
 			links[list[i].Name] = &list[i]
 		}
 	}
@@ -955,7 +961,7 @@ func (w *privilegeWalker) stepLink(cur *catalog.Table, prefix []dberr.Ident, seg
 		return nil, nil, false, nil
 	}
 	lnk, ok := cur.LinkByName(seg.Name)
-	if !ok {
+	if !ok || lnk.Stage != catalog.StagePublic {
 		return nil, nil, false, nil
 	}
 	return w.followLink(&lnk, prefix, seg)

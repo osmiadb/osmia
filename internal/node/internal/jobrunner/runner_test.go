@@ -906,9 +906,13 @@ func TestValidationJobSkipsPromoteAndHandlesViolations(t *testing.T) {
 		fail   reasons.Error
 	}{
 		{name: "check_ok", target: queryprocessor.ValidateCheckTarget{ConstraintID: 2}},
+		{name: "link_ok", target: queryprocessor.ValidateLinkTarget{LinkID: 4}},
+		{name: "backfill_col_ok", target: queryprocessor.BackfillColumnTarget{ColumnID: 5}},
 		{name: "not_null_violation", target: queryprocessor.ValidateNotNullTarget{ColumnID: 3}, fail: reasons.NotNullViolation},
 		{name: "check_violation", target: queryprocessor.ValidateCheckTarget{ConstraintID: 2}, fail: reasons.CheckViolation},
+		{name: "reference_violation", target: queryprocessor.ValidateLinkTarget{LinkID: 4}, fail: reasons.ReferenceViolation},
 		{name: "tenant_type_invalid_value", target: queryprocessor.ValidateColumnTenantTypeTarget{ColumnID: 3, TenantTypeID: 9}, fail: reasons.InvalidValue},
+		{name: "backfill_col_div_zero", target: queryprocessor.BackfillColumnTarget{ColumnID: 5}, fail: reasons.DivisionByZero},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHarness()

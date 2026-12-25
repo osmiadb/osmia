@@ -88,7 +88,7 @@ func TestColumnDefaultEvaluatesLargeComputedExpression(t *testing.T) {
 	col := tbl.Columns[1]
 	long := strings.Repeat("a", 2000)
 	col.Default = &catalog.Expression{SQL: "'" + long + "' || 'b'"}
-	got, err := ColumnDefault(tbl, col, time.Unix(1000, 0).UTC(), nil)
+	got, err := ColumnDefault(nil, tbl, col, time.Unix(1000, 0).UTC(), nil)
 	if err != nil {
 		t.Fatalf("ColumnDefault: %v", err)
 	}

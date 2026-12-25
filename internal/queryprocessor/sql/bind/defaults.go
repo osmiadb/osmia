@@ -1,8 +1,10 @@
 package bind
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
@@ -10,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The definition of a table keeps expressions: the DEFAULT of a column, the
@@ -272,11 +275,30 @@ func (b ddlBinder) generatedReading(d schemaDef, full string, col catalog.Column
 }
 
 // insertDefaults returns the DEFAULT of each column of the row w that a
-// write does not write: whose position is not in targets.
+// write does not write: whose position is not in targets and whose stage is
+// not StageDeleteOnly.
 func (b dmlBinder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
-		if col.Default == nil || slices.Contains(targets, pos) {
+		if col.Stage == catalog.StageDeleteOnly || col.Default == nil || slices.Contains(targets, pos) {
+			continue
+		}
+		x, err := keptExpr(w, col, col.Default, ddlBinder(b).columnDefault)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ColumnExpr{Pos: pos, Value: x.AsEval()})
+	}
+	return out, nil
+}
+
+// writeOnlyDefaults returns the DEFAULT of each StageWriteOnly column of w
+// that has a DEFAULT expression, so UPDATE and ON CONFLICT DO UPDATE populate
+// rows whose payload omits the column while preserving explicit NULL values.
+func (b dmlBinder) writeOnlyDefaults(w writeRow) ([]ColumnExpr, error) {
+	var out []ColumnExpr
+	for pos, col := range w.def.columns().Columns {
+		if col.Stage != catalog.StageWriteOnly || col.Default == nil {
 			continue
 		}
 		x, err := keptExpr(w, col, col.Default, ddlBinder(b).columnDefault)
@@ -289,13 +311,13 @@ func (b dmlBinder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, erro
 }
 
 // generatedColumns returns the expression of each generated column of the
-// row w, which a write of the row computes from the row. The statement
-// reads the columns that the expressions read, so they count in the reads
-// of w, as the columns that its CHECK conditions read do.
+// row w (excluding StageDeleteOnly columns), which a write of the row computes
+// from the row. The statement reads the columns that the expressions read, so
+// they count in the reads of w, as the columns that its CHECK conditions read do.
 func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
-		if col.Generated == nil {
+		if col.Stage == catalog.StageDeleteOnly || col.Generated == nil {
 			continue
 		}
 		x, err := keptExpr(w, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
@@ -307,6 +329,57 @@ func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 		out = append(out, ColumnExpr{Pos: pos, Value: x.AsEval()})
 	}
 	return out, nil
+}
+
+// CompileDefault parses and binds the DEFAULT expression of col in t (whose
+// qualified name is full), resolving nominal types through cat.
+func CompileDefault(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {
+	schema, object := catalog.SplitName(full)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
+	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Default, ddlBinder(b).columnDefault)
+	if err != nil {
+		return EvalExpr{}, err
+	}
+	return x.AsEval(), nil
+}
+
+// CompileGenerated parses and binds the generated expression of col in t
+// (whose qualified name is full), resolving nominal types through cat.
+func CompileGenerated(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {
+	schema, object := catalog.SplitName(full)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
+	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Generated, ddlBinder(b).generatedValue)
+	if err != nil {
+		return EvalExpr{}, err
+	}
+	return x.AsEval(), nil
+}
+
+// EvalDefault evaluates a compiled DEFAULT expression with unbounded work
+// accounting, preserving the exact reason and metadata of any evaluation error.
+func EvalDefault(tableIdent dberr.Ident, col catalog.Column, expr EvalExpr, now time.Time, ids IDs) (types.Value, error) {
+	val, err := expr.Eval(nil, &Env{Now: now.Truncate(time.Microsecond), IDs: ids, Work: unbounded{}})
+	if err != nil {
+		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
+			return types.Value{}, de.WithinMsg(dberr.Sprintf("the DEFAULT of the column %s of the table %s", dberr.IdentOf(col), tableIdent))
+		}
+		return types.Value{}, fmt.Errorf("evaluate the DEFAULT of column %q: %w", col.Name, err)
+	}
+	return val, nil
+}
+
+// EvalGenerated evaluates a compiled generated expression against row with
+// unbounded work accounting, preserving the exact reason and metadata of any
+// evaluation error.
+func EvalGenerated(tableIdent dberr.Ident, col catalog.Column, expr EvalExpr, row []types.Value, now time.Time, ids IDs) (types.Value, error) {
+	val, err := expr.Eval(row, &Env{Now: now.Truncate(time.Microsecond), IDs: ids, Work: unbounded{}})
+	if err != nil {
+		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
+			return types.Value{}, de.WithinMsg(dberr.Sprintf("the expression of the generated column %s of the table %s", dberr.IdentOf(col), tableIdent))
+		}
+		return types.Value{}, fmt.Errorf("evaluate generated column %q: %w", col.Name, err)
+	}
+	return val, nil
 }
 
 // keptExpr binds the text of the expression x that the definition of the

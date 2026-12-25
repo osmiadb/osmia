@@ -303,7 +303,7 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 	}{
 		{"nominal -> Nullable(base)", "ALTER TABLE child ALTER COLUMN parent_id SET DATA TYPE Nullable(INT64)", opt.Some(reasons.InvalidRequest)},
 		{"ADD LINK ENFORCED on existing table without START JOB", "ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", opt.Some(reasons.InvalidRequest)},
-		{"ADD LINK ENFORCED on existing table with START JOB", "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", opt.Some(reasons.Unimplemented)},
+		{"ADD LINK ENFORCED on existing table with START JOB", "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", opt.None[reasons.Error]()},
 		{"default ADD LINK on existing table", "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", opt.None[reasons.Error]()},
 		{"default ADD LINK with START JOB", "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent", opt.Some(reasons.InvalidRequest)},
 	} {

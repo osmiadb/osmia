@@ -685,13 +685,13 @@ func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		return scanEntries(tx, acct, t, r, cols, src, reverse, fn)
 	}
 	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {
-		values, rowID, err := t.DecodeRowWithID(key, value)
+		values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
 		if err != nil {
 			return false, err
 		}
 		size := len(key) + len(value)
 		acct.AddScanBytes(uint64(size))
-		return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
+		return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 	})
 }
 

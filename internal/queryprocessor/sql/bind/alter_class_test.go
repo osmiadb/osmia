@@ -85,7 +85,7 @@ func TestAlterTableChecksStartJobOfTheActionsOfAFixedClass(t *testing.T) {
 		{"START JOB ALTER TABLE t ADD INDEX (name)", reasons.Error{}},
 		{"START JOB ALTER TABLE t ADD COLUMN n Nullable(INT64)", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.InvalidRequest},
-		{"START JOB ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.Unimplemented},
+		{"START JOB ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.Error{}},
 		{"START JOB ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING)", reasons.InvalidRequest},
 	} {
 		_, err := bindAlter(t, c.sql, oneTable{t: tbl, reads: &uses}, cat, snapshot)

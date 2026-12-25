@@ -166,13 +166,9 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 				{"START JOB ALTER TABLE items ADD COLUMN note Nullable(STRING)", invalidRequest},
 				{"START JOB ALTER TABLE items DROP COLUMN qty", invalidRequest},
 				{"ALTER TABLE items ADD COLUMN twice INT64 AS (id * 2) STORED", invalidRequest},
-				{"START JOB ALTER TABLE items ADD COLUMN twice INT64 AS (id * 2) STORED", unbuilt},
 				{"ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT", invalidRequest},
-				{"START JOB ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT", unbuilt},
 				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", invalidRequest},
-				{"START JOB ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", unbuilt},
 				{"ALTER TABLE items ADD LINK tag_link (name) TO tags ENFORCED", invalidRequest},
-				{"START JOB ALTER TABLE items ADD LINK tag_link (name) TO tags ENFORCED", unbuilt},
 				{"START JOB ALTER TABLE items ADD LINK tag_link (name) TO tags", invalidRequest},
 				{"ALTER TABLE nowhere ADD COLUMN note Nullable(STRING)", notFoundOf("TABLE", "public.nowhere")},
 			} {

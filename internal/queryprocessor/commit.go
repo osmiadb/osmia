@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -449,7 +450,35 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	var newRaises []commitrequest.CounterRaise
 	b := rowwrite.Builder{
 		Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
-			return bind.ColumnDefault(def, c, tx.Time(), p.lead)
+			return bind.ColumnDefault(cat, def, c, tx.Time(), p.lead)
+		},
+		Generated: func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error) {
+			expr, gerr := bind.CompileGenerated(cat, def, name, c)
+			if gerr != nil {
+				return types.Value{}, gerr
+			}
+			return bind.EvalGenerated(nameIdent, c, expr, row, tx.Time(), p.lead)
+		},
+		AllocAuto: func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error) {
+			ct := codec.Table{TableRef: catalog.TableRef{Def: def, NameIdent: nameIdent}, Tenant: tx.Tenant()}
+			m, aerr := rowwrite.Counter(ct, c, row)
+			if aerr != nil {
+				return types.Value{}, aerr
+			}
+			limit := rowwrite.CounterLimit(c)
+			n, terr := p.txLeader(nil).TakeNumber(ctx, m, limit, 0, view.LSN())
+			if d, deleted := errors.AsType[commitrequest.CounterDeleted](terr); deleted {
+				return types.Value{}, conflictError{last: d.Deleted, reason: commitrequest.Conflict}
+			}
+			if terr != nil {
+				return types.Value{}, terr
+			}
+			if n == 0 {
+				return types.Value{}, rowwrite.CounterFull(ct, c)
+			}
+			newMarks = append(newMarks, m)
+			newRaises = append(newRaises, commitrequest.CounterRaise{Key: m.Key, Limit: limit, Floor: n})
+			return rowwrite.Number(c, n), nil
 		},
 		Check: func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
 			return bind.CheckRow(cat, def, name, nameIdent, ck, row)

@@ -576,7 +576,7 @@ func recordAlterTableTTLSelects(out *stmtOutput, uses catalog.Reader, t *catalog
 	}
 	resolve := func(name string) (ttlLinkTarget, bool, error) {
 		lnk, ok := t.LinkByName(name)
-		if !ok {
+		if !ok || lnk.Stage != catalog.StagePublic {
 			return nil, false, nil
 		}
 		tgt, err := resolveTTLLinkTarget(uses, &lnk)
@@ -618,7 +618,7 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 			tgt, found, err = firstLink(seg.Name)
 		case ttlTableTarget:
 			lnk, ok := c.def.LinkByName(seg.Name)
-			if !ok {
+			if !ok || lnk.Stage != catalog.StagePublic {
 				return nil, nil, false
 			}
 			tgt, err = resolveTTLLinkTarget(uses, &lnk)

@@ -619,6 +619,7 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor) (*Table, [
 				return fmt.Errorf("column %d not found on table %d", op.ColumnID, out.ID)
 			}
 			out.Columns[pos].Stage = StagePublic
+			out.Columns[pos].HasOriginDefault = false
 			return nil
 		},
 		RebuildKey: func(op PendingRebuildKey) error {

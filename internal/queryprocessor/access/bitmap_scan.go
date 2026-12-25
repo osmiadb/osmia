@@ -214,11 +214,11 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 			return false, err
 		}
 		acct.AddScanBytes(uint64(len(mapKey) + len(pkBytes) + size))
-		values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
+		values, rid, missing, err := t.DecodeRowWithMissing(rowKey, rowVal)
 		if err != nil {
 			return false, err
 		}
-		return fn(codec.NewRow(values, rowKey, rid, false, nil), size)
+		return fn(codec.NewRow(values, rowKey, rid, false, nil).WithMissing(missing), size)
 	}
 
 	// No local candidate bitmap (S had no local filter and all cross-links chose
@@ -301,7 +301,7 @@ func streamLazyLinkOrigin(
 				return err
 			}
 			acct.AddScanBytes(uint64(size))
-			values, rowID, err := t.DecodeRowWithID(key, value)
+			values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
 			if err != nil {
 				return err
 			}
@@ -316,7 +316,7 @@ func streamLazyLinkOrigin(
 					return nil
 				}
 			}
-			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
+			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 			if err != nil {
 				return err
 			}
@@ -516,11 +516,11 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 				return err
 			}
 			scannedBytes += int64(size)
-			values, rowID, err := t.DecodeRowWithID(key, value)
+			values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
 			if err != nil {
 				return err
 			}
-			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
+			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 			if err != nil {
 				return err
 			}
@@ -612,7 +612,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 					return err
 				}
 				scannedBytes += int64(size)
-				values, rowID, err := t.DecodeRowWithID(key, value)
+				values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
 				if err != nil {
 					return err
 				}
@@ -625,7 +625,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 						return nil
 					}
 				}
-				more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
+				more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 				if err != nil {
 					return err
 				}
@@ -662,7 +662,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 			return err
 		}
 		scannedBytes += int64(size)
-		values, rowID, err := t.DecodeRowWithID(key, value)
+		values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
 		if err != nil {
 			return err
 		}
@@ -675,7 +675,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 				return nil
 			}
 		}
-		more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
+		more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 		if err != nil {
 			return err
 		}

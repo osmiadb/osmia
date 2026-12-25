@@ -31,11 +31,12 @@ import (
 // the fields of the columns into a: SET DATA TYPE, DROP EXPRESSION, ADD FIELD,
 // RENAME FIELD, and DROP FIELD.
 
-// alteredColumn returns the position in the definition of a of the column
-// that the action of s names. A column that the object does not have fails
-// with OBJECT_NOT_FOUND.
-func alteredColumn(s *syntax.SchemaAlteration, a *alteration) (catalog.ColPos, error) {
-	return columnOf(a.def.columns(), s.Column, a.full)
+// alteredColumn returns the position in the definition of a of the StagePublic
+// column that the action of s names. On a table, a non-StagePublic column
+// owned by an active PendingDDL job fails with JOB_IN_PROGRESS; any other
+// missing or non-StagePublic column fails with OBJECT_NOT_FOUND.
+func alteredColumn(s *syntax.SchemaAlteration, a *alteration, what dberr.Msg) (catalog.ColPos, error) {
+	return alterColumnOf(a, s.Column, what)
 }
 
 // typeChange is a change of the type of a column that SET DATA TYPE makes.
@@ -120,7 +121,7 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 // and its place among the links that point to its target. A REF that stops
 // allowing NULL closes no cycle of such links (alter_same_tx.go).
 func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) (Statement, error) {
-	pos, err := alteredColumn(s, a)
+	pos, err := alteredColumn(s, a, dberr.Sprintf("SET DATA TYPE on column %s", dberr.IdentOf(s.Column)))
 	if err != nil {
 		return nil, err
 	}
@@ -251,9 +252,20 @@ func checkLinkedTarget(d schemaDef, col catalog.Column) error {
 // checkNotNullTableLinks checks that making colID non-Nullable on the
 // definition of a does not close a cycle of mandatory LINKs.
 func (b alterBinder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) error {
-	def, full, id := a.def.columns(), a.full, a.def.objectID()
-	for _, l := range def.Links {
-		if !slices.Contains(l.Columns, colID) || !isMandatoryLink(def, l) {
+	tbl, isTable := a.def.table()
+	if !isTable {
+		return nil
+	}
+	full, id := a.full, a.def.objectID()
+	for _, l := range tbl.Links {
+		if !slices.Contains(l.Columns, colID) {
+			continue
+		}
+		mand, err := isMandatoryLink(tbl, l)
+		if err != nil {
+			return err
+		}
+		if !mand {
 			continue
 		}
 		if l.TargetTable == id {
@@ -340,7 +352,7 @@ func dependent(cause error, objectType bindObjectType, name dberr.Ident, what db
 // stored values stay. A column that is not generated fails with
 // INVALID_REQUEST.
 func dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
-	pos, err := alteredColumn(s, a)
+	pos, err := alteredColumn(s, a, dberr.Sprintf("DROP EXPRESSION on column %s", dberr.IdentOf(s.Column)))
 	if err != nil {
 		return err
 	}
@@ -404,7 +416,7 @@ func (b alterBinder) dropField(s *syntax.SchemaAlteration, a *alteration) error 
 // bytes. RENAME FIELD also renames the field in each expression of the table
 // that reads it.
 func (b alterBinder) alterField(s *syntax.SchemaAlteration, a *alteration, apply func(col *catalog.Column, path []string, short string) error) error {
-	pos, err := alteredColumn(s, a)
+	pos, err := alteredColumn(s, a, dberr.Sprintf("%s on column %s", alterActionMsg(s.Action), dberr.IdentOf(s.Column)))
 	if err != nil {
 		return err
 	}

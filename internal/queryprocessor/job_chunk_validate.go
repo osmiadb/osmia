@@ -18,8 +18,8 @@ type preparedCheckValidation struct {
 	check bind.Check
 }
 
-func (p preparedCheckValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, values []types.Value, _ ids.RowID, _ keyspace.Tenant, _ []byte, _ dberr.Msg) (bool, int, error) {
-	return false, 0, bind.EvalCheck(ct.NameIdent, p.check, values)
+func (p preparedCheckValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+	return false, 0, bind.EvalCheck(ct.NameIdent, p.check, row.Values)
 }
 
 type preparedColumnValidation struct {
@@ -27,9 +27,9 @@ type preparedColumnValidation struct {
 	writeType types.Type
 }
 
-func (p preparedColumnValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, values []types.Value, _ ids.RowID, _ keyspace.Tenant, _ []byte, _ dberr.Msg) (bool, int, error) {
+func (p preparedColumnValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
 	col := ct.Def.Columns[p.colPos]
-	return false, 0, codec.CheckWriteValue(*ct, col, p.writeType, values[p.colPos])
+	return false, 0, codec.CheckWriteValue(*ct, col, p.writeType, row.Values[p.colPos])
 }
 
 func prepareCheckValidation(cat catalog.Reader, tbl *catalog.Table, tableName string, constraintID ids.ConstraintID) (preparedBackfill, error) {

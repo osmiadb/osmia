@@ -466,15 +466,10 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		_, err = c.alter(t, "ALTER TABLE old "+tc.action)
 		failsWith(t, tc.action+" on a table that exists", err, reasons.InvalidRequest, nil)
 		st, err := c.bind(t, "START JOB ALTER TABLE old "+tc.action)
-		switch tc.action {
-		case "ADD INDEX (k)", "ADD CONSTRAINT v UNIQUE (n, k)", "ADD UNIQUE (n)", "ADD CHECK (n < k)", "REBUILD INDEX (n)", "REBUILD CONSTRAINT u", "ALTER COLUMN n SET DATA TYPE INT64":
-			if err != nil {
-				t.Errorf("START JOB %s on a table that exists: %v, want nil", tc.action, err)
-			} else if _, ok := st.(*DDLJobPlan); !ok {
-				t.Errorf("START JOB %s bound to %T, want *DDLJobPlan", tc.action, st)
-			}
-		default:
-			failsWith(t, "START JOB "+tc.action+" on a table that exists", err, reasons.Unimplemented, nil)
+		if err != nil {
+			t.Errorf("START JOB %s on a table that exists: %v, want nil", tc.action, err)
+		} else if _, ok := st.(*DDLJobPlan); !ok {
+			t.Errorf("START JOB %s bound to %T, want *DDLJobPlan", tc.action, st)
 		}
 	}
 	for _, tc := range []struct {

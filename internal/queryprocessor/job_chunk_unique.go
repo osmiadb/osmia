@@ -5,37 +5,36 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 type preparedBackfill interface {
-	applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, values []types.Value, rowID ids.RowID, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg) (rewroteRow bool, writeBytes int, err error)
+	applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, row codec.Row, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg, env *bind.Env) (rewroteRow bool, writeBytes int, err error)
 }
 
 type preparedIndexBackfill struct {
 	spec codec.BitmapIndexSpec
 }
 
-func (p preparedIndexBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, values []types.Value, rowID ids.RowID, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg) (bool, int, error) {
+func (p preparedIndexBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, row codec.Row, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg, _ *bind.Env) (bool, int, error) {
 	return rowwrite.WriteBackfillIndexRow(tx, func(k []byte) ([]byte, bool, error) {
 		return tx.Get(nil, k)
-	}, ct, p.spec, rowKey, rawVal, values, rowID, kt, pkBytes, which)
+	}, ct, p.spec, rowKey, rawVal, row.Values, row.RowID(), kt, pkBytes, which)
 }
 
 type preparedUniqueBackfill struct {
 	unique catalog.Unique
 }
 
-func (p preparedUniqueBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, values []types.Value, _ ids.RowID, _ keyspace.Tenant, _ []byte, which dberr.Msg) (bool, int, error) {
+func (p preparedUniqueBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, which dberr.Msg, _ *bind.Env) (bool, int, error) {
 	wb, err := rowwrite.WriteBackfillUniqueRow(tx, func(k []byte) ([]byte, bool, error) {
 		return tx.Get(nil, k)
-	}, ct, p.unique, values, which)
+	}, ct, p.unique, row.Values, which)
 	return false, wb, err
 }
 
@@ -59,6 +58,10 @@ func prepareBackfillTarget(cat catalog.Reader, tbl *catalog.Table, tableName str
 		return prepareColumnValidation(tbl, t.ColumnID)
 	case ValidateColumnTenantTypeTarget:
 		return prepareColumnValidation(tbl, t.ColumnID)
+	case BackfillColumnTarget:
+		return prepareColumnBackfill(cat, tbl, tableName, t.ColumnID)
+	case ValidateLinkTarget:
+		return prepareLinkValidation(cat, tbl, t.LinkID)
 	default:
 		return nil, fmt.Errorf("unknown backfill target %T", target)
 	}

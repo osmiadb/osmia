@@ -45,9 +45,14 @@ import (
 // physically present non-PUBLIC (DELETE_ONLY or WRITE_ONLY) column field from
 // before(ch.Origin) at L1 is merged into the rebuilt row while preserving
 // user-written PUBLIC column values. A row that the transaction inserted has
-// the DEFAULT of such a column instead.
+// the DEFAULT of such a column instead. When a column that the definition of
+// the commit does not let a row lack is not in a row, Rows fails with
+// txn.ErrNewRule: the commit finalized the column, and only a run of the
+// transaction with the new definition writes the row.
 type Builder struct {
 	Default    func(def *catalog.Table, c catalog.Column) (types.Value, error)
+	Generated  func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
+	AllocAuto  func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
 	Check      func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error
 	AllocRowID func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error)
 	Catalog    catalog.Reader
@@ -223,31 +228,106 @@ func withStepIndex(err error, step opt.Val[int]) error {
 // update or move of a pre-existing row, any backfilled row ID and any
 // physically present non-PUBLIC column field from prevRaw at L1 is merged in.
 func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev *codec.Row, prevRaw []byte, hasHidden bool) (*codec.Row, error) {
+	var chPresent []catalog.ColumnID
+	if hasHidden {
+		var err error
+		if chPresent, err = codec.RowFieldIDs(t.Def.ID, ch.Value); err != nil {
+			return nil, err
+		}
+		if lacksFinalizedColumn(t.Def, old, chPresent) {
+			return nil, txn.ErrNewRule
+		}
+	}
 	values, rowID, err := t.DecodeRowWithID(ch.Key, ch.Value)
 	if err != nil {
 		return nil, err
 	}
-	if ch.Origin == nil {
-		if err := b.defaults(t.Def, old, values); err != nil {
-			return nil, err
-		}
-	} else if prev != nil {
-		if catalog.HasRowIDs(t.Def) && prev.RowID() != 0 && (rowID == 0 || t.Def.Shared) {
-			rowID = prev.RowID()
-		}
-		if hasHidden && len(prevRaw) > 0 {
-			present, err := codec.RowFieldIDs(t.Def.ID, prevRaw)
+	if ch.Origin != nil && prev != nil && catalog.HasRowIDs(t.Def) && prev.RowID() != 0 && (rowID == 0 || t.Def.Shared) {
+		rowID = prev.RowID()
+	}
+	var omit []catalog.ColumnID
+	if hasHidden {
+		var prevPresent []catalog.ColumnID
+		if ch.Origin != nil && prev != nil && len(prevRaw) > 0 {
+			prevPresent, err = codec.RowFieldIDs(t.Def.ID, prevRaw)
 			if err != nil {
 				return nil, err
 			}
-			for pos, col := range t.Def.Columns {
-				if wasHiddenInOld(old, col.ID) && slices.Contains(present, col.ID) {
-					values[pos] = prev.Values[pos]
+		}
+		// Populate regular/DEFAULT/AUTO_INCREMENT columns before GENERATED so
+		// any generated expression observes finalized row values.
+		for pos, c := range t.Def.Columns {
+			if c.Stage == catalog.StageDeleteOnly || !wasHiddenInOld(old, c.ID) || c.Generated != nil {
+				continue
+			}
+			if ch.Origin == nil {
+				if slices.Contains(chPresent, c.ID) {
+					continue
 				}
+				if c.AutoIncrement {
+					if b.AllocAuto == nil {
+						return nil, txn.ErrNewRule
+					}
+					v, aerr := b.AllocAuto(t.Def, t.NameIdent, c, values)
+					if aerr != nil {
+						return nil, aerr
+					}
+					values[pos] = v
+					continue
+				}
+				if b.Default == nil {
+					return nil, txn.ErrNewRule
+				}
+				v, derr := b.Default(t.Def, c)
+				if derr != nil {
+					return nil, derr
+				}
+				values[pos] = v
+				continue
+			}
+			if prev != nil && slices.Contains(prevPresent, c.ID) {
+				values[pos] = prev.Values[pos]
+				continue
+			}
+			if slices.Contains(chPresent, c.ID) {
+				continue
+			}
+			if c.Stage != catalog.StageWriteOnly {
+				continue
+			}
+			if c.AutoIncrement {
+				omit = append(omit, c.ID)
+				continue
+			}
+			if c.Default != nil {
+				if b.Default == nil {
+					return nil, txn.ErrNewRule
+				}
+				v, derr := b.Default(t.Def, c)
+				if derr != nil {
+					return nil, derr
+				}
+				values[pos] = v
 			}
 		}
+		for pos, c := range t.Def.Columns {
+			if c.Stage == catalog.StageDeleteOnly || !wasHiddenInOld(old, c.ID) || c.Generated == nil {
+				continue
+			}
+			if ch.Origin == nil && slices.Contains(chPresent, c.ID) {
+				continue
+			}
+			if b.Generated == nil {
+				return nil, txn.ErrNewRule
+			}
+			v, gerr := b.Generated(t.Def, t.Name, t.NameIdent, c, values)
+			if gerr != nil {
+				return nil, gerr
+			}
+			values[pos] = v
+		}
 	}
-	next, err := codec.Encode(*t, values)
+	next, err := codec.EncodeOmit(*t, values, omit)
 	if err != nil {
 		return nil, err
 	}
@@ -274,20 +354,16 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 	return &next, nil
 }
 
-// defaults sets in values, a row of def, the DEFAULT of each column of def
-// that old does not have.
-func (b Builder) defaults(def, old *catalog.Table, values []types.Value) error {
-	for pos, c := range def.Columns {
-		if _, had := old.ColumnIndex(c.ID); had {
-			continue
-		}
-		v, err := b.Default(def, c)
-		if err != nil {
-			return err
-		}
-		values[pos] = v
-	}
-	return nil
+// lacksFinalizedColumn reports whether a row value with the fields present,
+// which the definition old encoded, has no field of a column that def reads
+// from every value: a column that old does not show, and that is PUBLIC in def
+// without a value for the rows that lack its field. The value does not decode
+// with def.
+func lacksFinalizedColumn(def, old *catalog.Table, present []catalog.ColumnID) bool {
+	return slices.ContainsFunc(def.Columns, func(c catalog.Column) bool {
+		return c.Stage == catalog.StagePublic && !c.HasOriginDefault &&
+			wasHiddenInOld(old, c.ID) && !slices.Contains(present, c.ID)
+	})
 }
 
 func activeStage(s catalog.SchemaStage) bool {

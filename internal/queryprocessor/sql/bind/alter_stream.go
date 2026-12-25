@@ -231,7 +231,7 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 		case s.Alter.ColumnDef.TTL != nil:
 			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
 		}
-		err = b.addColumn(s.Alter, a)
+		_, err = b.addColumn(s.Alter, a)
 	case syntax.AlterDropColumn:
 		err = b.dropColumn(s.Alter, a)
 	case syntax.AlterRenameTable:

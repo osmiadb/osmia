@@ -64,6 +64,9 @@ func New(def *catalog.Table) *Projection {
 	}
 	var cols []col
 	for pos, c := range def.Columns {
+		if c.Stage != catalog.StagePublic {
+			continue
+		}
 		t := c.Type.ValueType()
 		k, ok := kindOf(t.Kind())
 		if !ok {

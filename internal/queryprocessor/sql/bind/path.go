@@ -364,11 +364,11 @@ func (b pathBinder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, e
 // target table (returning an *Expr) or a further LINK on the target table
 // (returning the next *linkHandle).
 func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
-	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok {
+	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok && h.targetDef.Columns[pos].Stage == catalog.StagePublic {
 		x, err := b.linkColumn(h, pos, name.At, depth, sc)
 		return x, nil, err
 	}
-	if nextLnk, ok := h.targetDef.LinkByName(name.Name); ok {
+	if nextLnk, ok := h.targetDef.LinkByName(name.Name); ok && nextLnk.Stage == catalog.StagePublic {
 		nextH, err := b.stepLink(h, &nextLnk, name.At, depth, sc)
 		return nil, nextH, err
 	}

@@ -909,6 +909,104 @@ func TestSurvivingSelectPrivilegesTenantField(t *testing.T) {
 	}
 }
 
+func TestSurvivingSelectPrivilegesIgnoresNonPublicLinksAndColumns(t *testing.T) {
+	cat := newTestCat(t)
+	i64 := types.Of(types.Int64)
+	pub, err := types.ParseName("schema", catalog.PublicName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := catalog.NewTable(99)
+	_, _ = secret.AddColumn("id", i64)
+	_ = secret.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	secretName, err := types.ParseName("table", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.descs[secret.ID] = secret
+	cat.names[catName{ns: catalog.PublicID, name: "secret"}] = catalog.NameTarget{Kind: catalog.KindTable, ID: secret.ID}
+
+	local := cat.descs[10].(*catalog.Table).Clone()
+	woName, err := types.ParseName("link", "wo_link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	woLink := catalog.NewLink(woName, []catalog.ColumnID{1}, secret.ID, pub, secretName, true, 0)
+	woLink.Stage = catalog.StageWriteOnly
+	if _, err := local.AddLink(woLink); err != nil {
+		t.Fatal(err)
+	}
+	cat.descs[10] = local
+
+	// A hidden column of an inner relation has the name of the outer link sh.
+	grand := cat.descs[12].(*catalog.Table).Clone()
+	if _, err := grand.AddColumn("sh", i64); err != nil {
+		t.Fatal(err)
+	}
+	grand.Columns[len(grand.Columns)-1].Stage = catalog.StageWriteOnly
+	cat.descs[12] = grand
+
+	shared := cat.descs[11].(*catalog.Table).Clone()
+	stepWOName, err := types.ParseName("link", "step_wo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepWOLink := catalog.NewLink(stepWOName, []catalog.ColumnID{1}, secret.ID, pub, secretName, true, 0)
+	stepWOLink.Stage = catalog.StageWriteOnly
+	if _, err := shared.AddLink(stepWOLink); err != nil {
+		t.Fatal(err)
+	}
+	cat.descs[11] = shared
+
+	onName := func(n string) types.ValidName {
+		t.Helper()
+		v, err := types.ParseName("object", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			// Traversing a StageWriteOnly link directly (wo_link) or via
+			// stepLink (sh.step_wo) must not emit secret.
+			name: "non-public links",
+			sql:  "SELECT wo_link.id, sh.step_wo.id, sh.g.id FROM local",
+			want: []string{"grand", "local", "shared"},
+		},
+		{
+			name: "non-public inner column does not shadow outer link",
+			sql:  "SELECT 1 FROM local AS l WHERE EXISTS (SELECT 1 FROM grand WHERE sh.label = 'a')",
+			want: []string{"grand", "local", "shared"},
+		},
+	} {
+		parsed, perr := syntax.Parse(tc.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		reqs, err := SurvivingSelectPrivileges(parsed.Statement.(*syntax.Query), cat, tenant.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]string, len(reqs))
+		for i, r := range reqs {
+			got[i] = targetSortKey(r.Target)
+		}
+		slices.Sort(got)
+		want := make([]string, len(tc.want))
+		for i, n := range tc.want {
+			want[i] = targetSortKey(authz.TableTarget(pub, onName(n)))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: SurvivingSelectPrivileges = %v, want %v", tc.name, got, want)
+		}
+	}
+}
+
 func targetSortKey(t authz.PrivilegeTarget) string {
 	return t.Match(authz.PrivilegeTargetCases[string]{
 		Instance:   func() string { return "0:" },

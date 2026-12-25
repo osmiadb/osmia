@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -111,7 +112,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if !active {
 		return ChunkFenceChanged{}, nil
 	}
-	allowed, err := c.CheckDDLJobPrivilege(ctx, spec, owner)
+	allowed, err := c.CheckDDLJobPrivilege(ctx, task.JobID, spec, owner)
 	if err != nil {
 		return classifyChunkError(err, maxRows)
 	}
@@ -218,6 +219,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 
 	ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
+	env := &bind.Env{Now: tx.Time(), IDs: p.lead}
 	var (
 		chunkRows      int
 		readBytes      int
@@ -243,16 +245,16 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 			if !exists {
 				return nil
 			}
-			values, rowID, derr := ct.DecodeRowWithID(key, curVal)
+			values, rowID, missing, derr := ct.DecodeRowWithMissing(key, curVal)
 			if derr != nil {
 				return derr
 			}
-			row := codec.NewRow(values, key, rowID, false, nil)
+			row := codec.NewRow(values, key, rowID, false, nil).WithMissing(missing)
 			kt, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &row)
 			if kerr != nil {
 				return kerr
 			}
-			rewroteRow, wb, werr := backfill.applyRow(tx, &ct, key, curVal, values, rowID, kt, pkBytes, dberr.Sprintf("row of table %d", tbl.ID))
+			rewroteRow, wb, werr := backfill.applyRow(tx, &ct, key, curVal, row, kt, pkBytes, dberr.Sprintf("row of table %d", tbl.ID), env)
 			if werr != nil {
 				return werr
 			}
@@ -395,7 +397,7 @@ var chunkErrClasses = reasons.NewTable(reasons.Cases[chunkErrClass]{
 	IdempotencyKeyReused:  chunkErrUnknown,
 	CheckViolation:        chunkErrPermanent,
 	NotNullViolation:      chunkErrPermanent,
-	ReferenceViolation:    chunkErrUnknown,
+	ReferenceViolation:    chunkErrPermanent,
 	DependentsExist:       chunkErrUnknown,
 	JobInProgress:         chunkErrUnknown,
 	InvalidState:          chunkErrUnknown,

@@ -1,6 +1,8 @@
 package codec
 
 import (
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -47,6 +49,8 @@ type preparedWrite struct {
 	// types holds the effective write type of each column of def, or nothing
 	// when no pending change alters a write type.
 	types []types.Type
+	// hasDeleteOnly is true when def has any StageDeleteOnly column.
+	hasDeleteOnly bool
 }
 
 // EveryTenant reports whether the statement reads the rows of every tenant
@@ -67,6 +71,9 @@ type Row struct {
 	key, value []byte
 	rowID      ids.RowID
 	lacksLate  bool
+	// missing holds the sorted column IDs omitted from the decoded row
+	// payload (distinct from explicit NULL fields).
+	missing []catalog.ColumnID
 }
 
 // NewRow builds a Row holding values and the scan metadata supplied by a
@@ -97,6 +104,26 @@ func (r Row) RowID() ids.RowID { return r.rowID }
 func (r Row) WithRowID(rowID ids.RowID) Row {
 	r.rowID = rowID
 	return r
+}
+
+// WithMissing returns a copy of r carrying sorted missing column IDs.
+func (r Row) WithMissing(missing []catalog.ColumnID) Row {
+	r.missing = missing
+	return r
+}
+
+// Missing returns the sorted column IDs omitted from r's payload. The caller
+// does not change the slice.
+func (r Row) Missing() []catalog.ColumnID { return r.missing }
+
+// IsMissing reports whether the row payload omitted column id (as distinct
+// from storing an explicit NULL field).
+func (r Row) IsMissing(id catalog.ColumnID) bool {
+	if len(r.missing) == 0 {
+		return false
+	}
+	_, ok := slices.BinarySearch(r.missing, id)
+	return ok
 }
 
 // LacksLate reports whether a columnar scan left out the value of a late

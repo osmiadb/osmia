@@ -774,3 +774,115 @@ func TestFileStoreFailedListOfBasesSettlesNothing(t *testing.T) {
 		t.Fatal("a loss of power removed a manifest that Get showed")
 	}
 }
+
+// closeFailFS wraps opened files matching a predicate so Close fails with
+// failClose.
+type closeFailFS struct {
+	vfs.FS
+	failClose func(name string) func() error
+}
+
+func (f closeFailFS) OpenRoot(dir string) (vfs.Root, error) {
+	r, err := f.FS.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	return closeFailRoot{Root: r, failClose: f.failClose}, nil
+}
+
+type closeFailRoot struct {
+	vfs.Root
+	failClose func(name string) func() error
+}
+
+func (r closeFailRoot) Open(name string) (vfs.File, error) {
+	f, err := r.Root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if fail := r.failClose(name); fail != nil {
+		return closeFailFile{File: f, fail: fail}, nil
+	}
+	return f, nil
+}
+
+type closeFailFile struct {
+	vfs.File
+	fail func() error
+}
+
+func (f closeFailFile) Close() error {
+	return errors.Join(f.File.Close(), f.fail())
+}
+
+// When settling the directory of an opened object fails and closing the file
+// fails with fs.ErrNotExist or fs.ErrExist, Get and GetRange return a
+// StoreError that matches neither ErrNotFound nor ErrAlreadyExists.
+func TestFileStoreCloseErrorAfterFailedSettleIsNeverAnAnswer(t *testing.T) {
+	const dir = "/backup/shards/meta/objects"
+	blob := testBlobKey(t, "meta", "blob")
+	reads := []struct {
+		name string
+		fn   func(objstore.Store, backupfmt.ObjectKey) error
+	}{
+		{"Get", func(st objstore.Store, key backupfmt.ObjectKey) error {
+			_, err := st.Get(t.Context(), key)
+			return err
+		}},
+		{"GetRange", func(st objstore.Store, key backupfmt.ObjectKey) error {
+			_, err := st.GetRange(t.Context(), key, 0, 0)
+			return err
+		}},
+	}
+	closeErrs := []struct {
+		name string
+		err  error
+	}{
+		{"ENOENT", fs.ErrNotExist},
+		{"EEXIST", fs.ErrExist},
+	}
+	for _, read := range reads {
+		for _, ce := range closeErrs {
+			t.Run(read.name+"/"+ce.name, func(t *testing.T) {
+				rec := newBackupDisk(t)
+				if err := openFileStore(t, rec).Put(t.Context(), blob, []byte("data")); err != nil {
+					t.Fatal(err)
+				}
+				syncHit, closeHit := false, false
+				faultFS := vfs.NewFault(rec, func(class vfs.Class, p string) error {
+					if class == vfs.ClassSync && p == dir {
+						syncHit = true
+						return syscall.EIO
+					}
+					return nil
+				})
+				st := openFileStore(t, closeFailFS{
+					FS: faultFS,
+					failClose: func(name string) func() error {
+						if name != blob.String() {
+							return nil
+						}
+						return func() error {
+							closeHit = true
+							return ce.err
+						}
+					},
+				})
+				err := read.fn(st, blob)
+				if !syncHit {
+					t.Fatalf("the sync fault on %s did not fire", dir)
+				}
+				if !closeHit {
+					t.Fatalf("the close fault on %s did not fire", blob)
+				}
+				if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
+					errors.Is(err, objstore.ErrNotFound) ||
+					errors.Is(err, objstore.ErrAlreadyExists) ||
+					errors.Is(err, context.Canceled) ||
+					errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("got %v, want a *StoreError for I/O failure", err)
+				}
+			})
+		}
+	}
+}

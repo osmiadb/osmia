@@ -39,6 +39,7 @@ type savedServerScenario struct {
 	Consumes        []history.ConsumeRecord `json:"consumes"`
 	ConsumeMarks    []savedConsumeMark      `json:"consume_marks"`
 	SpaceWindows    []savedDiskSpaceWindow  `json:"space_windows,omitempty"`
+	DrainProbes     []savedDrainProbe       `json:"drain_probes,omitempty"`
 	Tenants         []string                `json:"tenants"`
 	RecordingSHA256 string                  `json:"recording_sha256"`
 }
@@ -58,6 +59,11 @@ type savedDiskSpaceWindow struct {
 type savedConsumeMark struct {
 	Invoke int `json:"invoke"`
 	Done   int `json:"done"`
+}
+
+type savedDrainProbe struct {
+	Op  int    `json:"op"`
+	Tag string `json:"tag"`
 }
 
 type crashPartReport struct {
@@ -255,6 +261,10 @@ func saveServerScenario(dir string, seed Seed, sc *serverScenario, recordingSHA2
 			ClearAckBoundary: bm.ClearAck,
 		}
 	}
+	probes := make([]savedDrainProbe, len(sc.drainProbes))
+	for i, p := range sc.drainProbes {
+		probes[i] = savedDrainProbe{Op: p.opID, Tag: p.selfTag}
+	}
 	doc := savedServerScenario{
 		Seed:            seed.String(),
 		Events:          sc.rec.history(),
@@ -262,6 +272,7 @@ func saveServerScenario(dir string, seed Seed, sc *serverScenario, recordingSHA2
 		Consumes:        sc.rec.consumeHistory(),
 		ConsumeMarks:    cMarks,
 		SpaceWindows:    savedSpace,
+		DrainProbes:     probes,
 		Tenants:         slices.Clone(sc.tenants),
 		RecordingSHA256: recordingSHA256,
 	}
@@ -326,6 +337,10 @@ func loadServerScenario(ctx context.Context, dir string) (*serverScenario, Seed,
 	for i, m := range doc.ConsumeMarks {
 		cMarks[i] = consumeMark{invoke: m.Invoke, done: m.Done}
 	}
+	probes := make([]drainedProbeRef, len(doc.DrainProbes))
+	for i, p := range doc.DrainProbes {
+		probes[i] = drainedProbeRef{opID: p.Op, selfTag: p.Tag}
+	}
 	spaceWindows := make([]recordedSpaceWindow, len(doc.SpaceWindows))
 	for i, sw := range doc.SpaceWindows {
 		spaceWindows[i] = recordedSpaceWindow{
@@ -354,6 +369,7 @@ func loadServerScenario(ctx context.Context, dir string) (*serverScenario, Seed,
 		},
 		consumeMarks: cMarks,
 		tenants:      doc.Tenants,
+		drainProbes:  probes,
 	}
 	sha, err := populateServerScenario(ctx, sc, dir, doc.RecordingSHA256)
 	if err != nil {

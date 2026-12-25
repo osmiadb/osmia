@@ -1,8 +1,10 @@
 package check_test
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 )
@@ -34,5 +36,26 @@ func TestM33OracleSceneNamesAreUniqueDisjointAndCopied(t *testing.T) {
 		if got := src.fn()[0]; got != orig {
 			t.Fatalf("%s.SceneNames() returned shared slice: got %q, want %q", src.name, got, orig)
 		}
+	}
+
+	m33 := check.M33SceneNames()
+	if len(m33) != 9 {
+		t.Fatalf("check.M33SceneNames() len = %d, want 9: %v", len(m33), m33)
+	}
+	m33Seen := map[string]bool{}
+	all := slices.Concat(completedcheck.SceneNames(), statscheck.SceneNames())
+	for _, n := range m33 {
+		if m33Seen[n] {
+			t.Fatalf("check.M33SceneNames() duplicates %q", n)
+		}
+		m33Seen[n] = true
+		if !slices.Contains(all, n) {
+			t.Fatalf("check.M33SceneNames() contains %q missing from completedcheck/statscheck", n)
+		}
+	}
+	orig := m33[0]
+	m33[0] = "mutated"
+	if got := check.M33SceneNames()[0]; got != orig {
+		t.Fatalf("check.M33SceneNames() returned shared slice: got %q, want %q", got, orig)
 	}
 }

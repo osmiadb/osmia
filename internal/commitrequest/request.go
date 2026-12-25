@@ -157,10 +157,15 @@ type CatalogChange struct {
 }
 
 // NoWrite reports whether the outcome of r is no write: r has no mutation,
-// no mark, no bitmap edit, and no operation on a Stream. Such
-// a request gets the conflict check only, and makes no entry. The outcome of
-// a transaction that failed is no write, so that the failure is returned
-// only when what the transaction read is still current.
+// no mark, no bitmap edit, and no operation on a Stream. Such a request gets
+// the conflict check only, and makes no entry. There are two exceptions, each
+// of which makes an entry: a request whose fence writes, and a request whose
+// CatalogChange has a Target. The entry of the latter carries the Target as
+// its catalog version with no mutation, so that the catalog version advances
+// when a change of the catalog leaves every value as it was. A CatalogChange
+// without a Target makes no entry. The outcome of a transaction that failed
+// is no write, so that the failure is returned only when what the transaction
+// read is still current.
 func (r Request) NoWrite() bool {
 	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.BitmapEdits) == 0 &&
 		len(r.StreamOps) == 0

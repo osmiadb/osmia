@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -118,10 +119,14 @@ type scriptServer struct {
 	worker int
 	// kill ends the server process with SIGKILL. jumped counts a jump of
 	// the clock of the server that the drive made, as a clock fault of the
-	// run, and scenes holds the scenes that the drive counts.
-	kill   func() error
-	jumped func()
-	scenes check.Scenes
+	// run, and scenes holds the scenes that the drive counts. lightOps runs
+	// light stats/completed-event traffic, and probe runs the post-drain
+	// system.queries leak probe against the live server before a kill.
+	kill     func() error
+	jumped   func()
+	scenes   check.Scenes
+	lightOps func(context.Context) error
+	probe    func(context.Context) error
 	// violate notes a violation that the drive found, as the checks of the
 	// run do.
 	violate func(history.Violation)
@@ -318,14 +323,16 @@ type serverLives struct {
 	// scenes holds the scenes counted directly by harness drives and CLI
 	// helpers; lifeScenes holds monotonic per-life child scene snapshots so
 	// counts survive SIGKILL without double-counting on clean exit.
-	scenes     check.Scenes
-	lifeScenes lifeSceneSnapshots
+	scenes      check.Scenes
+	lifeScenes  lifeSceneSnapshots
+	drainProbes []drainedProbeRef
 	// cliViolations holds violations reported by osmia sql pagination runs.
 	cliViolations []history.Violation
 	// logLines holds every log line written by every server life for EL-1 checks.
 	logLines []check.LogLine
 	// killed says that a kill ended the life before.
-	killed bool
+	killed     bool
+	lifeKilled atomic.Bool
 	// liveChanged holds an in-life file bit-flip applied after server_started.
 	liveChanged *engineChange
 	// driveJumps is the number of the jumps of the clock that the drive of
@@ -395,6 +402,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		loadErr    error
 		terminated bool
 	)
+	l.lifeKilled.Store(false)
 	if !life.clockAt.IsZero() && p.addr != "" {
 		// The server served with its clock stopped at clockAt: a jump of
 		// its clock.
@@ -424,13 +432,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			}
 		}
 		if l.run.restart != nil {
-			srv := scriptServer{
-				dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
-				kill:    func() error { return l.killProcess(i, p) },
-				jumped:  func() { l.driveJumps++ },
-				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
-			}
-			loadErr = l.run.restart(ctx, srv, i)
+			loadErr = l.run.restart(ctx, l.newScriptServer(i, p), i)
 		}
 		reads := l.reads(i)
 		if loadErr == nil && life.cpartFlip != nil {
@@ -498,6 +500,9 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 				}
 			}
 		}
+		if loadErr == nil {
+			loadErr = l.maybeRunM33LightOps(ctx, i, p, life)
+		}
 	default:
 		// The server served, and the fault of the life has not stopped it.
 		// A start reads no data file of the storage engine when the key that
@@ -510,6 +515,9 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		if !p.waitExit(stopWait) {
 			loadErr = err
 		}
+	}
+	if loadErr == nil {
+		loadErr = l.maybeRunPostDrainProbe(ctx, i, p, life)
 	}
 	endSig := syscall.SIGTERM
 	if cliAdvance && p.control != nil {
@@ -697,12 +705,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 			return 0, err
 		}
 		if l.run.drive != nil && !l.exited(p) {
-			srv := scriptServer{
-				dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
-				kill: func() error { return l.killProcess(lifeIdx, p) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
-				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
-			}
-			if err := l.run.drive(ctx, srv); err != nil {
+			if err := l.run.drive(ctx, l.newScriptServer(lifeIdx, p)); err != nil {
 				return 0, err
 			}
 		}
@@ -747,6 +750,9 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 		}
 	}
 	if !fault {
+		if err := l.maybeRunM33LightOps(ctx, lifeIdx, p, life); err != nil {
+			return l.driveJumps, err
+		}
 		return l.driveJumps, nil
 	}
 	return l.driveJumps, l.fill(ctx, p, life, injected)

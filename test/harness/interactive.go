@@ -49,6 +49,7 @@ type txRunSpec struct {
 	tenant            string
 	fenceToken        string
 	minCatalogVersion string
+	stepCausal        []history.CausalSettlement
 	body              txRunBody
 }
 
@@ -611,8 +612,14 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
 func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txRunSpec, rec *recorder, between func() error) (history.EndRequestEvent, error) {
+	causalAttached := len(p.stepCausal) == 0
 	run, err := c.transact(ctx, p, func(s history.Step) error {
-		if err := rec.step(op, w, s); err != nil {
+		var causal []history.CausalSettlement
+		if !causalAttached {
+			causal = slices.Clone(p.stepCausal)
+			causalAttached = true
+		}
+		if err := rec.stepWithCausal(op, w, s, causal); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
 		}
 		return nil

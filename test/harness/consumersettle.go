@@ -216,7 +216,15 @@ func (cw *consumerWorker) settlePipelinedOp(msg *osmiav1.DeliveredMessage, actio
 // sendSettleOp sends op, which settles the delivery msg with the action
 // action, and counts its ACK or its TERM when it commits.
 func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.DeliveredMessage, action string, op workload.TxOp) error {
-	o, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
+	var causal []history.CausalSettlement
+	if evID := msg.GetEventId(); evID != "" {
+		causal = []history.CausalSettlement{{
+			EventID: evID,
+			Action:  action,
+			Target:  cw.consumer,
+		}}
+	}
+	o, _, _, err := cw.client.sendOpCausal(ctx, cw.life, cw.w, op, "", cw.rec, causal)
 	if err != nil {
 		return err
 	}

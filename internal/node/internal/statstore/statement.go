@@ -227,7 +227,8 @@ func (t *leaderTerm) unsavedBytesLocked() int64 {
 
 type shardState struct {
 	shardCore[leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]
-	tenant *tenantShardState
+	maxPairs int
+	tenant   *tenantShardState
 }
 
 func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *shardState {
@@ -248,7 +249,8 @@ func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.Tr
 			},
 			baseOf: func(t *leaderTerm) *termBase { return &t.termBase },
 		},
-		tenant: ts,
+		maxPairs: maxPairsPerPeriod(),
+		tenant:   ts,
 	}
 }
 
@@ -336,7 +338,7 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 			pp := t.periodPairsOf(period)
 			pk := pairKeyOf(sh)
 			if _, known := pp.known[pk]; !known {
-				if len(pp.known) >= MaxPairsPerPeriod {
+				if len(pp.known) >= s.maxPairs {
 					bk = otherKeyOf(bk)
 					val.Statement = opt.None[string]()
 					val.StatementTruncated = false
@@ -426,7 +428,7 @@ func (s *shardState) metricsSnapshot() (metrics.StatementStats, bool) {
 	}
 	var pairs uint64
 	if pp := t.pairs[curPeriod]; pp != nil {
-		pairs = min(uint64(len(pp.known)), MaxPairsPerPeriod)
+		pairs = min(uint64(len(pp.known)), uint64(s.maxPairs))
 	}
 	total := t.persistedBytes + t.unsavedBytesLocked()
 	return metrics.StatementStats{

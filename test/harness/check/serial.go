@@ -583,7 +583,7 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 	stmts := c.probes.Statements()
 	for i, op := range c.ops {
 		ex, isExec := op.Request.ExecuteTx()
-		if op.Request.Method() == history.MethodQuery || (isExec && ex.DryRun) || c.idem.Index().Marker[i] != 0 || op.Outcome != history.OK || checkcore.OnlyStreamReads(stmts[i]) {
+		if op.Request.Method() == history.MethodQuery || op.Request.Method() == history.MethodControl || (isExec && ex.DryRun) || c.idem.Index().Marker[i] != 0 || op.Outcome != history.OK || checkcore.OnlyStreamReads(stmts[i]) {
 			continue
 		}
 		obs, err := c.probes.Observations(c.ops, i)

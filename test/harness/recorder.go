@@ -127,8 +127,14 @@ func (r *recorder) request(worker int, req history.Request) (int, error) {
 // step records the statement s that the Transaction op of worker sends next.
 // The worker records it before it sends it.
 func (r *recorder) step(op, worker int, s history.Step) error {
+	return r.stepWithCausal(op, worker, s, nil)
+}
+
+// stepWithCausal records the statement s along with optional pre-send causal
+// settlements that the Transaction op of worker sends next.
+func (r *recorder) stepWithCausal(op, worker int, s history.Step, causal []history.CausalSettlement) error {
 	r.mu.Lock()
-	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s}})
+	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s, CausalSettlements: causal}})
 	sinkErr := r.sinkErr
 	r.mu.Unlock()
 	if killFn != nil {

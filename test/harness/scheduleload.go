@@ -169,7 +169,7 @@ func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []str
 	rng := s.Rand(streamScheduleDrive)
 	start := clock.Real{}.Now().Truncate(time.Minute).Add(10 * time.Second)
 	stopped := start.Add(scheduleMaxAdvance + scheduleStopGap + time.Duration(rng.Int64N(int64(scheduleStopGap))))
-	d := &scheduleDrive{kind: kind, fill: fill, steps: steps, now: start, start: start, rng: rng, paused: map[string]bool{}}
+	d := &scheduleDrive{kind: kind, fill: fill, steps: steps, m33Suite: kind == scheduleDiskFull && len(defects) == 0, now: start, start: start, rng: rng, paused: map[string]bool{}}
 	return serverRun{
 		seed: s, defects: defects,
 		lives: []serverLife{{load: true, small: !fill, clockAt: start, control: kind == scheduleDiskFull}, {small: true, clockAt: stopped}},
@@ -230,13 +230,14 @@ type scheduleStat struct {
 
 // scheduleDrive is the drive of a run of the Schedules.
 type scheduleDrive struct {
-	kind   scheduleFault
-	fill   bool
-	steps  int
-	rng    *rand.Rand
-	p      *workload.Planner
-	s      scriptServer
-	client *serverClient
+	kind     scheduleFault
+	fill     bool
+	steps    int
+	m33Suite bool
+	rng      *rand.Rand
+	p        *workload.Planner
+	s        scriptServer
+	client   *serverClient
 	// now is the time of the clock of the server, and start its time at
 	// the start of the life.
 	now, start time.Time
@@ -700,7 +701,13 @@ func (d *scheduleDrive) diskFullWait(ctx context.Context) error {
 	stAfter, hasAfter := after[schedRun]
 	recovered := hasAfter && stAfter.blocked == scheduleNotBlocked && stAfter.hasNext && stAfter.next.After(d.now) && stAfter.skipped == 2 && !stAfter.last.IsZero()
 	if enteredDiskFull && recovered {
-		return d.drain(ctx, schedRun)
+		if err := d.drain(ctx, schedRun); err != nil {
+			return err
+		}
+		if d.m33Suite {
+			return runM33SceneSuite(ctx, d)
+		}
+		return nil
 	}
 	if !enteredDiskFull {
 		// OP-2 violation was already recorded above; return nil so post-run

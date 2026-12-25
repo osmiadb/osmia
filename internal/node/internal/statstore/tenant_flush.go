@@ -237,7 +237,7 @@ func (s *tenantShardState) planFlushChunk(tid termID, fid flushID, view View, ba
 				persistedSnap[targetKey.period] = pset
 			}
 			if _, ok := pset[targetKey.tenant]; !ok {
-				if len(pset) >= MaxTenantsPerPeriod {
+				if len(pset) >= s.maxTenants {
 					targetKey = tenantDeltaKey{tenant: keyspace.NoTenant(), isOther: true, period: targetKey.period}
 					targetRaw, err = keyspace.EncodeTenantStatsRowKey(targetKey.toRow())
 					if err != nil {

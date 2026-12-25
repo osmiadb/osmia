@@ -421,6 +421,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			check.BackupCompletionSceneNames(),
 			check.QuiesceSceneNames(),
 			authcheck.JWTSceneNames,
+			check.M33SceneNames(),
 		)
 		return rep
 	}
@@ -488,6 +489,13 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			r.Scenes[sc] = 0
 			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
 				t.Errorf("completion outcome zero JWT scene %s: probs=%v", sc, probs)
+			}
+		}
+		for _, sc := range check.M33SceneNames() {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("completion outcome zero M33 scene %s: probs=%v", sc, probs)
 			}
 		}
 	}

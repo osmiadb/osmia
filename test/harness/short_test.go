@@ -15,6 +15,8 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
+	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 )
 
 var (
@@ -370,6 +372,12 @@ func TestShortRun(t *testing.T) {
 	all := check.Scenes{}
 	all.Add(total)
 	all.Add(faults.Scenes)
+	if all[statscheck.SceneStatsReadOK] == 0 {
+		t.Errorf("stats_read_ok scene count is 0; statscheck read verification did not run")
+	}
+	if all[completedcheck.SceneCompletedEventsReadOK] == 0 {
+		t.Errorf("completed_events_read_ok scene count is 0; completedcheck read verification did not run")
+	}
 	if testport.Enabled && *seedFlag == "" {
 		checkShortRunScenes(t, servers, all)
 	}

@@ -107,6 +107,7 @@ func snapshotControlScenes(ctl *control) (check.Scenes, bool, error) {
 // fallback kills skip it because the child already failed to exit within
 // stopWait.
 func (l *serverLives) killProcess(life int, p *serverProcess) error {
+	l.lifeKilled.Store(true)
 	if p.control != nil && !p.hasExited() {
 		snap, ok, err := snapshotControlScenes(p.control)
 		if ok {
@@ -348,6 +349,16 @@ func planDiskFullMidLoad(s Seed, defects []string, serial bool) serverRun {
 			}
 			if err := driveDiskFullConsumerAfterRecovery(ctx, cw); err != nil {
 				return err
+			}
+			if srv.lightOps != nil {
+				if err := srv.lightOps(ctx); err != nil {
+					return err
+				}
+			}
+			if srv.probe != nil {
+				if err := srv.probe(ctx); err != nil {
+					return err
+				}
 			}
 			return srv.kill()
 		},

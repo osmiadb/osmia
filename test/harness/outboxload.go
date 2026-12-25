@@ -533,7 +533,15 @@ func (d *outboxDrive) pipelinedSettle(ctx context.Context) error {
 		took++
 		cw.markers++
 		op := d.pipelinedSettleOp(msg)
-		if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec); err != nil {
+		var causal []history.CausalSettlement
+		if evID := msg.GetEventId(); evID != "" {
+			causal = []history.CausalSettlement{{
+				EventID: evID,
+				Action:  history.SettleAck,
+				Target:  workload.OrgQueueName,
+			}}
+		}
+		if _, _, _, err := cw.client.sendOpCausal(ctx, cw.life, cw.w, op, "", cw.rec, causal); err != nil {
 			return errors.Join(err, cw.closeConn())
 		}
 		if took < outboxOrgEvents {

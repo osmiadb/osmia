@@ -1051,11 +1051,11 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 //
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
-// check comes before the check of the catalog, because a request that
-// aborts reads again. A request with no write gets the check only. A
-// request with an operation on the DLQ or the place of a Consumer whose
-// drop another request began aborts too, with no read named: the entries of
-// the drop write the state of the Consumer.
+// check comes before the check of the catalog, because a request that aborts
+// reads again. A request with no write gets the check only, unless its fence
+// writes or its CatalogChange has a Target. A request with an operation on the
+// DLQ or the place of a Consumer whose drop another request began aborts too,
+// with no read named: the entries of the drop write the state of the Consumer.
 func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, alone bool) (ans commitrequest.Answer, retry bool, err error) {
 	fence, err := a.fences.decide(req)
 	if err != nil {
@@ -1081,11 +1081,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			return ans, false, nil
 		}
 	}
-	if req.NoWrite() && !fence.Writes() {
-		return commitrequest.Answer{Kind: commitrequest.Committed, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
-	}
 	cc, changesCatalog := req.CatalogChange.Get()
 	target, hasTarget := cc.Target.Get()
+	if req.NoWrite() && !fence.Writes() && (!changesCatalog || !hasTarget) {
+		return commitrequest.Answer{Kind: commitrequest.Committed, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
+	}
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}

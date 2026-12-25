@@ -157,6 +157,7 @@ type serverScenario struct {
 	// rec holds the history, with the marks.
 	rec          *recorder
 	consumeMarks []consumeMark
+	drainProbes  []drainedProbeRef
 	// tenants are the primary tenant IDs created by the crash scenario load.
 	tenants []string
 	// recordingSHA256 digests recording.json and the sorted removed WAL entries.
@@ -275,9 +276,11 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 		}
 		var tenants []string
 		var cMarks []consumeMark
-		tenants, cMarks, loadErr = recordServerLoad(ctx, p.addr, spec.Marks, s, smallThresholds, sc.rec, afterSetup, beforeTail)
+		var dProbes []drainedProbeRef
+		tenants, cMarks, dProbes, loadErr = recordServerLoad(ctx, p.addr, spec.Marks, s, smallThresholds, len(defects) == 0, sc.rec, afterSetup, beforeTail)
 		sc.tenants = tenants
 		sc.consumeMarks = cMarks
+		sc.drainProbes = dProbes
 	}
 	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
 	if err = errors.Join(loadErr, err); err != nil {
@@ -367,10 +370,10 @@ func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
 // server at addr, and records the history in rec with the marks from the
 // socket at the path marksPath. When non-nil, afterSetup runs after setup
 // succeeds and beforeTail runs immediately before tailOps.
-func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, smallThresholds bool, rec *recorder, afterSetup, beforeTail func() error) (_ []string, _ []consumeMark, err error) {
+func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, smallThresholds, runM33 bool, rec *recorder, afterSetup, beforeTail func() error) (_ []string, _ []consumeMark, _ []drainedProbeRef, err error) {
 	conn, err := net.Dial("unix", marksPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("connect to the socket of the marks: %w", err)
+		return nil, nil, nil, fmt.Errorf("connect to the socket of the marks: %w", err)
 	}
 	defer func() { err = errors.Join(err, conn.Close()) }()
 	m := &marks{conn: conn}
@@ -378,7 +381,7 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	plan, tailOps := newCrashTxLoadWithTail(s, sqlmodel.DefaultTenantLayout())
 	driver := len(plan.Workers)
 	if err := sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver, plan.Setup, rec); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, ev := range rec.history() {
 		if ev.Type() != history.TypeInvoke && ev.Type() != history.TypeStep && ev.Type() != string(history.OK) {
@@ -389,15 +392,16 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 				EndEntry:      func(k history.EndEntryEvent) string { return valOrZero(k.Error) },
 				EndRequest:    func(k history.EndRequestEvent) string { return valOrZero(k.Error) },
 			})
-			return nil, nil, fmt.Errorf("the setup of the crash scenario did not succeed: %s", errMsg)
+			return nil, nil, nil, fmt.Errorf("the setup of the crash scenario did not succeed: %s", errMsg)
 		}
 	}
 	if afterSetup != nil {
 		if err := afterSetup(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	var cMarks []consumeMark
+	var dProbes []drainedProbeRef
 	err = runTxWorkers(ctx, addr, authIdentity{}, 0, plan.Workers, rec)
 	if err == nil && smallThresholds {
 		// The crash points are at the operations of the disk that the load
@@ -418,10 +422,22 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 				err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+2, tailOps, rec)
 			}
 		}
+		if err == nil && runM33 {
+			var lightMarks []consumeMark
+			lightMarks, err = runM33LightOpsMarked(ctx, addr, authIdentity{}, sqlmodel.DefaultTenantLayout(), s, 0, driver+3, rec)
+			cMarks = append(cMarks, lightMarks...)
+		}
+		if err == nil && runM33 {
+			var probe drainedProbeRef
+			probe, err = runPostDrainQueriesProbe(ctx, addr, authIdentity{}, 0, driver+4, rec)
+			if err == nil {
+				dProbes = append(dProbes, probe)
+			}
+		}
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	return plan.Tenants, cMarks, errors.Join(err, m.err)
+	return plan.Tenants, cMarks, dProbes, errors.Join(err, m.err)
 }
 
 // readAllCommits reads every committed entry of the WAL of the crash

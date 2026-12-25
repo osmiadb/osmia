@@ -414,8 +414,13 @@ func replayLocalWAL(ctx context.Context, fsys vfs.FS, walDir, stagingDir string,
 	}
 
 	for _, sid := range shardIDs {
-		if err := machines[sid].Checkpoint(); err != nil {
+		// The snapshot makes a checkpoint, and checks every file of its state.
+		snap, err := machines[sid].TakeSnapshot()
+		if err != nil {
 			return time.Time{}, fmt.Errorf("clone local: checkpoint staged shard %q: %w", sid, err)
+		}
+		if err := snap.Close(); err != nil {
+			return time.Time{}, fmt.Errorf("clone local: close the snapshot of staged shard %q: %w", sid, err)
 		}
 	}
 	return maxTime, nil

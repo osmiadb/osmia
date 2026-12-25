@@ -2,11 +2,9 @@ package backup
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"hash/crc32"
 	"io"
 	"path"
@@ -57,8 +55,6 @@ type cloneFileRecv struct {
 	wantCRC     uint32
 	wantSHA     [32]byte
 	written     uint64
-	crcHash     hash.Hash32
-	shaHash     hash.Hash
 	file        vfs.File
 	done        bool
 }
@@ -355,8 +351,6 @@ func (r *cloneRemoteRecv) handleShardBegin(b *osmiav1.CloneShardBegin) error {
 			size:     fm.GetSize(),
 			wantCRC:  fm.GetCrc32C(),
 			wantSHA:  wantSHA,
-			crcHash:  crc32.New(crc32cTable),
-			shaHash:  sha256.New(),
 		}
 	}
 	r.byShard[sid] = sr
@@ -405,20 +399,20 @@ func (r *cloneRemoteRecv) handleFileChunk(ch *osmiav1.CloneFileChunk) error {
 		if _, err := fr.file.Write(data); err != nil {
 			return fmt.Errorf("clone remote: write file %s: %w", fr.relSlash, err)
 		}
-		_, _ = fr.crcHash.Write(data)
-		_, _ = fr.shaHash.Write(data)
 		fr.written += uint64(len(data))
 	}
 	if ch.GetEof() {
 		if fr.written != fr.size {
 			return fmt.Errorf("clone remote: file %s ended at %d bytes, want %d", fr.relSlash, fr.written, fr.size)
 		}
-		if got := fr.crcHash.Sum32(); got != fr.wantCRC {
-			return fmt.Errorf("clone remote: file %s crc32c mismatch: got %08x, want %08x", fr.relSlash, got, fr.wantCRC)
+		sums, err := statemachine.CheckFile(ch.GetPath(), int64(fr.size), io.NewSectionReader(fr.file, 0, int64(fr.size)))
+		if err != nil {
+			return fmt.Errorf("clone remote: shard %q: %w", sid, err)
 		}
-		var gotSHA [32]byte
-		fr.shaHash.Sum(gotSHA[:0])
-		if gotSHA != fr.wantSHA {
+		if sums.CRC32C != fr.wantCRC {
+			return fmt.Errorf("clone remote: file %s crc32c mismatch: got %08x, want %08x", fr.relSlash, sums.CRC32C, fr.wantCRC)
+		}
+		if sums.SHA256 != fr.wantSHA {
 			return fmt.Errorf("clone remote: file %s sha256 mismatch", fr.relSlash)
 		}
 		f := fr.file

@@ -362,7 +362,7 @@ func FuzzParseName(f *testing.F) {
 	f.Fuzz(func(t *testing.T, name string) {
 		var h [32]byte
 		var ok bool
-		fuzzcheck.Alloc(t, len(name), func() { h, ok = parseName(name) })
+		fuzzcheck.Alloc(t, len(name), func() { h, ok = ParseName(name) })
 		if !ok {
 			return
 		}

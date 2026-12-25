@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -30,7 +31,6 @@ const (
 	defaultBasePeriodic    = 156 * time.Hour
 	defaultWatchdogTimeout = 2 * time.Minute
 	maxWALObjectBytes      = 8 << 20
-	hashChunkBytes         = 64 << 10
 	singleWriterName       = "single"
 
 	defectBackupSkipsWALFrame = testport.BackupSkipsWALFrame
@@ -71,18 +71,23 @@ type CheckpointFile struct {
 }
 
 // HeldCheckpoint is the narrow interface over one shard's pinned checkpoint
-// files.
+// files. A file passes Check before the backup or a clone uses its checksums,
+// and Open gives the last byte of the file only when all its bytes have the
+// checksums that Check returned. A file that fails either way is damaged on
+// the disk of the node, and stops the node. Check calls mayRead before each
+// read, and ends with its error.
 type HeldCheckpoint interface {
 	LSN() logentry.LSN
 	LeaderTime() time.Time
 	CatalogVersion() logentry.LSN
 	Files() []CheckpointFile
-	Open(path string) (*io.SectionReader, error)
+	Check(path string, mayRead func() error) (statemachine.FileSums, error)
+	Open(path string, sums statemachine.FileSums) (io.Reader, error)
 	Close() error
 }
 
 // Host supplies the node operations that Shipper needs without depending on
-// node or storage packages.
+// package node.
 type Host interface {
 	DatabaseID() opt.Val[ids.DatabaseID]
 	ShardIDs() []ids.ShardID

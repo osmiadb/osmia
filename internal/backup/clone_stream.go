@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -20,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -373,20 +373,19 @@ func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID
 
 	files := held.Files()
 	metas := make([]*osmiav1.CloneFileMeta, 0, len(files))
-	buf := make([]byte, min(st.c.chunkBytes, 256<<10))
-	for _, f := range files {
+	sums := make([]statemachine.FileSums, len(files))
+	for i, f := range files {
 		if err := st.checkBounds(); err != nil {
 			return err
 		}
-		crcVal, shaVal, err := hashCheckpointFile(st.checkBounds, held, f, buf)
-		if err != nil {
+		if sums[i], err = held.Check(f.Path, st.checkBounds); err != nil {
 			return err
 		}
 		metas = append(metas, &osmiav1.CloneFileMeta{
 			Path:   f.Path,
 			Size:   uint64(f.Size),
-			Crc32C: crcVal,
-			Sha256: shaVal[:],
+			Crc32C: sums[i].CRC32C,
+			Sha256: sums[i].SHA256[:],
 		})
 	}
 	epoch := st.c.host.ShardMapEpoch()
@@ -411,7 +410,7 @@ func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID
 
 	chunkBuf := make([]byte, st.c.chunkBytes)
 	for i, f := range files {
-		if err := st.streamHeldFile(sid, held, f, chunkBuf); err != nil {
+		if err := st.streamHeldFile(sid, held, f, sums[i], chunkBuf); err != nil {
 			return err
 		}
 		if i+1 < len(files) && len(prior) > 0 {
@@ -428,40 +427,7 @@ func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID
 	return nil
 }
 
-func hashCheckpointFile(check func() error, held HeldCheckpoint, f CheckpointFile, buf []byte) (uint32, [32]byte, error) {
-	sr, err := held.Open(f.Path)
-	if err != nil {
-		return 0, [32]byte{}, fmt.Errorf("open held file %s: %w", f.Path, err)
-	}
-	crcHash := crc32.New(crc32cTable)
-	shaHash := sha256.New()
-	var written int64
-	for {
-		if err := check(); err != nil {
-			return 0, [32]byte{}, err
-		}
-		n, rerr := sr.Read(buf)
-		if n > 0 {
-			written += int64(n)
-			_, _ = crcHash.Write(buf[:n])
-			_, _ = shaHash.Write(buf[:n])
-		}
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return 0, [32]byte{}, fmt.Errorf("hash held file %s: %w", f.Path, rerr)
-		}
-	}
-	if written != f.Size {
-		return 0, [32]byte{}, fmt.Errorf("held file %s size mismatch: read %d, expected %d", f.Path, written, f.Size)
-	}
-	var sum [32]byte
-	shaHash.Sum(sum[:0])
-	return crcHash.Sum32(), sum, nil
-}
-
-func (st *cloneStreamState) streamHeldFile(sid ids.ShardID, held HeldCheckpoint, f CheckpointFile, buf []byte) error {
+func (st *cloneStreamState) streamHeldFile(sid ids.ShardID, held HeldCheckpoint, f CheckpointFile, sums statemachine.FileSums, buf []byte) error {
 	if f.Size == 0 {
 		return st.sendResp(&osmiav1.CloneResponse{
 			Part: &osmiav1.CloneResponse_FileChunk{
@@ -476,7 +442,7 @@ func (st *cloneStreamState) streamHeldFile(sid ids.ShardID, held HeldCheckpoint,
 			},
 		})
 	}
-	sr, err := held.Open(f.Path)
+	sr, err := held.Open(f.Path, sums)
 	if err != nil {
 		return fmt.Errorf("open held file %s for shard %q: %w", f.Path, sid, err)
 	}

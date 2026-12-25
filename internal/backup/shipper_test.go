@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
 
@@ -72,14 +73,43 @@ func (h *fakeHeldCheckpoint) Files() []CheckpointFile {
 	return out
 }
 
-func (h *fakeHeldCheckpoint) Open(path string) (*io.SectionReader, error) {
+// sumsOf returns the checksums of the bytes of r, as the Check of a
+// HeldCheckpoint does. A fake has files of any name, so it does not check
+// them.
+func sumsOf(r io.Reader, mayRead func() error) (statemachine.FileSums, error) {
+	sha, crc := sha256.New(), crc32.New(crc32cTable)
+	for buf := make([]byte, 256<<10); ; {
+		if err := mayRead(); err != nil {
+			return statemachine.FileSums{}, err
+		}
+		n, err := r.Read(buf)
+		sha.Write(buf[:n])
+		crc.Write(buf[:n])
+		if errors.Is(err, io.EOF) {
+			return statemachine.FileSums{SHA256: [32]byte(sha.Sum(nil)), CRC32C: crc.Sum32()}, nil
+		}
+		if err != nil {
+			return statemachine.FileSums{}, err
+		}
+	}
+}
+
+func (h *fakeHeldCheckpoint) Check(path string, mayRead func() error) (statemachine.FileSums, error) {
+	r, err := h.Open(path, statemachine.FileSums{})
+	if err != nil {
+		return statemachine.FileSums{}, err
+	}
+	return sumsOf(r, mayRead)
+}
+
+func (h *fakeHeldCheckpoint) Open(path string, _ statemachine.FileSums) (io.Reader, error) {
 	h.mu.Lock()
 	b, ok := h.files[path]
 	h.mu.Unlock()
 	if !ok {
 		return nil, errors.New("missing held file: " + path)
 	}
-	return io.NewSectionReader(bytes.NewReader(b), 0, int64(len(b))), nil
+	return bytes.NewReader(b), nil
 }
 
 func (h *fakeHeldCheckpoint) Close() error {

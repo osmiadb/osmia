@@ -1,12 +1,11 @@
 package backup
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -23,11 +23,22 @@ var errBaseDeferredDiskFull = errors.New("backup base checkpoint deferred during
 
 type hashedBaseFile struct {
 	objKey    backupfmt.ObjectKey
-	digest    [32]byte
-	crc32c    uint32
+	sums      statemachine.FileSums
 	header    [backupfmt.EnvelopeHeaderSize]byte
-	trailer   [backupfmt.EnvelopeTrailerSize]byte
 	totalSize int64
+}
+
+// envelope returns a reader of the object of the file at path of held. It
+// reads the file again, and fails before its last byte unless the bytes have
+// the checksums of h, so that an object whose reader got every byte holds
+// the bytes that Check read.
+func (h hashedBaseFile) envelope(held HeldCheckpoint, path string) (io.Reader, error) {
+	payload, err := held.Open(path, h.sums)
+	if err != nil {
+		return nil, fmt.Errorf("open held checkpoint file %s: %w", path, err)
+	}
+	trailer := binary.LittleEndian.AppendUint32(nil, h.sums.CRC32C)
+	return io.MultiReader(bytes.NewReader(h.header[:]), payload, bytes.NewReader(trailer)), nil
 }
 
 type baseFilePhase interface {
@@ -40,8 +51,13 @@ type (
 	baseFileSinglePut       struct{ hashed hashedBaseFile }
 	baseFileMultipartStart  struct{ hashed hashedBaseFile }
 	baseFileMultipartUpload struct {
-		hashed   hashedBaseFile
-		upload   objstore.MultipartUpload
+		hashed hashedBaseFile
+		upload objstore.MultipartUpload
+		// envelope gives the bytes of the object after part, when part is
+		// present. It gives them once, so a part that fails is sent again
+		// from part.
+		envelope io.Reader
+		part     opt.Val[[]byte]
 		nextPart int32
 		parts    []objstore.CompletedPart
 	}
@@ -182,11 +198,12 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 
 	switch p := cf.phase.(type) {
 	case baseFileUnhashed:
-		digest, crc, err := hashHeldFile(b.held, cf.file)
+		sums, err := b.held.Check(cf.file.Path, ctx.Err)
 		if err != nil {
 			aerr := s.abandonBase(ctx, b)
-			return false, errors.Join(err, aerr)
+			return false, errors.Join(fmt.Errorf("check held checkpoint file %s: %w", cf.file.Path, err), aerr)
 		}
+		digest := sums.SHA256
 		objKey, err := backupfmt.ObjectBlobKey(b.shard, digest)
 		if err != nil {
 			aerr := s.abandonBase(ctx, b)
@@ -197,14 +214,10 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 			aerr := s.abandonBase(ctx, b)
 			return false, errors.Join(err, aerr)
 		}
-		var trailer [backupfmt.EnvelopeTrailerSize]byte
-		binary.LittleEndian.PutUint32(trailer[:], crc)
 		hashed := hashedBaseFile{
 			objKey:    objKey,
-			digest:    digest,
-			crc32c:    crc,
+			sums:      sums,
 			header:    hdr,
-			trailer:   trailer,
 			totalSize: backupfmt.EnvelopeHeaderSize + cf.file.Size + backupfmt.EnvelopeTrailerSize,
 		}
 		cf.phase = baseFileCheckRemote{hashed: hashed}
@@ -223,20 +236,15 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 		return s.checkBaseFileRemote(ctx, b, cf, p.hashed)
 
 	case baseFileSinglePut:
-		sr, err := b.held.Open(cf.file.Path)
+		r, err := p.hashed.envelope(b.held, cf.file.Path)
 		if err != nil {
 			aerr := s.abandonBase(ctx, b)
 			return false, errors.Join(err, aerr)
 		}
-		payload := make([]byte, cf.file.Size)
-		if _, err := io.ReadFull(sr, payload); err != nil {
+		env := make([]byte, p.hashed.totalSize)
+		if _, err := io.ReadFull(r, env); err != nil {
 			aerr := s.abandonBase(ctx, b)
 			return false, errors.Join(fmt.Errorf("read held checkpoint file %s: %w", cf.file.Path, err), aerr)
-		}
-		env, err := backupfmt.EncodeEnvelope(myID, payload)
-		if err != nil {
-			aerr := s.abandonBase(ctx, b)
-			return false, errors.Join(err, aerr)
 		}
 		if err := s.store.Put(ctx, p.hashed.objKey, env); err != nil {
 			return true, err
@@ -245,6 +253,11 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 		return true, nil
 
 	case baseFileMultipartStart:
+		r, err := p.hashed.envelope(b.held, cf.file.Path)
+		if err != nil {
+			aerr := s.abandonBase(ctx, b)
+			return false, errors.Join(err, aerr)
+		}
 		started, err := s.store.StartMultipart(ctx, p.hashed.objKey, p.hashed.totalSize)
 		if err != nil {
 			return true, err
@@ -252,6 +265,7 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 		mp := baseFileMultipartUpload{
 			hashed:   p.hashed,
 			upload:   started,
+			envelope: r,
 			nextPart: 1,
 		}
 		cf.phase = mp
@@ -299,23 +313,23 @@ func (s *Shipper) stepBaseMultipartUpload(ctx context.Context, b *baseUploadStat
 		return true, nil
 	}
 
-	partLen := min(mp.upload.PartSize, mp.hashed.totalSize-partOffset)
-	sr, err := b.held.Open(cf.file.Path)
-	if err != nil {
-		aerr := s.abandonBase(ctx, b)
-		return false, errors.Join(err, aerr)
+	part, ok := mp.part.Get()
+	if !ok {
+		part = make([]byte, min(mp.upload.PartSize, mp.hashed.totalSize-partOffset))
+		if _, err := io.ReadFull(mp.envelope, part); err != nil {
+			aerr := s.abandonBase(ctx, b)
+			return false, errors.Join(fmt.Errorf("read held checkpoint file %s part %d: %w", cf.file.Path, mp.nextPart, err), aerr)
+		}
+		mp.part = opt.Some(part)
+		cf.phase = mp
 	}
-	partBuf, err := readVirtualEnvelopeSlice(mp.hashed.header, sr, cf.file.Size, mp.hashed.trailer, partOffset, partLen)
-	if err != nil {
-		aerr := s.abandonBase(ctx, b)
-		return false, errors.Join(fmt.Errorf("read held checkpoint file %s part %d: %w", cf.file.Path, mp.nextPart, err), aerr)
-	}
-	completed, err := s.store.UploadPart(ctx, mp.upload, mp.nextPart, partBuf)
+	completed, err := s.store.UploadPart(ctx, mp.upload, mp.nextPart, part)
 	if err != nil {
 		return true, err
 	}
 	mp.parts = append(mp.parts, completed)
 	mp.nextPart++
+	mp.part = opt.None[[]byte]()
 	cf.phase = mp
 	b.lastProgressMono = clock.Monotonic()
 	if testport.Enabled && !b.heldFaultFired {
@@ -328,9 +342,9 @@ func (s *Shipper) stepBaseMultipartUpload(ctx context.Context, b *baseUploadStat
 func (s *Shipper) finishBaseFile(b *baseUploadState, cf *activeBaseFile, hashed hashedBaseFile) {
 	b.manifestFiles = append(b.manifestFiles, backupfmt.BaseFile{
 		Path:   cf.file.Path,
-		SHA256: hashed.digest,
+		SHA256: hashed.sums.SHA256,
 		Size:   uint64(cf.file.Size),
-		CRC32C: hashed.crc32c,
+		CRC32C: hashed.sums.CRC32C,
 	})
 	b.curFile = nil
 	b.fileIdx++
@@ -462,68 +476,4 @@ func (s *Shipper) abandonBase(ctx context.Context, b *baseUploadState) error {
 		err = errors.Join(err, b.held.Close())
 	}
 	return err
-}
-
-func hashHeldFile(held HeldCheckpoint, f CheckpointFile) ([32]byte, uint32, error) {
-	sr, err := held.Open(f.Path)
-	if err != nil {
-		return [32]byte{}, 0, fmt.Errorf("open held checkpoint file %s: %w", f.Path, err)
-	}
-	sha := sha256.New()
-	crc := crc32.New(crc32cTable)
-	mw := io.MultiWriter(sha, crc)
-	buf := make([]byte, hashChunkBytes)
-	n, err := io.CopyBuffer(mw, sr, buf)
-	if err != nil {
-		return [32]byte{}, 0, fmt.Errorf("hash held checkpoint file %s: %w", f.Path, err)
-	}
-	if n != f.Size {
-		return [32]byte{}, 0, fmt.Errorf("hash held checkpoint file %s: read %d bytes, want %d", f.Path, n, f.Size)
-	}
-	var sum [32]byte
-	sha.Sum(sum[:0])
-	return sum, crc.Sum32(), nil
-}
-
-func readVirtualEnvelopeSlice(hdr [backupfmt.EnvelopeHeaderSize]byte, payload *io.SectionReader, payloadSize int64, trailer [backupfmt.EnvelopeTrailerSize]byte, off, length int64) ([]byte, error) {
-	out := make([]byte, length)
-	dst := 0
-	rem := length
-	cur := off
-
-	hdrEnd := int64(backupfmt.EnvelopeHeaderSize)
-	if cur < hdrEnd && rem > 0 {
-		take := min(hdrEnd-cur, rem)
-		copy(out[dst:dst+int(take)], hdr[cur:cur+take])
-		cur += take
-		dst += int(take)
-		rem -= take
-	}
-
-	payloadEnd := hdrEnd + payloadSize
-	if cur >= hdrEnd && cur < payloadEnd && rem > 0 {
-		take := min(payloadEnd-cur, rem)
-		n, err := payload.ReadAt(out[dst:dst+int(take)], cur-hdrEnd)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		if int64(n) != take {
-			return nil, fmt.Errorf("short read at payload offset %d: got %d, want %d", cur-hdrEnd, n, take)
-		}
-		cur += take
-		dst += int(take)
-		rem -= take
-	}
-
-	if cur >= payloadEnd && rem > 0 {
-		tOff := cur - payloadEnd
-		take := min(int64(backupfmt.EnvelopeTrailerSize)-tOff, rem)
-		copy(out[dst:dst+int(take)], trailer[tOff:tOff+take])
-		rem -= take
-	}
-
-	if rem != 0 {
-		return nil, fmt.Errorf("virtual envelope slice past end: %d bytes remaining", rem)
-	}
-	return out, nil
 }

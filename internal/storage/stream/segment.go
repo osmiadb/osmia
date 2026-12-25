@@ -83,6 +83,15 @@ func decodeSegmentHeader(b []byte, gen uint32) (segmentHeader, error) {
 	return h, nil
 }
 
+// checkSegmentHeaderEnd fails when the header of a compacted segment names an
+// end that is not after first.
+func checkSegmentHeaderEnd(h segmentHeader, gen uint32, first logentry.StreamPos) error {
+	if gen > 0 && h.end <= first {
+		return fmt.Errorf("the header names the end %d, which is not after the first position %d", h.end, first)
+	}
+	return nil
+}
+
 // readSegmentHeader reads the header of the segment file f of the generation
 // gen and of size bytes.
 func readSegmentHeader(f vfs.File, size int64, gen uint32) (segmentHeader, error) {
@@ -189,6 +198,50 @@ func (rr *recordReader) next() (record, bool, error) {
 	rec := record{off: rr.off, pos: logentry.StreamPos(binary.BigEndian.Uint64(rr.buf)), raw: rr.buf}
 	rr.off += int64(n)
 	return rec, true, nil
+}
+
+// CheckSegment reads the size bytes of the segment file name from r, and
+// fails unless the header, each record, and each checksum are whole, and the
+// positions are those that the name and the header allow: from the first
+// position that the name gives, one after another in generation 0, and in
+// increasing order before the end of the segment after a compaction.
+func CheckSegment(name string, size int64, r io.Reader) error {
+	first, gen, ok := parseSegmentName(name)
+	if !ok {
+		return fmt.Errorf("%s is not the name of a segment", name)
+	}
+	if size < segmentHeaderSize {
+		return fmt.Errorf("the segment %s has %d bytes, fewer than the %d bytes of its header", name, size, segmentHeaderSize)
+	}
+	head := make([]byte, segmentHeaderSize)
+	if _, err := io.ReadFull(r, head); err != nil {
+		return fmt.Errorf("read the header of the segment %s: %w", name, err)
+	}
+	h, err := decodeSegmentHeader(head, gen)
+	if err != nil {
+		return err
+	}
+	if err := checkSegmentHeaderEnd(h, gen, first); err != nil {
+		return err
+	}
+	bufSize := int(min(max(size-segmentHeaderSize, 16), readBufferSize))
+	rr := &recordReader{r: bufio.NewReaderSize(r, bufSize), path: name, off: segmentHeaderSize, size: size}
+	for next := first; ; {
+		rec, ok, err := rr.next()
+		if err != nil || !ok {
+			return err
+		}
+		if rec.pos == math.MaxUint64 {
+			return fmt.Errorf("the record at offset %d of the segment %s has the position %d, which leaves no room for the end of the segment", rec.off, name, rec.pos)
+		}
+		if gen == 0 && rec.pos != next {
+			return fmt.Errorf("the record at offset %d of the segment %s has the position %d, want %d", rec.off, name, rec.pos, next)
+		}
+		if gen > 0 && (rec.pos < next || rec.pos >= h.end) {
+			return fmt.Errorf("the record at offset %d of the segment %s has the position %d, want one from %d up to %d", rec.off, name, rec.pos, next, h.end)
+		}
+		next = rec.pos + 1
+	}
 }
 
 // segmentSuffix ends the name of each segment file, and tmpSuffix the name

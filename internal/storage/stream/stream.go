@@ -525,10 +525,9 @@ func (s *Store) loadSegment(id logentry.StreamID, path string, first logentry.St
 	h, err := readSegmentHeader(f, file.size, gen)
 	if err == nil {
 		file.compacted = h.compacted
-		if gen > 0 {
-			if h.end <= first {
-				err = diskerr.Corrupted(fmt.Errorf("the header names the end %d, which is not after the first position %d", h.end, first))
-			}
+		if herr := checkSegmentHeaderEnd(h, gen, first); herr != nil {
+			err = diskerr.Corrupted(herr)
+		} else if gen > 0 {
 			seg.end = min(seg.end, h.end)
 		}
 	}

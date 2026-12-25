@@ -41,12 +41,13 @@ import (
 // the Appends after the snapshot make the last segment of a stream longer,
 // and a read of the snapshot stops at the size. The Columnar Store holds the
 // .cpart files that the durable state names. TakeSnapshot reads each file
-// once, to give its CRC-32C.
+// once, to check its bytes with CheckFile and to give its CRC-32C.
 //
 // InstallSnapshot copies the files of a snapshot to the directories
 // .incoming.kv, .incoming.streams, and .incoming.columnar, next to the
-// layers, in steps of snapshotChunk bytes, checks the size and the CRC-32C
-// of each file, and syncs each file and each directory. It opens the copied
+// layers, in steps of snapshotChunk bytes, checks the bytes of each copy
+// with CheckFile and with the size and the CRC-32C that the snapshot names,
+// and syncs each file and each directory. It opens the copied
 // layers once to check that they hold a whole state at the LSN of the
 // snapshot, with each .cpart file that it names. Until then
 // the Machine runs on, and a failure removes the copies. Then the install
@@ -425,7 +426,7 @@ type PendingHold struct {
 func (*PendingHold) isHoldAttempt() {}
 
 // HeldSnapshot holds the aligned durable state of all three layers at one LSN
-// without pre-reading files for CRC-32C checksums. Files stay pinned on disk
+// without pre-reading files. Files stay pinned on disk
 // until Close, or until Materialize computes checksums and transfers ownership
 // to a *Snapshot.
 type HeldSnapshot struct {
@@ -451,11 +452,8 @@ func (h *HeldSnapshot) CatalogVersion() logentry.LSN { return h.catalog }
 // CRC32C values are 0 until Materialize runs.
 func (h *HeldSnapshot) Files() []SnapshotFile { return h.snap.Files() }
 
-// Open returns a size-bounded reader over the file at path.
-func (h *HeldSnapshot) Open(path string) (*io.SectionReader, error) { return h.snap.Open(path) }
-
-// Materialize computes the CRC-32C checksum of every file in h and transfers
-// ownership of the hold to the returned *Snapshot. After Materialize returns,
+// Materialize checks every file in h, computes its CRC-32C checksum, and
+// transfers ownership of the hold to the returned *Snapshot. After Materialize returns,
 // Close on h is a no-op and the caller closes the returned *Snapshot.
 func (h *HeldSnapshot) Materialize() (*Snapshot, error) {
 	h.matMu.Lock()
@@ -742,38 +740,16 @@ func (c *colState) files() []SnapshotFile {
 	return out
 }
 
-// computeSnapshotCRCs reads every file of s once to populate its CRC32C. If a
+// computeSnapshotCRCs checks every file of s to populate its CRC32C. If a
 // concurrent install or Close ended s, it releases s without failing m.
 func (m *Machine) computeSnapshotCRCs(s *Snapshot) error {
-	buf := make([]byte, snapshotChunk)
 	for i := range s.files {
 		snapshotCRCFileHook()
-		f := &s.files[i]
-		h := crc32.New(crcTable)
-		r, err := s.Open(f.Path)
+		sums, err := m.checkFile(s, s.files[i].Path, func() error { return nil })
 		if err != nil {
 			return errors.Join(err, s.Close())
 		}
-		n, err := io.CopyBuffer(h, r, buf)
-		if err == nil && n != f.Size {
-			err = fmt.Errorf("the file has %d bytes, and the state names %d", n, f.Size)
-		}
-		if err != nil {
-			if errors.Is(err, ErrSnapshotClosed) || errors.Is(err, ErrClosed) {
-				return errors.Join(err, s.Close())
-			}
-			// The file is a part of the durable state, which the layers
-			// hold, so the layers do not hold what they made durable.
-			err = fmt.Errorf("read the file %s of the snapshot: %w", f.Path, diskerr.Corrupted(err))
-			// The close releases the hold of the files, which can remove
-			// files, so it runs before the Machine stops and calls
-			// OnBroken.
-			err = errors.Join(err, s.Close())
-			m.fail(err)
-			m.onBroken(err)
-			return err
-		}
-		f.CRC32C = h.Sum32()
+		s.files[i].CRC32C = sums.CRC32C
 	}
 	return nil
 }
@@ -786,11 +762,12 @@ func (m *Machine) computeSnapshotCRCs(s *Snapshot) error {
 //
 // InstallSnapshot fails, and leaves m as it was, when src is not a whole
 // state after the LSN of m: a file has another size or another checksum
-// than src names, a path is not a file of a layer, or the copied layers do
-// not open at the LSN of src. It fails in the same way when it cannot write
-// the copy. A failure after the install closed the layers of m stops m, as
-// a failed write does. Open then finishes the install when it made the
-// file .installing durable, and starts at the state before it otherwise.
+// than src names, CheckFile refuses its bytes, a path is not a file of a
+// layer, or the copied layers do not open at the LSN of src. It fails in the
+// same way when it cannot write the copy. A failure after the install closed
+// the layers of m stops m, as a failed write does. Open then finishes the
+// install when it made the file .installing durable, and starts at the state
+// before it otherwise.
 func (m *Machine) InstallSnapshot(src SnapshotSource) error {
 	return m.InstallSnapshotWith(src, nil)
 }
@@ -952,8 +929,8 @@ func splitSnapshotPath(p string) (layer, rest string, err error) {
 	return parts[0], strings.Join(parts[1:], "/"), nil
 }
 
-// copySnapshotFile copies the file f of src to target, checks its size and
-// its checksum, and syncs it.
+// copySnapshotFile copies the file f of src to target, checks the bytes of
+// the copy, and syncs it.
 func copySnapshotFile(fsys vfs.FS, src SnapshotSource, f SnapshotFile, target string, buf []byte) (err error) {
 	r, err := src.Open(f.Path)
 	if err != nil {
@@ -968,7 +945,6 @@ func copySnapshotFile(fsys vfs.FS, src SnapshotSource, f SnapshotFile, target st
 			err = errors.Join(err, diskerr.WriteFailed(fmt.Errorf("close the file %s: %w", target, cerr)))
 		}
 	}()
-	h := crc32.New(crcTable)
 	var off int64
 	for {
 		n, rerr := r.Read(buf)
@@ -979,7 +955,6 @@ func copySnapshotFile(fsys vfs.FS, src SnapshotSource, f SnapshotFile, target st
 			if _, err := w.WriteAt(buf[:n], off); err != nil {
 				return diskerr.WriteFailed(fmt.Errorf("write the file %s: %w", target, err))
 			}
-			h.Write(buf[:n])
 			off += int64(n)
 		}
 		if rerr == io.EOF {
@@ -989,11 +964,15 @@ func copySnapshotFile(fsys vfs.FS, src SnapshotSource, f SnapshotFile, target st
 			return fmt.Errorf("read the file %s of the snapshot: %w", f.Path, rerr)
 		}
 	}
-	switch {
-	case off != f.Size:
+	if off != f.Size {
 		return fmt.Errorf("the file %s of the snapshot has %d bytes, and the snapshot names %d", f.Path, off, f.Size)
-	case h.Sum32() != f.CRC32C:
-		return fmt.Errorf("the file %s of the snapshot has the checksum %08x, and the snapshot names %08x", f.Path, h.Sum32(), f.CRC32C)
+	}
+	sums, err := CheckFile(f.Path, f.Size, io.NewSectionReader(w, 0, f.Size))
+	if err != nil {
+		return err
+	}
+	if sums.CRC32C != f.CRC32C {
+		return fmt.Errorf("the file %s of the snapshot has the checksum %08x, and the snapshot names %08x", f.Path, sums.CRC32C, f.CRC32C)
 	}
 	if err := w.Sync(); err != nil {
 		return diskerr.WriteFailed(fmt.Errorf("sync the file %s: %w", target, err))

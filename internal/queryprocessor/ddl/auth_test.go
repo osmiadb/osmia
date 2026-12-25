@@ -322,7 +322,7 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkGone(6, "schedule")
-	if err := DropTable(m, ns, "invoices", "billing.invoices", 11); err != nil {
+	if _, err := DropTable(m, ns, "invoices", "billing.invoices", 11, false); err != nil {
 		t.Fatal(err)
 	}
 	checkGone(2, "table")
@@ -330,7 +330,7 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkGone(1, "tenant_type")
-	if err := DropNamespace(m, acct, ns, "billing", false); err != nil {
+	if _, err := DropNamespace(m, acct, ns, "billing", false); err != nil {
 		t.Fatal(err)
 	}
 	checkGone(0, "schema")
@@ -426,7 +426,7 @@ func TestRenameTableStreamQueueMovesGrants(t *testing.T) {
 	if _, found, _ := m.Lookup(mustGrantKey(oldTblG)); found {
 		t.Fatal("recreated table with old name inherited stale grant")
 	}
-	if err := DropTable(m, ns, "invoices", "billing.invoices", 10); err != nil {
+	if _, err := DropTable(m, ns, "invoices", "billing.invoices", 10, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, _ := m.Lookup(mustGrantKey(newTblG)); found {

@@ -171,8 +171,12 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			unbuilt("StartJob of START JOB ALTER TABLE ADD CHECK", startJob("", "START JOB ALTER TABLE t ADD CHECK (id > 0)"))
 			unbuilt("StartJob of START JOB CROSS TENANT", startJob("", "START JOB CROSS TENANT DELETE FROM t"))
 			unbuilt("Query of EXPLAIN START JOB DELETE", queryIn("a", "EXPLAIN START JOB DELETE FROM t"))
-			unbuilt("ControlJob of PAUSE JOB with a tenant ID", controlJob("a", "PAUSE JOB 'j'"))
-			unbuilt("ControlJob of KILL JOB", controlJob("", "KILL JOB 'j'"))
+			if got := controlJob("a", "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {
+				t.Errorf("ControlJob of PAUSE JOB with a tenant ID = %v, want NOT_FOUND with OBJECT_NOT_FOUND", got)
+			}
+			if got := controlJob("", "KILL JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {
+				t.Errorf("ControlJob of KILL JOB = %v, want NOT_FOUND with OBJECT_NOT_FOUND", got)
+			}
 			unbuilt("Control of ALTER CLUSTER", control("ALTER CLUSTER"))
 			for _, sql := range []string{
 				"DELETE FROM t IN BACKGROUND",

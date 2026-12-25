@@ -391,6 +391,7 @@ type batchRun struct {
 	preboundVersion  logentry.LSN
 	privs            []idempotency.PrivilegeEntry
 	nonLifecycle     bool
+	killedJobs       []killedJobEntry
 	tenant           tenantTxAccum
 }
 
@@ -643,7 +644,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca)
+		cr, err := p.commitCatalog(ctx, tx, stampKilledJobs(p.adj.Commit, b.killedJobs), batchDiskFullPolicy(b), ca)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -655,6 +656,9 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		}
 		if cr.committed {
 			b.catalogVersion = cr.catalogVersion
+			if err := finishKilledJobs(ctx, p, b.killedJobs, cr.catalogVersion); err != nil {
+				return nil, err
+			}
 		} else {
 			b.catalogVersion = snapCatalog
 		}
@@ -800,13 +804,13 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		// does not run alone: it checks the reads again, and a conflict
 		// runs the batch alone again.
 		sent := false
-		send := func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+		send := stampKilledJobs(func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 			if sent {
 				return p.adj.Commit(ctx, req)
 			}
 			sent = true
 			return alone.Commit(ctx, req)
-		}
+		}, b.killedJobs)
 		ca := &commitAuth{
 			principal:    b.auth.principal(),
 			tenant:       tx.Tenant(),
@@ -827,6 +831,9 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		}
 		if cr.committed {
 			b.catalogVersion = cr.catalogVersion
+			if err := finishKilledJobs(ctx, p, b.killedJobs, cr.catalogVersion); err != nil {
+				return nil, err
+			}
 		} else {
 			b.catalogVersion = snapCatalog
 		}
@@ -924,6 +931,7 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 	results := make([]exec.Result, len(b.steps))
 	b.privs = nil
 	b.nonLifecycle = false
+	b.killedJobs = nil
 	if len(b.reuse) != len(b.steps) {
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}
@@ -977,6 +985,11 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 		ss.emit(sample)
 		if err != nil {
 			return nil, AtStep(i, err)
+		}
+		if b.hasDDL && len(res.KilledJobs) > 0 {
+			if kerr := killJobsOnDrop(ctx, az, tx, b, res.KilledJobs, b.parsed[i].Statement.Kind(), &stepPrivs); kerr != nil {
+				return nil, AtStep(i, kerr)
+			}
 		}
 		b.privs = append(b.privs, stepPrivs...)
 		if stepNonLifecycle {

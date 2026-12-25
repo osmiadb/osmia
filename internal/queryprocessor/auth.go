@@ -271,26 +271,23 @@ func (a authorizer) job(load authSnapshotSource, cap auth.JobCap, tn tenant.Key,
 	return a.verifyAndCheck(load, cap.Principal(), tn, entryJob, stmtKind, b)
 }
 
-func (a authorizer) controlJob(ctx context.Context, cap auth.JobCap, tn tenant.Key) error {
+func (a authorizer) controlJob(ctx context.Context, cap auth.JobCap, tn tenant.Key) (auth.LivePrincipal, catalog.AuthSnapshot, error) {
 	if err := cap.CheckTenant(tn); err != nil {
-		return err
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, err
 	}
 	if cap.Principal().IsLoopback() {
-		return nil
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, nil
 	}
 	lp, snap, err := a.verify(cap.Principal(), func() (catalog.AuthSnapshot, error) {
 		return a.liveSnapshot(ctx)
 	})
 	if err != nil {
-		return err
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, err
 	}
 	if _, err := checkEntry(entryJob, lp, tn); err != nil {
-		return err
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, err
 	}
-	if !snap.HasAnyJobControlPrivilege(lp.ExpandedRoles()) {
-		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("ControlJob requires the admin role, JOB on a table, or ALTER or ALL on a schema"))
-	}
-	return nil
+	return lp, snap, nil
 }
 
 func (a authorizer) controlEntry(ctx context.Context, cap auth.ControlCap) error {

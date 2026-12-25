@@ -58,6 +58,7 @@ type ShardRouter interface {
 	ShardMapEpoch() ids.ShardMapEpoch
 	Watches() (WatchRegistry, bool)
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
+	AwaitJobStopBarrier(ctx context.Context, jobID ids.JobID, stopSeq uint64, commitLSN logentry.LSN) error
 }
 
 // OutboxDrop describes what DROP OUTBOX discards and the DISK_FULL policy
@@ -143,6 +144,10 @@ func (r singleShardRouter) CatchUpCatalogFor(ctx context.Context, minVersion log
 
 func (singleShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscardCount, error) {
 	return nil, dberr.New(reasons.Unimplemented, "this server runs DROP OUTBOX only with the shards of a node")
+}
+
+func (singleShardRouter) AwaitJobStopBarrier(context.Context, ids.JobID, uint64, logentry.LSN) error {
+	return nil
 }
 
 // mvShardAdapter narrows Shard to multiview.Shard without exposing *Processor

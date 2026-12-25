@@ -673,6 +673,15 @@ func dumpTo(b *strings.Builder, n any) {
 		list("kill-query", n.ID)
 	case *KillWatch:
 		list("kill-watch", n.ID)
+	case *JobControl:
+		switch n.Op {
+		case JobControlPause:
+			list("pause-job", n.ID)
+		case JobControlResume:
+			list("resume-job", n.ID)
+		case JobControlKill:
+			list("kill-job", n.ID)
+		}
 	case *CreateRole:
 		items := []any{}
 		if n.IfNotExists {

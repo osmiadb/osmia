@@ -20,8 +20,8 @@ func TestPauseAndResume(t *testing.T) {
 		{"resume schedule billing.daily_report", "(resume schedule billing.daily_report)", statements.ResumeSchedule},
 		{"PAUSE SCHEDULE schedule", "(pause schedule schedule)", statements.PauseSchedule},
 		{"RESUME QUEUE pause", "(resume queue pause)", statements.ResumeQueue},
-		{"PAUSE JOB $p1", "(unparsed PAUSE JOB)", statements.PauseJob},
-		{"RESUME JOB $p1", "(unparsed RESUME JOB)", statements.ResumeJob},
+		{"PAUSE JOB $p1", "(pause-job $p1)", statements.PauseJob},
+		{"RESUME JOB $p1", "(resume-job $p1)", statements.ResumeJob},
 	}
 	for _, tt := range tests {
 		parsed, err := Parse(tt.sql)
@@ -77,7 +77,7 @@ func TestOutboxControl(t *testing.T) {
 		{"kill query '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091';", "(kill-query '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091')", statements.KillQuery},
 		{"KILL WATCH $id", "(kill-watch $id)", statements.KillWatch},
 		{"kill watch '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091';", "(kill-watch '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091')", statements.KillWatch},
-		{"KILL JOB $id", "(unparsed KILL JOB)", statements.KillJob},
+		{"KILL JOB $id", "(kill-job $id)", statements.KillJob},
 		{"PAUSE QUEUE outbox", "(pause queue outbox)", statements.PauseQueue},
 		{"DROP QUEUE outbox", "(drop-queue outbox)", statements.DropQueue},
 	}

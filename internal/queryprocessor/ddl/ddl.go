@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -217,16 +218,17 @@ func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 // DropTable removes the name name of the table id in the namespace ns, its
 // definition, and every key of the table: its rows, and the entries and the
 // counters that begin with the ID of the table. full is the name of the
-// table with its namespace. It reads the definition of the table, and fails
-// with DEPENDENTS_EXIST when a link of another table points to it. It
-// writes the definition of each table that a link of the table points to,
-// without those links.
-func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
+// table with its namespace. It fails with DEPENDENTS_EXIST when a link of
+// another table points to it, and with JOB_IN_PROGRESS when the table has
+// an active PendingDDL job and cascade is false. When cascade is true, it
+// returns the IDs of the pending DDL jobs to mark KILLED atomically with the
+// drop.
+func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID, cascade bool) ([]ids.JobID, error) {
 	def, err := tableDef(tx, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, "DROP TABLE")
+	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, cascade, "DROP TABLE")
 }
 
 // nameIdent returns a validated dberr.Ident for one catalog object name, or

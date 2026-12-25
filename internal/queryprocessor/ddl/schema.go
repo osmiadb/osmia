@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -37,7 +38,7 @@ func CreateNamespace(tx Txn, name string, n *catalog.Namespace) error {
 // link of a table of another namespace points to one of the tables, with
 // CASCADE too: CASCADE does not change the columns of another table. It
 // holds the names of the objects in acct while it drops them.
-func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name string, cascade bool) error {
+func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name string, cascade bool) ([]ids.JobID, error) {
 	type object struct {
 		name   string
 		target catalog.NameTarget
@@ -53,9 +54,6 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		if err != nil {
 			return err
 		}
-		if !cascade {
-			return dependentsExist(name, target, n)
-		}
 		if err := acct.Hold(len(key) + len(value)); err != nil {
 			return err
 		}
@@ -63,7 +61,25 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		return acct.Pass(len(key) + len(value))
 	})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if !cascade && len(objects) > 0 {
+		for _, o := range objects {
+			if o.target.Kind != catalog.KindTable {
+				continue
+			}
+			d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)
+			if err != nil {
+				return nil, err
+			}
+			if def, ok := d.(*catalog.Table); found && ok && len(def.PendingDDL) > 0 {
+				jid := def.PendingDDL[0].DDLHeader().JobID
+				nsIdent := nameIdent("schema", name)
+				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("DROP SCHEMA of the namespace %s conflicts with active DDL job %s on the table %s.%s; wait for the job to finish, kill it, or add CASCADE", nsIdent, dberr.IdentOf(jid), nsIdent, nameIdent("object", o.name)),
+					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(jid)))
+			}
+		}
+		return nil, dependentsExist(name, objects[0].target, objects[0].name)
 	}
 	dropped := map[catalog.ObjectID]bool{}
 	for _, o := range objects {
@@ -71,21 +87,21 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		case catalog.KindStream:
 			st, err := streamDef(tx, o.target.ID)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			for _, c := range st.Consumers {
 				dropped[c.ID] = true
 			}
 			if err := DropStream(tx, id, o.name, name+"."+o.name, o.target.ID, true); err != nil {
-				return err
+				return nil, err
 			}
 		case catalog.KindQueue:
 			if err := DropQueue(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
-				return err
+				return nil, err
 			}
 		case catalog.KindSchedule:
 			if err := DropSchedule(tx, id, name, o.name, o.target.ID); err != nil {
-				return err
+				return nil, err
 			}
 		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
 		}
@@ -99,7 +115,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		case catalog.KindConsumer:
 			if !dropped[o.target.ID] {
 				if err := DropConsumer(tx, id, name, o.name, o.target.ID); err != nil {
-					return err
+					return nil, err
 				}
 			}
 			continue
@@ -108,39 +124,40 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			types = append(types, droppedType{ns: id, name: o.name, full: name + "." + o.name, id: o.target.ID})
 			continue
 		case catalog.KindNamespace:
-			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, streams, queues, consumers, and schedules", id, o.name, o.target.Kind)
+			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, streams, queues, consumers, and schedules", id, o.name, o.target.Kind)
 		}
 		d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		def, ok := d.(*catalog.Table)
 		if !found || !ok {
-			return fmt.Errorf("drop the namespace %d: the table %d has a name and no descriptor", id, o.target.ID)
+			return nil, fmt.Errorf("drop the namespace %d: the table %d has a name and no descriptor", id, o.target.ID)
 		}
 		tables = append(tables, droppedTable{ns: id, name: o.name, full: name + "." + o.name, def: def})
 		if err := acct.Pass(0); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := dropTables(tx, tables, "DROP SCHEMA"); err != nil {
-		return err
+	killed, err := dropTables(tx, tables, true, "DROP SCHEMA")
+	if err != nil {
+		return nil, err
 	}
 	for _, dt := range types {
 		if err := dropType(tx, dt, "DROP SCHEMA"); err != nil {
-			return err
+			return nil, err
 		}
 		if err := acct.Pass(0); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := deleteObjectGrants(tx, catalog.KindNamespace, name, ""); err != nil {
-		return err
+		return nil, err
 	}
 	if err := tx.Delete(catalog.NameKey(catalog.NoNamespace, name)); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Delete(catalog.DescriptorKey(id))
+	return killed, tx.Delete(catalog.DescriptorKey(id))
 }
 
 // dependentsExist returns the DEPENDENTS_EXIST error of DROP SCHEMA of the

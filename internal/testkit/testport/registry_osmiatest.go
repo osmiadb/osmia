@@ -84,6 +84,7 @@ var registry = []Entry{
 	{Name: DiskSpace, GoIdent: "DiskSpace", Kind: PortDiskFault, Description: "Controls simulated free space and capacity limits on the data directory through the space control request"},
 	{Name: CommitApplyHold, GoIdent: "CommitApplyHold", Kind: PortDiskFault, Description: "Holds a tracked commit immediately after Adjudicator Commit returns and before LeaveCommit runs, so KILL QUERY deterministically races commit completion"},
 	{Name: BackfillChunkHold, GoIdent: "BackfillChunkHold", Kind: PortDiskFault, Description: "Holds an ADD INDEX backfill worker immediately after committing and applying a non-final CursorAfterRow chunk"},
+	{Name: JobFinalizeHold, GoIdent: "JobFinalizeHold", Kind: PortDiskFault, Description: "Holds the Meta DDL stage driver immediately before calling FinalizeDDLJob so KILL JOB deterministically races finalization"},
 	{Name: BackupDestinationUnreachable, GoIdent: "BackupDestinationUnreachable", Kind: PortNetworkFault, Description: "Makes backup object store operations fail as if the backup destination cannot be reached"},
 	{Name: BackupDestinationConflict409, GoIdent: "BackupDestinationConflict409", Kind: PortNetworkFault, Description: "Makes backup object store conditional creates fail with HTTP 409 conflict semantics"},
 	{Name: BackupBaseUploadHold, GoIdent: "BackupBaseUploadHold", Kind: PortNetworkFault, Description: "Pauses a backup base checkpoint upload before writing manifest.pb while the fault is on"},

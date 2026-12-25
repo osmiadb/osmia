@@ -107,6 +107,7 @@ type Runner struct {
 	metaTask      atomic.Pointer[background.Task]
 	workers       []*shardWorker
 	byID          map[ids.ShardID]*shardWorker
+	chunks        chunkTracker
 }
 
 // New constructs a Runner shell without registering background tasks.

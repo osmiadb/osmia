@@ -1,0 +1,194 @@
+//go:build osmiatest
+
+package node
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"testing/synctest"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// TestKillJobRacesFinalizeDDLJobDeterministically stalls the Meta DDL stage
+// driver at JobFinalizeHold immediately before FinalizeDDLJob, commits KILL
+// JOB, releases the hold, and confirms FinalizeDDLJob observes KILLED without
+// publishing the index.
+func TestKillJobRacesFinalizeDDLJobDeterministically(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "data")
+		n, p := openRefNode(t, dir, 0)
+		defer func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+		testport.SetFault(testport.Disk, testport.JobFinalizeHold, true)
+		t.Cleanup(func() { testport.SetFault(testport.Disk, testport.JobFinalizeHold, false) })
+
+		mustRun(t, p, tenant.Key{}, "CREATE TABLE race_t (id INT64, k INT64, PRIMARY KEY (id))")
+		mustRun(t, p, tenant.Key{}, "INSERT INTO race_t (id, k) VALUES (1, 10)")
+
+		sj, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB ALTER TABLE race_t ADD INDEX (k)",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatalf("StartJob: %v", err)
+		}
+		jid, err := ids.ParseJobID(sj.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Drive the background executor until the Meta DDL stage driver blocks
+		// at JobFinalizeHold right before FinalizeDDLJob.
+		quiet := make(chan struct{})
+		go func() {
+			defer close(quiet)
+			n.o.Executor.RunUntilQuiet()
+		}()
+		synctest.Wait()
+		if got := testport.Stalled(testport.Disk, testport.JobFinalizeHold); got != 1 {
+			t.Fatalf("stalled at JobFinalizeHold = %d, want 1", got)
+		}
+
+		// KILL JOB wins the race against FinalizeDDLJob.
+		res, err := p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
+		if err != nil || res.State != "KILLED" || !res.Changed {
+			t.Fatalf("KILL JOB during JobFinalizeHold = (%+v, %v), want {KILLED true}", res, err)
+		}
+
+		// Release JobFinalizeHold; FinalizeDDLJob must observe KILLED and NOT publish the index.
+		testport.SetFault(testport.Disk, testport.JobFinalizeHold, false)
+		<-quiet
+
+		coord := queryprocessor.NewJobCoordinator(p)
+		jobs, err := coord.ListMetaDDLJobs(t.Context())
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("jobs = (%+v, %v), want 1", jobs, err)
+		}
+		if jobs[0].Record.State().String() != "KILLED" {
+			t.Fatalf("final job state = %s, want KILLED", jobs[0].Record.State())
+		}
+		if jobs[0].Header.IsSome() {
+			t.Fatalf("killed job left PendingDDL header: %+v", jobs[0].Header)
+		}
+		v, err := n.meta.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		desc, found, err := catalog.Get(v.Get).Descriptor(jobs[0].Spec.TableID)
+		if err != nil || !found {
+			t.Fatalf("table descriptor = (%v, %v, %v), want found", desc, found, err)
+		}
+		tbl := desc.(*catalog.Table)
+		if len(tbl.Indexes) != 0 || len(tbl.PendingDDL) != 0 {
+			t.Fatalf("table after KILL won finalize race has indexes=%+v pending=%+v, want empty", tbl.Indexes, tbl.PendingDDL)
+		}
+
+		// Once finalized to SUCCEEDED, KILL JOB must fail with INVALID_STATE.
+		sj2, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB ALTER TABLE race_t ADD INDEX (k)",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatalf("second StartJob: %v", err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		_, err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+sj2.JobID+"'", nil, internalcap.MintLoopbackJob())
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.InvalidState {
+			t.Fatalf("KILL JOB after SUCCEEDED = %v, want %s", err, reasons.InvalidState.Reason())
+		}
+	})
+}
+
+// TestSharedTableAddIndexKillAddIndex verifies ADD INDEX -> KILL -> ADD INDEX
+// on a SHARED table cleans up staged index state and publishes the second index.
+func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "data")
+		n, p := openRefNode(t, dir, 0)
+		defer func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+		mustRun(t, p, tenant.Key{}, "CREATE TABLE sh_cycle (id INT64, name STRING, PRIMARY KEY (id)) SHARED")
+		mustRun(t, p, tenant.Key{}, "INSERT INTO sh_cycle (id, name) VALUES (1, 'alpha'), (2, 'beta')")
+
+		// First ADD INDEX: promote to WRITE_ONLY, run one chunk so index entries exist, then KILL JOB.
+		coord := queryprocessor.NewJobCoordinator(p)
+		sj1, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB ALTER TABLE sh_cycle ADD INDEX (name)",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid1, _ := ids.ParseJobID(sj1.JobID)
+		jobs1, _ := coord.ListMetaDDLJobs(t.Context())
+		promoted, err := coord.PromoteDDLJob(t.Context(), jid1, jobs1[0].Spec.TableID, catalog.StageDeleteOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.syncer.SyncAllTo(t.Context(), promoted.CatalogVersion); err != nil {
+			t.Fatal(err)
+		}
+		tasks1, err := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+		if err != nil || len(tasks1) != 1 {
+			t.Fatalf("tasks1 = (%+v, %v), want 1", tasks1, err)
+		}
+		if _, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks1[0], jobs1[0].Record.Owner, 1, false); err != nil {
+			t.Fatal(err)
+		}
+		killRes, err := p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid1.String()+"'", nil, internalcap.MintLoopbackJob())
+		if err != nil || killRes.State != "KILLED" || !killRes.Changed {
+			t.Fatalf("KILL JOB 1 = (%+v, %v), want {KILLED true}", killRes, err)
+		}
+
+		// Second ADD INDEX on the same SHARED table completes cleanly with both rows indexed.
+		sj2, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB ALTER TABLE sh_cycle ADD INDEX (name)",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatalf("StartJob 2: %v", err)
+		}
+		jid2, _ := ids.ParseJobID(sj2.JobID)
+		n.o.Executor.RunUntilQuiet()
+
+		jobs2, err := coord.ListMetaDDLJobs(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st2 string
+		for _, j := range jobs2 {
+			if j.Record.ID == jid2 {
+				st2 = j.Record.State().String()
+			}
+		}
+		if st2 != "SUCCEEDED" {
+			t.Fatalf("second SHARED ADD INDEX state = %s, want SUCCEEDED", st2)
+		}
+		res, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "SELECT id FROM sh_cycle WHERE name = 'beta'"}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 2 {
+			t.Fatalf("SELECT WHERE name = 'beta' = %+v, want single row id=2", res)
+		}
+	})
+}

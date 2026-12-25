@@ -266,6 +266,10 @@ func (r *multiRouter) CatchUpCatalogFor(ctx context.Context, minVersion logentry
 	return nil
 }
 
+func (*multiRouter) AwaitJobStopBarrier(context.Context, ids.JobID, uint64, logentry.LSN) error {
+	return nil
+}
+
 func (r *multiRouter) DropOutbox(_ context.Context, d OutboxDrop) ([]ShardDiscardCount, error) {
 	r.drops = append(r.drops, d)
 	if r.dropErr != nil {

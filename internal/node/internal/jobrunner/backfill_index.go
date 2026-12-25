@@ -87,8 +87,15 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 	job := metaJobs[i]
 
-	outcome, err := cfg.ExecuteAddIndexChunk(ctx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
+	chunkCtx, doneChunk := r.chunks.begin(ctx, task.JobID, task.Expected.StopSeq)
+	outcome, err := cfg.ExecuteAddIndexChunk(chunkCtx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
+	doneChunk()
 	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			w.advance(task)
+			w.clearJob(task.JobID)
+			return background.Next{More: true}, nil
+		}
 		if isLeaderLost(err) {
 			return background.Next{}, nil
 		}

@@ -65,14 +65,17 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		params ParamMap
 		want   reasons.Error
 	}{
-		{"PAUSE JOB of a job of one tenant", tn, "PAUSE JOB $p1", id, reasons.Unimplemented},
-		{"KILL JOB of a job of no tenant", tenant.Key{}, "KILL JOB 'j'", nil, reasons.Unimplemented},
+		{"PAUSE JOB of a job of one tenant", tn, "PAUSE JOB $p1", id, reasons.TypeMismatch},
+		{"PAUSE JOB of a missing job of one tenant", tn, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, reasons.ObjectNotFound},
+		{"KILL JOB of a missing job of no tenant", tenant.Key{}, "KILL JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, reasons.ObjectNotFound},
+		{"KILL JOB of an invalid UUID", tenant.Key{}, "KILL JOB 'j'", nil, reasons.InvalidValue},
 		{"a parameter that the request omits", tn, "RESUME JOB $p1", nil, reasons.InvalidRequest},
 		{"a parameter that the statement does not have", tn, "RESUME JOB 'j'", id, reasons.InvalidRequest},
 		{"a statement of operational control", tenant.Key{}, "PAUSE CONSUMER c", nil, reasons.InvalidRequest},
 		{"START JOB", tenant.Key{}, "START JOB DELETE FROM t", nil, reasons.InvalidRequest},
 	} {
-		wantReason(t, "ControlJob of "+c.name, l.ControlJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob()), c.want)
+		_, err := l.ControlJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob())
+		wantReason(t, "ControlJob of "+c.name, err, c.want)
 	}
 	for _, c := range []struct {
 		name   string

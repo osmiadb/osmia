@@ -388,6 +388,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	ver := snapCatalog
 	if cr.committed {
 		ver = cr.catalogVersion
+		emitJobStateChanged(ctx, p.logger, jobID, jobfmt.JobKindDDL, jobfmt.JobStateRunning)
 	}
 	return StartJobResult{JobID: jobID.String()}, TxMeta{DDL: true, CatalogVersion: ver}, nil
 }

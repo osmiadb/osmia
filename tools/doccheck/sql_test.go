@@ -43,8 +43,8 @@ balance INT64 AS (balance * 100) STORED,
 ` + "```\n\n" + "```sql\n" + `-- A statement that the parser knows only by its first keywords is not
 -- checked.
 ALTER CLUSTER TO 1;
-PAUSE JOB ?;
-PAUSE JOB ? ? @;
+ALTER CLUSTER ?;
+ALTER CLUSTER ? ? @;
 ` + "```\n\n" + "```go\nSELECT FROM;\n```\n",
 	})
 	code, stdout, stderr := runDoccheck("-sql", root)
@@ -130,6 +130,9 @@ func TestParsedInFull(t *testing.T) {
 		statements.DropTable:              true,
 		statements.Explain:                true,
 		statements.StartJob:               true,
+		statements.PauseJob:               true,
+		statements.ResumeJob:              true,
+		statements.KillJob:                true,
 		statements.Emit:                   true,
 		statements.Cancel:                 true,
 		statements.Ack:                    true,

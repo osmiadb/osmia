@@ -389,7 +389,11 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	return nil, s.recordIfAuthFailure(l.ControlJob(ctx, tn, fence, req.GetSql(), ps, jc))
+	res, err := l.ControlJob(ctx, tn, fence, req.GetSql(), ps, jc)
+	if err != nil {
+		return nil, s.recordIfAuthFailure(err)
+	}
+	return &osmiav1.ControlJobResponse{State: res.State, Changed: res.Changed}, nil
 }
 
 // Control runs the statement of the request, of the class of operational

@@ -175,9 +175,12 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	f.wantFenced("StartJob without a token", unfencedJobErr, first[0])
 	_, _, fencedJobErr := f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: ta, SQL: "START JOB DELETE FROM r", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantReason(t, "StartJob with the token of the fence", fencedJobErr, reasons.Unimplemented)
-	wantReason(t, "PAUSE JOB without a token", f.l.ControlJob(t.Context(), f.tn, none, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
-	f.wantFenced("PAUSE JOB with another token", f.l.ControlJob(t.Context(), f.tn, tb, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
-	f.wantFenced("RESUME JOB without a token", f.l.ControlJob(t.Context(), f.tn, none, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
+	_, cjErr := f.l.ControlJob(t.Context(), f.tn, none, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "PAUSE JOB without a token", cjErr, reasons.ObjectNotFound)
+	_, cjErr = f.l.ControlJob(t.Context(), f.tn, tb, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	f.wantFenced("PAUSE JOB with another token", cjErr, first[0])
+	_, cjErr = f.l.ControlJob(t.Context(), f.tn, none, "RESUME JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	f.wantFenced("RESUME JOB without a token", cjErr, first[0])
 
 	f.wantFenced("FENCE TENANT with another token", f.run(tb, step("FENCE TENANT")), first[0])
 	f.wantFenced("FENCE TENANT REPLACE of another fence ID", f.run(tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.Max()))), first[0])
@@ -385,7 +388,8 @@ func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
 	wantReason(t, "a statement without the leadership", err, reasons.LeaderUnavailable)
 	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) { return Commit, nil })
 	wantReason(t, "a commit without the leadership", err, reasons.LeaderUnavailable)
-	wantReason(t, "RESUME JOB without the leadership", f.l.ControlJob(t.Context(), f.tn, ta, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.LeaderUnavailable)
+	_, cjErr := f.l.ControlJob(t.Context(), f.tn, ta, "RESUME JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "RESUME JOB without the leadership", cjErr, reasons.LeaderUnavailable)
 }
 
 // An interactive transaction checks the fence of the last entry at each

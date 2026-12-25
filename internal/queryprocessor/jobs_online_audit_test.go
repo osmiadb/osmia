@@ -1235,7 +1235,7 @@ func TestListMetaDDLJobsLeavesTheTenancyOfADroppedTableUnknown(t *testing.T) {
 	if got := mustSingleDDLJob(t, coord, jid).HasTenant; got != opt.Some(false) {
 		t.Fatalf("HasTenant of a SHARED table = %v, want Some(false)", got)
 	}
-	batch(t, l, step("DROP TABLE sh"))
+	batch(t, l, step("DROP TABLE sh CASCADE"))
 	if got := mustSingleDDLJob(t, coord, jid).HasTenant; got != opt.None[bool]() {
 		t.Fatalf("HasTenant of a dropped table = %v, want None", got)
 	}

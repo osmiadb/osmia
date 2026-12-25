@@ -45,7 +45,7 @@ func TestEveryDefinitionCountsInTheSizeOfTheCatalog(t *testing.T) {
 		t.Fatalf("the failed statements left %d keys, want the 3 keys before them", len(m.keys))
 	}
 
-	if err := DropTable(m, catalog.PublicID, "filler", "public.filler", filler.ID); err != nil {
+	if _, err := DropTable(m, catalog.PublicID, "filler", "public.filler", filler.ID, false); err != nil {
 		t.Fatalf("DROP TABLE: %v", err)
 	}
 	if err := CreateNamespace(m, "s", ns); err != nil {

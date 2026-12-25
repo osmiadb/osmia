@@ -525,8 +525,8 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	// 6. Unimplemented & CLI-local statements keep their own errors ahead of DISK_FULL.
 	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantDiskFullReason(t, "StartJob", err, reasons.Unimplemented)
-	err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j1'", nil, internalcap.MintLoopbackJob())
-	wantDiskFullReason(t, "ControlJob PAUSE JOB", err, reasons.Unimplemented)
+	_, err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	wantDiskFullReason(t, "ControlJob PAUSE JOB missing", err, reasons.ObjectNotFound)
 	for _, sql := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
 		_, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step(sql))
 		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() == reasons.DiskFull {

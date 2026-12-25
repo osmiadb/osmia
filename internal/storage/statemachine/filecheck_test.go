@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // TestCheckFileFindsOtherBytes checks a file of each kind: its own bytes
@@ -98,31 +99,6 @@ func TestCheckFileRefusesAFileOfNoKind(t *testing.T) {
 
 var errReadFault = errors.New("injected read fault")
 
-type readFaultFS struct {
-	vfs.FS
-	fail *atomic.Bool
-}
-
-type readFaultFile struct {
-	vfs.File
-	fail *atomic.Bool
-}
-
-func (f readFaultFS) Open(name string) (vfs.File, error) {
-	h, err := f.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return readFaultFile{File: h, fail: f.fail}, nil
-}
-
-func (f readFaultFile) ReadAt(p []byte, off int64) (int, error) {
-	if f.fail.Load() {
-		return 0, errReadFault
-	}
-	return f.File.ReadAt(p, off)
-}
-
 // TestAHeldFileThatChangesStopsTheMachine reads a held file as a copy does:
 // a check that its caller ends does not stop the Machine. When the file
 // changes, becomes shorter, or fails to read after its check, the second read
@@ -132,9 +108,27 @@ func TestAHeldFileThatChangesStopsTheMachine(t *testing.T) {
 	openHeld := func(t *testing.T) (*statemachine.Machine, vfs.FS, *atomic.Bool, *atomic.Int32, *statemachine.HeldSnapshot, statemachine.SnapshotFile) {
 		t.Helper()
 		mem := vfs.NewMem()
-		fail := &atomic.Bool{}
+		var fail atomic.Bool
 		var broken atomic.Int32
-		m, err := statemachine.Open(readFaultFS{FS: mem, fail: fail}, "state", statemachine.Options{
+		fsys := &vfstest.HookFS{
+			Base: mem,
+			OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Open(name)
+				if err != nil {
+					return nil, err
+				}
+				return &vfstest.HookFile{
+					Base: f,
+					OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+						if fail.Load() {
+							return 0, errReadFault
+						}
+						return base.ReadAt(p, off)
+					},
+				}, nil
+			},
+		}
+		m, err := statemachine.Open(fsys, "state", statemachine.Options{
 			Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: func(error) { broken.Add(1) }},
 		})
 		if err != nil {
@@ -161,7 +155,7 @@ func TestAHeldFileThatChangesStopsTheMachine(t *testing.T) {
 				file = f
 			}
 		}
-		return m, mem, fail, &broken, held, file
+		return m, mem, &fail, &broken, held, file
 	}
 
 	readAll := func(t *testing.T, held *statemachine.HeldSnapshot, path string, sums statemachine.FileSums) (int, error) {

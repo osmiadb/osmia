@@ -535,6 +535,90 @@ func TestBaseMultipartUploadDiskFullAndWatchdogAbort(t *testing.T) {
 	}
 }
 
+func TestBaseMultipartUploadRetryReusesBufferedPart(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	dbID := mustDBID(t)
+	mem := objstore.NewMem()
+	rec := newRecordingStore(mem)
+	bigFile := make([]byte, (11<<20)+17)
+	for i := range bigFile {
+		bigFile[i] = byte(i*31 + (i >> 8) + 7)
+	}
+	sum := sha256.Sum256(bigFile)
+	objKey, err := backupfmt.ObjectBlobKey("meta", sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := newFakeHost(dbID, clk, "meta")
+	host.heldFiles["meta"] = map[string][]byte{"kv/big.sst": bigFile}
+	host.heldLSN["meta"] = 1
+	host.heldTime["meta"] = t0
+	s, err := New(Config{
+		Store:     rec,
+		Retention: time.Hour,
+		Host:      host,
+		Clock:     clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	failOnce := true
+	failed := false
+	rec.onAction = func(op objstore.Op, _ opt.Val[backupfmt.ObjectKey]) error {
+		if failOnce && op == objstore.OpUploadPart {
+			failOnce = false
+			failed = true
+			return objstore.ErrUnreachable
+		}
+		return nil
+	}
+
+	s.mu.Lock()
+	s.enqueueBaseLocked("meta")
+	s.mu.Unlock()
+	sawErr := false
+	done := false
+	for range 32 {
+		more, err := s.stepBase(t.Context())
+		if err != nil {
+			if !sawErr && errors.Is(err, objstore.ErrUnreachable) {
+				sawErr = true
+				continue
+			}
+			t.Fatalf("stepBase: %v", err)
+		}
+		if !more {
+			done = true
+			break
+		}
+	}
+	if !failed || !sawErr {
+		t.Fatalf("expected one injected UploadPart failure (failed=%t sawErr=%t)", failed, sawErr)
+	}
+	if !done {
+		t.Fatal("stepBase did not finish multipart upload retry within 32 steps")
+	}
+	gotEnv, err := mem.Get(t.Context(), objKey)
+	if err != nil {
+		t.Fatalf("multipart object missing: %v", err)
+	}
+	_, gotPayload, err := backupfmt.DecodeEnvelope(gotEnv)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope multipart object: %v", err)
+	}
+	if !bytes.Equal(gotPayload, bigFile) {
+		t.Fatalf("multipart object payload mismatch after UploadPart retry: got %d bytes, want %d", len(gotPayload), len(bigFile))
+	}
+	if inc, err := mem.ListIncomplete(t.Context(), "shards/"); err != nil || len(inc) != 0 {
+		t.Fatalf("expected 0 incomplete uploads after retry completed, got %v, %v", inc, err)
+	}
+}
+
 func TestBaseWatchdogAbortsStalledUpload(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	clk := newFakeClock(t0)

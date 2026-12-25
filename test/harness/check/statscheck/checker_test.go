@@ -684,15 +684,24 @@ func TestR2StatsProbesAndMutationKills(t *testing.T) {
 		if !hasViolation(okPost.Violations(), "SE-8", "encoded tenant key bytes") {
 			t.Fatalf("PostPurgeActivity wrongly excused SE-8 compaction check: %+v", okPost.Violations())
 		}
-		badPre := runCheck(t, Input{
+		badPreWAL := runCheck(t, Input{
 			ShardMap:          sm,
-			LayersByShard:     map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(preRow.Key): string(preRow.Value)}}},
 			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del), at(t, 10, 2, preRow)}},
 			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
 			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {5}},
 		})
-		if !hasViolation(badPre.Violations(), "TN-2", "pre-purge period") {
-			t.Fatalf("PostPurgeActivity wrongly allowed pre-purge period row: %+v", badPre.Violations())
+		if !hasViolation(badPreWAL.Violations(), "TN-2", "wrote pre-purge period") {
+			t.Fatalf("PostPurgeActivity wrongly allowed WAL pre-purge period row: %+v", badPreWAL.Violations())
+		}
+		badPreLayer := runCheck(t, Input{
+			ShardMap:          sm,
+			LayersByShard:     map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(preRow.Key): string(preRow.Value)}}},
+			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del)}},
+			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+		})
+		if !hasViolation(badPreLayer.Violations(), "TN-2", "still has pre-purge period") {
+			t.Fatalf("PostPurgeActivity wrongly allowed live-layer pre-purge period row: %+v", badPreLayer.Violations())
 		}
 		badWrongLSN := runCheck(t, Input{
 			ShardMap:          sm,
@@ -702,6 +711,78 @@ func TestR2StatsProbesAndMutationKills(t *testing.T) {
 		})
 		if !hasViolation(badWrongLSN.Violations(), "TN-2", "revived at LSN 10") {
 			t.Fatalf("PostPurgeActivity with wrong purge LSN excused revival: %+v", badWrongLSN.Violations())
+		}
+
+		// Read-side PostPurgeActivity allows current/post-purge period rows
+		// while rejecting pre-purge period rows.
+		makeRead := func(ts time.Time) StatsReadCheck {
+			s := ts.UTC().Format(time.RFC3339Nano)
+			return StatsReadCheck{
+				View: StatsViewTenantStats, CrossTenant: true,
+				Op: history.Op{ID: 1, Invoked: 10, Ended: 11, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{
+					Columns: []history.Column{{Name: "period_start"}, {Name: "tenant"}},
+					Rows:    [][]history.Value{{{Timestamp: &s}, history.StringValue("t1")}},
+				}}}},
+			}
+		}
+		okRead := runCheck(t, Input{
+			ShardMap:          sm,
+			Ops:               []history.Op{{ID: 0, Invoked: 1, Ended: 2, Outcome: history.OK}},
+			CommitOps:         map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: 0},
+			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del)}},
+			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+			Reads:             []StatsReadCheck{makeRead(time.Unix(1_700_000_000+2*3600, 0).UTC())},
+		})
+		if hasViolation(okRead.Violations(), "TN-2", "") {
+			t.Fatalf("PostPurgeActivity failed to allow post-purge period read row: %+v", okRead.Violations())
+		}
+		badPreRead := runCheck(t, Input{
+			ShardMap:          sm,
+			Ops:               []history.Op{{ID: 0, Invoked: 1, Ended: 2, Outcome: history.OK}},
+			CommitOps:         map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: 0},
+			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del)}},
+			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+			Reads:             []StatsReadCheck{makeRead(time.Unix(1_700_000_000+1*3600, 0).UTC())},
+		})
+		if !hasViolation(badPreRead.Violations(), "TN-2", "returned purged tenant") {
+			t.Fatalf("PostPurgeActivity wrongly allowed pre-purge period read row: %+v", badPreRead.Violations())
+		}
+	})
+
+	t.Run("post-drain probe requires self row when SelfQueryTag is set", func(t *testing.T) {
+		cols := []history.Column{{Name: "id"}, {Name: "tag"}, {Name: "statement"}}
+		empty := runCheck(t, Input{
+			ShardMap: sm,
+			DrainedQueries: []DrainedQueriesCheck{{
+				SelfQueryTag: opt.Some("probe.tag"),
+				Op: history.Op{
+					ID:       1,
+					Outcome:  history.OK,
+					Response: &history.Response{Results: []history.StepResult{{Columns: cols}}},
+				},
+			}},
+		})
+		if !hasViolation(empty.Violations(), "OP-3", "omitted its own row") {
+			t.Fatalf("empty system.queries probe with SelfQueryTag missed OP-3: %+v", empty.Violations())
+		}
+		withSelf := runCheck(t, Input{
+			ShardMap: sm,
+			DrainedQueries: []DrainedQueriesCheck{{
+				SelfQueryTag: opt.Some("probe.tag"),
+				Op: history.Op{
+					ID:      1,
+					Outcome: history.OK,
+					Response: &history.Response{Results: []history.StepResult{{
+						Columns: cols,
+						Rows:    [][]history.Value{{history.UUIDValue("019512ef-0000-7000-8000-000000000001"), history.StringValue("probe.tag"), history.StringValue("SELECT id, tag, statement FROM system.queries")}},
+					}}},
+				},
+			}},
+		})
+		if hasViolation(withSelf.Violations(), "OP-3", "") {
+			t.Fatalf("valid self-row probe got unexpected OP-3: %+v", withSelf.Violations())
 		}
 	})
 }

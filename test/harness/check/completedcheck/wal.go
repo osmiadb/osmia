@@ -181,7 +181,7 @@ func checkWALAndEV12(
 				activePuts        = map[recordKey]bool{}
 				pendingPuts       = map[recordKey]bool{}
 				dlqPuts           = map[recordKey]consumerkey.DeadLetterReason{}
-				dlqDels           = map[recordKey]bool{}
+				dlqDels           = map[recordKey][]ids.EpochMicros{}
 			)
 
 			for _, m := range e.Mutations {
@@ -193,11 +193,6 @@ func checkWALAndEV12(
 				case logentry.TableDeleteRange:
 					if checkcore.IsCompletedRange(mut) {
 						compRanges = append(compRanges, mut)
-						if oid, tn, rest, err := consumerkey.DecodeCompletedEventPrefix(mut.Lower); err == nil && len(rest) == 0 && tn.HasTenant() {
-							if want, serr := consumerkey.CompletedEventSpan(oid, tn.Scope()); serr == nil && bytes.Equal(mut.Lower, want.Start) && bytes.Equal(mut.Upper, want.End) {
-								checkcore.RecordPurgeLSN(ws.purges, sid, tn, cm.LSN)
-							}
-						}
 					}
 					if checkcore.IsConsumerRange(mut) {
 						cstateRanges = append(cstateRanges, mut)
@@ -218,6 +213,7 @@ func checkWALAndEV12(
 						if tn, rest, err := keyspace.DecodeTenantStatsPrefix(mut.Lower); err == nil && len(rest) == 0 && tn.HasTenant() {
 							if want, serr := keyspace.TenantStatsSpan(tn.Scope()); serr == nil && bytes.Equal(mut.Lower, want.Start) && bytes.Equal(mut.Upper, want.End) {
 								statsPurgeTenants[tn] = true
+								checkcore.RecordPurgeLSN(ws.purges, sid, tn, cm.LSN)
 							}
 						}
 					}
@@ -288,7 +284,10 @@ func checkWALAndEV12(
 								}
 							case consumerMarkDLQ:
 								if len(rest) == 1+8+16 {
-									dlqDels[recordKey{objID: objID, tenant: tn, eventID: [16]byte(rest[9:])}] = true
+									if _, _, dlqAt, evID, derr := consumerkey.DecodeConsumerDLQKey(mut.Key); derr == nil {
+										rk := recordKey{objID: objID, tenant: tn, eventID: evID}
+										dlqDels[rk] = append(dlqDels[rk], dlqAt)
+									}
 								}
 							}
 						}
@@ -322,7 +321,8 @@ func checkWALAndEV12(
 				}
 			}
 
-			explicitAcks := explicitAckEvents(in, e, sid, cm.LSN)
+			explicitActions := explicitSettlementActions(in, e, sid, cm.LSN)
+			leaderMicros := ids.EpochMicros(e.LeaderTime.UnixMicro())
 			retentionDroppedBudget := map[ids.ObjectID]uint64{}
 			for _, cid := range slices.Sorted(maps.Keys(curDropped)) {
 				cur := curDropped[cid]
@@ -365,16 +365,21 @@ func checkWALAndEV12(
 						in.Findings.AddViolation("EV-12", "shard %q commit LSN %d moved object %d event %x to DLQ with unknown reason %d", sid, cm.LSN, rk.objID, rk.eventID, reason)
 						continue
 					}
-				} else if rec, wrote := puts02[rk]; wrote && dlqDels[rk] &&
-					(rec.Outcome == consumerkey.CompletedOutcomeTerm ||
-						rec.Outcome == consumerkey.CompletedOutcomeMaxDeliver ||
-						rec.Outcome == consumerkey.CompletedOutcomeMaxDefer) {
+				} else if rec, wrote := puts02[rk]; wrote && slices.Contains(dlqDels[rk], leaderMicros) {
 					// putDeadLetter and same-commit DLQ size eviction coalesce
-					// to TableDelete(0x0a), leaving no dlqPut in the entry.
-					outcome = rec.Outcome
+					// to TableDelete(0x0a) at LeaderTime, leaving no dlqPut in the entry.
+					if actions, hasExplicit := explicitActions[rk.eventID]; hasExplicit {
+						outcome = expectedDLQOutcomeFromActions(actions, rec.Outcome)
+					} else if rec.Outcome == consumerkey.CompletedOutcomeTerm ||
+						rec.Outcome == consumerkey.CompletedOutcomeMaxDeliver ||
+						rec.Outcome == consumerkey.CompletedOutcomeMaxDefer {
+						outcome = rec.Outcome
+					} else {
+						outcome = consumerkey.CompletedOutcomeAck
+					}
 				} else if _, wrote := puts02[rk]; wrote {
 					outcome = consumerkey.CompletedOutcomeAck
-				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamVisDels, retentionUsed, retentionDroppedBudget, explicitAcks) {
+				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamVisDels, retentionUsed, retentionDroppedBudget, explicitActions) {
 					// Stream max_age / max_size retention removes a Consumer's
 					// active state while deleting all three stream indexes and
 					// incrementing DroppedUnconsumedCount without calling comp.record.
@@ -447,7 +452,6 @@ func checkWALAndEV12(
 				return compareRecordKey(a, b)
 			})
 			evictedCount := map[ids.ObjectID]int{}
-			leaderMicros := ids.EpochMicros(e.LeaderTime.UnixMicro())
 
 			for _, rk := range evictKeys {
 				delRec := preState[rk]
@@ -653,7 +657,7 @@ func commitDefinitelyFull(in Input, sid ids.ShardID, lsn logentry.LSN) bool {
 	return history.DefinitelyFull(in.SpaceWindows, op.Request.Life, op.Invoked, op.Ended)
 }
 
-func explicitAckEvents(in Input, e logentry.Entry, sid ids.ShardID, lsn logentry.LSN) map[[16]byte]bool {
+func explicitSettlementActions(in Input, e logentry.Entry, sid ids.ShardID, lsn logentry.LSN) map[[16]byte]map[string]bool {
 	if len(in.Ops) == 0 {
 		return nil
 	}
@@ -675,9 +679,11 @@ func explicitAckEvents(in Input, e logentry.Entry, sid ids.ShardID, lsn logentry
 	if !ok || len(settlements) == 0 {
 		return nil
 	}
-	var out map[[16]byte]bool
+	var out map[[16]byte]map[string]bool
 	for _, s := range settlements {
-		if s.Action != history.SettleAck {
+		switch s.Action {
+		case history.SettleAck, history.SettleTerm, history.SettleNak, history.SettleDefer:
+		default:
 			continue
 		}
 		evID, err := parseUUID16(s.EventID)
@@ -685,11 +691,37 @@ func explicitAckEvents(in Input, e logentry.Entry, sid ids.ShardID, lsn logentry
 			continue
 		}
 		if out == nil {
-			out = map[[16]byte]bool{}
+			out = map[[16]byte]map[string]bool{}
 		}
-		out[evID] = true
+		if out[evID] == nil {
+			out[evID] = map[string]bool{}
+		}
+		out[evID][s.Action] = true
 	}
 	return out
+}
+
+func expectedDLQOutcomeFromActions(actions map[string]bool, recorded consumerkey.CompletedOutcome) consumerkey.CompletedOutcome {
+	if actions[history.SettleAck] {
+		return consumerkey.CompletedOutcomeAck
+	}
+	var allowed []consumerkey.CompletedOutcome
+	if actions[history.SettleTerm] {
+		allowed = append(allowed, consumerkey.CompletedOutcomeTerm)
+	}
+	if actions[history.SettleNak] {
+		allowed = append(allowed, consumerkey.CompletedOutcomeMaxDeliver)
+	}
+	if actions[history.SettleDefer] {
+		allowed = append(allowed, consumerkey.CompletedOutcomeMaxDefer)
+	}
+	if len(allowed) == 0 {
+		return consumerkey.CompletedOutcomeAck
+	}
+	if slices.Contains(allowed, recorded) {
+		return recorded
+	}
+	return allowed[0]
 }
 
 func consumeStreamRetentionExcuse(
@@ -699,12 +731,12 @@ func consumeStreamRetentionExcuse(
 	visDels map[streamTenantKey]streamVisDelCounts,
 	used map[consumerTenantKey]int,
 	droppedBudget map[ids.ObjectID]uint64,
-	explicitAcks map[[16]byte]bool,
+	explicitActions map[[16]byte]map[string]bool,
 ) bool {
 	if !hasCfg || effectiveKind(cfg) != ObjectKindConsumer || cfg.StreamID == 0 {
 		return false
 	}
-	if explicitAcks[rk.eventID] {
+	if explicitActions[rk.eventID][history.SettleAck] {
 		return false
 	}
 	// No StreamDelete is required: the Stream keeps the position of an event

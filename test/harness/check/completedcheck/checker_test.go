@@ -1224,17 +1224,55 @@ func TestR2CompletedProbesAndMutationKills(t *testing.T) {
 			t.Fatalf("pre-purge marker missed after reuse: %+v", q7Marker.Violations())
 		}
 
-		// WAL-derived purge LSN (no explicit PurgeLSN) allows post-purge reuse and rejects pre-purge surviving row.
+		// WAL-derived purge LSN (no explicit PurgeLSN) uses TenantStatsSpan (0x25)
+		// to allow post-purge reuse while rejecting pre-purge surviving rows.
+		ts, _ := keyspace.TenantStatsSpan(tn.Scope())
 		walPurgeReuse := runCheck(t, Input{
 			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20),
 			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
-				mustEncodeEntry(t, 3, logentry.TableDeleteRange{Lower: cs.Start, Upper: cs.End}, logentry.TableDeleteRange{Lower: es.Start, Upper: es.End}),
+				mustEncodeEntry(t, 3,
+					logentry.TableDeleteRange{Lower: ts.Start, Upper: ts.End},
+					logentry.TableDeleteRange{Lower: cs.Start, Upper: cs.End},
+					logentry.TableDeleteRange{Lower: es.Start, Upper: es.End},
+				),
 				cm7,
 			}},
 			PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid}},
 		})
 		if len(walPurgeReuse.Violations()) != 0 {
 			t.Fatalf("WAL-derived purge LSN failed to allow post-purge reuse: %+v", walPurgeReuse.Violations())
+		}
+
+		// A stream/consumer truncate clears only the truncated object's 0x26
+		// span (without 0x25 TenantStatsSpan) and must not advance the tenant's
+		// purge LSN across sibling objects.
+		const sibObj ids.ObjectID = 98
+		csSib, _ := consumerkey.ConsumerStateSpan(sibObj, tn.Scope())
+		esSib, _ := consumerkey.CompletedEventSpan(sibObj, tn.Scope())
+		ssSib, _ := streamkey.StreamEventSpan(77, tn.Scope())
+		truncNotPurge := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			Objects: []ObjectConfig{
+				{ID: po, Kind: ObjectKindConsumer, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20},
+				{ID: sibObj, Kind: ObjectKindConsumer, StreamID: 77, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20},
+			},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 3,
+					logentry.TableDeleteRange{Lower: ts.Start, Upper: ts.End},
+					logentry.TableDeleteRange{Lower: cs.Start, Upper: cs.End},
+					logentry.TableDeleteRange{Lower: es.Start, Upper: es.End},
+				),
+				cm7,
+				mustEncodeEntry(t, 12,
+					logentry.TableDeleteRange{Lower: ssSib.Start, Upper: ssSib.End},
+					logentry.TableDeleteRange{Lower: csSib.Start, Upper: csSib.End},
+					logentry.TableDeleteRange{Lower: esSib.Start, Upper: esSib.End},
+				),
+			}},
+			PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3)}},
+		})
+		if len(truncNotPurge.Violations()) != 0 {
+			t.Fatalf("object-scoped truncate falsely advanced tenant purge LSN: %+v", truncNotPurge.Violations())
 		}
 
 		// CommitOps resolves purge window when PurgeOp is absent.
@@ -1572,6 +1610,63 @@ func TestR2CompletedProbesAndMutationKills(t *testing.T) {
 		})
 		if !hasViolation(withoutDLQDel.Violations(), "EV-12", "want ACK") {
 			t.Fatalf("active delete with TERM and no DLQ put/delete missed EV-12: %+v", withoutDLQDel.Violations())
+		}
+
+		// Cross-check pre-send CausalSettlements action and exact LeaderTime match.
+		for _, tc := range []struct {
+			name    string
+			action  string
+			out     consumerkey.CompletedOutcome
+			dlqAt   ids.EpochMicros
+			wantSub string
+		}{
+			{"explicit ACK recorded TERM", history.SettleAck, consumerkey.CompletedOutcomeTerm, T, "want ACK"},
+			{"explicit TERM recorded MAX_DELIVER", history.SettleTerm, consumerkey.CompletedOutcomeMaxDeliver, T, "want TERM"},
+			{"stale DLQ tombstone timestamp", history.SettleTerm, consumerkey.CompletedOutcomeTerm, T - 1_000_000, "want ACK"},
+			{"matching TERM at LeaderTime", history.SettleTerm, consumerkey.CompletedOutcomeTerm, T, ""},
+			{"matching NAK recorded MAX_DELIVER at LeaderTime", history.SettleNak, consumerkey.CompletedOutcomeMaxDeliver, T, ""},
+			{"matching DEFER recorded MAX_DEFER at LeaderTime", history.SettleDefer, consumerkey.CompletedOutcomeMaxDefer, T, ""},
+		} {
+			ev, evs := makeUUID(0x73)
+			rkC, rvC, tkC, _ := putCompletedRecord(t, map[string]string{}, po, tn, ev, T, tc.out)
+			dkC, derr := consumerkey.ConsumerDLQKey(po, tn, tc.dlqAt, ev)
+			if derr != nil {
+				t.Fatal(derr)
+			}
+			ops, oerr := history.Ops([]history.Event{
+				{Index: 0, Kind: history.InvokeRequestEvent{Request: history.Request{
+					EntryPoint: history.EntryGRPC,
+					Body: history.ExecuteTxRequest{
+						Steps:             []history.Step{{SQL: "SELECT 1"}},
+						CausalSettlements: []history.CausalSettlement{{EventID: evs, Action: tc.action, Target: "q"}},
+					},
+				}}},
+				{Index: 1, Kind: history.EndRequestEvent{Outcome: history.OK}},
+			})
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			f := runCheck(t, Input{
+				ShardMap:  sm,
+				Ops:       ops,
+				CommitOps: map[checkcore.CommitRef]int{{Shard: sid, LSN: 1}: 0},
+				Objects:   ob(ObjectKindConsumer, 9, 1<<20),
+				CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+					mustEncodeEntry(t, 1,
+						logentry.TableDelete{Key: activeKey(t, po, tn, ev)},
+						logentry.TableDelete{Key: dkC},
+						logentry.TablePut{Key: rkC, Value: rvC},
+						logentry.TablePut{Key: tkC},
+					),
+				}},
+			})
+			if tc.wantSub == "" {
+				if hasViolation(f.Violations(), "EV-12", "") {
+					t.Errorf("%s got unexpected EV-12 violations: %+v", tc.name, f.Violations())
+				}
+			} else if !hasViolation(f.Violations(), "EV-12", tc.wantSub) {
+				t.Errorf("%s missed EV-12 %q: %+v", tc.name, tc.wantSub, f.Violations())
+			}
 		}
 	})
 

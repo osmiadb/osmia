@@ -27,6 +27,7 @@ const (
 	OutboxAckHold      = "outbox_ack_hold"
 	DiskSpace          = "disk_space"
 	CommitApplyHold    = "commit_apply_hold"
+	BackfillChunkHold  = "backfill_chunk_hold"
 
 	// The network faults.
 	BackupDestinationUnreachable = "backup_destination_unreachable"

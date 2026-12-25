@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -20,10 +20,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const (
@@ -96,10 +95,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 	}
 	paused, err := c.IsBackgroundPaused(ctx)
 	if err != nil {
-		if isLeaderLost(err) {
-			return ChunkNotLeader{}, nil
-		}
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 	if paused {
 		return ChunkBackgroundPaused{}, nil
@@ -109,10 +105,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 	}
 	metaJobs, err := c.ListMetaDDLJobs(ctx)
 	if err != nil {
-		if isLeaderLost(err) {
-			return ChunkNotLeader{}, nil
-		}
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 	var spec jobfmt.DDLJobSpec
 	foundJob := false
@@ -131,10 +124,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 	}
 	allowed, err := c.CheckDDLJobPrivilege(ctx, spec, owner)
 	if err != nil {
-		if isLeaderLost(err) {
-			return ChunkNotLeader{}, nil
-		}
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 	if !allowed {
 		return ChunkFailed{
@@ -148,17 +138,11 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 	if useAlone {
 		confirmed, err := p.readLSN(ctx)
 		if err != nil {
-			if isLeaderLost(err) {
-				return ChunkNotLeader{}, nil
-			}
-			return nil, err
+			return classifyChunkError(err, maxRows)
 		}
 		alone, err = p.adj.Alone(ctx)
 		if err != nil {
-			if isLeaderLost(err) {
-				return ChunkNotLeader{}, nil
-			}
-			return nil, err
+			return classifyChunkError(err, maxRows)
 		}
 		defer alone.End()
 		minLSN = max(confirmed, alone.LSN())
@@ -170,10 +154,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 		s, err = p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, 0)
 	}
 	if err != nil {
-		if isLeaderLost(err) {
-			return ChunkNotLeader{}, nil
-		}
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 
 	catReader := s.Catalog().Reader(s.Get)
@@ -215,7 +196,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 
 	progRaw, hasProg, err := tx.Get(nil, progKey)
 	if err != nil {
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 	if hasProg {
 		prog, derr := jobfmt.DecodeJobProgress(progRaw)
@@ -303,10 +284,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 			return nil
 		})
 		if scanErr != nil && !errors.Is(scanErr, errBackfillChunkDone) {
-			if de, isDB := errors.AsType[*dberr.Error](scanErr); isDB {
-				return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
-			}
-			return nil, scanErr
+			return classifyChunkError(scanErr, maxRows)
 		}
 	}
 
@@ -327,177 +305,201 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 		return nil, err
 	}
 	if err := tx.Put(progKey, encodedProg); err != nil {
-		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-			return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
-		}
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 
 	req, failure, err := tx.Request()
 	if err != nil {
-		return nil, err
+		return classifyChunkError(err, maxRows)
 	}
 	if failure != nil {
-		if de, isDB := errors.AsType[*dberr.Error](failure); isDB {
-			return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
-		}
-		return nil, failure
+		return classifyChunkError(failure, maxRows)
 	}
 	req.Tenant = sharedrefs.RefTenant(tenant.Key{})
 	req.DiskFullPolicy = commitrequest.DiskFullRejectClient
+	req.Writes = stripBackfillWrites(req.Writes, backfillWrites)
 	req.BackfillWrites = backfillWrites
 	req.RowOriginWrites = nil
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
-			return nil, err
+			return classifyChunkError(err, maxRows)
 		}
 	}
 	if err := closeTx(); err != nil {
 		return nil, err
 	}
 
-	sent := false
-	sendFn := func(ctx context.Context, r commitrequest.Request) (commitrequest.Answer, error) {
-		if useAlone && !sent {
-			sent = true
-			return alone.Commit(ctx, r)
-		}
-		sent = true
-		return p.adj.Commit(ctx, r)
+	var ans commitrequest.Answer
+	if useAlone {
+		ans, err = alone.Commit(ctx, req)
+	} else {
+		ans, err = p.adj.Commit(ctx, req)
 	}
-	for {
-		ans, err := sendFn(ctx, req)
-		if err != nil {
-			if isLeaderLost(err) {
-				return ChunkNotLeader{}, nil
-			}
-			if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-				if de.Reason() == reasons.DiskFull {
-					return ChunkDiskFull{}, nil
-				}
-				return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
-			}
-			return nil, err
+	if err != nil {
+		return classifyChunkError(err, maxRows)
+	}
+	switch ans.Kind {
+	case commitrequest.Aborted:
+		return ChunkConflict{LastLSN: ans.LSN}, nil
+	case commitrequest.BuildAgain:
+		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
+		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
+			return ChunkFenceChanged{}, nil
 		}
-		switch ans.Kind {
-		case commitrequest.Aborted:
-			return ChunkConflict{LastLSN: ans.LSN}, nil
-		case commitrequest.BuildAgain:
-			rebuilt, berr := buildChunkAgain(ctx, p, tx, req, task, backfillWrites, ans.Catalog)
-			if errors.Is(berr, rowwrite.ErrChunkFenceChanged) {
-				return ChunkFenceChanged{}, nil
-			}
-			if cf, isConflict := errors.AsType[conflictError](berr); isConflict {
-				return ChunkConflict{LastLSN: cf.last}, nil
-			}
-			if berr != nil {
-				if isLeaderLost(berr) {
-					return ChunkNotLeader{}, nil
-				}
-				if de, isDB := errors.AsType[*dberr.Error](berr); isDB {
-					if de.Reason() == reasons.DiskFull {
-						return ChunkDiskFull{}, nil
-					}
-					return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
-				}
-				return nil, berr
-			}
-			req = rebuilt
-			continue
-		case commitrequest.Unknown:
-			return ChunkConflict{LastLSN: ans.LSN}, nil
-		case commitrequest.Committed:
-			p.snapshots.Expire()
-			if err := p.applied(ctx, ans.Ticket); err != nil {
-				if isLeaderLost(err) {
-					return ChunkNotLeader{}, nil
-				}
-				return nil, err
-			}
-			return ChunkAdvanced{ProcessedRows: nextProcessed, Done: reachedEnd}, nil
+		if ferr != nil {
+			return classifyChunkError(ferr, maxRows)
 		}
+		return ChunkConflict{LastLSN: target}, nil
+	case commitrequest.Unknown:
+		return ChunkConflict{LastLSN: ans.LSN}, nil
+	case commitrequest.Committed:
+		p.snapshots.Expire()
+		if err := p.applied(ctx, ans.Ticket); err != nil {
+			return classifyChunkError(err, maxRows)
+		}
+		if !reachedEnd {
+			testport.Stall(testport.Disk, testport.BackfillChunkHold)
+		}
+		return ChunkAdvanced{ProcessedRows: nextProcessed, Done: reachedEnd}, nil
+	default:
+		return ChunkConflict{LastLSN: ans.LSN}, nil
 	}
 }
 
-func buildChunkAgain(ctx context.Context, p *Processor, tx *txn.Tx, req commitrequest.Request, task PendingAddIndexTask, backfillWrites []commitrequest.Range, lsn logentry.LSN) (commitrequest.Request, error) {
+func stripBackfillWrites(writes, backfill []commitrequest.Range) []commitrequest.Range {
+	if len(backfill) == 0 || len(writes) == 0 {
+		return writes
+	}
+	bf := make(map[string]struct{}, len(backfill))
+	for _, r := range backfill {
+		bf[string(r.Lower)] = struct{}{}
+	}
+	return slices.DeleteFunc(writes, func(r commitrequest.Range) bool {
+		if len(r.Upper) != len(r.Lower)+1 || r.Upper[len(r.Lower)] != 0 || !bytes.Equal(r.Upper[:len(r.Lower)], r.Lower) {
+			return false
+		}
+		_, ok := bf[string(r.Lower)]
+		return ok
+	})
+}
+
+type chunkErrClass uint8
+
+const (
+	chunkErrUnknown chunkErrClass = iota
+	chunkErrNotLeader
+	chunkErrDiskFull
+	chunkErrConflict
+	chunkErrTooLarge
+	chunkErrPermanent
+)
+
+var chunkErrClasses = reasons.NewTable(reasons.Cases[chunkErrClass]{
+	TxConflict:            chunkErrConflict,
+	LeaderUnavailable:     chunkErrNotLeader,
+	IssuerKeysUnavailable: chunkErrUnknown,
+	CommitResultUnknown:   chunkErrConflict,
+	QueryKilled:           chunkErrUnknown,
+	AssertionFailed:       chunkErrUnknown,
+	ReceiptInvalid:        chunkErrUnknown,
+	WatermarkInvalid:      chunkErrUnknown,
+	IdempotencyKeyReused:  chunkErrUnknown,
+	CheckViolation:        chunkErrUnknown,
+	NotNullViolation:      chunkErrUnknown,
+	ReferenceViolation:    chunkErrUnknown,
+	DependentsExist:       chunkErrUnknown,
+	JobInProgress:         chunkErrUnknown,
+	InvalidState:          chunkErrUnknown,
+	TenantNotDrained:      chunkErrUnknown,
+	TenantFenced:          chunkErrUnknown,
+	UniqueViolation:       chunkErrUnknown,
+	NamedEventExists:      chunkErrUnknown,
+	ObjectAlreadyExists:   chunkErrUnknown,
+	ObjectNotFound:        chunkErrPermanent,
+	SqlSyntax:             chunkErrUnknown,
+	TypeMismatch:          chunkErrUnknown,
+	TenantMismatch:        chunkErrUnknown,
+	InvalidRequest:        chunkErrUnknown,
+	InvalidValue:          chunkErrPermanent,
+	ValueOutOfRange:       chunkErrPermanent,
+	DivisionByZero:        chunkErrUnknown,
+	BufferFull:            chunkErrUnknown,
+	TenantQuotaExceeded:   chunkErrUnknown,
+	DiskFull:              chunkErrDiskFull,
+	TxTooLarge:            chunkErrTooLarge,
+	SnapshotExpired:       chunkErrConflict,
+	SizeLimitExceeded:     chunkErrPermanent,
+	ServerBusy:            chunkErrConflict,
+	DeadlineExceeded:      chunkErrUnknown,
+	Cancelled:             chunkErrUnknown,
+	PermissionDenied:      chunkErrPermanent,
+	Unauthenticated:       chunkErrUnknown,
+	Unimplemented:         chunkErrUnknown,
+	Internal:              chunkErrUnknown,
+})
+
+func classifyChunkError(err error, maxRows int) (ChunkOutcome, error) {
+	if isLeaderLost(err) {
+		return ChunkNotLeader{}, nil
+	}
+	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
+		return ChunkConflict{}, nil
+	}
+	if cf, isConflict := errors.AsType[conflictError](err); isConflict {
+		return ChunkConflict{LastLSN: cf.last}, nil
+	}
+	if _, defChanged := errors.AsType[txn.DefinitionChanged](err); defChanged {
+		return ChunkConflict{}, nil
+	}
+	if de, isDB := errors.AsType[*dberr.Error](err); isDB {
+		switch chunkErrClasses.Get(de.Reason()) {
+		case chunkErrNotLeader:
+			return ChunkNotLeader{}, nil
+		case chunkErrDiskFull:
+			return ChunkDiskFull{}, nil
+		case chunkErrConflict:
+			return ChunkConflict{}, nil
+		case chunkErrTooLarge:
+			if maxRows == 1 {
+				return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
+			}
+			return ChunkConflict{}, nil
+		case chunkErrPermanent:
+			return ChunkFailed{Reason: de.Reason(), Message: de.Error()}, nil
+		case chunkErrUnknown:
+			return nil, err
+		}
+	}
+	return nil, err
+}
+
+func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingAddIndexTask, lsn logentry.LSN) (logentry.LSN, error) {
 	committed, err := p.readLSN(ctx)
 	if err != nil {
-		return commitrequest.Request{}, err
+		return 0, err
 	}
-	if err := p.waitApplied(ctx, max(lsn, committed)); err != nil {
-		return commitrequest.Request{}, err
+	target := max(lsn, committed)
+	if err := p.waitApplied(ctx, target); err != nil {
+		return 0, err
 	}
 	view, err := p.storage.View()
 	if err != nil {
-		return commitrequest.Request{}, snapshots.StateStopped()
+		return 0, snapshots.StateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
 	cat := v.Reader(view.Get)
 	desc, found, err := cat.Descriptor(task.TableID)
-	if err == nil && found {
-		if tbl, isTbl := desc.(*catalog.Table); isTbl {
+	if err == nil {
+		if !found {
+			err = rowwrite.ErrChunkFenceChanged
+		} else if tbl, isTbl := desc.(*catalog.Table); isTbl {
 			err = rowwrite.CheckChunkFence(tbl, task.Expected)
 		} else {
 			err = rowwrite.ErrChunkFenceChanged
 		}
-	} else if err == nil {
-		err = rowwrite.ErrChunkFenceChanged
-	}
-	if err != nil {
-		p.catalogs.Release(v)
-		return commitrequest.Request{}, errors.Join(err, view.Close())
-	}
-
-	var newMarks []commitrequest.Mark
-	var newRaises []commitrequest.CounterRaise
-	cb := rowwrite.ChunkBuilder{
-		Expected: task.Expected,
-		Builder: rowwrite.Builder{
-			Default: func(def *catalog.Table, col catalog.Column) (types.Value, error) {
-				return bind.ColumnDefault(def, col, tx.Time(), p.lead)
-			},
-			Check: func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
-				return bind.CheckRow(cat, def, name, nameIdent, ck, row)
-			},
-			Catalog: cat,
-			Scan:    view.Scan,
-			AllocRowID: func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error) {
-				m, kerr := rowwrite.RowIDCounterMark(tableID, kt)
-				if kerr != nil {
-					return 0, kerr
-				}
-				n, terr := p.txLeader(nil).TakeNumber(ctx, m, math.MaxUint64, 0, view.LSN())
-				if d, deleted := errors.AsType[commitrequest.CounterDeleted](terr); deleted {
-					return 0, conflictError{last: d.Deleted, reason: commitrequest.Conflict}
-				}
-				if terr != nil {
-					return 0, terr
-				}
-				if n == 0 {
-					return 0, dberr.New(reasons.ValueOutOfRange, "the row ID counter of the table reached its maximum value and has no row ID for the row")
-				}
-				newMarks = append(newMarks, m)
-				newRaises = append(newRaises, commitrequest.CounterRaise{Key: m.Key, Limit: math.MaxUint64, Floor: n})
-				return ids.RowID(n), nil
-			},
-		},
-	}
-	req, err = tx.BuildAgain(req, view, v, cb)
-	if err == nil {
-		req.RebuildReads.Snapshot = view.LSN()
-		req.BackfillWrites = backfillWrites
-		req.RowOriginWrites = nil
-		mergeCounterMarks(&req, newMarks, newRaises)
-		if p.holdsShared() {
-			err = ComputeSharedDataDelta(&req, view.Get, cat)
-		}
 	}
 	p.catalogs.Release(v)
-	err = errors.Join(err, view.Close())
-	if d, ok := errors.AsType[txn.DefinitionChanged](err); ok {
-		return commitrequest.Request{}, conflictError{last: lsn, reason: commitrequest.Conflict, read: d.Read}
-	}
-	return req, err
+	return target, errors.Join(err, view.Close())
 }
 
 func isLeaderLost(err error) bool {

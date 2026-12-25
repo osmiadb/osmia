@@ -16,14 +16,17 @@ type bitmapCol struct {
 	isArray bool
 }
 
-// bitmapColumns returns a map from column position in def to its single-column
-// bitmap index.
+// bitmapColumns returns a map from column position in def to its public
+// single-column bitmap index.
 func bitmapColumns(def *catalog.Table) map[catalog.ColPos]bitmapCol {
 	if len(def.Indexes) == 0 {
 		return nil
 	}
 	cols := make(map[catalog.ColPos]bitmapCol, len(def.Indexes))
 	for _, ix := range def.Indexes {
+		if ix.Stage != catalog.StagePublic {
+			continue
+		}
 		pos, ok := def.ColumnIndex(ix.Column)
 		if !ok {
 			continue
@@ -35,6 +38,9 @@ func bitmapColumns(def *catalog.Table) map[catalog.ColPos]bitmapCol {
 			name:    c.Name,
 			isArray: c.Type.Kind() == types.Array,
 		}
+	}
+	if len(cols) == 0 {
+		return nil
 	}
 	return cols
 }

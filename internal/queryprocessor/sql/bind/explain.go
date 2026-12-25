@@ -14,6 +14,7 @@ type Explain struct {
 }
 
 func (*Explain) bound()                                                          {}
+func (s *Explain) accept(v statementVisitors)                                    { v.dml.explain(s) }
 func (*Explain) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindExplain binds EXPLAIN <statement>. The statement binds as it binds
@@ -47,9 +48,8 @@ func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 	return &Explain{Statement: s}, nil
 }
 
-// bindStartJob binds START JOB <statement>. The statement binds as it binds
-// alone, with the rules of a statement of a job, and fails where it fails to
-// bind. This server runs no job, so a statement that binds fails with
+// bindStartJob binds START JOB <statement>. START JOB ALTER TABLE ADD INDEX
+// binds to a *DDLJobPlan for execution. Other statements that bind fail with
 // UNIMPLEMENTED, and so does START JOB CROSS TENANT, which reads the tables
 // across the tenants as no statement of this server does. An UPDATE or a
 // DELETE of a job takes no ORDER BY, LIMIT, or RETURNING: the job applies the

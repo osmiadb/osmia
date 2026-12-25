@@ -63,8 +63,8 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	})
 }
 
-// A request that sets a field whose feature the server does not build fails
-// with UNIMPLEMENTED, and commits nothing: the field is not ignored.
+// A request that sets a field or job form whose feature the server does not
+// build fails with UNIMPLEMENTED, and commits nothing: the field is not ignored.
 func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -79,7 +79,7 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 		}
 
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
-		check("StartJobRequest.dry_run", record(t, "StartJob", job, err))
+		check("StartJobRequest (START JOB DELETE)", record(t, "StartJob", job, err))
 		check("WatchRequest.tag", watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM t", Tag: "t1"}))
 
 		wantIDs(t, "after the requests that failed", cl)

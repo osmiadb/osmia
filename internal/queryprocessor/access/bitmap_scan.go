@@ -454,7 +454,7 @@ func streamLazyLinkOrigin(
 }
 
 // scanNoBitmapCrossLink executes a cross-link scan on a source table t that
-// has no bitmap indexes (!HasBitmapIndexes(t.Def)), where the first hop is a
+// has no public bitmap indexes (!HasPublicBitmapIndexes(t.Def)), where the first hop is a
 // primary-key prefix of t. Small targets pull back into sorted table_row prefix
 // spans; large targets stream table_row with memoized PeekRowID probes and stop
 // immediately on LIMIT.

@@ -83,6 +83,7 @@ type Rename struct {
 }
 
 func (*AlterTable) bound()                                                          {}
+func (s *AlterTable) accept(v statementVisitors)                                    { v.schema.alterTable(s) }
 func (*AlterTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindAlterTable binds ALTER TABLE <table> <action> [IN BACKGROUND]. It

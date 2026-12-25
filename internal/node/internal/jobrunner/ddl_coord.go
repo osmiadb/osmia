@@ -44,11 +44,25 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		}
 		hdr, hasHdr := job.Header.Get()
 		if !hasHdr {
-			if _, ferr := cfg.FailDDLJob(ctx, rec.ID, job.Spec.TableID, reasons.ObjectNotFound, "target table no longer exists"); ferr != nil {
+			res, ferr := cfg.FailDDLJob(ctx, rec.ID, job.Spec.TableID, reasons.ObjectNotFound, "target table no longer exists")
+			if ferr != nil {
 				if isLeaderLost(ferr) {
 					return background.Next{}, nil
 				}
 				anyRetry = true
+				continue
+			}
+			if res.CatalogVersion > 0 {
+				if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
+					if isLeaderLost(serr) {
+						return background.Next{}, nil
+					}
+					anyRetry = true
+					continue
+				}
+			}
+			for _, sid := range r.owningShards(job) {
+				r.WakeShard(sid, true)
 			}
 			continue
 		}
@@ -129,7 +143,12 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			}
 			if !allDone {
 				if totalProcessed > rec.ProcessedRows && !cfg.IsDiskFull() {
-					_ = cfg.UpdateJobProgress(ctx, rec.ID, totalProcessed)
+					if uerr := cfg.UpdateJobProgress(ctx, rec.ID, totalProcessed); uerr != nil {
+						if isLeaderLost(uerr) {
+							return background.Next{}, nil
+						}
+						anyRetry = true
+					}
 				}
 				anyActive = true
 				continue

@@ -128,7 +128,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		}
 	}()
 
-	var reused *idempotency.Record
+	var reused *peekValid
 	if keyState != nil {
 		br := batchRun{req: acctReq, hasDDL: true, key: keyState, auth: jobBatchAuth{cap: req.Cap}}
 		pk, perr := p.peekIdempotency(ctx, tx, br, snapCatalog, nil)
@@ -147,16 +147,20 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 				return StartJobResult{}, TxMeta{}, gerr
 			}
 		case peekValid:
-			if v.sameRequest {
-				err := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[error]{
-					Allowed: func() error { return nil },
-					Unauth:  func(aerr error) error { return aerr },
-					Denied:  func(derr error) error { return derr },
-				})
-				if err != nil {
-					recordOutcome(err, nil)
-					return StartJobResult{}, TxMeta{}, err
-				}
+			if uerr := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[error]{
+				Allowed: func() error { return nil },
+				Unauth:  func(aerr error) error { return aerr },
+				Denied:  func(error) error { return nil },
+			}); uerr != nil {
+				recordOutcome(uerr, nil)
+				return StartJobResult{}, TxMeta{}, uerr
+			}
+			allowed := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[bool]{
+				Allowed: func() bool { return true },
+				Unauth:  func(error) bool { return false },
+				Denied:  func(error) bool { return false },
+			})
+			if v.sameRequest && allowed {
 				keyState.replayed = true
 				if err := keyState.Replay(v.record.Response); err != nil {
 					return StartJobResult{}, TxMeta{}, err
@@ -164,15 +168,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 				recordOutcome(nil, nil)
 				return StartJobResult{Replayed: true}, TxMeta{DDL: true, CatalogVersion: snapCatalog}, nil
 			}
-			if aerr := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[error]{
-				Allowed: func() error { return nil },
-				Unauth:  func(aerr error) error { return aerr },
-				Denied:  func(error) error { return nil },
-			}); aerr != nil {
-				recordOutcome(aerr, nil)
-				return StartJobResult{}, TxMeta{}, aerr
-			}
-			r := v.record
+			r := v
 			reused = &r
 		}
 	}
@@ -189,9 +185,19 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		return StartJobResult{}, TxMeta{}, err
 	}
 	if reused != nil {
-		err := idempotency.KeyReused(*reused, keyState.kind)
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
+		if rerr := interactive.MatchReplayAuth(reused.auth, interactive.ReplayAuthCases[error]{
+			Allowed: func() error { return nil },
+			Unauth:  func(aerr error) error { return aerr },
+			Denied:  func(derr error) error { return derr },
+		}); rerr != nil {
+			recordOutcome(rerr, nil)
+			return StartJobResult{}, TxMeta{}, rerr
+		}
+		if !reused.sameRequest {
+			err := idempotency.KeyReused(reused.record, keyState.kind)
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
 	}
 	if bindErr != nil {
 		recordOutcome(bindErr, nil)
@@ -411,8 +417,6 @@ func checkMetaUnfinishedJobLimit(tx *txn.Tx) error {
 }
 
 func buildJobOwner(p *Processor, tx *txn.Tx, s *snapshots.Handle, principal authz.Principal) (jobfmt.JobOwner, error) {
-	roleSpan := catalog.RoleSpan()
-	_ = roleSpan
 	roleScan := func(lower, upper []byte, fn func(key, value []byte) error) error {
 		return tx.Scan(nil, lower, upper, fn)
 	}

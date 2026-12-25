@@ -78,10 +78,10 @@ type changeWriter struct {
 // the account acct, or nil.
 func newChangeWriter(w rowWriter, acct *account.Statement, t *codec.Table, sets []entrySet) (*changeWriter, error) {
 	cw := &changeWriter{w: w, ids: catalog.HasRowIDs(t.Def), t: t, sets: sets, acct: acct, keepOnUpdate: defectOn(defectEntryKeptOnUpdate)}
-	if !catalog.HasBitmapIndexes(t.Def) {
+	if !catalog.HasMaintenanceBitmapIndexes(t.Def) {
 		return cw, nil
 	}
-	specs, err := codec.BitmapIndexSpecs(t.Def)
+	specs, err := codec.MaintenanceBitmapIndexSpecs(t.Def)
 	if err != nil {
 		return nil, err
 	}

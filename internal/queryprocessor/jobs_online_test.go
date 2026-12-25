@@ -36,6 +36,9 @@ func (s *spyStats) RecordStatement(sample StatementSample) {
 	s.samples = append(s.samples, sample)
 }
 
+func (s *spyStats) RecordTenantQuery(TenantQuerySample) {}
+func (s *spyStats) RecordTenantTx(TenantTxSample)       {}
+
 func startJobKey(key string, ttl time.Duration, hashByte byte, out *string) *Idempotency {
 	var h [sha256.Size]byte
 	h[0] = hashByte
@@ -479,4 +482,83 @@ func mustTag(t *testing.T, s string) ids.Tag {
 		t.Fatal(err)
 	}
 	return tag
+}
+
+func TestStartJobIdempotencyConfidentiality2x2(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE SCHEMA s1"),
+		step("CREATE SCHEMA s2"),
+		step("CREATE TABLE s1.t1 (id INT64, k INT64, v INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE s2.t2 (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE ROLE r_s1"),
+		step("GRANT ALTER ON SCHEMA s1 TO r_s1"),
+		step("CREATE ROLE r_s2"),
+		step("GRANT ALTER ON SCHEMA s2 TO r_s2"),
+		step("CREATE ROLE r_none"),
+	)
+	_, lp1 := mintNamedToken(t, l, "r_s1", "tok_s1", 51)
+	_, lp2 := mintNamedToken(t, l, "r_s2", "tok_s2", 52)
+	_, lpNone := mintNamedToken(t, l, "r_none", "tok_none", 53)
+	cap1, err := auth.AuthorizeJob(lp1, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap2, err := auth.AuthorizeJob(lp2, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capNone, err := auth.AuthorizeJob(lpNone, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stored string
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL:       "START JOB ALTER TABLE s1.t1 ADD INDEX (k)",
+		Key:       startJobKey("k-s1", time.Hour, 7, &stored),
+		Cap:       cap1,
+		SetResult: func(jid string) { stored = jid },
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthorized 2x2: all 4 cells must return identical PERMISSION_DENIED.
+	probe := func(key string, hash byte, sql string, cap auth.JobCap) *dberr.Error {
+		var out string
+		var ik *Idempotency
+		if key != "" {
+			ik = startJobKey(key, time.Hour, hash, &out)
+		}
+		_, _, err := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Key: ik, Cap: cap}, nil)
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok {
+			t.Fatalf("probe(%q, %q) err = %v, want *dberr.Error", key, sql, err)
+		}
+		return de
+	}
+	cells := []*dberr.Error{
+		probe("k-s1", 7, "START JOB ALTER TABLE s1.t1 ADD INDEX (k)", capNone),
+		probe("k-s1", 9, "START JOB ALTER TABLE s1.t1 ADD INDEX (v)", capNone),
+		probe("", 0, "START JOB ALTER TABLE s1.t1 ADD INDEX (k)", capNone),
+		probe("", 0, "START JOB ALTER TABLE s1.t1 ADD INDEX (v)", capNone),
+	}
+	for i, de := range cells {
+		if de.Reason() != reasons.PermissionDenied {
+			t.Fatalf("cell %d reason = %s, want PERMISSION_DENIED (%v)", i, de.Reason().Reason(), de)
+		}
+		if de.Error() != cells[0].Error() {
+			t.Fatalf("cell %d msg = %q, want %q", i, de.Error(), cells[0].Error())
+		}
+	}
+
+	// Authorized on s2 probing s1's key with a different statement on s2 must
+	// return PERMISSION_DENIED, never IDEMPOTENCY_KEY_REUSED.
+	de := probe("k-s1", 9, "START JOB ALTER TABLE s2.t2 ADD INDEX (k)", cap2)
+	if de.Reason() != reasons.PermissionDenied {
+		t.Fatalf("cross-schema probe reason = %s, want PERMISSION_DENIED (%v)", de.Reason().Reason(), de)
+	}
+	if strings.Contains(de.Error(), "k-s1") || strings.Contains(de.Error(), "t1") {
+		t.Fatalf("cross-schema probe leaked secret details: %q", de.Error())
+	}
 }

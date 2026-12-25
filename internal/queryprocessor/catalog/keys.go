@@ -164,12 +164,13 @@ func (k Key) Index() (IndexID, bool) { return k.index, k.kind == IndexKeyKind }
 // the row ID map. Every table that is not SHARED has row IDs, and so does a
 // SHARED table with an INDEX (<col>).
 func HasRowIDs(def *Table) bool {
-	return !def.Shared || HasBitmapIndexes(def)
+	return !def.Shared || HasMaintenanceBitmapIndexes(def)
 }
 
-// HasBitmapIndexes reports whether def has single-column bitmap indexes: an
-// INDEX (<col>) in any stage. A table with bitmap indexes has row IDs.
-func HasBitmapIndexes(def *Table) bool {
+// HasMaintenanceBitmapIndexes reports whether def has single-column bitmap
+// indexes in any stage, including non-public indexes maintained by writes.
+// Read paths must call HasPublicBitmapIndexes instead.
+func HasMaintenanceBitmapIndexes(def *Table) bool {
 	return len(def.Indexes) > 0
 }
 

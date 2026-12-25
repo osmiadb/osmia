@@ -51,6 +51,10 @@ func (*CreateSchedule) bound() {}
 func (*AlterSchedule) bound()  {}
 func (*DropSchedule) bound()   {}
 
+func (s *CreateSchedule) accept(v statementVisitors) { v.stream.createSchedule(s) }
+func (s *AlterSchedule) accept(v statementVisitors)  { v.stream.alterSchedule(s) }
+func (s *DropSchedule) accept(v statementVisitors)   { v.stream.dropSchedule(s) }
+
 func (*CreateSchedule) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 func (*AlterSchedule) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))  {}
 func (*DropSchedule) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}

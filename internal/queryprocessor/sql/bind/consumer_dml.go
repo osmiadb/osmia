@@ -48,7 +48,8 @@ type Settle struct {
 	Reason *Expr
 }
 
-func (*Settle) bound() {}
+func (*Settle) bound()                       {}
+func (s *Settle) accept(v statementVisitors) { v.stream.settle(s) }
 
 // bindSettle binds ACK, NAK, DEFER, and TERM. The target is a Consumer, a
 // Queue, or a Schedule whose events are in the partition of the
@@ -185,6 +186,9 @@ type DeleteDeadLetters struct {
 
 func (*Redrive) bound()           {}
 func (*DeleteDeadLetters) bound() {}
+
+func (s *Redrive) accept(v statementVisitors)           { v.stream.redrive(s) }
+func (s *DeleteDeadLetters) accept(v statementVisitors) { v.stream.deleteDeadLetters(s) }
 
 // bindRedrive binds REDRIVE FROM dead_letters(<consumer|queue>) [AS
 // <alias>] [WHERE <condition>] [LIMIT <n>] [RETURNING <item>, ...].
@@ -325,7 +329,8 @@ type InsertDeadLetters struct {
 	Deferred []bool
 }
 
-func (*InsertDeadLetters) bound() {}
+func (*InsertDeadLetters) bound()                       {}
+func (s *InsertDeadLetters) accept(v statementVisitors) { v.stream.insertDeadLetters(s) }
 
 // DeadLetterWritable holds the system columns that an INSERT INTO
 // dead_letters() writes, as their positions in
@@ -483,7 +488,8 @@ type SeekConsumer struct {
 	Value *Expr
 }
 
-func (*SeekConsumer) bound() {}
+func (*SeekConsumer) bound()                       {}
+func (s *SeekConsumer) accept(v statementVisitors) { v.stream.seekConsumer(s) }
 
 // bindSeek binds SEEK CONSUMER <consumer> TO { EARLIEST | LATEST | TIMESTAMP
 // <time> | SEQ <seq> }. TIMESTAMP takes TIMESTAMP, and SEQ takes UINT64, or INT64, which the

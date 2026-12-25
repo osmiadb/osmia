@@ -250,6 +250,7 @@ func (sp stmtControlSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Ki
 
 type startJobCase struct {
 	name   string
+	wantOK connect.Code
 	grants []string
 	sql    string
 }
@@ -265,7 +266,7 @@ func (sp stmtStartJobSpec) run(t *testing.T, e *authMatrixEnv, kind statements.K
 			okRole := fmt.Sprintf("r_ok_%d", e.roleSeq+1)
 			okClient := e.newRoleClient(t, "ok", renderGrants(okRole, tc.grants)...)
 			_, oerr := okClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: tc.sql})
-			assertCode(t, kind.Name()+" "+tc.name+" min-grant", oerr, connect.CodeUnimplemented)
+			assertCode(t, kind.Name()+" "+tc.name+" min-grant", oerr, tc.wantOK)
 			for i := range tc.grants {
 				dropRole := fmt.Sprintf("r_dr_%d", e.roleSeq+1)
 				dropClient := e.newRoleClient(t, "dr", renderGrants(dropRole, dropGrant(tc.grants, i))...)
@@ -669,7 +670,8 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	StartJob: stmtStartJobSpec{
 		cases: []startJobCase{
 			{
-				name: "insert_select",
+				name:   "insert_select",
+				wantOK: connect.CodeUnimplemented,
 				grants: []string{
 					"GRANT INSERT ON TABLE s1.job_dst TO %s",
 					"GRANT JOB ON TABLE s1.job_dst TO %s",
@@ -679,7 +681,8 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 				sql: "START JOB INSERT INTO s1.job_dst (id, val) SELECT id, val FROM s1.job_src",
 			},
 			{
-				name: "update",
+				name:   "update",
+				wantOK: connect.CodeUnimplemented,
 				grants: []string{
 					"GRANT UPDATE ON TABLE s1.job_dst TO %s",
 					"GRANT JOB ON TABLE s1.job_dst TO %s",
@@ -687,12 +690,21 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 				sql: "START JOB UPDATE s1.job_dst SET val = 1",
 			},
 			{
-				name: "delete",
+				name:   "delete",
+				wantOK: connect.CodeUnimplemented,
 				grants: []string{
 					"GRANT DELETE ON TABLE s1.job_dst TO %s",
 					"GRANT JOB ON TABLE s1.job_dst TO %s",
 				},
 				sql: "START JOB DELETE FROM s1.job_dst",
+			},
+			{
+				name:   "alter_add_index",
+				wantOK: 0,
+				grants: []string{
+					"GRANT ALTER ON SCHEMA s1 TO %s",
+				},
+				sql: "START JOB ALTER TABLE s1.job_dst ADD INDEX (val)",
 			},
 		},
 	},
@@ -1678,6 +1690,48 @@ func TestAuthPrivilegeMatrixRPCsJobsAndReplayConfidentiality(t *testing.T) {
 		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO s2.other_tbl (id) VALUES (5)")},
 	}); out.code != connect.CodePermissionDenied || out.reason == "IDEMPOTENCY_KEY_REUSED" || strings.Contains(out.message, "secret_tbl") || strings.Contains(out.message, seedKey) {
 		t.Errorf("authorized distinct-table probe = %s, want generic PermissionDenied without leakage", out)
+	}
+
+	// StartJob 2x2 idempotency confidentiality matrix.
+	const (
+		jobKey     = "k-conf-job"
+		jobSeedSQL = "START JOB ALTER TABLE s1.job_conf_t ADD INDEX (k)"
+		jobMutSQL  = "START JOB ALTER TABLE s1.job_conf_t ADD INDEX (v)"
+	)
+	if err := execCatalogErr(t, e.admin,
+		"CREATE TABLE s1.job_conf_t (id INT64, k INT64, v INT64, PRIMARY KEY (id))",
+		"CREATE TABLE s2.job_other_t (id INT64, k INT64, PRIMARY KEY (id))",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
+		IdempotencyKey: jobKey,
+		IdempotencyTtl: durationpb.New(time.Hour),
+		Sql:            jobSeedSQL,
+	}); err != nil {
+		t.Fatalf("seed StartJob: %v", err)
+	}
+	assertIdentical2x2("StartJob unauthorized", func(k, sql string) outcome {
+		req := &osmiav1.StartJobRequest{
+			IdempotencyKey: k,
+			Sql:            sql,
+		}
+		if k != "" {
+			req.IdempotencyTtl = durationpb.New(time.Hour)
+		}
+		res, err := other.db.StartJob(t.Context(), req)
+		return outcomeOf(t, "StartJob", res, err)
+	}, jobSeedSQL, jobMutSQL, jobKey, []string{jobKey})
+	jobOtherS2 := createRoleMatrixClient(t, e.s, e.admin, "r_job_s2", "t_job_s2",
+		"GRANT ALTER ON SCHEMA s2 TO r_job_s2",
+	)
+	probeRes, probeErr := jobOtherS2.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
+		IdempotencyKey: jobKey,
+		IdempotencyTtl: durationpb.New(time.Hour),
+		Sql:            "START JOB ALTER TABLE s2.job_other_t ADD INDEX (k)",
+	})
+	if out := outcomeOf(t, "StartJob", probeRes, probeErr); out.code != connect.CodePermissionDenied || out.reason == "IDEMPOTENCY_KEY_REUSED" || strings.Contains(out.message, "job_conf_t") || strings.Contains(out.message, jobKey) {
+		t.Errorf("StartJob authorized distinct-schema probe = %s, want PermissionDenied without leakage", out)
 	}
 
 	// ExecuteCatalogTx 2x2 using actual seeded SQL so v.sameRequest is true.

@@ -176,11 +176,8 @@ func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids
 		return nil, snapshots.StateStopped()
 	}
 	tables, err := catalog.ListObjects[*catalog.Table](v.Scan, v.Get)
-	if cerr := v.Close(); cerr != nil {
-		return nil, errors.Join(err, cerr)
-	}
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, v.Close())
 	}
 	isGlobal := shardID == shardmap.GlobalID
 	for _, named := range tables {
@@ -197,6 +194,19 @@ func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids
 			if hdr.Paused || hdr.Stage != catalog.StageWriteOnly {
 				continue
 			}
+			raw, found, gerr := v.Get(keyspace.JobProgressKey(tbl.TenantTypeID(), 0, hdr.JobID))
+			if gerr != nil {
+				return nil, errors.Join(gerr, v.Close())
+			}
+			if found {
+				prog, derr := jobfmt.DecodeJobProgress(raw)
+				if derr != nil {
+					return nil, errors.Join(derr, v.Close())
+				}
+				if cur, done := prog.Cursor.(jobfmt.CursorBucketDone); done && cur.ThroughBucket >= keyspace.BucketCount-1 {
+					continue
+				}
+			}
 			out = append(out, PendingAddIndexTask{
 				TableID:      tbl.ID,
 				TenantTypeID: tbl.TenantTypeID(),
@@ -205,6 +215,9 @@ func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids
 				Expected:     hdr,
 			})
 		}
+	}
+	if cerr := v.Close(); cerr != nil {
+		return nil, cerr
 	}
 	slices.SortFunc(out, func(a, b PendingAddIndexTask) int {
 		if n := cmp.Compare(a.TableID, b.TableID); n != 0 {
@@ -635,29 +648,50 @@ func (c *JobCoordinator) updateJobProgressOnce(ctx context.Context, jobID ids.Jo
 }
 
 // SweepOrphanProgress deletes 0x27 progress keys on shardID whose Meta job
-// record (0x06) is missing or terminal. It skips silently when
-// BackgroundPaused is set.
+// record (0x06) is missing or terminal. It confirms Meta leadership and
+// applied state and re-reads all non-terminal 0x06 records on every retry
+// iteration, skipping silently when BackgroundPaused is set.
 func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.ShardID) (int, error) {
-	paused, err := c.IsBackgroundPaused(ctx)
-	if err != nil || paused {
-		return 0, err
-	}
 	p, ok := c.processorFor(shardID)
 	if !ok {
 		return 0, nil
 	}
-	metaJobs, err := c.ListMetaDDLJobs(ctx)
-	if err != nil {
-		return 0, err
-	}
-	active := make(map[ids.JobID]struct{}, len(metaJobs))
-	for _, job := range metaJobs {
-		if !job.Record.State().IsTerminal(job.Record.Spec.Kind()) {
-			active[job.Record.ID] = struct{}{}
-		}
-	}
 	var seen logentry.LSN
 	for {
+		metaLSN, err := c.meta.readLSN(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if err := c.meta.waitApplied(ctx, metaLSN); err != nil {
+			return 0, err
+		}
+		mv, err := c.meta.storage.View()
+		if err != nil {
+			return 0, snapshots.StateStopped()
+		}
+		ctrl, err := catalog.Get(mv.Get).ControlState()
+		active := make(map[ids.JobID]struct{})
+		if err == nil && !ctrl.BackgroundPaused {
+			err = mv.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
+				rec, derr := jobfmt.DecodeJobRecord(value)
+				if derr != nil {
+					return derr
+				}
+				if rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
+					active[rec.ID] = struct{}{}
+				}
+				return nil
+			})
+		}
+		if cerr := mv.Close(); cerr != nil {
+			return 0, errors.Join(err, cerr)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if ctrl.BackgroundPaused {
+			return 0, nil
+		}
 		var orphans [][]byte
 		if seen == 0 {
 			v, err := p.storage.View()

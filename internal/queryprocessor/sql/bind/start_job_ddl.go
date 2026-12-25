@@ -22,6 +22,7 @@ type DDLJobPlan struct {
 }
 
 func (*DDLJobPlan) bound()                                                          {}
+func (s *DDLJobPlan) accept(v statementVisitors)                                    { v.schema.ddlJobPlan(s) }
 func (*DDLJobPlan) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // DDLJobOp is the sealed set of bound online ALTER TABLE operations supported

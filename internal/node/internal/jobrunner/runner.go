@@ -65,13 +65,18 @@ type Config struct {
 	ExecuteAddIndexChunk     func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
 }
 
+type taskCursor struct {
+	tableID ids.ObjectID
+	jobID   ids.JobID
+}
+
 type shardWorker struct {
 	shardID     ids.ShardID
 	task        atomic.Pointer[background.Task]
 	sweepNeeded atomic.Bool
 
 	mu                sync.Mutex
-	lastJobID         ids.JobID
+	last              taskCursor
 	chunkSizes        map[ids.JobID]int
 	singleConflicts   map[ids.JobID]int
 	consecutiveYields int

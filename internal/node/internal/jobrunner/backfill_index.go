@@ -1,6 +1,7 @@
 package jobrunner
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -57,7 +58,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{After: foregroundYieldInterval}, nil
 	}
 	w.consecutiveYields = 0
-	task := pickRoundRobin(tasks, w.lastJobID)
+	task := pickRoundRobin(tasks, w.last)
 	maxRows := w.chunkSizes[task.JobID]
 	if maxRows <= 0 {
 		maxRows = queryprocessor.BackfillMaxRows
@@ -77,8 +78,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	for _, job := range metaJobs {
 		if job.Record.ID == task.JobID {
 			if job.Record.State().IsTerminal(job.Record.Spec.Kind()) || job.Record.State() == jobfmt.JobStatePaused {
+				w.advance(task)
 				r.WakeMeta()
-				return background.Next{More: true}, nil
+				return background.Next{After: retryInterval}, nil
 			}
 			owner = job.Record.Owner
 			found = true
@@ -86,8 +88,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 	}
 	if !found {
+		w.advance(task)
 		r.WakeMeta()
-		return background.Next{More: true}, nil
+		return background.Next{After: retryInterval}, nil
 	}
 
 	outcome, err := cfg.ExecuteAddIndexChunk(ctx, w.shardID, task, owner, maxRows, useAlone)
@@ -100,7 +103,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	switch out := outcome.(type) {
 	case queryprocessor.ChunkAdvanced:
 		w.mu.Lock()
-		w.lastJobID = task.JobID
+		w.last = taskCursor{tableID: task.TableID, jobID: task.JobID}
 		w.chunkSizes[task.JobID] = queryprocessor.BackfillMaxRows
 		w.singleConflicts[task.JobID] = 0
 		if out.Done {
@@ -125,19 +128,31 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		w.mu.Unlock()
 		return background.Next{After: conflictBackoffInterval}, nil
 	case queryprocessor.ChunkFenceChanged:
+		w.advance(task)
 		w.clearJob(task.JobID)
 		r.WakeMeta()
-		return background.Next{More: true}, nil
+		return background.Next{After: retryInterval}, nil
 	case queryprocessor.ChunkFailed:
+		w.advance(task)
 		w.clearJob(task.JobID)
-		if _, ferr := cfg.FailDDLJob(ctx, task.JobID, task.TableID, out.Reason, out.Message); ferr != nil {
+		res, ferr := cfg.FailDDLJob(ctx, task.JobID, task.TableID, out.Reason, out.Message)
+		if ferr != nil {
 			if isLeaderLost(ferr) {
 				return background.Next{}, nil
 			}
 			return background.Next{After: retryInterval}, nil
 		}
+		if res.CatalogVersion > 0 {
+			if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
+				if isLeaderLost(serr) {
+					return background.Next{}, nil
+				}
+				return background.Next{After: retryInterval}, nil
+			}
+		}
+		w.sweepNeeded.Store(true)
 		r.WakeMeta()
-		return background.Next{More: true}, nil
+		return background.Next{After: retryInterval}, nil
 	case queryprocessor.ChunkDiskFull:
 		return background.Next{After: diskFullWaitInterval}, nil
 	case queryprocessor.ChunkBackgroundPaused, queryprocessor.ChunkNotLeader:
@@ -147,6 +162,12 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 }
 
+func (w *shardWorker) advance(task queryprocessor.PendingAddIndexTask) {
+	w.mu.Lock()
+	w.last = taskCursor{tableID: task.TableID, jobID: task.JobID}
+	w.mu.Unlock()
+}
+
 func (w *shardWorker) clearJob(jobID ids.JobID) {
 	w.mu.Lock()
 	delete(w.chunkSizes, jobID)
@@ -154,9 +175,9 @@ func (w *shardWorker) clearJob(jobID ids.JobID) {
 	w.mu.Unlock()
 }
 
-func pickRoundRobin(tasks []queryprocessor.PendingAddIndexTask, lastJobID ids.JobID) queryprocessor.PendingAddIndexTask {
+func pickRoundRobin(tasks []queryprocessor.PendingAddIndexTask, last taskCursor) queryprocessor.PendingAddIndexTask {
 	for _, t := range tasks {
-		if t.JobID.Compare(lastJobID) > 0 {
+		if n := cmp.Compare(t.TableID, last.tableID); n > 0 || (n == 0 && t.JobID.Compare(last.jobID) > 0) {
 			return t
 		}
 	}

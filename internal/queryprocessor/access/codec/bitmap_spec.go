@@ -34,9 +34,10 @@ type BitmapIndexSpec struct {
 // IsArray reports whether the indexed column has an ARRAY type.
 func (spec BitmapIndexSpec) IsArray() bool { return spec.ColType.Kind() == types.Array }
 
-// BitmapIndexSpecs builds the bitmap index descriptors for all indexes of def,
-// including non-public staged indexes maintained by writes.
-func BitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
+// MaintenanceBitmapIndexSpecs builds the bitmap index descriptors for all
+// indexes of def, including non-public staged indexes maintained by writes.
+// Read paths must call PublicBitmapIndexSpecs instead.
+func MaintenanceBitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
 	return bitmapIndexSpecs(def, false)
 }
 
@@ -75,7 +76,7 @@ func bitmapIndexSpecs(def *catalog.Table, publicOnly bool) ([]BitmapIndexSpec, e
 // BitmapIndexByID finds a single-column bitmap index specification on def by
 // its index ID.
 func BitmapIndexByID(def *catalog.Table, indexID ids.IndexID) (BitmapIndexSpec, error) {
-	specs, err := BitmapIndexSpecs(def)
+	specs, err := MaintenanceBitmapIndexSpecs(def)
 	if err != nil {
 		return BitmapIndexSpec{}, err
 	}
@@ -208,7 +209,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID ids.RowID) (BitmapRo
 	if !catalog.HasRowIDs(t.Def) {
 		return BitmapRowEntries{}, nil
 	}
-	specs, err := BitmapIndexSpecs(t.Def)
+	specs, err := MaintenanceBitmapIndexSpecs(t.Def)
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}

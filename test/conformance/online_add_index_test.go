@@ -3,6 +3,8 @@ package conformance
 import (
 	"errors"
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,5 +292,181 @@ func TestOnlineAddIndexReplayAuthRevoke(t *testing.T) {
 	})
 	if revOut.code != connect.CodePermissionDenied {
 		t.Fatalf("post-REVOKE replay = %+v, want PERMISSION_DENIED", revOut)
+	}
+}
+
+func TestOnlineAddIndexCrashResumeMidBackfill(t *testing.T) {
+	parallel(t)
+	dir := t.TempDir()
+	recordServerConfig(t, configSingleNode)
+	p1, ask1 := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	// Hold immediately after chunk 1 commits and applies a non-final CursorAfterRow.
+	ask1(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
+	ask1(`{"op":"resume"}`)
+	s1 := awaitServer(t, p1)
+	cl1 := newClient(t, s1, entryGRPC)
+
+	cl1.execDDL(t, sqlStep("CREATE TABLE crash_t (id INT64, k INT64, pad STRING, PRIMARY KEY (id))"))
+	pad := strings.Repeat("p", 1<<20+1024)
+	for i := int64(1); i <= 4; i++ {
+		cl1.batch(t, sqlStep("INSERT INTO crash_t (id, k, pad) VALUES ($p1, $p2, $p3)", int64Value(i), int64Value(i*10), stringValue(pad)))
+	}
+
+	out, res, _ := startJobWithHeaders(t, cl1, &osmiav1.StartJobRequest{
+		Sql: "START JOB ALTER TABLE crash_t ADD INDEX (k)",
+	})
+	if out.code != 0 || res.GetJobId() == "" {
+		t.Fatalf("StartJob crash_t = (%+v, %+v)", out, res)
+	}
+	ask1(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
+
+	// Index must not be public yet when SIGKILL fires mid-backfill.
+	_, midRows := queryUnrecorded(t, cl1, &osmiav1.QueryRequest{
+		Sql: "SELECT column_name FROM system.indexes WHERE object_name = 'crash_t' AND column_name = 'k'",
+	})
+	if len(midRows.GetRows()) != 0 {
+		t.Fatalf("index published before mid-backfill SIGKILL: %+v", midRows.GetRows())
+	}
+	if err := s1.p.proc.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if code := s1.p.wait(t); code != -1 {
+		t.Fatalf("exit after SIGKILL = %d, want -1", code)
+	}
+
+	// Restart without the hold and verify recovery resumes and publishes the index.
+	p2, ask2 := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	ask2(`{"op":"resume"}`)
+	s2 := awaitServer(t, p2)
+	t.Cleanup(func() {
+		if code := s2.stop(t); code != 0 {
+			t.Errorf("osmia exited with %d on stop, want 0", code)
+		}
+	})
+	cl2 := newClient(t, s2, entryGRPC)
+	waitPublicIndex(t, cl2, "crash_t", "k")
+	for _, wantK := range []int64{10, 20, 30, 40} {
+		_, rows := cl2.query(t, &osmiav1.QueryRequest{
+			Sql: "SELECT id FROM crash_t WHERE k = " + strconv.FormatInt(wantK, 10),
+		})
+		if len(rows.GetRows()) != 1 {
+			t.Fatalf("post-crash query k=%d returned %d rows, want 1", wantK, len(rows.GetRows()))
+		}
+	}
+}
+
+func TestOnlineAddIndexDiskFullAdmissionAndAutoWait(t *testing.T) {
+	parallel(t)
+	dir := t.TempDir()
+	r := startScaleServer(t, dir, true, scaleCapNone{})
+	defer r.stopped(t)
+	r.cl.execDDL(t,
+		sqlStep("CREATE TABLE df_t (id INT64, k INT64, pad STRING, PRIMARY KEY (id))"),
+		sqlStep("CREATE TABLE df_t2 (id INT64, v INT64, PRIMARY KEY (id))"),
+	)
+	pad := strings.Repeat("d", 1<<20+1024)
+	for i := int64(1); i <= 4; i++ {
+		r.cl.batch(t, sqlStep("INSERT INTO df_t (id, k, pad) VALUES ($p1, $p2, $p3)", int64Value(i), int64Value(i*10), stringValue(pad)))
+	}
+
+	// Hold mid-backfill so the active job enters StageWriteOnly before DISK_FULL activates.
+	r.clk.ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
+	waitOut, waitRes, _ := startJobWithHeaders(t, r.cl, &osmiav1.StartJobRequest{
+		Sql: "START JOB ALTER TABLE df_t ADD INDEX (k)",
+	})
+	if waitOut.code != 0 || waitRes.GetJobId() == "" {
+		t.Fatalf("StartJob before DISK_FULL = (%+v, %+v)", waitOut, waitRes)
+	}
+	jobID := waitRes.GetJobId()
+	r.clk.ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
+
+	// Trigger DISK_FULL via space cap below write-stop threshold, then release the hold.
+	_, used := r.setSpaceCap(t, scaleProbeCapBytes, false)
+	stopBytes := uint64(gauge(t, r.s, "osmia_disk_write_stop_bytes"))
+	r.setSpaceCap(t, used+stopBytes/2, false)
+	eventually(t, "disk full active", func() bool {
+		return gauge(t, r.s, "osmia_disk_free_bytes") < gauge(t, r.s, "osmia_disk_write_stop_bytes")
+	})
+	r.clk.ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":false}`)
+
+	// New StartJob on a table with no active job under DISK_FULL must be rejected with DISK_FULL.
+	refOut, _, _ := startJobWithHeaders(t, r.cl, &osmiav1.StartJobRequest{
+		Sql: "START JOB ALTER TABLE df_t2 ADD INDEX (v)",
+	})
+	if refOut.reason != "DISK_FULL" {
+		t.Fatalf("StartJob during DISK_FULL = %+v, want DISK_FULL", refOut)
+	}
+
+	// Existing active job must auto-wait while DISK_FULL holds (neither publish nor abort).
+	r.clk.step(2 * time.Second)
+	_, idxRows := queryUnrecorded(t, r.cl, &osmiav1.QueryRequest{
+		Sql: "SELECT column_name FROM system.indexes WHERE object_name = 'df_t' AND column_name = 'k'",
+	})
+	if len(idxRows.GetRows()) != 0 {
+		t.Fatalf("job published while DISK_FULL held: %+v", idxRows.GetRows())
+	}
+	_, ddlErr := r.cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
+		DryRun:     true,
+		Statements: []*osmiav1.SqlStep{sqlStep("ALTER TABLE df_t DROP COLUMN k")},
+	})
+	if ddlOut := outcomeOf(t, "ExecuteCatalogTx", nil, ddlErr); ddlOut.reason != "JOB_IN_PROGRESS" || ddlOut.metadata["jobId"] != jobID {
+		t.Fatalf("DROP COLUMN k during DISK_FULL wait = %+v, want JOB_IN_PROGRESS jobId=%s", ddlOut, jobID)
+	}
+
+	// Free space: job automatically resumes and completes!
+	r.setSpaceCap(t, scaleProbeCapBytes, false)
+	waitPublicIndex(t, r.cl, "df_t", "k")
+	_, got := r.cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM df_t WHERE k = 10"})
+	if len(got.GetRows()) != 1 {
+		t.Fatalf("post-DISK_FULL index query returned %d rows, want 1", len(got.GetRows()))
+	}
+}
+
+func TestOnlineAddIndexChunkFailureAbortsAndCleansUp(t *testing.T) {
+	parallel(t)
+	s := startIn(t, configSingleNode)
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep("CREATE TABLE fail_t (id INT64, k STRING, PRIMARY KEY (id))"))
+	cl.batch(t,
+		sqlStep("INSERT INTO fail_t (id, k) VALUES (1, 'ok')"),
+		sqlStep("INSERT INTO fail_t (id, k) VALUES (2, $p1)", stringValue(strings.Repeat("x", 5000))),
+	)
+	out, res, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+		Sql: "START JOB ALTER TABLE fail_t ADD INDEX (k)",
+	})
+	if out.code != 0 || res.GetJobId() == "" {
+		t.Fatalf("StartJob fail_t = (%+v, %+v)", out, res)
+	}
+	// Backfill hits INVALID_VALUE on row 2 (>4 KiB index key), aborts PendingDDL,
+	// syncs the aborted descriptor to the shard, and frees the table DDL slot.
+	// Probe with DryRun DROP COLUMN k so row 2 stays intact until the job aborts.
+	eventually(t, "failed job aborted PendingDDL", func() bool {
+		_, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
+			DryRun:     true,
+			Statements: []*osmiav1.SqlStep{sqlStep("ALTER TABLE fail_t DROP COLUMN k")},
+		})
+		return err == nil
+	})
+	_, idxRows := cl.query(t, &osmiav1.QueryRequest{
+		Sql: "SELECT column_name FROM system.indexes WHERE object_name = 'fail_t' AND column_name = 'k'",
+	})
+	if len(idxRows.GetRows()) != 0 {
+		t.Fatalf("failed job left index k in system.indexes: %+v", idxRows.GetRows())
+	}
+	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{sqlStep("DELETE FROM fail_t WHERE id = 2")},
+	}); err != nil {
+		t.Fatalf("delete oversized row 2 after abort: %v", err)
+	}
+	retryOut, retryRes, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+		Sql: "START JOB ALTER TABLE fail_t ADD INDEX (k)",
+	})
+	if retryOut.code != 0 || retryRes.GetJobId() == "" {
+		t.Fatalf("retry StartJob after abort = (%+v, %+v)", retryOut, retryRes)
+	}
+	waitPublicIndex(t, cl, "fail_t", "k")
+	_, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM fail_t WHERE k = 'ok'"})
+	if len(rows.GetRows()) != 1 {
+		t.Fatalf("post-recovery query returned %d rows, want 1", len(rows.GetRows()))
 	}
 }

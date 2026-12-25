@@ -119,6 +119,19 @@ func (*CreateTokenIssuer) bound() {}
 func (*AlterTokenIssuer) bound()  {}
 func (*DropTokenIssuer) bound()   {}
 
+func (s *CreateRole) accept(v statementVisitors)        { v.auth.createRole(s) }
+func (s *DropRole) accept(v statementVisitors)          { v.auth.dropRole(s) }
+func (s *GrantRole) accept(v statementVisitors)         { v.auth.grantRole(s) }
+func (s *RevokeRole) accept(v statementVisitors)        { v.auth.revokeRole(s) }
+func (s *GrantPrivileges) accept(v statementVisitors)   { v.auth.grantPrivileges(s) }
+func (s *RevokePrivileges) accept(v statementVisitors)  { v.auth.revokePrivileges(s) }
+func (s *CreateToken) accept(v statementVisitors)       { v.auth.createToken(s) }
+func (s *AlterToken) accept(v statementVisitors)        { v.auth.alterToken(s) }
+func (s *DropToken) accept(v statementVisitors)         { v.auth.dropToken(s) }
+func (s *CreateTokenIssuer) accept(v statementVisitors) { v.auth.createTokenIssuer(s) }
+func (s *AlterTokenIssuer) accept(v statementVisitors)  { v.auth.alterTokenIssuer(s) }
+func (s *DropTokenIssuer) accept(v statementVisitors)   { v.auth.dropTokenIssuer(s) }
+
 func (*CreateRole) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))        {}
 func (*DropRole) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))          {}
 func (*GrantRole) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))         {}

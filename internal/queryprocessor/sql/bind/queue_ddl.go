@@ -46,6 +46,9 @@ type TruncateQueue struct {
 func (*CreateQueue) bound()   {}
 func (*TruncateQueue) bound() {}
 
+func (s *CreateQueue) accept(v statementVisitors)   { v.stream.createQueue(s) }
+func (s *TruncateQueue) accept(v statementVisitors) { v.stream.truncateQueue(s) }
+
 func (*CreateQueue) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
 func (*TruncateQueue) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 

@@ -432,3 +432,141 @@ func TestDiskFullAutoWaitAndForegroundYieldAndFailure(t *testing.T) {
 		t.Fatalf("ChunkFailed failCalls = %v, want [PERMISSION_DENIED]", f.failCalls)
 	}
 }
+
+func TestShardWorkerInvertedTableJobRoundRobin(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	j1, j2 := testJobID(1), testJobID(2)
+	f.jobs = []queryprocessor.MetaDDLJob{
+		makeMetaJob(j1, false, catalog.StageWriteOnly, false, 10),
+		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
+	}
+	// Sorted by (TableID, JobID): (table 2, job 2) precedes (table 3, job 1).
+	tA := queryprocessor.PendingAddIndexTask{TableID: 2, JobID: j2, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j2, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	tB := queryprocessor.PendingAddIndexTask{TableID: 3, JobID: j1, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j1, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{tA, tB}
+	f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+		return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: false}
+	}
+
+	r, cfg := f.runner(t, v)
+	r.Start(cfg)
+	// Run a few steps directly without starving either task.
+	var picked []ids.JobID
+	for range 4 {
+		w := r.byID[shardmap.GlobalID]
+		_, err := r.shardStep(t.Context(), w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		picked = append(picked, f.chunkArgs[len(f.chunkArgs)-1].jobID)
+		f.mu.Unlock()
+	}
+	want := []ids.JobID{j2, j1, j2, j1}
+	if !slices.Equal(picked, want) {
+		t.Fatalf("inverted (TableID, JobID) round-robin picked %v, want %v", picked, want)
+	}
+}
+
+func TestChunkFailedSyncsCatalogAndBecomesQuiet(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	jid := testJobID(1)
+	const failLSN = logentry.LSN(33)
+	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{
+		{TableID: 2, JobID: jid, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}},
+	}
+	f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+		return queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "key too large"}
+	}
+
+	r, cfg := f.runner(t, v)
+	origFail := cfg.FailDDLJob
+	cfg.FailDDLJob = func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, msg string) (queryprocessor.StageTransitionResult, error) {
+		if _, err := origFail(ctx, jobID, tableID, reason, msg); err != nil {
+			return queryprocessor.StageTransitionResult{}, err
+		}
+		return queryprocessor.StageTransitionResult{CatalogVersion: failLSN, Done: true}, nil
+	}
+	origSync := cfg.SyncAllTo
+	cfg.SyncAllTo = func(ctx context.Context, ver logentry.LSN) error {
+		if err := origSync(ctx, ver); err != nil {
+			return err
+		}
+		if ver >= failLSN {
+			f.mu.Lock()
+			delete(f.tasks, shardmap.GlobalID)
+			f.mu.Unlock()
+		}
+		return nil
+	}
+	r.Start(cfg)
+	// First quiet pass fails the job and syncs to failLSN; advancing past
+	// retryInterval sweeps the orphan key and settles completely quiet.
+	r.executor.RunUntilQuiet()
+	backgroundtest.RunFor(t, r.executor, v, retryInterval)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Contains(f.syncCalls, failLSN) {
+		t.Fatalf("SyncAllTo was not called with FailDDLJob CatalogVersion %d: %v", failLSN, f.syncCalls)
+	}
+	if f.sweeps[shardmap.GlobalID] < 2 {
+		t.Fatalf("expected post-fail orphan sweep, got sweeps=%v", f.sweeps)
+	}
+	if len(f.failCalls) != 1 || f.failCalls[0] != reasons.InvalidValue {
+		t.Fatalf("failCalls = %v, want [INVALID_VALUE]", f.failCalls)
+	}
+}
+
+func TestShardWorkerQuietWithMultipleDoneTasksAndMissingHeaderSync(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	j1, j2, jMissing := testJobID(1), testJobID(2), testJobID(3)
+	const missingFailLSN = logentry.LSN(44)
+	f.jobs = []queryprocessor.MetaDDLJob{
+		makeMetaJob(j1, false, catalog.StageWriteOnly, false, 10),
+		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
+		{
+			Record: jobfmt.JobRecord{
+				ID:            jMissing,
+				Statement:     "START JOB ALTER TABLE gone ADD INDEX (k)",
+				Status:        jobfmt.StatusRunning{},
+				ProcessedRows: 0,
+				StartedAt:     0,
+				StopSeq:       0,
+				Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+				Spec:          jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 99, CatalogVersion: 10},
+			},
+			Spec:               jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 99, CatalogVersion: 10},
+			MetaCatalogVersion: 10,
+			Header:             opt.None[catalog.PendingDDLHeader](),
+		},
+	}
+	// Simulate ListShardPendingAddIndex filtering out CursorBucketDone tasks.
+	f.progress[shardmap.GlobalID] = map[ids.JobID]jobfmt.JobProgress{
+		j1: {JobID: j1, StopSeq: 1, ProcessedRows: 2, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
+		j2: {JobID: j2, StopSeq: 1, ProcessedRows: 3, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
+	}
+	r, cfg := f.runner(t, v)
+	origFail := cfg.FailDDLJob
+	cfg.FailDDLJob = func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, msg string) (queryprocessor.StageTransitionResult, error) {
+		if _, err := origFail(ctx, jobID, tableID, reason, msg); err != nil {
+			return queryprocessor.StageTransitionResult{}, err
+		}
+		return queryprocessor.StageTransitionResult{CatalogVersion: missingFailLSN, Done: true}, nil
+	}
+	r.Start(cfg)
+	r.executor.RunUntilQuiet()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Contains(f.syncCalls, missingFailLSN) {
+		t.Fatalf("missing-header FailDDLJob did not sync to %d: %v", missingFailLSN, f.syncCalls)
+	}
+	if f.finalizeCalls != 2 {
+		t.Fatalf("expected both done jobs finalized, got %d", f.finalizeCalls)
+	}
+}

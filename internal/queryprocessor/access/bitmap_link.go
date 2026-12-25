@@ -658,7 +658,7 @@ func linkKeySpan(hop scanplan.LinkHop[codec.Table, catalog.ReadSource], tenantVa
 }
 
 // pullBackHop maps a slice of non-NULL target PK tuples back across hop into a
-// row_id bitmap on hop.Origin (which must have HasBitmapIndexes(hop.Origin.Def)).
+// row_id bitmap on hop.Origin (which must have HasPublicBitmapIndexes(hop.Origin.Def)).
 // It compares the constituent columns with the tuples of the key of the
 // target that the link names (hopKeys).
 // When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
@@ -1651,7 +1651,7 @@ func evalHopChainTarget(
 }
 
 // prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
-// table t (which has HasBitmapIndexes(t.Def) == true), comparing exact
+// table t (which has HasPublicBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
 // between pull-back and lazy memoized probing. Scanned bytes are added to
 // *scannedBytes as reads complete so callers retain them even on error.

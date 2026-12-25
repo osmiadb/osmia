@@ -85,12 +85,23 @@ func ResolvePurgeWindows(
 			iv        opt.Val[OpInterval]
 			chosenLSN = ref.PurgeLSN
 		)
+		walLSNs := walPurges[st]
 		if opID, ok := ref.PurgeOp.Get(); ok {
 			if op, found := opByID[opID]; found {
 				iv = opt.Some(OpInterval{Invoked: op.Invoked, Ended: op.Ended})
 			}
+			// A tenant may be purged more than once, so the commit of this
+			// operation decides which purge LSN belongs to it.
+			if !chosenLSN.IsSome() {
+				for _, lsn := range walLSNs {
+					opIdx, ok := commitOps[CommitRef{Shard: ref.ShardID, LSN: lsn}]
+					if ok && opIdx >= 0 && opIdx < len(ops) && ops[opIdx].ID == opID {
+						chosenLSN = opt.Some(lsn)
+						break
+					}
+				}
+			}
 		}
-		walLSNs := walPurges[st]
 		if !iv.IsSome() && commitOps != nil {
 			var candidates []logentry.LSN
 			if l, ok := ref.PurgeLSN.Get(); ok {
@@ -156,7 +167,7 @@ func ResolvePurgeWindows(
 
 // ReadAfterPurge reports whether op started strictly after at least one purge
 // in windows completed (op.Invoked > w.Interval.Ended, or w has no recorded
-// Interval) and rewrittenAfter returns false for the latest completed purge
+// Interval; a purge operation with no recorded end never completed) and rewrittenAfter returns false for the latest completed purge
 // LSN (or None when any completed purge lacks a recorded LSN). Reads that
 // started before or overlapped every purge window return false.
 func ReadAfterPurge(op history.Op, windows []PurgeWindow, rewrittenAfter func(latestCompleted opt.Val[logentry.LSN]) bool) bool {
@@ -169,7 +180,7 @@ func ReadAfterPurge(op history.Op, windows []PurgeWindow, rewrittenAfter func(la
 		latestCompleted opt.Val[logentry.LSN]
 	)
 	for _, w := range windows {
-		if iv, hasIV := w.Interval.Get(); hasIV && op.Invoked <= iv.Ended {
+		if iv, hasIV := w.Interval.Get(); hasIV && (iv.Ended < 0 || op.Invoked <= iv.Ended) {
 			continue
 		}
 		completed = true

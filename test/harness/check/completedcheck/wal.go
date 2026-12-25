@@ -38,6 +38,9 @@ type walSummary struct {
 	latestPutByTimeLSN map[string]logentry.LSN
 	latestPutByTenant  map[checkcore.ShardTenant]logentry.LSN
 	purges             map[checkcore.ShardTenant][]logentry.LSN
+	// latestTenantWrite is the last LSN that wrote data of a purged tenant on
+	// its shard.
+	latestTenantWrite map[checkcore.ShardTenant]logentry.LSN
 }
 
 type streamTenantKey struct {
@@ -86,7 +89,9 @@ func checkWALAndEV12(
 		latestPutByTimeLSN: map[string]logentry.LSN{},
 		latestPutByTenant:  map[checkcore.ShardTenant]logentry.LSN{},
 		purges:             map[checkcore.ShardTenant][]logentry.LSN{},
+		latestTenantWrite:  map[checkcore.ShardTenant]logentry.LSN{},
 	}
+	streamTenantTypes := map[ids.ObjectID]ids.TenantTypeID{}
 
 	explicitPurgeTenantsAt := map[checkcore.CommitRef]map[keyspace.Tenant]bool{}
 	for _, p := range in.PurgedTenants {
@@ -121,6 +126,7 @@ func checkWALAndEV12(
 				in.Findings.AddViolation("EV-9", "shard %q commit LSN %d failed to decode: %v", sid, cm.LSN, err)
 				continue
 			}
+			recordTenantWrites(ws.latestTenantWrite, in.PurgedTenants, sid, cm.LSN, e)
 
 			droppedObjs := map[ids.ObjectID]bool{}
 			loweredObjs := map[ids.ObjectID]bool{}
@@ -132,6 +138,9 @@ func checkWALAndEV12(
 					}
 					if id, derr := catalog.DecodeDescriptorKey(mut.Key); derr == nil {
 						if d, derr := catalog.DecodeDescriptor(id, mut.Value); derr == nil {
+							if s, ok := d.(*catalog.Stream); ok {
+								streamTenantTypes[ids.ObjectID(id)] = s.Schema.TenantTypeID()
+							}
 							prev, hadPrev := cfgs[ids.ObjectID(id)]
 							updateObjCfg(cfgs, ids.ObjectID(id), d)
 							next := cfgs[ids.ObjectID(id)]
@@ -161,7 +170,6 @@ func checkWALAndEV12(
 				consumerTruncates = map[consumerTenantKey]bool{}
 				streamTruncates   = map[streamTenantKey]bool{}
 				statsPurgeTenants = map[keyspace.Tenant]bool{}
-				streamDelIDs      = map[ids.ObjectID]bool{}
 				streamDropIDs     = map[ids.ObjectID]bool{}
 				streamVisDels     = map[streamTenantKey]streamVisDelCounts{}
 				curDropped        = map[ids.ObjectID]uint64{}
@@ -180,8 +188,6 @@ func checkWALAndEV12(
 				case logentry.StreamDelete:
 					if mut.Drop {
 						streamDropIDs[mut.Stream] = true
-					} else {
-						streamDelIDs[mut.Stream] = true
 					}
 				case logentry.TableDeleteRange:
 					if checkcore.IsCompletedRange(mut) {
@@ -324,12 +330,9 @@ func checkWALAndEV12(
 				}
 			}
 			maps.Copy(prevDropped, curDropped)
-			retentionVisBudget := map[streamTenantKey]int{}
-			for _, stk := range slices.SortedFunc(maps.Keys(streamVisDels), compareStreamTenantKey) {
-				if n := streamVisDels[stk].completeCount(); n > 0 {
-					retentionVisBudget[stk] = n
-				}
-			}
+			// The index deletions of a Stream are evidence for every Consumer of
+			// it, so each Consumer and tenant counts its own use of them.
+			retentionUsed := map[consumerTenantKey]int{}
 
 			inDiskFull := commitDefinitelyFull(in, sid, cm.LSN)
 
@@ -359,7 +362,7 @@ func checkWALAndEV12(
 					}
 				} else if _, wrote := puts02[rk]; wrote {
 					outcome = consumerkey.CompletedOutcomeAck
-				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamDelIDs, retentionVisBudget, retentionDroppedBudget, explicitAcks) {
+				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamVisDels, retentionUsed, retentionDroppedBudget, explicitAcks) {
 					// Stream max_age / max_size retention removes a Consumer's
 					// active state while deleting all three stream indexes and
 					// incrementing DroppedUnconsumedCount without calling comp.record.
@@ -567,6 +570,16 @@ func checkWALAndEV12(
 		in.Findings.RecordScene(SceneCompletedEventEvictedAge, evictAgeCount)
 	}
 
+	// A Consumer descriptor does not carry a tenant type. Its source Stream
+	// does.
+	for _, so := range slices.SortedFunc(maps.Keys(ws.finalCfgs), compareShardObjKey) {
+		cfg := ws.finalCfgs[so]
+		if effectiveKind(cfg) == ObjectKindConsumer && cfg.TenantType == ids.NoTenantType {
+			cfg.TenantType = streamTenantTypes[cfg.StreamID]
+			ws.finalCfgs[so] = cfg
+		}
+	}
+
 	// Enforce exact 1-record live presence for every enabled, un-evicted,
 	// un-cleared expected terminal settlement.
 	for _, rk := range slices.SortedFunc(maps.Keys(expected), compareRecordKey) {
@@ -668,8 +681,8 @@ func consumeStreamRetentionExcuse(
 	rk recordKey,
 	hasCfg bool,
 	cfg ObjectConfig,
-	streamDelIDs map[ids.ObjectID]bool,
-	visBudget map[streamTenantKey]int,
+	visDels map[streamTenantKey]streamVisDelCounts,
+	used map[consumerTenantKey]int,
 	droppedBudget map[ids.ObjectID]uint64,
 	explicitAcks map[[16]byte]bool,
 ) bool {
@@ -679,16 +692,47 @@ func consumeStreamRetentionExcuse(
 	if explicitAcks[rk.eventID] {
 		return false
 	}
-	if !streamDelIDs[cfg.StreamID] {
-		return false
-	}
+	// No StreamDelete is required: the Stream keeps the position of an event
+	// that another Consumer holds, and deletes only its visibility indexes.
+	ct := consumerTenantKey{objID: rk.objID, tenant: rk.tenant}
 	stk := streamTenantKey{stream: cfg.StreamID, tenant: rk.tenant}
-	if visBudget[stk] <= 0 || droppedBudget[rk.objID] == 0 {
+	if used[ct] >= visDels[stk].completeCount() || droppedBudget[rk.objID] == 0 {
 		return false
 	}
-	visBudget[stk]--
+	used[ct]++
 	droppedBudget[rk.objID]--
 	return true
+}
+
+// recordTenantWrites records lsn for each purged tenant of shard sid that e
+// writes a key or a Stream event of.
+func recordTenantWrites(dst map[checkcore.ShardTenant]logentry.LSN, purged []PurgedTenantSpec, sid ids.ShardID, lsn logentry.LSN, e logentry.Entry) {
+	for _, p := range purged {
+		if p.ShardID != sid || !p.Tenant.HasTenant() {
+			continue
+		}
+		part, err := checkcore.EncodedTenantKeyPart(p.Tenant)
+		if err != nil || len(part) == 0 {
+			continue
+		}
+		stk := checkcore.ShardTenant{Shard: sid, Tenant: p.Tenant}
+		for _, m := range e.Mutations {
+			switch mut := m.(type) {
+			case logentry.TablePut:
+				if bytes.Contains(mut.Key, part) {
+					dst[stk] = max(dst[stk], lsn)
+				}
+			case logentry.StreamAppend:
+				for _, raw := range mut.Events {
+					ev, err := logentry.DecodeStreamEvent(raw)
+					if err == nil && ev.HasTenant && keyspace.ForTenant(ev.TenantTypeID, ev.Tenant) == p.Tenant {
+						dst[stk] = max(dst[stk], lsn)
+					}
+				}
+			case logentry.TableDelete, logentry.TableDeleteRange, logentry.StreamDelete:
+			}
+		}
+	}
 }
 
 func isJustifiedCompletedRange(
@@ -731,16 +775,6 @@ func isJustifiedCompletedRange(
 		return true
 	}
 	return false
-}
-
-func compareStreamTenantKey(a, b streamTenantKey) int {
-	if a.stream != b.stream {
-		if a.stream < b.stream {
-			return -1
-		}
-		return 1
-	}
-	return checkcore.CompareTenant(a.tenant, b.tenant)
 }
 
 func updateObjCfg(cfgs map[ids.ObjectID]ObjectConfig, id ids.ObjectID, d catalog.Descriptor) {

@@ -208,7 +208,7 @@ func Check(in Input) error {
 	wal := checkWALAndEV12(sm, in, initialCfgs)
 	liveRecs := checkLayers(sm, in.LayersByShard, initialCfgs, wal.finalCfgs, wal.sizeExempt, in.Findings)
 	checkCausedBy(in)
-	checkPurgedErasure(in.LayersByShard, in.PurgedTenants, wal.purges, wal.latestPutLSN, wal.latestPutByTimeLSN, wal.latestPutByTenant, in.CompactedRawBytes, in.Findings)
+	checkPurgedErasure(in.LayersByShard, in.PurgedTenants, wal.purges, wal.latestPutLSN, wal.latestPutByTimeLSN, wal.latestPutByTenant, wal.latestTenantWrite, in.CompactedRawBytes, in.Findings)
 	checkCompletedReads(in.Reads, in.Ops, in.CommitOps, initialCfgs, wal.finalCfgs, liveRecs, wal.walOutcomes, wal.latestPutLSN, in.PurgedTenants, wal.purges, in.Findings)
 	return nil
 }

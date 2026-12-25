@@ -24,6 +24,7 @@ func checkPurgedErasure(
 	latestPutLSN map[recordKey]logentry.LSN,
 	latestPutByTimeLSN map[string]logentry.LSN,
 	latestPutByTenant map[checkcore.ShardTenant]logentry.LSN,
+	latestTenantWrite map[checkcore.ShardTenant]logentry.LSN,
 	compacted map[ids.ShardID][]byte,
 	findings *checkcore.Findings,
 ) {
@@ -94,7 +95,7 @@ func checkPurgedErasure(
 		}
 		// Skip raw tenant-key byte checks for a tenant legitimately recreated
 		// strictly after its latest purge LSN.
-		if hasPurgeLSN && latestPutByTenant[stk] > lastPurge {
+		if hasPurgeLSN && latestTenantWrite[stk] > lastPurge {
 			continue
 		}
 		part, err := checkcore.EncodedTenantKeyPart(p.Tenant)
@@ -301,13 +302,12 @@ func checkCompletedReads(
 			rowTenantKnown := !r.CrossTenant
 			if r.CrossTenant && hasTNCol && tnIdx < len(row) {
 				if tid, ok := tenantKeyText(row[tnIdx]); ok {
-					tt := objectTenantType(r.ObjectID, initialCfgs, finalCfgs)
-					if tt == ids.NoTenantType {
-						rowTenant = keyspace.NoTenant()
-					} else {
+					// With an unknown tenant type, the row matches candidate
+					// records of any tenant.
+					if tt := objectTenantType(r.ObjectID, initialCfgs, finalCfgs); tt != ids.NoTenantType {
 						rowTenant = keyspace.ForTenant(tt, tid)
+						rowTenantKnown = true
 					}
-					rowTenantKnown = true
 				}
 			}
 

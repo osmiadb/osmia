@@ -21,6 +21,8 @@ func TestLeadSyncsThePausedPendingDDLOfTheFixupToDataShards(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	n, p := openRefNode(t, dir, 0)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE jobs_t (id INT64, k INT64, PRIMARY KEY (id))")
+	// The job must stay RUNNING with its PendingDDL until the backup.
+	pauseBackgroundTasks(n.o.Executor)
 	res, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
 		SQL: "START JOB ALTER TABLE jobs_t ADD INDEX (k)",
 		Cap: internalcap.MintLoopbackJob(),
@@ -66,12 +68,24 @@ func TestLeadSyncsThePausedPendingDDLOfTheFixupToDataShards(t *testing.T) {
 		t.Fatalf("ApplyPreStartFixup: %v", err)
 	}
 
-	n, _ = openRefNode(t, dir, 0)
+	h, _, codes := testHalter()
+	n, err = Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
 	defer func() {
 		if err := n.Close(context.Background(), true); err != nil {
 			t.Errorf("Close: %v", err)
 		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected halt codes: %v", *codes)
+		}
 	}()
+	// The fixup wrote Meta only.
+	assertDataShardPendingDDL(t, n, tableID, jobID, false, oldStopSeq)
+	if _, err := n.Lead(t.Context()); err != nil {
+		t.Fatalf("Lead: %v", err)
+	}
 	assertDataShardPendingDDL(t, n, tableID, jobID, true, oldStopSeq+1)
 }
 

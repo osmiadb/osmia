@@ -2010,4 +2010,23 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("falsify_corrupt_0x06_record", func(t *testing.T) {
+		corruptMut := map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID: append(slices.Clone(baseMut[shardmap.MetaID]),
+				logentry.TablePut{Key: keyspace.JobKey(strayJob.ID), Value: []byte{0xff}}),
+		}
+		corruptObjs := buildSynthArchiveWith(t, oldID, sm, corruptMut, nil, nil, tBase, tSafe)
+		fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, validJobMuts, nil, false)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: corruptObjs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("apply independent fixup model: decode job %s", strayJob.ID)
+		if got := joinedViolations(f); !strings.Contains(got, want) {
+			t.Errorf("violations = %q, want %q", got, want)
+		}
+	})
 }

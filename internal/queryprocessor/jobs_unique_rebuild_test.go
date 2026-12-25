@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -408,12 +407,20 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	txSwap := l.newTxWithShared(sSwap, nil, newRequest(t.Context(), tenant.Key{}))
-	swapPeers, err := loadOnlineDDLPeersInTx(txSwap, pPreSwap, jidU)
-	_ = txSwap.Close()
+	peerIDs, err := catalog.OnlineDDLPeerIDs(pPreSwap, jidU)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pSwapped, updatedSwapPeers, err := catalog.FinalizeOnlineDDL(pPreSwap, jidU, swapPeers, opt.None[types.NominalTarget]())
+	var swapPeers []catalog.Descriptor
+	for _, id := range peerIDs {
+		d, found, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return txSwap.Get(nil, k) }).Descriptor(id)
+		if err != nil || !found {
+			t.Fatalf("peer %d = (%v, %v), want a descriptor", id, found, err)
+		}
+		swapPeers = append(swapPeers, d)
+	}
+	_ = txSwap.Close()
+	pSwapped, updatedSwapPeers, err := catalog.FinalizeOnlineDDL(pPreSwap, jidU, swapPeers)
 	if err != nil {
 		t.Fatal(err)
 	}

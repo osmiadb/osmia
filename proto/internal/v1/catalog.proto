@@ -195,11 +195,40 @@ message PendingSetNotNull {
   uint32 column_id = 1;
 }
 
+// PendingNullChange records whether PendingSetColumnTenantType changes the
+// column's nullability when finalized to StagePublic.
+enum PendingNullChange {
+  PENDING_NULL_CHANGE_UNSPECIFIED = 0;
+  PENDING_NULL_CHANGE_NOT_NULL = 1;
+  PENDING_NULL_CHANGE_ALLOW_NULL = 2;
+}
+
 // PendingSetColumnTenantType identifies the STRING column being validated for
 // conversion to a STRING-backed tenant type.
 message PendingSetColumnTenantType {
   uint32 column_id = 1;
   uint64 tenant_type_id = 2;
+  // Namespace name of the target tenant type.
+  //
+  // Skip: the State Machine never reads a descriptor, so it applies each
+  // entry identically; an old binary skips this field and loses the cached
+  // namespace name, so it cannot self-contain the target tenant type without
+  // reading the descriptor separately.
+  string schema_name = 3;
+  // Type name of the target tenant type.
+  //
+  // Skip: as schema_name; an old binary loses the cached type name and must
+  // resolve the target tenant type from tenant_type_id separately.
+  string type_name = 4;
+  // Whether finalizing changes the column's nullability relative to its
+  // current type.
+  //
+  // Skip: the State Machine never reads a descriptor, so it applies each
+  // entry identically; an old binary skips this field and treats the pending
+  // conversion as preserving the column's current nullability, losing any
+  // NOT_NULL or ALLOW_NULL transition on finalize and NOT_NULL gating during
+  // WRITE_ONLY.
+  PendingNullChange null_change = 5;
 }
 
 // PendingBackfillColumn identifies the column being backfilled (generated

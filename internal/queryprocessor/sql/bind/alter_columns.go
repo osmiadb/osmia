@@ -452,6 +452,11 @@ func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) err
 		def.Columns[pos].Default = nil
 		return nil
 	}
+	if t, isTable := a.def.table(); isTable {
+		if err := checkPendingDefaultChange(t, full, col.ID, dberr.Sprintf("SET DEFAULT on column %s", dberr.IdentOf(col))); err != nil {
+			return err
+		}
+	}
 	def.Columns[pos].Default = &catalog.Expression{SQL: s.DefaultText}
 	_, err = ddlBinder(b).checkedDefault(a.def, full, def.Columns[pos], s.Default)
 	return err

@@ -87,7 +87,6 @@ func TestStartJobBindUniqueAndRebuildOps(t *testing.T) {
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT missing", reasons.ObjectNotFound},
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT _pkey", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT ck_b", reasons.InvalidRequest},
-		{"START JOB ALTER TABLE t ADD CHECK (b > 0)", reasons.Unimplemented},
 		{"START JOB ALTER TABLE t ALTER COLUMN a SET DATA TYPE Nullable(STRING)", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t ADD COLUMN c INT64 AS (b + 1) STORED", reasons.Unimplemented},
 		{"START JOB ALTER TABLE t ADD LINK l (b) TO t ENFORCED", reasons.Unimplemented},

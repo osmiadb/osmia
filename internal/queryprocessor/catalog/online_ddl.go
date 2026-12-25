@@ -197,12 +197,81 @@ type PendingSetNotNull struct {
 	ColumnID ColumnID
 }
 
+// TenantNullChange records whether PendingSetColumnTenantType changes the
+// column's nullability when finalized to StagePublic.
+type TenantNullChange uint8
+
+const (
+	// TenantNullKeep preserves the column's current nullability.
+	TenantNullKeep TenantNullChange = iota
+	// TenantNullForbid changes Nullable(STRING) to a non-null tenant type.
+	TenantNullForbid
+	// TenantNullAllow changes non-null STRING to a Nullable tenant type on
+	// finalize while continuing to reject NULL writes during StageWriteOnly.
+	TenantNullAllow
+)
+
+// Valid reports whether c is a defined TenantNullChange value.
+func (c TenantNullChange) Valid() bool {
+	return c == TenantNullKeep || c == TenantNullForbid || c == TenantNullAllow
+}
+
+// String returns the canonical name of c.
+func (c TenantNullChange) String() string {
+	switch c {
+	case TenantNullKeep:
+		return "KEEP"
+	case TenantNullForbid:
+		return "NOT_NULL"
+	case TenantNullAllow:
+		return "ALLOW_NULL"
+	}
+	return fmt.Sprintf("TenantNullChange(%d)", uint8(c))
+}
+
+func pendingNullChangeMessage(c TenantNullChange) internalv1.PendingNullChange {
+	switch c {
+	case TenantNullKeep:
+		return internalv1.PendingNullChange_PENDING_NULL_CHANGE_UNSPECIFIED
+	case TenantNullForbid:
+		return internalv1.PendingNullChange_PENDING_NULL_CHANGE_NOT_NULL
+	case TenantNullAllow:
+		return internalv1.PendingNullChange_PENDING_NULL_CHANGE_ALLOW_NULL
+	}
+	return internalv1.PendingNullChange_PENDING_NULL_CHANGE_UNSPECIFIED
+}
+
+func pendingNullChangeOf(c internalv1.PendingNullChange) (TenantNullChange, error) {
+	switch c {
+	case internalv1.PendingNullChange_PENDING_NULL_CHANGE_UNSPECIFIED:
+		return TenantNullKeep, nil
+	case internalv1.PendingNullChange_PENDING_NULL_CHANGE_NOT_NULL:
+		return TenantNullForbid, nil
+	case internalv1.PendingNullChange_PENDING_NULL_CHANGE_ALLOW_NULL:
+		return TenantNullAllow, nil
+	}
+	return 0, fmt.Errorf("pending set_column_tenant_type has unknown null_change %d", int32(c))
+}
+
 // PendingSetColumnTenantType tracks a STRING column being validated for
 // conversion to a STRING-backed tenant type.
 type PendingSetColumnTenantType struct {
 	Header       PendingDDLHeader
 	ColumnID     ColumnID
 	TenantTypeID ids.TenantTypeID
+	Schema       string
+	Name         string
+	NullChange   TenantNullChange
+}
+
+// Target returns the nominal target descriptor identity carried by p.
+func (p PendingSetColumnTenantType) Target() types.NominalTarget {
+	return types.NominalTarget{
+		ID:       ids.ObjectID(p.TenantTypeID),
+		Schema:   p.Schema,
+		Name:     p.Name,
+		IsTenant: true,
+	}
 }
 
 // PendingBackfillColumn tracks a column being backfilled online.
@@ -332,6 +401,9 @@ func pendingDDLMessages(list []PendingDDL) ([]*internalv1.PendingDdl, error) {
 				return &internalv1.PendingDdl{Op: &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{
 					ColumnId:     uint32(op.ColumnID),
 					TenantTypeId: uint64(op.TenantTypeID),
+					SchemaName:   op.Schema,
+					TypeName:     op.Name,
+					NullChange:   pendingNullChangeMessage(op.NullChange),
 				}}}
 			},
 			BackfillColumn: func(op PendingBackfillColumn) *internalv1.PendingDdl {
@@ -415,10 +487,17 @@ func pendingDDLsOf(msgs []*internalv1.PendingDdl) ([]PendingDDL, error) {
 			if op.SetColumnTenantType == nil {
 				return nil, fmt.Errorf("pending DDL entry %d has nil set_column_tenant_type payload", i)
 			}
+			nc, err := pendingNullChangeOf(op.SetColumnTenantType.GetNullChange())
+			if err != nil {
+				return nil, fmt.Errorf("pending DDL entry %d: %w", i, err)
+			}
 			out[i] = PendingSetColumnTenantType{
 				Header:       h,
 				ColumnID:     ColumnID(op.SetColumnTenantType.GetColumnId()),
 				TenantTypeID: ids.TenantTypeID(op.SetColumnTenantType.GetTenantTypeId()),
+				Schema:       op.SetColumnTenantType.GetSchemaName(),
+				Name:         op.SetColumnTenantType.GetTypeName(),
+				NullChange:   nc,
 			}
 		case *internalv1.PendingDdl_BackfillColumn:
 			if op.BackfillColumn == nil {
@@ -642,12 +721,27 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 				if op.TenantTypeID == 0 {
 					return fmt.Errorf("the table %d pending set_column_tenant_type has tenant type ID 0", t.ID)
 				}
+				if err := types.CheckName("schema", op.Schema); err != nil {
+					return fmt.Errorf("the table %d pending set_column_tenant_type %d: %w", t.ID, op.TenantTypeID, err)
+				}
+				if err := types.CheckName("type", op.Name); err != nil {
+					return fmt.Errorf("the table %d pending set_column_tenant_type %d: %w", t.ID, op.TenantTypeID, err)
+				}
+				if !op.NullChange.Valid() {
+					return fmt.Errorf("the table %d pending set_column_tenant_type has invalid null change %d", t.ID, op.NullChange)
+				}
 				c, err := checkAlteredCol(op.ColumnID)
 				if err != nil {
 					return err
 				}
 				if c.Type.Kind() != types.String {
 					return fmt.Errorf("the table %d pending set_column_tenant_type targets column %d of type %s, want STRING or Nullable(STRING)", t.ID, op.ColumnID, c.Type)
+				}
+				if op.NullChange == TenantNullForbid && !c.Type.Nullable() {
+					return fmt.Errorf("the table %d pending set_column_tenant_type NOT_NULL targets non-nullable column %d", t.ID, op.ColumnID)
+				}
+				if op.NullChange == TenantNullAllow && c.Type.Nullable() {
+					return fmt.Errorf("the table %d pending set_column_tenant_type ALLOW_NULL targets nullable column %d", t.ID, op.ColumnID)
 				}
 				return nil
 			},

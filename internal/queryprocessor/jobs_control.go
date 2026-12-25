@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -364,10 +365,10 @@ func controlJobOnce(
 		case jobfmt.JobStatePaused:
 			stopSeq := rec.StopSeq
 			if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-				if tbl, ok, terr := readTableInTx(tx, ddlSpec.TableID); terr != nil {
+				if tbl, ok, terr := exec.OnlineDDLTable(tx, ddlSpec.TableID); terr != nil {
 					return ControlJobResult{}, true, terr
 				} else if ok {
-					if hdr, hasHdr := findPendingHeader(tbl, jobID); hasHdr && hdr.StopSeq > stopSeq {
+					if hdr, hasHdr := tbl.PendingHeader(jobID); hasHdr && hdr.StopSeq > stopSeq {
 						stopSeq = hdr.StopSeq
 					}
 				}
@@ -382,24 +383,11 @@ func controlJobOnce(
 		case jobfmt.JobStateRunning:
 			newStopSeq := rec.StopSeq
 			if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-				tbl, tblFound, terr := readTableInTx(tx, ddlSpec.TableID)
-				if terr != nil {
-					return ControlJobResult{}, true, terr
+				stop, err := setJobPaused(tx, ddlSpec, jobID, true, newStopSeq)
+				if err != nil {
+					return ControlJobResult{}, true, err
 				}
-				if tblFound {
-					if _, hasHdr := findPendingHeader(tbl, jobID); hasHdr {
-						updated, serr := catalog.SetPendingDDLPaused(tbl, jobID, true)
-						if serr != nil {
-							return ControlJobResult{}, true, serr
-						}
-						if hdr, hasNew := findPendingHeader(updated, jobID); hasNew {
-							newStopSeq = hdr.StopSeq
-						}
-						if perr := putTableDescriptorInTx(tx, ddlSpec.NamespaceID, ddlSpec.TableID, updated); perr != nil {
-							return ControlJobResult{}, true, perr
-						}
-					}
-				}
+				newStopSeq = stop
 			}
 			rec.StopSeq = newStopSeq
 			rec.Status = jobfmt.StatusPaused{}
@@ -463,24 +451,11 @@ func controlJobOnce(
 		}
 		newStopSeq := rec.StopSeq
 		if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-			tbl, tblFound, terr := readTableInTx(tx, ddlSpec.TableID)
-			if terr != nil {
-				return ControlJobResult{}, true, terr
+			stop, err := setJobPaused(tx, ddlSpec, jobID, false, newStopSeq)
+			if err != nil {
+				return ControlJobResult{}, true, err
 			}
-			if tblFound {
-				if _, hasHdr := findPendingHeader(tbl, jobID); hasHdr {
-					updated, serr := catalog.SetPendingDDLPaused(tbl, jobID, false)
-					if serr != nil {
-						return ControlJobResult{}, true, serr
-					}
-					if hdr, hasNew := findPendingHeader(updated, jobID); hasNew {
-						newStopSeq = hdr.StopSeq
-					}
-					if perr := putTableDescriptorInTx(tx, ddlSpec.NamespaceID, ddlSpec.TableID, updated); perr != nil {
-						return ControlJobResult{}, true, perr
-					}
-				}
-			}
+			newStopSeq = stop
 		}
 		rec.StopSeq = newStopSeq
 		rec.Status = jobfmt.StatusRunning{}
@@ -531,7 +506,7 @@ func controlJobOnce(
 			return ControlJobResult{}, true, invalidJobStateErr(jc.Op, jobID, state)
 		}
 		if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-			if err := abortPendingDDLInTx(tx, ddlSpec.TableID, jobID); err != nil {
+			if err := exec.AbortOnlineDDL(tx, ddlSpec.TableID, jobID); err != nil {
 				return ControlJobResult{}, true, err
 			}
 		}
@@ -625,95 +600,24 @@ func authorizeJobControlRecord(
 	}
 }
 
-func readTableInTx(tx interface {
-	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-}, tableID ids.ObjectID) (*catalog.Table, bool, error) {
-	raw, found, err := tx.Get(nil, catalog.DescriptorKey(tableID))
+// setJobPaused writes the pause flag of jobID on the table of spec, when the
+// table holds the job, and returns the stop sequence of the job, or stopSeq.
+func setJobPaused(tx *txn.Tx, spec jobfmt.DDLJobSpec, jobID ids.JobID, paused bool, stopSeq uint64) (uint64, error) {
+	tbl, found, err := exec.OnlineDDLTable(tx, spec.TableID)
 	if err != nil || !found {
-		return nil, false, err
+		return stopSeq, err
 	}
-	desc, err := catalog.DecodeDescriptor(tableID, raw)
-	if err != nil {
-		return nil, false, err
+	if _, pending := tbl.PendingHeader(jobID); !pending {
+		return stopSeq, nil
 	}
-	tbl, ok := desc.(*catalog.Table)
-	if !ok {
-		return nil, false, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tableID, desc))
-	}
-	return tbl, true, nil
-}
-
-func putTableDescriptorInTx(tx interface {
-	Scan(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error
-	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-	Put([]byte, []byte) error
-	CatalogBytes() (int64, error)
-}, schemaID, tableID ids.ObjectID, tbl *catalog.Table) error {
-	descKey := catalog.DescriptorKey(tableID)
-	oldBytes, _, err := tx.Get(nil, descKey)
-	if err != nil {
-		return err
-	}
-	encoded, err := catalog.EncodeDescriptor(tbl)
-	if err != nil {
-		return err
-	}
-	tblIdent, _ := resolveTableIdent(func(lower, upper []byte, fn func(key, value []byte) error) error {
+	ident, _ := resolveTableIdent(func(lower, upper []byte, fn func(key, value []byte) error) error {
 		return tx.Scan(nil, lower, upper, fn)
-	}, schemaID, tableID)
-	if err := catalog.CheckDefinition(tbl, tblIdent, encoded); err != nil {
-		return err
-	}
-	before, err := tx.CatalogBytes()
+	}, spec.NamespaceID, spec.TableID)
+	hdr, err := exec.SetOnlineDDLPaused(tx, tbl, jobID, paused, ident)
 	if err != nil {
-		return err
+		return stopSeq, err
 	}
-	if err := catalog.CheckGrowth(before, before+int64(len(encoded)-len(oldBytes))); err != nil {
-		return err
-	}
-	return tx.Put(descKey, encoded)
-}
-
-func abortPendingDDLInTx(tx interface {
-	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-	Put([]byte, []byte) error
-	DeleteRange([]byte, opt.Val[[]byte]) error
-}, tableID ids.ObjectID, jobID ids.JobID) error {
-	oldTbl, found, err := readTableInTx(tx, tableID)
-	if err != nil || !found {
-		return err
-	}
-	if _, hasPending := findPendingHeader(oldTbl, jobID); !hasPending {
-		return nil
-	}
-	peers, err := loadOnlineDDLPeersInTx(tx, oldTbl, jobID)
-	if err != nil {
-		return err
-	}
-	abortedTbl, updatedPeers, err := catalog.AbortOnlineDDL(oldTbl, jobID, peers)
-	if err != nil {
-		return err
-	}
-	encoded, err := catalog.EncodeDescriptor(abortedTbl)
-	if err != nil {
-		return err
-	}
-	if err := tx.Put(catalog.DescriptorKey(tableID), encoded); err != nil {
-		return err
-	}
-	if err := putUpdatedPeersInTx(tx, updatedPeers); err != nil {
-		return err
-	}
-	spans, err := catalog.DroppedSpans(oldTbl, abortedTbl)
-	if err != nil {
-		return err
-	}
-	for _, sp := range spans {
-		if err := tx.DeleteRange(sp.Start, opt.Some(sp.End)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return hdr.StopSeq, nil
 }
 
 func jobControlAudits(p *Processor, parsed *syntax.Parsed, tn tenant.Key, jobID ids.JobID) ([]interactive.AuditEntry, error) {

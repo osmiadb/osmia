@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -224,47 +225,6 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	var startSpec catalog.OnlineDDLStart
-	switch op := pl.Op.(type) {
-	case bind.AddIndexJobOp:
-		startSpec = catalog.StartAddIndex{Column: op.Column, KeyVersion: op.KeyVersion}
-	case bind.AddUniqueJobOp:
-		startSpec = catalog.StartAddUnique{Name: op.Name, Columns: op.Columns, KeyVersion: op.KeyVersion}
-	case bind.RebuildIndexJobOp:
-		startSpec = catalog.StartRebuildKey{
-			Target:     catalog.RebuildIndexTarget{IndexID: op.IndexID},
-			KeyVersion: op.KeyVersion,
-		}
-	case bind.RebuildUniqueJobOp:
-		startSpec = catalog.StartRebuildKey{
-			Target:     catalog.RebuildUniqueTarget{ConstraintID: op.ConstraintID},
-			KeyVersion: op.KeyVersion,
-		}
-	default:
-		err := dberr.Internal(fmt.Errorf("START JOB ALTER TABLE bound unsupported op %T", pl.Op))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-
-	descKey := catalog.DescriptorKey(pl.TableID)
-	oldDescBytes, found, err := tx.Get(nil, descKey)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if !found {
-		err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", pl.FullIdent))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	oldDesc, err := catalog.DecodeDescriptor(pl.TableID, oldDescBytes)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	oldTbl, ok := oldDesc.(*catalog.Table)
-	if !ok {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", pl.TableID, oldDesc))
-	}
-
 	if err := checkMetaUnfinishedJobLimit(tx); err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -275,26 +235,8 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	newTbl, err := catalog.BeginOnlineDDL(oldTbl, jobID, startSpec)
-	if err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	newDescBytes, err := catalog.EncodeDescriptor(newTbl)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if err := catalog.CheckDefinition(newTbl, pl.FullIdent, newDescBytes); err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	beforeBytes, err := tx.CatalogBytes()
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	afterBytes := beforeBytes + int64(len(newDescBytes)-len(oldDescBytes))
-	if err := catalog.CheckGrowth(beforeBytes, afterBytes); err != nil {
-		recordOutcome(err, nil)
+	if err := exec.StageOnlineDDL(tx, pl, jobID); err != nil {
+		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
 	if req.DryRun {
@@ -329,10 +271,6 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	placeholder, err := jobfmt.EncodeJobRecord(rec)
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
-	if err := tx.Put(descKey, newDescBytes); err != nil {
-		recordOutcome(err, tx.Account())
-		return StartJobResult{}, TxMeta{}, err
 	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		recordOutcome(err, tx.Account())

@@ -11,20 +11,64 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Prepare returns the Table of t with the cached decoder of its rows when
-// t.Def is valid. If building the decoder fails, Prepare leaves the cache
-// empty so each decode call computes and returns the error directly.
+// t.Def is valid, and precomputed per-column write types when t.Def has any
+// StageWriteOnly PendingSetNotNull or PendingSetColumnTenantType. If building
+// either fails, Prepare leaves that cache empty so each encode or decode call
+// computes and returns the error directly.
 func Prepare(t catalog.TableRef) Table {
-	d, err := newRowDecoder(t.Def)
-	if err != nil {
-		return Table{TableRef: t}
+	out := Table{TableRef: t}
+	if d, err := newRowDecoder(t.Def); err == nil {
+		out.decoder = d
 	}
-	return Table{TableRef: t, decoder: d}
+	if !hasWriteTypePending(t.Def) {
+		out.prepared = opt.Some(preparedWrite{def: t.Def})
+	} else if wt, ok := prepareWriteTypes(t.Def); ok {
+		out.prepared = opt.Some(preparedWrite{def: t.Def, types: wt})
+	}
+	return out
+}
+
+func hasWriteTypePending(def *catalog.Table) bool {
+	if def == nil || len(def.PendingDDL) == 0 {
+		return false
+	}
+	for _, p := range def.PendingDDL {
+		if p == nil || p.DDLHeader().Stage != catalog.StageWriteOnly {
+			continue
+		}
+		if catalog.MatchPendingDDL(p, catalog.PendingDDLCases[bool]{
+			AddIndex:            func(catalog.PendingAddIndex) bool { return false },
+			AddUnique:           func(catalog.PendingAddUnique) bool { return false },
+			AddCheck:            func(catalog.PendingAddCheck) bool { return false },
+			AddLink:             func(catalog.PendingAddLink) bool { return false },
+			SetNotNull:          func(catalog.PendingSetNotNull) bool { return true },
+			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) bool { return true },
+			BackfillColumn:      func(catalog.PendingBackfillColumn) bool { return false },
+			RebuildKey:          func(catalog.PendingRebuildKey) bool { return false },
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareWriteTypes(def *catalog.Table) ([]types.Type, bool) {
+	out := make([]types.Type, len(def.Columns))
+	for j, c := range def.Columns {
+		wt, err := catalog.WriteColumnType(def, c.ID)
+		if err != nil {
+			return nil, false
+		}
+		out[j] = wt
+	}
+	return out, true
 }
 
 // columnError returns err, the failure of the check of the value of the
@@ -52,18 +96,24 @@ func Encode(t Table, values []types.Value) (Row, error) {
 	if len(values) != len(def.Columns) {
 		return Row{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", def.ID, len(values), len(def.Columns))
 	}
+	prepared, ok := t.prepared.Get()
+	cached := ok && prepared.def == def
 	for j, c := range def.Columns {
-		v := values[j]
-		if v.IsNull() {
-			if !allowsNull(c) {
-				return Row{}, dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
-					dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
-					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
+		writeType := c.Type
+		switch {
+		case cached:
+			if len(prepared.types) > 0 {
+				writeType = prepared.types[j]
 			}
-			continue
+		case len(def.PendingDDL) > 0:
+			var err error
+			writeType, err = catalog.WriteColumnType(def, c.ID)
+			if err != nil {
+				return Row{}, err
+			}
 		}
-		if err := c.Type.Check(v); err != nil {
-			return Row{}, columnError(err, t, c)
+		if err := CheckWriteValue(t, c, writeType, values[j]); err != nil {
+			return Row{}, err
 		}
 	}
 	id, err := t.WrittenTenant(values)
@@ -141,11 +191,35 @@ func valueColumns(t *catalog.Table) []int {
 	return pos
 }
 
-// allowsNull reports whether the column c takes NULL: c allows NULL, or the
-// test-only build has the defect that writes NULL in a column that does not
-// allow NULL.
+// CheckWriteValue checks v against writeType, the effective write type of
+// column c in t (including any StageWriteOnly PendingSetNotNull or
+// PendingSetColumnTenantType). It returns NOT_NULL_VIOLATION for NULL in a
+// non-nullable write type and preserves the reason and metadata of
+// writeType.Check for invalid values.
+func CheckWriteValue(t Table, c catalog.Column, writeType types.Type, v types.Value) error {
+	if v.IsNull() {
+		if !allowsNullType(writeType) {
+			return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+				dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
+		}
+		return nil
+	}
+	if err := writeType.Check(v); err != nil {
+		return columnError(err, t, c)
+	}
+	return nil
+}
+
+// allowsNullType reports whether typ takes NULL, honoring the test-only defect
+// that writes NULL in a column that does not allow NULL.
+func allowsNullType(typ types.Type) bool {
+	return typ.Nullable() || defectOn(defectNullInNotNull)
+}
+
+// allowsNull reports whether the column c takes NULL.
 func allowsNull(c catalog.Column) bool {
-	return c.Type.Nullable() || defectOn(defectNullInNotNull)
+	return allowsNullType(c.Type)
 }
 
 // checkValue checks that v fits the column c of t: v is NULL and c takes

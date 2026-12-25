@@ -24,8 +24,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -46,8 +46,31 @@ type BackfillUniqueTarget struct {
 	ConstraintID ids.ConstraintID
 }
 
-func (BackfillIndexTarget) pendingDDLTarget()  {}
-func (BackfillUniqueTarget) pendingDDLTarget() {}
+// ValidateCheckTarget validates a StageWriteOnly CHECK constraint across all
+// live rows without rewriting row bytes.
+type ValidateCheckTarget struct {
+	ConstraintID ids.ConstraintID
+}
+
+// ValidateNotNullTarget validates a column for NOT NULL across all live rows
+// without rewriting row bytes.
+type ValidateNotNullTarget struct {
+	ColumnID catalog.ColumnID
+}
+
+// ValidateColumnTenantTypeTarget validates a STRING column against a
+// STRING-backed tenant type (and optional nullability change) without
+// rewriting row bytes.
+type ValidateColumnTenantTypeTarget struct {
+	ColumnID     catalog.ColumnID
+	TenantTypeID ids.TenantTypeID
+}
+
+func (BackfillIndexTarget) pendingDDLTarget()            {}
+func (BackfillUniqueTarget) pendingDDLTarget()           {}
+func (ValidateCheckTarget) pendingDDLTarget()            {}
+func (ValidateNotNullTarget) pendingDDLTarget()          {}
+func (ValidateColumnTenantTypeTarget) pendingDDLTarget() {}
 
 // PendingDDLTask describes one runnable StageWriteOnly DDL backfill job owned
 // by a specific Data Shard.
@@ -193,7 +216,7 @@ func metaDDLJobOf(cat catalog.Reader, catVer logentry.LSN, rec jobfmt.JobRecord,
 	if tbl, isTbl := d.(*catalog.Table); isTbl {
 		entry.TenantTypeID = tbl.TenantTypeID()
 		entry.HasTenant = opt.Some(tbl.HasTenant())
-		if hdr, ok := findPendingHeader(tbl, rec.ID); ok {
+		if hdr, ok := tbl.PendingHeader(rec.ID); ok {
 			entry.Header = opt.Some(hdr)
 		}
 	}
@@ -221,10 +244,10 @@ func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.
 	return opt.Some(ddlSpec), nil
 }
 
-// ListShardPendingDDL returns runnable StageWriteOnly index and UNIQUE
-// backfill tasks whose table data lives on shardID, sorted by
-// (TableID, JobID), reading locally applied state without opening a foreground
-// snapshot.
+// ListShardPendingDDL returns runnable StageWriteOnly backfill (index,
+// UNIQUE, and key rebuild) and online validation (CHECK, NOT NULL, and tenant
+// type) tasks whose table data lives on shardID, sorted by (TableID, JobID),
+// reading locally applied state without opening a foreground snapshot.
 func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.ShardID) (out []PendingDDLTask, retErr error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -276,11 +299,17 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 						},
 					})
 				},
-				AddCheck:            func(catalog.PendingAddCheck) matchedTarget { return matchedTarget{} },
-				AddLink:             func(catalog.PendingAddLink) matchedTarget { return matchedTarget{} },
-				SetNotNull:          func(catalog.PendingSetNotNull) matchedTarget { return matchedTarget{} },
-				SetColumnTenantType: func(catalog.PendingSetColumnTenantType) matchedTarget { return matchedTarget{} },
-				BackfillColumn:      func(catalog.PendingBackfillColumn) matchedTarget { return matchedTarget{} },
+				AddCheck: func(op catalog.PendingAddCheck) matchedTarget {
+					return matchedTarget{target: ValidateCheckTarget{ConstraintID: op.ConstraintID}, ok: true}
+				},
+				AddLink: func(catalog.PendingAddLink) matchedTarget { return matchedTarget{} },
+				SetNotNull: func(op catalog.PendingSetNotNull) matchedTarget {
+					return matchedTarget{target: ValidateNotNullTarget{ColumnID: op.ColumnID}, ok: true}
+				},
+				SetColumnTenantType: func(op catalog.PendingSetColumnTenantType) matchedTarget {
+					return matchedTarget{target: ValidateColumnTenantTypeTarget{ColumnID: op.ColumnID, TenantTypeID: op.TenantTypeID}, ok: true}
+				},
+				BackfillColumn: func(catalog.PendingBackfillColumn) matchedTarget { return matchedTarget{} },
 			})
 			if !mt.ok {
 				continue
@@ -423,20 +452,11 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	descKey := catalog.DescriptorKey(tableID)
-	oldDescBytes, found, err := tx.Get(nil, descKey)
+	oldTbl, found, err := exec.OnlineDDLTable(tx, tableID)
 	if err != nil || !found {
 		return StageTransitionResult{NotFound: !found}, err
 	}
-	oldDesc, err := catalog.DecodeDescriptor(tableID, oldDescBytes)
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	oldTbl, ok := oldDesc.(*catalog.Table)
-	if !ok {
-		return StageTransitionResult{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tableID, oldDesc))
-	}
-	hdr, found := findPendingHeader(oldTbl, jobID)
+	hdr, found := oldTbl.PendingHeader(jobID)
 	if !found {
 		return StageTransitionResult{NotFound: true}, nil
 	}
@@ -446,28 +466,10 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 	if hdr.Stage != expectedStage {
 		return StageTransitionResult{CatalogVersion: s.Catalog().Version()}, nil
 	}
-	newTbl, err := catalog.PromoteToWriteOnly(oldTbl, jobID)
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	newDescBytes, err := catalog.EncodeDescriptor(newTbl)
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
 	tblIdent, _ := resolveTableIdent(func(lower, upper []byte, fn func(key, value []byte) error) error {
 		return tx.Scan(nil, lower, upper, fn)
 	}, rec.Spec.(jobfmt.DDLJobSpec).NamespaceID, tableID)
-	if err := catalog.CheckDefinition(newTbl, tblIdent, newDescBytes); err != nil {
-		return StageTransitionResult{}, err
-	}
-	beforeBytes, err := tx.CatalogBytes()
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	if err := catalog.CheckGrowth(beforeBytes, beforeBytes+int64(len(newDescBytes)-len(oldDescBytes))); err != nil {
-		return StageTransitionResult{}, err
-	}
-	if err := tx.Put(descKey, newDescBytes); err != nil {
+	if err := exec.PromoteOnlineDDL(tx, oldTbl, jobID, tblIdent); err != nil {
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
@@ -522,20 +524,11 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	descKey := catalog.DescriptorKey(tableID)
-	oldDescBytes, found, err := tx.Get(nil, descKey)
+	oldTbl, found, err := exec.OnlineDDLTable(tx, tableID)
 	if err != nil || !found {
 		return StageTransitionResult{NotFound: !found}, err
 	}
-	oldDesc, err := catalog.DecodeDescriptor(tableID, oldDescBytes)
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	oldTbl, ok := oldDesc.(*catalog.Table)
-	if !ok {
-		return StageTransitionResult{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tableID, oldDesc))
-	}
-	hdr, found := findPendingHeader(oldTbl, jobID)
+	hdr, found := oldTbl.PendingHeader(jobID)
 	if !found {
 		return StageTransitionResult{NotFound: true}, nil
 	}
@@ -545,32 +538,8 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if hdr.Stage != catalog.StageWriteOnly {
 		return StageTransitionResult{CatalogVersion: s.Catalog().Version()}, nil
 	}
-	peers, err := loadOnlineDDLPeersInTx(tx, oldTbl, jobID)
-	if err != nil {
+	if err := exec.FinalizeOnlineDDL(tx, oldTbl, jobID); err != nil {
 		return StageTransitionResult{}, err
-	}
-	newTbl, updatedPeers, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, peers, opt.None[types.NominalTarget]())
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	newDescBytes, err := catalog.EncodeDescriptor(newTbl)
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	if err := tx.Put(descKey, newDescBytes); err != nil {
-		return StageTransitionResult{}, err
-	}
-	if err := putUpdatedPeersInTx(tx, updatedPeers); err != nil {
-		return StageTransitionResult{}, err
-	}
-	spans, err := catalog.DroppedSpans(oldTbl, newTbl)
-	if err != nil {
-		return StageTransitionResult{}, err
-	}
-	for _, sp := range spans {
-		if err := tx.DeleteRange(sp.Start, opt.Some(sp.End)); err != nil {
-			return StageTransitionResult{}, err
-		}
 	}
 	rec.ProcessedRows = processedRows
 	rec.Status = jobfmt.StatusSucceeded{FinishedAt: ids.EpochMicros(math.MaxInt64)}
@@ -639,16 +608,16 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, foundTbl, err := readTableInTx(tx, tableID)
+	oldTbl, foundTbl, err := exec.OnlineDDLTable(tx, tableID)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
 	if foundTbl {
-		if hdr, hasPending := findPendingHeader(oldTbl, jobID); hasPending && hdr.Paused {
+		if hdr, hasPending := oldTbl.PendingHeader(jobID); hasPending && hdr.Paused {
 			return StageTransitionResult{Paused: true}, nil
 		}
 	}
-	if err := abortPendingDDLInTx(tx, tableID, jobID); err != nil {
+	if err := exec.AbortOnlineDDL(tx, tableID, jobID); err != nil {
 		return StageTransitionResult{}, err
 	}
 	var recReason reasons.Error
@@ -864,58 +833,6 @@ func readMetaJobInTx(tx *txn.Tx, jobID ids.JobID) (jobfmt.JobRecord, bool, error
 		return jobfmt.JobRecord{}, false, err
 	}
 	return rec, true, nil
-}
-
-func findPendingHeader(t *catalog.Table, jobID ids.JobID) (catalog.PendingDDLHeader, bool) {
-	for _, p := range t.PendingDDL {
-		if p != nil && p.DDLHeader().JobID == jobID {
-			return p.DDLHeader(), true
-		}
-	}
-	return catalog.PendingDDLHeader{}, false
-}
-
-func loadOnlineDDLPeersInTx(tx interface {
-	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-}, t *catalog.Table, jobID ids.JobID) ([]catalog.Descriptor, error) {
-	peerIDs, err := catalog.OnlineDDLPeerIDs(t, jobID)
-	if err != nil {
-		return nil, dberr.Internal(err)
-	}
-	if len(peerIDs) == 0 {
-		return nil, nil
-	}
-	peers := make([]catalog.Descriptor, 0, len(peerIDs))
-	for _, id := range peerIDs {
-		raw, found, err := tx.Get(nil, catalog.DescriptorKey(id))
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, dberr.Internal(fmt.Errorf("online DDL peer descriptor %d for table %d job %s not found", id, t.ID, jobID))
-		}
-		d, err := catalog.DecodeDescriptor(id, raw)
-		if err != nil {
-			return nil, err
-		}
-		peers = append(peers, d)
-	}
-	return peers, nil
-}
-
-func putUpdatedPeersInTx(tx interface {
-	Put([]byte, []byte) error
-}, peers []catalog.Descriptor) error {
-	for _, peer := range peers {
-		encoded, err := catalog.EncodeDescriptor(peer)
-		if err != nil {
-			return err
-		}
-		if err := tx.Put(catalog.DescriptorKey(peer.Object().ID), encoded); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func resolveTableIdent(scan catalog.Scan, schemaID, tableID ids.ObjectID) (dberr.Ident, bool) {

@@ -257,7 +257,11 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 			err = ddlBinder(b).addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
 		}
 	case syntax.AlterSetDataType:
-		err = b.setDataType(s.Alter, a)
+		var plan Statement
+		plan, err = b.setDataType(s.Alter, a)
+		if err == nil && plan != nil {
+			return nil, dberr.Internal(fmt.Errorf("ALTER %s SET DATA TYPE produced a DDL job plan", kind))
+		}
 	case syntax.AlterDropExpression:
 		err = dropExpression(s.Alter, a)
 	case syntax.AlterAddField:

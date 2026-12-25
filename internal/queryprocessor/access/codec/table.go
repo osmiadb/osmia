@@ -2,6 +2,7 @@ package codec
 
 import (
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -34,6 +35,18 @@ type Table struct {
 	// decoder is the decoder of the rows of the table that Prepare made,
 	// or nil.
 	decoder *rowDecoder
+	// prepared holds the write types that Prepare computed, or nothing when
+	// it did not or could not compute them.
+	prepared opt.Val[preparedWrite]
+}
+
+// preparedWrite is what Prepare computed for the writes of one definition. It
+// holds only while the Table has that definition.
+type preparedWrite struct {
+	def *catalog.Table
+	// types holds the effective write type of each column of def, or nothing
+	// when no pending change alters a write type.
+	types []types.Type
 }
 
 // EveryTenant reports whether the statement reads the rows of every tenant

@@ -40,12 +40,7 @@ func TestJobsColLinkAddColumnModesAndKillSafety(t *testing.T) {
 	)
 
 	// Wait for sealed .cpart files on g_col so online ADD COLUMN + backfill exercises columnar isolation.
-	if !procrunner.Until(processLimit, func() bool {
-		advanceClock(control, 200*time.Millisecond)
-		return len(columnarFiles(t, dir)) > 0
-	}) {
-		t.Fatalf("expected sealed .cpart files before online ADD COLUMN")
-	}
+	awaitPartsClocked(t, s, control, 0)
 
 	// 1. Volatile DEFAULT uuidv7().
 	jidDef := startValidateJob(t, cl, "START JOB ALTER TABLE g_col ADD COLUMN u UUID DEFAULT uuidv7()")
@@ -190,12 +185,7 @@ func TestJobsColLinkAddLinkEnforcedZeroRewriteRollbackAndHold(t *testing.T) {
 	cl.startJobFails(t, invalidRequest, "START JOB ALTER TABLE s_child.no_idx ADD LINK p (pid) TO s_parent.parents ENFORCED")
 
 	// Wait for sealed .cpart files and confirm ADD LINK ... ENFORCED performs zero rewrites.
-	if !procrunner.Until(processLimit, func() bool {
-		advanceClock(control, 200*time.Millisecond)
-		return len(columnarFiles(t, dir)) > 0
-	}) {
-		t.Fatalf("expected sealed .cpart files before online ADD LINK")
-	}
+	awaitPartsClocked(t, s, control, 0)
 	rewriteBefore := columnarStepBytes(t, s, "rewrite")
 
 	jidPK := startValidateJob(t, cl, "START JOB ALTER TABLE s_child.children ADD LINK p_pk (pid) TO s_parent.parents ENFORCED")
@@ -290,12 +280,7 @@ func TestJobsColLinkColumnarSealAndRewriteDuringWriteOnly(t *testing.T) {
 			steps = append(steps, sqlStep("INSERT INTO cw_t (id, x, pad) VALUES ($p1, $p2, 's')", int64Value(i), int64Value(i*10)))
 		}
 		cl.batch(t, steps...)
-		if !procrunner.Until(processLimit, func() bool {
-			advanceClock(control, 200*time.Millisecond)
-			return len(columnarFiles(t, dir)) > 0
-		}) {
-			t.Fatalf("expected .cpart sealed during WRITE_ONLY hold")
-		}
+		awaitPartsClocked(t, s, control, 0)
 		ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":false}`)
 		if st, r := waitJobOutcome(t, cl, jid); st != "SUCCEEDED" {
 			t.Fatalf("ADD COLUMN g = (%s, %s), want SUCCEEDED", st, r)
@@ -341,12 +326,7 @@ func TestJobsColLinkColumnarSealAndRewriteDuringWriteOnly(t *testing.T) {
 			steps = append(steps, sqlStep("INSERT INTO rw_t (id, x, pad) VALUES ($p1, $p2, 's')", int64Value(i), int64Value(i*10)))
 		}
 		cl.batch(t, steps...)
-		if !procrunner.Until(processLimit, func() bool {
-			advanceClock(control, 200*time.Millisecond)
-			return len(columnarFiles(t, dir)) > 0
-		}) {
-			t.Fatalf("expected initial .cpart before ADD COLUMN")
-		}
+		awaitPartsClocked(t, s, control, 0)
 
 		rewriteBefore := columnarStepBytes(t, s, "rewrite")
 		jid := startValidateJob(t, cl, "START JOB ALTER TABLE rw_t ADD COLUMN g INT64 AS (x * 10) STORED")

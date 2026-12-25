@@ -211,3 +211,24 @@ func DecodeCompletedKey(key []byte) (CompletedKeyInfo, bool) {
 	}
 	return CompletedKeyInfo{ObjectID: 0, Kind: 0, Bucket: 0, Tenant: keyspace.Tenant{}}, false
 }
+
+// CommitRef uniquely identifies one committed WAL entry across shards because
+// LSNs start at 1 independently on each shard.
+type CommitRef struct {
+	Shard ids.ShardID
+	LSN   logentry.LSN
+}
+
+// EncodedTenantKeyPart returns the canonical encoded tenant component
+// [8B tenant_type_id][2B bucket_id][tenant_id][0x00] produced by
+// keyenc.AppendTenant, or nil when tn is NoTenant.
+func EncodedTenantKeyPart(tn keyspace.Tenant) ([]byte, error) {
+	if !tn.HasTenant() {
+		return nil, nil
+	}
+	sp, err := keyspace.TenantStatsSpan(tn.Scope())
+	if err != nil {
+		return nil, err
+	}
+	return sp.Start[len(keys.TenantStats.Tag()):], nil
+}

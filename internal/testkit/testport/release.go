@@ -2,7 +2,10 @@
 
 package testport
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Enabled reports whether this build has the ports. It is false in the
 // release build.
@@ -16,6 +19,9 @@ func Fault(FaultKind, string) bool { return false }
 
 // Stall does nothing in the release build.
 func Stall(FaultKind, string) {}
+
+// StallContext does nothing in the release build and returns nil.
+func StallContext(context.Context, FaultKind, string) error { return nil }
 
 // Hold reports false in the release build.
 func Hold(FaultKind, string, func()) bool { return false }

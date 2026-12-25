@@ -17,6 +17,7 @@ const (
 	PromotionHold          = "promotion_hold"
 	DropSyncHold           = "drop_sync_hold"
 	WatchBeforeRegister    = "watch_before_register"
+	WatchPhase1Hold        = "watch_phase1_hold"
 
 	// The disk faults.
 	SyncStall          = "stall"

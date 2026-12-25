@@ -80,7 +80,6 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
 		check("StartJobRequest (START JOB DELETE)", record(t, "StartJob", job, err))
-		check("WatchRequest.tag", watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM t", Tag: "t1"}))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

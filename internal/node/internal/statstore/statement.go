@@ -367,6 +367,12 @@ func (s *shardState) RecordTenantTx(sample queryprocessor.TenantTxSample) {
 	}
 }
 
+func (s *shardState) RecordWatchPhase1Tenant(sample queryprocessor.WatchPhase1TenantSample) {
+	if s.tenant != nil {
+		s.tenant.recordWatchPhase1(sample.Origin, sample.Tenant, sample.PeriodStart, sample.ExecutionTimeUs, sample.ScanBytes)
+	}
+}
+
 func approxKeyBytes(bk keyspace.StatementStatsKey) int64 {
 	n := int64(16)
 	switch row := bk.Row.(type) {

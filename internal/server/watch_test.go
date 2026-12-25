@@ -126,10 +126,14 @@ func TestWatchTagRejectedAndNoCatalogHeaderAndAuthBeforeValidation(t *testing.T)
 
 		srv.Attach(lead, nil, nil, backend, nil)
 
-		// Non-empty tag returns UNIMPLEMENTED without reason or catalog header.
-		hdr, err := drain(adminCl, &osmiav1.WatchRequest{Sql: "SELECT 1", Tag: "t1"})
-		if connect.CodeOf(err) != connect.CodeUnimplemented {
-			t.Fatalf("Watch(tag=t1) err = %v, want Unimplemented", err)
+		// Invalid tag returns INVALID_VALUE without echoing raw bytes or emitting a catalog header.
+		const secretTag = "SECRET_BAD_TAG"
+		hdr, err := drain(adminCl, &osmiav1.WatchRequest{Sql: "SELECT 1", Tag: secretTag})
+		if connect.CodeOf(err) != connect.CodeInvalidArgument || watchErrorReason(t, err) != reasons.InvalidValue.Reason() {
+			t.Fatalf("Watch(tag=%s) err = %v, want InvalidArgument/INVALID_VALUE", secretTag, err)
+		}
+		if strings.Contains(err.Error(), secretTag) {
+			t.Fatalf("Watch(invalid tag) leaked raw tag bytes: %v", err)
 		}
 		if hdr.Get(catalogVersionHeader) != "" {
 			t.Fatalf("Watch emitted %s header: %q", catalogVersionHeader, hdr.Get(catalogVersionHeader))

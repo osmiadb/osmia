@@ -580,114 +580,136 @@ const (
 	whileUnfrozen
 )
 
-// step runs the next step, when when allows it. With checkRoom, it runs no
-// step when the disk has less free space than the step may write. When it
-// chooses the rewrite of a value file while another one checks its values,
-// it waits for that one with mayWait, and runs no step without it. The
-// caller holds e.steps.
+// step runs the next step, when when allows it. With checkRoom, when the disk
+// has less free space than the step may write (or the encoded next manifest
+// for a zero-output value-file rewrite), optional rows yield once, and if a
+// frozen memtable waits and when allows a flush, step runs StepFlush directly
+// (ignoring Level0RunsMax) when the flush fits; otherwise it runs no step and
+// reports NoRoom. When it chooses the rewrite of a value file while another
+// one checks its values, it waits for that one with mayWait, and runs no step
+// without it. The caller holds e.steps.
 func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep func()) (Result, error) {
-	f, cur, fd, dense, err := e.versions.stepSnapshot()
-	if err != nil {
-		return Result{}, err
-	}
-	if (when == whileFrozen && f == nil) || (when == whileUnfrozen && f != nil) {
-		return Result{}, nil
-	}
-	inspect := isInspect(e.timeline)
-	var now time.Time
-	if !inspect {
-		now = e.tick()
-	}
-	st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, true)
-	if st.kind == StepNone {
-		return Result{}, nil
-	}
-	if st.kind == StepRewriteValue && e.steps.valueScanActive() {
-		// Another rewrite of a value file checks its values without steps.mu.
-		// The step waits for it, and chooses again on the state after it.
-		if !mayWait {
-			return Result{}, nil
-		}
-		e.steps.waitValueScan()
-		return e.step(checkRoom, when, mayWait, releaseStep)
-	}
-	in, cuts := e.inputOf(cur, st, f)
-	r := Result{Kind: st.kind, Row: st.row, MayWrite: boundOf(&e.fixed, in, cuts), Raw: in.raw, Items: in.items}
-	// The rewrite of a value file checks the room itself, after it checked
-	// the liveness of the values.
-	if checkRoom && st.kind != StepRewriteValue {
-		ok, err := e.room(r.MayWrite)
+	// After a value-file scan reports NoRoom, forceFlush re-snapshots and
+	// runs the single flush path when a frozen memtable waits.
+	forceFlush := false
+	var noRoomResult Result
+	for {
+		f, cur, fd, dense, err := e.versions.stepSnapshot()
 		if err != nil {
 			return Result{}, err
 		}
-		if !ok {
-			r.NoRoom = true
-			if !st.optional {
-				return r, nil
+		if (when == whileFrozen && f == nil) || (when == whileUnfrozen && f != nil) || (forceFlush && f == nil) {
+			return noRoomResult, nil
+		}
+		c := chosenStep{cur: cur, f: f, fd: fd}
+		if forceFlush {
+			space, err := readRoom(e.fs, e.path)
+			if err != nil {
+				return Result{}, err
 			}
-			st2 := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, false)
-			if st2.kind == StepNone {
-				return r, nil
+			fl, ok := c.tryFlushFallback(&e.fixed, space)
+			if !ok {
+				return noRoomResult, nil
 			}
-			if st2.kind == StepRewriteValue && e.steps.valueScanActive() {
+			c = fl
+		} else {
+			inspect := isInspect(e.timeline)
+			var now time.Time
+			if !inspect {
+				now = e.tick()
+			}
+			st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, true)
+			if st.kind == StepNone {
+				return Result{}, nil
+			}
+			if st.kind == StepRewriteValue && e.steps.valueScanActive() {
+				// Another rewrite of a value file checks its values without steps.mu.
+				// The step waits for it, and chooses again on the state after it.
 				if !mayWait {
-					return r, nil
+					return Result{}, nil
 				}
 				e.steps.waitValueScan()
-				return e.step(checkRoom, when, mayWait, releaseStep)
+				continue
 			}
-			in2, cuts2 := e.inputOf(cur, st2, f)
-			r2 := Result{Kind: st2.kind, Row: st2.row, MayWrite: boundOf(&e.fixed, in2, cuts2), Raw: in2.raw, Items: in2.items}
-			if st2.kind != StepRewriteValue {
-				ok2, err := e.room(r2.MayWrite)
+			in, cuts := e.inputOf(cur, st, f)
+			c = c.withBound(st, &e.fixed, in, cuts)
+			// The rewrite of a value file checks the room itself, after it checked
+			// the liveness of the values.
+			if checkRoom && c.st.kind != StepRewriteValue {
+				space, err := readRoom(e.fs, e.path)
 				if err != nil {
 					return Result{}, err
 				}
-				if !ok2 {
-					r2.NoRoom = true
-					return r2, nil
+				if !space.fits(c.r.MayWrite) {
+					c.r.NoRoom = true
+					if c.st.optional {
+						st2 := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, false)
+						if st2.kind == StepNone {
+							return c.r, nil
+						}
+						if st2.kind == StepRewriteValue && e.steps.valueScanActive() {
+							if !mayWait {
+								return c.r, nil
+							}
+							e.steps.waitValueScan()
+							continue
+						}
+						in2, cuts2 := e.inputOf(cur, st2, f)
+						c = c.withBound(st2, &e.fixed, in2, cuts2)
+						if c.st.kind != StepRewriteValue && !space.fits(c.r.MayWrite) {
+							c.r.NoRoom = true
+						}
+					}
+					if c.r.NoRoom {
+						fl, ok := c.tryFlushFallback(&e.fixed, space)
+						if !ok {
+							return c.r, nil
+						}
+						c = fl
+					}
 				}
 			}
-			st, r = st2, r2
 		}
-	}
-	e.steps.resetDone()
-	e.countStepScenes(cur, st)
-	stepRuns(st.kind)
-	switch st.kind {
-	case StepNone:
-	case StepFlush:
-		r.Full = f.full
-		if err = e.callBeforeFlush(cur); err == nil {
-			err = e.flush(f, fd, cur, releaseStep)
+		e.steps.resetDone()
+		e.countStepScenes(c.cur, c.st)
+		stepRuns(c.st.kind)
+		switch c.st.kind {
+		case StepNone:
+		case StepFlush:
+			c.r.Full = c.f.full
+			if err = e.callBeforeFlush(c.cur); err == nil {
+				err = e.flush(c.f, c.fd, c.cur, releaseStep)
+			}
+		case StepPushDown, StepMergeLevel0:
+			c.r.Row, err = e.merge(c.cur, c.st)
+		case StepRewrite:
+			err = e.rewrite(c.cur, c.st)
+		case StepRewriteValue:
+			err = e.rewriteValue(c.cur, c.st, checkRoom, &c.r)
+			if err == nil && c.r.NoRoom {
+				stepRuns(StepNone)
+				noRoomResult = c.r
+				forceFlush = true
+				continue
+			}
 		}
-	case StepPushDown, StepMergeLevel0:
-		r.Row, err = e.merge(cur, st)
-	case StepRewrite:
-		err = e.rewrite(cur, st)
-	case StepRewriteValue:
-		err = e.rewriteValue(cur, st, checkRoom, &r)
-		if err == nil && r.NoRoom {
-			stepRuns(StepNone)
-			return r, nil
+		stepRuns(StepNone)
+		done := e.steps.lastDone()
+		c.r.Read, c.r.Written, c.r.Files = done.read, done.written, done.files
+		if err == nil {
+			err = e.checkBytes(c.cur, c.r)
 		}
+		if err == nil {
+			err = e.checkRuns(c.st.kind != StepFlush)
+		}
+		if err == nil {
+			err = e.checkRefs()
+		}
+		if err == nil {
+			err = e.checkNames(false)
+		}
+		return c.r, err
 	}
-	stepRuns(StepNone)
-	done := e.steps.lastDone()
-	r.Read, r.Written, r.Files = done.read, done.written, done.files
-	if err == nil {
-		err = e.checkBytes(cur, r)
-	}
-	if err == nil {
-		err = e.checkRuns(st.kind != StepFlush)
-	}
-	if err == nil {
-		err = e.checkRefs()
-	}
-	if err == nil {
-		err = e.checkNames(false)
-	}
-	return r, err
 }
 
 // callBeforeFlush calls the function BeforeFlush of the owner before the

@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -555,6 +556,112 @@ func TestTheBackgroundWorkKeepsNoBlockInTheCache(t *testing.T) {
 		scanned()
 		if again := pool.Stats(); again.BlockMisses != before.BlockMisses || again.BlockDrops != before.BlockDrops {
 			t.Fatalf("the second scan changed the cache of blocks from %+v to %+v, want each block from the cache", before, again)
+		}
+	})
+}
+
+// TestNoRoomFlushFallbackRetryPacing verifies that when both the chosen
+// level-0 merge and the fallback flush lack disk room (0 B free), retries
+// over 5 s of virtual time are paced by storagefixed.RoomRetryInterval with
+// at most 6 attempts and at most 2 free-space reads per attempt (<= 12 total).
+func TestNoRoomFlushFallbackRetryPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := newSpaceFS(1 << 40)
+		var reads atomic.Int64
+		orig := fsys.OnStatfs
+		fsys.OnStatfs = func(base vfs.FS, path string) (vfs.DiskSpace, error) {
+			reads.Add(1)
+			return orig(base, path)
+		}
+		var attempts atomic.Int64
+		f := ownerFixed()
+		f.Level0RunsMax = 4
+		f.Level0MergeRuns = 4
+		v := clock.NewVirtual(clock.Real{})
+		start := v.Freeze().Now
+		ex := backgroundtest.New(t, v)
+		tl := kv.LiveTimeline{
+			ID:     kv.TimelineID{1},
+			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+		}
+		o := kv.WithFlushPass(kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, func() {
+			attempts.Add(1)
+		})
+		s, err := kv.OpenWith(fsys, "kv", o, &f)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil && !errors.Is(err, kv.ErrClosed) {
+				t.Errorf("Close: %v", err)
+			}
+		})
+
+		for r := range 4 {
+			writeKeys(t, s, r*10, 5)
+			flush(t, s)
+		}
+		if got := stats(t, s).Level0Runs; got != 4 {
+			t.Fatalf("setup left %d level-0 runs, want 4", got)
+		}
+
+		fsys.set(0)
+		attempts.Store(0)
+		reads.Store(0)
+		writeKeys(t, s, 500, 1)
+		if err := s.Freeze(); err != nil {
+			t.Fatalf("Freeze: %v", err)
+		}
+		ex.RunUntilQuiet()
+		initAttempts := attempts.Load()
+		initReads := reads.Load()
+		if initAttempts != 1 || initReads == 0 || initReads > 2 {
+			t.Fatalf("initial NoRoom pass made %d attempts and %d reads, want 1 attempt and 1..2 reads", initAttempts, initReads)
+		}
+
+		// Confirm no retry fires halfway through RoomRetryInterval.
+		half := storagefixed.RoomRetryInterval / 2
+		if _, err := v.Advance(half); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if attempts.Load() != initAttempts || reads.Load() != initReads {
+			t.Fatalf("retried before RoomRetryInterval elapsed: attempts=%d reads=%d, want %d and %d",
+				attempts.Load(), reads.Load(), initAttempts, initReads)
+		}
+
+		// Advance the rest of the first second, then 4 more full seconds (5 s total).
+		step := storagefixed.RoomRetryInterval - half
+		for tick := 1; tick <= 5; tick++ {
+			prevAttempts, prevReads := attempts.Load(), reads.Load()
+			if _, err := v.Advance(step); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			step = storagefixed.RoomRetryInterval
+			if da := attempts.Load() - prevAttempts; da > 1 {
+				t.Fatalf("tick %d made %d attempts, want <= 1", tick, da)
+			}
+			if dr := reads.Load() - prevReads; dr > 2 {
+				t.Fatalf("tick %d made %d free-space reads, want <= 2", tick, dr)
+			}
+		}
+		totalAttempts := attempts.Load()
+		totalReads := reads.Load()
+		if totalAttempts == 0 || totalAttempts > 6 || totalReads == 0 || totalReads > 12 {
+			t.Fatalf("over 5 s at 0 B free: attempts=%d (want 1..6), reads=%d (want 1..12)", totalAttempts, totalReads)
+		}
+
+		// Restoring space lets the frozen memtable flush on the next retry.
+		fsys.set(1 << 40)
+		if _, err := v.Advance(storagefixed.RoomRetryInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		rec, err := s.DurableApplied()
+		if err != nil || string(rec) != "batch 500" {
+			t.Fatalf("after space returned, DurableApplied = (%q, %v), want %q", rec, err, "batch 500")
 		}
 	})
 }

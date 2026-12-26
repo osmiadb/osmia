@@ -40,14 +40,25 @@
 // a Write that froze none changes no step that the order chooses, so it
 // does not wake the owner.
 //
-// StepIfRoom chooses the next step, and runs it only when the free space of
-// the disk is at least the bytes that the step may write (see "The bound of
-// a step" below). Without room, StepIfRoom runs nothing and reports it,
-// which is not a failure. For the optional rows (RowDensePushDown and
-// RowDenseLevel0), when the disk has no room, StepIfRoom re-chooses in the
-// same call with optional rows disabled; if no non-optional step exists, it
-// returns the first Result with NoRoom set so the owner waits
-// RoomRetryInterval instead of spinning. Non-optional rows are never skipped.
+// StepIfRoom chooses the next step, and runs it when the disk has room for
+// it (see "The bound of a step" below). For the optional rows
+// (RowDensePushDown and RowDenseLevel0), when the disk has no room,
+// StepIfRoom re-chooses in the same call with optional rows disabled; if no
+// non-optional step exists, it returns the first Result with NoRoom set so
+// the owner waits RoomRetryInterval instead of spinning. When a chosen
+// non-flush step (after any optional row yields) lacks room and a frozen
+// memtable waits, StepIfRoom and StepIfRoomWhile (when frozen is true)
+// evaluate StepFlush directly, ignoring Level0RunsMax, and run the flush if
+// the disk has room for it. When neither the chosen step nor the flush has
+// room, StepIfRoom runs nothing and reports NoRoom, which is not a failure,
+// so the owner waits RoomRetryInterval without spinning. While the disk is
+// full, user writes are rejected before reaching the engine, and each
+// fallback flush checks its own room bound. Because the merge of level 0 takes
+// all runs of level 0, each run above Level0RunsMax makes the next level-0
+// merge larger, and the DISK_FULL threshold (osmia_disk_write_stop_bytes,
+// derived from StepBytesMax) rises by about the size of the extra runs until
+// level 0 is merged back to Level0RunsMax runs or fewer. Non-optional rows are
+// never skipped except by that flush fallback.
 // Its result gives the kind and the row of the
 // step, the bytes that it may write, the input that its bound counts, the
 // bytes that it read and wrote, and whether a flush flushed a memtable that
@@ -663,8 +674,14 @@
 // state; when that state no longer has the value file, the rewrite ends
 // with no change. The steps that ran meanwhile can fill level 0, so when
 // the rewrite would dissolve the value file and level 0 has Level0RunsMax
-// runs, it also ends with no change, and RowValue waits for room again. It checks the free space of the disk after the check of
-// the liveness, and writes its files and switches the manifest with stepGate.mu
+// runs, it also ends with no change, and RowValue waits for room again. After
+// checking the liveness of the values, it requests free space for r.MayWrite
+// when it will write a data file or a value file (a dissolve, or a copy of
+// some but not all values), or for the encoded byte length of the next
+// manifest when no value is live (or every value is live without a dissolve),
+// before switching the manifest. When the disk has less free space than
+// required, it writes nothing, switches nothing, and reports NoRoom.
+// It writes its files and switches the manifest with stepGate.mu
 // held, as each step does. One rewrite of a value file checks its values at
 // a time: a step that chooses another one waits for it, and so does Close
 // (valueScan).

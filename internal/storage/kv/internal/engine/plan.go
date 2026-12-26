@@ -9,8 +9,10 @@ import (
 	"sort"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/valuefile"
 )
@@ -27,8 +29,9 @@ type Result struct {
 	// bytes and the number of the items of the input.
 	MayWrite   int64
 	Raw, Items uint64
-	// NoRoom is true when the disk had less free space than MayWrite, so the
-	// step did not run.
+	// NoRoom is true when the disk lacked free space for the step (MayWrite,
+	// or the encoded next manifest for a zero-output value-file rewrite), so
+	// the step did not run.
 	NoRoom bool
 	// Read and Written are the bytes of the files that the step read and
 	// wrote, and Files the number of the files that it wrote, when it ran. A
@@ -51,9 +54,12 @@ type stepBytes struct {
 }
 
 // StepIfRoom runs the next step, as Step does, when the disk has room for
-// it: when its free space is at least the bytes that the step may write. It
-// reads the free space after it chose the step, and before the step writes.
-// When the free space is less, it runs no step, and reports NoRoom: that is
+// it: when its free space is at least the bytes that the step may write (or
+// the encoded next manifest for a zero-output value-file rewrite). It reads
+// the free space after it chose the step, and before the step writes. When
+// the free space is less, optional rows yield once, and if a frozen memtable
+// waits, StepIfRoom runs StepFlush directly (ignoring Level0RunsMax) when the
+// flush fits. When no step fits, it runs no step and reports NoRoom: that is
 // not a failure. A disk whose file system cannot read its free space has
 // room. A failed read of the free space breaks the engine.
 func (e *Engine) StepIfRoom() (Result, error) {
@@ -78,14 +84,76 @@ func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
 	return e.step(true, when, true, nil)
 }
 
+// roomReading is a single free-space reading of the engine directory.
+type roomReading struct {
+	// avail is the free space in bytes. It holds no value when the file
+	// system cannot read its free space.
+	avail opt.Val[uint64]
+}
+
+// readRoom reads the free space of the directory path on fs.
+func readRoom(fs *disk.FS, path string) (roomReading, error) {
+	avail, ok, err := fs.Avail(path)
+	if err != nil || !ok {
+		return roomReading{}, err
+	}
+	return roomReading{avail: opt.Some(avail)}, nil
+}
+
+// fits reports whether a step that may write need bytes fits within r.
+func (r roomReading) fits(need int64) bool {
+	avail, ok := r.avail.Get()
+	return !ok || avail >= uint64(max(need, 0))
+}
+
+// chosenStep binds a chosen step and its Result bound to the step snapshot
+// on which it was planned.
+type chosenStep struct {
+	st  step
+	r   Result
+	cur *manifest.State
+	f   *mem
+	fd  flushed
+}
+
+// withBound returns c updated for st with its bound input and cut count.
+func (c chosenStep) withBound(st step, fixed *base.Fixed, in boundInput, cuts int) chosenStep {
+	c.st = st
+	c.r = Result{Kind: st.kind, Row: st.row, MayWrite: boundOf(fixed, in, cuts), Raw: in.raw, Items: in.items}
+	return c
+}
+
+// asFlush returns c replaced with StepFlush for c.f.
+func (c chosenStep) asFlush(fixed *base.Fixed) chosenStep {
+	return c.withBound(step{kind: StepFlush, row: RowFlush}, fixed, flushInput(c.f), 0)
+}
+
+// tryFlushFallback replaces c with StepFlush when a frozen memtable waits
+// and the flush fits in space. It ignores Level0RunsMax.
+func (c chosenStep) tryFlushFallback(fixed *base.Fixed, space roomReading) (chosenStep, bool) {
+	if c.f == nil {
+		return c, false
+	}
+	fl := c.asFlush(fixed)
+	if !space.fits(fl.r.MayWrite) {
+		return c, false
+	}
+	return fl, true
+}
+
+// flushInput returns the bound input for flushing f.
+func flushInput(f *mem) boundInput {
+	return boundInput{raw: f.m.RawBytes(), items: f.m.Writes()}
+}
+
 // room reports whether the disk of the engine has at least need bytes of
 // free space.
 func (e *Engine) room(need int64) (bool, error) {
-	avail, ok, err := e.fs.Avail(e.path)
+	space, err := readRoom(e.fs, e.path)
 	if err != nil {
 		return false, err
 	}
-	return !ok || avail >= uint64(max(need, 0)), nil
+	return space.fits(need), nil
 }
 
 // boundInput is what the bound of a step counts of its input: the raw bytes
@@ -118,7 +186,7 @@ func valueInput(f manifest.ValueFile) boundInput {
 func (e *Engine) inputOf(cur *manifest.State, st step, f *mem) (boundInput, int) {
 	switch st.kind {
 	case StepFlush:
-		return boundInput{raw: f.m.RawBytes(), items: f.m.Writes()}, 0
+		return flushInput(f), 0
 	case StepMergeLevel0, StepPushDown:
 		var p *mergePlan
 		if st.kind == StepMergeLevel0 {

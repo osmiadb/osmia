@@ -83,9 +83,14 @@ type valueStats struct {
 // live values again in the current state, and rewrites the value file of
 // that state; when that state no longer has the value file of cur, or when
 // the rewrite dissolves the value file and level 0 of that state has
-// Level0RunsMax runs, it ends with no change. With checkRoom, it writes nothing, and sets r.NoRoom, when
-// the disk has less free space than r.MayWrite. It writes each file, and
-// switches the manifest, with e.steps held.
+// Level0RunsMax runs, it ends with no change. With checkRoom, when it writes a
+// data file or a value file (a dissolve, or a copy of some but not all
+// values), it checks that the disk has at least r.MayWrite bytes free before
+// writing any file; when zero values are live or every value is live without a
+// dissolve, it checks that the disk has at least the encoded byte length of
+// the next manifest free before switching the manifest. When the check finds
+// less free space than required, it writes nothing, switches nothing, and sets
+// r.NoRoom. It writes each file, and switches the manifest, with e.steps held.
 //
 // The caller holds e.steps. A failure breaks the engine, and rewriteValue
 // returns the first error.
@@ -130,7 +135,8 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		// the run of the dissolve has no room.
 		return nil
 	}
-	if checkRoom {
+	writesFile := len(l.live) > 0 && (dissolve || !l.all())
+	if checkRoom && writesFile {
 		ok, err := e.room(r.MayWrite)
 		if err != nil {
 			return err
@@ -182,6 +188,16 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	next, err := e.versions.build(b)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
+	}
+	if checkRoom && !writesFile {
+		ok, err := e.room(int64(next.EncodedSize()))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			r.NoRoom = true
+			return nil
+		}
 	}
 	sum := summarizeState(next, &e.fixed)
 	var checkErr error

@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -22,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
@@ -791,4 +794,114 @@ func TestCheckpointRequestBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 			})
 		})
 	}
+}
+
+// TestAfterCutPutAndDeleteLeaveWALWithinOneHour verifies that entries applied
+// after Cut and before Freeze are reclaimed from the WAL on the next
+// checkpoint's Cut within one hour even when no subsequent write arrives.
+func TestAfterCutPutAndDeleteLeaveWALWithinOneHour(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := vfs.NewMem()
+		vc := clock.NewVirtual(clock.Real{})
+		vc.Freeze()
+		h, _, _ := testHalter()
+		n, err := Open(withExecutor(t, Options{
+			FS:               mem,
+			Dir:              "data",
+			Clock:            vc,
+			Stop:             h.Stop,
+			CheckpointAmount: 64 << 20,
+			SegmentSize:      64 << 20,
+		}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			n.checkpointer.SetAfterCutHook(nil)
+			if err := n.Close(t.Context(), true); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		walDir := filepath.Join("data", WALDir)
+		walContains := func(needle []byte) bool {
+			t.Helper()
+			names, err := mem.List(walDir)
+			if err != nil {
+				t.Fatalf("mem.List(%s): %v", walDir, err)
+			}
+			for _, name := range names {
+				if !strings.HasSuffix(name, ".wal") {
+					continue
+				}
+				data, err := vfs.ReadFile(mem, filepath.Join(walDir, name))
+				if err != nil {
+					t.Fatalf("ReadFile(%s): %v", name, err)
+				}
+				if bytes.Contains(data, needle) {
+					return true
+				}
+			}
+			return false
+		}
+
+		firstEntry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: vc.Now(),
+			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("initial-key"), Value: []byte("initial-value")}},
+		})
+		if err != nil {
+			t.Fatalf("encode initial entry: %v", err)
+		}
+		applyEach(t, n, [][]byte{firstEntry})
+		// Wait until AfterApply returns for entry 1 before clearing its due
+		// deadline via the stage checkpoint.
+		<-n.global.run.waitPassed(1)
+
+		marker := []byte("deleted-after-cut-sentinel-0123456789")
+		key := []byte("ephemeral-after-cut-key")
+		putEntry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: vc.Now(),
+			Mutations:  []logentry.Mutation{logentry.TablePut{Key: key, Value: marker}},
+		})
+		if err != nil {
+			t.Fatalf("encode put entry: %v", err)
+		}
+		delEntry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: vc.Now(),
+			Mutations:  []logentry.Mutation{logentry.TableDeleteRange{Lower: key, Upper: append(bytes.Clone(key), 0)}},
+		})
+		if err != nil {
+			t.Fatalf("encode delete entry: %v", err)
+		}
+
+		var cuts atomic.Int32
+		n.checkpointer.SetAfterCutHook(func() {
+			if cuts.Add(1) != 1 {
+				return
+			}
+			appendCommittedToShard(t, n.global, putEntry)
+			delTicket := appendCommittedToShard(t, n.global, delEntry)
+			<-n.global.run.waitPassed(delTicket.LSN())
+		})
+		n.checkpointer.TriggerNow()
+		n.o.Executor.RunUntilQuiet()
+
+		if !walContains(marker) {
+			t.Fatal("expected deleted marker to sit in the active WAL segment right after checkpoint 1")
+		}
+		if got := n.checkpointer.Pending(); got != 0 {
+			t.Fatalf("PendingBytes after checkpoint 1 = %d, want 0", got)
+		}
+
+		// Advance 1h with no subsequent writes; checkpoint 2's Cut seals and
+		// must reclaim the segment holding the already-checkpointed delete.
+		backgroundtest.RunFor(t, n.o.Executor, vc, time.Hour)
+		n.checkpointer.SetAfterCutHook(nil)
+		if got := cuts.Load(); got < 2 {
+			t.Fatalf("expected timer checkpoint within 1h, got %d cut(s)", got)
+		}
+		if walContains(marker) {
+			t.Fatal("deleted bytes remained in WAL after 1h")
+		}
+	})
 }

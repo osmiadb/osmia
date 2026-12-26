@@ -325,7 +325,7 @@ func TestRaftFailoverDropsUnappliedPendingAndPreservesWatchHistory(t *testing.T)
 // TestDataShardHistoryWiringEndTermAndApplyOrder exercises the four node
 // CommitHistory wiring points directly:
 //  1. startTerm passes sh.history to adjudicator.Config.History.
-//  2. shardApplier.Apply invokes sh.history.AddApplied only after Apply
+//  2. shardApplier.apply invokes sh.history.AddApplied only after Apply
 //     publishes the state-machine view and only when Apply succeeds.
 //  3. installed resets sh.history's watch floor on snapshot installation.
 //  4. endTerm calls sh.history.DropTermPending to clear unapplied pending writes.
@@ -351,7 +351,7 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 		t.Fatalf("CheckConflict after Data Shard INSERT = (%v, %v), want Conflict", r, ok)
 	}
 
-	// 2a. shardApplier.Apply runs AddApplied after the state-machine apply on
+	// 2a. shardApplier.apply runs AddApplied after the state-machine apply on
 	// the Global Shard (observed via RefKV's before-publish hook inside Apply).
 	var mu sync.Mutex
 	var hookSawPremature bool
@@ -380,7 +380,7 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 		t.Fatalf("AddApplied ran before machine.Apply: history AppliedLSN=%d >= published LSN=%d", hHist, hLSN)
 	}
 
-	// 2b. shardApplier.Apply skips AddApplied when sh.machine.Apply fails.
+	// 2b. shardApplier.apply skips AddApplied when sh.machine.Apply fails.
 	shApplied := sh.history.AppliedLSN()
 	errKey := append(keys.TableRow.Tag(), "apply-error-key"...)
 	rawErr, err := logentry.EncodeEntry(logentry.Entry{
@@ -389,8 +389,8 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeEntry: %v", err)
 	}
-	if err := (&shardApplier{n: n, sh: sh}).Apply(logentry.NewTicket(1, shApplied+2), rawErr); err == nil {
-		t.Fatal("out-of-order shardApplier.Apply succeeded, want error")
+	if err := (&shardApplier{n: n, sh: sh}).apply(logentry.NewTicket(1, shApplied+2), rawErr, n.checkpointer); err == nil {
+		t.Fatal("out-of-order shardApplier.apply succeeded, want error")
 	}
 	if got := sh.history.AppliedLSN(); got != shApplied {
 		t.Fatalf("AppliedLSN advanced on failed Apply: got %d, want %d", got, shApplied)

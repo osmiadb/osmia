@@ -70,15 +70,30 @@ func (r *Remover) release() { <-r.sem }
 // RetainUntilShipped is enabled, and below any active clone floor), releasing
 // Remover.sem between segments.
 func (r *Remover) ReclaimEligible(shardID ids.ShardID, lsn logentry.LSN) error {
+	return r.reclaimAll(func(path string, err error) error {
+		return fmt.Errorf("remove the CommitLog segment %s after checkpoint of shard %q at LSN %d: %w", path, shardID, lsn, err)
+	})
+}
+
+// ReclaimEligibleAtCut removes and directory-syncs every oldest closed segment
+// eligible for reclamation after a Cut seals the previous active segment,
+// releasing Remover.sem between segments.
+func (r *Remover) ReclaimEligibleAtCut() error {
+	return r.reclaimAll(func(path string, err error) error {
+		return fmt.Errorf("remove the CommitLog segment %s at cut: %w", path, err)
+	})
+}
+
+func (r *Remover) reclaimAll(removeErr func(path string, err error) error) error {
 	for {
-		removed, err := r.reclaimOne(shardID, lsn)
+		removed, err := r.reclaimOne(removeErr)
 		if err != nil || !removed {
 			return err
 		}
 	}
 }
 
-func (r *Remover) reclaimOne(shardID ids.ShardID, lsn logentry.LSN) (bool, error) {
+func (r *Remover) reclaimOne(removeErr func(path string, err error) error) (bool, error) {
 	r.acquire()
 	defer r.release()
 	segOpt, err := r.index.TakeReclaimable()
@@ -90,7 +105,7 @@ func (r *Remover) reclaimOne(shardID ids.ShardID, lsn logentry.LSN) (bool, error
 		return false, nil
 	}
 	if err := r.fsys.Remove(seg.Path); err != nil {
-		return false, diskerr.WriteFailed(fmt.Errorf("remove the CommitLog segment %s after checkpoint of shard %q at LSN %d: %w", seg.Path, shardID, lsn, err))
+		return false, diskerr.WriteFailed(removeErr(seg.Path, err))
 	}
 	if err := SyncDir(r.fsys, r.dir); err != nil {
 		return false, err

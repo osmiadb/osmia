@@ -24,7 +24,8 @@ import (
 //   - Lock ordering is strictly checkpointer.mu -> reclaim.Remover.sem ->
 //     segindex.Index.readMu -> logstate.State.mu -> gate.Gate.mu.
 //   - Only cut requests a segment rotation; it holds checkpointer.mu until the
-//     rotation completes so at most one rotateReq is active in logstate.State.
+//     rotation completes and eligible closed segments are reclaimed so at most
+//     one rotateReq is active in logstate.State.
 //   - checkpoint, markShipped, and setCloneFloor never wait on a rotation and
 //     only reclaim closed segments already eligible in logstate.State.
 //   - close is called strictly after writer.stage.Stop returns, so writer.file
@@ -54,6 +55,10 @@ func (cp *checkpointer) cut() error {
 	case logstate.CutPending:
 		if err := step.Rotation.Wait(); err != nil {
 			return fmt.Errorf("rotate CommitLog segment at cut: %w", err)
+		}
+		if err := cp.remover.ReclaimEligibleAtCut(); err != nil {
+			cp.state.Fail(err)
+			return err
 		}
 		return nil
 	}

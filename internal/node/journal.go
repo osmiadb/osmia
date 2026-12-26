@@ -259,10 +259,6 @@ func (a *shardApplier) AppliedLSN() logentry.LSN {
 	return a.sh.machine.AppliedLSN()
 }
 
-func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
-	return a.apply(ticket, data, a.n.checkpointer)
-}
-
 func (a *shardApplier) apply(ticket logentry.Ticket, data []byte, cp checkpointer.Applier) error {
 	lsn := ticket.LSN()
 	sh := a.sh

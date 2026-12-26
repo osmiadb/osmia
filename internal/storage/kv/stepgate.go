@@ -41,10 +41,14 @@ func (l *stepLease) release() {
 // poolStepGate bounds concurrent temp-file KV steps (flush, level-0 merge,
 // push-down, data-file rewrite, value-file rewrite) to 1 active slot with
 // strict waiter priority: memtable flushes first, then RowUrgent/RowSlices
-// rewrites, then non-urgent Turn waiters. Direct handoff applies only to flush
-// waiters (goroutines blocked inside waitFlush); task waiters are woken
-// without holding the gate so a Stage or foreground flush never blocks on an
-// unscheduled or paused background task.
+// rewrites, then non-urgent Turn waiters, and FIFO order among waiters at the
+// same priority. When the gate is idle, waitFlush acquires it immediately, while
+// claimTask acquires it only when no higher-priority waiter is queued and
+// either the caller's priority queue is empty or the caller is its head
+// (otherwise it enqueues and wakes the head waiter). Direct handoff applies
+// only to flush waiters (goroutines blocked inside waitFlush); task waiters
+// are woken without holding the gate so a Stage or foreground flush never
+// blocks on an unscheduled or paused background task.
 //
 // poolStepGate.mu is a leaf lock: wake callbacks always run after unlocking.
 type poolStepGate struct {
@@ -163,7 +167,8 @@ func (g *poolStepGate) claimTask(w *stepWaiter, prio stepPrio) (*stepLease, bool
 	if w.queued && w.prio != prio {
 		g.removeLocked(w)
 	}
-	if !g.busy && !g.higherQueuedLocked(prio) {
+	q := g.queues[prio]
+	if !g.busy && !g.higherQueuedLocked(prio) && (len(q) == 0 || q[0] == w) {
 		g.removeLocked(w)
 		l := &stepLease{gate: g}
 		g.busy, g.owner = true, l

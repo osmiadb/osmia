@@ -217,6 +217,36 @@ func TestSegmentReclamationIdleShardAndPendingBytes(t *testing.T) {
 	checkCollected(t, collect(t, idle, 2), 2, payloads("shard_idle", 3, 3))
 }
 
+func TestCutReclaimsAlreadyCheckpointedSealedSegment(t *testing.T) {
+	fsys := vfs.NewMem()
+	opts := Options{SegmentSize: 1 << 20}
+	c := mustOpen(t, fsys, opts)
+	s0 := mustShard(t, c, "shard_0")
+
+	// Write entries into the active segment and checkpoint them without rotating,
+	// so the active segment holds only already-checkpointed entries.
+	appendCommitted(t, s0, payload("s0", 1), payload("s0", 2))
+	if err := s0.Checkpointed(2); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(segments(t, fsys)); got != 1 {
+		t.Fatalf("segments before Cut = %v, want 1 active segment", segments(t, fsys))
+	}
+
+	// Cut seals that segment and must reclaim it immediately even though no
+	// newer write triggers Checkpointed.
+	if err := c.Cut(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(segments(t, fsys)); got != 1 {
+		t.Fatalf("segments after Cut = %v, want 1 empty active segment", segments(t, fsys))
+	}
+	if got := c.PendingBytes(); got != 0 {
+		t.Fatalf("PendingBytes after Cut = %d, want 0", got)
+	}
+	mustClose(t, c)
+}
+
 func TestStaggeredCheckpointsAcrossSharedSegment(t *testing.T) {
 	fsys := vfs.NewMem()
 	opts := Options{SegmentSize: 1 << 20}

@@ -1259,3 +1259,109 @@ func TestCheckpointedFailureRollsBackSavedAndRetries(t *testing.T) {
 		}
 	})
 }
+
+func TestStageRemainsBusyAcrossPendingBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+
+		enteredPending := make(chan struct{})
+		releasePending := make(chan struct{})
+		enterOnce := sync.OnceFunc(func() { close(enteredPending) })
+		releaseOnce := sync.OnceFunc(func() { close(releasePending) })
+
+		var mu sync.Mutex
+		var saved logentry.LSN
+		var cutCalls atomic.Int32
+		var pauseNext atomic.Bool
+		var pendingVal atomic.Int64
+		pendingVal.Store(100)
+		cp := New(Config{
+			Clock:    clk,
+			Executor: ex,
+			Amount:   100,
+			Interval: 30 * time.Minute,
+			PendingBytes: func() int64 {
+				if pauseNext.CompareAndSwap(true, false) {
+					enterOnce()
+					<-releasePending
+				}
+				return pendingVal.Load()
+			},
+			Cut: func() error {
+				cutCalls.Add(1)
+				return nil
+			},
+			SaveUptime: func() error { return nil },
+			FlushRef:   func() error { return nil },
+			WakeDisk:   func() {},
+			Shards: []Shard{{
+				ID:           ids.ShardID("global"),
+				IsGlobal:     true,
+				Machine:      m,
+				CommittedLSN: func() logentry.LSN { return 0 },
+				WaitApplied:  func(logentry.LSN) <-chan struct{} { return closedChan },
+				Checkpointed: func(logentry.LSN) error { return nil },
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		// Register releaseOnce last so LIFO cleanup unblocks PendingBytes before Close.
+		t.Cleanup(releaseOnce)
+
+		pauseNext.Store(true)
+		cp.Start()
+		cp.requestAmount()
+		<-enteredPending
+
+		// Direct Checkpoint calls consumeTriggers while loop() is paused inside
+		// PendingBytes and still committed to running runStageCycle.
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		select {
+		case <-cp.caughtUp():
+			t.Fatal("caughtUp reported idle while loop was paused in PendingBytes before running its cycle")
+		default:
+		}
+
+		releaseOnce()
+		ex.RunUntilQuiet()
+		if got := cutCalls.Load(); got != 2 {
+			t.Fatalf("cutCalls = %d, want 2 (direct Checkpoint plus stage cycle)", got)
+		}
+		select {
+		case <-cp.caughtUp():
+		default:
+			t.Fatal("caughtUp did not report idle after stage cycle completed")
+		}
+
+		// When PendingBytes drops below Amount, loop() clears running and
+		// reports idle again without running another cycle.
+		pendingVal.Store(0)
+		cp.requestAmount()
+		ex.RunUntilQuiet()
+		if got := cutCalls.Load(); got != 2 {
+			t.Fatalf("cutCalls after below-amount trigger = %d, want 2", got)
+		}
+		select {
+		case <-cp.caughtUp():
+		default:
+			t.Fatal("caughtUp did not report idle after below-amount check skipped cycle")
+		}
+	})
+}

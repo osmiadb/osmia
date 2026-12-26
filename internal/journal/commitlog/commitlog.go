@@ -19,9 +19,10 @@
 // the oldest surviving segment header (0 for shards only named in later
 // headers).
 //
-// Only Cut requests a segment rotation outside full segments and new shards;
-// Checkpointed, MarkShipped, and SetCloneFloor reclaim already-closed segments
-// without rotating. An old segment is unlinked (with a directory fsync per
+// Only Cut requests a segment rotation outside full segments and new shards,
+// and reclaims any closed segments eligible for removal; Checkpointed,
+// MarkShipped, and SetCloneFloor reclaim already-closed segments without
+// rotating. An old segment is unlinked (with a directory fsync per
 // unlink) only after every shard with entries in that segment has advanced
 // Checkpointed to at least its highest LSN in that segment, and—when
 // RetainUntilShipped is true or a shard has an active clone floor—after
@@ -316,8 +317,9 @@ func (c *CommitLog) UnshippedBytes() int64 {
 }
 
 // Cut rotates the active segment when it holds at least one frame so every
-// entry committed before Cut sits in a sealed segment. It is a no-op when
-// the active segment holds no frames.
+// entry committed before Cut sits in a sealed segment, and reclaims any closed
+// segments eligible for removal. It is a no-op when the active segment holds
+// no frames.
 func (c *CommitLog) Cut() error {
 	return c.cp.cut()
 }

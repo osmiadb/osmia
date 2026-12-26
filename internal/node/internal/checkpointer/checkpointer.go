@@ -7,9 +7,9 @@
 //     TriggerAfterReplay, TriggerNow, and Checkpoint, while Applier exposes
 //     only Pending and AfterApply to the journal apply loop.
 //   - Each checkpoint follows four steps:
-//     1. Consume dueAt, amountDue, and timeDue under dueMu, read each shard's
-//     CommittedLSN as target, and call Cut so entries <= target sit in
-//     sealed CommitLog segments.
+//     1. In Checkpoint and runStageCycle, consume dueAt, amountDue, and
+//     timeDue under dueMu, read each shard's CommittedLSN as target, and call
+//     Cut so entries <= target sit in sealed CommitLog segments.
 //     2. In the background stage loop only, wait for every shard's WaitApplied
 //     up to target (or context cancellation) with no lock held and before
 //     acquiring turn. Direct Checkpoint calls and AfterApply fallbacks
@@ -26,12 +26,24 @@
 //     never covers a CommitLog fsync or segment removal. If Checkpointed
 //     fails, saved is restored under the apply lock and journalSynced stays
 //     false so a later retry reports the LSN again.
-//   - Lock ordering is strictly turn -> dueMu and turn -> shard apply lock. No
-//     lock is held across Cut, WaitApplied, SaveUptime, shard flushes,
-//     FlushRef, or Checkpointed.
-//   - Because triggers are consumed before Cut rather than under turn, any
-//     request arriving after Cut and before turn remains set and starts the
-//     next checkpoint on the stage without waiting for the timer.
+//   - Lock ordering is strictly turn -> commitlog.checkpointer.mu, turn ->
+//     dueMu, and turn -> shard apply lock. dueMu is a leaf relative to turn.
+//     No apply lock or dueMu is held across Cut, WaitApplied, SaveUptime,
+//     shard flushes, FlushRef, or Checkpointed.
+//   - Because Checkpoint and runStageCycle consume triggers before Cut rather
+//     than under turn, any request arriving after Cut and before turn remains
+//     set and starts the next checkpoint on the stage without waiting for the
+//     timer. The AfterApply fallback acquires turn first before re-checking
+//     pending bytes, consuming triggers, and calling Cut, so concurrent
+//     waiting shards re-check under turn and do not issue redundant cuts.
+//     This cannot deadlock because Checkpoint and runStageCycle do not hold
+//     turn across Cut, and Cut never acquires turn, dueMu, or a shard's apply
+//     lock.
+//   - The background stage marks running = true and ensures stageDone is
+//     non-nil under dueMu before unlocking to check pendingBytes, and clears
+//     running via setIdleLocked if pendingBytes < Config.Amount skips the
+//     cycle, so caughtUp never reports idle while the stage is still
+//     evaluating or executing a committed trigger.
 //   - The background stage executes checkpoints driven by amountDue, timeDue,
 //     and dueAt; its stageDone channel is non-nil whenever running ||
 //     amountDue || timeDue. A small Maintenance task ("checkpoint") waits only
@@ -491,10 +503,15 @@ func (c *Checkpointer) loop(ctx context.Context) error {
 				continue
 			}
 		}
+		c.running = true
+		c.ensureActiveLocked()
 		c.dueMu.Unlock()
 
 		if !timeDue && (due.IsZero() || c.clock.Now().Before(due)) {
 			if c.pendingBytes() < c.amount {
+				c.dueMu.Lock()
+				c.setIdleLocked()
+				c.dueMu.Unlock()
 				continue
 			}
 		}
@@ -510,8 +527,6 @@ func (c *Checkpointer) loop(ctx context.Context) error {
 		c.dueAt = time.Time{}
 		c.amountDue = false
 		c.timeDue = false
-		c.running = true
-		c.ensureActiveLocked()
 		c.dueMu.Unlock()
 
 		armed, err := c.runStageCycle(ctx)

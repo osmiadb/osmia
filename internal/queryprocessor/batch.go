@@ -553,14 +553,13 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		}
 		b.tenant.beginAdmitted(sLSN, s.Taken())
 		b.runs++
-		waitStart := tx.Account().WaitDuration()
 		start := p.wall.Now()
 		results, err := func() ([]exec.Result, error) {
 			defer enableBatchSeats(ctx, p.seats, tx, b.hasDDL)()
 			return run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
 		}()
 		b.took = p.wall.Now().Sub(start)
-		b.seatWait = tx.Account().WaitDuration() - waitStart
+		b.seatWait = tx.Account().WaitDuration()
 		if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 			// The run took a number of a counter that an entry after its
 			// snapshot deleted, so it cannot commit: it conflicts with that

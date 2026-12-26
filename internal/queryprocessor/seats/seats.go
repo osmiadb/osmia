@@ -37,6 +37,8 @@
 //     goroutines that waited. MergeFrom moves work units and heavy state, and
 //     no wait: WaitDuration excludes the waits of ForkJoin children, which
 //     overlap each other.
+//   - FinishStatement detaches the Turn from its Pool, so later work on the
+//     account never takes a seat until Enable attaches a Pool again.
 //   - Only the top-level statement owner calls Reset at statement start. Reset
 //     clears work units and heavy state and never clears cumulative wait time.
 package seats

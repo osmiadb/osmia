@@ -28,7 +28,6 @@ type leaderAllocator struct {
 	counters     map[string]*counterUse
 	counterOrder []*counterUse
 	waitCtx      context.Context
-	waitAcct     *account.Transaction
 }
 
 // Leader gives a transaction what the leader gives outside the snapshot: the
@@ -73,11 +72,9 @@ type counterUse struct {
 func (u *counterUse) idle() bool { return u.taken == 0 && u.floor == 0 }
 
 func (a *leaderAllocator) waitHookCtx(acct *account.Transaction) context.Context {
-	if a.waitCtx != nil && a.waitAcct == acct {
-		return a.waitCtx
+	if a.waitCtx == nil {
+		a.waitCtx = commitrequest.WithWaitHook(acct.Request().Context(), acct.Yield)
 	}
-	a.waitAcct = acct
-	a.waitCtx = commitrequest.WithWaitHook(acct.Request().Context(), acct.Yield)
 	return a.waitCtx
 }
 

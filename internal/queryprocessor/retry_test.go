@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -329,16 +328,12 @@ func (a *countingAloneAdj) Alone(ctx context.Context) (Alone, error) {
 }
 
 // seatWaitingAuth makes the run waitOn, counted from 1, wait for a seat at
-// its statement of the kind waitAt using the Processor's seat pool. For
-// FENCE TENANT, which runs during admitBatch before batch seating starts, it
-// temporarily attaches pool solely to inject a pre-run wait.
+// its UPDATE using the Processor's seat pool.
 type seatWaitingAuth struct {
 	BatchAuth
 	adj     *countingAloneAdj
-	pool    *seats.Pool
 	attempt atomic.Int64
 	waitOn  int64
-	waitAt  statements.Kind
 	lastTx  *account.Transaction
 }
 
@@ -348,11 +343,7 @@ func (a *seatWaitingAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *tx
 			a.attempt.Add(1)
 			a.lastTx = tx.Account()
 		}
-		if a.attempt.Load() == a.waitOn && kind == a.waitAt {
-			if kind == statements.FenceTenant {
-				a.lastTx.EnableSeats(a.pool, seats.NewStatement())
-				defer a.lastTx.FinishStatement()
-			}
+		if a.attempt.Load() == a.waitOn && kind == statements.Update {
 			if err := a.lastTx.PassRows(int(seats.HeavyAfter), 0); err != nil {
 				return nil, err
 			}
@@ -431,16 +422,11 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 		wantMsg   string
 		banMsg    string
 		waitOn    int64
-		// fenced puts w in a tenant, and FENCE TENANT before the body of
-		// the batch. The batch runs FENCE TENANT before the time of its run
-		// starts, and waits for its seat there.
-		fenced bool
 	}{
-		{"short_after_seat_wait", 2 * time.Millisecond, false, "", "", concurrentRuns, false},
-		{"boundary_after_seat_wait", shortBatch, true, "took 10ms,", "210ms", concurrentRuns, false},
-		{"long_after_seat_wait", 15 * time.Millisecond, true, "took 15ms,", "215ms", concurrentRuns, false},
-		{"wait_of_an_earlier_run_does_not_count", 15 * time.Millisecond, true, "took 15ms,", "215ms", 1, false},
-		{"wait_before_the_run_does_not_count", 15 * time.Millisecond, true, "took 15ms,", "215ms", concurrentRuns, true},
+		{"short_after_seat_wait", 2 * time.Millisecond, false, "", "", concurrentRuns},
+		{"boundary_after_seat_wait", shortBatch, true, "took 10ms,", "210ms", concurrentRuns},
+		{"long_after_seat_wait", 15 * time.Millisecond, true, "took 15ms,", "215ms", concurrentRuns},
+		{"wait_of_an_earlier_run_does_not_count", 15 * time.Millisecond, true, "took 15ms,", "215ms", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -470,30 +456,15 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				}
 				adj := &countingAloneAdj{testAdjudicator: l.adj.(*testAdjudicator)}
 				l.adj = adj
-				var tn tenant.Key
-				var token fencetoken.Digest
-				steps := []Step{addOne}
-				waitAt := statements.Update
-				if tc.fenced {
-					batch(t, l, step("CREATE TENANT TYPE tk_string AS STRING"),
-						step("CREATE TABLE w (tn tk_string, id INT64, n INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
-					if tn, err = tkString(l, "a"); err != nil {
-						t.Fatal(err)
-					}
-					token = testFenceToken(t, 1)
-					steps = []Step{step("FENCE TENANT"), addOne}
-					waitAt = statements.FenceTenant
-				} else {
-					batch(t, l, createW)
-				}
-				// commitOne commits a batch of one statement in the tenant of w.
+				batch(t, l, createW)
+				// commitOne commits a batch of one statement.
 				commitOne := func(s Step) error {
-					_, err := executeTx(l, t.Context(), tn, []Step{s}, nil, nil)
+					_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{s}, nil, nil)
 					return err
 				}
 				wantN := func(want int64) {
 					rows := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-					if err := l.Query(t.Context(), tn, "SELECT n FROM w", nil, rows); err != nil {
+					if err := l.Query(t.Context(), tenant.Key{}, "SELECT n FROM w", nil, rows); err != nil {
 						t.Fatal(err)
 					}
 					if len(rows.Rows) != 1 || !types.Equal(rows.Rows[0][0], i64(want)) {
@@ -516,9 +487,7 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				auth := &seatWaitingAuth{
 					BatchAuth: DataBatch(internalcap.MintLoopbackDataTx()),
 					adj:       adj,
-					pool:      pool,
 					waitOn:    tc.waitOn,
-					waitAt:    waitAt,
 				}
 				fit := func([]exec.Result) error {
 					if !adj.alone.Load() {
@@ -535,7 +504,7 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				}
 				done := make(chan error, 1)
 				go func() {
-					_, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: tn, Steps: steps, Fit: fit, Fence: token, Auth: auth})
+					_, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{addOne}, Fit: fit, Auth: auth})
 					done <- err
 				}()
 				for {

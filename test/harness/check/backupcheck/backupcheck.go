@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"path/filepath"
 	"slices"
 
@@ -31,7 +30,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -39,7 +37,6 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -84,26 +81,27 @@ type FixupMode interface {
 	backupCheckFixup()
 }
 
-// ModeRestore expects Meta's database_id (0x24) rewritten, every RUNNING job
-// record (0x06) paused with StopSeq incremented and timestamps preserved
-// (leaving PAUSED and terminal jobs byte-identical), and matching
-// Table.PendingDDL descriptors (0x08) synchronized on Meta.
+// ModeRestore expects Meta's database_id (0x24) rewritten and the two-pass
+// job and lease reconciliation applied across Data Shards and Meta: active 0x2a
+// DML jobs referencing missing or DML-reserved tables are killed (deleting
+// 0x2a and 0x2b subkeys 0x01/0x02 while keeping 0x03, writing KILLED to 0x28 or
+// Global 0x06), surviving RUNNING/FAILED 0x2a jobs are paused (leaving PAUSED
+// untouched), unfinished Meta 0x06 jobs and matching 0x08 PendingDDL and
+// DMLReservation headers are paused (or killed when a cross-tenant DML job
+// misses a table, deleting 0x2b subkey 0x01 while keeping 0x03), and Meta 0x29
+// table_job_lease keys are reconciled to the surviving 0x2a jobs.
 type ModeRestore struct{}
 
-// ModeRestoreQuiesced expects Meta's database_id (0x24) rewritten,
-// background_paused = true persisted on Meta's control_state (0x23), every
-// RUNNING job record (0x06) paused with StopSeq incremented and timestamps
-// preserved, and matching Table.PendingDDL descriptors (0x08) synchronized on
-// Meta.
+// ModeRestoreQuiesced expects the same two-pass job and lease reconciliation as
+// ModeRestore and background_paused = true persisted on Meta's control_state
+// (0x23).
 type ModeRestoreQuiesced struct {
 	PausedAt ids.EpochMicros
 }
 
-// ModeClone expects Meta's database_id (0x24) rewritten, background_paused =
-// true persisted on Meta's control_state (0x23), 0x0f/0x10/0x11 range-deleted
-// across Meta, Global, and all tenant shards, every RUNNING job record (0x06)
-// paused with StopSeq incremented and timestamps preserved, and matching
-// Table.PendingDDL descriptors (0x08) synchronized on Meta.
+// ModeClone expects the same two-pass job and lease reconciliation and
+// control_state quiescing as ModeRestoreQuiesced, plus 0x0f/0x10/0x11
+// range-deleted across Meta, Global, and all tenant shards.
 type ModeClone struct {
 	PausedAt ids.EpochMicros
 }
@@ -563,193 +561,6 @@ func checkSeededWAL(
 		}
 	}
 	return nil
-}
-
-func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newDBID ids.DatabaseID, mode FixupMode) error {
-	var (
-		pauseAt   opt.Val[ids.EpochMicros]
-		clearAuth bool
-	)
-	switch m := mode.(type) {
-	case ModeRestore:
-	case ModeRestoreQuiesced:
-		pauseAt = opt.Some(m.PausedAt)
-	case ModeClone:
-		pauseAt = opt.Some(m.PausedAt)
-		clearAuth = true
-	default:
-		return fmt.Errorf("unknown fixup mode %T", mode)
-	}
-	for _, sid := range shardIDs {
-		m := machines[sid]
-		isMeta := sid == shardmap.MetaID
-		var muts []logentry.Mutation
-		var catVer logentry.LSN
-		if isMeta {
-			raw := newDBID.Bytes()
-			muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
-			if pat, ok := pauseAt.Get(); ok {
-				prev, found, err := readKey(m, keyspace.ControlStateKey())
-				if err != nil {
-					return err
-				}
-				var st catalog.ControlState
-				if found {
-					st, err = catalog.DecodeControlState(prev)
-					if err != nil {
-						return err
-					}
-				}
-				if !st.BackgroundPaused {
-					st.BackgroundPaused = true
-					st.BackgroundPausedAtMicros = opt.Some(pat)
-				}
-				enc, err := catalog.EncodeControlState(st)
-				if err != nil {
-					return err
-				}
-				muts = append(muts, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: enc})
-			}
-			if clearAuth {
-				muts = append(muts, cloneAuthClear()...)
-			}
-			jobMuts, err := pauseModelRunningJobs(m)
-			if err != nil {
-				return err
-			}
-			muts = append(muts, jobMuts...)
-		} else {
-			catVer = m.CatalogVersion()
-			if clearAuth {
-				muts = append(muts, cloneAuthClear()...)
-			}
-		}
-		if len(muts) == 0 {
-			continue
-		}
-		nextLSN := m.AppliedLSN() + 1
-		rawEntry, err := logentry.EncodeEntry(logentry.Entry{
-			LSN:            nextLSN,
-			LeaderTime:     m.LeaderTime(),
-			CatalogVersion: catVer,
-			Mutations:      muts,
-		})
-		if err != nil {
-			return err
-		}
-		if err := m.Apply(nextLSN, rawEntry); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func pauseModelRunningJobs(meta *statemachine.Machine) (muts []logentry.Mutation, retErr error) {
-	v, err := meta.Views().View()
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		retErr = errors.Join(retErr, v.Close())
-	}()
-
-	var running []jobfmt.JobRecord
-	if err := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
-		keyID, kerr := keyspace.DecodeJobKey(key)
-		if kerr != nil {
-			return kerr
-		}
-		rec, derr := jobfmt.DecodeJobRecord(value)
-		if derr != nil {
-			return fmt.Errorf("decode job %s: %w", keyID, derr)
-		}
-		if rec.ID != keyID {
-			return fmt.Errorf("job key %s does not match record ID %s", keyID, rec.ID)
-		}
-		if rec.State() != jobfmt.JobStateRunning {
-			return nil
-		}
-		running = append(running, rec)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if len(running) == 0 {
-		return nil, nil
-	}
-
-	pendingTables := make(map[ids.ObjectID]*catalog.Table)
-	muts = make([]logentry.Mutation, 0, len(running))
-	for _, rec := range running {
-		if rec.StopSeq == math.MaxUint64 {
-			return nil, fmt.Errorf("job %s stop_seq exhausted", rec.ID)
-		}
-		oldStopSeq := rec.StopSeq
-		if spec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-			tbl, cached := pendingTables[spec.TableID]
-			if !cached {
-				desc, found, derr := catalog.Get(v.Get).Descriptor(spec.TableID)
-				if derr != nil {
-					return nil, fmt.Errorf("read descriptor %d for job %s: %w", spec.TableID, rec.ID, derr)
-				}
-				if found {
-					t, ok := desc.(*catalog.Table)
-					if !ok {
-						return nil, fmt.Errorf("descriptor %d for job %s is %T, want *catalog.Table", spec.TableID, rec.ID, desc)
-					}
-					tbl = t
-				}
-			}
-			if tbl != nil {
-				for _, p := range tbl.PendingDDL {
-					if p == nil || p.DDLHeader().JobID != rec.ID {
-						continue
-					}
-					if p.DDLHeader().StopSeq != oldStopSeq {
-						return nil, fmt.Errorf("job %s stop_seq %d disagrees with table %d pending DDL stop_seq %d", rec.ID, oldStopSeq, spec.TableID, p.DDLHeader().StopSeq)
-					}
-					updated, serr := catalog.SetPendingDDLPaused(tbl, rec.ID, true)
-					if serr != nil {
-						return nil, fmt.Errorf("pause pending DDL %s on table %d: %w", rec.ID, spec.TableID, serr)
-					}
-					pendingTables[spec.TableID] = updated
-					break
-				}
-			}
-		}
-		rec.StopSeq = oldStopSeq + 1
-		rec.Status = jobfmt.StatusPaused{}
-		encoded, err := jobfmt.EncodeJobRecord(rec)
-		if err != nil {
-			return nil, fmt.Errorf("encode job %s: %w", rec.ID, err)
-		}
-		muts = append(muts, logentry.TablePut{
-			Key:   keyspace.JobKey(rec.ID),
-			Value: encoded,
-		})
-	}
-	for _, tableID := range slices.Sorted(maps.Keys(pendingTables)) {
-		encodedDesc, err := catalog.EncodeDescriptor(pendingTables[tableID])
-		if err != nil {
-			return nil, fmt.Errorf("encode descriptor %d: %w", tableID, err)
-		}
-		muts = append(muts, logentry.TablePut{
-			Key:   keyspace.DescriptorKey(tableID),
-			Value: encodedDesc,
-		})
-	}
-	return muts, nil
-}
-
-func cloneAuthClear() []logentry.Mutation {
-	tok := catalog.TokenSpan()
-	iss := catalog.IssuerSpan()
-	hsh := catalog.TokenHashSpan()
-	return []logentry.Mutation{
-		logentry.TableDeleteRange{Lower: tok.Start, Upper: tok.End},
-		logentry.TableDeleteRange{Lower: iss.Start, Upper: iss.End},
-		logentry.TableDeleteRange{Lower: hsh.Start, Upper: hsh.End},
-	}
 }
 
 func compareShard(f *checkcore.Findings, sid ids.ShardID, wantM, gotM *statemachine.Machine, gotFS vfs.FS, gotDir string) {

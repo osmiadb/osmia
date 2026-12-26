@@ -3,6 +3,7 @@ package txmodel
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -318,46 +319,11 @@ func (m *Model) applyJobProgressMutations(shard opt.Val[ids.ShardID], lsn logent
 	return nil
 }
 
-// DataShardCommitClass identifies the unique validation class assigned to a
-// Data Shard WAL entry. Every Data Shard entry maps to exactly one class.
-type DataShardCommitClass uint8
-
-const (
-	CommitClassCatalogSync DataShardCommitClass = iota + 1
-	CommitClassPreStartFixup
-	CommitClassFenceOrPurge
-	CommitClassTableTTLChunk
-	CommitClassBackgroundJobChunk
-	CommitClassDMLJobControlOrRegister
-	CommitClassProgressCleanup
-	CommitClassRetentionGC
-	CommitClassForegroundSQL
-)
-
-// String returns the canonical name of c.
-func (c DataShardCommitClass) String() string {
-	switch c {
-	case CommitClassCatalogSync:
-		return "CatalogSync"
-	case CommitClassPreStartFixup:
-		return "PreStartFixup"
-	case CommitClassFenceOrPurge:
-		return "FenceOrPurge"
-	case CommitClassTableTTLChunk:
-		return "TableTTLChunk"
-	case CommitClassBackgroundJobChunk:
-		return "BackgroundJobChunk"
-	case CommitClassDMLJobControlOrRegister:
-		return "DMLJobControlOrRegister"
-	case CommitClassProgressCleanup:
-		return "ProgressCleanup"
-	case CommitClassRetentionGC:
-		return "RetentionGC"
-	case CommitClassForegroundSQL:
-		return "ForegroundSQL"
-	default:
-		return ""
-	}
+// DataShardCommitClass is the sealed validation class assigned to a Data Shard
+// WAL entry. Every valid Data Shard entry maps to exactly one class.
+type DataShardCommitClass interface {
+	acceptDataShardCommitClass(dataShardCommitClassVisitor)
+	String() string
 }
 
 // DataShardCommitCases handles every DataShardCommitClass exhaustively.
@@ -375,31 +341,117 @@ type DataShardCommitCases[R any] struct {
 	ForegroundSQL           func() R
 }
 
-// Match dispatches c exhaustively over cases.
-func (c DataShardCommitClass) Match[R any](cases DataShardCommitCases[R]) R {
-	switch c {
-	case CommitClassCatalogSync:
-		return cases.CatalogSync()
-	case CommitClassPreStartFixup:
-		return cases.PreStartFixup()
-	case CommitClassFenceOrPurge:
-		return cases.FenceOrPurge()
-	case CommitClassTableTTLChunk:
-		return cases.TableTTLChunk()
-	case CommitClassBackgroundJobChunk:
-		return cases.BackgroundJobChunk()
-	case CommitClassDMLJobControlOrRegister:
-		return cases.DMLJobControlOrRegister()
-	case CommitClassProgressCleanup:
-		return cases.ProgressCleanup()
-	case CommitClassRetentionGC:
-		return cases.RetentionGC()
-	case CommitClassForegroundSQL:
-		return cases.ForegroundSQL()
-	default:
-		panic(fmt.Sprintf("invalid DataShardCommitClass %d", c))
-	}
+type dataShardCommitClassVisitor interface {
+	catalogSync()
+	preStartFixup()
+	fenceOrPurge()
+	tableTTLChunk()
+	backgroundJobChunk()
+	dmlJobControlOrRegister()
+	progressCleanup()
+	retentionGC()
+	foregroundSQL()
 }
+
+type dataShardCommitClassMatcher[R any] struct {
+	cases DataShardCommitCases[R]
+	out   R
+}
+
+func (m *dataShardCommitClassMatcher[R]) catalogSync() { m.out = m.cases.CatalogSync() }
+func (m *dataShardCommitClassMatcher[R]) preStartFixup() {
+	m.out = m.cases.PreStartFixup()
+}
+func (m *dataShardCommitClassMatcher[R]) fenceOrPurge()  { m.out = m.cases.FenceOrPurge() }
+func (m *dataShardCommitClassMatcher[R]) tableTTLChunk() { m.out = m.cases.TableTTLChunk() }
+func (m *dataShardCommitClassMatcher[R]) backgroundJobChunk() {
+	m.out = m.cases.BackgroundJobChunk()
+}
+func (m *dataShardCommitClassMatcher[R]) dmlJobControlOrRegister() {
+	m.out = m.cases.DMLJobControlOrRegister()
+}
+func (m *dataShardCommitClassMatcher[R]) progressCleanup() { m.out = m.cases.ProgressCleanup() }
+func (m *dataShardCommitClassMatcher[R]) retentionGC()     { m.out = m.cases.RetentionGC() }
+func (m *dataShardCommitClassMatcher[R]) foregroundSQL()   { m.out = m.cases.ForegroundSQL() }
+
+// MatchDataShardCommitClass dispatches c exhaustively over cases.
+func MatchDataShardCommitClass[R any](c DataShardCommitClass, cases DataShardCommitCases[R]) R {
+	m := &dataShardCommitClassMatcher[R]{cases: cases}
+	c.acceptDataShardCommitClass(m)
+	return m.out
+}
+
+// CommitClassCatalogSync marks a Data Shard entry advancing CatalogVersion.
+type CommitClassCatalogSync struct{}
+
+func (CommitClassCatalogSync) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.catalogSync()
+}
+func (CommitClassCatalogSync) String() string { return "CatalogSync" }
+
+// CommitClassPreStartFixup marks a pre-start fixup entry on a Data Shard.
+type CommitClassPreStartFixup struct{}
+
+func (CommitClassPreStartFixup) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.preStartFixup()
+}
+func (CommitClassPreStartFixup) String() string { return "PreStartFixup" }
+
+// CommitClassFenceOrPurge marks a fence or tenant purge entry on a Data Shard.
+type CommitClassFenceOrPurge struct{}
+
+func (CommitClassFenceOrPurge) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.fenceOrPurge()
+}
+func (CommitClassFenceOrPurge) String() string { return "FenceOrPurge" }
+
+// CommitClassTableTTLChunk marks a table TTL chunk entry on a Data Shard.
+type CommitClassTableTTLChunk struct{}
+
+func (CommitClassTableTTLChunk) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.tableTTLChunk()
+}
+func (CommitClassTableTTLChunk) String() string { return "TableTTLChunk" }
+
+// CommitClassBackgroundJobChunk marks a background DDL or DML chunk entry.
+type CommitClassBackgroundJobChunk struct{}
+
+func (CommitClassBackgroundJobChunk) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.backgroundJobChunk()
+}
+func (CommitClassBackgroundJobChunk) String() string { return "BackgroundJobChunk" }
+
+// CommitClassDMLJobControlOrRegister marks a DML job register or control entry.
+type CommitClassDMLJobControlOrRegister struct{}
+
+func (CommitClassDMLJobControlOrRegister) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.dmlJobControlOrRegister()
+}
+func (CommitClassDMLJobControlOrRegister) String() string { return "DMLJobControlOrRegister" }
+
+// CommitClassProgressCleanup marks an orphan job_progress deletion entry.
+type CommitClassProgressCleanup struct{}
+
+func (CommitClassProgressCleanup) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.progressCleanup()
+}
+func (CommitClassProgressCleanup) String() string { return "ProgressCleanup" }
+
+// CommitClassRetentionGC marks a finished job record retention GC entry.
+type CommitClassRetentionGC struct{}
+
+func (CommitClassRetentionGC) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.retentionGC()
+}
+func (CommitClassRetentionGC) String() string { return "RetentionGC" }
+
+// CommitClassForegroundSQL marks a foreground SQL entry on a Data Shard.
+type CommitClassForegroundSQL struct{}
+
+func (CommitClassForegroundSQL) acceptDataShardCommitClass(v dataShardCommitClassVisitor) {
+	v.foregroundSQL()
+}
+func (CommitClassForegroundSQL) String() string { return "ForegroundSQL" }
 
 // DataShardCommitInput carries the entry context required to dispatch one Data
 // Shard WAL entry into a unique non-overlapping validation class.
@@ -421,59 +473,76 @@ type DataShardCommitInput struct {
 //  2. PreStartFixup: IsPreStartFixup
 //  3. FenceOrPurge: mutates 0x1e or contains a tenant range delete
 //  4. TableTTLChunk: Entry.TTLOrigin
-//  5. BackgroundJobChunk: puts 0x2b(0x02) or 0x27, or puts a SUCCEEDED 0x28 /
-//     Global 0x06 summary alongside row or stream mutations
+//  5. BackgroundJobChunk: puts 0x2b(0x02), puts 0x27, or puts a SUCCEEDED 0x28 /
+//     Global 0x06 record (with or without row or stream mutations)
 //  6. DMLJobControlOrRegister: mutates 0x2a, puts 0x2b(0x01 or 0x03), puts
 //     0x28, or puts a Global DML 0x06 record with no row or stream mutation
 //  7. ProgressCleanup: deletes only 0x27 keys with no row or stream mutation
 //  8. RetentionGC: deletes only 0x28 or Global 0x06 keys with no row or stream
 //     mutation
-//  9. ForegroundSQL: all remaining Data Shard entries
+//  9. ForegroundSQL: all remaining Data Shard entries that carry no job keys
 //
-// Meta Shard entries, nil Changes, and undecodable job records or job_data
-// keys return an error instead of falling through to ForegroundSQL.
+// Meta Shard entries, nil Model, nil Changes, unknown tables in table-keyed
+// range deletes, undecodable job records or job_data keys, and entries carrying
+// job keys (0x06/0x27/0x28/0x2a/0x2b) that match no class return an error
+// instead of falling through to ForegroundSQL.
 func DispatchDataShardCommit(in DataShardCommitInput) (DataShardCommitClass, error) {
 	if in.Shard == shardmap.MetaID {
-		return 0, fmt.Errorf("dispatch data shard commit: shard %q is the Meta shard", in.Shard)
+		return nil, fmt.Errorf("dispatch data shard commit: shard %q is the Meta shard", in.Shard)
+	}
+	if in.Model == nil {
+		return nil, fmt.Errorf("dispatch data shard commit on %q at LSN %d: model is nil", in.Shard, in.Entry.LSN)
 	}
 	if in.Changes == nil {
-		return 0, fmt.Errorf("dispatch data shard commit on %q at LSN %d: changes are nil", in.Shard, in.Entry.LSN)
+		return nil, fmt.Errorf("dispatch data shard commit on %q at LSN %d: changes are nil", in.Shard, in.Entry.LSN)
 	}
 	ch := in.Changes
 	if in.Entry.CatalogVersion > in.PrevCatalogVersion {
-		return CommitClassCatalogSync, nil
+		return CommitClassCatalogSync{}, nil
 	}
 	if in.IsPreStartFixup {
-		return CommitClassPreStartFixup, nil
+		return CommitClassPreStartFixup{}, nil
 	}
-	if len(ch.Fences) > 0 || hasTenantRangeDelete(in.Model, ch.Ranges) {
-		return CommitClassFenceOrPurge, nil
+	isTenantRangeDel, err := hasTenantRangeDelete(in.Model, ch.Ranges, ch.Stats)
+	if err != nil {
+		return nil, fmt.Errorf("dispatch data shard commit on %q at LSN %d: %w", in.Shard, in.Entry.LSN, err)
+	}
+	if len(ch.Fences) > 0 || isTenantRangeDel {
+		return CommitClassFenceOrPurge{}, nil
 	}
 	if in.Entry.TTLOrigin {
-		return CommitClassTableTTLChunk, nil
+		return CommitClassTableTTLChunk{}, nil
 	}
 	rowOrStream := hasRowOrStreamMutation(ch)
 	hasCursorPut, hasPayloadOrStmtPut, err := inspectJobDataPuts(ch.JobData)
 	if err != nil {
-		return 0, fmt.Errorf("dispatch data shard commit on %q at LSN %d: %w", in.Shard, in.Entry.LSN, err)
+		return nil, fmt.Errorf("dispatch data shard commit on %q at LSN %d: %w", in.Shard, in.Entry.LSN, err)
 	}
 	succeededPut, hasJobPut, hasGlobalDMLPut, err := inspectDataShardJobPuts(in.Shard, ch)
 	if err != nil {
-		return 0, fmt.Errorf("dispatch data shard commit on %q at LSN %d: %w", in.Shard, in.Entry.LSN, err)
+		return nil, fmt.Errorf("dispatch data shard commit on %q at LSN %d: %w", in.Shard, in.Entry.LSN, err)
 	}
-	if hasCursorPut || hasTablePut(ch.JobProgress) || (succeededPut && rowOrStream) {
-		return CommitClassBackgroundJobChunk, nil
+	if hasCursorPut || hasTablePut(ch.JobProgress) || succeededPut {
+		return CommitClassBackgroundJobChunk{}, nil
 	}
 	if !rowOrStream && (len(ch.ActiveDMLJobs) > 0 || hasPayloadOrStmtPut || hasJobPut || hasGlobalDMLPut) {
-		return CommitClassDMLJobControlOrRegister, nil
+		return CommitClassDMLJobControlOrRegister{}, nil
 	}
 	if !rowOrStream && len(ch.JobProgress) > 0 && hasOnlyTableDeletes(ch.JobProgress) {
-		return CommitClassProgressCleanup, nil
+		return CommitClassProgressCleanup{}, nil
 	}
 	if !rowOrStream && hasRetentionGCDeletes(in.Shard, ch) {
-		return CommitClassRetentionGC, nil
+		return CommitClassRetentionGC{}, nil
 	}
-	return CommitClassForegroundSQL, nil
+	if hasAnyJobKey(ch) {
+		return nil, fmt.Errorf("dispatch data shard commit on %q at LSN %d: entry carries job keys matching no job class", in.Shard, in.Entry.LSN)
+	}
+	return CommitClassForegroundSQL{}, nil
+}
+
+func hasAnyJobKey(ch *EntryChanges) bool {
+	return len(ch.Jobs) > 0 || len(ch.JobProgress) > 0 || len(ch.TenantJobs) > 0 ||
+		len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0
 }
 
 func hasRowOrStreamMutation(ch *EntryChanges) bool {
@@ -575,24 +644,33 @@ func hasRetentionGCDeletes(shard ids.ShardID, ch *EntryChanges) bool {
 	return shard == shardmap.GlobalID && hasOnlyTableDeletes(ch.Jobs)
 }
 
-type tenantRangeCheck func(m *Model, lower []byte) bool
+type tenantRangeCheck func(m *Model, lower []byte) (bool, error)
 
-func notTenantRange(*Model, []byte) bool { return false }
+func notTenantRange(*Model, []byte) (bool, error) { return false, nil }
+
+func statelessTenantRange(fn func(lower []byte) bool) tenantRangeCheck {
+	return func(_ *Model, lower []byte) (bool, error) {
+		return fn(lower), nil
+	}
+}
 
 func tableTenantRange(fn func(lower []byte, tt ids.TenantTypeID) bool) tenantRangeCheck {
-	return func(m *Model, lower []byte) bool {
+	return func(m *Model, lower []byte) (bool, error) {
 		if m == nil {
-			return false
+			return false, errors.New("tenant range check: model is nil")
 		}
 		_, id, ok := keyspace.GroupID(lower)
 		if !ok {
-			return false
+			return false, fmt.Errorf("tenant range key %x has no table group ID", lower)
 		}
 		tbl := m.tables[catalog.ObjectID(id)]
-		if tbl == nil || !tbl.HasTenant() {
-			return false
+		if tbl == nil {
+			return false, fmt.Errorf("tenant range key %x references unknown table %d", lower, id)
 		}
-		return fn(lower, tbl.TenantTypeID())
+		if !tbl.HasTenant() {
+			return false, nil
+		}
+		return fn(lower, tbl.TenantTypeID()), nil
 	}
 }
 
@@ -613,10 +691,10 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 		_, _, tn, err := tablekey.DecodeAutoIncrementKey(lower, tt)
 		return err == nil && tn.HasTenant()
 	}),
-	IdempotencyKey: func(_ *Model, lower []byte) bool {
+	IdempotencyKey: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeIdempotencyKeyPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0
-	},
+	}),
 	Job:            notTenantRange,
 	StatementStats: notTenantRange,
 	Descriptor:     notTenantRange,
@@ -652,35 +730,51 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 	RetiredDedup:  notTenantRange,
 	ControlState:  notTenantRange,
 	DatabaseId:    notTenantRange,
-	TenantStats: func(_ *Model, lower []byte) bool {
+	TenantStats: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeTenantStatsPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0
-	},
+	}),
 	CompletedEvent: notTenantRange,
 	JobProgress:    notTenantRange,
-	TenantJob: func(_ *Model, lower []byte) bool {
+	TenantJob: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeTenantJobPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0
-	},
+	}),
 	TableJobLease: notTenantRange,
-	ActiveDmlJob: func(_ *Model, lower []byte) bool {
+	ActiveDmlJob: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeActiveDmlJobPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0
-	},
-	JobData: func(_ *Model, lower []byte) bool {
+	}),
+	JobData: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeJobDataPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0
-	},
+	}),
 })
 
-func hasTenantRangeDelete(m *Model, ranges []logentry.TableDeleteRange) bool {
+func isTenantRange(m *Model, lower []byte) (bool, error) {
+	k, ok := keys.KindOf(lower)
+	if !ok {
+		return false, nil
+	}
+	return tenantRangeChecks.Get(k)(m, lower)
+}
+
+func hasTenantRangeDelete(m *Model, ranges []logentry.TableDeleteRange, stats []logentry.Mutation) (bool, error) {
 	for _, r := range ranges {
-		k, ok := keys.KindOf(r.Lower)
-		if ok && tenantRangeChecks.Get(k)(m, r.Lower) {
-			return true
+		ok, err := isTenantRange(m, r.Lower)
+		if err != nil || ok {
+			return ok, err
 		}
 	}
-	return false
+	for _, mut := range stats {
+		if r, ok := mut.(logentry.TableDeleteRange); ok {
+			isTn, err := isTenantRange(m, r.Lower)
+			if err != nil || isTn {
+				return isTn, err
+			}
+		}
+	}
+	return false, nil
 }
 
 // JobRecord returns the latest committed Meta job record for jid, if known.

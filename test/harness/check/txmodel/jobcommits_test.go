@@ -1084,57 +1084,61 @@ func TestDispatchDataShardCommitDisjointClasses(t *testing.T) {
 	unknownIdxSpan := mustSpan(tablekey.IndexEntrySpan(77, 1, tn.Scope()))
 	badJobDataKey := append(mustKey(keyspace.JobDataPrefix(tn)), 0x99)
 	errCases := []struct {
-		name  string
-		model *Model
-		shard ids.ShardID
-		ch    *EntryChanges
+		name    string
+		model   *Model
+		shard   ids.ShardID
+		ch      *EntryChanges
+		wantErr string
 	}{
-		{"meta_shard", m, shardmap.MetaID, NewEntryChanges()},
-		{"nil_model", nil, tenantShard, NewEntryChanges()},
-		{"nil_changes", m, tenantShard, nil},
+		{"meta_shard", m, shardmap.MetaID, NewEntryChanges(), "Meta shard"},
+		{"nil_model", nil, tenantShard, NewEntryChanges(), "model is nil"},
+		{"nil_changes", m, tenantShard, nil, "changes are nil"},
 		{"corrupt_tenant_job_value", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.TenantJobs = []logentry.Mutation{logentry.TablePut{Key: termKey, Value: []byte("corrupt")}}
 			return c
-		}()},
+		}(), "invalid tenant_job record"},
 		{"malformed_job_data_key", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
-			c.JobData = []logentry.Mutation{logentry.TablePut{Key: badJobDataKey, Value: nil}}
+			c.JobData = []logentry.Mutation{
+				logentry.TablePut{Key: cursorKey, Value: cursorVal},
+				logentry.TablePut{Key: badJobDataKey, Value: nil},
+			}
 			return c
-		}()},
+		}(), "invalid job_data put key"},
 		{"active_job_put_with_stream_and_no_cursor", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.ActiveDMLJobs = []logentry.Mutation{logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusRunning{})}}
 			c.Events = []logentry.Mutation{logentry.StreamAppend{Stream: 7, Events: [][]byte{[]byte("x")}}}
 			return c
-		}()},
+		}(), "matching no job class"},
 		{"active_job_put_with_row_and_no_cursor", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.ActiveDMLJobs = []logentry.Mutation{logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusRunning{})}}
 			c.Puts[string(rowKey)] = rowVal
 			return c
-		}()},
+		}(), "matching no job class"},
 		{"non_global_job_key_0x06_fails_closed", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.Jobs = []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeDMLRec(jobfmt.DMLGlobal{LeaseEpoch: 1}, jobfmt.StatusRunning{})}}
 			return c
-		}()},
+		}(), "matching no job class"},
 		{"job_data_delete_with_row_fails_closed", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.JobData = []logentry.Mutation{logentry.TableDelete{Key: stmtKey}}
 			c.Puts[string(rowKey)] = rowVal
 			return c
-		}()},
+		}(), "matching no job class"},
 		{"unknown_table_row_range", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.Ranges = []logentry.TableDeleteRange{{Lower: unknownSpan.Start, Upper: unknownSpan.End}}
 			return c
-		}()},
+		}(), "unknown table 77"},
 		{"unknown_table_index_range", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.Ranges = []logentry.TableDeleteRange{{Lower: unknownIdxSpan.Start, Upper: unknownIdxSpan.End}}
 			return c
-		}()},
+		}(), "unknown table 77"},
 	}
 	for _, tc := range errCases {
 		t.Run("err_"+tc.name, func(t *testing.T) {
@@ -1143,7 +1147,10 @@ func TestDispatchDataShardCommitDisjointClasses(t *testing.T) {
 				Entry: logentry.Entry{LSN: 2}, Changes: tc.ch,
 			})
 			if err == nil {
-				t.Fatalf("expected error, got class %s", got)
+				t.Fatalf("expected error containing %q, got class %s", tc.wantErr, got)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 		})
 	}

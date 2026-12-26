@@ -218,6 +218,9 @@ jobs:
               ;;
           esac
           ./scripts/gate.sh
+      - name: Verify deterministic SDK specification bundle
+        if: ${{ needs.changes.outputs.docs_only != 'true' }}
+        run: go test -count=1 -v ./tools/sdkbundle -args -full-bundle
       # govulncheck reads the versions of the dependencies from go.mod: a
       # user of the module builds it with those versions.
       - name: Check the dependencies of the module for known vulnerabilities

@@ -10,6 +10,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -114,8 +115,8 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	}
 }
 
-// probeFS calls probe before each change of a name and each sync of a
-// directory of its Root.
+// probeFS calls probe before each new directory, each change of a name, and
+// each sync of a directory of its Root.
 type probeFS struct {
 	vfs.FS
 	probe func(op string)
@@ -129,6 +130,11 @@ func (p probeFS) OpenRoot(dir string) (vfs.Root, error) {
 type probeRoot struct {
 	vfs.Root
 	probe func(op string)
+}
+
+func (r probeRoot) MkdirAll(name string) error {
+	r.probe("mkdir " + path.Dir(name))
+	return r.Root.MkdirAll(name)
 }
 
 func (r probeRoot) Rename(oldname, newname string) error {
@@ -151,26 +157,50 @@ func (r probeRoot) SyncDir(name string) error {
 	return r.Root.SyncDir(name)
 }
 
-// Another goroutine that settles a directory between the change of a name and
-// its sync would take the change as durable.
-func TestFileStoreHoldsTheLockFromAChangeToTheEndOfItsSync(t *testing.T) {
-	base := vfs.NewMem()
-	if err := vfs.MkdirAll(base, "/backup"); err != nil {
+// openMemFileStore opens a file store on a new in-memory disk. wrap puts the
+// file system of a test around that disk.
+func openMemFileStore(t *testing.T, wrap func(vfs.FS) vfs.FS) *fileStore {
+	t.Helper()
+	disk := vfs.NewMem()
+	if err := vfs.MkdirAll(disk, "/backup"); err != nil {
 		t.Fatal(err)
 	}
-	var fs *fileStore
-	var unlocked, seen []string
-	fs, err := openFile(probeFS{FS: base, probe: func(op string) {
-		seen = append(seen, op)
-		if fs.names.mu.TryLock() {
-			fs.names.mu.Unlock()
-			unlocked = append(unlocked, op)
-		}
-	}}, "/backup")
+	fs, err := openFile(wrap(disk), "/backup")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = fs.Close() })
+	return fs
+}
+
+// lockTrace holds what a file store did, and what it did without the lock of
+// its names.
+type lockTrace struct {
+	seen, unlocked []string
+}
+
+func openTracedFileStore(t *testing.T) (*fileStore, *lockTrace) {
+	t.Helper()
+	trace := &lockTrace{}
+	var fs *fileStore
+	fs = openMemFileStore(t, func(disk vfs.FS) vfs.FS {
+		return probeFS{FS: disk, probe: func(op string) {
+			trace.seen = append(trace.seen, op)
+			if fs.names.mu.TryLock() {
+				fs.names.mu.Unlock()
+				trace.unlocked = append(trace.unlocked, op)
+			}
+		}}
+	})
+	// Opening the store does nothing that a test traces.
+	*trace = lockTrace{}
+	return fs, trace
+}
+
+// Another goroutine that settles a directory between the change of a name and
+// its sync would take the change as durable.
+func TestFileStoreHoldsTheLockFromAChangeToTheEndOfItsSync(t *testing.T) {
+	fs, trace := openTracedFileStore(t)
 	key, err := backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("blob")))
 	if err != nil {
 		t.Fatal(err)
@@ -188,20 +218,149 @@ func TestFileStoreHoldsTheLockFromAChangeToTheEndOfItsSync(t *testing.T) {
 		t.Fatalf("Delete = %v, want nil", err)
 	}
 	if want := []string{
-		"sync .",                                    // .tmp has its name.
-		"sync .", "sync shards", "sync shards/meta", // The new directories have their names.
+		"mkdir .", "sync .", // .tmp has its name.
+		"mkdir .", "sync .", "mkdir shards", "sync shards", "mkdir shards/meta", "sync shards/meta", // The new directories have their names.
 		"rename shards/meta/objects", "sync shards/meta/objects", // The object has its name.
 		"sync .tmp",
 		"sync shards/meta/objects",                  // The Get settles the directory.
-		"sync .", "sync shards", "sync shards/meta", // ensureDir settles the ancestor directories.
+		"sync .", "sync shards", "sync shards/meta", // PutExclusive settles the ancestor directories.
 		"link shards/meta/objects", "remove .tmp", // PutExclusive conflict runs under the lock.
 		"remove shards/meta/objects", "sync shards/meta/objects", // Delete runs and syncs under the lock.
-	}; !slices.Equal(seen, want) {
-		t.Fatalf("Put, Get, PutExclusive conflict, and Delete did %q, want %q", seen, want)
+	}; !slices.Equal(trace.seen, want) {
+		t.Fatalf("Put, Get, PutExclusive conflict, and Delete did %q, want %q", trace.seen, want)
 	}
 	// Nothing answers from the names of the unfinished uploads.
-	if want := []string{"sync .tmp", "remove .tmp"}; !slices.Equal(unlocked, want) {
-		t.Fatalf("the store did %q without its lock, want %q", unlocked, want)
+	if want := []string{"sync .tmp", "remove .tmp"}; !slices.Equal(trace.unlocked, want) {
+		t.Fatalf("the store did %q without its lock, want %q", trace.unlocked, want)
+	}
+}
+
+// Delete removes the directory of a base that it empties. A Put or a
+// PutExclusive that runs between those steps and its own change of a name
+// would lose that directory.
+func TestFileStoreHoldsTheLockOverTheDirectoryOfABase(t *testing.T) {
+	fs, trace := openTracedFileStore(t)
+	key := testBaseManifestKey(t)
+	if err := fs.Put(t.Context(), key, []byte("manifest")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.PutExclusive(t.Context(), key, []byte("manifest")); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("PutExclusive conflict = %v, want ErrAlreadyExists", err)
+	}
+	if err := fs.Delete(t.Context(), key); err != nil {
+		t.Fatalf("Delete = %v, want nil", err)
+	}
+	const base = "shards/meta/bases/00000000000000000001-0000000000"
+	if want := []string{
+		"mkdir .", "sync .", // .tmp has its name.
+		"mkdir .", "sync .", "mkdir shards", "sync shards", "mkdir shards/meta", "sync shards/meta",
+		"mkdir shards/meta/bases", "sync shards/meta/bases", // The directory of the base has its name.
+		"rename " + base, "sync " + base, // The manifest has its name.
+		"sync .tmp",
+		"sync .", "sync shards", "sync shards/meta", "sync shards/meta/bases", "sync " + base, // PutExclusive settles the ancestor directories.
+		"link " + base, "remove .tmp", // PutExclusive conflict runs under the lock.
+		"remove " + base, "sync " + base, // Delete removes the manifest.
+		"remove shards/meta/bases", "sync shards/meta/bases", // Delete removes the empty directory.
+	}; !slices.Equal(trace.seen, want) {
+		t.Fatalf("Put, PutExclusive conflict, and Delete did %q, want %q", trace.seen, want)
+	}
+	if want := []string{"sync .tmp", "remove .tmp"}; !slices.Equal(trace.unlocked, want) {
+		t.Fatalf("the store did %q without its lock, want %q", trace.unlocked, want)
+	}
+}
+
+func testBaseManifestKey(t *testing.T) backupfmt.ObjectKey {
+	t.Helper()
+	key, err := backupfmt.BaseManifestKey("meta", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// The directory of a name is made under the same lock as the name, so a caller
+// of publish or link does not make it.
+func TestDurableNamesMakeTheParentDirectory(t *testing.T) {
+	changes := map[string]func(n *durableNames, oldname, newname string) error{
+		"publish": (*durableNames).publish,
+		"link":    (*durableNames).link,
+	}
+	for _, name := range slices.Sorted(maps.Keys(changes)) {
+		t.Run(name, func(t *testing.T) {
+			fs := openMemFileStore(t, func(disk vfs.FS) vfs.FS { return disk })
+			key := testBaseManifestKey(t)
+			tmp := path.Join(tmpDirName, "source")
+			if err := fs.writeSyncedFile(OpPut, key, tmp, []byte("manifest")); err != nil {
+				t.Fatal(err)
+			}
+			if err := changes[name](fs.names, tmp, key.String()); err != nil {
+				t.Fatalf("%s into an absent directory = %v, want nil", name, err)
+			}
+			got, err := fs.Get(t.Context(), key)
+			if err != nil || string(got) != "manifest" {
+				t.Fatalf("Get = %q, %v; want manifest", got, err)
+			}
+		})
+	}
+}
+
+// listFailFS returns the error of fail from each List of its Root that fail
+// gives an error for.
+type listFailFS struct {
+	vfs.FS
+	fail func(name string) error
+}
+
+func (f listFailFS) OpenRoot(dir string) (vfs.Root, error) {
+	r, err := f.FS.OpenRoot(dir)
+	return listFailRoot{Root: r, fail: f.fail}, err
+}
+
+type listFailRoot struct {
+	vfs.Root
+	fail func(name string) error
+}
+
+func (r listFailRoot) List(name string) ([]string, error) {
+	if err := r.fail(name); err != nil {
+		return nil, err
+	}
+	return r.Root.List(name)
+}
+
+func TestFileStoreDeleteFailsWhenItCannotListTheDirectoryOfABase(t *testing.T) {
+	key := testBaseManifestKey(t)
+	baseDir := path.Dir(key.String())
+	failList, hit := false, false
+	fs := openMemFileStore(t, func(disk vfs.FS) vfs.FS {
+		return listFailFS{FS: disk, fail: func(name string) error {
+			if failList && name == baseDir {
+				hit = true
+				return syscall.EIO
+			}
+			return nil
+		}}
+	})
+	if err := fs.Put(t.Context(), key, []byte("manifest")); err != nil {
+		t.Fatal(err)
+	}
+	failList = true
+	err := fs.Delete(t.Context(), key)
+	failList = false
+	if !hit {
+		t.Fatalf("list fault on %q did not fire", baseDir)
+	}
+	if _, ok := errors.AsType[*StoreError](err); !ok ||
+		errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("Delete with list failure = %v, want *StoreError for I/O failure", err)
+	}
+	if err := fs.Delete(t.Context(), key); err != nil {
+		t.Fatalf("retry Delete = %v, want nil", err)
+	}
+	dirs, err := fs.root.List(path.Dir(baseDir))
+	if err != nil || len(dirs) != 0 {
+		t.Fatalf("bases/ after retry Delete = %q, %v; want empty", dirs, err)
 	}
 }
 

@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func openFileStore(t *testing.T, fsys vfs.FS) objstore.Store {
@@ -1037,17 +1036,24 @@ func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
 				if err := st.Put(t.Context(), m1, []byte("m1")); err != nil {
 					t.Fatal(err)
 				}
+				// A running store has settled bases/ before a Delete.
+				if _, err := st.List(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
 				failBasesSync = true
-				err := st.Delete(t.Context(), m1)
+				for _, attempt := range []string{"Delete", "second Delete"} {
+					hit = false
+					err := st.Delete(t.Context(), m1)
+					if !hit {
+						t.Fatalf("%s: sync fault on %q did not fire, err = %v", attempt, basesDir, err)
+					}
+					if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
+						errors.Is(err, objstore.ErrNotFound) ||
+						errors.Is(err, objstore.ErrAlreadyExists) {
+						t.Fatalf("%s with bases sync failure = %v, want *StoreError for I/O failure", attempt, err)
+					}
+				}
 				failBasesSync = false
-				if !hit {
-					t.Fatalf("sync fault on %q did not fire", basesDir)
-				}
-				if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
-					errors.Is(err, objstore.ErrNotFound) ||
-					errors.Is(err, objstore.ErrAlreadyExists) {
-					t.Fatalf("Delete with bases sync failure = %v, want *StoreError for I/O failure", err)
-				}
 				switch mode {
 				case "retry_delete_same_store":
 					if err := st.Delete(t.Context(), m1); err != nil {
@@ -1089,38 +1095,6 @@ func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
 					}
 				}
 			})
-		}
-	})
-
-	t.Run("concurrent_put_and_delete_same_base_dir", func(t *testing.T) {
-		disk := vfs.NewMem()
-		if err := disk.Mkdir("/backup"); err != nil {
-			t.Fatal(err)
-		}
-		st := openFileStore(t, disk)
-		const iters = 100
-		workers := testworkers.Start(2, func(id int) error {
-			for range iters {
-				if id == 0 {
-					if err := st.Put(t.Context(), m1, []byte("payload")); err != nil {
-						return err
-					}
-				} else {
-					if err := st.Delete(t.Context(), m1); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		})
-		if err := workers.Wait(); err != nil {
-			t.Fatalf("concurrent Put/Delete failed: %v", err)
-		}
-		if err := st.Delete(t.Context(), m1); err != nil {
-			t.Fatalf("final Delete: %v", err)
-		}
-		if got := listBaseDirs(t, disk); len(got) != 0 {
-			t.Fatalf("bases/ subdirs after final Delete = %q, want empty", got)
 		}
 	})
 }

@@ -560,6 +560,39 @@ func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobE
 	return jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateRunning}, true, nil
 }
 
+type stoppedCrossJob struct {
+	jobID         ids.JobID
+	processed     uint64
+	stopSeq       uint64
+	pausedByBatch bool
+}
+
+func lookupStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID) (stoppedCrossJob, bool) {
+	for _, e := range list {
+		if e.jobID == jobID {
+			return e, true
+		}
+	}
+	return stoppedCrossJob{}, false
+}
+
+func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, folded crossTenantFoldResult) []stoppedCrossJob {
+	for i := range list {
+		if list[i].jobID == jobID {
+			list[i].processed = folded.processed
+			list[i].stopSeq = folded.stopSeq
+			list[i].pausedByBatch = folded.pausedByBatch
+			return list
+		}
+	}
+	return append(list, stoppedCrossJob{
+		jobID:         jobID,
+		processed:     folded.processed,
+		stopSeq:       folded.stopSeq,
+		pausedByBatch: folded.pausedByBatch,
+	})
+}
+
 // prepareBatchCommitEvents collects job state-change events for the final
 // transaction of a batch and writes the resume of any unkilled cross-tenant DML
 // job paused by this batch directly into tx so the resume commits atomically

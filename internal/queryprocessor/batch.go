@@ -327,39 +327,6 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 	return results, meta, nil
 }
 
-type stoppedCrossJob struct {
-	jobID         ids.JobID
-	processed     uint64
-	stopSeq       uint64
-	pausedByBatch bool
-}
-
-func lookupStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID) (stoppedCrossJob, bool) {
-	for _, e := range list {
-		if e.jobID == jobID {
-			return e, true
-		}
-	}
-	return stoppedCrossJob{}, false
-}
-
-func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, folded crossTenantFoldResult) []stoppedCrossJob {
-	for i := range list {
-		if list[i].jobID == jobID {
-			list[i].processed = folded.processed
-			list[i].stopSeq = folded.stopSeq
-			list[i].pausedByBatch = folded.pausedByBatch
-			return list
-		}
-	}
-	return append(list, stoppedCrossJob{
-		jobID:         jobID,
-		processed:     folded.processed,
-		stopSeq:       folded.stopSeq,
-		pausedByBatch: folded.pausedByBatch,
-	})
-}
-
 // batchRun is a batch that ExecuteTx runs: the account of its request, its
 // steps, the steps parsed, and the check of its results before the commit,
 // or nil. The transaction of a run knows each statement by its index, so

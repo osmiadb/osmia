@@ -107,23 +107,30 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	return l, nil
 }
 
-// withoutStraddles replaces each BetweenStraddle interactive transaction (and
-// each planned catalog-sync barrier wrapping a DDL op with BetweenPlain) with
-// its unwrapped inner operations recursively, keeping every ALTER, planned
-// TX_CONFLICT expectation, and all concurrent non-straddle batch and
-// interactive transaction operations intact.
+// withoutStraddles replaces each interactive Transaction that stays open while
+// other requests commit with those requests, recursively: each
+// BetweenStraddle and BetweenForced Transaction, and each planned BetweenPlain
+// barrier around a DDL op. It also drops the replay that AddKeys pairs with a
+// removed Transaction by its idempotency key, as the replay would otherwise run
+// alone as a planned Transaction. All other requests keep their order,
+// including each inner ALTER and its planned TX_CONFLICT expectation.
 func withoutStraddles(plan workload.TxLoad) workload.TxLoad {
+	removed := map[string]bool{}
 	var unwrap func(ops []workload.TxOp) []workload.TxOp
 	unwrap = func(ops []workload.TxOp) []workload.TxOp {
 		var out []workload.TxOp
 		for _, op := range ops {
 			if tx, ok := op.Transaction(); ok {
+				key, keyed := tx.Idempotency.Get()
+				if keyed && removed[key.Key] {
+					continue
+				}
 				if cont, ok := tx.Continuation.Get(); ok {
 					if btw, ok := cont.Between.Get(); ok {
 						unwrapPlain := op.Planned && op.FailsWith == ""
 						if inner := btw.Match(workload.TxBetweenCases[[]workload.TxOp]{
 							FenceRace: func(workload.BetweenFenceRace) []workload.TxOp { return nil },
-							Forced:    func(workload.BetweenForced) []workload.TxOp { return nil },
+							Forced:    func(b workload.BetweenForced) []workload.TxOp { return append([]workload.TxOp{b.First}, b.More...) },
 							Straddle:  func(b workload.BetweenStraddle) []workload.TxOp { return append([]workload.TxOp{b.First}, b.More...) },
 							Plain: func(b workload.BetweenPlain) []workload.TxOp {
 								if !unwrapPlain {
@@ -132,6 +139,9 @@ func withoutStraddles(plan workload.TxLoad) workload.TxLoad {
 								return append([]workload.TxOp{b.First}, b.More...)
 							},
 						}); len(inner) > 0 {
+							if keyed {
+								removed[key.Key] = true
+							}
 							out = append(out, unwrap(inner)...)
 							continue
 						}

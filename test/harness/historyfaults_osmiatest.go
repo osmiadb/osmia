@@ -147,23 +147,24 @@ func historyDropFaultRun(ctx context.Context, root string, s Seed, defects []str
 		}
 		<-clock.NewElapsedTimer(historyDropWindow + 50*time.Millisecond).C()
 		targetAgeEmptied := beforeAgeEmptied + 2
-		for range 20 {
-			got, gerr := sceneCountOf(e.ctl, testport.CommitHistoryAgeEmptied)
-			if gerr != nil {
-				return nil, gerr
+		// The trim task schedules its next pass after it counts the scene, so
+		// an advance can come before the schedule and fire nothing. Advance
+		// again on each poll until the passes ran.
+		for try := 0; ; try++ {
+			got, err := sceneCountOf(e.ctl, testport.CommitHistoryAgeEmptied)
+			if err != nil {
+				return nil, err
 			}
 			if got >= targetAgeEmptied {
 				break
 			}
-			if _, aerr := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (historyDropWindow / 2).String()}); aerr != nil {
-				return nil, aerr
+			if try == watchPollTries {
+				return nil, fmt.Errorf("scene %q reached %d, want at least %d", testport.CommitHistoryAgeEmptied, got, targetAgeEmptied)
 			}
-			_ = waitSceneAtLeast(e.ctl, testport.CommitHistoryAgeEmptied, got+1)
-		}
-		if got, gerr := sceneCountOf(e.ctl, testport.CommitHistoryAgeEmptied); gerr != nil {
-			return nil, gerr
-		} else if got < targetAgeEmptied {
-			return nil, fmt.Errorf("scene %q reached %d, want at least %d", testport.CommitHistoryAgeEmptied, got, targetAgeEmptied)
+			if _, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (historyDropWindow / 2).String()}); err != nil {
+				return nil, err
+			}
+			<-clock.NewTimer(clock.Real{}, watchPollInterval).C()
 		}
 
 		// 6. Release the hold and record the first frame without judging it or

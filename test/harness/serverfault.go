@@ -83,9 +83,9 @@ type serverRun struct {
 	// process.
 	historyWindow  time.Duration
 	historyPoolCap int64
-	// noStraddles unwraps BetweenStraddle interactive transactions from the
-	// load workers into their inner requests so short history-drop runs do not
-	// trip OP-1 straddle checks that assume the default retention window.
+	// noStraddles removes the interactive Transactions of the load that stay
+	// open across other requests (withoutStraddles), so a short history
+	// retention does not abort Transactions that the checks expect to commit.
 	noStraddles bool
 	// waits makes the load wait for the max_age of a Stream, when the seed
 	// gives it such requests (txLoad.withAged).

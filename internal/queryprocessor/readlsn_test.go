@@ -203,7 +203,7 @@ func TestTheReadsAfterAConflictConfirmTheLeadership(t *testing.T) {
 	b := &batchRun{req: newRequest(t.Context(), tenant.Key{}), seen: seen, auth: DataBatch(internalcap.MintLoopbackDataTx())}
 	_, err := l.runAloneBatch(t.Context(), b)
 	wantReason(t, "a run alone", err, reasons.LeaderUnavailable)
-	wantReason(t, "the failure of a long batch", l.failLong(t.Context(), b, shortBatch), reasons.LeaderUnavailable)
+	wantReason(t, "the failure of a long batch", l.failLong(t.Context(), b, shortBatch, shortBatch), reasons.LeaderUnavailable)
 	wantReason(t, "the failure of a batch that conflicted in its runs alone", l.failAloneConflict(t.Context(), b), reasons.LeaderUnavailable)
 	wantReason(t, "the recheck of an interactive transaction that conflicted", l.conflicted(t.Context(), nil, conflictError{last: seen}, nil), reasons.LeaderUnavailable)
 	_, err = l.buildAgain(t.Context(), tx, commitrequest.Request{}, seen)

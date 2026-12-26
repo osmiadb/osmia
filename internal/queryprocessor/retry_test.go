@@ -1,6 +1,9 @@
 package queryprocessor
 
 import (
+	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,12 +13,18 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -305,4 +314,213 @@ func TestARunAfterAConflictWaitsForTheEntryThatItConflictedWith(t *testing.T) {
 			t.Errorf("the metrics count the conflicts %v, want 1 of %s", metrics.conflicts, kindBatch)
 		}
 	})
+}
+
+type countingAloneAdj struct {
+	*testAdjudicator
+	aloneCalls atomic.Int64
+}
+
+func (a *countingAloneAdj) Alone(ctx context.Context) (Alone, error) {
+	a.aloneCalls.Add(1)
+	return a.testAdjudicator.Alone(ctx)
+}
+
+type seatEnablingAuth struct {
+	BatchAuth
+	adj     *countingAloneAdj
+	pool    *seats.Pool
+	attempt atomic.Int64
+	lastTx  *account.Transaction
+}
+
+func (a *seatEnablingAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
+	if !a.adj.alone.Load() {
+		a.attempt.Add(1)
+		a.lastTx = tx.Account()
+		a.lastTx.EnableSeats(a.pool, seats.NewStatement())
+		if a.attempt.Load() == concurrentRuns {
+			if err := a.lastTx.PassRows(int(seats.HeavyAfter), 0); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return a.BatchAuth.stmtAuthFor(ctx, az, tx, kind)
+}
+
+func (a *seatEnablingAuth) releaseLast() {
+	if a.lastTx != nil {
+		a.lastTx.ReleaseTurn()
+		a.lastTx = nil
+	}
+}
+
+func TestShortBatchDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		took      time.Duration
+		seatWait  time.Duration
+		limit     time.Duration
+		wantExec  time.Duration
+		wantShort bool
+	}{
+		{"seat_wait_keeps_short", 202 * time.Millisecond, 200 * time.Millisecond, shortBatch, 2 * time.Millisecond, true},
+		{"slow_without_wait_is_long", 200 * time.Millisecond, 0, shortBatch, 200 * time.Millisecond, false},
+		{"exact_limit_is_long", shortBatch, 0, shortBatch, shortBatch, false},
+		{"exact_limit_after_wait_is_long", 210 * time.Millisecond, 200 * time.Millisecond, shortBatch, shortBatch, false},
+		{"wait_over_took_clamps_short", 5 * time.Millisecond, 20 * time.Millisecond, shortBatch, 0, true},
+		{"wait_over_took_zero_limit_long", 5 * time.Millisecond, 20 * time.Millisecond, 0, 0, false},
+		{"zero_limit_zero_durations_long", 0, 0, 0, 0, false},
+		{"zero_limit_after_wait_long", 202 * time.Millisecond, 200 * time.Millisecond, 0, 2 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotExec, gotShort := shortBatchDecision(tc.took, tc.seatWait, tc.limit)
+			if gotExec != tc.wantExec || gotShort != tc.wantShort {
+				t.Errorf("shortBatchDecision(%v, %v, %v) = (%v, %t), want (%v, %t)", tc.took, tc.seatWait, tc.limit, gotExec, gotShort, tc.wantExec, tc.wantShort)
+			}
+		})
+	}
+}
+
+func TestLongBatchOutsideSeatWaitNeverCallsAlone(t *testing.T) {
+	clk := &fixedClock{t0}
+	metrics := newRecordedMetrics()
+	l := startW(t, clk, metrics)
+	adj := &countingAloneAdj{testAdjudicator: l.adj.(*testAdjudicator)}
+	l.adj = adj
+	runs := 0
+	fit := func([]exec.Result) error {
+		runs++
+		batch(t, l, addTen)
+		clk.now = clk.now.Add(200 * time.Millisecond)
+		return nil
+	}
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{addOne}, fit, nil)
+	wantReason(t, "long batch outside seat wait", err, reasons.TxConflict)
+	if runs != concurrentRuns {
+		t.Errorf("runs = %d, want %d", runs, concurrentRuns)
+	}
+	if got := adj.aloneCalls.Load(); got != 0 {
+		t.Errorf("Adjudicator.Alone called %d times, want 0", got)
+	}
+	if !strings.Contains(err.Error(), "200ms") {
+		t.Errorf("error %q does not report execution time 200ms", err.Error())
+	}
+	if got := nOfW(t, l); !types.Equal(got, i64(10*concurrentRuns)) {
+		t.Errorf("n = %v, want %d", got, 10*concurrentRuns)
+	}
+}
+
+func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		execDelay time.Duration
+		long      bool
+		wantMsg   string
+		banMsg    string
+	}{
+		{"short_after_seat_wait", 2 * time.Millisecond, false, "", ""},
+		{"boundary_after_seat_wait", shortBatch, true, "took 10ms,", "210ms"},
+		{"long_after_seat_wait", 15 * time.Millisecond, true, "took 15ms,", "215ms"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				ex := backgroundtest.New(t, clk)
+				log := mem.New()
+				m, err := openStateMachine(vfs.NewMem(), "state", clk, ex)
+				if err != nil {
+					t.Fatal(err)
+				}
+				run := journaltest.Start(t.Context(), log, journaltest.WithoutSnapshots(m))
+				defer func() {
+					if err := log.Close(); err != nil {
+						t.Errorf("close the log layer: %v", err)
+					}
+					if err := run.Wait(t.Context()); err == nil {
+						t.Error("the run of the log layer ended with no error after the close")
+					}
+					if err := m.Close(); err != nil {
+						t.Errorf("close the state machine: %v", err)
+					}
+				}()
+				metrics := newRecordedMetrics()
+				l, err := startOn(t.Context(), log, m.Views(), clk, metrics)
+				if err != nil {
+					t.Fatal(err)
+				}
+				adj := &countingAloneAdj{testAdjudicator: l.adj.(*testAdjudicator)}
+				l.adj = adj
+				batch(t, l, createW)
+				batch(t, l, insertW)
+
+				pool := seats.NewPool(clk, 1)
+				holder := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+				holder.EnableSeats(pool, seats.NewStatement())
+				if err := holder.PassRows(int(seats.HeavyAfter), 0); err != nil {
+					t.Fatal(err)
+				}
+				defer holder.ReleaseTurn()
+
+				auth := &seatEnablingAuth{
+					BatchAuth: DataBatch(internalcap.MintLoopbackDataTx()),
+					adj:       adj,
+					pool:      pool,
+				}
+				fit := func([]exec.Result) error {
+					if !adj.alone.Load() {
+						auth.releaseLast()
+						batch(t, l, addTen)
+						if auth.attempt.Load() == concurrentRuns {
+							if _, err := clk.Advance(tc.execDelay); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{addOne}, Fit: fit, Auth: auth})
+					done <- err
+				}()
+				for {
+					synctest.Wait()
+					if pool.Snapshot().Waiting == 1 {
+						break
+					}
+					if len(done) != 0 {
+						t.Fatalf("batch ended before waiting for a seat: %v", <-done)
+					}
+				}
+				if _, err := clk.Advance(200 * time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+				holder.ReleaseTurn()
+				err = <-done
+				if tc.long {
+					wantReason(t, tc.name, err, reasons.TxConflict)
+					if got := adj.aloneCalls.Load(); got != 0 {
+						t.Errorf("Adjudicator.Alone called %d times, want 0", got)
+					}
+					if !strings.Contains(err.Error(), tc.wantMsg) || strings.Contains(err.Error(), tc.banMsg) {
+						t.Errorf("error %q want substring %q and not %q", err.Error(), tc.wantMsg, tc.banMsg)
+					}
+					if got := nOfW(t, l); !types.Equal(got, i64(10*concurrentRuns)) {
+						t.Errorf("n = %v, want %d", got, 10*concurrentRuns)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("short batch after seat wait failed: %v", err)
+				}
+				if got := adj.aloneCalls.Load(); got != 1 {
+					t.Errorf("Adjudicator.Alone called %d times, want 1", got)
+				}
+				if got := nOfW(t, l); !types.Equal(got, i64(10*concurrentRuns+1)) {
+					t.Errorf("n = %v, want %d", got, 10*concurrentRuns+1)
+				}
+			})
+		})
+	}
 }

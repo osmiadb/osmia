@@ -1,6 +1,4205 @@
 {
   "schema_version": 1,
   "suite_id": "query_paging_watch",
-  "description": "Query streaming, pagination, Watch, and WatchQuery contract scenarios.",
-  "scenarios": []
+  "description": "Query single-page and interactive pagination, 64 MiB scan-cutoff short and zero-row pages, automatic page iteration, per-page retry boundaries, single-shot Watch, live WatchQuery debounce loop, Watch reconnect preserving watermark, and immediate non-retry Watch errors.",
+  "scenarios": [
+    {
+      "id": "query_single_page_real",
+      "description": "Real osmia --in-memory serves a single paginated Query RPC returning the requested page of rows and a non-empty snapshot watermark.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA IF NOT EXISTS sc_qpw_p1"
+            },
+            {
+              "sql": "CREATE TABLE sc_qpw_p1.items (id INT64, v STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_qpw_p1.items (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "query_page_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM sc_qpw_p1.items ORDER BY id ASC",
+                "page_size": 2
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "a"
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "string_value": "b"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM sc_qpw_p1.items ORDER BY id ASC",
+              "page_size": 2
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "a"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "string_value": "b"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "query_single_page_surrogate",
+      "description": "Single-page QueryPage performs one Query RPC and exposes rows, next_page_token, prev_page_token, and watermark without auto-fetching the next page.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_page_2",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "page_size": 2,
+                    "page_token": "tok-p1"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "3"
+                            },
+                            {
+                              "string_value": "c"
+                            }
+                          ]
+                        },
+                        {
+                          "values": [
+                            {
+                              "int64_value": "4"
+                            },
+                            {
+                              "string_value": "d"
+                            }
+                          ]
+                        }
+                      ],
+                      "next_page_token": "tok-p3",
+                      "prev_page_token": "tok-p1-prev",
+                      "watermark": "wm-q-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "query_page_2",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2,
+                "page_token": "tok-p1"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "3"
+                        },
+                        {
+                          "string_value": "c"
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "4"
+                        },
+                        {
+                          "string_value": "d"
+                        }
+                      ]
+                    }
+                  ],
+                  "next_page_token": "tok-p3",
+                  "prev_page_token": "tok-p1-prev",
+                  "watermark": "wm-q-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm2"
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_second_query",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+              "page_size": 2,
+              "page_token": "tok-p1"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "3"
+                },
+                {
+                  "string_value": "c"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "4"
+                },
+                {
+                  "string_value": "d"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "interactive_tx_execute_page_real",
+      "description": "Real osmia --in-memory interactive read-only Transaction executes one paginated step returning rows with empty prev_page_token on page 1.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA IF NOT EXISTS sc_qpw_itx"
+            },
+            {
+              "sql": "CREATE TABLE sc_qpw_itx.items (id INT64, v STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_qpw_itx.items (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_ro",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "read_only": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_page_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "SELECT id, v FROM sc_qpw_itx.items ORDER BY id ASC",
+                "page_size": 2
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_page_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "matched_count": "2",
+                    "rows": {
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "a"
+                            }
+                          ]
+                        },
+                        {
+                          "values": [
+                            {
+                              "int64_value": "2"
+                            },
+                            {
+                              "string_value": "b"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "default_fields": [
+                "transaction.step.prev_page_token"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              },
+              "capture_watermark_slot": "wm_tx"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "read_only": true,
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM sc_qpw_itx.items ORDER BY id ASC",
+              "page_size": 2
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "a"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "string_value": "b"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "interactive_tx_execute_page_surrogate",
+      "description": "Interactive tx.Execute returns rows, next_page_token, and prev_page_token for a single page inside a read-only Transaction stream.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "tx_page",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "must_be_empty": true
+                      },
+                      "transaction": {
+                        "begin": {
+                          "read_only": true
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                          "page_size": 2,
+                          "page_token": "tok-p1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "matched_count": "2",
+                          "rows": {
+                            "columns": [
+                              {
+                                "name": "id",
+                                "type": "INT64"
+                              },
+                              {
+                                "name": "v",
+                                "type": "STRING"
+                              }
+                            ],
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "3"
+                                  },
+                                  {
+                                    "string_value": "c"
+                                  }
+                                ]
+                              },
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "4"
+                                  },
+                                  {
+                                    "string_value": "d"
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          "next_page_token": "tok-p3",
+                          "prev_page_token": "tok-p1-prev"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-tx-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_ro",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "read_only": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_page_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2,
+                "page_token": "tok-p1"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_page_2",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "matched_count": "2",
+                    "rows": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "3"
+                            },
+                            {
+                              "string_value": "c"
+                            }
+                          ]
+                        },
+                        {
+                          "values": [
+                            {
+                              "int64_value": "4"
+                            },
+                            {
+                              "string_value": "d"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "next_page_token": "tok-p3",
+                    "prev_page_token": "tok-p1-prev"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-tx-1"
+                  }
+                }
+              },
+              "capture_watermark_slot": "wm_tx"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "read_only": true,
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+              "page_size": 2,
+              "page_token": "tok-p1"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "3"
+                },
+                {
+                  "string_value": "c"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "4"
+                },
+                {
+                  "string_value": "d"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "query_page_short_cutoff_returned_as_is",
+      "description": "A 64 MiB scan-cutoff short page (0 < len(rows) < page_size with non-empty next_page_token) is returned as-is by QueryPage without issuing a follow-up Query.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "short_cutoff_page",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                    "page_size": 10
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "keep"
+                            }
+                          ]
+                        }
+                      ],
+                      "next_page_token": "tok-after-short-cutoff",
+                      "watermark": "wm-short-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "fetch_short_page",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                "page_size": 10
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "keep"
+                        }
+                      ]
+                    }
+                  ],
+                  "next_page_token": "tok-after-short-cutoff",
+                  "watermark": "wm-short-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_follow_up_query",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+              "page_size": 10
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "keep"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "query_page_zero_row_cutoff_returned_as_is",
+      "description": "A 64 MiB scan-cutoff 0-row page (len(rows) == 0 with non-empty next_page_token) is returned as-is by QueryPage without issuing a follow-up Query.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "zero_row_cutoff_page",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                    "page_size": 10
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "next_page_token": "tok-after-zero-cutoff",
+                      "watermark": "wm-zero-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "fetch_zero_row_page",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                "page_size": 10
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "next_page_token": "tok-after-zero-cutoff",
+                  "watermark": "wm-zero-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_follow_up_query",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+              "page_size": 10
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {}
+      }
+    },
+    {
+      "id": "query_all_short_and_zero_row_cutoff_auto_iterates",
+      "description": "QueryAll does not stop on a short page or a 0-row scan-cutoff page with non-empty next_page_token, and stops immediately once next_page_token is empty.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "page_1_short_cutoff",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                    "page_size": 10
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "a"
+                            }
+                          ]
+                        }
+                      ],
+                      "next_page_token": "tok-p2",
+                      "watermark": "wm-iter-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "page_2_zero_row_cutoff",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                    "page_size": 10,
+                    "page_token": "tok-p2"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "next_page_token": "tok-p3",
+                      "prev_page_token": "tok-p1-prev",
+                      "watermark": "wm-iter-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "page_3_final",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                    "page_size": 10,
+                    "page_token": "tok-p3"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "2"
+                            },
+                            {
+                              "string_value": "b"
+                            }
+                          ]
+                        }
+                      ],
+                      "prev_page_token": "tok-p2-prev",
+                      "watermark": "wm-iter-3"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "iter_page_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                "page_size": 10
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "a"
+                        }
+                      ]
+                    }
+                  ],
+                  "next_page_token": "tok-p2",
+                  "watermark": "wm-iter-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "iter_page_2_zero_rows",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                "page_size": 10,
+                "page_token": "tok-p2"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "next_page_token": "tok-p3",
+                  "prev_page_token": "tok-p1-prev",
+                  "watermark": "wm-iter-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "iter_page_3_final",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+                "page_size": 10,
+                "page_token": "tok-p3"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "string_value": "b"
+                        }
+                      ]
+                    }
+                  ],
+                  "prev_page_token": "tok-p2-prev",
+                  "watermark": "wm-iter-3"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_page_4",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryAll",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
+              "page_size": 10
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "a"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "string_value": "b"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "query_all_per_page_retry_before_first_row",
+      "description": "QueryAll retries an individual page's Query RPC when LEADER_UNAVAILABLE arrives before that page emits any row, keeping the page_token.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "page_1_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "page_size": 2
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "a"
+                            }
+                          ]
+                        }
+                      ],
+                      "next_page_token": "tok-p2",
+                      "watermark": "wm-r-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "page_2_attempt_1_leader_unavailable",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "page_size": 2,
+                    "page_token": "tok-p2"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "UNAVAILABLE",
+                    "reason": "LEADER_UNAVAILABLE",
+                    "message": "leader unavailable"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "page_2_attempt_2_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "page_size": 2,
+                    "page_token": "tok-p2"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "2"
+                            },
+                            {
+                              "string_value": "b"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-r-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "page_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "a"
+                        }
+                      ]
+                    }
+                  ],
+                  "next_page_token": "tok-p2",
+                  "watermark": "wm-r-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "page_2_attempt_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2,
+                "page_token": "tok-p2"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "UNAVAILABLE",
+                "reason": "LEADER_UNAVAILABLE"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "page_2_attempt_2",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2,
+                "page_token": "tok-p2"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "string_value": "b"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-r-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryAll",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+              "page_size": 2
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "a"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "string_value": "b"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "LEADER_UNAVAILABLE",
+          "condition": "RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "query_all_per_page_no_retry_after_first_row",
+      "description": "QueryAll does not retry a page's Query RPC when LEADER_UNAVAILABLE arrives after that page has already emitted a row.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "page_1_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "page_size": 2
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "a"
+                            }
+                          ]
+                        }
+                      ],
+                      "next_page_token": "tok-p2",
+                      "watermark": "wm-nr-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "page_2_mid_stream_error",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "page_size": 2,
+                    "page_token": "tok-p2"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "2"
+                            },
+                            {
+                              "string_value": "b"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "UNAVAILABLE",
+                    "reason": "LEADER_UNAVAILABLE",
+                    "message": "leader unavailable mid-page"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "page_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "a"
+                        }
+                      ]
+                    }
+                  ],
+                  "next_page_token": "tok-p2",
+                  "watermark": "wm-nr-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "page_2_mid_stream_error",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "page_size": 2,
+                "page_token": "tok-p2"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "string_value": "b"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "UNAVAILABLE",
+                "reason": "LEADER_UNAVAILABLE"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry_after_row",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryAll",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+              "page_size": 2
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "UNAVAILABLE",
+            "reason": "LEADER_UNAVAILABLE"
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "LEADER_UNAVAILABLE",
+          "condition": "RETRY_CONDITION_QUERY_AFTER_FIRST_ROW",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_single_shot_min_watermark_real",
+      "description": "Real osmia --in-memory Watch returns WATCH_STATE_CHANGED with a watermark accepted as min_watermark by subsequent Query, read-only ExecuteTx, and read-only Transaction.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA IF NOT EXISTS sc_qpw_w1"
+            },
+            {
+              "sql": "CREATE TABLE sc_qpw_w1.items (id INT64, v STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_qpw_w1.items (id, v) VALUES (1, 'v0')"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "write_v1_capture_wm0",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "w1_k1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "UPDATE sc_qpw_w1.items SET v = 'v1' WHERE id = 1"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm0"
+            }
+          }
+        },
+        {
+          "step_id": "write_v2",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "w1_k2",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "UPDATE sc_qpw_w1.items SET v = 'v2' WHERE id = 1"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "watch_changed_after_wm0",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC",
+                "after_watermark": "$slot:wm0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "query_with_min_wm1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC",
+                "min_watermark": "$slot:wm1"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "v2"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "execute_tx_ro_with_min_wm1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "read_only": true,
+                "min_watermark": "$slot:wm1",
+                "steps": [
+                  {
+                    "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "rows": {
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              },
+                              {
+                                "string_value": "v2"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "open_tx_ro_min_wm1",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_ro_min_wm1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "read_only": true,
+                "min_watermark": "$slot:wm1"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_select",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_select",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "rows": {
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "v2"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_tx_ro",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_ro",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "outcome": {}
+      }
+    },
+    {
+      "id": "watch_single_shot_min_watermark_surrogate",
+      "description": "Single-shot Watch returns WATCH_STATE_CHANGED watermark wm-1, which is forwarded verbatim as min_watermark to Query, ExecuteTx, and Transaction.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_changed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-0"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "query_min_wm1",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "min_watermark": "wm-1"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "v2"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "exec_tx_min_wm1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "read_only": true,
+                  "execute_tx": {
+                    "read_only": true,
+                    "min_watermark": "wm-1",
+                    "steps": [
+                      {
+                        "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {
+                          "rows": {
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "1"
+                                  },
+                                  {
+                                    "string_value": "v2"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "watermark": "wm-1"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "tx_min_wm1",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "must_be_empty": true
+                      },
+                      "transaction": {
+                        "begin": {
+                          "read_only": true,
+                          "min_watermark": "wm-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "rows": {
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "1"
+                                  },
+                                  {
+                                    "string_value": "v2"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_changed",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-0"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "query_min_w1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "min_watermark": "$slot:w1"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "v2"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "execute_tx_min_w1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "read_only": true,
+                "min_watermark": "$slot:w1",
+                "steps": [
+                  {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "rows": {
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              },
+                              {
+                                "string_value": "v2"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ],
+                  "watermark": "wm-1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_min_w1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "read_only": true,
+                "min_watermark": "$slot:w1"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_select",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_select",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "rows": {
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "v2"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "outcome": {}
+      }
+    },
+    {
+      "id": "watch_query_live_debounce_loop_surrogate",
+      "description": "WatchQuery reads initial Query watermark W0, waits on Watch(after_watermark=W0) until WATCH_STATE_CHANGED(W1), waits the debounce interval, re-reads with Query(min_watermark=W1) returning W2, and watches again with Watch(after_watermark=W2).",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_w0",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "v0"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-0"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_after_w0_emits_w1",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-0"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "reread_query_min_w1_emits_w2",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "min_watermark": "wm-1"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "v",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "v1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_after_w2_killed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-2"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "CANCELLED",
+                    "reason": "QUERY_KILLED",
+                    "message": "watch killed"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "v0"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-0"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-0"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "reread_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "min_watermark": "$slot:w1"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "v1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w2"
+            }
+          }
+        },
+        {
+          "step_id": "watch_2_killed",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w2"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "CANCELLED",
+                "reason": "QUERY_KILLED"
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "watch_debounce": "0.2s",
+          "steps": [
+            {
+              "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_sdk_clock": "0.2s"
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "CANCELLED",
+            "reason": "QUERY_KILLED"
+          },
+          "expect_metadata_preserved": true
+        }
+      }
+    },
+    {
+      "id": "watch_reconnect_leader_unavailable_with_heartbeat",
+      "description": "Watch ignores WATCH_STATE_HEARTBEAT without overwriting its watermark and reconnects after LEADER_UNAVAILABLE using the latest WATCH_STATE_WATCHING watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_attempt_1_heartbeat_then_unavailable",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_HEARTBEAT"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "UNAVAILABLE",
+                    "reason": "LEADER_UNAVAILABLE",
+                    "message": "leader lost"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_attempt_2_preserves_wm1",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-1"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_HEARTBEAT"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "UNAVAILABLE",
+                "reason": "LEADER_UNAVAILABLE"
+              },
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "watch_attempt_2",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w1"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {}
+      },
+      "error_claims": [
+        {
+          "reason": "LEADER_UNAVAILABLE",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "watch_reconnect_server_busy",
+      "description": "Watch reconnects with backoff after SERVER_BUSY and preserves the latest WATCH_STATE_WATCHING watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_attempt_1_server_busy",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "RESOURCE_EXHAUSTED",
+                    "reason": "SERVER_BUSY",
+                    "metadata": {
+                      "limit": "watches_in_progress"
+                    },
+                    "message": "watch limit reached"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_attempt_2_preserves_wm1",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-1"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt_1",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "RESOURCE_EXHAUSTED",
+                "reason": "SERVER_BUSY",
+                "metadata": {
+                  "limit": "watches_in_progress"
+                }
+              },
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "watch_attempt_2",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w1"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {}
+      },
+      "error_claims": [
+        {
+          "reason": "SERVER_BUSY",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "watch_reconnect_unauthenticated_with_refresh",
+      "description": "When Watch fails with UNAUTHENTICATED before WATCH_STATE_WATCHING and a token refresh callback is configured, the SDK refreshes the token and reconnects while keeping the caller's after_watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_attempt_1_unauth",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_old_1"
+              },
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "UNAUTHENTICATED",
+                    "omit_error_info": true,
+                    "message": "expired token"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_attempt_2_refreshed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_new_2"
+              },
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-0"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt_1",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_old_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "UNAUTHENTICATED",
+                "omit_error_info": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "watch_attempt_2",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_new_2",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-0"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "token_sequence": [
+            "osmia_tok_old_1",
+            "osmia_tok_new_2"
+          ]
+        },
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {}
+      },
+      "error_claims": [
+        {
+          "code_only_row": "UNAUTHENTICATED",
+          "condition": "RETRY_CONDITION_WITH_TOKEN_CALLBACK",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "watch_watermark_invalid_no_retry",
+      "description": "Watch returns WATERMARK_INVALID immediately without retrying.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_watermark_invalid",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-other-db"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "message": "watermark belongs to another database instance"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-other-db"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "WATERMARK_INVALID"
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "WATERMARK_INVALID",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_query_watermark_invalid_no_retry",
+      "description": "WatchQuery returns WATERMARK_INVALID immediately without retrying Watch or re-running Query.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-stale-db"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_watermark_invalid",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-stale-db"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "message": "watermark belongs to another database instance"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-stale-db"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_watermark_invalid",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "WATERMARK_INVALID"
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "WATERMARK_INVALID",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_query_killed_no_retry",
+      "description": "Watch returns QUERY_KILLED immediately without retrying.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_killed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "CANCELLED",
+                    "reason": "QUERY_KILLED",
+                    "message": "watch killed by operator"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "CANCELLED",
+                "reason": "QUERY_KILLED"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "CANCELLED",
+            "reason": "QUERY_KILLED"
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "QUERY_KILLED",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_tenant_fenced_no_retry",
+      "description": "Watch returns TENANT_FENCED with metadata preserved and does not retry.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_fenced",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "check_tenant": true,
+                  "tenant": {
+                    "type": "public.tk_string",
+                    "id": "acme"
+                  },
+                  "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                  "watch": {
+                    "tenant": {
+                      "type": "public.tk_string",
+                      "id": "acme"
+                    },
+                    "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                    "sql": "SELECT id FROM public.t_items ORDER BY id ASC"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "TENANT_FENCED",
+                    "metadata": {
+                      "tenantType": "public.tk_string",
+                      "tenant": "acme",
+                      "fenceId": "01950000-0000-7000-8000-0000000000f1"
+                    },
+                    "message": "tenant is fenced"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "tenant": {
+                  "type": "public.tk_string",
+                  "id": "acme"
+                },
+                "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                "sql": "SELECT id FROM public.t_items ORDER BY id ASC"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "TENANT_FENCED",
+                "metadata": {
+                  "tenantType": "public.tk_string",
+                  "tenant": "acme",
+                  "fenceId": "01950000-0000-7000-8000-0000000000f1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "tenant": {
+            "type": "public.tk_string",
+            "id": "acme"
+          },
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.t_items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "TENANT_FENCED",
+            "metadata": {
+              "tenantType": "public.tk_string",
+              "tenant": "acme",
+              "fenceId": "01950000-0000-7000-8000-0000000000f1"
+            }
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "TENANT_FENCED",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_permission_denied_no_retry",
+      "description": "Watch returns bare PERMISSION_DENIED immediately without retrying.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_denied",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.secret_items ORDER BY id ASC"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "PERMISSION_DENIED",
+                    "omit_error_info": true,
+                    "message": "missing select privilege"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.secret_items ORDER BY id ASC"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "PERMISSION_DENIED",
+                "omit_error_info": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.secret_items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "PERMISSION_DENIED",
+            "omit_error_info": true
+          }
+        }
+      },
+      "error_claims": [
+        {
+          "code_only_row": "PERMISSION_DENIED",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_tx_too_large_no_retry",
+      "description": "Watch returns TX_TOO_LARGE with limit metadata preserved and does not retry.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_too_large",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "RESOURCE_EXHAUSTED",
+                    "reason": "TX_TOO_LARGE",
+                    "metadata": {
+                      "limit": "watch_read_record"
+                    },
+                    "message": "watch read record exceeded limit"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "RESOURCE_EXHAUSTED",
+                "reason": "TX_TOO_LARGE",
+                "metadata": {
+                  "limit": "watch_read_record"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "RESOURCE_EXHAUSTED",
+            "reason": "TX_TOO_LARGE",
+            "metadata": {
+              "limit": "watch_read_record"
+            }
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "TX_TOO_LARGE",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_invalid_request_no_retry",
+      "description": "Watch returns INVALID_REQUEST immediately without retrying.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_invalid_req",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT NOW()"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "INVALID_ARGUMENT",
+                    "reason": "INVALID_REQUEST",
+                    "message": "watch statement is not deterministic"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT NOW()"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "INVALID_ARGUMENT",
+                "reason": "INVALID_REQUEST"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT NOW()"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "INVALID_ARGUMENT",
+            "reason": "INVALID_REQUEST"
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "INVALID_REQUEST",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    },
+    {
+      "id": "watch_invalid_value_no_retry",
+      "description": "Watch returns INVALID_VALUE immediately without retrying.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_invalid_val",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "not-a-watermark"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "INVALID_ARGUMENT",
+                    "reason": "INVALID_VALUE",
+                    "message": "after_watermark is malformed"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "not-a-watermark"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "INVALID_ARGUMENT",
+                "reason": "INVALID_VALUE"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "INVALID_ARGUMENT",
+            "reason": "INVALID_VALUE"
+          },
+          "expect_metadata_preserved": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "INVALID_VALUE",
+          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
+          "expected_retry": false
+        }
+      ]
+    }
+  ]
 }

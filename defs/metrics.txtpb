@@ -156,6 +156,30 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
+  name: "osmia_heavy_statement_seats"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of seats of the node for heavy statements that compute at the same time"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_heavy_statements_running"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of heavy statement goroutines that hold a seat and compute"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_heavy_statements_waiting"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of heavy statement goroutines that wait for a seat"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_heavy_statement_wait_seconds"
+  type: METRIC_TYPE_HISTOGRAM
+  description: "The time for which a heavy statement goroutine waited for a seat in one statement"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
   name: "osmia_statement_stats_period_pairs"
   type: METRIC_TYPE_GAUGE
   labels: "shard_id"

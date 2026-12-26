@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -84,8 +85,14 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	}()
 	req := newRequest(ctx, tn)
 	admission := slotgate.Counted
+	var seatPool *seats.Pool
+	var seatStmt *seats.Statement
 	if isSystemBypassOnlyQuery(parsed.Statement) {
 		admission = slotgate.Bypass
+	} else {
+		seatPool = p.seats
+		seatStmt = seats.NewStatement()
+		h.SetWaiting(seatStmt.IsWaiting)
 	}
 	if p.sharedRefs.IsMultiShard() {
 		scope, target, err := p.queryTarget(tn, parsed.Statement)
@@ -94,7 +101,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		if target != nil {
 			if sp, ok := target.Processor(); ok {
-				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, admission, out)
+				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, admission, seatPool, seatStmt, out)
 			}
 		}
 		release, err := beginQuerySlot(p.slots, admission)
@@ -102,6 +109,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			return exec.PageTokens{}, err
 		}
 		defer release()
+		var enableSeats func(*account.Transaction)
+		if seatPool != nil {
+			enableSeats = func(tx *account.Transaction) { tx.EnableSeats(seatPool, seatStmt) }
+		}
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
 			Cap:       cap,
 			Router:    mvRouterAdapter{r: p.router, admission: admission},
@@ -158,7 +169,16 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 					NeedGlobal: emitsWM,
 					OnGlobal:   onGlobal,
 					Stream: func(mv *multiview.MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error) {
-						cr := &countingRows{out: out}
+						var sinkYield func()
+						if seatPool != nil {
+							if hasYieldReport(ctx) {
+								reportYield(ctx, st.Transaction().Yield)
+								defer reportYield(ctx, nil)
+							} else {
+								sinkYield = st.Transaction().Yield
+							}
+						}
+						cr := &countingRows{out: out, yield: sinkYield}
 						start := ss.startTime()
 						tokens, err := exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, cr)
 						elapsed := ss.elapsedSince(start)
@@ -171,12 +191,13 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 				}, nil
 			},
 			NewStatement:         p.statement,
+			EnableSeats:          enableSeats,
 			MinCatalogVersion:    minCatalogVersion,
 			ReportCatalogVersion: reportCatalogVersion,
 		}, req, scope)
 	}
 	if _, ok := tn.Get(); ok {
-		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, admission, out)
+		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, admission, seatPool, seatStmt, out)
 	}
 	release, err := beginQuerySlot(p.slots, admission)
 	if err != nil {
@@ -186,7 +207,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
-	return runSingleMode2(ctx, p, req, parsed, params, page, minWM, cap, out)
+	return runSingleMode2(ctx, p, req, parsed, params, page, minWM, cap, seatPool, seatStmt, out)
 }
 
 func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), error) {
@@ -283,7 +304,7 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 // queryLocalPage runs the query of the request req of a tenant on the shard
 // targetShard of p, after the check of the fence of the tenant in its
 // snapshot with the digest fence of the fence_token of the request.
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, admission slotgate.Admission, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, admission slotgate.Admission, seatPool *seats.Pool, seatStmt *seats.Statement, out exec.Rows) (exec.PageTokens, error) {
 	release, err := beginQuerySlot(p.slots, admission)
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -359,7 +380,7 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 			reportCatalogVersion(ctx, s.Catalog().Version())
 			return false, nil
 		}
-		tokens, reopen, err := p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, stmtStatsOf(p), out)
+		tokens, reopen, err := p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, stmtStatsOf(p), seatPool, seatStmt, out)
 		if reopen {
 			continue
 		}
@@ -397,7 +418,30 @@ func reportCatalogVersion(ctx context.Context, ver logentry.LSN) {
 	}
 }
 
-func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, minWM string, cap auth.QueryCap, out exec.Rows) (exec.PageTokens, error) {
+type yieldReportKey struct{}
+
+// WithYieldReport attaches report to ctx so Query supplies the row sink with a
+// function that releases any held heavy-statement seat before blocking on a
+// network send.
+func WithYieldReport(ctx context.Context, report func(func())) context.Context {
+	if report == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, yieldReportKey{}, report)
+}
+
+func hasYieldReport(ctx context.Context) bool {
+	_, ok := ctx.Value(yieldReportKey{}).(func(func()))
+	return ok
+}
+
+func reportYield(ctx context.Context, fn func()) {
+	if report, ok := ctx.Value(yieldReportKey{}).(func(func())); ok {
+		report(fn)
+	}
+}
+
+func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, minWM string, cap auth.QueryCap, seatPool *seats.Pool, seatStmt *seats.Statement, out exec.Rows) (exec.PageTokens, error) {
 	var minLSN logentry.LSN
 	checked := false
 	for {
@@ -431,7 +475,7 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 			reportCatalogVersion(ctx, s.Catalog().Version())
 			return false, nil
 		}
-		tokens, reopen, err := p.queryPageOn(s, nil, req, parsed, params, page, cap, p.auth, admit, stmtStatsOf(p), out)
+		tokens, reopen, err := p.queryPageOn(s, nil, req, parsed, params, page, cap, p.auth, admit, stmtStatsOf(p), seatPool, seatStmt, out)
 		if reopen {
 			continue
 		}
@@ -446,7 +490,7 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 	}
 }
 
-func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func(*plancache.Bound, error) (bool, error), ss stmtStats, out exec.Rows) (exec.PageTokens, bool, error) {
+func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func(*plancache.Bound, error) (bool, error), ss stmtStats, seatPool *seats.Pool, seatStmt *seats.Statement, out exec.Rows) (exec.PageTokens, bool, error) {
 	q := multiview.NewSingleView(s, shared, req)
 	r.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
 	if shared != nil {
@@ -462,7 +506,18 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 	if err == nil && !reopen {
 		start := ss.startTime()
 		var st *account.Statement
-		cr := &countingRows{out: out}
+		var sinkYield func()
+		if seatPool != nil {
+			q.Account().EnableSeats(seatPool, seatStmt)
+			ctx := req.Context()
+			if hasYieldReport(ctx) {
+				reportYield(ctx, q.Account().Yield)
+				defer reportYield(ctx, nil)
+			} else {
+				sinkYield = q.Account().Yield
+			}
+		}
+		cr := &countingRows{out: out, yield: sinkYield}
 		err = bindErr
 		if err == nil {
 			var values *bind.ParamValues
@@ -473,6 +528,7 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 						runTx = exec.ReadOnly(crossedRead{SingleView: q, tn: cp.Filler})
 					}
 					tokens, err = exec.StreamPage(runTx, st, cp.Bound.Plan, values, r.lead, page, cr)
+					st.Transaction().FinishStatement()
 				}
 			}
 		}

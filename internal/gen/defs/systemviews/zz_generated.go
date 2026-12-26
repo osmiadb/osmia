@@ -1587,7 +1587,7 @@ var viewTable = [...]viewEntry{
 		{name: "token_issuer_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the issuer of the JWT (the `name` of `system.token_issuers`). `NULL` when it is not a JWT"},
 		{name: "subject", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `sub` of the JWT. `NULL` when it is not a JWT"},
 		{name: "started_at", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The time at which it started"},
-		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'RUNNING'` (running on the server) or `'IDLE'` (waiting for the next request from the client in an interactive transaction)"},
+		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'RUNNING'` (running on the server), `'WAITING'` (a heavy statement that waits for its turn to compute), or `'IDLE'` (waiting for the next request from the client in an interactive transaction)"},
 		{name: "statement", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The normalized SQL statement that runs now. When no SQL statement runs now, the last normalized SQL statement that ran in the transaction. `NULL` when no SQL statement has run"},
 		{name: "statement_truncated", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `statement` was truncated. `FALSE` when `statement` is `NULL`"},
 	}},

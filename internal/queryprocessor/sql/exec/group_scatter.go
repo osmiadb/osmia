@@ -108,10 +108,15 @@ func plainOpt(x opt.Val[bind.EvalExpr]) bool {
 // groupShards returns the error of the first view in the order of views
 // whose part fails.
 func (ge *groupExecutor) groupShards(n *plan.Group, env *bind.Env, views []ShardView, mergers []bind.Merger, all *groups) error {
+	ge.acct.Transaction().Yield()
+	for i := range views {
+		views[i].Account.InheritTurn(ge.acct.Transaction())
+	}
 	parts := make([]groups, len(views))
 	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
+		defer views[i].Account.ReleaseTurn()
 		sr, senv := onShard(views[i], ge.lead, ge.excludingFenced, env)
 		accts[i] = sr.acct
 		parts[i] = newGroups(sr.acct)
@@ -221,11 +226,16 @@ func scanOf(n plan.Node) *plan.Scan {
 // topShards returns the error of the first view in the order of views
 // whose part fails.
 func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
+	se.acct.Transaction().Yield()
+	for i := range views {
+		views[i].Account.InheritTurn(se.acct.Transaction())
+	}
 	parts := make([][]held, len(views))
 	sizes := make([][]int, len(views))
 	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
+		defer views[i].Account.ReleaseTurn()
 		sr, senv := onShard(views[i], se.lead, se.excludingFenced, env)
 		accts[i] = sr.acct
 		var err error

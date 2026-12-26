@@ -703,15 +703,15 @@ func (directExecLeader) NewV7() uuid.UUID       { return uuid.NewV4() }
 func (directExecLeader) NewV4() uuid.UUID       { return uuid.NewV4() }
 func (directExecLeader) Server() sysview.Server { return sysview.Server{} }
 
-func (directExecLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan) sysview.LookupFunc {
+func (directExecLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.LookupFunc {
 	return nil
 }
 
-func (directExecLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan) sysview.ShardLookupFunc {
+func (directExecLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.ShardLookupFunc {
 	return nil
 }
 
-func (directExecLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan) sysview.JobsLookupFunc {
+func (directExecLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.JobsLookupFunc {
 	return nil
 }
 

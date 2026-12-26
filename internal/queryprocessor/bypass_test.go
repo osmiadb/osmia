@@ -275,6 +275,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 			}, nil
 		},
 		NewStatement:         g.query.statement,
+		EnableSeats:          nil,
 		MinCatalogVersion:    minCatalogVersion,
 		ReportCatalogVersion: reportCatalogVersion,
 	}, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
@@ -317,6 +318,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 			}, nil
 		},
 		NewStatement:         g.query.statement,
+		EnableSeats:          nil,
 		MinCatalogVersion:    minCatalogVersion,
 		ReportCatalogVersion: reportCatalogVersion,
 	}

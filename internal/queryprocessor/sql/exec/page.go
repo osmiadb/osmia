@@ -117,6 +117,9 @@ func (r *run) query(p plan.Plan, env *bind.Env, page PageRequest, out Rows) (Pag
 			if err := out.Row(row); err != nil {
 				return PageTokens{}, err
 			}
+			if err := r.acct.Pass(0); err != nil {
+				return PageTokens{}, err
+			}
 		}
 		return PageTokens{}, nil
 	}
@@ -624,6 +627,9 @@ func (pe *pageExecutor) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (
 			if err := out.Row(proj); err != nil {
 				return 0, PageTokens{}, err
 			}
+			if err := pe.acct.Pass(0); err != nil {
+				return 0, PageTokens{}, err
+			}
 		}
 	}
 	tokens, err := pageTokens(pp, isPrev, tokOpt, page, env, count, nearest, furthest, end)
@@ -828,6 +834,9 @@ func (pe *pageExecutor) runHeapPage(pp *plan.PagePlan, scan func(scanAcct *accou
 			}
 			heapScope.ReleaseBytes(item.size)
 			if err := out.Row(proj); err != nil {
+				return 0, PageTokens{}, err
+			}
+			if err := pe.acct.Pass(0); err != nil {
 				return 0, PageTokens{}, err
 			}
 		}

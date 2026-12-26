@@ -299,7 +299,7 @@ func TestSystemJobsViewNeedsAndLookupModes(t *testing.T) {
 		localCalls++
 		return fn([]byte{0x06, 1}, []byte("local"))
 	}
-	fnM2 := SystemJobsLookupFunc(fRouter, t.Context(), tenant.Key{}, localLook)
+	fnM2 := SystemJobsLookupFunc(fRouter, t.Context(), tenant.Key{}, localLook, nil)
 	var gotFM2 []ids.ShardID
 	if err := fnM2(catalog.ModeNoTenant, []byte{0x06}, []byte{0x07}, func(sid ids.ShardID, _, _ []byte) error {
 		gotFM2 = append(gotFM2, sid)
@@ -326,7 +326,7 @@ func TestSystemJobsViewNeedsAndLookupModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fnM1 := SystemJobsLookupFunc(fRouter, t.Context(), tnAcme, localLook)
+	fnM1 := SystemJobsLookupFunc(fRouter, t.Context(), tnAcme, localLook, nil)
 	var gotFM1 []ids.ShardID
 	if err := fnM1(catalog.ModeTenant, []byte{0x06}, []byte{0x07}, func(sid ids.ShardID, _, _ []byte) error {
 		gotFM1 = append(gotFM1, sid)

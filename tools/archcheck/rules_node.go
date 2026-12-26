@@ -31,6 +31,7 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/auth",
 			"queryprocessor/authz",
 			"queryprocessor/catalog",
+			"queryprocessor/seats",
 			"queryprocessor/sql/sysview",
 			"adjudicator",
 			"commithistory",

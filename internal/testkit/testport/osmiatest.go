@@ -103,6 +103,8 @@ var (
 	smallPageScan bool
 	// watchHistoryBudget overrides CommitHistory's default byte budget when > 0.
 	watchHistoryBudget int64
+	// dmlChunkRows overrides DML and table TTL chunk-row limits when > 0.
+	dmlChunkRows int64
 	// released is true after the control connection ended. Then no stall
 	// waits, because the test can no longer turn a fault off. A process has
 	// one control connection, so serve sets it to false when it starts.
@@ -525,6 +527,28 @@ func SetWatchHistoryBudget(bytes int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	watchHistoryBudget = bytes
+}
+
+// DMLChunkRows returns the configured override when positive, small when
+// small thresholds are enabled, and release otherwise.
+func DMLChunkRows(release, small int64) int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if dmlChunkRows > 0 {
+		return dmlChunkRows
+	}
+	if smallThresholds {
+		return small
+	}
+	return release
+}
+
+// SetDMLChunkRows sets the DML and table TTL chunk-row threshold override (0
+// or negative restores the default Threshold behavior).
+func SetDMLChunkRows(rows int64) {
+	mu.Lock()
+	defer mu.Unlock()
+	dmlChunkRows = rows
 }
 
 // SceneCount returns the count of the scene name, as the scene request does.

@@ -63,6 +63,9 @@ func stateLeft() string {
 	if smallThresholds {
 		left = append(left, "the small thresholds are on")
 	}
+	if dmlChunkRows != 0 {
+		left = append(left, fmt.Sprintf("dml chunk rows override is %d", dmlChunkRows))
+	}
 	clockMu.Lock()
 	defer clockMu.Unlock()
 	if clockStopped {
@@ -79,14 +82,14 @@ func keepState(t *testing.T) {
 	t.Helper()
 	mu.Lock()
 	defer mu.Unlock()
-	f, s, d, small := maps.Clone(faults), maps.Clone(scenes), maps.Clone(defects), smallThresholds
+	f, s, d, small, chunkRows := maps.Clone(faults), maps.Clone(scenes), maps.Clone(defects), smallThresholds, dmlChunkRows
 	clockMu.Lock()
 	defer clockMu.Unlock()
 	stopped, at := clockStopped, clockAt
 	t.Cleanup(func() {
 		mu.Lock()
 		defer mu.Unlock()
-		faults, scenes, defects, smallThresholds = f, s, d, small
+		faults, scenes, defects, smallThresholds, dmlChunkRows = f, s, d, small, chunkRows
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		clockStopped, clockAt = stopped, at
@@ -248,6 +251,33 @@ func TestRequestsChangeAndReadThePorts(t *testing.T) {
 	}
 	if got := send(`{"op":"scene","name":"split"}`); got["count"] != 2.0 {
 		t.Errorf("after resume, scene count = %v, want 2", got["count"])
+	}
+}
+
+func TestDMLChunkRowsAndRegisterHold(t *testing.T) {
+	keepState(t)
+	if got := DMLChunkRows(500, 4); got != 500 {
+		t.Fatalf("DMLChunkRows default = %d, want 500", got)
+	}
+	SetSmallThresholds(true)
+	if got := DMLChunkRows(500, 4); got != 4 {
+		t.Fatalf("DMLChunkRows with small thresholds = %d, want 4", got)
+	}
+	SetDMLChunkRows(2)
+	if got := DMLChunkRows(500, 4); got != 2 {
+		t.Fatalf("DMLChunkRows with override = %d, want 2", got)
+	}
+	SetDMLChunkRows(0)
+	if got := DMLChunkRows(500, 4); got != 4 {
+		t.Fatalf("DMLChunkRows after clearing override = %d, want 4", got)
+	}
+	SetSmallThresholds(false)
+	if got := DMLChunkRows(500, 4); got != 500 {
+		t.Fatalf("DMLChunkRows after clearing small thresholds = %d, want 500", got)
+	}
+	SetFault(Disk, DMLJobRegisterHold, true)
+	if !Fault(Disk, DMLJobRegisterHold) {
+		t.Fatal("DMLJobRegisterHold did not turn on")
 	}
 }
 

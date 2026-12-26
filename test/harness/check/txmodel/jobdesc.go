@@ -33,8 +33,8 @@ func checkNoForbiddenJobEffects(ch *EntryChanges, allowRecords bool, add func(in
 	if len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 || len(ch.Outbox) > 0 {
 		add("TX-2", "job commit unexpectedly mutates schedule or outbox state")
 	}
-	if len(ch.Stats) > 0 || len(ch.Completed) > 0 || len(ch.Auth) > 0 {
-		add("TX-2", "job commit unexpectedly mutates stats, completed_event, or auth keys")
+	if len(ch.Stats) > 0 || len(ch.Completed) > 0 || len(ch.Auth) > 0 || len(ch.TenantJobs) > 0 || len(ch.ActiveDMLJobs) > 0 {
+		add("TX-2", "job commit unexpectedly mutates stats, completed_event, auth, tenant_job, or active_dml_job keys")
 	}
 }
 

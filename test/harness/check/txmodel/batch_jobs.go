@@ -13,7 +13,8 @@ import (
 
 // jobExpect tracks the Meta job (0x06), table_job_lease (0x29) point-delete,
 // and job_data (0x2b) payload-delete mutations authorized by the DROP TABLE
-// CASCADE statements of a single BatchRun.
+// CASCADE statements of a single BatchRun. Client statements never authorize
+// tenant_job (0x28) or active_dml_job (0x2a) mutations.
 //
 //exhaustruct:enforce
 type jobExpect struct {
@@ -51,7 +52,7 @@ func (e *jobExpect) expectDropTable(t *catalog.Table, liveLeases map[string]bool
 	}
 }
 
-func (e *jobExpect) check(jobs, leases, jobData []logentry.Mutation, add func(invariant, format string, args ...any)) {
+func (e *jobExpect) check(jobs, tenantJobs, activeDMLJobs, leases, jobData []logentry.Mutation, add func(invariant, format string, args ...any)) {
 	put := map[ids.JobID]bool{}
 	for _, m := range jobs {
 		switch m := m.(type) {
@@ -84,6 +85,26 @@ func (e *jobExpect) check(jobs, leases, jobData []logentry.Mutation, add func(in
 	for _, jid := range e.killed {
 		if !put[jid] {
 			add("TX-2", "does not write the job key %x as KILLED, which DROP TABLE CASCADE ends", keyspace.JobKey(jid))
+		}
+	}
+	for _, m := range tenantJobs {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			add("TX-2", "writes tenant_job key %x, which no statement of the batch writes", m.Key)
+		case logentry.TableDelete:
+			add("TX-2", "deletes tenant_job key %x, which no statement of the batch deletes", m.Key)
+		default:
+			add("TX-2", "mutates tenant_job key with unexpected mutation %T", m)
+		}
+	}
+	for _, m := range activeDMLJobs {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			add("TX-2", "writes active_dml_job key %x, which no statement of the batch writes", m.Key)
+		case logentry.TableDelete:
+			add("TX-2", "deletes active_dml_job key %x, which no statement of the batch deletes", m.Key)
+		default:
+			add("TX-2", "mutates active_dml_job key with unexpected mutation %T", m)
 		}
 	}
 	deletedLease := map[string]bool{}

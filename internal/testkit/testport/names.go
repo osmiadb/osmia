@@ -32,6 +32,7 @@ const (
 	BackfillChunkHold  = "backfill_chunk_hold"
 	JobChunkCommitHold = "job_chunk_commit_hold"
 	JobFinalizeHold    = "job_finalize_hold"
+	DMLJobRegisterHold = "dml_job_register_hold"
 
 	// The network faults.
 	BackupDestinationUnreachable = "backup_destination_unreachable"
@@ -174,6 +175,13 @@ const (
 	DefectJobBackfillConflictsWithReads       = "job_backfill_conflicts_with_reads"
 	DefectJobChunkIgnoresStopFence            = "job_chunk_ignores_stop_fence"
 	DefectJobRunsWhileBackgroundPaused        = "job_runs_while_background_paused"
+	DefectDMLChunkDropLastRow                 = "dml_chunk_drop_last_row"
+	DefectDMLChunkSkipCursorAdvance           = "dml_chunk_skip_cursor_advance"
+	DefectDMLChunkCrossTenantBleed            = "dml_chunk_cross_tenant_bleed"
+	DefectDropCascadeSkipPausedDMLKill        = "drop_cascade_skip_paused_dml_kill"
+	DefectTableTTLExpireBeforeDeadline        = "tablettl_expire_before_deadline"
+	DefectTableTTLSkipFenceCheck              = "tablettl_skip_fence_check"
+	DefectTableTTLIgnoreBackgroundPaused      = "tablettl_ignore_background_paused"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"

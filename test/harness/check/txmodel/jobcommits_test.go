@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -717,4 +718,567 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			t.Fatalf("valid KILL SetColumnTenantType violations = %v", vs)
 		}
 	})
+}
+
+func TestDispatchDataShardCommitDisjointClasses(t *testing.T) {
+	const (
+		tblID ids.ObjectID     = 50
+		tt    ids.TenantTypeID = 100
+	)
+	tn := keyspace.ForTenant(tt, "t1")
+	tenantShard := shardmap.DataShardID(1)
+	tenantColType := types.NominalOf(
+		types.NominalTarget{ID: ids.ObjectID(tt), Schema: catalog.PublicName, Name: "ws_id", IsTenant: true},
+		types.Of(types.String),
+	)
+	tbl := &catalog.Table{
+		ID: tblID, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1,
+		TenantColumn: 1, TenantType: tt,
+		Columns: []catalog.Column{
+			{ID: 1, Name: "tid", Type: tenantColType},
+			{ID: 2, Name: "id", Type: types.Of(types.Int64)},
+		},
+		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{2}},
+	}
+	m := NewModel(sqlmodel.DefaultTenantLayout())
+	seedCh, err := m.Decode(logentry.Entry{
+		LSN: 1, CatalogVersion: 1,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, tbl)},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "items"), Value: mustEncodeName(t, catalog.KindTable, tblID)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ApplyOnShard(opt.Some(tenantShard), 1, seedCh, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	mustKey := func(k []byte, err error) []byte {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000501")
+	makeDMLRec := func(scope jobfmt.DMLScope, st jobfmt.JobStatus) []byte {
+		b, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+			ID:            jid,
+			Statement:     "",
+			Status:        st,
+			ProcessedRows: 0,
+			StartedAt:     100,
+			StopSeq:       0,
+			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetTableID: tblID, FrozenNow: 100},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	tnScope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}
+	cursorVal, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 0, ProcessedRows: 0, PrimaryKey: []byte{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadVal, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "START JOB UPDATE items SET id = id", Params: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtVal, err := jobfmt.EncodeJobStatement(jobfmt.JobStatement{Statement: "START JOB UPDATE items SET id = id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowKey, rowVal, err := (codec.Table{Def: tbl}).EncodeRow([]types.Value{types.StringValue("t1"), types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantSpan, err := tablekey.TableRowSpan(tblID, tn.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncateSpan := tablekey.TableRowGroupSpan(tblID)
+	fenceKey, err := keyspace.TenantFenceKey(tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeKey := mustKey(keyspace.ActiveDmlJobKey(tn, jid))
+	termKey := mustKey(keyspace.TenantJobKey(tn, jid))
+	cursorKey := mustKey(keyspace.JobRowCursorKey(tn, jid))
+	payloadKey := mustKey(keyspace.JobPayloadKey(tn, jid))
+	stmtKey := mustKey(keyspace.JobStatementKey(tn, jid))
+	progKey := keyspace.JobProgressKey(tt, tn.Bucket(), jid)
+	progVal := mustEncodeProg(t, jobfmt.JobProgress{JobID: jid, StopSeq: 0, ProcessedRows: 0, Cursor: jobfmt.CursorAfterRow{TenantID: opt.Some("t1"), PrimaryKey: []byte{1}}})
+	idemKey := append(mustKey(keyspace.IdempotencyKeyPrefix(tn)), "k1"...)
+
+	allClasses := []DataShardCommitClass{
+		CommitClassCatalogSync{},
+		CommitClassPreStartFixup{},
+		CommitClassFenceOrPurge{},
+		CommitClassTableTTLChunk{},
+		CommitClassBackgroundJobChunk{},
+		CommitClassDMLJobControlOrRegister{},
+		CommitClassProgressCleanup{},
+		CommitClassRetentionGC{},
+		CommitClassForegroundSQL{},
+	}
+
+	mustSpan := func(sp keyspace.Span, err error) keyspace.Span {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sp
+	}
+	tenantSpans := []struct {
+		name string
+		span keyspace.Span
+	}{
+		{"TableRow", tenantSpan},
+		{"IndexEntry", mustSpan(tablekey.IndexEntrySpan(tblID, 1, tn.Scope()))},
+		{"UniqueEntry", mustSpan(tablekey.UniqueEntrySpan(tblID, 1, tn.Scope()))},
+		{"AutoIncrement", mustSpan(tablekey.AutoIncrementSpan(tblID, 2, tn.Scope()))},
+		{"IdempotencyKey", mustSpan(keyspace.IdempotencyKeySpan(tn.Scope()))},
+		{"ColumnarWatermark", mustSpan(tablekey.ColumnarWatermarkSpan(tblID, tn.Scope()))},
+		{"RowIdCounter", mustSpan(tablekey.RowIdCounterSpan(tblID, tn.Scope()))},
+		{"TenantStats", mustSpan(keyspace.TenantStatsSpan(tn.Scope()))},
+		{"TenantJob", mustSpan(keyspace.TenantJobSpan(tn.Scope()))},
+		{"ActiveDmlJob", mustSpan(keyspace.ActiveDmlJobSpan(tn.Scope()))},
+		{"JobData", mustSpan(keyspace.JobDataSpan(tn.Scope()))},
+	}
+
+	cases := []struct {
+		name      string
+		shard     ids.ShardID
+		prevCat   logentry.LSN
+		fixup     bool
+		ttlOrigin bool
+		catVer    logentry.LSN
+		muts      []logentry.Mutation
+		want      DataShardCommitClass
+	}{
+		{
+			name: "catalog_sync_beats_pre_start_fixup", shard: tenantShard, prevCat: 1, catVer: 2, fixup: true,
+			muts: []logentry.Mutation{logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusPaused{})}},
+			want: CommitClassCatalogSync{},
+		},
+		{
+			name: "catalog_sync_beats_fence_or_purge", shard: tenantShard, prevCat: 1, catVer: 2,
+			muts: []logentry.Mutation{logentry.TablePut{Key: fenceKey, Value: []byte{1}}},
+			want: CommitClassCatalogSync{},
+		},
+		{
+			name: "catalog_sync_beats_table_ttl_chunk", shard: tenantShard, prevCat: 1, catVer: 2, ttlOrigin: true,
+			muts: []logentry.Mutation{logentry.TableDelete{Key: rowKey}},
+			want: CommitClassCatalogSync{},
+		},
+		{
+			name: "catalog_sync_beats_active_dml_delete", shard: tenantShard, prevCat: 1, catVer: 2,
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: activeKey},
+				logentry.TablePut{Key: termKey, Value: makeDMLRec(tnScope, jobfmt.StatusKilled{FinishedAt: 200})},
+			},
+			want: CommitClassCatalogSync{},
+		},
+		{
+			name: "pre_start_fixup", shard: tenantShard, prevCat: 1, catVer: 1, fixup: true,
+			muts: []logentry.Mutation{logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusPaused{})}},
+			want: CommitClassPreStartFixup{},
+		},
+		{
+			name: "pre_start_fixup_beats_fence_or_purge", shard: tenantShard, prevCat: 1, catVer: 1, fixup: true,
+			muts: []logentry.Mutation{logentry.TablePut{Key: fenceKey, Value: []byte{1}}},
+			want: CommitClassPreStartFixup{},
+		},
+		{
+			name: "fence_put_beats_active_dml_update", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: fenceKey, Value: []byte{1}},
+				logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusPaused{})},
+			},
+			want: CommitClassFenceOrPurge{},
+		},
+		{
+			name: "fence_or_purge_beats_table_ttl_chunk", shard: tenantShard, prevCat: 1, catVer: 1, ttlOrigin: true,
+			muts: []logentry.Mutation{logentry.TablePut{Key: fenceKey, Value: []byte{1}}},
+			want: CommitClassFenceOrPurge{},
+		},
+		{
+			name: "table_ttl_chunk_with_delete_and_stream_append", shard: tenantShard, prevCat: 1, catVer: 1, ttlOrigin: true,
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: rowKey},
+				logentry.StreamAppend{Stream: 7, Events: [][]byte{[]byte("hook")}},
+			},
+			want: CommitClassTableTTLChunk{},
+		},
+		{
+			name: "bg_dml_chunk_cursor_only_zero_rows", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TablePut{Key: cursorKey, Value: cursorVal}},
+			want: CommitClassBackgroundJobChunk{},
+		},
+		{
+			name: "bg_ddl_chunk_progress_put", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: progVal}},
+			want: CommitClassBackgroundJobChunk{},
+		},
+		{
+			name: "bg_dml_terminal_succeeded_with_final_row", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: termKey, Value: makeDMLRec(tnScope, jobfmt.StatusSucceeded{FinishedAt: 300})},
+				logentry.TableDelete{Key: activeKey},
+				logentry.TablePut{Key: rowKey, Value: rowVal},
+			},
+			want: CommitClassBackgroundJobChunk{},
+		},
+		{
+			name: "bg_dml_terminal_succeeded_zero_match", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: termKey, Value: makeDMLRec(tnScope, jobfmt.StatusSucceeded{FinishedAt: 300})},
+				logentry.TableDelete{Key: activeKey},
+			},
+			want: CommitClassBackgroundJobChunk{},
+		},
+		{
+			name: "bg_global_dml_terminal_succeeded_with_final_row", shard: shardmap.GlobalID, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeDMLRec(jobfmt.DMLGlobal{LeaseEpoch: 1}, jobfmt.StatusSucceeded{FinishedAt: 300})},
+				logentry.TablePut{Key: rowKey, Value: rowVal},
+			},
+			want: CommitClassBackgroundJobChunk{},
+		},
+		{
+			name: "bg_global_dml_terminal_succeeded_zero_match", shard: shardmap.GlobalID, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeDMLRec(jobfmt.DMLGlobal{LeaseEpoch: 1}, jobfmt.StatusSucceeded{FinishedAt: 300})},
+			},
+			want: CommitClassBackgroundJobChunk{},
+		},
+		{
+			name: "dml_register_0x2a_0x2b_0x05_no_row_mut", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusRunning{})},
+				logentry.TablePut{Key: payloadKey, Value: payloadVal},
+				logentry.TablePut{Key: stmtKey, Value: stmtVal},
+				logentry.TablePut{Key: idemKey, Value: []byte{1}},
+			},
+			want: CommitClassDMLJobControlOrRegister{},
+		},
+		{
+			name: "dml_kill_0x2a_delete_0x28_put_0x2b_delete", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: activeKey},
+				logentry.TableDelete{Key: cursorKey},
+				logentry.TablePut{Key: termKey, Value: makeDMLRec(tnScope, jobfmt.StatusKilled{FinishedAt: 300})},
+			},
+			want: CommitClassDMLJobControlOrRegister{},
+		},
+		{
+			name: "dml_global_register_0x06_no_row_mut", shard: shardmap.GlobalID, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeDMLRec(jobfmt.DMLGlobal{LeaseEpoch: 1}, jobfmt.StatusRunning{})},
+			},
+			want: CommitClassDMLJobControlOrRegister{},
+		},
+		{
+			name: "progress_cleanup_0x27_delete_only", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TableDelete{Key: progKey}},
+			want: CommitClassProgressCleanup{},
+		},
+		{
+			name: "progress_cleanup_beats_retention_gc", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: progKey},
+				logentry.TableDelete{Key: termKey},
+			},
+			want: CommitClassProgressCleanup{},
+		},
+		{
+			name: "retention_gc_0x28_delete_only", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: termKey},
+				logentry.TableDelete{Key: stmtKey},
+			},
+			want: CommitClassRetentionGC{},
+		},
+		{
+			name: "retention_gc_global_0x06_delete_only", shard: shardmap.GlobalID, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(jid)}},
+			want: CommitClassRetentionGC{},
+		},
+		{
+			name: "foreground_sql_row_put", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TablePut{Key: rowKey, Value: rowVal}},
+			want: CommitClassForegroundSQL{},
+		},
+		{
+			name: "foreground_sql_truncate_table_is_not_purge", shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TableDeleteRange{Lower: truncateSpan.Start, Upper: truncateSpan.End}},
+			want: CommitClassForegroundSQL{},
+		},
+	}
+	for _, ts := range tenantSpans {
+		cases = append(cases, struct {
+			name      string
+			shard     ids.ShardID
+			prevCat   logentry.LSN
+			fixup     bool
+			ttlOrigin bool
+			catVer    logentry.LSN
+			muts      []logentry.Mutation
+			want      DataShardCommitClass
+		}{
+			name: "purge_tenant_range_" + ts.name, shard: tenantShard, prevCat: 1, catVer: 1,
+			muts: []logentry.Mutation{logentry.TableDeleteRange{Lower: ts.span.Start, Upper: ts.span.End}},
+			want: CommitClassFenceOrPurge{},
+		})
+	}
+
+	seen := map[DataShardCommitClass]bool{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := logentry.Entry{LSN: 2, CatalogVersion: tc.catVer, TTLOrigin: tc.ttlOrigin, Mutations: tc.muts}
+			ch, err := m.Decode(e)
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			got, err := DispatchDataShardCommit(DataShardCommitInput{
+				Model:              m,
+				Shard:              tc.shard,
+				PrevCatalogVersion: tc.prevCat,
+				IsPreStartFixup:    tc.fixup,
+				Entry:              e,
+				Changes:            ch,
+			})
+			if err != nil {
+				t.Fatalf("DispatchDataShardCommit: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("class = %s, want %s", got, tc.want)
+			}
+			matched := 0
+			label := MatchDataShardCommitClass(got, DataShardCommitCases[string]{
+				CatalogSync:             func() string { matched++; return "CatalogSync" },
+				PreStartFixup:           func() string { matched++; return "PreStartFixup" },
+				FenceOrPurge:            func() string { matched++; return "FenceOrPurge" },
+				TableTTLChunk:           func() string { matched++; return "TableTTLChunk" },
+				BackgroundJobChunk:      func() string { matched++; return "BackgroundJobChunk" },
+				DMLJobControlOrRegister: func() string { matched++; return "DMLJobControlOrRegister" },
+				ProgressCleanup:         func() string { matched++; return "ProgressCleanup" },
+				RetentionGC:             func() string { matched++; return "RetentionGC" },
+				ForegroundSQL:           func() string { matched++; return "ForegroundSQL" },
+			})
+			if matched != 1 || label != got.String() {
+				t.Fatalf("Match produced (%d, %q), want (1, %q)", matched, label, got.String())
+			}
+			seen[got] = true
+		})
+	}
+	for _, cls := range allClasses {
+		if !seen[cls] {
+			t.Errorf("class %s was not exercised", cls)
+		}
+	}
+
+	unknownSpan := mustSpan(tablekey.TableRowSpan(77, tn.Scope()))
+	unknownIdxSpan := mustSpan(tablekey.IndexEntrySpan(77, 1, tn.Scope()))
+	badJobDataKey := append(mustKey(keyspace.JobDataPrefix(tn)), 0x99)
+	leaseKey := keyspace.TableJobLeaseKey(tblID, tenantShard)
+	leaseVal, err := keyspace.EncodeTableJobLeaseEpoch(ids.LeaseEpoch(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustDecode := func(muts ...logentry.Mutation) *EntryChanges {
+		c, derr := m.Decode(logentry.Entry{LSN: 2, Mutations: muts})
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		return c
+	}
+	errCases := []struct {
+		name    string
+		model   *Model
+		shard   ids.ShardID
+		ch      *EntryChanges
+		wantErr string
+	}{
+		{"meta_shard", m, shardmap.MetaID, NewEntryChanges(), "Meta shard"},
+		{"nil_model", nil, tenantShard, NewEntryChanges(), "model is nil"},
+		{"nil_changes", m, tenantShard, nil, "changes are nil"},
+		{"corrupt_tenant_job_value", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.TenantJobs = []logentry.Mutation{logentry.TablePut{Key: termKey, Value: []byte("corrupt")}}
+			return c
+		}(), "invalid tenant_job record"},
+		{"malformed_job_data_key", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.JobData = []logentry.Mutation{
+				logentry.TablePut{Key: cursorKey, Value: cursorVal},
+				logentry.TablePut{Key: badJobDataKey, Value: nil},
+			}
+			return c
+		}(), "invalid job_data put key"},
+		{"active_job_put_with_stream_and_no_cursor", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.ActiveDMLJobs = []logentry.Mutation{logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusRunning{})}}
+			c.Events = []logentry.Mutation{logentry.StreamAppend{Stream: 7, Events: [][]byte{[]byte("x")}}}
+			return c
+		}(), "matching no job class"},
+		{"active_job_put_with_row_and_no_cursor", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.ActiveDMLJobs = []logentry.Mutation{logentry.TablePut{Key: activeKey, Value: makeDMLRec(tnScope, jobfmt.StatusRunning{})}}
+			c.Puts[string(rowKey)] = rowVal
+			return c
+		}(), "matching no job class"},
+		{"non_global_job_key_0x06_fails_closed", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.Jobs = []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeDMLRec(jobfmt.DMLGlobal{LeaseEpoch: 1}, jobfmt.StatusRunning{})}}
+			return c
+		}(), "matching no job class"},
+		{"job_lease_put_0x29_fails_closed", m, tenantShard, mustDecode(logentry.TablePut{Key: leaseKey, Value: leaseVal}), "matching no job class"},
+		{"job_lease_delete_0x29_fails_closed", m, tenantShard, mustDecode(logentry.TableDelete{Key: leaseKey}), "matching no job class"},
+		{"job_data_delete_with_row_fails_closed", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.JobData = []logentry.Mutation{logentry.TableDelete{Key: stmtKey}}
+			c.Puts[string(rowKey)] = rowVal
+			return c
+		}(), "matching no job class"},
+		{"unknown_table_row_range", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.Ranges = []logentry.TableDeleteRange{{Lower: unknownSpan.Start, Upper: unknownSpan.End}}
+			return c
+		}(), "unknown table 77"},
+		{"unknown_table_index_range", m, tenantShard, func() *EntryChanges {
+			c := NewEntryChanges()
+			c.Ranges = []logentry.TableDeleteRange{{Lower: unknownIdxSpan.Start, Upper: unknownIdxSpan.End}}
+			return c
+		}(), "unknown table 77"},
+	}
+	for _, tc := range errCases {
+		t.Run("err_"+tc.name, func(t *testing.T) {
+			got, err := DispatchDataShardCommit(DataShardCommitInput{
+				Model: tc.model, Shard: tc.shard, PrevCatalogVersion: 0, IsPreStartFixup: false,
+				Entry: logentry.Entry{LSN: 2}, Changes: tc.ch,
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got class %s", tc.wantErr, got)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckRowWritesRejectsForegroundJobKeys(t *testing.T) {
+	const (
+		tblID ids.ObjectID     = 60
+		tt    ids.TenantTypeID = 100
+	)
+	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000a01")
+	tn := keyspace.ForTenant(tt, "t1")
+	tj, err := keyspace.TenantJobKey(tn, jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ak, err := keyspace.ActiveDmlJobKey(tn, jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recVal, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+		ID:            jid,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     1,
+		StopSeq:       0,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1},
+			Statement:     jobfmt.DMLUpdate{},
+			TargetTableID: tblID,
+			FrozenNow:     1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newModel := func(t *testing.T) *Model {
+		t.Helper()
+		tbl := &catalog.Table{
+			ID: tblID, Shared: true, KeyVersion: catalog.KeyVersion1, MaxColumnID: 1, MaxConstraintID: 1,
+			Columns:    []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}},
+			PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+		}
+		m := NewModel(sqlmodel.DefaultTenantLayout())
+		seed, err := m.Decode(logentry.Entry{
+			LSN: 1, CatalogVersion: 1,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, tbl)},
+				logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: mustEncodeName(t, catalog.KindTable, tblID)},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, seed, nil); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	total := 0
+	for _, tc := range []struct {
+		name string
+		mut  logentry.Mutation
+		want string
+	}{
+		{"put_0x28", logentry.TablePut{Key: tj, Value: recVal}, "tenant_job"},
+		{"put_0x2a", logentry.TablePut{Key: ak, Value: recVal}, "active_dml_job"},
+		{"del_0x28", logentry.TableDelete{Key: tj}, "tenant_job"},
+		{"del_0x2a", logentry.TableDelete{Key: ak}, "active_dml_job"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newModel(t)
+			ch, err := m.Decode(logentry.Entry{LSN: 2, Mutations: []logentry.Mutation{tc.mut}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := NewBatchRun(BatchRunConfig{
+				Model:        m,
+				Changes:      ch,
+				EventHist:    nil,
+				Tenant:       "",
+				SharedTables: nil,
+				IDs:          nil,
+				Numbers:      nil,
+				Recorded:     nil,
+				MissingName:  nil,
+				EmitFails:    nil,
+				EmitResult:   nil,
+				DLQFails:     nil,
+			})
+			p, perr := syntax.Parse("DELETE FROM t WHERE id = 1")
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			if _, err := b.Run(p.Statement, nil); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			CheckRowWrites(b, ch, func(inv, f string, a ...any) {
+				if inv != "TX-2" {
+					t.Errorf("invariant = %s, want TX-2", inv)
+				}
+				got = append(got, f)
+			})
+			if len(got) != 1 || !strings.Contains(got[0], tc.want) {
+				t.Fatalf("violations = %v, want 1 TX-2 mentioning %q", got, tc.want)
+			}
+			total += len(got)
+		})
+	}
+	if total != 4 {
+		t.Fatalf("total TX-2 violations = %d, want 4", total)
+	}
 }

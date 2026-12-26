@@ -567,27 +567,23 @@ func TestBuildBundleRejectsBadPrebuiltDir(t *testing.T) {
 	}
 }
 
-func TestBuildBundleContractCheckFailure(t *testing.T) {
-	t.Parallel()
+func newFixtureRepo(t *testing.T) string {
+	t.Helper()
 	repoAbs, err := filepath.Abs(repoRootRel)
 	if err != nil {
 		t.Fatalf("abs repo root: %v", err)
 	}
 	tmpRepo := t.TempDir()
-	for _, name := range []string{"go.mod", "go.sum", "buf.yaml", "buf.lock", "tools", "internal"} {
+	for _, name := range []string{"go.mod", "go.sum", "buf.yaml", "buf.lock", "tools", "internal", "defs", "proto", "spec"} {
 		if err := os.Symlink(filepath.Join(repoAbs, name), filepath.Join(tmpRepo, name)); err != nil {
 			t.Fatalf("symlink %s: %v", name, err)
 		}
 	}
-	badManifest := filepath.Join(tmpRepo, filepath.FromSlash(contractSubDir), manifestFileName)
-	if err := os.MkdirAll(filepath.Dir(badManifest), 0o755); err != nil {
-		t.Fatalf("mkdir bad manifest dir: %v", err)
-	}
-	if err := os.WriteFile(badManifest, []byte(`{"invalid": true}`+"\n"), 0o644); err != nil {
-		t.Fatalf("write bad manifest: %v", err)
-	}
+	return tmpRepo
+}
 
-	outDir := t.TempDir()
+func newFixturePrebuilt(t *testing.T) string {
+	t.Helper()
 	prebuiltDir := t.TempDir()
 	for _, bin := range bundleBinNames {
 		dst := filepath.Join(prebuiltDir, "linux_amd64", bin)
@@ -598,11 +594,29 @@ func TestBuildBundleContractCheckFailure(t *testing.T) {
 			t.Fatalf("write prebuilt: %v", err)
 		}
 	}
+	return prebuiltDir
+}
+
+func TestBuildBundleContractCheckFailure(t *testing.T) {
+	t.Parallel()
+	tmpRepo := newFixtureRepo(t)
+	if err := os.Remove(filepath.Join(tmpRepo, "spec")); err != nil {
+		t.Fatalf("remove spec symlink: %v", err)
+	}
+	badManifest := filepath.Join(tmpRepo, filepath.FromSlash(contractSubDir), manifestFileName)
+	if err := os.MkdirAll(filepath.Dir(badManifest), 0o755); err != nil {
+		t.Fatalf("mkdir bad manifest dir: %v", err)
+	}
+	if err := os.WriteFile(badManifest, []byte(`{"invalid": true}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write bad manifest: %v", err)
+	}
+
+	outDir := t.TempDir()
 	cfg, err := parseArgs([]string{
 		"-out", outDir,
 		"-version", "0.1.0",
 		"-targets", "linux/amd64",
-		"-prebuilt-dir", prebuiltDir,
+		"-prebuilt-dir", newFixturePrebuilt(t),
 	}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseArgs: %v", err)
@@ -624,6 +638,140 @@ func TestBuildBundleContractCheckFailure(t *testing.T) {
 	if len(outEntries) != 0 {
 		t.Fatalf("expected empty out dir on failed pre-flight, got %v", outEntries)
 	}
+}
+
+func TestBuildBundleDefgenFailure(t *testing.T) {
+	t.Parallel()
+	tmpRepo := newFixtureRepo(t)
+	if err := os.Remove(filepath.Join(tmpRepo, "defs")); err != nil {
+		t.Fatalf("remove defs symlink: %v", err)
+	}
+	badDefs := filepath.Join(tmpRepo, "defs", "reasons.txtpb")
+	if err := os.MkdirAll(filepath.Dir(badDefs), 0o755); err != nil {
+		t.Fatalf("mkdir bad defs dir: %v", err)
+	}
+	if err := os.WriteFile(badDefs, []byte("not valid textproto\n"), 0o644); err != nil {
+		t.Fatalf("write bad reasons.txtpb: %v", err)
+	}
+
+	outDir := t.TempDir()
+	cfg, err := parseArgs([]string{
+		"-out", outDir,
+		"-version", "0.1.0",
+		"-targets", "linux/amd64",
+		"-prebuilt-dir", newFixturePrebuilt(t),
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+
+	_, err = buildBundle(tmpRepo, cfg)
+	if err == nil {
+		t.Fatal("buildBundle succeeded with broken defs/, want defgen error")
+	}
+	if !strings.Contains(err.Error(), "pre-flight defgen -export") {
+		t.Errorf("error missing %q:\n%v", "pre-flight defgen -export", err)
+	}
+	if strings.Contains(err.Error(), "pre-flight sdkcontractcheck") {
+		t.Errorf("expected sdkcontractcheck to pass, got:\n%v", err)
+	}
+	outEntries, rerr := os.ReadDir(outDir)
+	if rerr != nil {
+		t.Fatalf("readdir out: %v", rerr)
+	}
+	if len(outEntries) != 0 {
+		t.Fatalf("expected empty out dir on defgen failure, got %v", outEntries)
+	}
+}
+
+func TestBuildBundleBufFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("corrupt_buf_yaml", func(t *testing.T) {
+		t.Parallel()
+		tmpRepo := newFixtureRepo(t)
+		bufYAML := filepath.Join(tmpRepo, "buf.yaml")
+		if err := os.Remove(bufYAML); err != nil {
+			t.Fatalf("remove buf.yaml symlink: %v", err)
+		}
+		if err := os.WriteFile(bufYAML, []byte("version: invalid\n"), 0o644); err != nil {
+			t.Fatalf("write corrupt buf.yaml: %v", err)
+		}
+
+		outDir := t.TempDir()
+		cfg, err := parseArgs([]string{
+			"-out", outDir,
+			"-version", "0.1.0",
+			"-targets", "linux/amd64",
+			"-prebuilt-dir", newFixturePrebuilt(t),
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseArgs: %v", err)
+		}
+
+		_, err = buildBundle(tmpRepo, cfg)
+		if err == nil {
+			t.Fatal("buildBundle succeeded with corrupt buf.yaml, want buf error")
+		}
+		for _, want := range []string{
+			"export repository protos",
+			"build osmia-v1.fds.binpb",
+			"build osmia-sdk.fds.binpb",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error missing %q:\n%v", want, err)
+			}
+		}
+		// defgen -export also runs buf build, so corrupt buf.yaml fails both
+		// pre-flight defgen and the buf export/build workers; assert every
+		// repository buf error is preserved in the returned error.
+		if strings.Contains(err.Error(), "pre-flight sdkcontractcheck") {
+			t.Errorf("expected sdkcontractcheck to pass, got:\n%v", err)
+		}
+		outEntries, rerr := os.ReadDir(outDir)
+		if rerr != nil {
+			t.Fatalf("readdir out: %v", rerr)
+		}
+		if len(outEntries) != 0 {
+			t.Fatalf("expected empty out dir on buf failure, got %v", outEntries)
+		}
+	})
+
+	t.Run("unresolvable_googleapis_pin", func(t *testing.T) {
+		t.Parallel()
+		repoAbs, err := filepath.Abs(repoRootRel)
+		if err != nil {
+			t.Fatalf("abs repo root: %v", err)
+		}
+		bogusPin := googleapisPin{
+			commit: strings.Repeat("0", 32),
+			digest: "b5:" + strings.Repeat("0", 32),
+		}
+		offlineEnv := replaceEnv(cleanToolEnv(os.Environ()),
+			"HTTP_PROXY=http://127.0.0.1:1",
+			"HTTPS_PROXY=http://127.0.0.1:1",
+			"ALL_PROXY=http://127.0.0.1:1",
+			"NO_PROXY=",
+			"no_proxy=",
+		)
+		err = exportProtosAndDescriptors(repoAbs, bogusPin, t.TempDir(), t.TempDir(), offlineEnv)
+		if err == nil {
+			t.Fatal("exportProtosAndDescriptors succeeded with unresolvable pin, want error")
+		}
+		want := "export pinned " + googleapisModule + " protos"
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error missing %q:\n%v", want, err)
+		}
+		for _, unwanted := range []string{
+			"export repository protos",
+			"build osmia-v1.fds.binpb",
+			"build osmia-sdk.fds.binpb",
+		} {
+			if strings.Contains(err.Error(), unwanted) {
+				t.Errorf("unexpected error %q:\n%v", unwanted, err)
+			}
+		}
+	})
 }
 
 func TestRunCmdIncludesStdoutAndStderrOnFailure(t *testing.T) {
@@ -658,6 +806,7 @@ func TestBuildEnvPinning(t *testing.T) {
 		"GOAMD64=v3",
 		"GOARM64=v9.0",
 		"GOEXPERIMENT=arenas",
+		"GOFIPS140=latest",
 	}
 
 	assertEnv := func(t *testing.T, env []string, want map[string]string) {
@@ -684,6 +833,7 @@ func TestBuildEnvPinning(t *testing.T) {
 		"GOFLAGS":      "",
 		"GOENV":        "off",
 		"GOEXPERIMENT": "",
+		"GOFIPS140":    "off",
 	})
 	assertEnv(t, targetBuildEnv(hostile, buildTarget{goos: "darwin", goarch: "arm64"}), map[string]string{
 		"PATH":         "/usr/bin",
@@ -695,6 +845,7 @@ func TestBuildEnvPinning(t *testing.T) {
 		"GOAMD64":      "v1",
 		"GOARM64":      "v8.0",
 		"GOEXPERIMENT": "",
+		"GOFIPS140":    "off",
 	})
 }
 
@@ -754,6 +905,10 @@ deps:
 		{"duplicate googleapis", valid + "  - name: buf.build/googleapis/googleapis\n    commit: abcdef\n    digest: b5:1234\n", "more than once"},
 		{"malformed line", "version: v2\nnot-a-mapping\n", "malformed mapping"},
 		{"tab indentation", "version: v2\ndeps:\n\t- name: buf.build/googleapis/googleapis\n", "tab indentation"},
+		{"field before dep item", "version: v2\ndeps:\n    foo: bar\n", "malformed dep field"},
+		{"empty key", "version: v2\ndeps:\n  - name: buf.build/googleapis/googleapis\n    commit: abcdef\n    digest: b5:1234\n    : x\n", "malformed dep field"},
+		{"empty digest algorithm", "version: v2\ndeps:\n  - name: buf.build/googleapis/googleapis\n    commit: abcdef\n    digest: :1234\n", "invalid digest"},
+		{"indented entry after deps", "version: v2\ndeps:\n  - name: buf.build/googleapis/googleapis\n    commit: abcdef\n    digest: b5:1234\nother:\n  nested: val\n", "unexpected indented entry"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -952,6 +1107,7 @@ func TestFullBundleDeterminismAndVersionCoherence(t *testing.T) {
 		"GOAMD64=v3",
 		"GOENV=/nonexistent",
 		"GOEXPERIMENT=",
+		"GOFIPS140=latest",
 	}, "linux/amd64")
 	hClean, hHostile := sha256Hex(cleanOneBytes), sha256Hex(hostileOneBytes)
 	t.Logf("clean_linux_amd64=%s sha256=%s hostile_linux_amd64=%s sha256=%s",

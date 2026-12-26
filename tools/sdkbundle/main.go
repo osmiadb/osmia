@@ -22,9 +22,9 @@
 //     buf.build/googleapis/googleapis commit and digest in the repository's
 //     buf.lock; no floating BSR reference or hardcoded commit is used.
 //   - Cross-built binaries pin CGO_ENABLED=0, GOOS, GOARCH, GOFLAGS=, GOENV=off,
-//     GOAMD64=v1, GOARM64=v8.0, and GOEXPERIMENT=, strip VCS metadata and build
-//     IDs, and use -trimpath. Tool invocations also pin GOFLAGS=, GOENV=off, and
-//     GOEXPERIMENT=. Passing -X
+//     GOAMD64=v1, GOARM64=v8.0, GOEXPERIMENT=, and GOFIPS140=off, strip VCS
+//     metadata and build IDs, and use -trimpath. Tool invocations also pin
+//     GOFLAGS=, GOENV=off, GOEXPERIMENT=, and GOFIPS140=off. Passing -X
 //     github.com/osmiadb/osmia/internal/version.version=<version> stamps osmia;
 //     osmia-sdk-testserver does not link internal/version.
 //   - Archive output is written atomically via a temporary file in the output
@@ -259,34 +259,31 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 	var (
 		hasVersionV2 bool
 		inDeps       bool
-		itemIndent   = opt.None[int]()
-		cur          depEntry
-		inItem       bool
+		openItem     = opt.None[openDepItem]()
 		found        bool
 		pin          googleapisPin
 	)
 
 	flushItem := func() error {
-		if !inItem {
+		item, ok := openItem.Get()
+		if !ok {
 			return nil
 		}
-		inItem = false
-		entry := cur
-		cur = depEntry{}
-		if entry.name != googleapisModule {
+		openItem = opt.None[openDepItem]()
+		if item.entry.name != googleapisModule {
 			return nil
 		}
 		if found {
 			return fmt.Errorf("buf.lock lists %s more than once", googleapisModule)
 		}
-		if !isLowerHex(entry.commit) {
-			return fmt.Errorf("buf.lock entry %s has missing or non-hex commit %q", googleapisModule, entry.commit)
+		if !isLowerHex(item.entry.commit) {
+			return fmt.Errorf("buf.lock entry %s has missing or non-hex commit %q", googleapisModule, item.entry.commit)
 		}
-		if !isValidBufDigest(entry.digest) {
-			return fmt.Errorf("buf.lock entry %s has missing or invalid digest %q", googleapisModule, entry.digest)
+		if !isValidBufDigest(item.entry.digest) {
+			return fmt.Errorf("buf.lock entry %s has missing or invalid digest %q", googleapisModule, item.entry.digest)
 		}
 		found = true
-		pin = googleapisPin{commit: entry.commit, digest: entry.digest}
+		pin = googleapisPin{commit: item.entry.commit, digest: item.entry.digest}
 		return nil
 	}
 
@@ -308,7 +305,6 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 				return googleapisPin{}, err
 			}
 			inDeps = false
-			itemIndent = opt.None[int]()
 			key, val, ok := parseYAMLKeyValue(trimmed)
 			if !ok {
 				return googleapisPin{}, fmt.Errorf("buf.lock line %d: malformed mapping entry %q", lineNum+1, trimmed)
@@ -333,36 +329,36 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 		}
 
 		if after, ok := strings.CutPrefix(trimmed, "- "); ok {
-			if prevIndent, hasPrev := itemIndent.Get(); !hasPrev {
-				itemIndent = opt.Some(indent)
-			} else if indent != prevIndent {
+			if prev, hasPrev := openItem.Get(); hasPrev && indent != prev.indent {
 				return googleapisPin{}, fmt.Errorf("buf.lock line %d: inconsistent sequence indentation", lineNum+1)
 			}
 			if err := flushItem(); err != nil {
 				return googleapisPin{}, err
 			}
-			inItem = true
 			key, val, ok := parseYAMLKeyValue(strings.TrimSpace(after))
 			if !ok {
 				return googleapisPin{}, fmt.Errorf("buf.lock line %d: malformed dep entry %q", lineNum+1, trimmed)
 			}
-			if err := applyDepField(&cur, key, val, lineNum+1); err != nil {
+			var entry depEntry
+			if err := applyDepField(&entry, key, val, lineNum+1); err != nil {
 				return googleapisPin{}, err
 			}
+			openItem = opt.Some(openDepItem{indent: indent, entry: entry})
 			continue
 		}
 
-		curIndent, hasIndent := itemIndent.Get()
-		if !inItem || !hasIndent || indent <= curIndent {
+		item, ok := openItem.Get()
+		if !ok || indent <= item.indent {
 			return googleapisPin{}, fmt.Errorf("buf.lock line %d: malformed dep field %q", lineNum+1, trimmed)
 		}
 		key, val, ok := parseYAMLKeyValue(trimmed)
 		if !ok {
 			return googleapisPin{}, fmt.Errorf("buf.lock line %d: malformed dep field %q", lineNum+1, trimmed)
 		}
-		if err := applyDepField(&cur, key, val, lineNum+1); err != nil {
+		if err := applyDepField(&item.entry, key, val, lineNum+1); err != nil {
 			return googleapisPin{}, err
 		}
+		openItem = opt.Some(item)
 	}
 
 	if err := flushItem(); err != nil {
@@ -381,6 +377,11 @@ func renderGoogleapisLock(pin googleapisPin) []byte {
 	return []byte("version: v2\ndeps:\n  - name: " + googleapisModule +
 		"\n    commit: " + pin.commit +
 		"\n    digest: " + pin.digest + "\n")
+}
+
+type openDepItem struct {
+	indent int
+	entry  depEntry
 }
 
 type depEntry struct {
@@ -524,10 +525,9 @@ func buildBundle(repoDir string, cfg cliConfig) (_ string, err error) {
 	}
 
 	var (
-		errDefgen       error
-		errContractCopy error
-		errProto        error
-		wg              sync.WaitGroup
+		errDefgen error
+		errProto  error
+		wg        sync.WaitGroup
 	)
 
 	// Pre-flight 2: validate definitions and export osmia-spec.json.
@@ -542,23 +542,21 @@ func buildBundle(repoDir string, cfg cliConfig) (_ string, err error) {
 		}
 	})
 
-	// Stage spec/sdk-contract/.
-	wg.Go(func() {
-		contractSrc := filepath.Join(absRepo, filepath.FromSlash(contractSubDir))
-		contractDst := filepath.Join(stageDir, filepath.FromSlash(contractSubDir))
-		if cerr := copyTree(contractSrc, contractDst, 0o644); cerr != nil {
-			errContractCopy = fmt.Errorf("stage %s: %w", contractSubDir, cerr)
-		}
-	})
-
 	// Export offline-ready .proto sources and topologically ordered FileDescriptorSets.
 	wg.Go(func() {
 		errProto = exportProtosAndDescriptors(absRepo, pin, workDir, stageDir, toolEnv)
 	})
 
 	wg.Wait()
-	if err := errors.Join(errDefgen, errContractCopy, errProto); err != nil {
+	if err := errors.Join(errDefgen, errProto); err != nil {
 		return "", err
+	}
+
+	// Stage spec/sdk-contract/.
+	contractSrc := filepath.Join(absRepo, filepath.FromSlash(contractSubDir))
+	contractDst := filepath.Join(stageDir, filepath.FromSlash(contractSubDir))
+	if err := copyTree(contractSrc, contractDst, 0o644); err != nil {
+		return "", fmt.Errorf("stage %s: %w", contractSubDir, err)
 	}
 
 	// Stage target binaries.
@@ -804,6 +802,7 @@ func cleanToolEnv(base []string) []string {
 		"GOFLAGS=",
 		"GOENV=off",
 		"GOEXPERIMENT=",
+		"GOFIPS140=off",
 	)
 }
 

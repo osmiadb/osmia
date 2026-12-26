@@ -581,11 +581,14 @@ func TestRecoverJobHistoryCorruptRecordsOrderAndAmbiguity(t *testing.T) {
 	}
 	makeRec := func(jid ids.JobID) []byte {
 		b, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
-			ID:        jid,
-			Status:    jobfmt.StatusRunning{},
-			StartedAt: 1,
-			Owner:     jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Credential: jobfmt.NoCredential{}},
-			Spec:      jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLDelete{}, TargetTableID: 10, FrozenNow: 1},
+			ID:            jid,
+			Statement:     "",
+			Status:        jobfmt.StatusRunning{},
+			ProcessedRows: 0,
+			StartedAt:     1,
+			StopSeq:       0,
+			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+			Spec:          jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLDelete{}, TargetTableID: 10, FrozenNow: 1},
 		})
 		if err != nil {
 			t.Fatal(err)

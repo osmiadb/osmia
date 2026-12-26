@@ -1172,10 +1172,13 @@ func TestCheckRowWritesRejectsForegroundJobKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	recVal, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
-		ID:        jid,
-		Status:    jobfmt.StatusRunning{},
-		StartedAt: 1,
-		Owner:     jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Credential: jobfmt.NoCredential{}},
+		ID:            jid,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     1,
+		StopSeq:       0,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
 			Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1},
 			Statement:     jobfmt.DMLUpdate{},
@@ -1227,7 +1230,20 @@ func TestCheckRowWritesRejectsForegroundJobKeys(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			b := NewBatchRun(BatchRunConfig{Model: m, Changes: ch})
+			b := NewBatchRun(BatchRunConfig{
+				Model:        m,
+				Changes:      ch,
+				EventHist:    nil,
+				Tenant:       "",
+				SharedTables: nil,
+				IDs:          nil,
+				Numbers:      nil,
+				Recorded:     nil,
+				MissingName:  nil,
+				EmitFails:    nil,
+				EmitResult:   nil,
+				DLQFails:     nil,
+			})
 			p, perr := syntax.Parse("DELETE FROM t WHERE id = 1")
 			if perr != nil {
 				t.Fatal(perr)

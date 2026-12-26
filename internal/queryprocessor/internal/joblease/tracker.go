@@ -81,6 +81,10 @@ import (
 // while an operation or registration was active.
 var ErrTrackerReset = errors.New("table job lease tracker reset")
 
+// ErrCorruptRecord reports that an active_dml_job (0x2a) key or record
+// scanned during Reconcile could not be decoded or failed validation.
+var ErrCorruptRecord = errors.New("corrupt active DML job record")
+
 // View reads committed state for lease reconciliation and drop-kill planning.
 type View interface {
 	LSN() logentry.LSN
@@ -237,6 +241,9 @@ func NewTracker(shardID ids.ShardID, isGlobal bool, meta MetaClient, openView fu
 		openRegs:                map[uint64]context.CancelCauseFunc{},
 	}
 }
+
+// ShardID returns the shard ID tracked by t.
+func (t *Tracker) ShardID() ids.ShardID { return t.shardID }
 
 // Reset discards in-memory slot state, cancels every open Registration's
 // term-bound context synchronously with ErrTrackerReset, and marks the Tracker
@@ -696,22 +703,22 @@ func (t *Tracker) Reconcile(ctx context.Context) (ReconcileResult, error) {
 	scanErr := v.Scan(keys.ActiveDmlJob.Tag(), keys.ActiveDmlJob.End(), func(key, value []byte) error {
 		tn, jid, derr := keyspace.DecodeActiveDmlJobKey(key)
 		if derr != nil {
-			return derr
+			return fmt.Errorf("%w: %w", ErrCorruptRecord, derr)
 		}
 		rec, derr := jobfmt.DecodeJobRecord(value)
 		if derr != nil {
-			return derr
+			return fmt.Errorf("%w: %w", ErrCorruptRecord, derr)
 		}
 		if rec.ID != jid {
-			return fmt.Errorf("active_dml_job key %s holds record ID %s", jid, rec.ID)
+			return fmt.Errorf("%w: active_dml_job key %s holds record ID %s", ErrCorruptRecord, jid, rec.ID)
 		}
 		spec, ep, derr := dmlSpecAndEpoch(rec.Spec, tn, t.isGlobal)
 		if derr != nil {
-			return fmt.Errorf("active_dml_job %s: %w", jid, derr)
+			return fmt.Errorf("%w: active_dml_job %s: %w", ErrCorruptRecord, jid, derr)
 		}
 		tables, derr := specTableIDs(spec)
 		if derr != nil {
-			return fmt.Errorf("active_dml_job %s: %w", jid, derr)
+			return fmt.Errorf("%w: active_dml_job %s: %w", ErrCorruptRecord, jid, derr)
 		}
 		for _, tableID := range tables {
 			scannedByTable[tableID] = append(scannedByTable[tableID], scannedJob{id: jid, epoch: ep})

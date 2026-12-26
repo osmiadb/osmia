@@ -21,6 +21,7 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/types",
 			"commitrequest",
 			"format/colpart",
+			"format/jobfmt",
 			"format/keyspace",
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",

@@ -10,7 +10,9 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -89,7 +91,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 	job := metaJobs[i]
 
-	chunkCtx, doneChunk := r.chunks.begin(ctx, task.JobID, task.Expected.StopSeq)
+	chunkCtx, doneChunk := r.chunks.begin(ctx, task.JobID, opt.None[keyspace.Tenant](), task.Expected.StopSeq)
 	outcome, err := cfg.ExecuteDDLChunk(chunkCtx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
 	doneChunk()
 	if err != nil {

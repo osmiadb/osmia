@@ -208,9 +208,12 @@ func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, dberr.Ident, tenan
 func (m *pageTestTxn) CheckLive() error                                                 { return nil }
 func (m *pageTestTxn) UncommittedDrainOps() []txn.DrainOp                               { return nil }
 func (m *pageTestTxn) PurgeStreams(tenant.Key, bool)                                    {}
-func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error              { return nil }
-func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error                    { return nil }
-func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)                           { return 100, nil }
+func (m *pageTestTxn) FencePrecondition() (commitrequest.FencePrecondition, bool) {
+	return commitrequest.FencePrecondition{}, false
+}
+func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error { return nil }
+func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error       { return nil }
+func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++
 	return m.nextNum, nil

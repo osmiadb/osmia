@@ -62,7 +62,7 @@ type ShardRouter interface {
 }
 
 // StopBarrierTarget names the chunk executions that a job stop barrier stops.
-// It is StopOneJob or StopAllJobs.
+// It is StopOneJob, StopTenantJobs, or StopAllJobs.
 type StopBarrierTarget interface{ stopBarrierTarget() }
 
 // StopOneJob stops the chunks of JobID that run with a StopSeq below StopSeq.
@@ -72,12 +72,19 @@ type StopOneJob struct {
 	StopSeq uint64
 }
 
+// StopTenantJobs stops every local chunk of every job belonging to Tenant.
+// Tenant must name a tenant (HasTenant is true).
+type StopTenantJobs struct {
+	Tenant keyspace.Tenant
+}
+
 // StopAllJobs stops every chunk of every job and requests the cleanup of the
 // orphan progress keys, for a caller that does not know which jobs ended.
 type StopAllJobs struct{}
 
-func (StopOneJob) stopBarrierTarget()  {}
-func (StopAllJobs) stopBarrierTarget() {}
+func (StopOneJob) stopBarrierTarget()     {}
+func (StopTenantJobs) stopBarrierTarget() {}
+func (StopAllJobs) stopBarrierTarget()    {}
 
 // OutboxDrop describes what DROP OUTBOX discards and the DISK_FULL policy
 // stamped on its commit requests.

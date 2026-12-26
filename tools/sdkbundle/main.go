@@ -17,14 +17,19 @@
 //     osmia/defs/v1 or internal/v1), topologically ordered FileDescriptorSets
 //     (google-rpc.fds.binpb, osmia-v1.fds.binpb, osmia-sdk.fds.binpb), and
 //     bin/<goos>_<goarch>/{osmia,osmia-sdk-testserver}.
-//   - googleapis exports and descriptors are resolved strictly through buf.lock
-//     after validating the pinned buf.build/googleapis/googleapis commit and
-//     digest; no floating BSR reference or hardcoded commit is used.
-//   - Cross-built binaries disable cgo, strip VCS metadata and build IDs, use
-//     -trimpath, and stamp github.com/osmiadb/osmia/internal/version.version
-//     with the bundle version.
+//   - googleapis exports and descriptors are resolved strictly through a
+//     single-dependency buf.lock synthesized from the validated
+//     buf.build/googleapis/googleapis commit and digest in the repository's
+//     buf.lock; no floating BSR reference or hardcoded commit is used.
+//   - Cross-built binaries pin CGO_ENABLED=0, GOOS, GOARCH, GOFLAGS=, GOENV=off,
+//     GOAMD64=v1, GOARM64=v8.0, and GOEXPERIMENT=, strip VCS metadata and build
+//     IDs, and use -trimpath. Tool invocations also pin GOFLAGS=, GOENV=off, and
+//     GOEXPERIMENT=. Passing -X
+//     github.com/osmiadb/osmia/internal/version.version=<version> stamps osmia;
+//     osmia-sdk-testserver does not link internal/version.
 //   - Archive output is written atomically via a temporary file in the output
-//     directory and normalized for byte-for-byte determinism.
+//     directory, omits empty directories, and is normalized for byte-for-byte
+//     determinism.
 package main
 
 import (
@@ -37,7 +42,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/version"
@@ -118,7 +125,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "sdkbundle: %v\n", err)
 		return exitUsage
 	}
-	outPath, err := buildBundle(".", cfg, stderr)
+	outPath, err := buildBundle(".", cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "sdkbundle: %v\n", err)
 		return exitError
@@ -134,7 +141,7 @@ func parseArgs(args []string, stderr io.Writer) (cliConfig, error) {
 	fs := flag.NewFlagSet("sdkbundle", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	outDir := fs.String("out", defaultOutDir, "directory where osmia-sdk-spec_<version>.tar.gz is written")
-	rawVersion := fs.String("version", "", "canonical X.Y.Z SemVer stamped into the archive name, osmia-spec.json, and binaries (defaults to build version)")
+	rawVersion := fs.String("version", "", "canonical X.Y.Z SemVer stamped into the archive name, osmia-spec.json, and osmia binary (defaults to build version)")
 	rawTargets := fs.String("targets", defaultTargets, "comma-separated <goos>/<goarch> build targets")
 	prebuiltDir := fs.String("prebuilt-dir", "", "optional directory holding pre-built <goos>_<goarch>/{osmia,osmia-sdk-testserver} binaries")
 	if err := fs.Parse(args); err != nil {
@@ -252,7 +259,7 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 	var (
 		hasVersionV2 bool
 		inDeps       bool
-		itemIndent   = -1
+		itemIndent   = opt.None[int]()
 		cur          depEntry
 		inItem       bool
 		found        bool
@@ -264,22 +271,22 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 			return nil
 		}
 		inItem = false
-		if cur.name != googleapisModule {
-			cur = depEntry{}
+		entry := cur
+		cur = depEntry{}
+		if entry.name != googleapisModule {
 			return nil
 		}
 		if found {
 			return fmt.Errorf("buf.lock lists %s more than once", googleapisModule)
 		}
-		if !isLowerHex(cur.commit) {
-			return fmt.Errorf("buf.lock entry %s has missing or non-hex commit %q", googleapisModule, cur.commit)
+		if !isLowerHex(entry.commit) {
+			return fmt.Errorf("buf.lock entry %s has missing or non-hex commit %q", googleapisModule, entry.commit)
 		}
-		if !isValidBufDigest(cur.digest) {
-			return fmt.Errorf("buf.lock entry %s has missing or invalid digest %q", googleapisModule, cur.digest)
+		if !isValidBufDigest(entry.digest) {
+			return fmt.Errorf("buf.lock entry %s has missing or invalid digest %q", googleapisModule, entry.digest)
 		}
 		found = true
-		pin = googleapisPin{commit: cur.commit, digest: cur.digest}
-		cur = depEntry{}
+		pin = googleapisPin{commit: entry.commit, digest: entry.digest}
 		return nil
 	}
 
@@ -301,7 +308,7 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 				return googleapisPin{}, err
 			}
 			inDeps = false
-			itemIndent = -1
+			itemIndent = opt.None[int]()
 			key, val, ok := parseYAMLKeyValue(trimmed)
 			if !ok {
 				return googleapisPin{}, fmt.Errorf("buf.lock line %d: malformed mapping entry %q", lineNum+1, trimmed)
@@ -326,9 +333,9 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 		}
 
 		if after, ok := strings.CutPrefix(trimmed, "- "); ok {
-			if itemIndent == -1 {
-				itemIndent = indent
-			} else if indent != itemIndent {
+			if prevIndent, hasPrev := itemIndent.Get(); !hasPrev {
+				itemIndent = opt.Some(indent)
+			} else if indent != prevIndent {
 				return googleapisPin{}, fmt.Errorf("buf.lock line %d: inconsistent sequence indentation", lineNum+1)
 			}
 			if err := flushItem(); err != nil {
@@ -345,7 +352,8 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 			continue
 		}
 
-		if !inItem || indent <= itemIndent {
+		curIndent, hasIndent := itemIndent.Get()
+		if !inItem || !hasIndent || indent <= curIndent {
 			return googleapisPin{}, fmt.Errorf("buf.lock line %d: malformed dep field %q", lineNum+1, trimmed)
 		}
 		key, val, ok := parseYAMLKeyValue(trimmed)
@@ -369,6 +377,12 @@ func parseGoogleapisPin(data []byte) (googleapisPin, error) {
 	return pin, nil
 }
 
+func renderGoogleapisLock(pin googleapisPin) []byte {
+	return []byte("version: v2\ndeps:\n  - name: " + googleapisModule +
+		"\n    commit: " + pin.commit +
+		"\n    digest: " + pin.digest + "\n")
+}
+
 type depEntry struct {
 	name   string
 	commit string
@@ -376,21 +390,27 @@ type depEntry struct {
 }
 
 func applyDepField(d *depEntry, key, val string, lineNum int) error {
-	if val == "" {
-		return fmt.Errorf("buf.lock line %d: empty value for %s", lineNum, key)
-	}
 	switch key {
 	case "name":
+		if val == "" {
+			return fmt.Errorf("buf.lock line %d: empty value for name", lineNum)
+		}
 		if d.name != "" {
 			return fmt.Errorf("buf.lock line %d: duplicate field name", lineNum)
 		}
 		d.name = val
 	case "commit":
+		if val == "" {
+			return fmt.Errorf("buf.lock line %d: empty value for commit", lineNum)
+		}
 		if d.commit != "" {
 			return fmt.Errorf("buf.lock line %d: duplicate field commit", lineNum)
 		}
 		d.commit = val
 	case "digest":
+		if val == "" {
+			return fmt.Errorf("buf.lock line %d: empty value for digest", lineNum)
+		}
 		if d.digest != "" {
 			return fmt.Errorf("buf.lock line %d: duplicate field digest", lineNum)
 		}
@@ -451,13 +471,10 @@ func isLowerHex(s string) bool {
 
 func isValidBufDigest(s string) bool {
 	algo, sum, ok := strings.Cut(s, ":")
-	if !ok || algo == "" || !isLowerHex(sum) {
-		return false
-	}
-	return true
+	return ok && algo != "" && isLowerHex(sum)
 }
 
-func buildBundle(repoDir string, cfg cliConfig, stderr io.Writer) (_ string, err error) {
+func buildBundle(repoDir string, cfg cliConfig) (_ string, err error) {
 	absRepo, err := filepath.Abs(repoDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve repository root: %w", err)
@@ -471,7 +488,8 @@ func buildBundle(repoDir string, cfg cliConfig, stderr io.Writer) (_ string, err
 	if err != nil {
 		return "", fmt.Errorf("read buf.lock: %w", err)
 	}
-	if _, err := parseGoogleapisPin(lockBytes); err != nil {
+	pin, err := parseGoogleapisPin(lockBytes)
+	if err != nil {
 		return "", err
 	}
 
@@ -496,34 +514,55 @@ func buildBundle(repoDir string, cfg cliConfig, stderr io.Writer) (_ string, err
 		return "", fmt.Errorf("create stage directory: %w", err)
 	}
 
-	// Pre-flight 1: validate spec/sdk-contract/.
-	if err := runCmd(absRepo, nil, stderr, "go", "run", "./tools/sdkcontractcheck"); err != nil {
+	baseEnv := os.Environ()
+	toolEnv := cleanToolEnv(baseEnv)
+
+	// Pre-flight 1: validate spec/sdk-contract/ before spawning heavier export
+	// work so broken contract manifests fail fast with a single clean error.
+	if err := runCmd(absRepo, toolEnv, "go", "run", "./tools/sdkcontractcheck"); err != nil {
 		return "", fmt.Errorf("pre-flight sdkcontractcheck: %w", err)
 	}
 
+	var (
+		errDefgen       error
+		errContractCopy error
+		errProto        error
+		wg              sync.WaitGroup
+	)
+
 	// Pre-flight 2: validate definitions and export osmia-spec.json.
-	defgenDir := filepath.Join(workDir, "defgen")
-	if err := runCmd(absRepo, nil, stderr, "go", "run", "./tools/defgen", "-export", defgenDir, "-version", cfg.version.String()); err != nil {
-		return "", fmt.Errorf("pre-flight defgen -export: %w", err)
-	}
-	if err := copyRegularFile(filepath.Join(defgenDir, specFileName), filepath.Join(stageDir, specFileName), 0o644); err != nil {
-		return "", fmt.Errorf("stage %s: %w", specFileName, err)
-	}
+	wg.Go(func() {
+		defgenDir := filepath.Join(workDir, "defgen")
+		if cerr := runCmd(absRepo, toolEnv, "go", "run", "./tools/defgen", "-export", defgenDir, "-version", cfg.version.String()); cerr != nil {
+			errDefgen = fmt.Errorf("pre-flight defgen -export: %w", cerr)
+			return
+		}
+		if cerr := copyRegularFile(filepath.Join(defgenDir, specFileName), filepath.Join(stageDir, specFileName), 0o644); cerr != nil {
+			errDefgen = fmt.Errorf("stage %s: %w", specFileName, cerr)
+		}
+	})
 
 	// Stage spec/sdk-contract/.
-	contractSrc := filepath.Join(absRepo, filepath.FromSlash(contractSubDir))
-	contractDst := filepath.Join(stageDir, filepath.FromSlash(contractSubDir))
-	if err := copyTree(contractSrc, contractDst, 0o644); err != nil {
-		return "", fmt.Errorf("stage %s: %w", contractSubDir, err)
-	}
+	wg.Go(func() {
+		contractSrc := filepath.Join(absRepo, filepath.FromSlash(contractSubDir))
+		contractDst := filepath.Join(stageDir, filepath.FromSlash(contractSubDir))
+		if cerr := copyTree(contractSrc, contractDst, 0o644); cerr != nil {
+			errContractCopy = fmt.Errorf("stage %s: %w", contractSubDir, cerr)
+		}
+	})
 
 	// Export offline-ready .proto sources and topologically ordered FileDescriptorSets.
-	if err := exportProtosAndDescriptors(absRepo, lockBytes, workDir, stageDir, stderr); err != nil {
+	wg.Go(func() {
+		errProto = exportProtosAndDescriptors(absRepo, pin, workDir, stageDir, toolEnv)
+	})
+
+	wg.Wait()
+	if err := errors.Join(errDefgen, errContractCopy, errProto); err != nil {
 		return "", err
 	}
 
 	// Stage target binaries.
-	if err := stageBinaries(absRepo, cfg, stageDir, stderr); err != nil {
+	if err := stageBinaries(absRepo, baseEnv, cfg, stageDir); err != nil {
 		return "", err
 	}
 
@@ -535,7 +574,7 @@ func buildBundle(repoDir string, cfg cliConfig, stderr io.Writer) (_ string, err
 }
 
 func checkRepoRoot(repoDir string) error {
-	for _, rel := range []string{"buf.yaml", "buf.lock", contractSubDir + "/" + manifestFileName} {
+	for _, rel := range []string{"go.mod", "buf.yaml", "buf.lock", contractSubDir + "/" + manifestFileName} {
 		p := filepath.Join(repoDir, filepath.FromSlash(rel))
 		info, err := os.Stat(p)
 		if err != nil {
@@ -564,89 +603,115 @@ func validatePrebuiltDir(prebuiltDir string, targets []buildTarget) error {
 	return nil
 }
 
-func exportProtosAndDescriptors(repoDir string, lockBytes []byte, workDir, stageDir string, stderr io.Writer) error {
-	bufCmd := resolveBufCmd(repoDir)
+func exportProtosAndDescriptors(repoDir string, pin googleapisPin, workDir, stageDir string, toolEnv []string) error {
+	bufCmd := resolveBufCmd(repoDir, toolEnv)
 	runBuf := func(args ...string) error {
-		cmdArgs := append(append([]string{}, bufCmd[1:]...), args...)
-		return runCmd(repoDir, nil, stderr, bufCmd[0], cmdArgs...)
+		cmdArgs := slices.Concat(bufCmd[1:], args)
+		return runCmd(repoDir, toolEnv, bufCmd[0], cmdArgs...)
 	}
 
 	stageProto := filepath.Join(stageDir, "proto")
-	if err := os.MkdirAll(stageProto, 0o755); err != nil {
-		return fmt.Errorf("create staged proto directory: %w", err)
-	}
-
-	if err := runBuf("export", ".", "--path", "proto/osmia/v1", "--path", "proto/osmia/sdkcontract/v1", "-o", stageProto); err != nil {
-		return fmt.Errorf("export repository protos: %w", err)
-	}
-
-	// Build a temporary workspace locked to the repository's buf.lock so buf
-	// resolves buf.build/googleapis/googleapis strictly against the pinned
-	// commit and digest (including offline from the local buf cache).
-	rpcWS := filepath.Join(workDir, "rpc-ws")
-	rpcWSProto := filepath.Join(rpcWS, "proto")
-	if err := os.MkdirAll(rpcWSProto, 0o755); err != nil {
-		return fmt.Errorf("create googleapis export workspace: %w", err)
-	}
-	bufYAML := "version: v2\ndeps:\n  - " + googleapisModule + "\nmodules:\n  - path: proto\n"
-	if err := os.WriteFile(filepath.Join(rpcWS, "buf.yaml"), []byte(bufYAML), 0o644); err != nil {
-		return fmt.Errorf("write googleapis export buf.yaml: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(rpcWS, "buf.lock"), lockBytes, 0o644); err != nil {
-		return fmt.Errorf("write googleapis export buf.lock: %w", err)
-	}
-	stubProto := "syntax = \"proto3\";\npackage osmia_sdkbundle_stub;\nimport \"google/rpc/status.proto\";\nimport \"google/rpc/error_details.proto\";\n"
-	stubPath := filepath.Join(rpcWSProto, "stub.proto")
-	if err := os.WriteFile(stubPath, []byte(stubProto), 0o644); err != nil {
-		return fmt.Errorf("write googleapis stub proto: %w", err)
-	}
-
-	rpcExport := filepath.Join(workDir, "rpc-export")
-	if err := runBuf("export", rpcWS, "--path", stubPath, "-o", rpcExport); err != nil {
-		return fmt.Errorf("export pinned %s protos: %w", googleapisModule, err)
-	}
-	if err := os.Remove(filepath.Join(rpcExport, "stub.proto")); err != nil {
-		return fmt.Errorf("remove stub proto from export: %w", err)
-	}
-
-	if err := copyTree(rpcExport, stageProto, 0o644); err != nil {
-		return fmt.Errorf("stage %s protos: %w", googleapisModule, err)
-	}
-	if err := verifyExportedProtos(stageProto); err != nil {
-		return err
-	}
-
 	descDir := filepath.Join(stageProto, "descriptors")
 	if err := os.MkdirAll(descDir, 0o755); err != nil {
 		return fmt.Errorf("create descriptors directory: %w", err)
 	}
-	if err := runBuf(
-		"build", rpcExport,
-		"--as-file-descriptor-set",
-		"--path", filepath.Join(rpcExport, "google/rpc/status.proto"),
-		"--path", filepath.Join(rpcExport, "google/rpc/error_details.proto"),
-		"-o", filepath.Join(descDir, "google-rpc.fds.binpb"),
-	); err != nil {
-		return fmt.Errorf("build google-rpc.fds.binpb: %w", err)
+
+	repoExport := filepath.Join(workDir, "repo-export")
+	rpcExport := filepath.Join(workDir, "rpc-export")
+
+	var (
+		errRepoExport error
+		errRPCExport  error
+		errV1FDS      error
+		errSDKFDS     error
+		wg            sync.WaitGroup
+	)
+
+	wg.Go(func() {
+		if cerr := runBuf("export", ".", "--path", "proto/osmia/v1", "--path", "proto/osmia/sdkcontract/v1", "-o", repoExport); cerr != nil {
+			errRepoExport = fmt.Errorf("export repository protos: %w", cerr)
+		}
+	})
+
+	// Build a temporary workspace with a synthesized single-dependency buf.lock
+	// so buf resolves buf.build/googleapis/googleapis strictly against the
+	// validated commit and digest (including offline from the local buf cache).
+	wg.Go(func() {
+		rpcWS := filepath.Join(workDir, "rpc-ws")
+		rpcWSProto := filepath.Join(rpcWS, "proto")
+		if cerr := os.MkdirAll(rpcWSProto, 0o755); cerr != nil {
+			errRPCExport = fmt.Errorf("create googleapis export workspace: %w", cerr)
+			return
+		}
+		bufYAML := "version: v2\ndeps:\n  - " + googleapisModule + "\nmodules:\n  - path: proto\n"
+		if cerr := os.WriteFile(filepath.Join(rpcWS, "buf.yaml"), []byte(bufYAML), 0o644); cerr != nil {
+			errRPCExport = fmt.Errorf("write googleapis export buf.yaml: %w", cerr)
+			return
+		}
+		if cerr := os.WriteFile(filepath.Join(rpcWS, "buf.lock"), renderGoogleapisLock(pin), 0o644); cerr != nil {
+			errRPCExport = fmt.Errorf("write googleapis export buf.lock: %w", cerr)
+			return
+		}
+		stubProto := "syntax = \"proto3\";\npackage osmia_sdkbundle_stub;\nimport \"google/rpc/status.proto\";\nimport \"google/rpc/error_details.proto\";\n"
+		stubPath := filepath.Join(rpcWSProto, "stub.proto")
+		if cerr := os.WriteFile(stubPath, []byte(stubProto), 0o644); cerr != nil {
+			errRPCExport = fmt.Errorf("write googleapis stub proto: %w", cerr)
+			return
+		}
+		if cerr := runBuf("export", rpcWS, "--path", stubPath, "-o", rpcExport); cerr != nil {
+			errRPCExport = fmt.Errorf("export pinned %s protos: %w", googleapisModule, cerr)
+			return
+		}
+		if cerr := os.Remove(filepath.Join(rpcExport, "stub.proto")); cerr != nil {
+			errRPCExport = fmt.Errorf("remove stub proto from export: %w", cerr)
+			return
+		}
+		if cerr := runBuf(
+			"build", rpcExport,
+			"--as-file-descriptor-set",
+			"--path", filepath.Join(rpcExport, "google/rpc/status.proto"),
+			"--path", filepath.Join(rpcExport, "google/rpc/error_details.proto"),
+			"-o", filepath.Join(descDir, "google-rpc.fds.binpb"),
+		); cerr != nil {
+			errRPCExport = fmt.Errorf("build google-rpc.fds.binpb: %w", cerr)
+		}
+	})
+
+	wg.Go(func() {
+		if cerr := runBuf(
+			"build",
+			"--as-file-descriptor-set",
+			"--path", "proto/osmia/v1",
+			"-o", filepath.Join(descDir, "osmia-v1.fds.binpb"),
+		); cerr != nil {
+			errV1FDS = fmt.Errorf("build osmia-v1.fds.binpb: %w", cerr)
+		}
+	})
+
+	wg.Go(func() {
+		if cerr := runBuf(
+			"build",
+			"--as-file-descriptor-set",
+			"--path", "proto/osmia/v1",
+			"--path", "proto/osmia/sdkcontract/v1",
+			"-o", filepath.Join(descDir, "osmia-sdk.fds.binpb"),
+		); cerr != nil {
+			errSDKFDS = fmt.Errorf("build osmia-sdk.fds.binpb: %w", cerr)
+		}
+	})
+
+	wg.Wait()
+	if err := errors.Join(errRepoExport, errRPCExport, errV1FDS, errSDKFDS); err != nil {
+		return err
 	}
-	if err := runBuf(
-		"build",
-		"--as-file-descriptor-set",
-		"--path", "proto/osmia/v1",
-		"-o", filepath.Join(descDir, "osmia-v1.fds.binpb"),
-	); err != nil {
-		return fmt.Errorf("build osmia-v1.fds.binpb: %w", err)
+
+	if err := copyTree(repoExport, stageProto, 0o644); err != nil {
+		return fmt.Errorf("stage repository protos: %w", err)
 	}
-	if err := runBuf(
-		"build",
-		"--as-file-descriptor-set",
-		"--path", "proto/osmia/v1",
-		"--path", "proto/osmia/sdkcontract/v1",
-		"-o", filepath.Join(descDir, "osmia-sdk.fds.binpb"),
-	); err != nil {
-		return fmt.Errorf("build osmia-sdk.fds.binpb: %w", err)
+	if err := copyTree(rpcExport, stageProto, 0o644); err != nil {
+		return fmt.Errorf("stage %s protos: %w", googleapisModule, err)
 	}
-	return nil
+	return verifyExportedProtos(stageProto)
 }
 
 func verifyExportedProtos(protoDir string) error {
@@ -679,9 +744,10 @@ func verifyExportedProtos(protoDir string) error {
 	return nil
 }
 
-func resolveBufCmd(repoDir string) []string {
+func resolveBufCmd(repoDir string, toolEnv []string) []string {
 	cmd := exec.Command("go", "tool", "-n", "buf")
 	cmd.Dir = repoDir
+	cmd.Env = toolEnv
 	out, err := cmd.Output()
 	if err == nil {
 		bin := strings.TrimSpace(string(out))
@@ -694,15 +760,15 @@ func resolveBufCmd(repoDir string) []string {
 	return []string{"go", "tool", "buf"}
 }
 
-func stageBinaries(repoDir string, cfg cliConfig, stageDir string, stderr io.Writer) error {
+func stageBinaries(repoDir string, baseEnv []string, cfg cliConfig, stageDir string) error {
 	ldflags := "-s -w -buildid= -X " + versionLDFlagVar + "=" + cfg.version.String()
-	baseEnv := os.Environ()
 	prebuilt, usePrebuilt := cfg.prebuiltDir.Get()
 	for _, t := range cfg.targets {
 		dstDir := filepath.Join(stageDir, "bin", t.dirName())
 		if err := os.MkdirAll(dstDir, 0o755); err != nil {
 			return fmt.Errorf("create binary directory for %s: %w", t, err)
 		}
+		env := targetBuildEnv(baseEnv, t)
 		for _, bin := range bundleBinNames {
 			dst := filepath.Join(dstDir, bin)
 			if usePrebuilt {
@@ -712,15 +778,9 @@ func stageBinaries(repoDir string, cfg cliConfig, stageDir string, stderr io.Wri
 				}
 				continue
 			}
-			env := replaceEnv(baseEnv,
-				"CGO_ENABLED=0",
-				"GOOS="+string(t.goos),
-				"GOARCH="+string(t.goarch),
-			)
 			if err := runCmd(
 				repoDir,
 				env,
-				stderr,
 				"go",
 				"build",
 				"-trimpath",
@@ -737,6 +797,24 @@ func stageBinaries(repoDir string, cfg cliConfig, stageDir string, stderr io.Wri
 		}
 	}
 	return nil
+}
+
+func cleanToolEnv(base []string) []string {
+	return replaceEnv(base,
+		"GOFLAGS=",
+		"GOENV=off",
+		"GOEXPERIMENT=",
+	)
+}
+
+func targetBuildEnv(base []string, t buildTarget) []string {
+	return replaceEnv(cleanToolEnv(base),
+		"CGO_ENABLED=0",
+		"GOOS="+string(t.goos),
+		"GOARCH="+string(t.goarch),
+		"GOAMD64=v1",
+		"GOARM64=v8.0",
+	)
 }
 
 func replaceEnv(base []string, overrides ...string) []string {
@@ -756,20 +834,31 @@ func replaceEnv(base []string, overrides ...string) []string {
 	return append(out, overrides...)
 }
 
-func runCmd(dir string, env []string, stderr io.Writer, name string, args ...string) error {
+func runCmd(dir string, env []string, name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
 	if env != nil {
 		cmd.Env = env
 	}
-	var errBuf bytes.Buffer
-	cmd.Stdout = io.Discard
-	cmd.Stderr = &errBuf
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if errBuf.Len() > 0 {
-			_, _ = stderr.Write(errBuf.Bytes())
-		}
-		return fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		return formatCmdError(name, args, err, stdout.Bytes(), stderr.Bytes())
 	}
 	return nil
+}
+
+func formatCmdError(name string, args []string, err error, stdout, stderr []byte) error {
+	var b strings.Builder
+	if out := bytes.TrimSpace(stdout); len(out) > 0 {
+		_, _ = fmt.Fprintf(&b, "\nstdout:\n%s", out)
+	}
+	if errOut := bytes.TrimSpace(stderr); len(errOut) > 0 {
+		_, _ = fmt.Fprintf(&b, "\nstderr:\n%s", errOut)
+	}
+	if b.Len() == 0 {
+		return fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+	}
+	return fmt.Errorf("%s %s: %w%s", name, strings.Join(args, " "), err, b.String())
 }

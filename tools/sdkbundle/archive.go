@@ -26,18 +26,33 @@ const (
 
 var epochUTC = time.Unix(0, 0).UTC()
 
-type archiveEntry struct {
+type archiveEntry interface {
+	isArchiveEntry()
+	entryPath() string
+}
+
+type archiveDirEntry struct {
+	relPath string
+}
+
+func (archiveDirEntry) isArchiveEntry()     {}
+func (e archiveDirEntry) entryPath() string { return e.relPath }
+
+type archiveFileEntry struct {
 	relPath string
 	absPath string
-	isDir   bool
 	size    int64
 }
 
-// writeDeterministicTarGz writes all directories and regular files under
-// stageDir into <outDir>/osmia-sdk-spec_<ver>.tar.gz atomically with
-// normalized tar (USTAR, epoch mtime, zero uid/gid/names, 0755 for dirs and
-// bin/ files, 0644 otherwise) and gzip (OS=255, zero mtime, empty metadata)
-// headers sorted lexicographically by clean relative path.
+func (archiveFileEntry) isArchiveEntry()     {}
+func (e archiveFileEntry) entryPath() string { return e.relPath }
+
+// writeDeterministicTarGz writes all regular files under stageDir and their
+// ancestor directories into <outDir>/osmia-sdk-spec_<ver>.tar.gz atomically
+// with normalized tar (USTAR, epoch mtime, zero uid/gid/names, 0755 for dirs
+// and bin/ files, 0644 otherwise) and gzip (OS=255, zero mtime, empty metadata)
+// headers sorted lexicographically by clean relative path. Empty directories
+// are omitted so checkouts without empty directories produce identical bytes.
 func writeDeterministicTarGz(stageDir, outDir string, ver semver) (outPath string, err error) {
 	entries, err := collectArchiveEntries(stageDir)
 	if err != nil {
@@ -78,6 +93,7 @@ func writeDeterministicTarGz(stageDir, outDir string, ver semver) (outPath strin
 }
 
 func collectArchiveEntries(stageDir string) ([]archiveEntry, error) {
+	dirs := map[string]bool{}
 	var entries []archiveEntry
 	err := filepath.WalkDir(stageDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -101,17 +117,18 @@ func collectArchiveEntries(stageDir string) ([]archiveEntry, error) {
 		mode := info.Mode()
 		switch {
 		case mode.IsDir():
-			entries = append(entries, archiveEntry{
-				relPath: slash,
-				absPath: p,
-				isDir:   true,
-			})
+			// Emit directory entries only as ancestors of regular files.
+			return nil
 		case mode.IsRegular():
-			entries = append(entries, archiveEntry{
+			entries = append(entries, archiveFileEntry{
 				relPath: slash,
 				absPath: p,
 				size:    info.Size(),
 			})
+			for dir := path.Dir(slash); dir != "." && !dirs[dir]; dir = path.Dir(dir) {
+				dirs[dir] = true
+				entries = append(entries, archiveDirEntry{relPath: dir})
+			}
 		default:
 			return fmt.Errorf("unsupported non-regular entry %q (mode %s)", slash, mode)
 		}
@@ -123,7 +140,7 @@ func collectArchiveEntries(stageDir string) ([]archiveEntry, error) {
 	// Sort by raw relPath before adding trailing "/" for directories so parent
 	// directories always precede their children even beside hyphenated names.
 	slices.SortFunc(entries, func(a, b archiveEntry) int {
-		return cmp.Compare(a.relPath, b.relPath)
+		return cmp.Compare(a.entryPath(), b.entryPath())
 	})
 	return entries, nil
 }
@@ -139,8 +156,9 @@ func streamTarGz(w io.Writer, entries []archiveEntry) (err error) {
 		err = errors.Join(err, tw.Close(), gw.Close())
 	}()
 
-	for _, e := range entries {
-		if e.isDir {
+	for _, entry := range entries {
+		switch e := entry.(type) {
+		case archiveDirEntry:
 			hdr := &tar.Header{
 				Format:   tar.FormatUSTAR,
 				Typeflag: tar.TypeDir,
@@ -151,25 +169,25 @@ func streamTarGz(w io.Writer, entries []archiveEntry) (err error) {
 			if werr := tw.WriteHeader(hdr); werr != nil {
 				return fmt.Errorf("write directory header %s: %w", e.relPath, werr)
 			}
-			continue
-		}
-		mode := int64(dataFileMode)
-		if strings.HasPrefix(e.relPath, "bin/") {
-			mode = execFileMode
-		}
-		hdr := &tar.Header{
-			Format:   tar.FormatUSTAR,
-			Typeflag: tar.TypeReg,
-			Name:     e.relPath,
-			Size:     e.size,
-			Mode:     mode,
-			ModTime:  epochUTC,
-		}
-		if werr := tw.WriteHeader(hdr); werr != nil {
-			return fmt.Errorf("write file header %s: %w", e.relPath, werr)
-		}
-		if cerr := writeFileContents(tw, e.absPath, e.relPath); cerr != nil {
-			return cerr
+		case archiveFileEntry:
+			mode := int64(dataFileMode)
+			if strings.HasPrefix(e.relPath, "bin/") {
+				mode = execFileMode
+			}
+			hdr := &tar.Header{
+				Format:   tar.FormatUSTAR,
+				Typeflag: tar.TypeReg,
+				Name:     e.relPath,
+				Size:     e.size,
+				Mode:     mode,
+				ModTime:  epochUTC,
+			}
+			if werr := tw.WriteHeader(hdr); werr != nil {
+				return fmt.Errorf("write file header %s: %w", e.relPath, werr)
+			}
+			if cerr := writeFileContents(tw, e.absPath, e.relPath); cerr != nil {
+				return cerr
+			}
 		}
 	}
 	return nil
@@ -212,7 +230,8 @@ func copyTree(srcDir, dstDir string, fileMode fs.FileMode) error {
 		dst := filepath.Join(dstDir, rel)
 		switch {
 		case info.Mode().IsDir():
-			return os.MkdirAll(dst, dirMode)
+			// Skip empty directories; copyRegularFile creates parents on demand.
+			return nil
 		case info.Mode().IsRegular():
 			return copyRegularFile(p, dst, fileMode)
 		default:

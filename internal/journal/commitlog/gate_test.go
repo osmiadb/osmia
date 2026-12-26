@@ -3,6 +3,7 @@ package commitlog
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -349,8 +350,18 @@ func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 	})
 
 	t.Run("fail", func(t *testing.T) {
-		var f faults
-		fsys := hookFS(vfs.NewMem(), f.hook)
+		// The sync of a segment waits for release and then fails, so the
+		// writer cannot fail the CommitLog before release.
+		var holdSync bool
+		releaseSync := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseSync) })
+		fsys := hookFS(vfs.NewMem(), func(op, path string) error {
+			if holdSync && op == opSync && isSegment(path) {
+				<-releaseSync
+				return errInjected
+			}
+			return nil
+		})
 		var (
 			c          *CommitLog
 			presses    int
@@ -368,8 +379,11 @@ func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 			},
 		})
 		c = mustOpen(t, fsys, Options{Gate: g})
+		// Deferred calls run before the Close of mustOpen, which waits for
+		// the writer.
+		defer release()
 		s := mustShard(t, c, "s0")
-		f.arm(opSync, isSegment)
+		holdSync = true
 		first := journaltest.MustAppend(t, t.Context(), s, []byte("fail-me"))
 		res, err := s.Append(t.Context(), []byte("blocked"))
 		if err != nil {
@@ -382,6 +396,7 @@ func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 		if presses != 1 || !sawPending {
 			t.Fatalf("OnPress presses=%d sawPending=%v, want 1 and true", presses, sawPending)
 		}
+		release()
 		if werr := s.WaitCommitted(t.Context(), first); !errors.Is(werr, journal.ErrWriteFailed) {
 			t.Fatalf("WaitCommitted = %v, want ErrWriteFailed", werr)
 		}

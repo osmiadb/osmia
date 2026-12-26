@@ -56,6 +56,7 @@ func (a *Adjudicator) runBatch(ctx context.Context, fn func(ops batchOps) error)
 
 func (a *Adjudicator) lockedBatch(ctx context.Context) batchRunner {
 	return func(fn func(ops batchOps) error) error {
+		commitrequest.RunWaitHook(ctx)
 		if err := a.lock(ctx); err != nil {
 			return err
 		}

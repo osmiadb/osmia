@@ -45,6 +45,7 @@ func (l leader) numbers() NumberAllocator {
 
 func (l leader) read(ctx context.Context, key []byte) commitrequest.ReadCounter {
 	return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+		commitrequest.RunWaitHook(ctx)
 		if err := l.waitApplied(ctx, from); err != nil {
 			return 0, 0, err
 		}

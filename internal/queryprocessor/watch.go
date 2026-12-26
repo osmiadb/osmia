@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/watchscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -337,6 +338,7 @@ type watchPhase1Ctx struct {
 	parsed   *syntax.Parsed
 	qAST     *syntax.Query
 	page     exec.PageRequest
+	seatStmt *seats.Statement
 }
 
 type watchPhase1Meta struct {
@@ -424,6 +426,12 @@ func runWatchPhase1(
 			minLSN = max(minLSN, refLSN)
 		}
 	}
+	var seatStmt *seats.Statement
+	if sp.seats != nil {
+		seatStmt = seats.NewStatement()
+		inFlightHandle.SetWaiting(seatStmt.IsWaiting)
+		defer inFlightHandle.SetWaiting(nil)
+	}
 	p1c := watchPhase1Ctx{
 		sp:       sp,
 		targetID: targetID,
@@ -431,6 +439,7 @@ func runWatchPhase1(
 		parsed:   parsed,
 		qAST:     qAST,
 		page:     page,
+		seatStmt: seatStmt,
 	}
 	for {
 		s, err := sp.sharedRefs.TenantSnapshot(p1Ctx, req.Tenant, minLSN)
@@ -594,7 +603,14 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 					if testport.Enabled {
 						testport.StallContext(ctx, testport.Clock, testport.WatchPhase1Hold)
 					}
-					if _, runErr = exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{}); runErr == nil {
+					func() {
+						if sp.seats != nil {
+							q.Account().EnableSeats(sp.seats, p1c.seatStmt)
+							defer q.Account().FinishStatement()
+						}
+						_, runErr = exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{})
+					}()
+					if runErr == nil {
 						surviving, runErr = resolveWatchTargets(q.Catalog(), snap.cp.Bound.Privileges)
 					}
 				}

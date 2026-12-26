@@ -200,6 +200,9 @@ func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Resu
 	if mismatch {
 		sp.Rollback()
 		m.d.paths.forget()
+		if err := m.d.acct.Pass(0); err != nil {
+			return Result{}, false, err
+		}
 		return Result{}, false, nil
 	}
 

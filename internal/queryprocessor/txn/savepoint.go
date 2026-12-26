@@ -193,7 +193,7 @@ func (s *Savepoint) ConfirmNumbers(takes []commitrequest.CounterTake) (commitreq
 		}
 		uses[k] = u
 	}
-	res, err := t.alloc.lead.TakeNumbersIfMatch(t.acct.Request().Context(), takes, t.snaps.LSN())
+	res, err := t.alloc.lead.TakeNumbersIfMatch(waitHookCtx(t), takes, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return nil, counterDeletedErr(err)
 	}

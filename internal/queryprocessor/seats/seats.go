@@ -367,6 +367,9 @@ func (t *Turn) Enable(pool *Pool, stmt *Statement) {
 	t.stmt = stmt
 }
 
+// Enabled reports whether t is attached to a Pool.
+func (t *Turn) Enabled() bool { return t.pool != nil }
+
 // Heavy reports whether t has reached HeavyAfter or inherited heavy state from
 // a ForkJoin parent.
 func (t *Turn) Heavy() bool { return t.heavy }

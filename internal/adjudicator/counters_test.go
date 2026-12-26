@@ -80,6 +80,48 @@ func written(t *testing.T, j *journal, lsn logentry.LSN, key string) (uint64, bo
 	return 0, false
 }
 
+func TestTakeNumbersIfMatchWaitHookBeforeLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{
+			Journal:         j,
+			Clock:           fixedClock{},
+			MaxHeldCounters: 1,
+			FlushCounters:   1,
+			ReadChunk:       as.readChunk(t),
+		})
+		s := &state{values: map[string]uint64{}}
+		alone, err := a.Alone(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hookCalls int
+		ctx := commitrequest.WithWaitHook(t.Context(), func() { hookCalls++ })
+		takes := []commitrequest.CounterTake{
+			{Mark: counterMark("k1"), Limit: 100, Floor: 0, Want: 1},
+			{Mark: counterMark("k2"), Limit: 100, Floor: 0, Want: 1},
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := a.TakeNumbersIfMatch(ctx, takes, fresh, func(k []byte) commitrequest.ReadCounter { return s.read(string(k)) })
+			done <- err
+		}()
+		synctest.Wait()
+		if hookCalls != 1 {
+			alone.End()
+			if err := <-done; err != nil {
+				t.Errorf("TakeNumbersIfMatch: %v", err)
+			}
+			t.Fatalf("hookCalls before lockedBatch = %d, want 1", hookCalls)
+		}
+		alone.End()
+		if err := <-done; err != nil {
+			t.Fatalf("TakeNumbersIfMatch: %v", err)
+		}
+	})
+}
+
 // A counter gives the numbers after the value that it read, each once, in
 // increasing order, and reads the state once. A CounterRaise commit raises
 // the counter when it is higher. After the highest number of the counter,

@@ -176,6 +176,11 @@ func (t *Transaction) EnableSeats(pool *seats.Pool, stmt *seats.Statement) {
 	t.turn.Enable(pool, stmt)
 }
 
+// HasSeats reports whether t is opted into a heavy-statement seat Pool.
+func (t *Transaction) HasSeats() bool {
+	return t.turn.Enabled()
+}
+
 // ResetTurn clears per-statement work units and heavy state while preserving
 // cumulative WaitDuration. Only the top-level statement owner calls ResetTurn
 // at statement start; Transaction.Statement never calls it.

@@ -69,6 +69,14 @@ type counterUse struct {
 // that deleted the counter took its floor away.
 func (u *counterUse) idle() bool { return u.taken == 0 && u.floor == 0 }
 
+func waitHookCtx(t *Tx) context.Context {
+	ctx := t.acct.Request().Context()
+	if !t.acct.HasSeats() {
+		return ctx
+	}
+	return commitrequest.WithWaitHook(ctx, t.acct.Yield)
+}
+
 // TakeNumber returns the next number of the counter of the mark m, which
 // writes a counter with the value commitrequest.Counter, or 0 when the
 // counter gave limit, its highest number. The number is above the floor to
@@ -88,7 +96,7 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snaps.LSN())
+	n, err := t.alloc.lead.TakeNumber(waitHookCtx(t), m, limit, u.floor, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, counterDeletedErr(err)
 	}
@@ -180,7 +188,7 @@ func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, e
 		return 0, err
 	}
 	u.internal = true
-	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, 0, t.snaps.LSN())
+	n, err := t.alloc.lead.TakeNumber(waitHookCtx(t), m, math.MaxUint64, 0, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the row ID counter of the table; run the transaction again from its begin"), err)
 	}

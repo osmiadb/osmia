@@ -242,12 +242,13 @@ func (p rowPipeline) runSkipStaged[T any](rr rowRunner, env *bind.Env, apply fun
 			if err := applied.Add(uint32(c.row), err); err != nil {
 				return nil, &rowwrite.RowError{Row: c.row, Err: err}
 			}
-			continue
-		}
-		if v, ok := out.Get(); ok {
+		} else if v, ok := out.Get(); ok {
 			if err := commit(c.row, v); err != nil {
 				return nil, &rowwrite.RowError{Row: c.row, Err: err}
 			}
+		}
+		if err := rr.acct.Pass(0); err != nil {
+			return nil, &rowwrite.RowError{Row: c.row, Err: err}
 		}
 	}
 	return mergeRowErrors(evaluated.recorded, applied.recorded)

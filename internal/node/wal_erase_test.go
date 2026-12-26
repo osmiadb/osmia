@@ -82,8 +82,10 @@ func TestTheBytesOfADeletedRowLeaveTheCommitLogWithinAnHour(t *testing.T) {
 						t.Fatal(err)
 					}
 					applyEach(t, n, [][]byte{data})
-					// The apply arms the deadline after it publishes the LSN.
-					synctest.Wait()
+					// Wait for Apply (including AfterApply arming dueAt) to finish;
+					// avoid synctest.Wait because the checkpoint stage may invoke
+					// this callback from a non-root goroutine.
+					<-n.global.run.waitPassed(n.global.machine.AppliedLSN())
 				}
 				other := func() {
 					write(logentry.TablePut{Key: fmt.Appendf(nil, "other%06d", writes), Value: []byte("v")})

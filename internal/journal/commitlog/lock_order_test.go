@@ -67,6 +67,9 @@ func TestCheckpointRotationDoesNotBlockSegmentInstall(t *testing.T) {
 		appendCommitted(t, s0, payload("s0", 1))
 		appendCommitted(t, s1, payload("s1", 1))
 		appendCommitted(t, s2, payload("s2", 1))
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
 		if err := s0.Checkpointed(1); err != nil {
 			t.Fatalf("s0.Checkpointed(1): %v", err)
 		}
@@ -79,26 +82,29 @@ func TestCheckpointRotationDoesNotBlockSegmentInstall(t *testing.T) {
 
 		appendCommitted(t, s0, payload("s0", 2))
 		appendCommitted(t, s1, payload("s1", 2))
-		// Checkpoint s0(2) rotates to segB; segA remains pinned by s1#2.
+		// Checkpoint s0(2) and Cut to segB; segA remains pinned by s1#2.
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
 		if err := s0.Checkpointed(2); err != nil {
 			t.Fatalf("s0.Checkpointed(2): %v", err)
 		}
 		// Write s2#2 into segB (already in header, so no rotation) so
-		// PendingBytes > 0 and reads on s2 stay live while s1 rotates.
+		// PendingBytes > 0 and reads on s2 stay live while Cut rotates.
 		appendCommitted(t, s2, payload("s2", 2))
 
-		// Hold the sync of the next .tmp segment so s1.Checkpointed(2) stays
-		// blocked waiting on rotation completion before reclaiming segA.
+		// Hold the sync of the next .tmp segment so Cut stays blocked waiting
+		// on rotation completion while concurrent reads and appends proceed.
 		armMu.Lock()
 		armed = true
 		armMu.Unlock()
 
 		cpErr := make(chan error, 1)
-		go func() { cpErr <- s1.Checkpointed(2) }()
+		go func() { cpErr <- c.Cut() }()
 		<-rotEntered
 
-		// While s1.Checkpointed(2) waits on rotation, reads, metadata queries,
-		// and appends on another shard must not deadlock.
+		// While Cut waits on rotation, reads, metadata queries, and appends on
+		// another shard must not deadlock.
 		if got := s0.CommittedLSN(); got != 2 {
 			t.Errorf("s0.CommittedLSN = %d while rotation blocked, want 2", got)
 		}
@@ -111,10 +117,16 @@ func TestCheckpointRotationDoesNotBlockSegmentInstall(t *testing.T) {
 
 		releaseOnce()
 		if err := <-cpErr; err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
+		if err := s1.Checkpointed(2); err != nil {
 			t.Fatalf("s1.Checkpointed(2): %v", err)
 		}
 		if err := s2.WaitCommitted(t.Context(), at(lsn3)); err != nil {
 			t.Fatalf("s2.WaitCommitted(%d): %v", lsn3, err)
+		}
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
 		}
 		if err := s2.Checkpointed(3); err != nil {
 			t.Fatalf("s2.Checkpointed(3): %v", err)
@@ -460,6 +472,9 @@ func TestReadShardReclaimedDuringRead(t *testing.T) {
 	// share one segment without triggering a shard-registration rotation.
 	appendCommitted(t, s0, payload("s0", 1))
 	appendCommitted(t, s1, payload("s1", 1))
+	if err := c.Cut(); err != nil {
+		t.Fatalf("Cut: %v", err)
+	}
 	if err := s0.Checkpointed(1); err != nil {
 		t.Fatalf("s0.Checkpointed(1): %v", err)
 	}
@@ -475,29 +490,33 @@ func TestReadShardReclaimedDuringRead(t *testing.T) {
 	}
 	targetSeg := filepath.Join(dir, segs[0])
 
-	// Checkpoint s0(2) so targetSeg stays pinned only by s1#2 and s0's
-	// checkpoint floor at 2 is already persisted.
+	// Cut so targetSeg is closed and pinned only by s1#2 after s0 checkpoints.
+	if err := c.Cut(); err != nil {
+		t.Fatalf("Cut: %v", err)
+	}
 	if err := s0.Checkpointed(2); err != nil {
 		t.Fatalf("s0.Checkpointed(2): %v", err)
 	}
 
-	// Pause the next rotation segment's .tmp sync so InstallSegment cannot
+	// Pause a subsequent rotation segment's .tmp sync so InstallSegment cannot
 	// contend on readMu.Lock while we force TakeReclaimable behind readShard's
 	// header ReadAt.
+	appendCommitted(t, s0, payload("s0", 3))
 	armMu.Lock()
 	pauseTmpSync = true
 	armMu.Unlock()
 
-	step := c.state.AdvanceCheckpoint(s1.shard, 2)
-	adv, ok := step.(logstate.CheckpointAdvanced)
+	cutStep := c.state.RequestCut()
+	cutPending, ok := cutStep.(logstate.CutPending)
 	if !ok {
-		t.Fatalf("AdvanceCheckpoint(s1, 2) = %T, want CheckpointAdvanced", step)
+		t.Fatalf("RequestCut = %T, want CutPending", cutStep)
 	}
-	rot, ok := adv.Rotation.(logstate.PendingRotation)
-	if !ok {
-		t.Fatalf("AdvanceCheckpoint(s1, 2) rotation = %T, want PendingRotation", adv.Rotation)
-	}
+	rot := cutPending.Rotation
 	<-tmpSyncEntered
+
+	if _, ok := c.state.AdvanceCheckpoint(s1.shard, 2).(logstate.CheckpointAdvanced); !ok {
+		t.Fatalf("AdvanceCheckpoint(s1, 2) did not return CheckpointAdvanced")
+	}
 
 	armMu.Lock()
 	pauseHeaderPath = targetSeg

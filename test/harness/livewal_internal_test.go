@@ -431,6 +431,9 @@ func TestCopyLiveWALActiveTailExtendedAndArchivedBetweenPasses(t *testing.T) {
 			if _, err := os.Stat(segmentFilePath(walDir, nextSeq)); err == nil {
 				t.Fatalf("expected frame B to extend active segment %d before rotation", activeSeq)
 			}
+			if err := cl.Cut(); err != nil {
+				t.Fatalf("cut before checkpoint frame B: %v", err)
+			}
 			if err := meta.Checkpointed(lsnB); err != nil {
 				t.Fatalf("checkpoint frame B: %v", err)
 			}
@@ -442,6 +445,9 @@ func TestCopyLiveWALActiveTailExtendedAndArchivedBetweenPasses(t *testing.T) {
 			}
 			lsnC := appendWALEntry(t, ctx, meta, frameC)
 			want = append(want, commitlog.FrameEntry{ShardID: shardmap.MetaID, LSN: lsnC, Data: frameC})
+			if err := cl.Cut(); err != nil {
+				t.Fatalf("cut before checkpoint frame C: %v", err)
+			}
 			if err := meta.Checkpointed(lsnC); err != nil {
 				t.Fatalf("checkpoint frame C: %v", err)
 			}

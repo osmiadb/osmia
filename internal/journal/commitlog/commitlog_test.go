@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -170,8 +171,12 @@ func TestSegmentReclamationIdleShardAndPendingBytes(t *testing.T) {
 		t.Fatalf("PendingBytes = %d, want > 0 while s0 is uncheckpointed", c.PendingBytes())
 	}
 
-	// Write more entries on s0 across several new segments.
+	// Write more entries on s0 across several new segments, then Cut before
+	// checkpointing s0 so every entry sits in a sealed segment.
 	appendCommitted(t, s0, payload("shard_0", 2), payload("shard_0", 3), payload("shard_0", 4))
+	if err := c.Cut(); err != nil {
+		t.Fatal(err)
+	}
 	if err := s0.Checkpointed(4); err != nil {
 		t.Fatal(err)
 	}
@@ -212,6 +217,36 @@ func TestSegmentReclamationIdleShardAndPendingBytes(t *testing.T) {
 	checkCollected(t, collect(t, idle, 2), 2, payloads("shard_idle", 3, 3))
 }
 
+func TestCutReclaimsAlreadyCheckpointedSealedSegment(t *testing.T) {
+	fsys := vfs.NewMem()
+	opts := Options{SegmentSize: 1 << 20}
+	c := mustOpen(t, fsys, opts)
+	s0 := mustShard(t, c, "shard_0")
+
+	// Write entries into the active segment and checkpoint them without rotating,
+	// so the active segment holds only already-checkpointed entries.
+	appendCommitted(t, s0, payload("s0", 1), payload("s0", 2))
+	if err := s0.Checkpointed(2); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(segments(t, fsys)); got != 1 {
+		t.Fatalf("segments before Cut = %v, want 1 active segment", segments(t, fsys))
+	}
+
+	// Cut seals that segment and must reclaim it immediately even though no
+	// newer write triggers Checkpointed.
+	if err := c.Cut(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(segments(t, fsys)); got != 1 {
+		t.Fatalf("segments after Cut = %v, want 1 empty active segment", segments(t, fsys))
+	}
+	if got := c.PendingBytes(); got != 0 {
+		t.Fatalf("PendingBytes after Cut = %d, want 0", got)
+	}
+	mustClose(t, c)
+}
+
 func TestStaggeredCheckpointsAcrossSharedSegment(t *testing.T) {
 	fsys := vfs.NewMem()
 	opts := Options{SegmentSize: 1 << 20}
@@ -227,8 +262,12 @@ func TestStaggeredCheckpointsAcrossSharedSegment(t *testing.T) {
 	if err := s0.Checkpointed(1); err != nil {
 		t.Fatal(err)
 	}
-	// Now both s0(2) and s1(2) sit in the newest segment. Checkpoint s0(2),
-	// which rotates without deleting the segment because s1(2) is not checkpointed.
+	// Now both s0(2) and s1(2) sit in the newest segment. Cut to seal it,
+	// then checkpoint s0(2) without deleting the segment because s1(2) is not
+	// checkpointed yet.
+	if err := c.Cut(); err != nil {
+		t.Fatal(err)
+	}
 	if err := s0.Checkpointed(2); err != nil {
 		t.Fatal(err)
 	}
@@ -236,8 +275,9 @@ func TestStaggeredCheckpointsAcrossSharedSegment(t *testing.T) {
 	if len(segsBefore) < 2 {
 		t.Fatalf("expected >= 2 segments before s1 checkpoints, got %v", segsBefore)
 	}
-	// Now checkpoint s1(2) without writing any new frames first. CommitLog must
-	// rotate to persist s1's new checkpointed=2 before reclaiming the old segment.
+	// Now checkpoint s1(2) without writing any new frames or rotating again.
+	// The sealed segment is reclaimed and recovery computes checkpointed=2
+	// from the oldest surviving header's committed LSN.
 	if err := s1.Checkpointed(2); err != nil {
 		t.Fatal(err)
 	}
@@ -929,7 +969,10 @@ func TestConcurrentSegmentUnlinksStayInOrder(t *testing.T) {
 		appendCommitted(t, s0, payload("s0", 1))
 		appendCommitted(t, s1, payload("s1", 1))
 
-		// Checkpoint s0: rotates to segment 3 (empty), leaving [seg2(frames), seg3(empty)].
+		// Cut to segment 3 (empty) and checkpoint s0, leaving [seg2(frames), seg3(empty)].
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
 		if err := s0.Checkpointed(1); err != nil {
 			t.Fatalf("s0.Checkpointed(1): %v", err)
 		}
@@ -1173,8 +1216,10 @@ func TestWALReclaimAfterRotationBeforeUnlink(t *testing.T) {
 	c := mustOpen(t, hookFS(mem, f.hook), opts)
 	s := mustShard(t, c, "shard_0")
 	appendCommitted(t, s, payload("s0", 1))
-	// Crash after the rotation header persisted checkpointed=1 into the new
-	// segment, before the old segment could be unlinked.
+	// Cut before checkpointing, then fail the unlink of the sealed segment.
+	if err := c.Cut(); err != nil {
+		t.Fatalf("Cut: %v", err)
+	}
 	f.arm(opRemove, isSegment)
 	if err := s.Checkpointed(1); err == nil {
 		t.Fatal("Checkpointed(1) succeeded despite injected unlink failure")
@@ -1184,7 +1229,7 @@ func TestWALReclaimAfterRotationBeforeUnlink(t *testing.T) {
 	}
 	_ = c.Close()
 
-	// Restart with zero new writes and call Checkpointed(1) (CheckpointNoop path).
+	// Restart with zero new writes and call Checkpointed(1) to reclaim the sealed segment.
 	c = mustOpen(t, mem, opts)
 	s = mustShard(t, c, "shard_0")
 	if err := s.Checkpointed(1); err != nil {
@@ -1208,6 +1253,9 @@ func TestRetainUntilShippedMarkShippedAndUnshippedBytes(t *testing.T) {
 	appendCommitted(t, s0, payload("s0", 2))
 	if got := c.UnshippedBytes(); got <= 0 {
 		t.Fatalf("UnshippedBytes before MarkShipped = %d, want > 0", got)
+	}
+	if err := c.Cut(); err != nil {
+		t.Fatalf("Cut: %v", err)
 	}
 	if err := s0.Checkpointed(2); err != nil {
 		t.Fatalf("s0.Checkpointed(2): %v", err)
@@ -1238,6 +1286,14 @@ func TestRetainUntilShippedMarkShippedAndUnshippedBytes(t *testing.T) {
 	if got := c.UnshippedBytes(); got <= 0 {
 		t.Fatalf("UnshippedBytes after reopen = %d, want > 0", got)
 	}
+	// Re-report durable checkpoints after restart (matching node startup sync)
+	// because headers created before Checkpointed carry only the lower bound.
+	if err := s0.Checkpointed(2); err != nil {
+		t.Fatalf("s0.Checkpointed(2) after reopen: %v", err)
+	}
+	if err := s1.Checkpointed(1); err != nil {
+		t.Fatalf("s1.Checkpointed(1) after reopen: %v", err)
+	}
 
 	// Error paths on MarkShipped.
 	if err := c.MarkShipped("", 1); err == nil {
@@ -1267,11 +1323,14 @@ func TestRetainUntilShippedMarkShippedAndUnshippedBytes(t *testing.T) {
 		t.Fatalf("UnshippedBytes after all shipped = %d, want 0", got)
 	}
 
-	// Reclaim rotation persistence: rotate past s0#3 while retained so s0 is not
-	// in the tail segment when Checkpointed(3) runs, then verify MarkShipped
-	// persists s0's checkpointed=3 before unlinking the old segment.
+	// Cut before checkpointing while retained, then verify MarkShipped unlinks
+	// the sealed segments without rotating and recovery preserves checkpointed=3
+	// via the oldest surviving segment header's committed LSN.
 	appendCommitted(t, s0, payload("s0", 3))
 	appendCommitted(t, s1, payload("s1", 2))
+	if err := c.Cut(); err != nil {
+		t.Fatalf("Cut: %v", err)
+	}
 	if err := s1.Checkpointed(2); err != nil {
 		t.Fatalf("s1.Checkpointed(2): %v", err)
 	}
@@ -1285,23 +1344,17 @@ func TestRetainUntilShippedMarkShippedAndUnshippedBytes(t *testing.T) {
 		t.Fatalf("MarkShipped(s0, 3): %v", err)
 	}
 	if got := len(segments(t, mem)); got != 1 {
-		t.Fatalf("segments after unblocking rotation+reclaim = %v, want 1", segments(t, mem))
+		t.Fatalf("segments after unblocking reclaim = %v, want 1", segments(t, mem))
 	}
 	mustClose(t, c)
-	lastSeg := filepath.Join(dir, segments(t, mem)[0])
-	data, err := vfs.ReadFile(mem, lastSeg)
-	if err != nil {
-		t.Fatalf("ReadFile(%s): %v", lastSeg, err)
+	c = mustOpen(t, mem, opts)
+	defer mustClose(t, c)
+	if got := c.PendingBytes(); got != 0 {
+		t.Fatalf("PendingBytes after reopen = %d, want 0", got)
 	}
-	seq, _ := parseSegmentName(filepath.Base(lastSeg))
-	_, recs, err := decodeSegmentHeader(data, seq)
-	if err != nil {
-		t.Fatalf("decodeSegmentHeader: %v", err)
-	}
-	for _, r := range recs {
-		if r.shardID == "shard_0" && r.checkpointed != 3 {
-			t.Fatalf("persisted shard_0 checkpointed = %d, want 3", r.checkpointed)
-		}
+	s0 = mustShard(t, c, "shard_0")
+	if _, err := tryCollect(t, s0, 2); !errors.Is(err, journal.ErrDataCorrupted) {
+		t.Fatalf("s0 Run from 2 (< recovered checkpoint 3) = %v, want ErrDataCorrupted", err)
 	}
 }
 
@@ -1334,6 +1387,9 @@ func TestSetCloneFloorRollingAndAge(t *testing.T) {
 		// Lower floor value must not move floor backward.
 		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(1))); err != nil {
 			t.Fatalf("SetCloneFloor(s0, 1): %v", err)
+		}
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
 		}
 		if err := s0.Checkpointed(3); err != nil {
 			t.Fatalf("s0.Checkpointed(3): %v", err)
@@ -1384,20 +1440,14 @@ func TestSetCloneFloorRollingAndAge(t *testing.T) {
 			t.Fatalf("segments after clone floor release = %v, want 1", segments(t, mem))
 		}
 		mustClose(t, c)
-		lastSeg := filepath.Join(dir, segments(t, mem)[0])
-		data, err := vfs.ReadFile(mem, lastSeg)
-		if err != nil {
-			t.Fatalf("ReadFile(%s): %v", lastSeg, err)
+		c = mustOpen(t, mem, Options{SegmentSize: 1})
+		defer mustClose(t, c)
+		if got := c.PendingBytes(); got != 0 {
+			t.Fatalf("PendingBytes after clone release reopen = %d, want 0", got)
 		}
-		seq, _ := parseSegmentName(filepath.Base(lastSeg))
-		_, recs, err := decodeSegmentHeader(data, seq)
-		if err != nil {
-			t.Fatalf("decodeSegmentHeader: %v", err)
-		}
-		for _, r := range recs {
-			if r.shardID == "shard_0" && r.checkpointed != 3 {
-				t.Fatalf("persisted shard_0 checkpointed after clone release = %d, want 3", r.checkpointed)
-			}
+		s0 = mustShard(t, c, "shard_0")
+		if _, err := tryCollect(t, s0, 2); !errors.Is(err, journal.ErrDataCorrupted) {
+			t.Fatalf("s0 Run from 2 (< recovered checkpoint 3) after clone release = %v, want ErrDataCorrupted", err)
 		}
 	})
 }
@@ -1431,12 +1481,15 @@ func TestOldestSegmentAgeExcludesEmptyAndMeasuresFirstFrame(t *testing.T) {
 			t.Fatalf("OldestSegmentAge after 1h1m with frames = %v, want Some(>=1h)", ageOpt)
 		}
 
-		// Rotate by checkpointing after writing a second frame; pinned age starts
-		// from the first frame of the pinned closed segment, not segment creation.
+		// Cut after writing a second frame so the first frame sits in a
+		// closed segment; pinned age starts from its first frame, not creation.
 		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(1))); err != nil {
 			t.Fatalf("SetCloneFloor: %v", err)
 		}
 		appendCommitted(t, s0, payload("s0", 2))
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
 		if err := s0.Checkpointed(2); err != nil {
 			t.Fatalf("Checkpointed: %v", err)
 		}
@@ -1573,6 +1626,9 @@ func TestScanShardRangeConcurrentReclaimReturnsGapError(t *testing.T) {
 	s1 := mustShard(t, c, "shard_1")
 	appendCommitted(t, s0, payload("s0", 1))
 	appendCommitted(t, s1, payload("s1", 1))
+	if err := c.Cut(); err != nil {
+		t.Fatal(err)
+	}
 	if err := s0.Checkpointed(1); err != nil {
 		t.Fatal(err)
 	}
@@ -1583,6 +1639,9 @@ func TestScanShardRangeConcurrentReclaimReturnsGapError(t *testing.T) {
 	appendCommitted(t, s1, payload("s1", 2))
 	targetSeg := filepath.Join(dir, segments(t, mem)[0])
 	if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Cut(); err != nil {
 		t.Fatal(err)
 	}
 	if err := s0.Checkpointed(2); err != nil {
@@ -1712,4 +1771,133 @@ func TestSeedAndReopenMonotonicLSNs(t *testing.T) {
 		t.Fatalf("ScanShardRange(meta, 10, 11) = (%q, %v), want [%q]", got, err, payload("meta", 11))
 	}
 	mustClose(t, c)
+}
+
+func writeRawSegment(t *testing.T, fsys vfs.FS, seq uint64, recs []shardRecord, frames [][]byte) int64 {
+	t.Helper()
+	path := segmentPath(dir, logstate.SegmentSeq(seq))
+	header := encodeSegmentHeader(seq, recs)
+	f, err := fsys.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	off := int64(len(header))
+	if _, err := f.WriteAt(header, 0); err != nil {
+		t.Fatalf("write header %s: %v", path, err)
+	}
+	var frameBytes int64
+	for _, fr := range frames {
+		if _, err := f.WriteAt(fr, off); err != nil {
+			t.Fatalf("write frame %s: %v", path, err)
+		}
+		off += int64(len(fr))
+		frameBytes += int64(len(fr))
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("sync %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", path, err)
+	}
+	return frameBytes
+}
+
+func sealOneEntryFrame(shardNum logstate.ShardNum, lsn logentry.LSN, data []byte) []byte {
+	buf := make([]byte, walformat.FrameHeaderSize, walformat.FrameHeaderSize+walformat.EntryHeaderSize+len(data))
+	buf = walformat.AppendEntry(buf, shardNum, lsn, data)
+	walformat.SealFrame(buf, 1)
+	return buf
+}
+
+func TestOpenCompatibleWithPreCutFirstHeadersAndValidatesRaw(t *testing.T) {
+	t.Run("last_header_above_oldest_committed", func(t *testing.T) {
+		mem := vfs.NewMem()
+		if err := mem.Mkdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		seg1Frames := writeRawSegment(t, mem, 1,
+			[]shardRecord{{shardNum: 1, shardID: "shard_0", committed: 1, checkpointed: 0}},
+			[][]byte{
+				sealOneEntryFrame(1, 2, payload("s0", 2)),
+				sealOneEntryFrame(1, 3, payload("s0", 3)),
+			},
+		)
+		seg2Frames := writeRawSegment(t, mem, 2,
+			[]shardRecord{
+				{shardNum: 1, shardID: "shard_0", committed: 3, checkpointed: 2},
+				{shardNum: 2, shardID: "shard_1", committed: 0, checkpointed: 0},
+			},
+			[][]byte{sealOneEntryFrame(1, 4, payload("s0", 4))},
+		)
+		c := mustOpen(t, mem, Options{})
+		defer mustClose(t, c)
+		if got, want := c.PendingBytes(), seg1Frames+seg2Frames; got != want {
+			t.Fatalf("PendingBytes = %d, want %d", got, want)
+		}
+		s0 := mustShard(t, c, "shard_0")
+		s1 := mustShard(t, c, "shard_1")
+		if got := s0.CommittedLSN(); got != 4 {
+			t.Fatalf("s0 CommittedLSN = %d, want 4", got)
+		}
+		if got := s1.CommittedLSN(); got != 0 {
+			t.Fatalf("s1 CommittedLSN = %d, want 0", got)
+		}
+		if _, err := tryCollect(t, s0, 1); !errors.Is(err, journal.ErrDataCorrupted) {
+			t.Fatalf("s0 Run from 1 (< checkpoint 2) = %v, want ErrDataCorrupted", err)
+		}
+		checkCollected(t, collect(t, s0, 2), 2, payloads("s0", 3, 4))
+	})
+
+	t.Run("later_header_below_oldest_committed_stays_valid", func(t *testing.T) {
+		mem := vfs.NewMem()
+		if err := mem.Mkdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		seg1Frames := writeRawSegment(t, mem, 1,
+			[]shardRecord{
+				{shardNum: 1, shardID: "shard_0", committed: 2, checkpointed: 0},
+				{shardNum: 2, shardID: "shard_1", committed: 0, checkpointed: 0},
+			},
+			[][]byte{sealOneEntryFrame(2, 1, payload("s1", 1))},
+		)
+		writeRawSegment(t, mem, 2,
+			[]shardRecord{
+				{shardNum: 1, shardID: "shard_0", committed: 2, checkpointed: 1},
+				{shardNum: 2, shardID: "shard_1", committed: 1, checkpointed: 0},
+			},
+			nil,
+		)
+		c := mustOpen(t, mem, Options{})
+		defer mustClose(t, c)
+		if got := c.PendingBytes(); got != seg1Frames {
+			t.Fatalf("PendingBytes = %d, want %d", got, seg1Frames)
+		}
+		s0 := mustShard(t, c, "shard_0")
+		if _, err := tryCollect(t, s0, 1); !errors.Is(err, journal.ErrDataCorrupted) {
+			t.Fatalf("s0 Run from 1 (< oldest header committed 2) = %v, want ErrDataCorrupted", err)
+		}
+		s1 := mustShard(t, c, "shard_1")
+		checkCollected(t, collect(t, s1, 0), 0, payloads("s1", 1, 1))
+	})
+
+	t.Run("invalid_raw_checkpoint_regression_rejected", func(t *testing.T) {
+		mem := vfs.NewMem()
+		if err := mem.Mkdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		writeRawSegment(t, mem, 1,
+			[]shardRecord{{shardNum: 1, shardID: "shard_0", committed: 2, checkpointed: 2}},
+			nil,
+		)
+		writeRawSegment(t, mem, 2,
+			[]shardRecord{{shardNum: 1, shardID: "shard_0", committed: 2, checkpointed: 1}},
+			nil,
+		)
+		if c, err := Open(mem, dir, Options{Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})}); err == nil {
+			_ = c.Close()
+			t.Fatal("Open accepted raw checkpoint regression from 2 to 1")
+		} else if !errors.Is(err, journal.ErrDataCorrupted) {
+			t.Fatalf("Open error = %v, want ErrDataCorrupted", err)
+		}
+	})
 }

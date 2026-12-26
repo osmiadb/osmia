@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
+	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -32,6 +33,7 @@ import (
 // is not the end of it.
 type journalRun struct {
 	applier shardApplier
+	cp      checkpointer.Applier
 	stage   *background.Stage
 
 	mu sync.Mutex
@@ -60,12 +62,20 @@ var closedChan = func() chan struct{} {
 	return c
 }()
 
-// startJournalRun starts the run of the Journal of sh as a stage of the
-// executor of n.
-func startJournalRun(n *Node, sh *shardUnit) *journalRun {
-	r := &journalRun{applier: shardApplier{n: n, sh: sh}, passed: sh.machine.AppliedLSN()}
-	r.stage = n.o.Executor.Stage("journal run of "+string(sh.id), r.run, r.caughtUp)
-	return r
+// newJournalRun constructs the run of the Journal of sh with its passed LSN
+// initialized to sh.machine.AppliedLSN() without starting its stage goroutine.
+func newJournalRun(n *Node, sh *shardUnit) *journalRun {
+	return &journalRun{
+		applier: shardApplier{n: n, sh: sh},
+		passed:  sh.machine.AppliedLSN(),
+	}
+}
+
+// start starts the run of the Journal of r as a stage of the executor, using
+// cp to observe pending bytes and report applied entries.
+func (r *journalRun) start(cp checkpointer.Applier) {
+	r.cp = cp
+	r.stage = r.applier.n.o.Executor.Stage("journal run of "+string(r.applier.sh.id), r.run, r.caughtUp)
 }
 
 // run is the loop of the stage. A Run that ends for another reason than
@@ -98,7 +108,7 @@ func (r *journalRun) isClosed() bool {
 func (r *journalRun) AppliedLSN() logentry.LSN { return r.applier.AppliedLSN() }
 
 func (r *journalRun) Apply(ticket logentry.Ticket, data []byte) error {
-	if err := r.applier.Apply(ticket, data); err != nil {
+	if err := r.applier.apply(ticket, data, r.cp); err != nil {
 		return err
 	}
 	lsn := ticket.LSN()
@@ -249,7 +259,7 @@ func (a *shardApplier) AppliedLSN() logentry.LSN {
 	return a.sh.machine.AppliedLSN()
 }
 
-func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
+func (a *shardApplier) apply(ticket logentry.Ticket, data []byte, cp checkpointer.Applier) error {
 	lsn := ticket.LSN()
 	sh := a.sh
 	n := a.n
@@ -266,7 +276,7 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	if sh != n.meta && testport.Enabled {
 		testport.Stall(testport.Clock, testport.WatchApplyHold)
 	}
-	pendingBefore := n.checkpointer.Pending()
+	pendingBefore := cp.Pending()
 	sh.applyMu.Lock()
 	if n.stats != nil && decErr == nil {
 		n.stats.PreApplyEntry(sh.id, lsn, e.Mutations)
@@ -359,7 +369,7 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	if sh != n.meta {
 		n.columnar.Applied()
 	}
-	return n.checkpointer.AfterApply(sh.id, lsn, pendingBefore)
+	return cp.AfterApply(sh.id, lsn, pendingBefore)
 }
 
 type shardApplyGuard struct{ sh *shardUnit }
@@ -388,7 +398,7 @@ func (n *Node) applyCommitted() error {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		err := sh.log.Run(ctx, &untilApplied{applier: shardApplier{n: n, sh: sh}, target: target, done: cancel})
+		err := sh.log.Run(ctx, &untilApplied{applier: shardApplier{n: n, sh: sh}, cp: n.checkpointer, target: target, done: cancel})
 		cancel()
 		if !errors.Is(err, context.Canceled) || sh.machine.AppliedLSN() < target {
 			return fmt.Errorf("pass the committed entries on shard %q up to LSN %d to the state machine before the checkpoint: %w", sh.id, target, err)
@@ -399,6 +409,7 @@ func (n *Node) applyCommitted() error {
 
 type untilApplied struct {
 	applier shardApplier
+	cp      checkpointer.Applier
 	target  logentry.LSN
 	done    func()
 }
@@ -412,7 +423,7 @@ func (u *untilApplied) InstallSnapshot(snap journal.Snapshot) error {
 }
 
 func (u *untilApplied) Apply(ticket logentry.Ticket, data []byte) error {
-	err := u.applier.Apply(ticket, data)
+	err := u.applier.apply(ticket, data, u.cp)
 	if u.AppliedLSN() >= u.target {
 		u.done()
 	}

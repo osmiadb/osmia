@@ -200,12 +200,12 @@ func (s *ShardLog) Run(ctx context.Context, sm journal.StateMachine) error {
 	}
 }
 
-// Checkpointed advances the durable checkpoint floor for this shard to lsn.
-// It triggers segment rotation when needed so the new checkpoint floor is
-// persisted in a segment header, and unlinks any older segment once every
-// shard with entries in that segment has checkpointed past its highest LSN in
-// that segment, satisfies RetainUntilShipped when enabled, and holds no LSN
-// at or after an active clone floor.
+// Checkpointed advances the durable checkpoint floor for this shard to lsn and
+// unlinks any closed segment once every shard with entries in that segment has
+// checkpointed past its highest LSN in that segment, satisfies
+// RetainUntilShipped when enabled, and holds no LSN at or after an active
+// clone floor. It does not rotate the active segment; callers invoke
+// CommitLog.Cut first to seal entries before reclaiming them.
 func (s *ShardLog) Checkpointed(lsn logentry.LSN) error {
 	return s.log.cp.checkpoint(s.shard, s.isClosed, lsn)
 }

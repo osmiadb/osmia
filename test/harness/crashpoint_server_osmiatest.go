@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -370,6 +371,45 @@ func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
 	return out
 }
 
+const (
+	// tailSmallCheckpointAmount matches the node's small checkpoint trigger
+	// threshold so recordServerLoad waits for the background checkpoint
+	// started by the tail's 4.5 KiB write to finish before SIGTERM runs
+	// Close's SyncAllTo.
+	tailSmallCheckpointAmount = 4 << 10
+	awaitCheckpointEvery      = 10 * time.Millisecond
+	awaitCheckpointReads      = 3000
+)
+
+// awaitCheckpointBelow waits until osmia_checkpoint_pending_wal_bytes on the
+// server at addr falls strictly below limit. It fails if the metric is absent
+// or remains at or above limit after awaitCheckpointReads polls.
+func awaitCheckpointBelow(ctx context.Context, addr string, auth authIdentity, limit float64) error {
+	var last float64
+	for range awaitCheckpointReads {
+		samples, err := readMetrics(ctx, addr, auth)
+		if err != nil {
+			return fmt.Errorf("read the metrics of the server: %w", err)
+		}
+		found := false
+		for _, s := range samples {
+			if s.name == "osmia_checkpoint_pending_wal_bytes" {
+				last = s.value
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("metrics response omitted osmia_checkpoint_pending_wal_bytes")
+		}
+		if last < limit {
+			return nil
+		}
+		<-clock.NewTimer(clock.Real{}, awaitCheckpointEvery).C()
+	}
+	return fmt.Errorf("osmia_checkpoint_pending_wal_bytes = %v after %s, want < %v", last, awaitCheckpointEvery*awaitCheckpointReads, limit)
+}
+
 // recordServerLoad runs the load of the crash scenario of the seed s on the
 // server at addr, and records the history in rec with the marks from the
 // socket at the path marksPath. When non-nil, afterSetup runs after setup
@@ -446,13 +486,19 @@ func recordServerLoad(ctx context.Context, addr string, ctl *control, marksPath 
 	// checkpoint of Meta can get ahead of the checkpoint of that Stream's
 	// Data Shard. A later DDL makes Meta sync every shard past the drop, and
 	// can do so before Meta's background checkpoint is durable, which leaves
-	// no crash point that starts the server with the dropped state.
+	// no crash point that starts the server with the dropped state. Wait for
+	// the background checkpoint triggered by the tail's 4.5 KiB write to drop
+	// pending WAL bytes below the small checkpoint threshold before returning,
+	// so SIGTERM's SyncAllTo cannot overtake Meta's checkpoint.
 	if err == nil && smallThresholds && len(tailOps) > 0 {
 		if beforeTail != nil {
 			err = beforeTail()
 		}
 		if err == nil {
 			err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+2, tailOps, rec)
+		}
+		if err == nil {
+			err = awaitCheckpointBelow(ctx, addr, authIdentity{}, tailSmallCheckpointAmount)
 		}
 	}
 	rec.mu.Lock()

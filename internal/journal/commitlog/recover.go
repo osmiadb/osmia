@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
@@ -25,10 +26,21 @@ type recovered struct {
 }
 
 type recoveryState struct {
-	fsys        vfs.FS
-	dir         string
-	shardsByNum map[logstate.ShardNum]*logstate.ShardRecord
-	shardsByID  map[ids.ShardID]*logstate.ShardRecord
+	fsys            vfs.FS
+	dir             string
+	shardsByNum     map[logstate.ShardNum]*logstate.ShardRecord
+	shardsByID      map[ids.ShardID]*logstate.ShardRecord
+	oldestCommitted map[logstate.ShardNum]logentry.LSN
+}
+
+func newRecoveryState(fsys vfs.FS, dir string) *recoveryState {
+	return &recoveryState{
+		fsys:            fsys,
+		dir:             dir,
+		shardsByNum:     make(map[logstate.ShardNum]*logstate.ShardRecord),
+		shardsByID:      make(map[ids.ShardID]*logstate.ShardRecord),
+		oldestCommitted: make(map[logstate.ShardNum]logentry.LSN),
+	}
 }
 
 // recoverCommitLog reads the segments of the directory, checks them,
@@ -73,12 +85,7 @@ func recoverCommitLog(fsys vfs.FS, dir string) (recovered, error) {
 		}, nil
 	}
 
-	rs := &recoveryState{
-		fsys:        fsys,
-		dir:         dir,
-		shardsByNum: make(map[logstate.ShardNum]*logstate.ShardRecord),
-		shardsByID:  make(map[ids.ShardID]*logstate.ShardRecord),
-	}
+	rs := newRecoveryState(fsys, dir)
 	expectedSeq := seqs[0]
 	var maxShardNum logstate.ShardNum
 	segments := make([]logstate.SegmentInit, 0, len(seqs))
@@ -98,9 +105,14 @@ func recoverCommitLog(fsys vfs.FS, dir string) (recovered, error) {
 		tailFile = f
 		expectedSeq++
 	}
+	// Apply the oldest surviving header's committed LSN as a checkpoint floor
+	// only after validating raw checkpointed_lsn values across every header,
+	// because a later header can legally hold a value below it.
 	shards := make([]logstate.ShardRecord, 0, len(rs.shardsByNum))
 	for _, r := range rs.shardsByNum {
-		shards = append(shards, *r)
+		rec := *r
+		rec.Checkpointed = max(rec.Checkpointed, rs.oldestCommitted[rec.Num])
+		shards = append(shards, rec)
 	}
 	return recovered{
 		nextSeq:      expectedSeq,
@@ -243,6 +255,7 @@ func (rs *recoveryState) initShardTable(recs []shardRecord, maxShardNum logstate
 		}
 		rs.shardsByNum[num] = rec
 		rs.shardsByID[r.shardID] = rec
+		rs.oldestCommitted[num] = r.committed
 		maxShardNum = max(maxShardNum, num)
 	}
 	return maxShardNum

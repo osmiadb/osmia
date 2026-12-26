@@ -23,9 +23,11 @@ import (
 // Invariants:
 //   - Lock ordering is strictly checkpointer.mu -> reclaim.Remover.sem ->
 //     segindex.Index.readMu -> logstate.State.mu -> gate.Gate.mu.
-//   - Rotation waits run after state.AdvanceCheckpoint and before
-//     remover.ReclaimEligible, and reclaim.Remover exposes no lock primitives,
-//     so Remover.sem can never be held across a rotation wait.
+//   - Only cut requests a segment rotation; it holds checkpointer.mu until the
+//     rotation completes and eligible closed segments are reclaimed so at most
+//     one rotateReq is active in logstate.State.
+//   - checkpoint, markShipped, and setCloneFloor never wait on a rotation and
+//     only reclaim closed segments already eligible in logstate.State.
 //   - close is called strictly after writer.stage.Stop returns, so writer.file
 //     has no concurrent owner and no remover call can run concurrently.
 type checkpointer struct {
@@ -38,6 +40,29 @@ type checkpointer struct {
 	lock         io.Closer
 	executor     *background.Executor
 	ownsExecutor bool
+}
+
+func (cp *checkpointer) cut() error {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	switch step := cp.state.RequestCut().(type) {
+	case logstate.CutClosed:
+		return journal.ErrClosed
+	case logstate.CutFailed:
+		return fmt.Errorf("cut CommitLog segment: %w", step.Err)
+	case logstate.CutNoop:
+		return nil
+	case logstate.CutPending:
+		if err := step.Rotation.Wait(); err != nil {
+			return fmt.Errorf("rotate CommitLog segment at cut: %w", err)
+		}
+		if err := cp.remover.ReclaimEligibleAtCut(); err != nil {
+			cp.state.Fail(err)
+			return err
+		}
+		return nil
+	}
+	return nil
 }
 
 func (cp *checkpointer) checkpoint(sh *logstate.Shard, isHandleClosed func() bool, lsn logentry.LSN) error {
@@ -61,7 +86,6 @@ func (cp *checkpointer) checkpoint(sh *logstate.Shard, isHandleClosed func() boo
 	case logstate.CheckpointFailed:
 		return fmt.Errorf("drop the entries of shard %q at checkpoint LSN %d: %w", sh.ID(), lsn, step.Err)
 	case logstate.CheckpointAdvanced:
-		return cp.rotateAndReclaim(step.Rotation, sh.ID(), lsn, "checkpoint")
 	}
 	if err := cp.remover.ReclaimEligible(sh.ID(), lsn); err != nil {
 		cp.state.Fail(err)
@@ -73,32 +97,23 @@ func (cp *checkpointer) checkpoint(sh *logstate.Shard, isHandleClosed func() boo
 func (cp *checkpointer) markShipped(shardID ids.ShardID, lsn logentry.LSN) error {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
-	rot, err := cp.state.MarkShipped(shardID, lsn)
-	if err != nil {
+	if err := cp.state.MarkShipped(shardID, lsn); err != nil {
 		return err
 	}
-	return cp.rotateAndReclaim(rot, shardID, lsn, "mark shipped")
+	if err := cp.remover.ReclaimEligible(shardID, lsn); err != nil {
+		cp.state.Fail(err)
+		return err
+	}
+	return nil
 }
 
 func (cp *checkpointer) setCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
-	rot, err := cp.state.SetCloneFloor(shardID, floor)
-	if err != nil {
+	if err := cp.state.SetCloneFloor(shardID, floor); err != nil {
 		return err
 	}
 	lsn, _ := floor.Get()
-	return cp.rotateAndReclaim(rot, shardID, lsn, "clone floor")
-}
-
-func (cp *checkpointer) rotateAndReclaim(rot logstate.Rotation, shardID ids.ShardID, lsn logentry.LSN, action string) error {
-	switch r := rot.(type) {
-	case logstate.NoRotation:
-	case logstate.PendingRotation:
-		if err := r.Wait(); err != nil {
-			return fmt.Errorf("rotate CommitLog segment at %s of shard %q at LSN %d: %w", action, shardID, lsn, err)
-		}
-	}
 	if err := cp.remover.ReclaimEligible(shardID, lsn); err != nil {
 		cp.state.Fail(err)
 		return err

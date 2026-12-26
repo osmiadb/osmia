@@ -13,22 +13,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// bindWithTTL binds p as Bind does while enabling internal row and column TTL
-// DDL validation. Public Bind leaves allowTTLDDL false so public TTL DDL stays
-// fail-closed with UNIMPLEMENTED.
-func bindWithTTL(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
-	cfg := configOf(c, req)
-	cfg.allowTTLDDL = true
-	return bindParsed(p, cfg, req.Paginated)
-}
-
 func bindTTLSQL(t *testing.T, sql string, cat catalog.Reader) (Bound, error) {
 	t.Helper()
 	parsed, err := syntax.Parse(sql)
 	if err != nil {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
-	return bindWithTTL(parsed, Catalog{Uses: cat, Reads: cat, Snapshot: cat}, Request{})
+	return Bind(parsed, Catalog{Uses: cat, Reads: cat, Snapshot: cat}, Request{})
 }
 
 func bindTTLAlterSQL(t *testing.T, sql string, cat, snapshot catalog.Reader) (Bound, error) {
@@ -37,7 +28,7 @@ func bindTTLAlterSQL(t *testing.T, sql string, cat, snapshot catalog.Reader) (Bo
 	if err != nil {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
-	return bindWithTTL(parsed, Catalog{Uses: cat, Reads: cat, Snapshot: snapshot}, Request{})
+	return Bind(parsed, Catalog{Uses: cat, Reads: cat, Snapshot: snapshot}, Request{})
 }
 
 type ttlSchema struct {
@@ -116,8 +107,8 @@ func (s *ttlSchema) apply(sql string) *AlterTable {
 	return a
 }
 
-// Public Bind must stay fail-closed (UNIMPLEMENTED) for all TTL DDL forms.
-func TestPublicTTLDDLRemainsUnimplemented(t *testing.T) {
+// Public Bind accepts all valid row and column TTL DDL forms.
+func TestPublicTTLDDLBinds(t *testing.T) {
 	s := newTTLSchema(t, "CREATE TABLE base (id INT64, at TIMESTAMP, memo Nullable(STRING), PRIMARY KEY (id))")
 	for _, sql := range []string{
 		"CREATE TABLE t1 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
@@ -132,8 +123,9 @@ func TestPublicTTLDDLRemainsUnimplemented(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
-		_, err := Bind(parsed, Catalog{Uses: s.tabs, Reads: s.tabs, Snapshot: s.tabs}, Request{})
-		wantError(t, sql, err, reasons.Unimplemented, nil)
+		if _, err := Bind(parsed, Catalog{Uses: s.tabs, Reads: s.tabs, Snapshot: s.tabs}, Request{}); err != nil {
+			t.Errorf("Bind(%q) = %v, want nil", sql, err)
+		}
 	}
 }
 

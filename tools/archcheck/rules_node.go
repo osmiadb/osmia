@@ -20,6 +20,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/shardcommit",
 			"node/internal/statstore",
 			"node/internal/streamupkeep",
+			"node/internal/tablettl",
 			"node/internal/termclock",
 			"node/internal/tokenuse",
 			"node/internal/uptime",
@@ -212,6 +213,15 @@ var nodeComponents = map[string]Component{
 			"format/shardmap",
 			"queryprocessor",
 			"queryprocessor/catalog",
+		},
+	},
+	"node/internal/tablettl": {
+		MayUse: []string{
+			"format/keyspace",
+			"queryprocessor",
+		},
+		MayTestUse: []string{
+			"format/shardmap",
 		},
 	},
 	"node/internal/jwks": {

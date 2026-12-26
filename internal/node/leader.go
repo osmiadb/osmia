@@ -338,6 +338,7 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) (retErr error
 			n.removal.Wake()
 			n.outbox.WakeShard(sh.id)
 			n.jobs.WakeShard(sh.id, true)
+			n.tableTTL.WakeShard(sh.id, true)
 		}
 		select {
 		case <-changed:

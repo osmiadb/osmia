@@ -536,9 +536,6 @@ type bindConfig struct {
 	paginated bool
 	// readOnly is the ReadOnly of the request.
 	readOnly bool
-	// allowTTLDDL enables internal binding of row and column TTL DDL while
-	// public Bind keeps TTL DDL fail-closed with UNIMPLEMENTED.
-	allowTTLDDL bool
 }
 
 // stmtOutput holds only outputs that belong to the bound statement. It only

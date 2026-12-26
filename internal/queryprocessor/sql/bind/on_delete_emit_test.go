@@ -309,17 +309,7 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	_, err = c.bindPublic(t, "START JOB ALTER TABLE items DROP ON DELETE h")
 	wantBindErr(t, "START JOB DROP ON DELETE", err, reasons.InvalidRequest, "", "")
 
-	// TTL + ON DELETE combinations remain UNIMPLEMENTED both publicly and with allowTTLDDL enabled.
-	bindTTL := func(sql string, snap catalog.Reader) error {
-		p, perr := syntax.Parse(sql)
-		if perr != nil {
-			t.Fatalf("parse %q: %v", sql, perr)
-		}
-		cfg := configOf(c.catalog(snap), Request{})
-		cfg.allowTTLDDL = true
-		_, err := bindParsed(p, cfg, false)
-		return err
-	}
+	// TTL + ON DELETE combinations remain UNIMPLEMENTED publicly.
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -333,13 +323,9 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	} {
 		_, err := c.bindPublic(t, tc.sql)
 		wantBindErr(t, "public "+tc.name, err, reasons.Unimplemented, "", "")
-		wantBindErr(t, "allowTTLDDL "+tc.name, bindTTL(tc.sql, tc.snap), reasons.Unimplemented, "", "")
 	}
 	if err := func() error {
-		p, _ := syntax.Parse("CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))")
-		cfg := configOf(c.catalog(c), Request{})
-		cfg.allowTTLDDL = true
-		b, err := bindParsed(p, cfg, false)
+		b, err := c.bindPublic(t, "CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))")
 		if err != nil {
 			return err
 		}
@@ -355,7 +341,6 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	}
 	_, err = c.bindOnDelete(t, "ALTER TABLE ttl_only ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog(), Request{})
 	wantBindErr(t, "same-tx ADD ON DELETE on TTL table", err, reasons.Unimplemented, "", "")
-	wantBindErr(t, "allowTTLDDL same-tx ADD ON DELETE on TTL table", bindTTL("ALTER TABLE ttl_only ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog()), reasons.Unimplemented, "", "")
 
 	// DML jobs on hooked tables remain UNIMPLEMENTED.
 	for _, sql := range []string{

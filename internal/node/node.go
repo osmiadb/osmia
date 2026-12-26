@@ -211,6 +211,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/statstore"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/tablettl"
 	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
@@ -424,6 +425,7 @@ type Node struct {
 	streamUpkeep   *streamupkeep.Runner
 	consumerUpkeep *consumerupkeep.Runner
 	jobs           *jobrunner.Runner
+	tableTTL       *tablettl.Runner
 	termClock      *termclock.Clock
 	dbID           *dbid.Store
 	// initialWALShards holds the shard IDs recovered from the CommitLog before
@@ -824,6 +826,7 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	for _, sh := range n.shards {
 		n.jobs.WakeRetention(sh.id)
 	}
+	n.tableTTL.WakeAll()
 	n.o.Executor.RunUntilQuiet()
 	return nil
 }
@@ -991,6 +994,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.removal.Wake()
 	n.streamUpkeep.Start()
 	n.jobs.Start(jobRunnerConfig(n, metaProc))
+	n.tableTTL.Start(tableTTLConfig(n, metaProc))
 	n.outbox.Register()
 	n.watchLeaderships()
 	if n.shipper != nil {
@@ -1062,7 +1066,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.outbox.Close(), n.consumers.Stop(), closeJobs(n.jobs))
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.outbox.Close(), n.consumers.Stop(), closeJobs(n.jobs), closeTableTTL(n.tableTTL))
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}

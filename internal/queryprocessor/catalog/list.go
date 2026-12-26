@@ -216,12 +216,12 @@ func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (sc
 	return schemaName, objName, true, objFound, err
 }
 
-// ObjectFullNameByID returns the "<schema>.<object>" name of the object with
-// wantKind and wantID by scanning namespaces and their names. It stops at the
-// first match.
-func (s Scan) ObjectFullNameByID(wantKind ObjectKind, wantID ObjectID) (string, bool, error) {
+// ObjectValidNamesByID returns the validated schema and object names of the
+// object with wantKind and wantID by scanning namespaces and their names. It
+// stops at the first match.
+func (s Scan) ObjectValidNamesByID(wantKind ObjectKind, wantID ObjectID) (schemaName, objName types.ValidName, found bool, err error) {
 	if wantID == 0 {
-		return "", false, nil
+		return types.ValidName{}, types.ValidName{}, false, nil
 	}
 	type nsEntry struct {
 		id   ObjectID
@@ -234,25 +234,43 @@ func (s Scan) ObjectFullNameByID(wantKind ObjectKind, wantID ObjectID) (string, 
 		}
 		return nil
 	}); err != nil {
-		return "", false, err
+		return types.ValidName{}, types.ValidName{}, false, err
 	}
-	var full string
 	for _, ns := range namespaces {
 		err := s.Names(ns.id, func(name string, target NameTarget) error {
 			if target.Kind == wantKind && target.ID == wantID {
-				full = ns.name + "." + name
+				sn, serr := types.ParseName("schema", ns.name)
+				if serr != nil {
+					return serr
+				}
+				on, oerr := types.ParseName("object", name)
+				if oerr != nil {
+					return oerr
+				}
+				schemaName, objName, found = sn, on, true
 				return errStopScan
 			}
 			return nil
 		})
 		if errors.Is(err, errStopScan) {
-			return full, true, nil
+			return schemaName, objName, true, nil
 		}
 		if err != nil {
-			return "", false, err
+			return types.ValidName{}, types.ValidName{}, false, err
 		}
 	}
-	return "", false, nil
+	return types.ValidName{}, types.ValidName{}, false, nil
+}
+
+// ObjectFullNameByID returns the "<schema>.<object>" name of the object with
+// wantKind and wantID by scanning namespaces and their names. It stops at the
+// first match.
+func (s Scan) ObjectFullNameByID(wantKind ObjectKind, wantID ObjectID) (string, bool, error) {
+	sn, on, found, err := s.ObjectValidNamesByID(wantKind, wantID)
+	if err != nil || !found {
+		return "", false, err
+	}
+	return sn.String() + "." + on.String(), true, nil
 }
 
 type nameCacheKey struct {

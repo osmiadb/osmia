@@ -63,20 +63,23 @@ func TestAlterTableOfATableThatDoesNotExistFails(t *testing.T) {
 	}
 }
 
-// ALTER TABLE of the TTL of a standard table and of its columns is not
-// built.
-func TestAlterTableOfTheTTLOfAStandardTableIsNotBuilt(t *testing.T) {
+// ALTER TABLE of the TTL of a standard table and of its columns binds and
+// validates TTL expressions.
+func TestAlterTableOfTheTTLOfAStandardTable(t *testing.T) {
 	tbl := items(t)
 	var uses, reads, snap int
-	for _, sql := range []string{
-		"ALTER TABLE t SET TTL (NOW())",
-		"ALTER TABLE t DROP TTL",
-		"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''",
-		"ALTER TABLE t ALTER COLUMN name DROP TTL",
+	for _, tc := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"ALTER TABLE t SET TTL (NOW())", reasons.InvalidRequest},
+		{"ALTER TABLE t DROP TTL", reasons.Error{}},
+		{"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''", reasons.InvalidRequest},
+		{"ALTER TABLE t ALTER COLUMN name DROP TTL", reasons.Error{}},
 	} {
-		_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
-		if reasonOf(err) != reasons.Unimplemented {
-			t.Errorf("%s: %v, want UNIMPLEMENTED", sql, err)
+		_, err := bindAlter(t, tc.sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
+		if reasonOf(err) != tc.want {
+			t.Errorf("%s: %v, want %v", tc.sql, err, tc.want)
 		}
 	}
 }

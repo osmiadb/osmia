@@ -142,6 +142,9 @@ type Request struct {
 	BaseCatalogVersion ids.CatalogVersion
 	// CatalogChange, when Some, marks that the mutations change the catalog.
 	CatalogChange opt.Val[CatalogChange]
+	// TTLOrigin reports whether the entry holds row or column deletions
+	// produced by table TTL.
+	TTLOrigin bool
 	// MinCommitTime is the earliest leader time that the entry of the
 	// request can have. The Adjudicator moves its leader time forward to it
 	// when the leader time is before it, so that the entry comes after a

@@ -465,8 +465,10 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	n.diskMon.OnRecover(n.consumers.WakeAll)
 	n.diskMon.OnRecover(n.columnar.Wake)
 	n.jobs = newJobRunnerShell(n)
+	n.tableTTL = newTableTTLShell(n)
 	n.diskMon.OnRecover(n.outbox.WakeAllDiskRecovered)
 	n.diskMon.OnRecover(n.jobs.WakeAll)
+	n.diskMon.OnRecover(n.tableTTL.WakeAll)
 	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)
 	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
 		Clock:           o.Clock,
@@ -501,6 +503,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
 		metrics.ObserveTenantStats(o.Metrics, n.stats.TenantMetrics)
 		metrics.ObserveJobs(o.Metrics, func() ([]metrics.JobShardStats, error) { return jobMetrics(n) })
+		metrics.ObserveTableTTL(o.Metrics, func() ([]metrics.TableTTLStats, error) { return tableTTLMetrics(n) })
 		seatPool.SetWaitObserver(func(d time.Duration) {
 			metrics.RecordHeavyStatementWait(o.Metrics, d)
 		})

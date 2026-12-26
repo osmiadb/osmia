@@ -176,12 +176,13 @@ func (e *entryAppender) mapErr(ctx context.Context, n int, err error) error {
 	return fmt.Errorf("append the entry of %d mutations: %w", n, err)
 }
 
-func encodeEntry(now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) ([]byte, error) {
+func encodeEntry(now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, mutations []logentry.Mutation) ([]byte, error) {
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LeaderTime:     now,
 		CatalogVersion: catalogVersion,
 		ShardMapEpoch:  epoch,
 		RefLSN:         refLSN,
+		TTLOrigin:      ttlOrigin,
 		Mutations:      mutations,
 	})
 	if err != nil {
@@ -220,7 +221,7 @@ func (e *entryAppender) run(ctx context.Context, n int, fn func(context.Context)
 // returns logentry.Full or an error, the Journal did not take the entry and
 // waits has cleared the hand-over.
 func (e *entryAppender) try(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Appended, error) {
-	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, mutations)
+	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, false, mutations)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +239,11 @@ func (e *entryAppender) try(ctx context.Context, now time.Time, catalogVersion l
 // it. It fails with LEADER_UNAVAILABLE when the Journal is closed, when the
 // node is not the leader, or when the leader term ends while waiting.
 func (e *entryAppender) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
-	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, mutations)
+	return e.appendEntry(ctx, now, catalogVersion, epoch, refLSN, false, policy, mutations)
+}
+
+func (e *entryAppender) appendEntry(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
+	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, ttlOrigin, mutations)
 	if err != nil {
 		return logentry.Ticket{}, err
 	}

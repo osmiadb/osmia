@@ -3,7 +3,6 @@ package access
 import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -107,27 +106,17 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 // entries, of the row ID map, and of the counters of the tenant kt in the
 // table t.
 func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, kt keyspace.Tenant) (uint64, error) {
-	spans, err := codec.TenantKeySpans(t, kt)
+	spans, err := catalog.TenantRowSpans(t, kt.Scope())
 	if err != nil {
 		return 0, err
 	}
 	// The first span holds the rows, which the caller measures.
 	spans = spans[1:]
-	for _, c := range t.Columns {
-		if !c.AutoIncrement {
-			continue
-		}
-		counters, err := tablekey.AutoIncrementSpan(t.ID, c.ID, kt.Scope())
-		if err != nil {
-			return 0, err
-		}
-		spans = append(spans, counters)
-	}
-	rowIDCounter, err := tablekey.RowIdCounterSpan(t.ID, kt.Scope())
+	counters, err := catalog.TenantCounterSpans(t, kt.Scope())
 	if err != nil {
 		return 0, err
 	}
-	spans = append(spans, rowIDCounter)
+	spans = append(spans, counters...)
 	var bytes uint64
 	for _, span := range spans {
 		err := look(span.Start, span.End, func(key, value []byte) error {

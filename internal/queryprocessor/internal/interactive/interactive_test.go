@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -32,15 +33,20 @@ import (
 
 type stubRef struct {
 	conflict bool
-	view     snapshots.View
+	// written is a key that a later transaction wrote.
+	written []byte
+	view    snapshots.View
 }
 
 func (r *stubRef) ReadIndex(context.Context) (logentry.LSN, error) { return 0, nil }
 func (r *stubRef) View() (snapshots.View, error)                   { return r.view, nil }
 func (r *stubRef) PublishedLSN() logentry.LSN                      { return 1 }
 func (r *stubRef) Wait(context.Context, logentry.LSN) error        { return nil }
-func (r *stubRef) Check(logentry.LSN, []commitrequest.Range) (commitrequest.Reason, int, bool) {
-	return commitrequest.Conflict, 0, r.conflict
+func (r *stubRef) Check(_ logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	wrote := r.written != nil && slices.ContainsFunc(reads, func(read commitrequest.Range) bool {
+		return keyspace.Span{Start: read.Lower, End: read.Upper}.Contains(r.written)
+	})
+	return commitrequest.Conflict, 0, r.conflict || wrote
 }
 
 type stubView struct {
@@ -125,6 +131,49 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 	if err := conflict.Close(); err != nil {
 		t.Fatalf("conflict.Close: %v", err)
 	}
+
+	// A write to any row data of the table that the transaction reads is a
+	// conflict.
+	for name, key := range sharedDataKeys(t, 42) {
+		written := &lazyShared{
+			ref:   refAccess(&stubRef{written: key, view: &stubView{lsn: 2, catVer: 5}}),
+			snaps: reg,
+			ctx:   t.Context(),
+			local: local,
+			floor: 1,
+		}
+		if err := written.verify(rowKey); err == nil {
+			t.Errorf("verify passed after a write to the %s", name)
+		}
+		if err := written.Close(); err != nil {
+			t.Fatalf("written.Close: %v", err)
+		}
+	}
+}
+
+// sharedDataKeys returns one key of each kind of row data of the table id: a
+// row, an entry of an index and of a unique constraint, and the row ID map.
+func sharedDataKeys(t *testing.T, id catalog.ObjectID) map[string][]byte {
+	t.Helper()
+	all := keyspace.AllTenants()
+	ix, err := tablekey.IndexEntrySpan(id, 1, all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unique, err := tablekey.UniqueEntrySpan(id, 1, all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]byte{}
+	for name, span := range map[string]keyspace.Span{
+		"row":          tablekey.TableRowGroupSpan(id),
+		"index entry":  ix,
+		"unique entry": unique,
+		"row ID map":   tablekey.RowIdMapGroupSpan(id),
+	} {
+		out[name] = append(slices.Clone(span.Start), 1)
+	}
+	return out
 }
 
 func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {

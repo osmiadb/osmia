@@ -822,7 +822,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetTable, schemaOf(s.Name), s.Name.Name.Name)
-		b.deleteRanges(catalog.TableSpans(t.ID), func(ref RowRef, _ []history.Value) bool { return ref.Table == t.ID })
+		b.deleteRanges(dropTableSpans(t.ID), func(ref RowRef, _ []history.Value) bool { return ref.Table == t.ID })
 		return nil, nil
 	case *syntax.TruncateTable:
 		t, err := b.table(s.Table.Name.Name)

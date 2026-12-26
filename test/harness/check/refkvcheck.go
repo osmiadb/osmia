@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -26,9 +27,8 @@ import (
 const refKVRootBytes = 32
 
 // RefKVKey reports whether the key of the state of the Global Shard is a
-// key of the projection of the SHARED tables: a key of the catalog, or of
-// the rows, the entries of the indexes and of the unique constraints, or
-// the row ID map of a table of shared.
+// key of the projection of the SHARED tables: a key of the catalog, or a key
+// of a table of shared of a kind that the projection holds.
 func RefKVKey(key []byte, shared map[uint64]bool) bool {
 	kind, found := keys.KindOf(key)
 	if !found {
@@ -37,7 +37,7 @@ func RefKVKey(key []byte, shared map[uint64]bool) bool {
 	if kind.Catalog() {
 		return true
 	}
-	if kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap {
+	if !txmodel.InProjection(kind) {
 		return false
 	}
 	_, id, ok := keyspace.GroupID(key)

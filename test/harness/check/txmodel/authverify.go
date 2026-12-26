@@ -39,6 +39,7 @@ const (
 	authKeyTokenHash
 )
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var authKeyKinds = keys.NewTable(keys.Cases[authKeyKind]{
 	TableRow:          authKeyOther,
 	IndexEntry:        authKeyOther,

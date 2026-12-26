@@ -508,6 +508,7 @@ const (
 	readKSIndex
 )
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var readKeySpaceKinds = keys.NewTable(keys.Cases[readKeySpaceKind]{
 	TableRow:          readKSRow,
 	UniqueEntry:       readKSUnique,

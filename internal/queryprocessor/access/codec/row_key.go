@@ -187,38 +187,7 @@ func TenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	if err != nil {
 		return nil, err
 	}
-	return TenantKeySpans(t, kt)
-}
-
-// TenantKeySpans returns the spans of the rows of t with the tenant part
-// kt, and of their index entries, unique entries, and row_id_map entries, in
-// that order. It preserves row_id_counter and auto_increment counters.
-func TenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, error) {
-	rows, err := tablekey.TableRowSpan(t.ID, kt.Scope())
-	if err != nil {
-		return nil, err
-	}
-	spans := []keyspace.Span{rows}
-	for _, ix := range t.Indexes {
-		s, err := tablekey.IndexEntrySpan(t.ID, ix.ID, kt.Scope())
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	for _, u := range t.Uniques {
-		s, err := tablekey.UniqueEntrySpan(t.ID, u.ID, kt.Scope())
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	rowIDMap, err := tablekey.RowIdMapSpan(t.ID, kt.Scope())
-	if err != nil {
-		return nil, err
-	}
-	spans = append(spans, rowIDMap)
-	return spans, nil
+	return catalog.TenantRowSpans(t, kt.Scope())
 }
 
 // KeyValues returns the values pk of the first len(pk) columns of the

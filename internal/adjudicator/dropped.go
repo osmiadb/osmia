@@ -37,6 +37,7 @@ type droppedStreamTarget struct {
 func (droppedConsumerTarget) droppedTarget() {}
 func (droppedStreamTarget) droppedTarget()   {}
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var droppedKindOf = keys.NewTable(keys.Cases[droppedKind]{
 	ConsumerState:     droppedConsumer,
 	StreamEvent:       droppedStream,

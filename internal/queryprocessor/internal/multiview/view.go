@@ -569,7 +569,7 @@ var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a l
 func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
-		for _, sp := range []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
+		for _, sp := range catalog.SharedSpans(id) {
 			reads = append(reads, commitrequest.Range{Lower: sp.Start, Upper: sp.End})
 		}
 	}
@@ -799,6 +799,7 @@ func noSingleTenant([]byte, ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, b
 
 type singleTenantDecoder func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool)
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 	TableRow: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
 		id, kt, _, err := tablekey.DecodeTableRowPrefix(lower, typeID)

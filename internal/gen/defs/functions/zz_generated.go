@@ -765,9 +765,9 @@ var _ *[FunctionCount + 1]functionEntry = &functionTable
 // An error or a log line names the function with it.
 func (f Function) IdentName() string { return functionTable[f.i].name }
 
-// Cases holds one value of V for each function of the list. exhaustruct fails on
-// a literal of it that does not set every field, so a new function of the list
-// does not compile until each literal gives its value.
+// Cases holds one value of V for each function of the list. exhaustruct in
+// golangci-lint (not the Go compiler) fails on a literal of it that does
+// not set every field.
 //
 //exhaustruct:enforce
 type Cases[V any] struct {

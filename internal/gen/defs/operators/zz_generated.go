@@ -475,9 +475,9 @@ var _ *[Count + 1]operatorEntry = &operatorTable
 // An error or a log line names the operator with it.
 func (o Operator) IdentName() string { return operatorTable[o.i].name }
 
-// Cases holds one value of V for each operator of the list. exhaustruct fails on
-// a literal of it that does not set every field, so a new operator of the list
-// does not compile until each literal gives its value.
+// Cases holds one value of V for each operator of the list. exhaustruct in
+// golangci-lint (not the Go compiler) fails on a literal of it that does
+// not set every field.
 //
 //exhaustruct:enforce
 type Cases[V any] struct {

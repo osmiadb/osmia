@@ -190,9 +190,9 @@ func (t tokenTable) write(b *bytes.Buffer) {
 	p("// IdentName returns %s.\n// An error or a log line names the %s with it.\n", t.identDoc, t.item)
 	p("func (%s %s) IdentName() string { return %s[%s.i].%s }\n\n", t.recv, t.token, t.entries, t.recv, t.identName)
 
-	p("// %s holds one value of V for each %s of the list. exhaustruct fails on\n", casesIdent, t.item)
-	p("// a literal of it that does not set every field, so a new %s of the list\n", t.item)
-	p("// does not compile until each literal gives its value.\n//\n//exhaustruct:enforce\n")
+	p("// %s holds one value of V for each %s of the list. exhaustruct in\n", casesIdent, t.item)
+	p("// golangci-lint (not the Go compiler) fails on a literal of it that does\n")
+	p("// not set every field.\n//\n//exhaustruct:enforce\n")
 	p("type %s[V any] struct {\n", casesIdent)
 	for _, id := range t.idents {
 		p("\t%s V\n", id)

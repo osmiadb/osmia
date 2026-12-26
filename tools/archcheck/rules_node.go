@@ -160,7 +160,6 @@ var nodeComponents = map[string]Component{
 			"commitrequest",
 			"format/colpart",
 			"format/keyspace",
-			"format/keyspace/tablekey",
 			"format/logentry",
 			"queryprocessor",
 			"queryprocessor/catalog",

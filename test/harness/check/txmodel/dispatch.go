@@ -370,6 +370,7 @@ func tableTenantRange(fn func(lower []byte, tt ids.TenantTypeID) bool) tenantRan
 	}
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 	TableRow: tableTenantRange(func(lower []byte, tt ids.TenantTypeID) bool {
 		_, tn, rest, err := tablekey.DecodeTableRowPrefix(lower, tt)

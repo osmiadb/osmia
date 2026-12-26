@@ -64,6 +64,7 @@ type statsOrCompletedRule struct {
 
 func statsRuleFor(kind keys.Kind) statsOrCompletedRule {
 	var none statsOrCompletedRule
+	// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 	return kind.Match(keys.Cases[statsOrCompletedRule]{
 		TableRow:       none,
 		IndexEntry:     none,

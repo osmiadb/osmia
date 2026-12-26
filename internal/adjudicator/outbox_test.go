@@ -157,6 +157,7 @@ const (
 	outboxCheckMeta
 )
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
 	OutboxPayload:     outboxCheckPayload,
 	OutboxMeta:        outboxCheckMeta,

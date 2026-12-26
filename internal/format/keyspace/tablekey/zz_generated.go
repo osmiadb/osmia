@@ -576,3 +576,61 @@ func ColumnarMarkGroupSpan(tableID ids.ObjectID) keyspace.Span {
 	key = keyenc.AppendID(key, tableID)
 	return keyenc.PrefixSpan(key)
 }
+
+// Kinds declares one method for each key kind mapped to package tablekey.
+// A type that lacks a method for any kind does not compile as Kinds[T], so
+// adding a table key kind requires every consumer to classify it.
+type Kinds[T any] interface {
+	TableRow() T
+	IndexEntry() T
+	UniqueEntry() T
+	AutoIncrement() T
+	ColumnarPart() T
+	ColumnarWatermark() T
+	RowIdCounter() T
+	RowIdMap() T
+	ColumnarMark() T
+}
+
+// KindValues returns the value from k of every tablekey kind, in the order of
+// defs/keys.txtpb.
+func KindValues[T any](k Kinds[T]) []T {
+	return []T{
+		k.TableRow(),
+		k.IndexEntry(),
+		k.UniqueEntry(),
+		k.AutoIncrement(),
+		k.ColumnarPart(),
+		k.ColumnarWatermark(),
+		k.RowIdCounter(),
+		k.RowIdMap(),
+		k.ColumnarMark(),
+	}
+}
+
+// MatchKind returns the value from k for kind and true when kind is mapped to
+// package tablekey, or the zero T and false otherwise.
+func MatchKind[T any](kind keys.Kind, k Kinds[T]) (T, bool) {
+	switch kind {
+	case keys.TableRow:
+		return k.TableRow(), true
+	case keys.IndexEntry:
+		return k.IndexEntry(), true
+	case keys.UniqueEntry:
+		return k.UniqueEntry(), true
+	case keys.AutoIncrement:
+		return k.AutoIncrement(), true
+	case keys.ColumnarPart:
+		return k.ColumnarPart(), true
+	case keys.ColumnarWatermark:
+		return k.ColumnarWatermark(), true
+	case keys.RowIdCounter:
+		return k.RowIdCounter(), true
+	case keys.RowIdMap:
+		return k.RowIdMap(), true
+	case keys.ColumnarMark:
+		return k.ColumnarMark(), true
+	}
+	var zero T
+	return zero, false
+}

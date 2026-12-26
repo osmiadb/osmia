@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -18,13 +17,7 @@ import (
 // IDs, which a truncate keeps.
 func truncateSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	if tn == "" || !t.HasTenant() {
-		id := t.ID
-		return []keyspace.Span{
-			tablekey.TableRowGroupSpan(id),
-			tablekey.IndexEntryGroupSpan(id),
-			tablekey.UniqueEntryGroupSpan(id),
-			tablekey.RowIdMapGroupSpan(id),
-		}, nil
+		return truncateTableSpans(t.ID), nil
 	}
 	return TenantSpans(layout, t, tn)
 }
@@ -34,32 +27,7 @@ func truncateSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([
 // column, and of their entries: of the indexes, of the unique constraints, of
 // the keys of the links, and of the row ID map.
 func TenantSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	scope := layout.Keyspace(tn).Scope()
-	rows, err := tablekey.TableRowSpan(t.ID, scope)
-	if err != nil {
-		return nil, err
-	}
-	spans := []keyspace.Span{rows}
-	for _, ix := range t.Indexes {
-		s, err := tablekey.IndexEntrySpan(t.ID, ix.ID, scope)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	for _, u := range t.Uniques {
-		s, err := tablekey.UniqueEntrySpan(t.ID, u.ID, scope)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	rowIDMap, err := tablekey.RowIdMapSpan(t.ID, scope)
-	if err != nil {
-		return nil, err
-	}
-	spans = append(spans, rowIDMap)
-	return spans, nil
+	return tenantRowSpans(t, layout.Keyspace(tn).Scope())
 }
 
 // purgeSpans returns the ranges of the keys that PURGE TENANT of the tenant
@@ -103,21 +71,11 @@ func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 			return nil, err
 		}
 		spans = append(spans, ts...)
-		for _, c := range t.Columns {
-			if !c.AutoIncrement {
-				continue
-			}
-			counters, err := tablekey.AutoIncrementSpan(id, c.ID, scope)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, counters)
-		}
-		rowIDCounter, err := tablekey.RowIdCounterSpan(id, scope)
+		counters, err := tenantCounterSpans(t, scope)
 		if err != nil {
 			return nil, err
 		}
-		spans = append(spans, rowIDCounter)
+		spans = append(spans, counters...)
 	}
 	return spans, nil
 }

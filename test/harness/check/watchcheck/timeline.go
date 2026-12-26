@@ -279,7 +279,8 @@ func (tl *RawTimeline) RefPointsBetween(from, to logentry.LSN) []TimelinePoint {
 }
 
 // keyKindClass classifies every key kind in defs/keys exhaustively via
-// keys.NewTable so adding a new key kind fails to compile until classified.
+// keys.NewTable; exhaustruct in golangci-lint (not the Go compiler) fails on a
+// new key kind until classified.
 type keyKindClass uint8
 
 const (
@@ -335,6 +336,7 @@ var keyClasses = keys.NewTable(keys.Cases[keyKindClass]{
 	JobData:           keyKindNonResult,
 })
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var rowObjectIDKinds = keys.NewTable(keys.Cases[uint8]{
 	TableRow:          1,
 	IndexEntry:        2,

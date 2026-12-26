@@ -5,7 +5,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -107,21 +106,11 @@ func purgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 			return nil, err
 		}
 		spans = append(spans, ts...)
-		for _, c := range t.Columns {
-			if !c.AutoIncrement {
-				continue
-			}
-			counters, err := tablekey.AutoIncrementSpan(t.ID, c.ID, scope)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, counters)
-		}
-		rowIDCounter, err := tablekey.RowIdCounterSpan(t.ID, scope)
+		counters, err := catalog.TenantCounterSpans(t, scope)
 		if err != nil {
 			return nil, err
 		}
-		spans = append(spans, rowIDCounter)
+		spans = append(spans, counters...)
 		if keepLater {
 			break
 		}

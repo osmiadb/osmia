@@ -68,15 +68,15 @@ var keyPackages = map[string]string{
 	"job_data":           sharedKeys,
 }
 
-func checkKeyPackages(k model.KeyList) error {
+func checkKeyPackagesFor(k model.KeyList, packages map[string]string) error {
 	names := map[string]bool{}
 	for _, kk := range k.Kinds() {
 		names[kk.Name()] = true
-		if _, ok := keyPackages[kk.Name()]; !ok {
+		if _, ok := packages[kk.Name()]; !ok {
 			return fmt.Errorf("%s: the kind %s has no package of codecs in tools/defgen", k.Path(), kk.Name())
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(keyPackages)) {
+	for _, name := range slices.Sorted(maps.Keys(packages)) {
 		if !names[name] {
 			return fmt.Errorf("%s: tools/defgen gives a package of codecs to the kind %s, which the list does not have", k.Path(), name)
 		}
@@ -202,7 +202,11 @@ func appendPart(b *bytes.Buffer, kind string, p model.KeyPart, fail string) {
 }
 
 func emitKeyspaceCodecs(k model.KeyList) (map[string][]byte, error) {
-	if err := checkKeyPackages(k); err != nil {
+	return emitKeyspaceCodecsFor(k, keyPackages)
+}
+
+func emitKeyspaceCodecsFor(k model.KeyList, packages map[string]string) (map[string][]byte, error) {
+	if err := checkKeyPackagesFor(k, packages); err != nil {
 		return nil, err
 	}
 	kinds := k.Kinds()
@@ -224,12 +228,15 @@ func emitKeyspaceCodecs(k model.KeyList) (map[string][]byte, error) {
 		}
 		b.WriteString(")\n\n")
 		for _, kk := range kinds {
-			if keyPackages[kk.Name()] == name {
+			if packages[kk.Name()] == name {
 				c.kindCodec(&b, kk)
 			}
 		}
 		if name == sharedKeys {
 			writeKeyGroups(&b, kinds)
+		}
+		if name == tableKeys {
+			writeTableKinds(&b, kinds, packages)
 		}
 		src, err := formatGo(k.Path(), b.Bytes())
 		if err != nil {
@@ -469,4 +476,47 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		fmt.Fprintf(b, "\tcase %s:\n\t\tid, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])\n\t\treturn kind, id, err == nil\n", strings.Join(uints, ", "))
 	}
 	b.WriteString("\t}\n\treturn kind, 0, false\n}\n")
+}
+
+func writeTableKinds(b *bytes.Buffer, kinds []model.KeyKind, packages map[string]string) {
+	var table []model.KeyKind
+	for _, kk := range kinds {
+		if packages[kk.Name()] == tableKeys {
+			table = append(table, kk)
+		}
+	}
+	b.WriteString(`// Kinds declares one method for each key kind mapped to package tablekey.
+// A type that lacks a method for any kind does not compile as Kinds[T], so
+// adding a table key kind requires every consumer to classify it.
+type Kinds[T any] interface {
+`)
+	for _, kk := range table {
+		fmt.Fprintf(b, "\t%s() T\n", kk.Ident())
+	}
+	b.WriteString(`}
+
+// KindValues returns the value from k of every tablekey kind, in the order of
+// defs/keys.txtpb.
+func KindValues[T any](k Kinds[T]) []T {
+	return []T{
+`)
+	for _, kk := range table {
+		fmt.Fprintf(b, "\t\tk.%s(),\n", kk.Ident())
+	}
+	b.WriteString(`	}
+}
+
+// MatchKind returns the value from k for kind and true when kind is mapped to
+// package tablekey, or the zero T and false otherwise.
+func MatchKind[T any](kind keys.Kind, k Kinds[T]) (T, bool) {
+	switch kind {
+`)
+	for _, kk := range table {
+		fmt.Fprintf(b, "\tcase keys.%s:\n\t\treturn k.%s(), true\n", kk.Ident(), kk.Ident())
+	}
+	b.WriteString(`	}
+	var zero T
+	return zero, false
+}
+`)
 }

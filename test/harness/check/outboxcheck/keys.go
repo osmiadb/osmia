@@ -12,6 +12,7 @@ func notOutboxGroupKey(key []byte) (outboxGroupID, keyspace.Span, error) {
 	return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x is not a key of the events of EMIT ASYNC INTO", key)
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var outboxGroupDecoders = keys.NewTable(keys.Cases[func(key []byte) (outboxGroupID, keyspace.Span, error)]{
 	OutboxMeta: func(key []byte) (outboxGroupID, keyspace.Span, error) {
 		id := outboxGroupID{kind: outboxMetaKey}
@@ -99,6 +100,7 @@ const (
 	outboxPutRetired
 )
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var outboxPutKinds = keys.NewTable(keys.Cases[outboxPutKind]{
 	ControlState:      outboxPutControl,
 	DatabaseId:        outboxPutNone,

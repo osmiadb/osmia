@@ -10,8 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -76,7 +74,7 @@ func (l *lazyShared) verify(key []byte) error {
 	if _, done := l.verified[id]; done {
 		return nil
 	}
-	spans := []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)}
+	spans := catalog.SharedSpans(id)
 	reads := make([]commitrequest.Range, len(spans))
 	for i, sp := range spans {
 		reads[i] = commitrequest.Range{Lower: sp.Start, Upper: sp.End}

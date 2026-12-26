@@ -517,9 +517,9 @@ var _ *[Count + 1]errorEntry = &errorTable
 // An error or a log line names the error with it.
 func (e Error) IdentName() string { return errorTable[e.i].name }
 
-// Cases holds one value of V for each error of the list. exhaustruct fails on
-// a literal of it that does not set every field, so a new error of the list
-// does not compile until each literal gives its value.
+// Cases holds one value of V for each error of the list. exhaustruct in
+// golangci-lint (not the Go compiler) fails on a literal of it that does
+// not set every field.
 //
 //exhaustruct:enforce
 type Cases[V any] struct {

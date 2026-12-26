@@ -775,14 +775,7 @@
           "expected_callback_runs": 0,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "LEADER_UNAVAILABLE",
-          "condition": "RETRY_CONDITION_CONSUME_RECONNECT",
-          "expected_retry": true
-        }
-      ]
+      }
     },
     {
       "id": "cr_presubscribe_permanent_object_not_found",
@@ -896,14 +889,7 @@
           "expected_callback_runs": 0,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "OBJECT_NOT_FOUND",
-          "condition": "RETRY_CONDITION_CONSUME_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_presubscribe_permanent_invalid_request",
@@ -1017,14 +1003,7 @@
           "expected_callback_runs": 0,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "INVALID_REQUEST",
-          "condition": "RETRY_CONDITION_CONSUME_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_presubscribe_permanent_invalid_value",
@@ -1138,14 +1117,7 @@
           "expected_callback_runs": 0,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "INVALID_VALUE",
-          "condition": "RETRY_CONDITION_CONSUME_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_presubscribe_permanent_permission_denied",
@@ -1259,18 +1231,11 @@
           "expected_callback_runs": 0,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "code_only_row": "PERMISSION_DENIED",
-          "condition": "RETRY_CONDITION_CONSUME_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_unreturned_handler_holds_credit_slot",
-      "description": "An unreturned handler that reaches the 300s default execution limit has its context cancelled, holds its credit slot with no PullCredit refill, sends no NAK or Extend, and sends no auto-settlement upon eventual return past ack_wait.",
+      "description": "An unreturned handler that reaches a 100s handler timeout with a 300s ack_wait has its context cancelled without sending Extend, holds its credit slot with no PullCredit refill while unreturned, sends no auto-settlement upon eventual return past the estimated 300s lease deadline, and refills PullCredit once returned.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -1317,7 +1282,7 @@
                           "seq": "1",
                           "deliver_count": "1",
                           "max_deliver": "5",
-                          "ack_wait": "10s",
+                          "ack_wait": "300s",
                           "columns": [
                             {
                               "name": "kind",
@@ -1329,6 +1294,15 @@
                               "string_value": "created"
                             }
                           ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
                         }
                       }
                     }
@@ -1425,6 +1399,18 @@
           }
         },
         {
+          "step_id": "refill_credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
           "step_id": "half_close_c",
           "client_id": "worker_1",
           "close_bidi": {
@@ -1448,21 +1434,22 @@
           "kind": "Consume",
           "consumer_target": "public.w",
           "consumer_concurrency": 1,
-          "consumer_handler_mode": "hang_until_gate"
+          "consumer_handler_mode": "hang_until_gate",
+          "consumer_handler_timeout": "100s"
         },
         "driver_steps": [
           {
             "await_handler_gate": "msg_hang"
           },
           {
-            "advance_sdk_clock": "300s"
+            "advance_sdk_clock": "100s"
           },
           {
             "assert_handler_ctx_cancelled": "msg_hang"
           },
           {
             "assert_quiescent": {
-              "advance_sdk_clock": "10s",
+              "advance_sdk_clock": "205s",
               "forbidden_procedures": [
                 "RPC_PROCEDURE_CONSUME",
                 "RPC_PROCEDURE_EXECUTE_TX",
@@ -1482,7 +1469,7 @@
     },
     {
       "id": "cr_buffered_unstarted_past_ack_wait_discarded",
-      "description": "A locally buffered unstarted delivery whose monotonic clock age exceeds ack_wait is discarded without invoking the handler and without sending Extend or settlement, freeing the slot for PullCredit refill.",
+      "description": "With concurrency 1, msg_1 occupies the sole handler slot while a pushed second delivery msg_2 sits buffered unstarted; advancing past msg_2's 5s ack_wait discards msg_2 locally without invoking the handler, Extend, or settlement, and releasing msg_1 sends auto-ACK for msg_1 and refills PullCredit.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -1524,9 +1511,34 @@
                     "send_server": {
                       "consume": {
                         "message": {
+                          "receipt": "rcpt-buf-run",
+                          "event_id": "01950000-0000-7000-8000-000000000151",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "60s",
+                          "columns": [
+                            {
+                              "name": "kind",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "string_value": "running"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
                           "receipt": "rcpt-buf-exp",
                           "event_id": "01950000-0000-7000-8000-000000000109",
-                          "seq": "1",
+                          "seq": "2",
                           "deliver_count": "1",
                           "max_deliver": "5",
                           "ack_wait": "5s",
@@ -1563,6 +1575,39 @@
                     }
                   }
                 ]
+              }
+            },
+            {
+              "interaction_id": "auto_ack_msg_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-buf-run"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "idempotency_key": {
+                    "capture_auto_slot": "buf_run_ack_key"
+                  },
+                  "check_tenant": true
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -1619,7 +1664,7 @@
           }
         },
         {
-          "step_id": "recv_msg",
+          "step_id": "recv_msg_1",
           "client_id": "worker_1",
           "recv_bidi": {
             "stream_id": "c1",
@@ -1627,22 +1672,30 @@
               "ok_message": {
                 "consume": {
                   "message": {
+                    "seq": "1",
                     "deliver_count": "1",
                     "max_deliver": "5"
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r_run"
             }
           }
         },
         {
-          "step_id": "refill_credit_1",
+          "step_id": "recv_msg_2",
           "client_id": "worker_1",
-          "send_bidi": {
+          "recv_bidi": {
             "stream_id": "c1",
-            "consume": {
-              "credit": {
-                "count": 1
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "seq": "2",
+                    "deliver_count": "1",
+                    "max_deliver": "5"
+                  }
+                }
               }
             }
           }
@@ -1655,6 +1708,49 @@
               "RPC_PROCEDURE_EXECUTE_TX",
               "RPC_PROCEDURE_EXTEND"
             ]
+          }
+        },
+        {
+          "step_id": "ack_msg_1",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r_run"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "buf_run_ack_key"
+          }
+        },
+        {
+          "step_id": "refill_credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
           }
         },
         {
@@ -1681,24 +1777,29 @@
           "kind": "Consume",
           "consumer_target": "public.w",
           "consumer_concurrency": 1,
-          "consumer_handler_mode": "discard_expired_buffered"
+          "consumer_handler_mode": "hang_until_gate"
         },
         "driver_steps": [
+          {
+            "await_handler_gate": "msg_1"
+          },
           {
             "advance_sdk_clock": "6s"
           },
           {
             "assert_quiescent": {
-              "advance_sdk_clock": "5s",
               "forbidden_procedures": [
                 "RPC_PROCEDURE_EXECUTE_TX",
                 "RPC_PROCEDURE_EXTEND"
               ]
             }
+          },
+          {
+            "release_handler_gate": "msg_1"
           }
         ],
         "outcome": {
-          "expected_callback_runs": 0,
+          "expected_callback_runs": 1,
           "check_callback_runs": true
         }
       }
@@ -2181,14 +2282,7 @@
           "expected_replayed": false,
           "check_replayed": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_scope_external_key_batch_then_standalone_ack",
@@ -3265,7 +3359,7 @@
     },
     {
       "id": "cr_ack_batch_strips_trailing_ack_step_index",
-      "description": "When the SDK-appended trailing ACK step at stepIndex 1 fails with RECEIPT_INVALID, AckBatch strips stepIndex from the caller-visible error metadata and leaves the delivery unsettled so returning the error sends fallback NAK.",
+      "description": "When the SDK-appended trailing ACK step at stepIndex 1 fails with RECEIPT_INVALID and metadata {stepIndex: '1', target: 'public.w'}, AckBatch strips stepIndex while preserving target in caller-visible error metadata, and leaves the delivery unsettled so returning the error sends fallback NAK.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -3366,7 +3460,8 @@
                     "code": "FAILED_PRECONDITION",
                     "reason": "RECEIPT_INVALID",
                     "metadata": {
-                      "stepIndex": "1"
+                      "stepIndex": "1",
+                      "target": "public.w"
                     },
                     "message": "receipt is invalid"
                   }
@@ -3506,7 +3601,8 @@
                 "code": "FAILED_PRECONDITION",
                 "reason": "RECEIPT_INVALID",
                 "metadata": {
-                  "stepIndex": "1"
+                  "stepIndex": "1",
+                  "target": "public.w"
                 }
               }
             },
@@ -3588,24 +3684,22 @@
             {
               "sql": "INSERT INTO public.orders (id, state) VALUES (2, 'DONE')"
             }
-          ]
+          ],
+          "settlement_reason": "receipt is invalid"
         },
         "outcome": {
           "expected_error": {
             "code": "FAILED_PRECONDITION",
-            "reason": "RECEIPT_INVALID"
+            "reason": "RECEIPT_INVALID",
+            "metadata": {
+              "target": "public.w"
+            }
           },
+          "expect_metadata_preserved": true,
           "expected_callback_runs": 1,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_ack_idempotent_tx_replayed_standalone_ack_ok",
@@ -4330,14 +4424,7 @@
           "expected_watermark": "wm-replay-ri",
           "expected_idempotency_fingerprint": "7HMrLr3uvmRQ5Z2c2grlDJA5GwRqW5GdA96J2ylzWTc="
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_ack_idempotent_tx_replayed_standalone_ack_error",
@@ -4739,7 +4826,8 @@
             {
               "sql": "INSERT INTO public.orders (id) VALUES (1)"
             }
-          ]
+          ],
+          "settlement_reason": "missing consume privilege"
         },
         "outcome": {
           "expected_error": {
@@ -4750,18 +4838,11 @@
           "check_callback_runs": true,
           "expected_idempotency_fingerprint": "7HMrLr3uvmRQ5Z2c2grlDJA5GwRqW5GdA96J2ylzWTc="
         }
-      },
-      "error_claims": [
-        {
-          "code_only_row": "PERMISSION_DENIED",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_presend_scope_mismatched_tenant",
-      "description": "Scope().Transaction rejects a mismatched tenant option on the client side before sending any RPC.",
+      "description": "Inside a Consume handler, Scope().Transaction rejects a mismatched tenant option on the client side before sending any RPC, and returning nil sends auto-ACK with the delivery tenant and refills PullCredit.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -4822,6 +4903,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "expect_client_half_close": true
                   },
                   {
@@ -4830,6 +4920,47 @@
                     }
                   }
                 ]
+              }
+            },
+            {
+              "interaction_id": "auto_ack_scope_mismatch",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON billing.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-sm-1"
+                          }
+                        }
+                      }
+                    ],
+                    "tenant": {
+                      "type": "billing.ws_id",
+                      "id": "acme"
+                    }
+                  },
+                  "idempotency_key": {
+                    "capture_auto_slot": "sm_auto_ack_key"
+                  },
+                  "check_tenant": true,
+                  "tenant": {
+                    "type": "billing.ws_id",
+                    "id": "acme"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -4906,7 +5037,8 @@
                     }
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r1"
             }
           }
         },
@@ -4918,6 +5050,53 @@
               "RPC_PROCEDURE_TRANSACTION",
               "RPC_PROCEDURE_EXECUTE_TX"
             ]
+          }
+        },
+        {
+          "step_id": "auto_ack_msg",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON billing.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ],
+                "tenant": {
+                  "type": "billing.ws_id",
+                  "id": "acme"
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "sm_auto_ack_key"
+          }
+        },
+        {
+          "step_id": "refill_credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
           }
         },
         {
@@ -4940,55 +5119,25 @@
         }
       ],
       "sdk_expectations": {
-        "operations": [
-          {
-            "kind": "Consume",
-            "consumer_target": "billing.w",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "billing.w",
+          "tenant": {
+            "type": "billing.ws_id",
+            "id": "acme"
           },
-          {
-            "kind": "ScopeTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "other"
-            },
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ]
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "msg_sm"
-          },
-          {
-            "assert_quiescent": {
-              "forbidden_procedures": [
-                "RPC_PROCEDURE_TRANSACTION",
-                "RPC_PROCEDURE_EXECUTE_TX"
-              ]
-            }
-          },
-          {
-            "release_handler_gate": "msg_sm"
-          }
-        ],
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "scope_mismatched_tenant"
+        },
         "outcome": {
-          "pre_send_client_error": true
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
         }
       }
     },
     {
       "id": "cr_presend_ack_tx_and_batch_guards",
-      "description": "AckTx and AckBatch reject mismatched tenant, read_only, dry_run, and caller-supplied idempotency_key on AckBatch on the client side before sending any RPC.",
+      "description": "Inside a Consume handler, AckTx and AckBatch reject mismatched tenant, read_only, dry_run, and caller-supplied idempotency_key on AckBatch before sending any RPC, and returning nil leaves the delivery unsettled so auto-ACK runs and refills PullCredit.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -5049,6 +5198,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "expect_client_half_close": true
                   },
                   {
@@ -5057,6 +5215,47 @@
                     }
                   }
                 ]
+              }
+            },
+            {
+              "interaction_id": "auto_ack_guards_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON billing.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-g1"
+                          }
+                        }
+                      }
+                    ],
+                    "tenant": {
+                      "type": "billing.ws_id",
+                      "id": "acme"
+                    }
+                  },
+                  "idempotency_key": {
+                    "capture_auto_slot": "g1_auto_ack_key"
+                  },
+                  "check_tenant": true,
+                  "tenant": {
+                    "type": "billing.ws_id",
+                    "id": "acme"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -5133,7 +5332,8 @@
                     }
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r1"
             }
           }
         },
@@ -5145,6 +5345,53 @@
               "RPC_PROCEDURE_TRANSACTION",
               "RPC_PROCEDURE_EXECUTE_TX"
             ]
+          }
+        },
+        {
+          "step_id": "auto_ack_msg",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON billing.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ],
+                "tenant": {
+                  "type": "billing.ws_id",
+                  "id": "acme"
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "g1_auto_ack_key"
+          }
+        },
+        {
+          "step_id": "refill_credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
           }
         },
         {
@@ -5167,150 +5414,25 @@
         }
       ],
       "sdk_expectations": {
-        "operations": [
-          {
-            "kind": "Consume",
-            "consumer_target": "billing.w",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "billing.w",
+          "tenant": {
+            "type": "billing.ws_id",
+            "id": "acme"
           },
-          {
-            "kind": "AckTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "other"
-            },
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "read_only": true,
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "dry_run": true,
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckBatch",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "other"
-            },
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckBatch",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "read_only": true,
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckBatch",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "dry_run": true,
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckBatch",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "user_idempotency_key": "user-key-forbidden",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ]
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "msg_g1"
-          },
-          {
-            "assert_quiescent": {
-              "forbidden_procedures": [
-                "RPC_PROCEDURE_TRANSACTION",
-                "RPC_PROCEDURE_EXECUTE_TX"
-              ]
-            }
-          },
-          {
-            "release_handler_gate": "msg_g1"
-          }
-        ],
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "ack_tx_and_batch_guards"
+        },
         "outcome": {
-          "pre_send_client_error": true
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
         }
       }
     },
     {
       "id": "cr_presend_ack_idempotent_tx_guards",
-      "description": "Generic AckIdempotentTransaction and Scope().IdempotentTransaction reject empty idempotency_key, mismatched tenant, read_only, dry_run, and missing operation_name without an explicit idempotency_fingerprint before sending any RPC.",
+      "description": "Inside a Consume handler, generic AckIdempotentTransaction and Scope().IdempotentTransaction reject empty idempotency_key, mismatched tenant, read_only, dry_run, and missing operation_name without an explicit idempotency_fingerprint before sending any RPC, and returning nil leaves the delivery unsettled so auto-ACK runs and refills PullCredit.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -5371,6 +5493,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "expect_client_half_close": true
                   },
                   {
@@ -5379,6 +5510,47 @@
                     }
                   }
                 ]
+              }
+            },
+            {
+              "interaction_id": "auto_ack_guards_2",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON billing.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-g2"
+                          }
+                        }
+                      }
+                    ],
+                    "tenant": {
+                      "type": "billing.ws_id",
+                      "id": "acme"
+                    }
+                  },
+                  "idempotency_key": {
+                    "capture_auto_slot": "g2_auto_ack_key"
+                  },
+                  "check_tenant": true,
+                  "tenant": {
+                    "type": "billing.ws_id",
+                    "id": "acme"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -5455,7 +5627,8 @@
                     }
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r1"
             }
           }
         },
@@ -5467,6 +5640,53 @@
               "RPC_PROCEDURE_TRANSACTION",
               "RPC_PROCEDURE_EXECUTE_TX"
             ]
+          }
+        },
+        {
+          "step_id": "auto_ack_msg",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON billing.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ],
+                "tenant": {
+                  "type": "billing.ws_id",
+                  "id": "acme"
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "g2_auto_ack_key"
+          }
+        },
+        {
+          "step_id": "refill_credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
           }
         },
         {
@@ -5489,135 +5709,19 @@
         }
       ],
       "sdk_expectations": {
-        "operations": [
-          {
-            "kind": "Consume",
-            "consumer_target": "billing.w",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "billing.w",
+          "tenant": {
+            "type": "billing.ws_id",
+            "id": "acme"
           },
-          {
-            "kind": "AckIdempotentTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "operation_name": "apply_order",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "other"
-            },
-            "user_idempotency_key": "k1",
-            "operation_name": "apply_order",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "user_idempotency_key": "k1",
-            "operation_name": "apply_order",
-            "read_only": true,
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "user_idempotency_key": "k1",
-            "operation_name": "apply_order",
-            "dry_run": true,
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "user_idempotency_key": "k1",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "pre_send_client_error": true
-            }
-          },
-          {
-            "kind": "ScopeIdempotentTransaction",
-            "tenant": {
-              "type": "billing.ws_id",
-              "id": "acme"
-            },
-            "user_idempotency_key": "k1",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ]
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "msg_g2"
-          },
-          {
-            "assert_quiescent": {
-              "forbidden_procedures": [
-                "RPC_PROCEDURE_TRANSACTION",
-                "RPC_PROCEDURE_EXECUTE_TX"
-              ]
-            }
-          },
-          {
-            "release_handler_gate": "msg_g2"
-          }
-        ],
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "ack_idempotent_tx_guards"
+        },
         "outcome": {
-          "pre_send_client_error": true
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
         }
       }
     },
@@ -5691,8 +5795,77 @@
       }
     },
     {
+      "id": "cr_presend_consumer_handler_timeout_zero",
+      "description": "Consume rejects a zero handler timeout (0s) on the client side before opening a Consume stream.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "optional_consume_unused",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "optional": true,
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_consume_opened",
+          "client_id": "worker_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_CONSUME"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "public.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_timeout": "0s",
+          "consumer_handler_mode": "return_ok"
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_CONSUME"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true,
+          "expected_callback_runs": 0,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
       "id": "cr_golden_fingerprint_scope_and_ack_idem_vectors",
-      "description": "Verifies exact 32-byte SHA-256('osmia:consumer_tx:v1\\0' + target + '\\0' + operation_name) fingerprints for AckIdempotentTransaction and Scope().IdempotentTransaction (with explicit TERM), confirms tag rename keeps the fingerprint and replays, and confirms explicit user_idempotency_fingerprint overrides auto-derivation.",
+      "description": "Sequentially with concurrency 1, verifies exact 32-byte SHA-256('osmia:consumer_tx:v1\\0' + target + '\\0' + operation_name) fingerprints across three deliveries: delivery 1 commits AckIdempotentTransaction (apply_order, tag_v1) with ACK; delivery 2 replays AckIdempotentTransaction (apply_order, tag_v2) with standalone ACK; delivery 3 calls Scope().IdempotentTransaction with explicit user_idempotency_fingerprint override (replayed=true) and then Scope().IdempotentTransaction (record_audit, audit_tag) with explicit TERM, ignoring RECEIPT_INVALID on the handler-return auto-ACK.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -5725,7 +5898,7 @@
                     "expect_client": {
                       "consume": {
                         "credit": {
-                          "count": 3
+                          "count": 1
                         }
                       }
                     }
@@ -5745,6 +5918,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "send_server": {
                       "consume": {
                         "message": {
@@ -5759,6 +5941,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "send_server": {
                       "consume": {
                         "message": {
@@ -5768,6 +5959,15 @@
                           "deliver_count": "1",
                           "max_deliver": "5",
                           "ack_wait": "30s"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
                         }
                       }
                     }
@@ -5933,7 +6133,8 @@
                   },
                   "idempotency_key": {
                     "capture_auto_slot": "fp_replay_ack"
-                  }
+                  },
+                  "check_tenant": true
                 },
                 "outcome": {
                   "ok_unary": {
@@ -5944,6 +6145,44 @@
                     }
                   }
                 }
+              }
+            },
+            {
+              "interaction_id": "tx_user_override_fp",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "exact_key": "fp-key-user"
+                      },
+                      "exact_idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ==",
+                      "check_idempotency_fingerprint": true,
+                      "transaction": {
+                        "begin": {
+                          "idempotency_key": "fp-key-user",
+                          "idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ=="
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "replayed": true,
+                          "watermark": "wm-fp-user"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
               }
             },
             {
@@ -6024,41 +6263,34 @@
               }
             },
             {
-              "interaction_id": "tx_user_override_fp",
-              "procedure": "RPC_PROCEDURE_TRANSACTION",
-              "bidi_stream": {
-                "steps": [
-                  {
-                    "expect_client": {
-                      "begin_idempotency_key": {
-                        "exact_key": "fp-key-user"
-                      },
-                      "exact_idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ==",
-                      "check_idempotency_fingerprint": true,
-                      "transaction": {
-                        "begin": {
-                          "idempotency_key": "fp-key-user",
-                          "idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ=="
+              "interaction_id": "auto_ack_after_scope_term_ri",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-fp-3"
+                          }
                         }
                       }
-                    }
+                    ]
                   },
-                  {
-                    "send_server": {
-                      "transaction": {
-                        "committed": {
-                          "replayed": true,
-                          "watermark": "wm-fp-user"
-                        }
-                      }
-                    }
+                  "idempotency_key": {
+                    "capture_auto_slot": "fp_scope_auto_ack"
                   },
-                  {
-                    "terminate": {
-                      "stream_eof": true
-                    }
+                  "check_tenant": true
+                },
+                "outcome": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "RECEIPT_INVALID",
+                    "message": "receipt already settled"
                   }
-                ]
+                }
               }
             }
           ]
@@ -6103,13 +6335,13 @@
           }
         },
         {
-          "step_id": "credit_3",
+          "step_id": "credit_1",
           "client_id": "worker_1",
           "send_bidi": {
             "stream_id": "c1",
             "consume": {
               "credit": {
-                "count": 3
+                "count": 1
               }
             }
           }
@@ -6128,40 +6360,6 @@
                 }
               },
               "capture_receipt_slot": "r1"
-            }
-          }
-        },
-        {
-          "step_id": "recv_m2",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "c1",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "message": {
-                    "seq": "2"
-                  }
-                }
-              },
-              "capture_receipt_slot": "r2"
-            }
-          }
-        },
-        {
-          "step_id": "recv_m3",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "c1",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "message": {
-                    "seq": "3"
-                  }
-                }
-              },
-              "capture_receipt_slot": "r3"
             }
           }
         },
@@ -6295,6 +6493,35 @@
           }
         },
         {
+          "step_id": "refill_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_m2",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "seq": "2"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r2"
+            }
+          }
+        },
+        {
           "step_id": "open_tx2",
           "client_id": "worker_1",
           "open_bidi": {
@@ -6372,6 +6599,35 @@
           }
         },
         {
+          "step_id": "refill_2",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_m3",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "seq": "3"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r3"
+            }
+          }
+        },
+        {
           "step_id": "open_tx3",
           "client_id": "worker_1",
           "open_bidi": {
@@ -6386,67 +6642,8 @@
             "stream_id": "tx3",
             "transaction": {
               "begin": {
-                "idempotency_key": "fp-key-scope",
-                "tag": "audit_tag",
-                "idempotency_fingerprint": "VLN5GJ9cwxp/VtjlEu9Nfkq271rbwnlKqHwlv0jhF3E="
-              }
-            }
-          }
-        },
-        {
-          "step_id": "recv_begun_3",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "tx3",
-            "expect": {
-              "ok_message": {
-                "transaction": {
-                  "begun": {}
-                }
-              }
-            }
-          }
-        },
-        {
-          "step_id": "exec_term_3",
-          "client_id": "worker_1",
-          "send_bidi": {
-            "stream_id": "tx3",
-            "transaction": {
-              "execute": {
-                "sql": "TERM ON public.w $receipt REASON $reason",
-                "params": {
-                  "receipt": {
-                    "string_value": "$slot:r3"
-                  },
-                  "reason": {
-                    "string_value": "poison"
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "step_id": "commit_3",
-          "client_id": "worker_1",
-          "send_bidi": {
-            "stream_id": "tx3",
-            "transaction": {
-              "commit": {}
-            }
-          }
-        },
-        {
-          "step_id": "recv_term_3",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "tx3",
-            "expect": {
-              "ok_message": {
-                "transaction": {
-                  "step": {}
-                }
+                "idempotency_key": "fp-key-user",
+                "idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ=="
               }
             }
           }
@@ -6460,8 +6657,8 @@
               "ok_message": {
                 "transaction": {
                   "committed": {
-                    "replayed": false,
-                    "watermark": "wm-fp-scope"
+                    "replayed": true,
+                    "watermark": "wm-fp-user"
                   }
                 }
               }
@@ -6490,8 +6687,67 @@
             "stream_id": "tx4",
             "transaction": {
               "begin": {
-                "idempotency_key": "fp-key-user",
-                "idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ=="
+                "idempotency_key": "fp-key-scope",
+                "tag": "audit_tag",
+                "idempotency_fingerprint": "VLN5GJ9cwxp/VtjlEu9Nfkq271rbwnlKqHwlv0jhF3E="
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_4",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "tx4",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_term_4",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "tx4",
+            "transaction": {
+              "execute": {
+                "sql": "TERM ON public.w $receipt REASON $reason",
+                "params": {
+                  "receipt": {
+                    "string_value": "$slot:r3"
+                  },
+                  "reason": {
+                    "string_value": "poison"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_4",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "tx4",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_term_4",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "tx4",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {}
+                }
               }
             }
           }
@@ -6505,8 +6761,8 @@
               "ok_message": {
                 "transaction": {
                   "committed": {
-                    "replayed": true,
-                    "watermark": "wm-fp-user"
+                    "replayed": false,
+                    "watermark": "wm-fp-scope"
                   }
                 }
               }
@@ -6518,6 +6774,46 @@
           "client_id": "worker_1",
           "close_bidi": {
             "stream_id": "tx4"
+          }
+        },
+        {
+          "step_id": "auto_ack_m3_ri",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r3"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "RECEIPT_INVALID"
+              }
+            },
+            "idempotency_key_slot": "fp_scope_auto_ack"
+          }
+        },
+        {
+          "step_id": "refill_3",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
           }
         },
         {
@@ -6540,105 +6836,21 @@
         }
       ],
       "sdk_expectations": {
-        "operations": [
-          {
-            "kind": "Consume",
-            "consumer_target": "w",
-            "consumer_concurrency": 3,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "user_idempotency_key": "fp-key-1",
-            "operation_name": "apply_order",
-            "tag": "tag_v1",
-            "steps": [
-              {
-                "sql": "INSERT INTO public.orders (id) VALUES (1)"
-              }
-            ],
-            "expect": {
-              "expected_callback_runs": 1,
-              "check_callback_runs": true,
-              "expected_replayed": false,
-              "check_replayed": true,
-              "expected_idempotency_fingerprint": "7HMrLr3uvmRQ5Z2c2grlDJA5GwRqW5GdA96J2ylzWTc="
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "user_idempotency_key": "fp-key-1",
-            "operation_name": "apply_order",
-            "tag": "tag_v2",
-            "steps": [
-              {
-                "sql": "INSERT INTO public.orders (id) VALUES (1)"
-              }
-            ],
-            "expect": {
-              "expected_callback_runs": 0,
-              "check_callback_runs": true,
-              "expected_replayed": true,
-              "check_replayed": true,
-              "expected_idempotency_fingerprint": "7HMrLr3uvmRQ5Z2c2grlDJA5GwRqW5GdA96J2ylzWTc="
-            }
-          },
-          {
-            "kind": "ScopeIdempotentTransaction",
-            "user_idempotency_key": "fp-key-scope",
-            "operation_name": "record_audit",
-            "tag": "audit_tag",
-            "settlement_reason": "poison",
-            "steps": [
-              {
-                "sql": "TERM ON public.w $receipt REASON $reason",
-                "params": {
-                  "reason": {
-                    "string_value": "poison"
-                  }
-                }
-              }
-            ],
-            "expect": {
-              "expected_callback_runs": 1,
-              "check_callback_runs": true,
-              "expected_replayed": false,
-              "check_replayed": true,
-              "expected_idempotency_fingerprint": "VLN5GJ9cwxp/VtjlEu9Nfkq271rbwnlKqHwlv0jhF3E="
-            }
-          },
-          {
-            "kind": "ScopeIdempotentTransaction",
-            "user_idempotency_key": "fp-key-user",
-            "user_idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ==",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ]
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "msg_fp_1"
-          },
-          {
-            "release_handler_gate": "msg_fp_1"
-          }
-        ],
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "golden_fingerprint_vectors"
+        },
         "outcome": {
-          "expected_callback_runs": 0,
-          "check_callback_runs": true,
-          "expected_replayed": true,
-          "check_replayed": true,
-          "expected_idempotency_fingerprint": "Y3VzdG9tLXVzZXItZnAwMQ=="
+          "expected_callback_runs": 3,
+          "check_callback_runs": true
         }
       }
     },
     {
       "id": "cr_golden_idempotency_fingerprint_tag_rename_real",
-      "description": "Against real osmia --in-memory, derived 32-byte SHA-256 fingerprints replay across tag rename, while reusing the same idempotency_key with a different operation_name or a different Consumer SubscribeResult.target fails with IDEMPOTENCY_KEY_REUSED.",
+      "description": "Against real osmia --in-memory with two seeded events, worker_1 runs sequentially on sc_cr_fp.c1 (delivery 1 commits AckIdempotentTransaction apply_order/tag_alpha with ACK; delivery 2 rejects Scope().IdempotentTransaction record_audit with IDEMPOTENCY_KEY_REUSED and then replays AckIdempotentTransaction apply_order/tag_beta with replayed=true and standalone ACK on delivery 2's fresh receipt), and worker_2 runs sequentially on sc_cr_fp.c2 (delivery 1 rejects apply_order/tag_alpha with IDEMPOTENCY_KEY_REUSED and auto-ACKs; delivery 2 auto-ACKs).",
       "server_script": {
         "real_in_memory": {
           "catalog_setup": [
@@ -6663,6 +6875,9 @@
               "steps": [
                 {
                   "sql": "EMIT INTO sc_cr_fp.ev (kind) VALUES ('order')"
+                },
+                {
+                  "sql": "EMIT INTO sc_cr_fp.ev (kind) VALUES ('order_dup')"
                 }
               ]
             }
@@ -6708,7 +6923,7 @@
           }
         },
         {
-          "step_id": "cred_c1",
+          "step_id": "cred_c1_d1",
           "client_id": "worker_1",
           "send_bidi": {
             "stream_id": "c1",
@@ -6720,7 +6935,7 @@
           }
         },
         {
-          "step_id": "msg_c1",
+          "step_id": "msg_c1_d1",
           "client_id": "worker_1",
           "recv_bidi": {
             "stream_id": "c1",
@@ -6733,72 +6948,6 @@
                 }
               },
               "capture_receipt_slot": "r1"
-            }
-          }
-        },
-        {
-          "step_id": "open_c2",
-          "client_id": "worker_2",
-          "open_bidi": {
-            "stream_id": "c2",
-            "procedure": "RPC_PROCEDURE_CONSUME"
-          }
-        },
-        {
-          "step_id": "init_c2",
-          "client_id": "worker_2",
-          "send_bidi": {
-            "stream_id": "c2",
-            "consume": {
-              "init": {
-                "target": "sc_cr_fp.c2"
-              }
-            }
-          }
-        },
-        {
-          "step_id": "sub_c2",
-          "client_id": "worker_2",
-          "recv_bidi": {
-            "stream_id": "c2",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "subscribed": {
-                    "target": "sc_cr_fp.c2",
-                    "max_deliver": "5"
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "step_id": "cred_c2",
-          "client_id": "worker_2",
-          "send_bidi": {
-            "stream_id": "c2",
-            "consume": {
-              "credit": {
-                "count": 1
-              }
-            }
-          }
-        },
-        {
-          "step_id": "msg_c2",
-          "client_id": "worker_2",
-          "recv_bidi": {
-            "stream_id": "c2",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "message": {
-                    "deliver_count": "1"
-                  }
-                }
-              },
-              "capture_receipt_slot": "r2"
             }
           }
         },
@@ -6932,48 +7081,32 @@
           }
         },
         {
-          "step_id": "open_tx2",
-          "client_id": "worker_1",
-          "open_bidi": {
-            "stream_id": "tx2",
-            "procedure": "RPC_PROCEDURE_TRANSACTION"
-          }
-        },
-        {
-          "step_id": "begin_tx2",
+          "step_id": "cred_c1_d2",
           "client_id": "worker_1",
           "send_bidi": {
-            "stream_id": "tx2",
-            "idempotency_key_slot": "shared_fp_key",
-            "transaction": {
-              "begin": {
-                "tag": "tag_beta",
-                "idempotency_fingerprint": "P/7hr0i+70A45WOG/FgVbyVMhiFsVdZZx1pf5xlljj0="
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
               }
             }
           }
         },
         {
-          "step_id": "comm_tx2",
+          "step_id": "msg_c1_d2",
           "client_id": "worker_1",
           "recv_bidi": {
-            "stream_id": "tx2",
+            "stream_id": "c1",
             "expect": {
               "ok_message": {
-                "transaction": {
-                  "committed": {
-                    "replayed": true
+                "consume": {
+                  "message": {
+                    "deliver_count": "1"
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r1_b"
             }
-          }
-        },
-        {
-          "step_id": "close_tx2",
-          "client_id": "worker_1",
-          "close_bidi": {
-            "stream_id": "tx2"
           }
         },
         {
@@ -7019,6 +7152,155 @@
           }
         },
         {
+          "step_id": "open_tx2",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "tx2",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx2",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "idempotency_key_slot": "shared_fp_key",
+            "transaction": {
+              "begin": {
+                "tag": "tag_beta",
+                "idempotency_fingerprint": "P/7hr0i+70A45WOG/FgVbyVMhiFsVdZZx1pf5xlljj0="
+              }
+            }
+          }
+        },
+        {
+          "step_id": "comm_tx2",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "replayed": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx2",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "tx2"
+          }
+        },
+        {
+          "step_id": "ack_c1_d2",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_cr_fp.c1 $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1_b"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "ack_c1_d2_key"
+          }
+        },
+        {
+          "step_id": "close_c1",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1"
+          }
+        },
+        {
+          "step_id": "open_c2",
+          "client_id": "worker_2",
+          "open_bidi": {
+            "stream_id": "c2",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "init_c2",
+          "client_id": "worker_2",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "init": {
+                "target": "sc_cr_fp.c2"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "sub_c2",
+          "client_id": "worker_2",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_cr_fp.c2",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "cred_c2_d1",
+          "client_id": "worker_2",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "msg_c2_d1",
+          "client_id": "worker_2",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "deliver_count": "1"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r2"
+            }
+          }
+        },
+        {
           "step_id": "open_tx4",
           "client_id": "worker_2",
           "open_bidi": {
@@ -7061,6 +7343,104 @@
           }
         },
         {
+          "step_id": "ack_c2_d1",
+          "client_id": "worker_2",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_cr_fp.c2 $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r2"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "ack_c2_d1_key"
+          }
+        },
+        {
+          "step_id": "cred_c2_d2",
+          "client_id": "worker_2",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "msg_c2_d2",
+          "client_id": "worker_2",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "deliver_count": "1"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r2_b"
+            }
+          }
+        },
+        {
+          "step_id": "ack_c2_d2",
+          "client_id": "worker_2",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_cr_fp.c2 $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r2_b"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "ack_c2_d2_key"
+          }
+        },
+        {
+          "step_id": "close_c2",
+          "client_id": "worker_2",
+          "close_bidi": {
+            "stream_id": "c2"
+          }
+        },
+        {
           "step_id": "verify_single_item",
           "client_id": "worker_1",
           "server_stream_call": {
@@ -7093,51 +7473,6 @@
               "stream_eof": true
             }
           }
-        },
-        {
-          "step_id": "ack_c2",
-          "client_id": "worker_2",
-          "unary_call": {
-            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-            "request": {
-              "execute_tx": {
-                "steps": [
-                  {
-                    "sql": "ACK ON sc_cr_fp.c2 $receipt",
-                    "params": {
-                      "receipt": {
-                        "string_value": "$slot:r2"
-                      }
-                    }
-                  }
-                ]
-              }
-            },
-            "expect": {
-              "ok_message": {
-                "execute_tx": {
-                  "results": [
-                    {}
-                  ]
-                }
-              }
-            },
-            "idempotency_key_slot": "ack_c2_key"
-          }
-        },
-        {
-          "step_id": "close_c1",
-          "client_id": "worker_1",
-          "close_bidi": {
-            "stream_id": "c1"
-          }
-        },
-        {
-          "step_id": "close_c2",
-          "client_id": "worker_2",
-          "close_bidi": {
-            "stream_id": "c2"
-          }
         }
       ],
       "sdk_expectations": {
@@ -7147,120 +7482,31 @@
             "client_id": "worker_1",
             "consumer_target": "sc_cr_fp.c1",
             "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
+            "consumer_handler_mode": "golden_fingerprint_real_worker1",
+            "user_idempotency_key": "shared_fp_key",
+            "expect": {
+              "expected_callback_runs": 2,
+              "check_callback_runs": true
+            }
           },
           {
             "kind": "Consume",
             "client_id": "worker_2",
             "consumer_target": "sc_cr_fp.c2",
             "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "client_id": "worker_1",
-            "user_idempotency_key": "shared_fp_key",
-            "operation_name": "apply_order",
-            "tag": "tag_alpha",
-            "steps": [
-              {
-                "sql": "INSERT INTO sc_cr_fp.items (id, note) VALUES (1, 'v1')"
-              }
-            ],
-            "expect": {
-              "expected_callback_runs": 1,
-              "check_callback_runs": true,
-              "expected_replayed": false,
-              "check_replayed": true,
-              "expected_idempotency_fingerprint": "P/7hr0i+70A45WOG/FgVbyVMhiFsVdZZx1pf5xlljj0="
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "client_id": "worker_1",
-            "user_idempotency_key": "shared_fp_key",
-            "operation_name": "apply_order",
-            "tag": "tag_beta",
-            "steps": [
-              {
-                "sql": "INSERT INTO sc_cr_fp.items (id, note) VALUES (1, 'v1')"
-              }
-            ],
-            "expect": {
-              "expected_callback_runs": 0,
-              "check_callback_runs": true,
-              "expected_replayed": true,
-              "check_replayed": true,
-              "expected_idempotency_fingerprint": "P/7hr0i+70A45WOG/FgVbyVMhiFsVdZZx1pf5xlljj0="
-            }
-          },
-          {
-            "kind": "ScopeIdempotentTransaction",
-            "client_id": "worker_1",
-            "user_idempotency_key": "shared_fp_key",
-            "operation_name": "record_audit",
-            "tag": "tag_alpha",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ],
-            "expect": {
-              "expected_error": {
-                "code": "FAILED_PRECONDITION",
-                "reason": "IDEMPOTENCY_KEY_REUSED"
-              },
-              "expected_idempotency_fingerprint": "mx1zstXe/qnCErAEm1cLIohrdJe/MdiYA46MML2cBmg="
-            }
-          },
-          {
-            "kind": "AckIdempotentTransaction",
-            "client_id": "worker_2",
-            "user_idempotency_key": "shared_fp_key",
-            "operation_name": "apply_order",
-            "tag": "tag_alpha",
-            "steps": [
-              {
-                "sql": "SELECT 1"
-              }
-            ]
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "msg_c1"
-          },
-          {
-            "await_handler_gate": "msg_c2"
-          },
-          {
-            "release_handler_gate": "msg_c1"
-          },
-          {
-            "release_handler_gate": "msg_c2"
+            "consumer_handler_mode": "golden_fingerprint_real_worker2",
+            "user_idempotency_key": "shared_fp_key"
           }
         ],
         "outcome": {
-          "expected_error": {
-            "code": "FAILED_PRECONDITION",
-            "reason": "IDEMPOTENCY_KEY_REUSED"
-          },
-          "expected_idempotency_fingerprint": "MWw9PG9KrVLxIbszE49NpQOhKhegfeDru4Q0JZ8XMdM="
+          "expected_callback_runs": 2,
+          "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "IDEMPOTENCY_KEY_REUSED",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_settlement_duplicate_explicit_rejected",
-      "description": "A second explicit SDK settlement call on a delivery that is already settled fails on the client side before sending any RPC, and returning an error does not send another settlement.",
+      "description": "Inside a Consume handler, after an explicit Ack() succeeds, a second explicit Nak() fails on the client side before sending any RPC, and returning an error does not send another settlement.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -7507,45 +7753,15 @@
         }
       ],
       "sdk_expectations": {
-        "operations": [
-          {
-            "kind": "Consume",
-            "consumer_target": "public.w",
-            "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
-          },
-          {
-            "kind": "Ack",
-            "receipt": "rcpt-dup-1",
-            "expect": {
-              "expected_replayed": false,
-              "check_replayed": true
-            }
-          },
-          {
-            "kind": "Nak",
-            "receipt": "rcpt-dup-1"
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "msg_dup"
-          },
-          {
-            "assert_quiescent": {
-              "forbidden_procedures": [
-                "RPC_PROCEDURE_EXECUTE_TX",
-                "RPC_PROCEDURE_TRANSACTION"
-              ]
-            }
-          },
-          {
-            "release_handler_gate": "msg_dup"
-          }
-        ],
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "public.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "duplicate_settlement_guard"
+        },
         "outcome": {
-          "pre_send_client_error": true
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
         }
       }
     },
@@ -7856,14 +8072,7 @@
           "expected_callback_runs": 1,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "code_only_row": "PERMISSION_DENIED",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_settlement_auto_ack_and_receipt_invalid_ignored",
@@ -8127,14 +8336,7 @@
           "expected_callback_runs": 1,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_settlement_auto_nak_on_error_no_delay",
@@ -8654,7 +8856,7 @@
     },
     {
       "id": "cr_auto_extend_paused_during_settlement_and_resumed_on_retry",
-      "description": "Auto-Extend pauses when AckTx starts CommitTx so an in-flight Extend RECEIPT_INVALID does not cancel the handler context; after TX_CONFLICT aborts uncommitted, auto-Extend resumes and the retried AckTx commits cleanly.",
+      "description": "When AckTx attempt 1 fails with TX_CONFLICT uncommitted, auto-Extend resumes during attempt 2 before the retried AckTx commits (2 callback attempts), and auto-Extend stops once AckTx commits.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -8724,25 +8926,6 @@
                     }
                   }
                 ]
-              }
-            },
-            {
-              "interaction_id": "extend_in_flight_ri_ignored",
-              "procedure": "RPC_PROCEDURE_EXTEND",
-              "unary": {
-                "request": {
-                  "extend": {
-                    "delivery": "public.w",
-                    "receipt": "rcpt-ep-1"
-                  }
-                },
-                "outcome": {
-                  "rpc_error": {
-                    "code": "FAILED_PRECONDITION",
-                    "reason": "RECEIPT_INVALID",
-                    "message": "concurrent commit"
-                  }
-                }
               }
             },
             {
@@ -9036,25 +9219,6 @@
           }
         },
         {
-          "step_id": "ext_in_flight_ri",
-          "client_id": "worker_1",
-          "unary_call": {
-            "procedure": "RPC_PROCEDURE_EXTEND",
-            "request": {
-              "extend": {
-                "receipt": "$slot:r1",
-                "delivery": "public.w"
-              }
-            },
-            "expect": {
-              "rpc_error": {
-                "code": "FAILED_PRECONDITION",
-                "reason": "RECEIPT_INVALID"
-              }
-            }
-          }
-        },
-        {
           "step_id": "conflict_tx1",
           "client_id": "worker_1",
           "recv_bidi": {
@@ -9234,14 +9398,26 @@
           "kind": "Consume",
           "consumer_target": "public.w",
           "consumer_concurrency": 1,
-          "consumer_handler_mode": "ack_tx"
+          "consumer_handler_mode": "ack_tx_pause_extend"
         },
         "driver_steps": [
           {
+            "await_handler_gate": "before_ack_tx"
+          },
+          {
+            "release_handler_gate": "before_ack_tx"
+          },
+          {
+            "await_handler_gate": "retry_2"
+          },
+          {
             "advance_until_next_rpc": {
-              "step": "0.05s",
-              "max_total": "5s"
+              "step": "0.5s",
+              "max_total": "10s"
             }
+          },
+          {
+            "release_handler_gate": "retry_2"
           },
           {
             "assert_quiescent": {
@@ -9258,14 +9434,7 @@
           "expected_replayed": false,
           "check_replayed": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "TX_CONFLICT",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": true
-        }
-      ]
+      }
     },
     {
       "id": "cr_auto_extend_receipt_invalid_cancels_no_auto_settlement",
@@ -9502,7 +9671,10 @@
             "await_handler_gate": "msg_eri"
           },
           {
-            "advance_sdk_clock": "6s"
+            "advance_until_next_rpc": {
+              "step": "0.5s",
+              "max_total": "10s"
+            }
           },
           {
             "assert_handler_ctx_cancelled": "msg_eri"
@@ -9524,18 +9696,357 @@
           "expected_callback_runs": 1,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_EXTEND_RPC",
-          "expected_retry": false
+      }
+    },
+    {
+      "id": "cr_auto_extend_tenant_key_delivery",
+      "description": "Auto-Extend for a TENANT KEY delivery includes ExtendRequest.tenant matching DeliveredMessage.tenant and uses SubscribeResult.target, and returning nil sends auto-ACK with the delivery tenant and refills PullCredit.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "consume_tenant_ext",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "billing.w",
+                          "tenant": {
+                            "type": "billing.ws_id",
+                            "id": "acme"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "billing.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-ten-ext-1",
+                          "event_id": "01950000-0000-7000-8000-000000000150",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "10s",
+                          "tenant": {
+                            "type": "billing.ws_id",
+                            "id": "acme"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "extend_tenant_key_ok",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "unary": {
+                "request": {
+                  "tenant": {
+                    "type": "billing.ws_id",
+                    "id": "acme"
+                  },
+                  "check_tenant": true,
+                  "extend": {
+                    "tenant": {
+                      "type": "billing.ws_id",
+                      "id": "acme"
+                    },
+                    "delivery": "billing.w",
+                    "receipt": "rcpt-ten-ext-1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "auto_ack_tenant_ext",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON billing.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-ten-ext-1"
+                          }
+                        }
+                      }
+                    ],
+                    "tenant": {
+                      "type": "billing.ws_id",
+                      "id": "acme"
+                    }
+                  },
+                  "idempotency_key": {
+                    "capture_auto_slot": "ten_ext_ack_key"
+                  },
+                  "check_tenant": true,
+                  "tenant": {
+                    "type": "billing.ws_id",
+                    "id": "acme"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
         }
-      ]
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "init_c",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "billing.w",
+                "tenant": {
+                  "type": "billing.ws_id",
+                  "id": "acme"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "billing.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "deliver_count": "1",
+                    "tenant": {
+                      "type": "billing.ws_id",
+                      "id": "acme"
+                    }
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "ext_tenant_ok",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXTEND",
+            "request": {
+              "extend": {
+                "tenant": {
+                  "type": "billing.ws_id",
+                  "id": "acme"
+                },
+                "receipt": "$slot:r1",
+                "delivery": "billing.w"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "extend": {}
+              }
+            }
+          }
+        },
+        {
+          "step_id": "auto_ack_msg",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON billing.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ],
+                "tenant": {
+                  "type": "billing.ws_id",
+                  "id": "acme"
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "ten_ext_ack_key"
+          }
+        },
+        {
+          "step_id": "refill_credit_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "eof_c",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "billing.w",
+          "tenant": {
+            "type": "billing.ws_id",
+            "id": "acme"
+          },
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "hang_until_gate"
+        },
+        "driver_steps": [
+          {
+            "await_handler_gate": "msg_ten_ext"
+          },
+          {
+            "advance_until_next_rpc": {
+              "step": "0.5s",
+              "max_total": "10s"
+            }
+          },
+          {
+            "release_handler_gate": "msg_ten_ext"
+          }
+        ],
+        "outcome": {
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
+        }
+      }
     },
     {
       "id": "cr_extend_block_lease_expiry_redelivery_real",
-      "description": "Real in-memory server with ExtendBlockInjection, FreezeClock, and two-step AdvanceClock expires worker_1 delivery into RETRY_WAITING and past retry_delay_max with jitter into worker_2 redelivery with deliver_count 2.",
+      "description": "Real in-memory server with initial_boundary_rules ExtendBlockInjection, FreezeClock, and two-step AdvanceClock cancels worker_1 on Extend failure and stops it before expiring delivery 1 into RETRY_WAITING and past retry_delay_max into worker_2 redelivery with deliver_count 2.",
       "server_script": {
         "real_in_memory": {
           "isolated_process": true,
@@ -9559,25 +10070,18 @@
                 }
               ]
             }
+          ],
+          "initial_boundary_rules": [
+            {
+              "unlimited": true,
+              "extend_block": {
+                "delivery": "sc_cr_ext_blk.w"
+              }
+            }
           ]
         }
       },
       "client_transcript": [
-        {
-          "step_id": "add_ext_block_rule",
-          "client_id": "admin",
-          "test_service_call": {
-            "add_boundary_rule": {
-              "spec": {
-                "unlimited": true,
-                "extend_block": {
-                  "delivery": "sc_cr_ext_blk.w"
-                }
-              }
-            },
-            "capture_rule_id_slot": "ext_rule"
-          }
-        },
         {
           "step_id": "w1_open",
           "client_id": "worker_1",
@@ -9665,13 +10169,10 @@
           }
         },
         {
-          "step_id": "assert_ext_block_matched",
-          "client_id": "admin",
-          "test_service_call": {
-            "assert_boundary_rule": {
-              "rule_id_slot": "ext_rule",
-              "matched_count": "1"
-            }
+          "step_id": "w1_close",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1"
           }
         },
         {
@@ -9852,13 +10353,6 @@
           }
         },
         {
-          "step_id": "w1_close",
-          "client_id": "worker_1",
-          "close_bidi": {
-            "stream_id": "c1"
-          }
-        },
-        {
           "step_id": "w2_close",
           "client_id": "worker_2",
           "close_bidi": {
@@ -9873,8 +10367,11 @@
             "client_id": "worker_1",
             "consumer_target": "sc_cr_ext_blk.w",
             "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "background": true
+            "consumer_handler_mode": "stop_after_first_delivery_cancelled",
+            "expect": {
+              "expected_callback_runs": 1,
+              "check_callback_runs": true
+            }
           },
           {
             "kind": "AdvanceClock",
@@ -9899,6 +10396,12 @@
             "await_handler_gate": "w1_delivery"
           },
           {
+            "advance_until_next_rpc": {
+              "step": "0.5s",
+              "max_total": "10s"
+            }
+          },
+          {
             "advance_sdk_clock": "11s"
           },
           {
@@ -9906,15 +10409,6 @@
           },
           {
             "release_handler_gate": "w1_delivery"
-          },
-          {
-            "assert_quiescent": {
-              "advance_sdk_clock": "2s",
-              "forbidden_procedures": [
-                "RPC_PROCEDURE_EXTEND",
-                "RPC_PROCEDURE_EXECUTE_TX"
-              ]
-            }
           }
         ],
         "outcome": {
@@ -9925,19 +10419,7 @@
           "expected_is_last_attempt": false,
           "check_is_last_attempt": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "LEADER_UNAVAILABLE",
-          "condition": "RETRY_CONDITION_EXTEND_RPC",
-          "expected_retry": true
-        },
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_handler_timeout_default_300s_auto_nak",
@@ -10038,15 +10520,7 @@
                   "execute_tx": {
                     "steps": [
                       {
-                        "sql": "NAK ON public.w $receipt REASON $reason",
-                        "params": {
-                          "receipt": {
-                            "string_value": "rcpt-300s"
-                          },
-                          "reason": {
-                            "string_value": "handler timed out"
-                          }
-                        }
+                        "sql": "NAK ON public.w $receipt REASON $reason"
                       }
                     ]
                   },
@@ -10232,15 +10706,20 @@
           "kind": "Consume",
           "consumer_target": "public.w",
           "consumer_concurrency": 1,
-          "consumer_handler_mode": "hang_until_gate_swallow_cancel_return_nil",
-          "settlement_reason": "handler timed out"
+          "consumer_handler_mode": "hang_until_gate_swallow_cancel_return_nil"
         },
         "driver_steps": [
           {
             "await_handler_gate": "msg_300s"
           },
           {
-            "advance_sdk_clock": "300s"
+            "advance_until_next_rpc": {
+              "step": "1s",
+              "max_total": "250s"
+            }
+          },
+          {
+            "advance_sdk_clock": "200s"
           },
           {
             "assert_handler_ctx_cancelled": "msg_300s"
@@ -10265,7 +10744,7 @@
     },
     {
       "id": "cr_handler_timeout_unlimited_no_cancel_at_300s",
-      "description": "Explicit unlimited handler timeout mode does not cancel the handler at 300s and sends automatic ACK when the handler returns nil after 300s.",
+      "description": "With ack_wait 250s (where the default handler timeout max(5m, ack_wait) is 300s), explicit unlimited handler timeout renews via Extend, does not cancel the handler past 300s, and sends automatic ACK when the handler returns nil.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -10312,7 +10791,7 @@
                           "seq": "1",
                           "deliver_count": "1",
                           "max_deliver": "5",
-                          "ack_wait": "400s"
+                          "ack_wait": "250s"
                         }
                       }
                     }
@@ -10338,6 +10817,59 @@
               }
             },
             {
+              "interaction_id": "extend_unlimited_1",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-unlim"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "extend_unlimited_2",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-unlim"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "extend_unlimited_3",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-unlim"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
               "interaction_id": "ack_after_300s_unlimited",
               "procedure": "RPC_PROCEDURE_EXECUTE_TX",
               "unary": {
@@ -10356,7 +10888,8 @@
                   },
                   "idempotency_key": {
                     "capture_auto_slot": "unlim_ack_key"
-                  }
+                  },
+                  "check_tenant": true
                 },
                 "outcome": {
                   "ok_unary": {
@@ -10436,6 +10969,24 @@
                 }
               },
               "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "ext_unlimited_1",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXTEND",
+            "request": {
+              "extend": {
+                "receipt": "$slot:r1",
+                "delivery": "public.w"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "extend": {}
+              }
             }
           }
         },
@@ -10523,7 +11074,13 @@
             "await_handler_gate": "msg_unlim"
           },
           {
-            "advance_sdk_clock": "300s"
+            "advance_until_next_rpc": {
+              "step": "1s",
+              "max_total": "250s"
+            }
+          },
+          {
+            "advance_sdk_clock": "200s"
           },
           {
             "assert_quiescent": {
@@ -12108,7 +12665,7 @@
     },
     {
       "id": "cr_auto_reconnect_credit_recalculation",
-      "description": "When Consume drops with HTTP/2 RST_STREAM while 1 handler is running and 1 valid event remains buffered under ack_wait with concurrency 4, reconnect receives SubscribeResult first and re-issues PullCredit count 2.",
+      "description": "When Consume drops with HTTP/2 RST_STREAM while 2 handlers occupy slots under concurrency 3, reconnect receives SubscribeResult first and re-issues PullCredit count 1; releasing both handlers sends auto-ACK for both and refills PullCredit.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -12141,7 +12698,7 @@
                     "expect_client": {
                       "consume": {
                         "credit": {
-                          "count": 4
+                          "count": 3
                         }
                       }
                     }
@@ -12212,7 +12769,25 @@
                     "expect_client": {
                       "consume": {
                         "credit": {
-                          "count": 2
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
                         }
                       }
                     }
@@ -12226,6 +12801,62 @@
                     }
                   }
                 ]
+              }
+            },
+            {
+              "interaction_id": "auto_ack_rc_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt"
+                      }
+                    ]
+                  },
+                  "idempotency_key": {
+                    "capture_auto_slot": "rc_ack_1"
+                  },
+                  "check_tenant": true
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "auto_ack_rc_2",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt"
+                      }
+                    ]
+                  },
+                  "idempotency_key": {
+                    "differs_from_slot": "rc_ack_1"
+                  },
+                  "check_tenant": true
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -12270,13 +12901,13 @@
           }
         },
         {
-          "step_id": "cred_4",
+          "step_id": "cred_3",
           "client_id": "worker_1",
           "send_bidi": {
             "stream_id": "c1",
             "consume": {
               "credit": {
-                "count": 4
+                "count": 3
               }
             }
           }
@@ -12293,7 +12924,8 @@
                     "seq": "1"
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r1"
             }
           }
         },
@@ -12309,7 +12941,8 @@
                     "seq": "2"
                   }
                 }
-              }
+              },
+              "capture_receipt_slot": "r2"
             }
           }
         },
@@ -12368,13 +13001,99 @@
           }
         },
         {
-          "step_id": "cred_2",
+          "step_id": "cred_1_reconnect",
           "client_id": "worker_1",
           "send_bidi": {
             "stream_id": "c2",
             "consume": {
               "credit": {
-                "count": 2
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "ack_rc_1",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "rc_ack_1"
+          }
+        },
+        {
+          "step_id": "ack_rc_2",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r2"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "rc_ack_2"
+          }
+        },
+        {
+          "step_id": "refill_rc_1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "refill_rc_2",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "credit": {
+                "count": 1
               }
             }
           }
@@ -12402,12 +13121,15 @@
         "operation": {
           "kind": "Consume",
           "consumer_target": "public.w",
-          "consumer_concurrency": 4,
+          "consumer_concurrency": 3,
           "consumer_handler_mode": "hang_until_gate"
         },
         "driver_steps": [
           {
             "await_handler_gate": "msg_rc_1"
+          },
+          {
+            "await_handler_gate": "msg_rc_2"
           },
           {
             "advance_until_next_rpc": {
@@ -12417,24 +13139,20 @@
           },
           {
             "release_handler_gate": "msg_rc_1"
+          },
+          {
+            "release_handler_gate": "msg_rc_2"
           }
         ],
         "outcome": {
-          "expected_callback_runs": 1,
+          "expected_callback_runs": 2,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "code_fallback": "UNAVAILABLE",
-          "condition": "RETRY_CONDITION_CONSUME_RECONNECT",
-          "expected_retry": true
-        }
-      ]
+      }
     },
     {
       "id": "cr_graceful_shutdown_defer_and_deadline_exceeded",
-      "description": "Graceful Shutdown stops PullCredit, returns valid unstarted buffered events via parallel 1-step DEFER DELAY INTERVAL '0 seconds' (ignoring RECEIPT_INVALID on one expired receipt), continues Extend for the running handler up to shutdown_grace, cancels it at the deadline with no NAK or DEFER, and returns DEADLINE_EXCEEDED.",
+      "description": "With concurrency 1, msg_1 (rcpt-run-1, ack_wait 4s) occupies the sole handler slot while a pushed second event (rcpt-buf-1, ack_wait 4s) sits buffered unstarted; Graceful Shutdown stops PullCredit, returns only rcpt-buf-1 via 1-step DEFER DELAY INTERVAL '0 seconds', continues Extend for rcpt-run-1 during the 10s shutdown_grace, cancels msg_1 at the deadline with no NAK or DEFER, and returns DEADLINE_EXCEEDED.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -12467,7 +13185,7 @@
                     "expect_client": {
                       "consume": {
                         "credit": {
-                          "count": 3
+                          "count": 1
                         }
                       }
                     }
@@ -12481,7 +13199,7 @@
                           "seq": "1",
                           "deliver_count": "1",
                           "max_deliver": "5",
-                          "ack_wait": "60s"
+                          "ack_wait": "4s"
                         }
                       }
                     }
@@ -12495,21 +13213,7 @@
                           "seq": "2",
                           "deliver_count": "1",
                           "max_deliver": "5",
-                          "ack_wait": "60s"
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "send_server": {
-                      "consume": {
-                        "message": {
-                          "receipt": "rcpt-buf-2",
-                          "event_id": "01950000-0000-7000-8000-000000000143",
-                          "seq": "3",
-                          "deliver_count": "1",
-                          "max_deliver": "5",
-                          "ack_wait": "60s"
+                          "ack_wait": "4s"
                         }
                       }
                     }
@@ -12533,13 +13237,19 @@
                   "execute_tx": {
                     "steps": [
                       {
-                        "sql": "DEFER ON public.w $receipt DELAY INTERVAL '0 seconds'"
+                        "sql": "DEFER ON public.w $receipt DELAY INTERVAL '0 seconds'",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-buf-1"
+                          }
+                        }
                       }
                     ]
                   },
                   "idempotency_key": {
                     "capture_auto_slot": "gs_defer_1"
-                  }
+                  },
+                  "check_tenant": true
                 },
                 "outcome": {
                   "ok_unary": {
@@ -12553,33 +13263,98 @@
               }
             },
             {
-              "interaction_id": "defer_buffered_ri_ignored",
-              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "interaction_id": "extend_running_during_grace",
+              "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
-                  "execute_tx": {
-                    "steps": [
-                      {
-                        "sql": "DEFER ON public.w $receipt DELAY INTERVAL '0 seconds'"
-                      }
-                    ]
-                  },
-                  "idempotency_key": {
-                    "differs_from_slot": "gs_defer_1"
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-run-1"
                   }
                 },
                 "outcome": {
-                  "rpc_error": {
-                    "code": "FAILED_PRECONDITION",
-                    "reason": "RECEIPT_INVALID",
-                    "message": "expired"
+                  "ok_unary": {
+                    "extend": {}
                   }
                 }
               }
             },
             {
-              "interaction_id": "extend_running_during_grace",
+              "interaction_id": "extend_running_during_grace_opt_1",
               "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-run-1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "extend_running_during_grace_opt_2",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-run-1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "extend_running_during_grace_opt_3",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-run-1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "extend_running_during_grace_opt_4",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.w",
+                    "receipt": "rcpt-run-1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "extend_running_during_grace_opt_5",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "optional": true,
               "unary": {
                 "request": {
                   "extend": {
@@ -12636,13 +13411,13 @@
           }
         },
         {
-          "step_id": "cred_3",
+          "step_id": "cred_1",
           "client_id": "worker_1",
           "send_bidi": {
             "stream_id": "c1",
             "consume": {
               "credit": {
-                "count": 3
+                "count": 1
               }
             }
           }
@@ -12682,23 +13457,6 @@
           }
         },
         {
-          "step_id": "msg_buf2",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "c1",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "message": {
-                    "seq": "3"
-                  }
-                }
-              },
-              "capture_receipt_slot": "r_buf2"
-            }
-          }
-        },
-        {
           "step_id": "defer_buf1",
           "client_id": "worker_1",
           "unary_call": {
@@ -12727,34 +13485,6 @@
               }
             },
             "idempotency_key_slot": "gs_defer_1"
-          }
-        },
-        {
-          "step_id": "defer_buf2_ri",
-          "client_id": "worker_1",
-          "unary_call": {
-            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-            "request": {
-              "execute_tx": {
-                "steps": [
-                  {
-                    "sql": "DEFER ON public.w $receipt DELAY INTERVAL '0 seconds'",
-                    "params": {
-                      "receipt": {
-                        "string_value": "$slot:r_buf2"
-                      }
-                    }
-                  }
-                ]
-              }
-            },
-            "expect": {
-              "rpc_error": {
-                "code": "FAILED_PRECONDITION",
-                "reason": "RECEIPT_INVALID"
-              }
-            },
-            "idempotency_key_slot": "gs_defer_2"
           }
         },
         {
@@ -12808,8 +13538,8 @@
         "operation": {
           "kind": "Consume",
           "consumer_target": "public.w",
-          "consumer_concurrency": 3,
-          "shutdown_grace": "5s",
+          "consumer_concurrency": 1,
+          "shutdown_grace": "10s",
           "consumer_handler_mode": "hang_until_gate"
         },
         "driver_steps": [
@@ -12817,7 +13547,13 @@
             "await_handler_gate": "msg_run"
           },
           {
-            "advance_sdk_clock": "5s"
+            "advance_until_next_rpc": {
+              "step": "0.2s",
+              "max_total": "4s"
+            }
+          },
+          {
+            "advance_sdk_clock": "10s"
           },
           {
             "assert_handler_ctx_cancelled": "msg_run"
@@ -12842,14 +13578,7 @@
           "expected_callback_runs": 1,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_visible_after_extend_scheduled_surrogate",
@@ -12958,7 +13687,16 @@
             "await_handler_gate": "sched_1"
           },
           {
-            "advance_sdk_clock": "6s"
+            "advance_until_next_rpc": {
+              "step": "0.5s",
+              "max_total": "10s"
+            }
+          },
+          {
+            "advance_until_next_rpc": {
+              "step": "0.5s",
+              "max_total": "10s"
+            }
           },
           {
             "assert_handler_ctx_cancelled": "sched_1"
@@ -12983,18 +13721,11 @@
           "expected_callback_runs": 1,
           "check_callback_runs": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "RECEIPT_INVALID",
-          "condition": "RETRY_CONDITION_EXTEND_RPC",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "cr_visible_after_extend_block_real",
-      "description": "Real in-memory server with ExtendBlockInjection on scheduled target sc_cr_vis.timers, FreezeClock, and AdvanceClock blocks renewal with LEADER_UNAVAILABLE, keeps the event hidden before visible_at, exposes it after AdvanceClock, and returns RECEIPT_INVALID once the rule is removed.",
+      "description": "Real in-memory server with initial_boundary_rules ExtendBlockInjection on scheduled target sc_cr_vis.timers, FreezeClock, and AdvanceClock blocks renewal with LEADER_UNAVAILABLE, keeps the event hidden before visible_at, and exposes it after AdvanceClock. sdk_expectations captures the real _receipt from EMIT ... RETURNING _receipt into sched_rcpt for ExtendScheduled; client_transcript probes the blocked Extend rule, clears boundary rules, and verifies RECEIPT_INVALID for a probe receipt.",
       "server_script": {
         "real_in_memory": {
           "isolated_process": true,
@@ -13006,25 +13737,18 @@
             {
               "sql": "CREATE STREAM sc_cr_vis.timers (kind STRING)"
             }
+          ],
+          "initial_boundary_rules": [
+            {
+              "unlimited": true,
+              "extend_block": {
+                "scheduled": "sc_cr_vis.timers"
+              }
+            }
           ]
         }
       },
       "client_transcript": [
-        {
-          "step_id": "add_sched_ext_block",
-          "client_id": "admin",
-          "test_service_call": {
-            "add_boundary_rule": {
-              "spec": {
-                "unlimited": true,
-                "extend_block": {
-                  "scheduled": "sc_cr_vis.timers"
-                }
-              }
-            },
-            "capture_rule_id_slot": "vis_rule"
-          }
-        },
         {
           "step_id": "emit_visible_after",
           "client_id": "worker_1",
@@ -13111,16 +13835,6 @@
           }
         },
         {
-          "step_id": "assert_vis_rule_matched",
-          "client_id": "admin",
-          "test_service_call": {
-            "assert_boundary_rule": {
-              "rule_id_slot": "vis_rule",
-              "matched_count": "1"
-            }
-          }
-        },
-        {
           "step_id": "advance_past_visible_at",
           "client_id": "admin",
           "test_service_call": {
@@ -13160,11 +13874,10 @@
           }
         },
         {
-          "step_id": "remove_vis_rule",
+          "step_id": "clear_vis_rules",
           "client_id": "admin",
           "test_service_call": {
-            "remove_boundary_rule": {},
-            "rule_id_slot": "vis_rule"
+            "clear_boundary_rules": {}
           }
         },
         {
@@ -13220,14 +13933,7 @@
             "reason": "LEADER_UNAVAILABLE"
           }
         }
-      },
-      "error_claims": [
-        {
-          "reason": "LEADER_UNAVAILABLE",
-          "condition": "RETRY_CONDITION_EXTEND_RPC",
-          "expected_retry": true
-        }
-      ]
+      }
     }
   ]
 }

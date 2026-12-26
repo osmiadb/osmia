@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
+	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -367,16 +369,21 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			if err != nil {
 				return catsync.DropJobKillPlan{}, err
 			}
-			var committed func(context.Context) error
+			var committed func(context.Context)
 			if len(plan.Killed) > 0 {
 				sh := n.byID[shardID]
 				killed := plan.Killed
 				droppedCopy := slices.Clone(dropped)
-				committed = func(ctx context.Context) error {
+				committed = func(ctx context.Context) {
 					if sh == nil || sh.proc == nil {
-						return nil
+						return
 					}
-					return queryprocessor.NotifyDropKills(ctx, sh.proc, killed, droppedCopy)
+					if rerr := queryprocessor.NotifyDropKills(ctx, sh.proc, killed, droppedCopy); rerr != nil && n.o.Logger != nil {
+						// Any missed partner 0x29 release is recovered when Meta reconciles before JOB_IN_PROGRESS.
+						n.o.Logger.Debug(ctx, "partner table job lease release failed after drop sync",
+							slog.Any("shard_id", shardMsg(shardID)),
+							slog.Any("error", halt.DetailMsg(rerr)))
+					}
 				}
 			}
 			return catsync.DropJobKillPlan{

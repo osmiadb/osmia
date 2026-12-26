@@ -20,37 +20,49 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // DropKillPlan carries the conflict reads, write ranges, staged deletions,
 // CommitTime finalizer, and killed-job metadata returned by
 // PlanDropTableKills.
-//
-//exhaustruct:enforce
-type DropKillPlan struct {
-	Reads     []commitrequest.Range
-	Writes    []commitrequest.Range
-	Mutations []logentry.Mutation
-	Finalize  func(fin commitrequest.Finalized) ([]logentry.Mutation, error)
-	Killed    []joblease.KilledJob
-}
+type DropKillPlan = joblease.DropKillPlan
 
 // PlanDropTableKills inspects v for unfinished single-partition DML jobs
 // (0x2a) referencing any table in dropped and builds the Data-Shard drop-sync
 // kill plan.
 func PlanDropTableKills(v joblease.View, isGlobal bool, dropped []ids.ObjectID) (DropKillPlan, error) {
-	p, err := joblease.PlanDropTableKills(v, isGlobal, dropped)
-	if err != nil {
-		return DropKillPlan{}, err
+	return joblease.PlanDropTableKills(v, isGlobal, dropped)
+}
+
+// ResetTableJobLeases marks proc's table_job_lease tracker unreconciled and
+// clears its in-memory slots. Call it on every leader term transition so the
+// next registration rebuilds from 0x2a before acquiring or releasing leases.
+func ResetTableJobLeases(proc *Processor) {
+	if proc != nil && proc.leases != nil {
+		proc.leases.Reset()
 	}
-	return DropKillPlan{
-		Reads:     p.Reads,
-		Writes:    p.Writes,
-		Mutations: p.Mutations,
-		Finalize:  p.Finalize,
-		Killed:    p.Killed,
-	}, nil
+}
+
+// openLeaseView opens a shard view after running the shard's read barrier
+// (readLSN and waitApplied). Passing it to Tracker.Reconcile ensures the
+// barrier runs strictly after touch recording begins.
+func openLeaseView(p *Processor) func(context.Context) (joblease.View, error) {
+	return func(ctx context.Context) (joblease.View, error) {
+		lsn, err := p.readLSN(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.waitApplied(ctx, lsn); err != nil {
+			return nil, err
+		}
+		v, verr := p.storage.View()
+		if verr != nil {
+			return nil, snapshots.StateStopped()
+		}
+		return closeOnReturnView{View: v}, nil
+	}
 }
 
 // NotifyDropKills informs proc's table_job_lease tracker of single-partition
@@ -104,12 +116,24 @@ func (m metaLeaseClient) Release(ctx context.Context, tableID ids.ObjectID, shar
 	return coord.ReleaseTableJobLease(ctx, tableID, shardID, expectedEpoch)
 }
 
-func (m metaLeaseClient) Sync(ctx context.Context, shardID ids.ShardID, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
+func (m metaLeaseClient) ReadBound(ctx context.Context) (ids.LeaseEpoch, error) {
+	coord, err := m.metaCoordinator()
+	if err != nil {
+		return 0, err
+	}
+	lsn, err := coord.meta.readLSN(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return ids.LeaseEpoch(lsn), nil
+}
+
+func (m metaLeaseClient) Sync(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
 	coord, err := m.metaCoordinator()
 	if err != nil {
 		return err
 	}
-	_, err = coord.SyncShardTableJobLeases(ctx, shardID, active, protected)
+	_, err = coord.SyncShardTableJobLeases(ctx, shardID, bound, active, protected)
 	return err
 }
 
@@ -263,10 +287,11 @@ func (c *JobCoordinator) releaseTableJobLeaseOnce(ctx context.Context, tableID i
 
 // SyncShardTableJobLeases reconciles Meta's table_job_lease (0x29) keys for
 // shardID against active (live 0x2a tableID -> epoch) and protected (in-flight
-// registrations without an epoch yet). Orphans not in active or protected are
-// deleted, mismatched epochs are replaced, and missing entries for existing
-// tables are inserted.
-func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID ids.ShardID, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) (deleted int, err error) {
+// registrations without an epoch yet). Existing leases for live tables whose
+// stored epoch is > bound are left untouched so a lease acquired after the
+// shard captured its snapshot bound is never deleted or downgraded; missing
+// active entries with epoch > bound are likewise not inserted.
+func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) (deleted int, err error) {
 	if shardID == "" {
 		return 0, errors.New("sync shard table job leases: shard ID is empty")
 	}
@@ -287,7 +312,7 @@ func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID id
 	ctx = inflight.WithoutHandle(ctx)
 	var seen logentry.LSN
 	for {
-		n, serr := c.syncShardTableJobLeasesOnce(ctx, shardID, active, protectedSet, seen)
+		n, serr := c.syncShardTableJobLeasesOnce(ctx, shardID, bound, active, protectedSet, seen)
 		if cf, ok := errors.AsType[conflictError](serr); ok && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue
@@ -296,7 +321,7 @@ func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID id
 	}
 }
 
-func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardID ids.ShardID, active map[ids.ObjectID]ids.LeaseEpoch, protected map[ids.ObjectID]bool, seen logentry.LSN) (deleted int, retErr error) {
+func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected map[ids.ObjectID]bool, seen logentry.LSN) (deleted int, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return 0, err
@@ -356,6 +381,9 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 			changed = true
 			continue
 		}
+		if ex.epoch > bound {
+			continue
+		}
 		if wantEp, isActive := active[ex.tableID]; isActive {
 			if ex.epoch != wantEp {
 				encoded, eerr := keyspace.EncodeTableJobLeaseEpoch(wantEp)
@@ -381,6 +409,9 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 
 	for _, tableID := range slices.Sorted(maps.Keys(active)) {
 		if handled[tableID] {
+			continue
+		}
+		if active[tableID] > bound {
 			continue
 		}
 		d, found, derr := cat.Descriptor(tableID)
@@ -412,8 +443,9 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 }
 
 // ReconcileShardTableJobLeases rebuilds shardID's in-memory lease tracker
-// from its locally applied 0x2a records (after confirming leadership and apply
-// state) and reconciles Meta's 0x29 entries for shardID.
+// from its locally applied 0x2a records (running the read barrier inside
+// Tracker.Reconcile after touch recording begins) and reconciles Meta's 0x29
+// entries for shardID bounded by Meta's pre-snapshot LSN.
 func (c *JobCoordinator) ReconcileShardTableJobLeases(ctx context.Context, shardID ids.ShardID) (joblease.ReconcileResult, error) {
 	p, ok := c.processorFor(shardID)
 	if !ok || shardID == shardmap.MetaID {
@@ -422,20 +454,7 @@ func (c *JobCoordinator) ReconcileShardTableJobLeases(ctx context.Context, shard
 	if p.leases == nil {
 		return joblease.ReconcileResult{SmallestJobID: nil, Active: nil, Protected: nil}, nil
 	}
-	lsn, err := p.readLSN(ctx)
-	if err != nil {
-		return joblease.ReconcileResult{}, err
-	}
-	if err := p.waitApplied(ctx, lsn); err != nil {
-		return joblease.ReconcileResult{}, err
-	}
-	return p.leases.Reconcile(ctx, func() (joblease.View, error) {
-		v, verr := p.storage.View()
-		if verr != nil {
-			return nil, snapshots.StateStopped()
-		}
-		return closeOnReturnView{View: v}, nil
-	})
+	return p.leases.Reconcile(ctx, openLeaseView(p))
 }
 
 type closeOnReturnView struct {
@@ -447,70 +466,54 @@ func (v closeOnReturnView) Scan(lower, upper []byte, fn func(key, value []byte) 
 	return errors.Join(err, v.Close())
 }
 
-// CheckCrossTenantDMLSlot rejects tableID with JOB_IN_PROGRESS when a
-// DMLReservation or any live 0x29 table_job_lease holds it. Before reporting
-// JOB_IN_PROGRESS for a 0x29 key, it reconciles each holding shard once and
-// reports the smallest holding job ID across all live holders.
-func (c *JobCoordinator) CheckCrossTenantDMLSlot(ctx context.Context, tableID ids.ObjectID) error {
-	holders, shards, err := c.readTableLeaseHolders(ctx, tableID)
-	if err != nil {
-		return err
-	}
-	if len(shards) == 0 && len(holders) == 0 {
-		return nil
-	}
-	if len(shards) > 0 {
-		var shardJobs []ids.JobID
-		for _, sid := range shards {
-			res, rerr := c.ReconcileShardTableJobLeases(ctx, sid)
-			if rerr != nil {
-				return rerr
-			}
-			if jid, found := res.SmallestJobID[tableID]; found {
-				shardJobs = append(shardJobs, jid)
-			}
-		}
-		holders, shards, err = c.readTableLeaseHolders(ctx, tableID)
-		if err != nil {
-			return err
-		}
-		if len(shards) == 0 && len(holders) == 0 {
-			return nil
-		}
-		holders = append(holders, shardJobs...)
-	}
-	if minJob, ok := joblease.MinJobID(holders).Get(); ok {
-		jid := dberr.IdentOf(minJob)
-		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %d is held by active DML job %s; wait for the job to finish or kill it before starting a cross-tenant DML job", uint64(tableID), jid),
-			dberr.FieldIdent(reasons.MetadataJobId, jid))
-	}
-	return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %d is held by an active DML job; wait for the job to finish or kill it before starting a cross-tenant DML job", uint64(tableID)))
+// CrossTenantDMLSlotError reports that a cross-tenant DML registration found
+// one or more table_job_lease (0x29) keys on TableID inside its transaction.
+// Callers reconcile each holding shard once and retry the registration
+// transaction, or return WithJobIDs when a live job remains.
+//
+//exhaustruct:enforce
+type CrossTenantDMLSlotError struct {
+	TableID    ids.ObjectID
+	Shards     []ids.ShardID
+	HolderJobs []ids.JobID
 }
 
-func (c *JobCoordinator) readTableLeaseHolders(ctx context.Context, tableID ids.ObjectID) (holders []ids.JobID, shards []ids.ShardID, retErr error) {
-	lsn, err := c.meta.readLSN(ctx)
-	if err != nil {
-		return nil, nil, err
+func (e *CrossTenantDMLSlotError) Error() string { return e.Unwrap().Error() }
+
+// Unwrap returns the JOB_IN_PROGRESS error corresponding to e.
+func (e *CrossTenantDMLSlotError) Unwrap() error { return e.WithJobIDs(nil) }
+
+// WithJobIDs returns a JOB_IN_PROGRESS error naming the smallest job ID across
+// e.HolderJobs and extra.
+func (e *CrossTenantDMLSlotError) WithJobIDs(extra []ids.JobID) error {
+	if minJob, ok := ids.MinJobID(e.HolderJobs, extra); ok {
+		jid := dberr.IdentOf(minJob)
+		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %d is held by active DML job %s; wait for the job to finish or kill it before starting a cross-tenant DML job", uint64(e.TableID), jid),
+			dberr.FieldIdent(reasons.MetadataJobId, jid))
 	}
-	if err := c.meta.waitApplied(ctx, lsn); err != nil {
-		return nil, nil, err
-	}
-	v, err := c.meta.storage.View()
+	return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %d is held by an active DML job; wait for the job to finish or kill it before starting a cross-tenant DML job", uint64(e.TableID)))
+}
+
+// CheckCrossTenantDMLSlot checks inside tx that tableID has no DMLReservation
+// and no table_job_lease (0x29) keys. Scanning TableJobLeaseGroupSpan records
+// [0x29(tableID), ...) in tx's read set so a concurrent AcquireTableJobLease
+// conflicts deterministically at commit time. When 0x29 keys exist it returns
+// *CrossTenantDMLSlotError so the caller reconciles each holding shard once
+// and retries.
+func CheckCrossTenantDMLSlot(tx *txn.Tx, tableID ids.ObjectID) error {
+	var holders []ids.JobID
+	d, found, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).Descriptor(tableID)
 	if err != nil {
-		return nil, nil, snapshots.StateStopped()
-	}
-	defer func() { retErr = errors.Join(retErr, v.Close()) }()
-	d, found, err := catalog.Get(v.Get).Descriptor(tableID)
-	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	if tbl, isTbl := d.(*catalog.Table); found && isTbl {
 		if res, hasRes := tbl.DMLReservation.Get(); hasRes {
 			holders = append(holders, res.JobID)
 		}
 	}
+	var shards []ids.ShardID
 	sp := keyspace.TableJobLeaseGroupSpan(tableID)
-	if err := v.Scan(sp.Start, sp.End, func(key, _ []byte) error {
+	if err := tx.Scan(nil, sp.Start, sp.End, func(key, _ []byte) error {
 		_, sid, derr := keyspace.DecodeTableJobLeaseKey(key)
 		if derr != nil {
 			return derr
@@ -518,11 +521,51 @@ func (c *JobCoordinator) readTableLeaseHolders(ctx context.Context, tableID ids.
 		shards = append(shards, sid)
 		return nil
 	}); err != nil {
-		return nil, nil, err
+		return err
 	}
-	slices.Sort(shards)
-	shards = slices.Compact(shards)
-	return holders, shards, nil
+	if len(shards) > 0 {
+		slices.Sort(shards)
+		shards = slices.Compact(shards)
+		return &CrossTenantDMLSlotError{
+			TableID:    tableID,
+			Shards:     shards,
+			HolderJobs: holders,
+		}
+	}
+	if minJob, ok := ids.MinJobID(holders); ok {
+		jid := dberr.IdentOf(minJob)
+		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %d is held by active DML job %s; wait for the job to finish or kill it before starting a cross-tenant DML job", uint64(tableID), jid),
+			dberr.FieldIdent(reasons.MetadataJobId, jid))
+	}
+	return nil
+}
+
+// reconcileLeaseShards reconciles each shard in shards at most once per
+// (tableID, shardID), returning retry=true when reconciliation ran and left no
+// live holder in holderJobs or on any reconciled shard.
+func (c *JobCoordinator) reconcileLeaseShards(ctx context.Context, tableID ids.ObjectID, shards []ids.ShardID, holderJobs []ids.JobID, reconciled map[leaseTableShard]bool) (retry bool, shardJobs []ids.JobID, err error) {
+	didAny := false
+	if c.meta.sharedRefs.IsMultiShard() {
+		for _, sid := range shards {
+			key := leaseTableShard{tableID: tableID, shardID: sid}
+			if reconciled[key] {
+				continue
+			}
+			reconciled[key] = true
+			didAny = true
+			res, rerr := c.ReconcileShardTableJobLeases(ctx, sid)
+			if rerr != nil {
+				return false, nil, rerr
+			}
+			if jid, found := res.SmallestJobID[tableID]; found {
+				shardJobs = append(shardJobs, jid)
+			}
+		}
+	}
+	if didAny && len(holderJobs) == 0 && len(shardJobs) == 0 {
+		return true, nil, nil
+	}
+	return false, shardJobs, nil
 }
 
 func finishDropCascade(ctx context.Context, p *Processor, b *batchRun, commitLSN logentry.LSN) error {
@@ -532,13 +575,16 @@ func finishDropCascade(ctx context.Context, p *Processor, b *batchRun, commitLSN
 	if !b.hasDDL || len(b.killedJobs) > 0 || !p.sharedRefs.IsMultiShard() || !batchHasDropCascade(b.parsed) {
 		return nil
 	}
-	shards := p.router.DataShards()
-	if len(shards) == 0 {
-		return nil
+	data := p.router.DataShards()
+	shardIDs := make([]ids.ShardID, 0, len(data)+1)
+	if g := p.router.Global(); g != nil && g.ID() != "" {
+		shardIDs = append(shardIDs, g.ID())
 	}
-	shardIDs := make([]ids.ShardID, len(shards))
-	for i, sh := range shards {
-		shardIDs[i] = sh.ID()
+	for _, sh := range data {
+		shardIDs = append(shardIDs, sh.ID())
+	}
+	if len(shardIDs) == 0 {
+		return nil
 	}
 	return p.router.CatchUpCatalog(ctx, commitLSN, shardIDs...)
 }

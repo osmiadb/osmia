@@ -89,7 +89,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 					HolderJobs: holders,
 				}
 			}
-			if minJob, hasJob := minJobID(holders); hasJob {
+			if minJob, hasJob := ids.MinJobID(holders); hasJob {
 				nsIdent := nameIdent("schema", name)
 				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("DROP SCHEMA of the namespace %s conflicts with active job %s on the table %s.%s; wait for the job to finish, kill it, or add CASCADE", nsIdent, dberr.IdentOf(minJob), nsIdent, nameIdent("object", o.name)),
 					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(minJob)))

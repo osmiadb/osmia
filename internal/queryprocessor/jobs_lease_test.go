@@ -1,6 +1,8 @@
 package queryprocessor
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"testing"
 
@@ -60,7 +62,12 @@ func TestMetaLeaseAcquireReleaseAndSync(t *testing.T) {
 	if _, err := coord.AcquireTableJobLease(t.Context(), orphanTbl, "shard_1"); err != nil {
 		t.Fatal(err)
 	}
-	deleted, err := coord.SyncShardTableJobLeases(t.Context(), "shard_1", map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil)
+	boundLSN, err := metaProc.readLSN(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := ids.LeaseEpoch(boundLSN)
+	deleted, err := coord.SyncShardTableJobLeases(t.Context(), "shard_1", bound, map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil)
 	if err != nil || deleted != 1 {
 		t.Fatalf("SyncShardTableJobLeases = (%d, %v), want (1, nil)", deleted, err)
 	}
@@ -71,8 +78,28 @@ func TestMetaLeaseAcquireReleaseAndSync(t *testing.T) {
 		t.Fatalf("orphan lease survived Sync: epoch=%d", got)
 	}
 
+	// Leases with epoch > bound survive both deletion and downgrade.
+	ep4, err := coord.AcquireTableJobLease(t.Context(), orphanTbl, "shard_1")
+	if err != nil || ep4 <= bound {
+		t.Fatalf("Acquire orphanTbl = (%d, %v), want > %d", ep4, err, bound)
+	}
+	ep5, err := coord.AcquireTableJobLease(t.Context(), tblID, "shard_1")
+	if err != nil || ep5 <= ep4 {
+		t.Fatalf("Acquire tblID after bound = (%d, %v), want > %d", ep5, err, ep4)
+	}
+	deleted, err = coord.SyncShardTableJobLeases(t.Context(), "shard_1", bound, map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil)
+	if err != nil || deleted != 0 {
+		t.Fatalf("bounded Sync = (%d, %v), want (0, nil)", deleted, err)
+	}
+	if got := readStoredLease(t, metaProc, orphanTbl, "shard_1"); got != ep4 {
+		t.Fatalf("post-bound lease deleted: got %d, want %d", got, ep4)
+	}
+	if got := readStoredLease(t, metaProc, tblID, "shard_1"); got != ep5 {
+		t.Fatalf("post-bound lease downgraded: got %d, want %d", got, ep5)
+	}
+
 	// Matching Release deletes the key.
-	if err := coord.ReleaseTableJobLease(t.Context(), tblID, "shard_1", ep3+10); err != nil {
+	if err := coord.ReleaseTableJobLease(t.Context(), tblID, "shard_1", ep5); err != nil {
 		t.Fatal(err)
 	}
 	if got := readStoredLease(t, metaProc, tblID, "shard_1"); got != 0 {
@@ -102,7 +129,7 @@ func TestDropTableReconcilesOrphanLeaseAndReportsSmallestJobID(t *testing.T) {
 		meta:        procShard{Shard: e.router.meta, proc: e.query},
 		global:      procShard{Shard: e.router.global, proc: e.query},
 		data:        []Shard{procShard{Shard: e.router.dataShards[0], proc: tenantProc}},
-	}})
+	}}, openLeaseView(tenantProc))
 	e.query.router = &twoJobRouter{
 		ShardRouter: e.router,
 		meta:        procShard{Shard: e.router.meta, proc: e.query},
@@ -120,7 +147,7 @@ func TestDropTableReconcilesOrphanLeaseAndReportsSmallestJobID(t *testing.T) {
 	if _, err := coord.AcquireTableJobLease(t.Context(), tblID, shardID); err != nil {
 		t.Fatal(err)
 	}
-	if err := coord.CheckCrossTenantDMLSlot(t.Context(), tblID); err != nil {
+	if err := checkCrossTenantWithRetry(t.Context(), coord, tblID); err != nil {
 		t.Fatalf("CheckCrossTenantDMLSlot on orphan lease: %v", err)
 	}
 	if got := readStoredLease(t, metaProc, tblID, shardID); got != 0 {
@@ -172,7 +199,7 @@ func TestDropTableReconcilesOrphanLeaseAndReportsSmallestJobID(t *testing.T) {
 	_ = startAddIndexForTest(t, metaProc, "live_lease_t", "k")
 
 	for name, opErr := range map[string]error{
-		"CheckCrossTenantDMLSlot": coord.CheckCrossTenantDMLSlot(t.Context(), liveTblID),
+		"CheckCrossTenantDMLSlot": checkCrossTenantWithRetry(t.Context(), coord, liveTblID),
 		"DROP TABLE": func() error {
 			_, _, derr := metaProc.ExecuteCatalogTx(t.Context(), []Step{step("DROP TABLE live_lease_t")}, nil, nil)
 			return derr
@@ -323,6 +350,77 @@ func setTableDMLReservation(t *testing.T, p *Processor, tableID ids.ObjectID, re
 		t.Fatal(err)
 	}
 	commitDirectKV(t, p, logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: enc})
+}
+
+func TestCheckCrossTenantDMLSlotRecordsSpanAndConflictsWithAcquire(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	metaProc := newEnv(t, true).start(t, clk)
+	batch(t, metaProc, step("CREATE TABLE ct_slot_t (id INT64, PRIMARY KEY (id))"))
+	tblID := tableIDOf(t, metaProc, "ct_slot_t")
+	coord := NewJobCoordinator(metaProc)
+
+	s, err := metaProc.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := metaProc.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+	if err := CheckCrossTenantDMLSlot(tx, tblID); err != nil {
+		_ = tx.Close()
+		t.Fatalf("CheckCrossTenantDMLSlot on free table: %v", err)
+	}
+	sp := keyspace.TableJobLeaseGroupSpan(tblID)
+	hasSpan := false
+	for _, r := range tx.Reads() {
+		if bytes.Equal(r.Lower, sp.Start) && bytes.Equal(r.Upper, sp.End) {
+			hasSpan = true
+			break
+		}
+	}
+	if !hasSpan {
+		_ = tx.Close()
+		t.Fatalf("CheckCrossTenantDMLSlot did not record TableJobLeaseGroupSpan in tx.Reads: %+v", tx.Reads())
+	}
+	// Concurrent AcquireTableJobLease commits into [sp.Start, sp.End); committing tx must conflict.
+	if _, err := coord.AcquireTableJobLease(t.Context(), tblID, "shard_1"); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	if err := tx.Put(catalog.DescriptorKey(tblID+1000), []byte("reserve")); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	_, err = metaProc.commitCatalog(t.Context(), tx, metaProc.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	if _, ok := errors.AsType[conflictError](err); !ok {
+		t.Fatalf("commit after concurrent Acquire = %v, want conflictError", err)
+	}
+}
+
+func checkCrossTenantWithRetry(ctx context.Context, coord *JobCoordinator, tableID ids.ObjectID) error {
+	reconciled := map[leaseTableShard]bool{}
+	for {
+		s, err := coord.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, 0)
+		if err != nil {
+			return err
+		}
+		tx := coord.meta.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
+		err = CheckCrossTenantDMLSlot(tx, tableID)
+		cerr := tx.Close()
+		if cerr != nil {
+			return errors.Join(err, cerr)
+		}
+		le, ok := errors.AsType[*CrossTenantDMLSlotError](err)
+		if !ok {
+			return err
+		}
+		retry, shardJobs, rerr := coord.reconcileLeaseShards(ctx, le.TableID, le.Shards, le.HolderJobs, reconciled)
+		if rerr != nil {
+			return rerr
+		}
+		if retry {
+			continue
+		}
+		return le.WithJobIDs(shardJobs)
+	}
 }
 
 func commitDirectKV(t *testing.T, p *Processor, puts ...logentry.TablePut) {

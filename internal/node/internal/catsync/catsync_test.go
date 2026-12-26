@@ -658,9 +658,12 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 				OnDroppedTables: nil,
 			})
-			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
+			post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 			})
+			if post != nil {
+				post(t.Context())
+			}
 			if err != nil {
 				t.Fatalf("applyDiff err = %v, want nil", err)
 			}
@@ -740,9 +743,12 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 				OnDroppedTables: nil,
 			})
-			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
+			post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 			})
+			if post != nil {
+				post(t.Context())
+			}
 			if !errors.Is(err, removeErr) {
 				t.Fatalf("applyDiff err = %v, want wrapped %v from View.Close", err, removeErr)
 			}

@@ -43,6 +43,8 @@ type Model struct {
 	keys    map[catalog.ObjectID]map[string]string
 	// jobRecords tracks the latest committed Meta job record (0x06) by job ID.
 	jobRecords map[ids.JobID]jobfmt.JobRecord
+	// jobLeases tracks live committed table_job_lease (0x29) raw keys by table ID.
+	jobLeases map[catalog.ObjectID]map[string]bool
 	// jobProgress tracks the latest committed Data Shard 0x27 job_progress by
 	// shard and raw key.
 	jobProgress map[shardProgressKey]appliedProgress
@@ -181,6 +183,7 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		rawRows:       map[catalog.ObjectID]map[string][]byte{},
 		keys:          map[catalog.ObjectID]map[string]string{},
 		jobRecords:    map[ids.JobID]jobfmt.JobRecord{},
+		jobLeases:     map[catalog.ObjectID]map[string]bool{},
 		jobProgress:   map[shardProgressKey]appliedProgress{},
 		jobSince:      map[ids.JobID]logentry.LSN{},
 		rowSince:      map[catalog.ObjectID]map[string]logentry.LSN{},
@@ -1022,6 +1025,9 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 	if err := m.applyJobMutations(lsn, ch.Jobs); err != nil {
 		return err
 	}
+	if err := m.applyJobLeaseMutations(ch.JobLeases); err != nil {
+		return err
+	}
 	if err := m.applyJobProgressMutations(shard, lsn, ch.JobProgress); err != nil {
 		return err
 	}
@@ -1087,4 +1093,37 @@ func projectRows(before, after *catalog.Table, rows map[string]StoredRow) (map[s
 		out[key] = r
 	}
 	return out, nil
+}
+
+func (m *Model) applyJobLeaseMutations(muts []logentry.Mutation) error {
+	for _, mut := range muts {
+		switch mm := mut.(type) {
+		case logentry.TablePut:
+			tableID, _, err := keyspace.DecodeTableJobLeaseKey(mm.Key)
+			if err != nil {
+				return fmt.Errorf("invalid table_job_lease key %x: %w", mm.Key, err)
+			}
+			if _, err := keyspace.DecodeTableJobLeaseEpoch(mm.Value); err != nil {
+				return fmt.Errorf("invalid table_job_lease value for key %x: %w", mm.Key, err)
+			}
+			if m.jobLeases[tableID] == nil {
+				m.jobLeases[tableID] = map[string]bool{}
+			}
+			m.jobLeases[tableID][string(mm.Key)] = true
+		case logentry.TableDelete:
+			tableID, _, err := keyspace.DecodeTableJobLeaseKey(mm.Key)
+			if err != nil {
+				return fmt.Errorf("invalid deleted table_job_lease key %x: %w", mm.Key, err)
+			}
+			if live := m.jobLeases[tableID]; live != nil {
+				delete(live, string(mm.Key))
+				if len(live) == 0 {
+					delete(m.jobLeases, tableID)
+				}
+			}
+		default:
+			return fmt.Errorf("unexpected table_job_lease mutation %T", mut)
+		}
+	}
+	return nil
 }

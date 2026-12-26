@@ -135,27 +135,11 @@ func (e *TableJobLeaseError) Unwrap() error { return e.WithJobIDs(nil) }
 // WithJobIDs returns a JOB_IN_PROGRESS error naming the smallest job ID across
 // e.HolderJobs and extra.
 func (e *TableJobLeaseError) WithJobIDs(extra []ids.JobID) error {
-	all := slices.Concat(e.HolderJobs, extra)
-	if minJob, ok := minJobID(all); ok {
+	if minJob, ok := ids.MinJobID(e.HolderJobs, extra); ok {
 		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with active job %s; wait for the job to finish, kill it, or add CASCADE", dberr.Const(e.What), qualifiedIdent(e.TableFull), dberr.IdentOf(minJob)),
 			dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(minJob)))
 	}
 	return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with an active DML job; wait for the job to finish, kill it, or add CASCADE", dberr.Const(e.What), qualifiedIdent(e.TableFull)))
-}
-
-func minJobID(list []ids.JobID) (ids.JobID, bool) {
-	var best ids.JobID
-	found := false
-	for _, id := range list {
-		if id.IsZero() {
-			continue
-		}
-		if !found || id.Compare(best) < 0 {
-			best = id
-			found = true
-		}
-	}
-	return best, found
 }
 
 func tableJobHolders(tx Txn, def *catalog.Table) (holders []ids.JobID, leaseKeys [][]byte, leaseShards []ids.ShardID, err error) {
@@ -220,7 +204,7 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 					HolderJobs: holders,
 				}
 			}
-			if minJob, ok := minJobID(holders); ok {
+			if minJob, ok := ids.MinJobID(holders); ok {
 				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with active job %s; wait for the job to finish, kill it, or add CASCADE", dberr.Const(what), qualifiedIdent(d.full), dberr.IdentOf(minJob)),
 					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(minJob)))
 			}

@@ -475,7 +475,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		MinCatalogVersion: minCatalogVersion,
 	})
 	if c.Router != nil && c.ShardID != "" && c.ShardID != shardmap.MetaID {
-		p.leases = joblease.NewTracker(c.ShardID, c.ShardID == shardmap.GlobalID, metaLeaseClient{router: p.router})
+		p.leases = joblease.NewTracker(c.ShardID, c.ShardID == shardmap.GlobalID, metaLeaseClient{router: p.router}, openLeaseView(p))
 	}
 	if !found && !c.SkipBootstrap {
 		if err := p.bootstrap(ctx, committed); err != nil {

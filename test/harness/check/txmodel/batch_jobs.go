@@ -1,6 +1,7 @@
 package txmodel
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -21,17 +22,23 @@ type jobExpect struct {
 	killed        []ids.JobID
 	killedDML     []ids.JobID
 	droppedTables []ids.ObjectID
+	leaseDeletes  []string
 }
 
 func newJobExpect() jobExpect {
-	return jobExpect{killed: nil, killedDML: nil, droppedTables: nil}
+	return jobExpect{killed: nil, killedDML: nil, droppedTables: nil, leaseDeletes: nil}
 }
 
-func (e *jobExpect) expectDropTable(t *catalog.Table) {
+func (e *jobExpect) expectDropTable(t *catalog.Table, liveLeases map[string]bool) {
 	if t == nil {
 		return
 	}
 	e.droppedTables = append(e.droppedTables, t.ID)
+	for _, lk := range slices.Sorted(maps.Keys(liveLeases)) {
+		if !slices.Contains(e.leaseDeletes, lk) {
+			e.leaseDeletes = append(e.leaseDeletes, lk)
+		}
+	}
 	for _, p := range t.PendingDDL {
 		if p == nil {
 			continue
@@ -79,6 +86,7 @@ func (e *jobExpect) check(jobs, leases, jobData []logentry.Mutation, add func(in
 			add("TX-2", "does not write the job key %x as KILLED, which DROP TABLE CASCADE ends", keyspace.JobKey(jid))
 		}
 	}
+	deletedLease := map[string]bool{}
 	for _, m := range leases {
 		switch m := m.(type) {
 		case logentry.TablePut:
@@ -91,9 +99,16 @@ func (e *jobExpect) check(jobs, leases, jobData []logentry.Mutation, add func(in
 			}
 			if !slices.Contains(e.droppedTables, tableID) {
 				add("TX-2", "deletes table_job_lease key %x for table %d, which no statement of the batch drops with CASCADE", m.Key, tableID)
+				continue
 			}
+			deletedLease[string(m.Key)] = true
 		default:
 			add("TX-2", "mutates table_job_lease key with unexpected mutation %T", m)
+		}
+	}
+	for _, lk := range e.leaseDeletes {
+		if !deletedLease[lk] {
+			add("TX-2", "does not delete live table_job_lease key %x for dropped table", []byte(lk))
 		}
 	}
 	deletedPayload := map[ids.JobID]bool{}

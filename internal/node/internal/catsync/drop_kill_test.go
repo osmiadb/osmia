@@ -7,10 +7,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -18,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func seedTableDescriptor(t *testing.T, m *statemachine.Machine, tableID catalog.ObjectID) {
@@ -50,13 +53,14 @@ func seedTableDescriptor(t *testing.T, m *statemachine.Machine, tableID catalog.
 
 type scriptedLeader struct {
 	commitFn func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
+	released []logentry.Ticket
 }
 
 func (l *scriptedLeader) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	return l.commitFn(ctx, req)
 }
 
-func (l *scriptedLeader) Release(logentry.Ticket) {}
+func (l *scriptedLeader) Release(tk logentry.Ticket) { l.released = append(l.released, tk) }
 
 type scriptedAlone struct {
 	queryprocessor.Alone
@@ -120,7 +124,7 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 		s := New(Config{
 			BaseVersion: 0,
 			Meta: MetaShard{
-				View:               nil,
+				View:               m.Views().View,
 				WaitApplied:        nil,
 				WaitCatalogApplied: nil,
 				CatalogVersion:     nil,
@@ -162,9 +166,8 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 					Writes:    nil,
 					Mutations: []logentry.Mutation{logentry.TableDelete{Key: append(keys.ActiveDmlJob.Tag(), byte(callbackCalls))}},
 					Finalize:  nil,
-					Committed: func(context.Context) error {
+					Committed: func(context.Context) {
 						committedCalls++
-						return nil
 					},
 				}, nil
 			},
@@ -236,7 +239,7 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 		s := New(Config{
 			BaseVersion: 0,
 			Meta: MetaShard{
-				View:               nil,
+				View:               m.Views().View,
 				WaitApplied:        nil,
 				WaitCatalogApplied: nil,
 				CatalogVersion:     nil,
@@ -301,6 +304,150 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 		}
 		if got := killedLSNs[len(killedLSNs)-1]; got != 3 {
 			t.Fatalf("final OnDroppedTables saw LSN %d, want 3", got)
+		}
+	})
+}
+
+func TestDropPlanRebuildsDiffPendingFromSameView(t *testing.T) {
+	m := openCatsyncMachine(t, vfs.NewMem(), "shard")
+	seedTableDescriptor(t, m, 10)
+	dpKey := streamkey.StreamDiffPendingKey(20)
+	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 2, Mutations: []logentry.Mutation{
+		logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 42})},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(2, raw); err != nil {
+		t.Fatal(err)
+	}
+	fl := &fakeLeader{answers: []commitrequest.Answer{{Kind: commitrequest.Committed, LSN: 3}}}
+	s := New(Config{
+		BaseVersion: 0,
+		Meta: MetaShard{
+			View:               nil,
+			WaitApplied:        nil,
+			WaitCatalogApplied: nil,
+			CatalogVersion:     nil,
+		},
+		DataShards: []Shard{{
+			ID:                 "shard_1",
+			IsGlobal:           false,
+			CatalogVersion:     func() logentry.LSN { return 0 },
+			CommittedLSN:       func() logentry.LSN { return 2 },
+			Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+			Alone:              nil,
+			View:               m.Views().View,
+			WaitCatalogApplied: func(context.Context) error { return nil },
+			WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+		}},
+		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
+		WakeOutboxRetry: func() {},
+		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
+			return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, nil
+		},
+	})
+	post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 1, 5, time.Time{}, []logentry.Mutation{
+		logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+		logentry.TableDelete{Key: catalog.DescriptorKey(10)},
+	})
+	if err != nil {
+		t.Fatalf("applyDiff: %v", err)
+	}
+	if post != nil {
+		post(t.Context())
+	}
+	req := fl.reqs[0]
+	dp, err := streamkey.DecodeDiffPending(req.Mutations[0].(logentry.TablePut).Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Snapshot != 2 || dp.Cursor != 42 || !dp.NeedsPass {
+		t.Fatalf("Snapshot=%d diff_pending=%+v, want Snapshot=2 Cursor=42 NeedsPass=true", req.Snapshot, dp)
+	}
+}
+
+func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := openCatsyncMachine(t, vfs.NewMem(), "shard")
+		seedTableDescriptor(t, m, 10)
+		var catVer atomic.Uint64
+		catVer.Store(1)
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		tk := logentry.NewTicket(1, 11)
+		fl := &scriptedLeader{commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Committed, LSN: 2, Ticket: tk}, nil
+		}}
+		s := New(Config{
+			BaseVersion: 0,
+			Meta: MetaShard{
+				View:               m.Views().View,
+				WaitApplied:        nil,
+				WaitCatalogApplied: nil,
+				CatalogVersion:     nil,
+			},
+			DataShards: []Shard{{
+				ID:             "shard_1",
+				IsGlobal:       false,
+				CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
+				CommittedLSN:   func() logentry.LSN { return 1 },
+				Leading:        func() (shardcommit.Leader, error) { return fl, nil },
+				Alone:          nil,
+				View:           m.Views().View,
+				WaitCatalogApplied: func(context.Context) error {
+					return nil
+				},
+				WaitAppliedLSN: func(_ context.Context, target logentry.LSN) error {
+					if target == 2 {
+						catVer.Store(5)
+					}
+					return nil
+				},
+			}},
+			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
+			WakeOutboxRetry: func() {},
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
+				return DropJobKillPlan{
+					Reads:     nil,
+					Writes:    nil,
+					Mutations: nil,
+					Finalize:  nil,
+					Committed: func(context.Context) {
+						close(entered)
+						<-proceed
+					},
+				}, nil
+			},
+		})
+		if _, err := s.RecordDelta(5, time.Time{}, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}}); err != nil {
+			t.Fatal(err)
+		}
+		w := testworkers.Start(1, func(int) error {
+			return s.SyncShardsTo(t.Context(), 5, "shard_1")
+		})
+		<-entered
+		synctest.Wait()
+		if !slices.Contains(fl.released, tk) {
+			close(proceed)
+			_ = w.Wait()
+			t.Fatalf("entry Ticket %d was not released before Committed ran: released=%v", tk, fl.released)
+		}
+		select {
+		case s.gates["shard_1"] <- struct{}{}:
+			<-s.gates["shard_1"]
+		default:
+			close(proceed)
+			_ = w.Wait()
+			t.Fatal("per-shard sync gate was still held while Committed ran")
+		}
+		close(proceed)
+		if err := w.Wait(); err != nil {
+			t.Fatalf("SyncShardsTo: %v", err)
 		}
 	})
 }

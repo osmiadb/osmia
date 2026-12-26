@@ -71,6 +71,25 @@ func (id JobID) IsZero() bool { return id.b == ([JobIDSize]byte{}) }
 // Compare orders id and other by their 16-byte representation.
 func (id JobID) Compare(other JobID) int { return bytes.Compare(id.b[:], other.b[:]) }
 
+// MinJobID returns the strictly smallest non-zero JobID across all values in
+// lists, or (JobID{}, false) when none is present.
+func MinJobID(lists ...[]JobID) (JobID, bool) {
+	var best JobID
+	found := false
+	for _, list := range lists {
+		for _, id := range list {
+			if id.IsZero() {
+				continue
+			}
+			if !found || id.Compare(best) < 0 {
+				best = id
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
 // String returns id as a lowercase canonical hyphenated UUID.
 func (id JobID) String() string { return uuid.UUID(id.b).String() }
 

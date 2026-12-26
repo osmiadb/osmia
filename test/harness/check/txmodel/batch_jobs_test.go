@@ -227,7 +227,20 @@ func TestCheckRowWritesDropTableCascadeLeaseAndDMLReservation(t *testing.T) {
 		if err := m.buildCatalog(); err != nil {
 			t.Fatalf("buildCatalog: %v", err)
 		}
-		ch, err := m.Decode(logentry.Entry{LSN: 1, Mutations: baseMuts(muts...)})
+		ep, eerr := keyspace.EncodeTableJobLeaseEpoch(ids.LeaseEpoch(3))
+		if eerr != nil {
+			t.Fatal(eerr)
+		}
+		seedCh, serr := m.Decode(logentry.Entry{LSN: 1, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: leaseKey, Value: ep},
+		}})
+		if serr != nil {
+			t.Fatalf("Decode seed lease: %v", serr)
+		}
+		if err := m.Apply(1, seedCh, nil); err != nil {
+			t.Fatalf("Apply seed lease: %v", err)
+		}
+		ch, err := m.Decode(logentry.Entry{LSN: 2, Mutations: baseMuts(muts...)})
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
 		}
@@ -265,6 +278,10 @@ func TestCheckRowWritesDropTableCascadeLeaseAndDMLReservation(t *testing.T) {
 	if viols := runCheck("DROP TABLE t CASCADE", okJob, okLeaseDel, okPayloadDel); len(viols) != 0 {
 		t.Fatalf("valid DROP TABLE CASCADE with DMLReservation + 0x29 point-delete got violations: %v", viols)
 	}
+	// Missing live 0x29 point delete rejected.
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okPayloadDel); len(viols) != 1 || !strings.Contains(viols[0], "does not delete live table_job_lease") {
+		t.Fatalf("missing live 0x29 delete = %v, want 1 TX-2 violation", viols)
+	}
 	// Missing payload delete.
 	if viols := runCheck("DROP TABLE t CASCADE", okJob, okLeaseDel); len(viols) != 1 || !strings.Contains(viols[0], "job_data payload") {
 		t.Fatalf("missing payload delete = %v, want TX-2", viols)
@@ -275,7 +292,7 @@ func TestCheckRowWritesDropTableCascadeLeaseAndDMLReservation(t *testing.T) {
 		t.Fatal("TableDeleteRange on 0x29 was not rejected")
 	}
 	// Point delete on non-dropped table's 0x29 rejected.
-	if viols := runCheck("DROP TABLE t CASCADE", okJob, okPayloadDel, logentry.TableDelete{Key: otherLeaseKey}); len(viols) != 1 {
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okLeaseDel, okPayloadDel, logentry.TableDelete{Key: otherLeaseKey}); len(viols) != 1 || !strings.Contains(viols[0], "which no statement of the batch drops with CASCADE") {
 		t.Fatalf("wrong table 0x29 delete = %v, want 1 TX-2", viols)
 	}
 	// Deleting subkey 0x03 (statement) rejected.

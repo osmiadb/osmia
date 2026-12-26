@@ -4,15 +4,18 @@ package node
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -282,5 +285,138 @@ func TestNodeDropCascadeWithoutMetaJobWaitsForAllDataShards(t *testing.T) {
 				t.Fatalf("shard %q catalogVersion=%d < Meta %d when DROP TABLE CASCADE returned", sh.id, got, metaVer)
 			}
 		}
+	})
+}
+
+func TestNodeTermResetProtectsLiveJobAndCancelsRegistration(t *testing.T) {
+	run := func(t *testing.T, trigger func(n *Node, sh *shardUnit)) {
+		synctest.Test(t, func(t *testing.T) {
+			h, _, codes := testHalter()
+			n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
+			if err != nil {
+				t.Fatalf("open node: %v", err)
+			}
+			t.Cleanup(func() {
+				if cerr := n.Close(context.Background(), true); cerr != nil {
+					t.Errorf("close node: %v", cerr)
+				}
+				if len(*codes) != 0 {
+					t.Errorf("unexpected exit codes: %v", *codes)
+				}
+			})
+			lead, err := n.Lead(t.Context())
+			if err != nil {
+				t.Fatalf("lead: %v", err)
+			}
+			if _, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
+				{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+				{SQL: "CREATE TABLE term_t (id INT64, tn tk_string, PRIMARY KEY (id)) TENANT KEY (tn)"},
+			}, nil, nil); err != nil {
+				t.Fatalf("create table: %v", err)
+			}
+			if err := n.syncer.SyncAllTo(t.Context(), n.meta.catalogVersion()); err != nil {
+				t.Fatal(err)
+			}
+			typeID := ids.TenantTypeID(nodeObjectID(t, n, "tk_string"))
+			tblID := nodeObjectID(t, n, "term_t")
+			shRef, err := n.router.ShardForTenant(typeID, "t1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tenantSh := n.byID[shRef.ID()]
+			coord := queryprocessor.NewJobCoordinator(lead)
+
+			// Reconcile once with no live 0x2a job so the tracker is reconciled and empty.
+			if _, err := coord.ReconcileShardTableJobLeases(t.Context(), tenantSh.id); err != nil {
+				t.Fatal(err)
+			}
+			j1, err := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jLive, err := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j2, err := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03})
+			if err != nil {
+				t.Fatal(err)
+			}
+			regCtx1, abort1, err := queryprocessor.BeginTableJobLeaseForTest(t.Context(), tenantSh.proc, j1, []ids.ObjectID{tblID})
+			if err != nil {
+				t.Fatalf("BeginTableJobLeaseForTest(j1): %v", err)
+			}
+			ep1 := nodeStoredLease(t, n, tblID, tenantSh.id)
+			if ep1 == 0 {
+				t.Fatal("missing 0x29 lease after j1 registration")
+			}
+
+			// Commit a live 0x2a job directly on the shard without updating tracker slots.
+			tn := keyspace.ForTenant(typeID, "t1")
+			activeKey, err := keyspace.ActiveDmlJobKey(tn, jLive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			activeVal, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+				ID:            jLive,
+				Statement:     "",
+				Status:        jobfmt.StatusRunning{},
+				ProcessedRows: 0,
+				StartedAt:     10,
+				StopSeq:       0,
+				Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+				Spec: jobfmt.DMLJobSpec{
+					Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep1},
+					Statement:     jobfmt.DMLUpdate{},
+					TargetTableID: tblID,
+					FrozenNow:     10,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitShardPuts(t, n, tenantSh, logentry.TablePut{Key: activeKey, Value: activeVal})
+
+			trigger(n, tenantSh)
+
+			if !errors.Is(regCtx1.Err(), context.Canceled) {
+				t.Fatalf("pre-transition registration context err = %v, want Canceled", regCtx1.Err())
+			}
+			abortErr := abort1(t.Context())
+			if de, ok := errors.AsType[*dberr.Error](abortErr); !ok || de.Reason() != reasons.LeaderUnavailable {
+				t.Fatalf("pre-transition abort err = %v, want LEADER_UNAVAILABLE", abortErr)
+			}
+
+			// A registration in the next term must reconcile 0x2a before admitting j2,
+			// so aborting j2 keeps jLive's 0x29 lease intact.
+			_, abort2, err := queryprocessor.BeginTableJobLeaseForTest(t.Context(), tenantSh.proc, j2, []ids.ObjectID{tblID})
+			if err != nil {
+				t.Fatalf("BeginTableJobLeaseForTest(j2): %v", err)
+			}
+			if err := abort2(t.Context()); err != nil {
+				t.Fatalf("abort2: %v", err)
+			}
+			if got := nodeStoredLease(t, n, tblID, tenantSh.id); got != ep1 {
+				t.Fatalf("after abort2, lease = %d, want live job lease %d", got, ep1)
+			}
+		})
+	}
+
+	t.Run("endTerm_resets_tracker", func(t *testing.T) {
+		run(t, func(n *Node, sh *shardUnit) {
+			n.endTerm(sh)
+		})
+	})
+
+	t.Run("startTerm_resets_tracker", func(t *testing.T) {
+		run(t, func(n *Node, sh *shardUnit) {
+			st, _ := sh.log.LeaderState()
+			if old := sh.state.Swap(nil); old != nil {
+				old.adj.StopWaiting()
+			}
+			if err := n.startTerm(sh, st); err != nil {
+				t.Fatalf("startTerm: %v", err)
+			}
+		})
 	})
 }

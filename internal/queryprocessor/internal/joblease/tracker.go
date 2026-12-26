@@ -13,6 +13,13 @@
 //   - Multi-table registrations (INSERT ... SELECT) acquire and roll back
 //     table slots in strictly ascending ids.ObjectID order, preventing AB/BA
 //     deadlocks.
+//   - Every Registration is bound to the leader term in which it began:
+//     BeginRegistration derives Registration.Context from the caller context
+//     and registers its cancel func on Tracker. Reset cancels every open
+//     Registration's context synchronously with ErrTrackerReset before the next
+//     term installs its Adjudicator, and Resolve removes the handle, cancels
+//     the derived context, and returns ErrTrackerReset when the term has
+//     changed.
 //   - If a job is released (for example killed by catalog sync) while its
 //     BeginRegistration handle has not yet resolved, slot.releasedInflight
 //     records that release so Resolve(OutcomeCommitted) does not resurrect
@@ -20,9 +27,13 @@
 //   - When releasing a table slot whose epoch is Some(ep), slot.epoch is
 //     cleared and the slot is removed from Tracker.slots before unlocking and
 //     calling MetaClient.Release(expectedEpoch).
-//   - An OutcomeUnknownIndeterminate resolution keeps its JobID in
-//     slot.undecidedJobs so slot.empty stays false and 0x29 cannot be released
-//     by another job's abort or completion until Reconcile observes 0x2a.
+//   - An OutcomeUnknownIndeterminate resolution keeps its JobID and optional
+//     EntryLSN in slot.undecidedJobs so slot.empty stays false and 0x29 cannot
+//     be released by another job's abort or completion. Reconcile clears an
+//     undecided job only when it observes the job in 0x2a, or when the job is
+//     absent from 0x2a and EntryLSN is Some(lsn) with view.LSN() >= lsn. When
+//     EntryLSN is None, an absent undecided job stays held until observed in
+//     0x2a, released by ReleaseJob, or discarded by Reset.
 //   - A newly constructed or Reset Tracker starts unreconciled.
 //     BeginRegistration runs (or awaits) an initial Reconcile before admitting
 //     any registration so an aborted registration cannot release a live job's
@@ -31,13 +42,18 @@
 //     bound and calling openView; openView MUST run its read barrier (readLSN
 //     and waitApplied) after being called so every commit resolved before
 //     touch recording started is visible in the scanned view. Reconcile never
-//     overwrites a slot mutated concurrently during the scan, reports
-//     in-flight slots without an epoch in Protected, and passes the
+//     overwrites a slot mutated concurrently during the scan, excludes jobs
+//     recorded by ReleaseJob while reconciling > 0 (including nil-slot
+//     releases during an initial reconcile) from both committedJobs and
+//     SmallestJobID without dropping surviving sibling jobs on the table,
+//     reports in-flight slots without an epoch in Protected, and passes the
 //     pre-snapshot bound to MetaClient.Sync so leases acquired after the
 //     snapshot are never deleted or downgraded.
-//   - ReleaseJob deletes jobID from committedJobs and undecidedJobs before
-//     checking inflightJobs so a killed job never leaves a phantom committed
-//     entry after Resolve(OutcomeCommitted).
+//   - ReleaseJob records (tableID, jobID) while reconciling > 0 even when the
+//     table slot is nil, and deletes jobID from committedJobs and
+//     undecidedJobs before checking inflightJobs so a killed job never leaves
+//     a phantom committed entry after Resolve(OutcomeCommitted) or an initial
+//     Reconcile.
 //   - PlanDropTableKills always includes [0x2a, 0x2b) in Reads, includes a
 //     Point read of each killed job's row cursor (0x2b subkey 0x02), deletes
 //     0x2a plus 0x2b subkeys 0x01 and 0x02 while leaving subkey 0x03 intact,
@@ -56,12 +72,18 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+// ErrTrackerReset reports that the Tracker was reset for a new leader term
+// while an operation or registration was active.
+var ErrTrackerReset = errors.New("table job lease tracker reset")
+
 // View reads committed state for lease reconciliation and drop-kill planning.
 type View interface {
+	LSN() logentry.LSN
 	Get(key []byte) (value []byte, found bool, err error)
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
 }
@@ -81,20 +103,34 @@ type MetaClient interface {
 }
 
 // ResolveOutcome reports the commit outcome of a registered DML job.
-type ResolveOutcome uint8
+type ResolveOutcome interface {
+	resolveOutcome()
+}
 
-const (
-	// OutcomeCommitted means the 0x2a record committed on the Data Shard.
-	OutcomeCommitted ResolveOutcome = iota + 1
-	// OutcomeAborted means the registration definitively did not commit.
-	OutcomeAborted
-	// OutcomeUnknownAbsent means an unknown outcome was confirmed absent after
-	// waiting for the proposal barrier and checking the shard view.
-	OutcomeUnknownAbsent
-	// OutcomeUnknownIndeterminate means the outcome could not be confirmed;
-	// the job stays in undecidedJobs so 0x29 stays held until Reconcile runs.
-	OutcomeUnknownIndeterminate
-)
+// OutcomeCommitted means the 0x2a record committed on the Data Shard.
+type OutcomeCommitted struct{}
+
+// OutcomeAborted means the registration definitively did not commit.
+type OutcomeAborted struct{}
+
+// OutcomeUnknownAbsent means an unknown outcome was confirmed absent after
+// waiting for the proposal barrier and checking the shard view.
+type OutcomeUnknownAbsent struct{}
+
+// OutcomeUnknownIndeterminate means the outcome could not be confirmed.
+// EntryLSN carries commitrequest.Answer.LSN when available; when None, the job
+// stays in undecidedJobs until Reconcile observes it in 0x2a, ReleaseJob
+// releases it, or Reset discards tracker state.
+//
+//exhaustruct:enforce
+type OutcomeUnknownIndeterminate struct {
+	EntryLSN opt.Val[logentry.LSN]
+}
+
+func (OutcomeCommitted) resolveOutcome()            {}
+func (OutcomeAborted) resolveOutcome()              {}
+func (OutcomeUnknownAbsent) resolveOutcome()        {}
+func (OutcomeUnknownIndeterminate) resolveOutcome() {}
 
 // ReconcileResult summarizes the active 0x2a records observed during
 // Reconcile.
@@ -110,7 +146,7 @@ type tableSlot struct {
 	epoch            opt.Val[ids.LeaseEpoch]
 	committedJobs    map[ids.JobID]struct{}
 	inflightJobs     map[ids.JobID]struct{}
-	undecidedJobs    map[ids.JobID]struct{}
+	undecidedJobs    map[ids.JobID]opt.Val[logentry.LSN]
 	releasedInflight map[ids.JobID]struct{}
 	acquiring        bool
 	wait             chan struct{}
@@ -146,11 +182,11 @@ func (s *tableSlot) addInflight(jobID ids.JobID) {
 	s.inflightJobs[jobID] = struct{}{}
 }
 
-func (s *tableSlot) addUndecided(jobID ids.JobID) {
+func (s *tableSlot) addUndecided(jobID ids.JobID, entryLSN opt.Val[logentry.LSN]) {
 	if s.undecidedJobs == nil {
-		s.undecidedJobs = map[ids.JobID]struct{}{}
+		s.undecidedJobs = map[ids.JobID]opt.Val[logentry.LSN]{}
 	}
-	s.undecidedJobs[jobID] = struct{}{}
+	s.undecidedJobs[jobID] = entryLSN
 }
 
 func (s *tableSlot) markReleasedInflight(jobID ids.JobID) {
@@ -168,38 +204,45 @@ type Tracker struct {
 	meta     MetaClient
 	openView func(context.Context) (View, error)
 
-	mu            sync.Mutex
-	termGen       uint64
-	reconciled    bool
-	reconcileWait chan struct{}
-	slots         map[ids.ObjectID]*tableSlot
-	reconciling   int
-	touched       map[ids.ObjectID]struct{}
+	mu                      sync.Mutex
+	termGen                 uint64
+	reconciled              bool
+	reconcileWait           chan struct{}
+	slots                   map[ids.ObjectID]*tableSlot
+	reconciling             int
+	touched                 map[ids.ObjectID]struct{}
+	releasedDuringReconcile map[ids.ObjectID]map[ids.JobID]struct{}
+	nextRegID               uint64
+	openRegs                map[uint64]context.CancelCauseFunc
 }
 
 // NewTracker constructs an unreconciled Tracker for shardID. isGlobal is true
 // only for the Global Shard, which stores tenantless DMLGlobal records.
 // openView opens a shard view after running the shard's read barrier (readLSN
-// and waitApplied); BeginRegistration uses it to reconcile before admitting
-// any registration.
+// and waitApplied); BeginRegistration and Reconcile use it to scan 0x2a.
 func NewTracker(shardID ids.ShardID, isGlobal bool, meta MetaClient, openView func(context.Context) (View, error)) *Tracker {
 	return &Tracker{
-		shardID:       shardID,
-		isGlobal:      isGlobal,
-		meta:          meta,
-		openView:      openView,
-		termGen:       0,
-		reconciled:    false,
-		reconcileWait: nil,
-		slots:         map[ids.ObjectID]*tableSlot{},
-		reconciling:   0,
-		touched:       map[ids.ObjectID]struct{}{},
+		shardID:                 shardID,
+		isGlobal:                isGlobal,
+		meta:                    meta,
+		openView:                openView,
+		termGen:                 0,
+		reconciled:              false,
+		reconcileWait:           nil,
+		slots:                   map[ids.ObjectID]*tableSlot{},
+		reconciling:             0,
+		touched:                 map[ids.ObjectID]struct{}{},
+		releasedDuringReconcile: map[ids.ObjectID]map[ids.JobID]struct{}{},
+		nextRegID:               0,
+		openRegs:                map[uint64]context.CancelCauseFunc{},
 	}
 }
 
-// Reset discards in-memory slot state and marks the Tracker unreconciled so
-// the next registration reconciles from 0x2a before acquiring or releasing any
-// lease. Call it on every new leader term.
+// Reset discards in-memory slot state, cancels every open Registration's
+// term-bound context synchronously with ErrTrackerReset, and marks the Tracker
+// unreconciled so the next registration reconciles from 0x2a before acquiring
+// or releasing any lease. Call it on every leader term transition before the
+// next term installs its Adjudicator.
 func (t *Tracker) Reset() {
 	t.mu.Lock()
 	t.termGen++
@@ -207,6 +250,11 @@ func (t *Tracker) Reset() {
 	t.reconciling = 0
 	clear(t.slots)
 	clear(t.touched)
+	clear(t.releasedDuringReconcile)
+	for id, cancel := range t.openRegs {
+		cancel(ErrTrackerReset)
+		delete(t.openRegs, id)
+	}
 	if t.reconcileWait != nil {
 		close(t.reconcileWait)
 		t.reconcileWait = nil
@@ -231,17 +279,12 @@ func (t *Tracker) ensureReconciled(ctx context.Context) (uint64, error) {
 				return 0, ctx.Err()
 			}
 		}
-		if t.openView == nil {
-			t.mu.Unlock()
-			return 0, errors.New("begin table job lease registration: tracker has not reconciled and has no view opener")
-		}
 		ch := make(chan struct{})
 		t.reconcileWait = ch
 		gen := t.termGen
-		openView := t.openView
 		t.mu.Unlock()
 
-		_, err := t.Reconcile(ctx, openView)
+		_, err := t.Reconcile(ctx)
 
 		t.mu.Lock()
 		if t.termGen == gen && t.reconcileWait == ch {
@@ -259,6 +302,13 @@ func (t *Tracker) markTouchedLocked(tableID ids.ObjectID) {
 	if t.reconciling > 0 {
 		t.touched[tableID] = struct{}{}
 	}
+}
+
+func (t *Tracker) markReleasedDuringReconcileLocked(tableID ids.ObjectID, jobID ids.JobID) {
+	if t.releasedDuringReconcile[tableID] == nil {
+		t.releasedDuringReconcile[tableID] = map[ids.JobID]struct{}{}
+	}
+	t.releasedDuringReconcile[tableID][jobID] = struct{}{}
 }
 
 func (t *Tracker) slotLocked(tableID ids.ObjectID) *tableSlot {
@@ -282,16 +332,28 @@ func (t *Tracker) releaseIfIdleLocked(tableID ids.ObjectID, slot *tableSlot) (id
 }
 
 // Registration tracks one in-flight single-partition DML registration holding
-// table slot guards until Resolve is called.
+// table slot guards until Resolve is called. Its Context is bound to the
+// leader term in which BeginRegistration ran and is canceled with
+// ErrTrackerReset by Reset.
 type Registration struct {
-	tracker  *Tracker
-	gen      uint64
-	jobID    ids.JobID
-	tableIDs []ids.ObjectID
-	epochs   map[ids.ObjectID]ids.LeaseEpoch
+	tracker      *Tracker
+	gen          uint64
+	regID        uint64
+	commitCtx    context.Context
+	commitCancel context.CancelCauseFunc
+	jobID        ids.JobID
+	tableIDs     []ids.ObjectID
+	epochs       map[ids.ObjectID]ids.LeaseEpoch
 
 	mu       sync.Mutex
 	resolved bool
+}
+
+// Context returns the term-bound context that commits for this Registration
+// must pass to the shard Adjudicator. Reset cancels it synchronously with
+// ErrTrackerReset, and Resolve cancels it once registration completes.
+func (r *Registration) Context() context.Context {
+	return r.commitCtx
 }
 
 // Epoch returns the LeaseEpoch acquired for tableID.
@@ -315,6 +377,24 @@ func (t *Tracker) BeginRegistration(ctx context.Context, jobID ids.JobID, tableI
 	if err != nil {
 		return nil, err
 	}
+	t.mu.Lock()
+	if t.termGen != gen {
+		t.mu.Unlock()
+		return nil, ErrTrackerReset
+	}
+	regCtx, regCancel := context.WithCancelCause(ctx)
+	t.nextRegID++
+	regID := t.nextRegID
+	t.openRegs[regID] = regCancel
+	t.mu.Unlock()
+
+	cleanupReg := func() {
+		t.mu.Lock()
+		delete(t.openRegs, regID)
+		t.mu.Unlock()
+		regCancel(nil)
+	}
+
 	epochs := make(map[ids.ObjectID]ids.LeaseEpoch, len(sorted))
 	acquired := make([]ids.ObjectID, 0, len(sorted))
 	rollback := func() error {
@@ -325,27 +405,31 @@ func (t *Tracker) BeginRegistration(ctx context.Context, jobID ids.JobID, tableI
 		return errors.Join(errs...)
 	}
 	for _, tableID := range sorted {
-		ep, err := t.acquireTable(ctx, gen, jobID, tableID)
+		ep, err := t.acquireTable(ctx, regCtx, gen, jobID, tableID)
 		if err != nil {
+			cleanupReg()
 			return nil, errors.Join(err, rollback())
 		}
 		epochs[tableID] = ep
 		acquired = append(acquired, tableID)
 	}
 	return &Registration{
-		tracker:  t,
-		gen:      gen,
-		jobID:    jobID,
-		tableIDs: sorted,
-		epochs:   epochs,
+		tracker:      t,
+		gen:          gen,
+		regID:        regID,
+		commitCtx:    regCtx,
+		commitCancel: regCancel,
+		jobID:        jobID,
+		tableIDs:     sorted,
+		epochs:       epochs,
 	}, nil
 }
 
-func (t *Tracker) acquireTable(ctx context.Context, gen uint64, jobID ids.JobID, tableID ids.ObjectID) (ids.LeaseEpoch, error) {
+func (t *Tracker) acquireTable(ctx, regCtx context.Context, gen uint64, jobID ids.JobID, tableID ids.ObjectID) (ids.LeaseEpoch, error) {
 	t.mu.Lock()
 	if t.termGen != gen {
 		t.mu.Unlock()
-		return 0, errors.New("table job lease tracker reset during registration")
+		return 0, ErrTrackerReset
 	}
 	slot := t.slotLocked(tableID)
 	for slot.acquiring {
@@ -353,13 +437,19 @@ func (t *Tracker) acquireTable(ctx context.Context, gen uint64, jobID ids.JobID,
 		t.mu.Unlock()
 		select {
 		case <-ch:
-		case <-ctx.Done():
-			return 0, ctx.Err()
+		case <-regCtx.Done():
+			t.mu.Lock()
+			reset := t.termGen != gen
+			t.mu.Unlock()
+			if reset {
+				return 0, ErrTrackerReset
+			}
+			return 0, context.Cause(regCtx)
 		}
 		t.mu.Lock()
 		if t.termGen != gen {
 			t.mu.Unlock()
-			return 0, errors.New("table job lease tracker reset during registration")
+			return 0, ErrTrackerReset
 		}
 		slot = t.slotLocked(tableID)
 	}
@@ -382,7 +472,7 @@ func (t *Tracker) acquireTable(ctx context.Context, gen uint64, jobID ids.JobID,
 	slot.wait = waitCh
 	t.mu.Unlock()
 
-	ep, err := t.meta.Acquire(ctx, tableID, t.shardID)
+	ep, err := t.meta.Acquire(regCtx, tableID, t.shardID)
 	if err == nil && ep == 0 {
 		err = fmt.Errorf("meta returned zero lease epoch for table %d on shard %q", tableID, t.shardID)
 	}
@@ -395,11 +485,11 @@ func (t *Tracker) acquireTable(ctx context.Context, gen uint64, jobID ids.JobID,
 		t.mu.Unlock()
 		if err == nil {
 			return 0, errors.Join(
-				errors.New("table job lease tracker reset during acquire"),
+				ErrTrackerReset,
 				t.meta.Release(ctx, tableID, t.shardID, ep),
 			)
 		}
-		return 0, err
+		return 0, errors.Join(ErrTrackerReset, err)
 	}
 	t.markTouchedLocked(tableID)
 	if err != nil {
@@ -439,10 +529,23 @@ func (t *Tracker) abortTable(ctx context.Context, gen uint64, jobID ids.JobID, t
 	return nil
 }
 
-// Resolve completes r according to outcome and releases any table slot that
-// drops to zero committed, in-flight, and undecided jobs. Calling Resolve more
-// than once is a no-op.
+// Resolve completes r according to outcome, cleans up its term-bound context,
+// and releases any table slot that drops to zero committed, in-flight, and
+// undecided jobs. It returns ErrTrackerReset if the Tracker was reset since
+// BeginRegistration ran. Calling Resolve more than once is a no-op.
 func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) error {
+	switch o := outcome.(type) {
+	case OutcomeCommitted, OutcomeAborted, OutcomeUnknownAbsent:
+	case OutcomeUnknownIndeterminate:
+		if lsn, ok := o.EntryLSN.Get(); ok && lsn == 0 {
+			return errors.New("resolve table job lease: indeterminate outcome has zero entry LSN")
+		}
+	case nil:
+		return errors.New("resolve table job lease: outcome is nil")
+	default:
+		return fmt.Errorf("unknown table job lease resolve outcome %T", outcome)
+	}
+
 	r.mu.Lock()
 	if r.resolved {
 		r.mu.Unlock()
@@ -452,12 +555,22 @@ func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) erro
 	r.mu.Unlock()
 
 	t := r.tracker
+	t.mu.Lock()
+	delete(t.openRegs, r.regID)
+	reset := t.termGen != r.gen
+	t.mu.Unlock()
+	defer r.commitCancel(nil)
+	if reset {
+		return ErrTrackerReset
+	}
+
 	var errs []error
 	for _, tableID := range r.tableIDs {
 		t.mu.Lock()
 		if t.termGen != r.gen {
 			t.mu.Unlock()
-			continue
+			errs = append(errs, ErrTrackerReset)
+			break
 		}
 		slot := t.slots[tableID]
 		if slot == nil {
@@ -473,7 +586,7 @@ func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) erro
 			relEpoch  ids.LeaseEpoch
 			doRelease bool
 		)
-		switch outcome {
+		switch o := outcome.(type) {
 		case OutcomeCommitted:
 			if !killed {
 				slot.addCommitted(r.jobID)
@@ -484,14 +597,10 @@ func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) erro
 			relEpoch, doRelease = t.releaseIfIdleLocked(tableID, slot)
 		case OutcomeUnknownIndeterminate:
 			if !killed {
-				slot.addUndecided(r.jobID)
+				slot.addUndecided(r.jobID, o.EntryLSN)
 			} else {
 				relEpoch, doRelease = t.releaseIfIdleLocked(tableID, slot)
 			}
-		default:
-			t.mu.Unlock()
-			errs = append(errs, fmt.Errorf("unknown table job lease resolve outcome %d", outcome))
-			continue
 		}
 		t.mu.Unlock()
 		if doRelease {
@@ -515,6 +624,9 @@ func (t *Tracker) ReleaseJob(ctx context.Context, jobID ids.JobID, tableIDs []id
 	var errs []error
 	for _, tableID := range sorted {
 		t.mu.Lock()
+		if t.reconciling > 0 {
+			t.markReleasedDuringReconcileLocked(tableID, jobID)
+		}
 		slot := t.slots[tableID]
 		if slot == nil {
 			t.mu.Unlock()
@@ -537,16 +649,24 @@ func (t *Tracker) ReleaseJob(ctx context.Context, jobID ids.JobID, tableIDs []id
 	return errors.Join(errs...)
 }
 
-// Reconcile rebuilds committed table slot state from openView's 0x2a records,
-// preserves slots touched by concurrent registrations, resolutions, or
-// releases, and sends the active/protected lease sets to Meta bounded by the
-// Meta position captured before reading Tracker slots.
+type scannedJob struct {
+	id    ids.JobID
+	epoch ids.LeaseEpoch
+}
+
+// Reconcile rebuilds committed table slot state from the 0x2a records returned
+// by the Tracker's openView, preserves slots touched by concurrent
+// registrations, resolutions, or releases, excludes jobs released while
+// reconciling > 0 (including nil-slot releases), clears undecided jobs only
+// when observed in 0x2a or absent at view.LSN() >= entryLSN, and sends the
+// active/protected lease sets to Meta bounded by the Meta position captured
+// before reading Tracker slots.
 //
 // openView is called strictly after touch recording starts (reconciling++).
-// Callers MUST run the shard read barrier (readLSN and waitApplied) inside
+// The opener MUST run the shard read barrier (readLSN and waitApplied) inside
 // openView so commits resolved before touch recording began are visible in the
 // returned View.
-func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) (View, error)) (ReconcileResult, error) {
+func (t *Tracker) Reconcile(ctx context.Context) (ReconcileResult, error) {
 	t.mu.Lock()
 	gen := t.termGen
 	t.reconciling++
@@ -557,6 +677,7 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 			t.reconciling--
 			if t.reconciling == 0 {
 				clear(t.touched)
+				clear(t.releasedDuringReconcile)
 			}
 		}
 		t.mu.Unlock()
@@ -566,13 +687,12 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	v, err := openView(ctx)
+	v, err := t.openView(ctx)
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	jobsByTable := map[ids.ObjectID]map[ids.JobID]struct{}{}
-	maxEpochByTable := map[ids.ObjectID]ids.LeaseEpoch{}
-	smallestByTable := map[ids.ObjectID]ids.JobID{}
+	viewLSN := v.LSN()
+	scannedByTable := map[ids.ObjectID][]scannedJob{}
 	scanErr := v.Scan(keys.ActiveDmlJob.Tag(), keys.ActiveDmlJob.End(), func(key, value []byte) error {
 		tn, jid, derr := keyspace.DecodeActiveDmlJobKey(key)
 		if derr != nil {
@@ -594,12 +714,7 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 			return fmt.Errorf("active_dml_job %s: %w", jid, derr)
 		}
 		for _, tableID := range tables {
-			if jobsByTable[tableID] == nil {
-				jobsByTable[tableID] = map[ids.JobID]struct{}{}
-			}
-			jobsByTable[tableID][jid] = struct{}{}
-			maxEpochByTable[tableID] = max(maxEpochByTable[tableID], ep)
-			recordSmallestJob(smallestByTable, tableID, jid)
+			scannedByTable[tableID] = append(scannedByTable[tableID], scannedJob{id: jid, epoch: ep})
 		}
 		return nil
 	})
@@ -608,15 +723,16 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 	}
 
 	active := map[ids.ObjectID]ids.LeaseEpoch{}
+	smallestByTable := map[ids.ObjectID]ids.JobID{}
 	var protected []ids.ObjectID
 
 	t.mu.Lock()
 	if t.termGen != gen {
 		t.mu.Unlock()
-		return ReconcileResult{}, errors.New("table job lease tracker reset during reconcile")
+		return ReconcileResult{}, ErrTrackerReset
 	}
 	allTables := map[ids.ObjectID]struct{}{}
-	for id := range jobsByTable {
+	for id := range scannedByTable {
 		allTables[id] = struct{}{}
 	}
 	for id := range t.slots {
@@ -624,7 +740,13 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 	}
 	for _, tableID := range slices.Sorted(maps.Keys(allTables)) {
 		slot := t.slots[tableID]
+		released := t.releasedDuringReconcile[tableID]
 		if _, wasTouched := t.touched[tableID]; wasTouched {
+			for _, sj := range scannedByTable[tableID] {
+				if _, killed := released[sj.id]; !killed {
+					recordSmallestJob(smallestByTable, tableID, sj.id)
+				}
+			}
 			if slot != nil {
 				for jid := range slot.committedJobs {
 					recordSmallestJob(smallestByTable, tableID, jid)
@@ -639,16 +761,36 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 			}
 			continue
 		}
-		liveJobs := jobsByTable[tableID]
+		var (
+			liveJobs map[ids.JobID]struct{}
+			maxEp    ids.LeaseEpoch
+		)
+		for _, sj := range scannedByTable[tableID] {
+			if _, killed := released[sj.id]; killed {
+				continue
+			}
+			if liveJobs == nil {
+				liveJobs = map[ids.JobID]struct{}{}
+			}
+			liveJobs[sj.id] = struct{}{}
+			maxEp = max(maxEp, sj.epoch)
+			recordSmallestJob(smallestByTable, tableID, sj.id)
+		}
 		if len(liveJobs) > 0 {
 			if slot == nil {
 				slot = newTableSlot()
 				t.slots[tableID] = slot
 			}
 			slot.committedJobs = liveJobs
-			clear(slot.undecidedJobs)
-			if len(slot.inflightJobs) == 0 && !slot.acquiring || !slot.epoch.IsSome() {
-				slot.epoch = opt.Some(maxEpochByTable[tableID])
+			pruneUndecided(slot.undecidedJobs, liveJobs, viewLSN)
+			curEp, hasCur := slot.epoch.Get()
+			switch {
+			case !hasCur:
+				slot.epoch = opt.Some(maxEp)
+			case len(slot.undecidedJobs) > 0:
+				slot.epoch = opt.Some(max(curEp, maxEp))
+			case len(slot.inflightJobs) == 0 && !slot.acquiring:
+				slot.epoch = opt.Some(maxEp)
 			}
 			if ep, ok := slot.epoch.Get(); ok {
 				active[tableID] = ep
@@ -659,7 +801,7 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 			continue
 		}
 		clear(slot.committedJobs)
-		clear(slot.undecidedJobs)
+		pruneUndecided(slot.undecidedJobs, nil, viewLSN)
 		if !slot.empty() {
 			if ep, ok := slot.epoch.Get(); ok {
 				active[tableID] = ep
@@ -678,15 +820,27 @@ func (t *Tracker) Reconcile(ctx context.Context, openView func(context.Context) 
 		return ReconcileResult{}, err
 	}
 	t.mu.Lock()
-	if t.termGen == gen {
-		t.reconciled = true
+	if t.termGen != gen {
+		t.mu.Unlock()
+		return ReconcileResult{}, ErrTrackerReset
 	}
+	t.reconciled = true
 	t.mu.Unlock()
 	return ReconcileResult{
 		SmallestJobID: smallestByTable,
 		Active:        active,
 		Protected:     protected,
 	}, nil
+}
+
+func pruneUndecided(undecided map[ids.JobID]opt.Val[logentry.LSN], liveJobs map[ids.JobID]struct{}, viewLSN logentry.LSN) {
+	maps.DeleteFunc(undecided, func(jid ids.JobID, entryLSN opt.Val[logentry.LSN]) bool {
+		if _, isLive := liveJobs[jid]; isLive {
+			return true
+		}
+		lsn, known := entryLSN.Get()
+		return known && viewLSN >= lsn
+	})
 }
 
 func recordSmallestJob(dst map[ids.ObjectID]ids.JobID, tableID ids.ObjectID, jid ids.JobID) {

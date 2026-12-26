@@ -442,6 +442,13 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 	return deleted, nil
 }
 
+func mapLeaseErr(err error) error {
+	if errors.Is(err, joblease.ErrTrackerReset) {
+		return dberr.New(reasons.LeaderUnavailable, "the shard leader term changed during table job lease coordination; send the request to the leader")
+	}
+	return err
+}
+
 // ReconcileShardTableJobLeases rebuilds shardID's in-memory lease tracker
 // from its locally applied 0x2a records (running the read barrier inside
 // Tracker.Reconcile after touch recording begins) and reconciles Meta's 0x29
@@ -454,7 +461,8 @@ func (c *JobCoordinator) ReconcileShardTableJobLeases(ctx context.Context, shard
 	if p.leases == nil {
 		return joblease.ReconcileResult{SmallestJobID: nil, Active: nil, Protected: nil}, nil
 	}
-	return p.leases.Reconcile(ctx, openLeaseView(p))
+	res, err := p.leases.Reconcile(ctx)
+	return res, mapLeaseErr(err)
 }
 
 type closeOnReturnView struct {
@@ -575,16 +583,5 @@ func finishDropCascade(ctx context.Context, p *Processor, b *batchRun, commitLSN
 	if !b.hasDDL || len(b.killedJobs) > 0 || !p.sharedRefs.IsMultiShard() || !batchHasDropCascade(b.parsed) {
 		return nil
 	}
-	data := p.router.DataShards()
-	shardIDs := make([]ids.ShardID, 0, len(data)+1)
-	if g := p.router.Global(); g != nil && g.ID() != "" {
-		shardIDs = append(shardIDs, g.ID())
-	}
-	for _, sh := range data {
-		shardIDs = append(shardIDs, sh.ID())
-	}
-	if len(shardIDs) == 0 {
-		return nil
-	}
-	return p.router.CatchUpCatalog(ctx, commitLSN, shardIDs...)
+	return p.router.CatchUpCatalog(ctx, commitLSN, p.allDataShards()...)
 }

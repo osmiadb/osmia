@@ -3,6 +3,7 @@ package catsync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -448,6 +449,179 @@ func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
 		close(proceed)
 		if err := w.Wait(); err != nil {
 			t.Fatalf("SyncShardsTo: %v", err)
+		}
+	})
+}
+
+func TestDropSyncEndsAloneOnEveryExitPath(t *testing.T) {
+	leadingErr := errors.New("leading failed after alone")
+	dropErr := errors.New("on dropped tables failed under alone")
+
+	runCase := func(t *testing.T, name string, mode string) {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := openCatsyncMachine(t, vfs.NewMem(), "shard")
+				seedTableDescriptor(t, m, 10)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				var (
+					attempts int
+					aloneObj *scriptedAlone
+				)
+				fl := &scriptedLeader{commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+					return commitrequest.Answer{Kind: commitrequest.Aborted, LSN: 1}, nil
+				}}
+				s := New(Config{
+					BaseVersion: 0,
+					Meta: MetaShard{
+						View:               m.Views().View,
+						WaitApplied:        nil,
+						WaitCatalogApplied: nil,
+						CatalogVersion:     nil,
+					},
+					DataShards: []Shard{{
+						ID:             "shard_1",
+						IsGlobal:       false,
+						CatalogVersion: func() logentry.LSN { return 1 },
+						CommittedLSN:   func() logentry.LSN { return 1 },
+						Leading: func() (shardcommit.Leader, error) {
+							if mode == "leading" && aloneObj != nil {
+								return nil, leadingErr
+							}
+							return fl, nil
+						},
+						Alone: func(context.Context) (queryprocessor.Alone, error) {
+							aloneObj = &scriptedAlone{
+								lsn: 1,
+								commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+									return commitrequest.Answer{}, errors.New("unexpected commit under alone")
+								},
+							}
+							return aloneObj, nil
+						},
+						View:               m.Views().View,
+						WaitCatalogApplied: func(context.Context) error { return nil },
+						WaitAppliedLSN: func(ctx context.Context, _ logentry.LSN) error {
+							if mode == "cancel" && aloneObj != nil {
+								cancel()
+								return ctx.Err()
+							}
+							return nil
+						},
+					}},
+					WakeTransitions: func() {},
+					WakeRetirement:  func() {},
+					WakeOutboxRetry: func() {},
+					ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+					OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
+						attempts++
+						if mode == "dropped" && aloneObj != nil {
+							return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, dropErr
+						}
+						return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, nil
+					},
+				})
+				err := s.ApplyDelta(ctx, "shard_1", 5, []logentry.Mutation{
+					logentry.TableDelete{Key: catalog.DescriptorKey(10)},
+				})
+				if aloneObj == nil {
+					t.Fatalf("Alone was never acquired (attempts=%d err=%v)", attempts, err)
+				}
+				switch mode {
+				case "leading":
+					if !errors.Is(err, leadingErr) {
+						t.Fatalf("err = %v, want %v", err, leadingErr)
+					}
+				case "dropped":
+					if !errors.Is(err, dropErr) {
+						t.Fatalf("err = %v, want %v", err, dropErr)
+					}
+				case "cancel":
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("err = %v, want context.Canceled", err)
+					}
+				}
+				if aloneObj.ended != 1 {
+					t.Fatalf("Alone.End called %d times, want 1", aloneObj.ended)
+				}
+			})
+		})
+	}
+	runCase(t, "leading_error", "leading")
+	runCase(t, "on_dropped_tables_error", "dropped")
+	runCase(t, "context_canceled", "cancel")
+}
+
+func TestAlreadySyncedReturnsViewCloseErr(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		removeErr := errors.New("injected remove failure")
+		fsys := &failRemoveFS{FS: vfs.NewMem(), err: removeErr}
+		m := openCatsyncMachine(t, fsys, "shard")
+		ev, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("x"))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range []logentry.Entry{
+			{LSN: 1, Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{ev}}}},
+			{LSN: 2, CatalogVersion: 5, Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Drop: true}}},
+		} {
+			raw, err := logentry.EncodeEntry(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(e.LSN, raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pinned, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		fsys.fail.Store(true)
+		fl := &fakeLeader{answers: []commitrequest.Answer{
+			{Kind: commitrequest.Aborted, LSN: 2},
+		}}
+		dpKey := streamkey.StreamDiffPendingKey(10)
+		s := New(Config{
+			BaseVersion: 0,
+			Meta: MetaShard{
+				View:               nil,
+				WaitApplied:        nil,
+				WaitCatalogApplied: nil,
+				CatalogVersion:     nil,
+			},
+			DataShards: []Shard{{
+				ID:                 "shard_1",
+				IsGlobal:           false,
+				CatalogVersion:     func() logentry.LSN { return 0 },
+				CommittedLSN:       func() logentry.LSN { return 2 },
+				Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+				Alone:              nil,
+				View:               func() (*statemachine.View, error) { return pinned, nil },
+				WaitCatalogApplied: nil,
+				WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+			}},
+			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
+			WakeOutboxRetry: func() {},
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: nil,
+		})
+		post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
+			logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+		})
+		if post != nil {
+			post(t.Context())
+		}
+		if !errors.Is(err, removeErr) {
+			t.Fatalf("applyDiff err = %v, want %v from View.Close", err, removeErr)
+		}
+		if errors.Is(err, errAlreadySynced) {
+			t.Fatalf("applyDiff err = %v unexpectedly wrapped errAlreadySynced", err)
 		}
 	})
 }

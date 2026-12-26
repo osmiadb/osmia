@@ -615,6 +615,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 		dropped        []ids.ObjectID
 		dropCommitted  func(context.Context)
 		postCommit     func(context.Context)
+		alreadySynced  bool
 		nextMinLSN     = snapshot
 		aborts         int
 		activeAlone    queryprocessor.Alone
@@ -644,7 +645,8 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 		}
 		defer func() { retErr = errors.Join(retErr, v.Close()) }()
 		if v.CatalogVersion() >= version {
-			return commitrequest.Request{}, errAlreadySynced
+			alreadySynced = true
+			return commitrequest.Request{}, nil
 		}
 		for _, idx := range diffIdx {
 			put, ok := baseMutations[idx].(logentry.TablePut)
@@ -720,7 +722,15 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 				activeAlone = alone
 				minLSN = alone.LSN()
 			}
-			return buildAt(ctx, minLSN)
+			built, berr := buildAt(ctx, minLSN)
+			if berr != nil {
+				alreadySynced = false
+				return commitrequest.Request{}, berr
+			}
+			if alreadySynced {
+				return commitrequest.Request{}, errAlreadySynced
+			}
+			return built, nil
 		},
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
 			if werr := sh.WaitAppliedLSN(ctx, ans.LSN); werr != nil {
@@ -759,10 +769,10 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			return shardcommit.Again, nil
 		},
 	})
-	if errors.Is(err, errAlreadySynced) {
-		return nil, nil
-	}
 	if err != nil {
+		if alreadySynced && errors.Is(err, errAlreadySynced) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return postCommit, nil

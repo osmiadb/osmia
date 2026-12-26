@@ -352,6 +352,36 @@ func setTableDMLReservation(t *testing.T, p *Processor, tableID ids.ObjectID, re
 	commitDirectKV(t, p, logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: enc})
 }
 
+func TestReconcileResetMapsToLeaderUnavailable(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE TABLE reset_lease_t (id INT64, PRIMARY KEY (id))"))
+	tenantProc := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	shardID := e.router.dataShards[0].ID()
+	router := &twoJobRouter{
+		ShardRouter: e.router,
+		meta:        procShard{Shard: e.router.meta, proc: e.query},
+		global:      procShard{Shard: e.router.global, proc: e.query},
+		data:        []Shard{procShard{Shard: e.router.dataShards[0], proc: tenantProc}},
+	}
+	innerOpen := openLeaseView(tenantProc)
+	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, func(ctx context.Context) (joblease.View, error) {
+		ResetTableJobLeases(tenantProc)
+		return innerOpen(ctx)
+	})
+	e.query.router = router
+	defer func() { e.query.router = e.router }()
+
+	tblID := tableIDOf(t, e.query, "reset_lease_t")
+	coord := NewJobCoordinator(e.query)
+	if _, err := coord.AcquireTableJobLease(t.Context(), tblID, shardID); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := coord.reconcileLeaseShards(t.Context(), tblID, []ids.ShardID{shardID}, nil, map[leaseTableShard]bool{})
+	wantReason(t, "reconcileLeaseShards during tracker reset", err, reasons.LeaderUnavailable)
+	_, _, err = e.query.ExecuteCatalogTx(t.Context(), []Step{step("DROP TABLE reset_lease_t")}, nil, nil)
+	wantReason(t, "DROP TABLE during tracker reset", err, reasons.LeaderUnavailable)
+}
+
 func TestCheckCrossTenantDMLSlotRecordsSpanAndConflictsWithAcquire(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	metaProc := newEnv(t, true).start(t, clk)

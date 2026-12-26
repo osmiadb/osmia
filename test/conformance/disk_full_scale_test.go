@@ -1278,33 +1278,58 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 	}
 
 	// Confirm pre-flush presence in wal/, then flush hour-0 q_gap events into
-	// L0 run 1 on sender "snd"'s shard (s1 stop), add a tiny L0 run 2 on the
-	// same shard (s2 stop), and merge both into the base level at hour 0
-	// (L0 = 0 on "snd"). That keeps q_gap's .data and .value files physically
-	// on disk alongside flushed retired_dedup in L0 run 1 after delivery
-	// instead of dropping q_gap via an immediate L0 merge.
+	// L0 run 1 on sender "snd"'s shard (s1 stop) and add live kv_pad rows on
+	// the same shard over three more runs. Each pair of runs merges into the
+	// base level at hour 0, so the last server starts at L0 = 0. That keeps
+	// q_gap's .data and .value files physically on disk alongside flushed
+	// retired_dedup in L0 run 1 after delivery: the dead bytes that L0 run 1
+	// hides stay below half of the bytes that its merge reads, because the
+	// live kv_pad rows are part of that read, so no early merge runs before
+	// DISK_FULL cap mode is engaged.
 	if got := scanStorageRoots(t, dir, true, slices.Concat(dataMarkers, valueMarkers), ".wal").foundMarkerCount(rootWAL); got == 0 {
 		t.Fatal("pre-flush outbox canaries missing from wal/")
 	}
 	s1.stopped(t)
 
-	s2 := startScaleServer(t, dir, false, scaleCapNone{})
-	s2.cl.batchIn(t, "snd", sqlStep("INSERT INTO kv_pad (id, body) VALUES ('pad', 'pad')"))
-	s2.stopped(t)
+	// The level0_merge of "snd"'s two L0 runs can finish during stopped(t),
+	// between n.checkpointer.Checkpoint() and sh.machine.Close(), or right
+	// after the next server opens.
+	awaitMerged := func(s *scaleServer) {
+		t.Helper()
+		if !procrunner.Until(processLimit, func() bool {
+			return gauge(t, s.s, "osmia_storage_level0_runs") < 2 && gauge(t, s.s, "osmia_storage_merge_pending_bytes") == 0
+		}) {
+			t.Fatalf("timed out waiting for the base-level merge at hour 0 (l0=%v mergePending=%v)",
+				gauge(t, s.s, "osmia_storage_level0_runs"),
+				gauge(t, s.s, "osmia_storage_merge_pending_bytes"),
+			)
+		}
+	}
+
+	// Each row is inline in .data, below the large value threshold, and each
+	// run of rows fits in one memtable.
+	const (
+		padRuns     = 3
+		padRows     = 900
+		padBatch    = 30
+		padBodySize = 15 << 10
+	)
+	for run := range padRuns {
+		sp := startScaleServer(t, dir, false, scaleCapNone{})
+		awaitMerged(sp)
+		for start := 0; start < padRows; start += padBatch {
+			var steps []*osmiav1.SqlStep
+			for i := start; i < start+padBatch; i++ {
+				steps = append(steps, sqlStep("INSERT INTO kv_pad (id, body) VALUES ($p1, $p2)",
+					stringValue(fmt.Sprintf("pad-%d-%03d", run, i)), stringValue(randomLetters(rnd, padBodySize))))
+			}
+			sp.cl.batchIn(t, "snd", steps...)
+		}
+		sp.stopped(t)
+	}
 
 	s := startScaleServer(t, dir, false, scaleCapNone{})
-	// The level0_merge of "snd"'s two L0 runs can finish during s2.stopped(t),
-	// between n.checkpointer.Checkpoint() and sh.machine.Close(), or right
-	// after s3 opens. Either leaves "snd" at L0 = 0 with q_gap in the base
-	// level.
-	if !procrunner.Until(processLimit, func() bool {
-		return gauge(t, s.s, "osmia_storage_level0_runs") < 2 && gauge(t, s.s, "osmia_storage_merge_pending_bytes") == 0
-	}) {
-		t.Fatalf("timed out waiting for q_gap base-level merge at hour 0 (l0=%v mergePending=%v)",
-			gauge(t, s.s, "osmia_storage_level0_runs"),
-			gauge(t, s.s, "osmia_storage_merge_pending_bytes"),
-		)
-	}
+	awaitMerged(s)
 	if got := scanStorageRoots(t, dir, true, dataMarkers, ".data").foundMarkerCount(rootKV); got == 0 {
 		t.Fatal("q_gap inline outbox_payload canaries missing from .data before delivery")
 	}
@@ -1312,6 +1337,9 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 		t.Fatal("q_gap large outbox_payload canaries missing from .value before delivery")
 	}
 
+	// A row below every kv_pad key widens the key range of L0 run 1 over the
+	// base-level files of kv_pad.
+	s.cl.batchIn(t, "snd", sqlStep("INSERT INTO kv_pad (id, body) VALUES ('0', '0')"))
 	controlled(t, s.cl, "RESUME OUTBOX", true)
 	eventually(t, "all 600 initial events delivered and retired", func() bool {
 		return len(outboxRows(t, s.cl)) == 0

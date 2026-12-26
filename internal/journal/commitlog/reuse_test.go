@@ -188,3 +188,28 @@ func TestAFailedCloseOfARemovedSegmentBreaksTheCommitLog(t *testing.T) {
 		t.Fatalf("Close = %v, want the error that broke the CommitLog", err)
 	}
 }
+
+// TestAFailedRemovalAtACutBreaksTheCommitLog checkpoints an entry while its
+// segment is the active one, so that the cut is what removes the segment, and
+// fails the removal. The cut fails with the error of the removal, and breaks
+// the CommitLog.
+func TestAFailedRemovalAtACutBreaksTheCommitLog(t *testing.T) {
+	f := &faults{}
+	c := mustOpen(t, hookFS(vfs.NewMem(), f.hook), Options{SegmentSize: 1 << 20})
+	s := mustShard(t, c, "s")
+	appendCommitted(t, s, payload("s", 1))
+	if err := s.Checkpointed(1); err != nil {
+		t.Fatal(err)
+	}
+	f.arm(opRemove, isSegment)
+	if err := c.Cut(); !errors.Is(err, errInjected) {
+		t.Fatalf("Cut = %v, want the error of the removal", err)
+	}
+	f.arm("", nil)
+	if _, err := s.Append(t.Context(), payload("s", 2)); !errors.Is(err, errInjected) {
+		t.Fatalf("Append after the failed removal = %v, want the error that broke the CommitLog", err)
+	}
+	if err := c.Close(); !errors.Is(err, errInjected) {
+		t.Fatalf("Close = %v, want the error that broke the CommitLog", err)
+	}
+}

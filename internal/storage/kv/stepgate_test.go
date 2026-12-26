@@ -42,7 +42,7 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 		aAfterEntered, aAfterRelease := make(chan struct{}), make(chan struct{})
 		aAfterOnce := sync.OnceFunc(func() { close(aAfterRelease) })
 
-		var holdA bool
+		var holdA, aAfterSeen bool
 		open := func(dir string, before func() error, after func(uint64)) *kv.EngineStore {
 			s, err := kv.OpenWith(vfs.NewMem(), dir, kv.Options{
 				Clock: v, Timeline: tl, Group: keyspace.Group, Pool: pool, Executor: ex,
@@ -67,7 +67,8 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 			return nil
 		}, func(uint64) {
 			mu.Lock()
-			first := len(order) == 0
+			first := !aAfterSeen
+			aAfterSeen = true
 			mu.Unlock()
 			if first {
 				close(aAfterEntered)

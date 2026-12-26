@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -47,12 +46,15 @@ func TestExecuteDMLChunkReadWriteAndMemoryCaps(t *testing.T) {
 		t.Fatalf("MaxWriteBytes chunk = %+v, want 1 row with ReachedEnd=false", resWrite)
 	}
 
-	// Statement working memory >= MemoryMax/2 splits before reaching MemoryMax.
+	// Existing statement working memory (such as a 40 MiB materialized subquery)
+	// must not shrink a chunk of small changed rows.
+	_, smallTx := orderTable(t, 50, 64)
+	smallPlan := planSQL(t, smallTx, "UPDATE t SET pad = $b", nil, false)
 	memAcct := newMemAcct(t, nil)
-	if err := memAcct.Hold(account.MemoryMax / 2); err != nil {
+	if err := memAcct.Hold(40 << 20); err != nil {
 		t.Fatal(err)
 	}
-	resMem, err := ExecuteDMLChunk(tx, memAcct, pl, bind.Values(types.StringValue(strings.Repeat("z", 1024))), &pageTestLeader{}, DMLChunkOptions{
+	resMem, err := ExecuteDMLChunk(smallTx, memAcct, smallPlan, bind.Values(types.StringValue("ok")), &pageTestLeader{}, DMLChunkOptions{
 		AfterPK:       opt.None[[]byte](),
 		MaxRows:       100,
 		MaxReadBytes:  64 << 20,
@@ -60,9 +62,27 @@ func TestExecuteDMLChunkReadWriteAndMemoryCaps(t *testing.T) {
 		FrozenNow:     frozen,
 	})
 	if err != nil {
-		t.Fatalf("ExecuteDMLChunk(MemoryMax/2): %v", err)
+		t.Fatalf("ExecuteDMLChunk(pre-held 40 MiB): %v", err)
 	}
-	if resMem.ReachedEnd || resMem.ProcessedRows != 1 || !resMem.LastPK.IsSome() {
-		t.Fatalf("MemoryMax/2 chunk = %+v, want 1 row with ReachedEnd=false", resMem)
+	if !resMem.ReachedEnd || resMem.ProcessedRows != 50 {
+		t.Fatalf("pre-held 40 MiB chunk = %+v, want all 50 rows in 1 chunk", resMem)
+	}
+
+	// Wide changed rows still split once held changed-row bytes reach MemoryMax/2,
+	// well before hitting MemoryMax (40 * 1 MiB < 64 MiB).
+	_, wideTx := orderTable(t, 40, 64)
+	widePlan := planSQL(t, wideTx, "UPDATE t SET pad = $b", nil, false)
+	resWide, err := ExecuteDMLChunk(wideTx, newMemAcct(t, nil), widePlan, bind.Values(types.StringValue(strings.Repeat("w", 1<<20))), &pageTestLeader{}, DMLChunkOptions{
+		AfterPK:       opt.None[[]byte](),
+		MaxRows:       100,
+		MaxReadBytes:  1 << 30,
+		MaxWriteBytes: 1 << 30,
+		FrozenNow:     frozen,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteDMLChunk(wide changed rows): %v", err)
+	}
+	if resWide.ReachedEnd || resWide.ProcessedRows == 0 || resWide.ProcessedRows >= 40 || !resWide.LastPK.IsSome() {
+		t.Fatalf("wide changed rows chunk = %+v, want split before MemoryMax (0 < rows < 40, ReachedEnd=false)", resWide)
 	}
 }

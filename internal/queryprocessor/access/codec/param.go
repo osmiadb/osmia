@@ -53,7 +53,8 @@ func DecodeParamValue(data []byte) (isNull bool, v types.Value, err error) {
 		}
 		return true, types.Value{}, nil
 	}
-	val, rest, err := readParamValue(data, 0)
+	budget := len(data)
+	val, rest, err := readParamValue(data, 0, &budget)
 	if err != nil {
 		return false, types.Value{}, err
 	}
@@ -158,7 +159,7 @@ func appendParamValue(dst []byte, v types.Value, depth int) ([]byte, error) {
 	return nil, fmt.Errorf("encode DML job parameter: unsupported value kind %s", v.Kind())
 }
 
-func readParamValue(b []byte, depth int) (types.Value, []byte, error) {
+func readParamValue(b []byte, depth int, budget *int) (types.Value, []byte, error) {
 	if depth > types.MaxDepth {
 		return types.Value{}, nil, fmt.Errorf("decode DML job parameter: nesting depth exceeds limit %d", types.MaxDepth)
 	}
@@ -257,41 +258,41 @@ func readParamValue(b []byte, depth int) (types.Value, []byte, error) {
 		}
 		return types.JSONValue(doc), after, nil
 	case paramTagArray:
-		n, after, err := readParamCount(rest, "ARRAY", 1)
+		n, after, err := readParamCount(rest, "ARRAY", 1, budget)
 		if err != nil {
 			return types.Value{}, nil, err
 		}
 		elems := make([]types.Value, n)
 		for i := range n {
-			if elems[i], after, err = readParamValue(after, depth+1); err != nil {
+			if elems[i], after, err = readParamValue(after, depth+1, budget); err != nil {
 				return types.Value{}, nil, err
 			}
 		}
 		return types.ArrayValue(elems), after, nil
 	case paramTagStruct:
-		n, after, err := readParamCount(rest, "STRUCT", 1)
+		n, after, err := readParamCount(rest, "STRUCT", 1, budget)
 		if err != nil {
 			return types.Value{}, nil, err
 		}
 		fields := make([]types.Value, n)
 		for i := range n {
-			if fields[i], after, err = readParamValue(after, depth+1); err != nil {
+			if fields[i], after, err = readParamValue(after, depth+1, budget); err != nil {
 				return types.Value{}, nil, err
 			}
 		}
 		return types.StructValue(fields), after, nil
 	case paramTagMap:
-		n, after, err := readParamCount(rest, "MAP", 2)
+		n, after, err := readParamCount(rest, "MAP", 2, budget)
 		if err != nil {
 			return types.Value{}, nil, err
 		}
 		keys := make([]types.Value, n)
 		vals := make([]types.Value, n)
 		for i := range n {
-			if keys[i], after, err = readParamValue(after, depth+1); err != nil {
+			if keys[i], after, err = readParamValue(after, depth+1, budget); err != nil {
 				return types.Value{}, nil, err
 			}
-			if vals[i], after, err = readParamValue(after, depth+1); err != nil {
+			if vals[i], after, err = readParamValue(after, depth+1, budget); err != nil {
 				return types.Value{}, nil, err
 			}
 		}
@@ -317,7 +318,7 @@ func readParamBytes(b []byte, what string) ([]byte, []byte, error) {
 	return rest[:n], rest[n:], nil
 }
 
-func readParamCount(b []byte, what string, minElemBytes uint64) (int, []byte, error) {
+func readParamCount(b []byte, what string, minElemBytes uint64, budget *int) (int, []byte, error) {
 	n, sz := binary.Uvarint(b)
 	if sz <= 0 {
 		return 0, nil, fmt.Errorf("decode DML job parameter: invalid %s length", what)
@@ -326,5 +327,10 @@ func readParamCount(b []byte, what string, minElemBytes uint64) (int, []byte, er
 	if n > uint64(len(rest))/minElemBytes {
 		return 0, nil, fmt.Errorf("decode DML job parameter: %s count %d exceeds capacity of remaining %d bytes", what, n, len(rest))
 	}
+	cost := int(n * minElemBytes)
+	if cost > *budget {
+		return 0, nil, fmt.Errorf("decode DML job parameter: %s count %d exceeds remaining decode budget %d", what, n, *budget)
+	}
+	*budget -= cost
 	return int(n), rest, nil
 }

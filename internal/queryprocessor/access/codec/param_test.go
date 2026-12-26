@@ -109,12 +109,46 @@ func TestParamValueRoundTripAllKindsAndErrors(t *testing.T) {
 	}
 }
 
+func TestDecodeParamValueNestedContainersRespectSharedBudget(t *testing.T) {
+	const size = 1 << 20
+	nestedArr := make([]byte, 0, size)
+	for len(nestedArr) < 15*4 {
+		nestedArr = append(nestedArr, paramTagArray)
+		nestedArr = binary.AppendUvarint(nestedArr, uint64(size-len(nestedArr)-3))
+	}
+	tail := make([]byte, size-len(nestedArr))
+	for i := range tail {
+		tail[i] = 0xff
+	}
+	nestedArr = append(nestedArr, tail...)
+	var decodeErr error
+	fuzzcheck.AllocPerByte(t, len(nestedArr), 128, func() {
+		_, _, decodeErr = DecodeParamValue(nestedArr)
+	})
+	if decodeErr == nil || !bytes.Contains([]byte(decodeErr.Error()), []byte("budget")) {
+		t.Fatalf("DecodeParamValue(nested 1 MiB ARRAY) err = %v, want budget error", decodeErr)
+	}
+
+	nestedStruct := append(binary.AppendUvarint([]byte{paramTagArray}, 6),
+		append(binary.AppendUvarint([]byte{paramTagStruct}, 6), bytes.Repeat([]byte{paramTagNull}, 6)...)...)
+	if _, _, err := DecodeParamValue(nestedStruct); err == nil || !bytes.Contains([]byte(err.Error()), []byte("budget")) {
+		t.Errorf("DecodeParamValue(nested ARRAY/STRUCT) err = %v, want budget error", err)
+	}
+
+	nestedMap := append(binary.AppendUvarint([]byte{paramTagMap}, 4),
+		append(binary.AppendUvarint([]byte{paramTagMap}, 4), bytes.Repeat([]byte{paramTagNull}, 8)...)...)
+	if _, _, err := DecodeParamValue(nestedMap); err == nil || !bytes.Contains([]byte(err.Error()), []byte("budget")) {
+		t.Errorf("DecodeParamValue(nested MAP/MAP) err = %v, want budget error", err)
+	}
+}
+
 func FuzzDecodeParamValue(f *testing.F) {
 	f.Add([]byte{paramTagNull})
 	f.Add([]byte{paramTagBool, 1})
 	f.Add(append(binary.AppendUvarint([]byte{paramTagMap}, 500), bytes.Repeat([]byte{paramTagNull}, 500)...))
 	f.Add(append(binary.AppendUvarint([]byte{paramTagArray}, 4), paramTagNull, paramTagNull, paramTagNull, paramTagNull))
 	f.Add(append(binary.AppendUvarint([]byte{paramTagString}, 3), 'a', 'b', 'c'))
+	f.Add([]byte("\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r0000000000000"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		fuzzcheck.AllocPerByte(t, max(len(data), 16), 128, func() {
 			_, _, _ = DecodeParamValue(data)

@@ -97,7 +97,7 @@ func (d *tableDML) scanChunkRows(
 	env *bind.Env,
 	opts DMLChunkOptions,
 	writeFactor int64,
-	onMatch func(old codec.Row, size int) (estWrite int64, err error),
+	onMatch func(old codec.Row, size int) (estWrite int64, heldBytes int64, err error),
 ) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
 	startKey, endKey, err := d.chunkSpan(t, opts.AfterPK)
 	if err != nil {
@@ -111,11 +111,12 @@ func (d *tableDML) scanChunkRows(
 		scannedRows         int
 		readBytes           int64
 		writeBytes          int64
+		heldBytes           int64
 		lastPKBytes         []byte
 		whereExpr, hasWhere = where.Get()
 	)
 	limitHit := func() bool {
-		return writeBytes >= opts.MaxWriteBytes || d.acct.Memory() >= account.MemoryMax/2
+		return writeBytes >= opts.MaxWriteBytes || heldBytes >= account.MemoryMax/2
 	}
 	type candidateRow struct {
 		key  []byte
@@ -192,11 +193,12 @@ func (d *tableDML) scanChunkRows(
 					continue
 				}
 			}
-			est, merr := onMatch(old, int(cand.size))
+			est, held, merr := onMatch(old, int(cand.size))
 			if merr != nil {
 				return opt.None[[]byte](), false, merr
 			}
 			writeBytes += est * writeFactor
+			heldBytes += held
 		}
 		if hitWriteLimit {
 			break
@@ -229,35 +231,36 @@ func (d *tableDML) updateChunk(lookupRange func(lower, upper []byte, fn func(key
 		pending pendingRaises
 		changed uint64
 	)
-	lastPK, reachedEnd, err := d.scanChunkRows(lookupRange, t, p.Where, env, opts, writeFactor, func(old codec.Row, size int) (int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(lookupRange, t, p.Where, env, opts, writeFactor, func(old codec.Row, size int) (int64, int64, error) {
 		row := slices.Clone(old.Values)
 		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		filledWO, err := fillWriteOnlyDefaults(row, t.Def, old, p.WriteOnlyDefaults, env)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		omit := writeOnlyOmitted(t.Def, old)
 		next, err := encodeRowOmit(t, row, p.Generated, omit, env)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
 		if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
-			return 0, nil
+			return 0, 0, nil
 		}
 		var rowRaises pendingRaises
 		if publicChanged {
 			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 		}
-		if err := d.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
-			return 0, err
+		held := account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)
+		if err := d.acct.Hold(held); err != nil {
+			return 0, 0, err
 		}
 		pending.merge(rowRaises)
 		oldCopy := old
@@ -266,7 +269,7 @@ func (d *tableDML) updateChunk(lookupRange func(lower, upper []byte, fn func(key
 		if publicChanged {
 			changed++
 		}
-		return int64(size + len(nextCopy.Key()) + len(nextCopy.Value())), nil
+		return int64(size + len(nextCopy.Key()) + len(nextCopy.Value())), int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err
@@ -292,13 +295,14 @@ func (d *tableDML) deleteChunk(lookupRange func(lower, upper []byte, fn func(key
 	t := d.tables.table(p.Scan.Table.TableRef)
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
 	var removed []rowwrite.Change
-	lastPK, reachedEnd, err := d.scanChunkRows(lookupRange, t, p.Where, env, opts, writeFactor, func(old codec.Row, size int) (int64, error) {
-		if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
-			return 0, err
+	lastPK, reachedEnd, err := d.scanChunkRows(lookupRange, t, p.Where, env, opts, writeFactor, func(old codec.Row, size int) (int64, int64, error) {
+		held := account.RowMemorySize(size, old.Values)
+		if err := d.acct.Hold(held); err != nil {
+			return 0, 0, err
 		}
 		oldCopy := old
 		removed = append(removed, rowwrite.Change{Old: &oldCopy, N: len(removed)})
-		return int64(size), nil
+		return int64(size), int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err

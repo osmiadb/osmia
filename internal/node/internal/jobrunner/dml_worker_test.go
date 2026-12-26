@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -380,6 +381,37 @@ func TestDMLWorkerRetriesWhileShardLeadsAndWakesOnMetaLeadership(t *testing.T) {
 		}
 		if calls != 1 {
 			t.Fatalf("ExecuteDMLChunk calls after Meta wake = %d, want 1", calls)
+		}
+	})
+}
+
+func TestShardStepRetriesPausedLookupWhenLeaderUnavailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		const sh = ids.ShardID("shard_1")
+		cfg.IsBackgroundPaused = func(context.Context) (bool, error) {
+			return false, dberr.New(reasons.LeaderUnavailable, "meta leader unavailable")
+		}
+		r.cfg.Store(&cfg)
+		w := r.byID[sh]
+
+		next, err := r.shardStep(t.Context(), w)
+		if err != nil || next.After != retryInterval {
+			t.Fatalf("shardStep(LeaderUnavailable while ShardLeading=true) = (%+v, %v), want After=%v", next, err, retryInterval)
+		}
+
+		cfg.IsBackgroundPaused = func(context.Context) (bool, error) {
+			f.mu.Lock()
+			f.shardLeading[sh] = false
+			f.mu.Unlock()
+			return false, dberr.New(reasons.LeaderUnavailable, "shard leader lost")
+		}
+		r.cfg.Store(&cfg)
+		nextLost, err := r.shardStep(t.Context(), w)
+		if err != nil || nextLost != (background.Next{}) {
+			t.Fatalf("shardStep(LeaderUnavailable after losing ShardLeading) = (%+v, %v), want zero Next", nextLost, err)
 		}
 	})
 }

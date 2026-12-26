@@ -648,6 +648,14 @@ func controlJobOnce(
 					if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlSpec.TargetTableID); lerr != nil {
 						return ControlJobResult{}, true, lerr
 					}
+					if owner.leases != nil {
+						// Reconcile after ReleaseJob so a retry still verifies Meta released
+						// 0x29 when an earlier failed attempt already removed the local slot
+						// or a leader transition emptied the tracker.
+						if _, rerr := owner.leases.Reconcile(context.WithoutCancel(ctx)); rerr != nil {
+							return ControlJobResult{}, true, mapLeaseErr(rerr)
+						}
+					}
 				}
 			}
 			return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: false}, true, nil

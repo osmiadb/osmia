@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -123,7 +125,7 @@ func TestCheckDirValidMinimalAndCompanions(t *testing.T) {
 	writeFile(t, dir, "companions/queries.toml", "schema_version = 1\n")
 	writeFile(t, dir, "companions/query_ir.json", `{"schema_version": 1}`+"\n")
 
-	problems, err := checkDir(dir)
+	problems, _, _, err := checkDirStructure(dir)
 	if err != nil {
 		t.Fatalf("checkDir: %v", err)
 	}
@@ -143,7 +145,7 @@ func TestCheckDirRejectsUnknownFields(t *testing.T) {
   "extra_unknown_field": true
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -162,7 +164,7 @@ func TestCheckDirRejectsUnknownFields(t *testing.T) {
   "bogus": 123
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -187,7 +189,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
   "scenarios": []
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -200,7 +202,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 		dir := t.TempDir()
 		writeFile(t, dir, "manifest.json", minimalManifest(`[]`, ""))
 		writeFile(t, dir, "suites/unregistered.json", `{}`)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -214,7 +216,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 			`["suites/missing.json"]`,
 			`[{"path": "companions/missing.sql", "kind": "COMPANION_FILE_KIND_SQL_SCHEMA"}]`,
 		))
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -231,7 +233,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 		))
 		writeFile(t, dir, "suites/a.json", `{"schema_version":1,"suite_id":"a","description":"d","scenarios":[]}`)
 		writeFile(t, dir, "suites/b.json", `{"schema_version":1,"suite_id":"b","description":"d","scenarios":[]}`)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -256,7 +258,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 		writeFile(t, dir, "c/empty.sql", "")
 		writeFile(t, dir, "c/unspec.sql", "CREATE TABLE public.t (id INT64, PRIMARY KEY (id));")
 		writeFile(t, dir, "c/wrong.txt", "schema_version = 1")
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -287,7 +289,7 @@ func TestCheckDirRejectsDuplicateIDs(t *testing.T) {
 	writeFile(t, dir, "suites/a.json", suiteBody)
 	writeFile(t, dir, "suites/b.json", suiteBody)
 
-	problems, err := checkDir(dir)
+	problems, _, _, err := checkDirStructure(dir)
 	if err != nil {
 		t.Fatalf("checkDir: %v", err)
 	}
@@ -332,7 +334,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
   ]
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -458,7 +460,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
   ]
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -518,7 +520,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
   ]
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -544,7 +546,7 @@ func TestCheckDirRejectsNonRegularFile(t *testing.T) {
 	if err := os.Symlink(target, linkPath); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	problems, err := checkDir(dir)
+	problems, _, _, err := checkDirStructure(dir)
 	if err != nil {
 		t.Fatalf("checkDir: %v", err)
 	}
@@ -1200,7 +1202,7 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 			if tc.manifest != "" {
 				writeFile(t, dir, "c.sql", "CREATE TABLE public.t (id INT64, PRIMARY KEY (id));")
 			}
-			problems, err := checkDir(dir)
+			problems, _, _, err := checkDirStructure(dir)
 			if err != nil {
 				t.Fatalf("checkDir: %v", err)
 			}
@@ -1683,7 +1685,7 @@ func TestCheckDirSdkExpectationsValidationTable(t *testing.T) {
 			dir := t.TempDir()
 			writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
 			writeFile(t, dir, "suites/s.json", wrapSuite(tc.sdkExp))
-			problems, err := checkDir(dir)
+			problems, _, _, err := checkDirStructure(dir)
 			if err != nil {
 				t.Fatalf("checkDir: %v", err)
 			}
@@ -1759,7 +1761,7 @@ func TestCheckScenarioSdkExpectationsStructInvariants(t *testing.T) {
 				}
 			}]
 		}`)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -1869,7 +1871,7 @@ func TestCheckDirSurrogateHandshakeRule(t *testing.T) {
 			dir := t.TempDir()
 			writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
 			writeFile(t, dir, "suites/s.json", wrapSurrogate(tc.interactions, tc.sdkExp))
-			problems, err := checkDir(dir)
+			problems, _, _, err := checkDirStructure(dir)
 			if err != nil {
 				t.Fatalf("checkDir: %v", err)
 			}
@@ -1882,4 +1884,453 @@ func TestCheckDirSurrogateHandshakeRule(t *testing.T) {
 			assertHasProblem(t, problems, tc.want)
 		})
 	}
+}
+
+func loadRepoLoadedSuites(t *testing.T) []loadedSuite {
+	t.Helper()
+	repoSpec := filepath.Join("..", "..", "spec", "sdk-contract")
+	problems, suites, ok, err := checkDirStructure(repoSpec)
+	if err != nil {
+		t.Fatalf("checkDirStructure(%s): %v", repoSpec, err)
+	}
+	if !ok {
+		t.Fatalf("checkDirStructure(%s) could not decode all suites: %+v", repoSpec, problems)
+	}
+	if len(problems) != 0 {
+		t.Fatalf("checkDirStructure(%s) unexpected problems: %+v", repoSpec, problems)
+	}
+	return suites
+}
+
+func cloneLoadedSuites(suites []loadedSuite) []loadedSuite {
+	out := make([]loadedSuite, len(suites))
+	for i, ls := range suites {
+		out[i] = loadedSuite{
+			file:  ls.file,
+			suite: proto.Clone(ls.suite).(*contractv1.ContractSuite),
+		}
+	}
+	return out
+}
+
+func findScenario(t *testing.T, suites []loadedSuite, id string) (loadedSuite, *contractv1.Scenario) {
+	t.Helper()
+	for _, ls := range suites {
+		for _, sc := range ls.suite.GetScenarios() {
+			if sc.GetId() == id {
+				return ls, sc
+			}
+		}
+	}
+	t.Fatalf("scenario %q not found", id)
+	return loadedSuite{}, nil
+}
+
+func removeScenario(suites []loadedSuite, id string) []loadedSuite {
+	cloned := cloneLoadedSuites(suites)
+	for i := range cloned {
+		scs := cloned[i].suite.GetScenarios()
+		filtered := make([]*contractv1.Scenario, 0, len(scs))
+		for _, sc := range scs {
+			if sc.GetId() != id {
+				filtered = append(filtered, sc)
+			}
+		}
+		cloned[i].suite.Scenarios = filtered
+	}
+	return cloned
+}
+
+func TestCheckCoverageRejectsDroppingAnyRequiredScenarioOrShape(t *testing.T) {
+	t.Parallel()
+	base := loadRepoLoadedSuites(t)
+	if problems := checkCoverage(base); len(problems) != 0 {
+		t.Fatalf("base repo coverage failed: %+v", problems)
+	}
+
+	// Dropping any single scenario that uniquely covers a defs/reasons row,
+	// code_fallback entry, or RPC-kind condition must fail coverage verification
+	// (using retry_matrix alone so scenarios also duplicated in proof_foundation
+	// cannot mask a missing entry in retry_matrix).
+	retryFile, retrySuite := findLoadedSuiteByID(t, base, "retry_matrix")
+	retryOnly := []loadedSuite{{file: retryFile, suite: retrySuite}}
+	if problems := checkCoverage(retryOnly); len(problems) != 0 {
+		t.Fatalf("retry_matrix alone failed checkCoverage: %+v", problems)
+	}
+	for _, sc := range retrySuite.GetScenarios() {
+		if len(sc.GetErrorClaims()) == 0 {
+			continue
+		}
+		// other_code_fallback intentionally has 3 scenarios covering 3 unlisted shapes.
+		if strings.HasPrefix(sc.GetId(), "other_fallback_") {
+			continue
+		}
+		t.Run("drop_"+sc.GetId(), func(t *testing.T) {
+			t.Parallel()
+			mutated := removeScenario(retryOnly, sc.GetId())
+			problems := checkCoverage(mutated)
+			if len(problems) == 0 {
+				t.Fatalf("dropping scenario %q still passed checkCoverage", sc.GetId())
+			}
+		})
+	}
+
+	t.Run("drop_all_other_code_fallback", func(t *testing.T) {
+		t.Parallel()
+		mutated := removeScenario(base, "other_fallback_data_loss_omit_no_retry")
+		mutated = removeScenario(mutated, "other_fallback_data_loss_unknown_reason_no_retry")
+		mutated = removeScenario(mutated, "other_fallback_permission_denied_mismatch_no_retry")
+		assertHasProblem(t, checkCoverage(mutated), "missing error coverage for other_code_fallback")
+	})
+
+	t.Run("drop_all_omit_error_info_fallbacks", func(t *testing.T) {
+		t.Parallel()
+		mutated := cloneLoadedSuites(base)
+		for _, ls := range mutated {
+			for _, sc := range ls.suite.GetScenarios() {
+				if isFallbackScenarioWithShape(sc, shapeOmitErrorInfo) {
+					sc.ErrorClaims = nil
+				}
+			}
+		}
+		assertHasProblem(t, checkCoverage(mutated), "missing fallback coverage for unlisted error shape omit_error_info")
+	})
+
+	t.Run("drop_all_unknown_reason_fallbacks", func(t *testing.T) {
+		t.Parallel()
+		mutated := cloneLoadedSuites(base)
+		for _, ls := range mutated {
+			for _, sc := range ls.suite.GetScenarios() {
+				if isFallbackScenarioWithShape(sc, shapeUnknownReason) {
+					sc.ErrorClaims = nil
+				}
+			}
+		}
+		assertHasProblem(t, checkCoverage(mutated), "missing fallback coverage for unlisted error shape unknown_reason")
+	})
+
+	t.Run("drop_all_mismatched_code_reason_fallbacks", func(t *testing.T) {
+		t.Parallel()
+		mutated := cloneLoadedSuites(base)
+		for _, ls := range mutated {
+			for _, sc := range ls.suite.GetScenarios() {
+				if isFallbackScenarioWithShape(sc, shapeMismatchedPair) {
+					sc.ErrorClaims = nil
+				}
+			}
+		}
+		assertHasProblem(t, checkCoverage(mutated), "missing fallback coverage for unlisted error shape mismatched_code_reason")
+	})
+}
+
+func findLoadedSuiteByID(t *testing.T, suites []loadedSuite, id string) (relPath, *contractv1.ContractSuite) {
+	t.Helper()
+	for _, ls := range suites {
+		if ls.suite.GetSuiteId() == id {
+			return ls.file, ls.suite
+		}
+	}
+	t.Fatalf("suite %q not found", id)
+	return "", nil
+}
+
+func isFallbackScenarioWithShape(sc *contractv1.Scenario, want unlistedShape) bool {
+	if len(sc.GetErrorClaims()) == 0 {
+		return false
+	}
+	isFallback := false
+	for _, cl := range sc.GetErrorClaims() {
+		switch cl.GetTarget().(type) {
+		case *contractv1.ErrorCoverageClaim_CodeFallback, *contractv1.ErrorCoverageClaim_OtherFallback:
+			isFallback = true
+		}
+	}
+	if !isFallback {
+		return false
+	}
+	u := loadReasonsUniverse()
+	for _, a := range extractObservedAttempts(sc) {
+		se, ok := a.surrogateErr.Get()
+		if !ok {
+			continue
+		}
+		if sh, msg := u.classifyUnlisted(se); msg == "" && sh == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCheckCoverageRejectsSelfCertificationMutations(t *testing.T) {
+	t.Parallel()
+	base := loadRepoLoadedSuites(t)
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, suites []loadedSuite)
+		want   string
+	}{
+		{
+			name: "retry_true_with_single_attempt",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_with_key_retry")
+				sc.ServerScript.GetSurrogate().Interactions = sc.ServerScript.GetSurrogate().Interactions[:1]
+				sc.ClientTranscript = sc.ClientTranscript[:1]
+			},
+			want: "expected_retry = true but client_transcript has no subsequent retry attempt",
+		},
+		{
+			name: "with_idempotency_key_transcript_slot_not_reused",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_with_key_retry")
+				sc.ClientTranscript[1].GetUnaryCall().IdempotencyKeySlot = "k2"
+			},
+			want: "does not reuse the same idempotency_key slot or value",
+		},
+		{
+			name: "with_idempotency_key_surrogate_not_equals_slot",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_with_key_retry")
+				sc.ServerScript.GetSurrogate().Interactions[1].GetUnary().GetRequest().IdempotencyKey = &contractv1.KeyExpectation{
+					Rule: &contractv1.KeyExpectation_DiffersFromSlot{DiffersFromSlot: "k1"},
+				}
+			},
+			want: `surrogate retry must check equals_slot "k1"`,
+		},
+		{
+			name: "query_after_first_row_zero_frames",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_query_after_first_row_no_retry")
+				sc.ClientTranscript[0].GetServerStreamCall().ExpectFrames = nil
+			},
+			want: "QUERY_AFTER_FIRST_ROW requires at least one row frame before error in client_transcript",
+		},
+		{
+			name: "query_after_first_row_columns_only_frame",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_query_after_first_row_no_retry")
+				sc.ClientTranscript[0].GetServerStreamCall().ExpectFrames[0].GetQuery().Rows = nil
+			},
+			want: "QUERY_AFTER_FIRST_ROW requires at least one row frame before error in client_transcript",
+		},
+		{
+			name: "query_after_first_row_surrogate_zero_rows",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_query_after_first_row_no_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetServerStream().Frames[0].GetQuery().Rows = nil
+			},
+			want: "QUERY_AFTER_FIRST_ROW requires at least one row frame before error in surrogate script",
+		},
+		{
+			name: "query_after_first_row_missing_expected_rows",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_query_after_first_row_no_retry")
+				sc.SdkExpectations.Outcome.ExpectedRows = nil
+			},
+			want: "expected_rows count = 0, want 1",
+		},
+		{
+			name: "query_before_first_row_emits_frame",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_query_before_first_row_retry")
+				_, afterSc := findScenario(t, suites, "row_tx_conflict_query_after_first_row_no_retry")
+				fr := proto.Clone(afterSc.ClientTranscript[0].GetServerStreamCall().ExpectFrames[0]).(*contractv1.SurrogateResponseMessage)
+				sc.ClientTranscript[0].GetServerStreamCall().ExpectFrames = []*contractv1.SurrogateResponseMessage{fr}
+			},
+			want: "QUERY_BEFORE_FIRST_ROW must emit zero frames before error in client_transcript",
+		},
+		{
+			name: "code_fallback_backed_by_tcp_close_disconnect",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_unavailable_omit_with_key_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().Outcome = &contractv1.SurrogateTerminal{
+					Result: &contractv1.SurrogateTerminal_Disconnect{
+						Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+					},
+				}
+			},
+			want: "TransportDisconnectSpec instead of RpcErrorSpec",
+		},
+		{
+			name: "other_fallback_backed_by_http2_rst_stream_disconnect",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "other_fallback_data_loss_omit_no_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().Outcome = &contractv1.SurrogateTerminal{
+					Result: &contractv1.SurrogateTerminal_Disconnect{
+						Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_HTTP2_RST_STREAM},
+					},
+				}
+			},
+			want: "TransportDisconnectSpec instead of RpcErrorSpec",
+		},
+		{
+			name: "code_fallback_bare_deadline_exceeded_is_listed_row",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_deadline_exceeded_unknown_execute_tx_with_key_retry")
+				spec := sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().GetOutcome().GetRpcError()
+				spec.OmitErrorInfo = true
+				spec.Reason = ""
+				spec.Domain = ""
+				spec.Metadata = nil
+			},
+			want: "matches a listed code-only error row, not a fallback",
+		},
+		{
+			name: "non_retry_error_info_omits_expect_metadata_preserved",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.SdkExpectations.Outcome.ExpectMetadataPreserved = false
+			},
+			want: "requires sdk_expectations.outcome.expect_metadata_preserved = true",
+		},
+		{
+			name: "non_retry_error_info_drops_outcome_metadata",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.SdkExpectations.Outcome.ExpectedError.Metadata = nil
+			},
+			want: "expected_error metadata does not match injected error metadata",
+		},
+		{
+			name: "with_token_callback_same_authorization_header",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unauthenticated_with_callback_retry")
+				sc.ClientTranscript[1].BearerTokenSlot = sc.ClientTranscript[0].BearerTokenSlot
+			},
+			want: "must send a different authorization header",
+		},
+		{
+			name: "watch_reconnect_drops_after_watermark",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_leader_unavailable_watch_reconnect")
+				sc.ClientTranscript[1].GetServerStreamCall().GetRequest().GetWatch().AfterWatermark = ""
+			},
+			want: `must preserve after_watermark "w1"`,
+		},
+		{
+			name: "consume_reconnect_credit_before_subscribed",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_leader_unavailable_consume_reconnect")
+				// Swap sub_2 (index 6) and credit_2 (index 7).
+				sc.ClientTranscript[6], sc.ClientTranscript[7] = sc.ClientTranscript[7], sc.ClientTranscript[6]
+			},
+			want: "must send SubscribeInit, receive SubscribeResult, and then send PullCredit",
+		},
+		{
+			name: "non_retry_missing_expected_error",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.SdkExpectations.Outcome.ExpectedError = nil
+			},
+			want: "requires sdk_expectations.outcome.expected_error",
+		},
+		{
+			name: "non_retry_has_subsequent_attempt",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.ClientTranscript = append(sc.ClientTranscript[:1], proto.Clone(sc.ClientTranscript[0]).(*contractv1.TranscriptEvent))
+				sc.ClientTranscript[1].StepId = "sneaky_retry"
+			},
+			want: "expected_retry = false but client_transcript issued subsequent attempt",
+		},
+		{
+			name: "without_idempotency_key_sets_key",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_commit_result_unknown_without_key_no_retry")
+				sc.ClientTranscript[0].GetUnaryCall().IdempotencyKeySlot = "k_bad"
+			},
+			want: "WITHOUT_IDEMPOTENCY_KEY request must not set idempotency_key",
+		},
+		{
+			name: "unknown_reason_claim_rejected",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.ErrorClaims[0].Target = &contractv1.ErrorCoverageClaim_Reason{Reason: "NO_SUCH_REASON"}
+			},
+			want: `reason "NO_SUCH_REASON" is not defined in defs/reasons.txtpb`,
+		},
+		{
+			name: "other_fallback_with_code_in_code_fallbacks_rejected",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "other_fallback_data_loss_omit_no_retry")
+				sc.ErrorClaims[0].Target = &contractv1.ErrorCoverageClaim_OtherFallback{OtherFallback: 14}
+			},
+			want: "is listed in code_fallbacks; use code_fallback instead",
+		},
+		{
+			name: "code_fallback_on_real_in_memory_rejected",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_unavailable_omit_with_key_retry")
+				sc.ServerScript.Backend = &contractv1.ServerScript_RealInMemory{RealInMemory: &contractv1.RealServerSetup{}}
+			},
+			want: "fallback claims require server_script.surrogate backed by RpcErrorSpec",
+		},
+		{
+			name: "query_after_first_row_surrogate_row_count_mismatch",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_tx_conflict_query_after_first_row_no_retry")
+				q := sc.ServerScript.GetSurrogate().Interactions[0].GetServerStream().Frames[0].GetQuery()
+				q.Rows = append(q.Rows, proto.Clone(q.Rows[0]).(*osmiav1.Row))
+			},
+			want: "surrogate emitted",
+		},
+		{
+			name: "non_retry_surrogate_without_quiescent_or_last_strict",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.ServerScript.GetSurrogate().MatchMode = contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO
+				sc.ClientTranscript = sc.ClientTranscript[:1]
+			},
+			want: "must assert_quiescent for RPC_PROCEDURE_EXECUTE_TX or end a STRICT_ORDER script",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mutated := cloneLoadedSuites(base)
+			tc.mutate(t, mutated)
+			assertHasProblem(t, checkCoverage(mutated), tc.want)
+		})
+	}
+}
+
+func TestCheckDirRejectsDroppedRowOnDisk(t *testing.T) {
+	t.Parallel()
+	srcRoot := filepath.Join("..", "..", "spec", "sdk-contract")
+	dstRoot := t.TempDir()
+	entries, err := os.ReadDir(srcRoot)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", srcRoot, err)
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			subEntries, err := os.ReadDir(filepath.Join(srcRoot, ent.Name()))
+			if err != nil {
+				t.Fatalf("readdir sub %s: %v", ent.Name(), err)
+			}
+			for _, sub := range subEntries {
+				data, err := os.ReadFile(filepath.Join(srcRoot, ent.Name(), sub.Name()))
+				if err != nil {
+					t.Fatalf("read %s: %v", sub.Name(), err)
+				}
+				if sub.Name() == "retry_matrix.json" {
+					// Corrupt the file by replacing scenarios array with empty array.
+					data = []byte(`{"schema_version":1,"suite_id":"retry_matrix","description":"empty","scenarios":[]}`)
+				}
+				writeFile(t, dstRoot, filepath.ToSlash(filepath.Join(ent.Name(), sub.Name())), string(data))
+			}
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(srcRoot, ent.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", ent.Name(), err)
+		}
+		writeFile(t, dstRoot, ent.Name(), string(data))
+	}
+	problems, err := checkDir(dstRoot)
+	if err != nil {
+		t.Fatalf("checkDir: %v", err)
+	}
+	assertHasProblem(t, problems, `missing error coverage for reason "TX_CONFLICT"`)
 }

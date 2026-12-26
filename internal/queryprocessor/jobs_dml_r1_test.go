@@ -1,0 +1,902 @@
+package queryprocessor
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+type recordingLeaseMeta struct {
+	mu          sync.Mutex
+	nextEpoch   ids.LeaseEpoch
+	acquired    []ids.ObjectID
+	released    []ids.ObjectID
+	releaseErr  error
+	syncCalls   int
+	lastProtect []ids.ObjectID
+}
+
+func (m *recordingLeaseMeta) Acquire(_ context.Context, tableID ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextEpoch++
+	m.acquired = append(m.acquired, tableID)
+	return m.nextEpoch, nil
+}
+
+func (m *recordingLeaseMeta) Release(_ context.Context, tableID ids.ObjectID, _ ids.ShardID, _ ids.LeaseEpoch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.releaseErr != nil {
+		return m.releaseErr
+	}
+	m.released = append(m.released, tableID)
+	return nil
+}
+
+func (m *recordingLeaseMeta) ReadBound(context.Context) (ids.LeaseEpoch, error) {
+	return 100, nil
+}
+
+func (m *recordingLeaseMeta) Sync(_ context.Context, _ ids.ShardID, _ ids.LeaseEpoch, _ map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.syncCalls++
+	m.lastProtect = append([]ids.ObjectID(nil), protected...)
+	return nil
+}
+
+func attachRecordingLeaseTracker(l *Processor) *recordingLeaseMeta {
+	meta := &recordingLeaseMeta{}
+	l.leases = joblease.NewTracker(shardmap.GlobalID, true, meta, openLeaseView(l))
+	return meta
+}
+
+func querySingleInt64s(t *testing.T, l *Processor, sql string) []int64 {
+	t.Helper()
+	rows := &queryRows{}
+	if err := l.Query(t.Context(), tenant.Key{}, sql, nil, rows); err != nil {
+		t.Fatalf("query %q: %v", sql, err)
+	}
+	out := make([]int64, len(rows.Rows))
+	for i, r := range rows.Rows {
+		out[i] = r[0].AsInt64()
+	}
+	return out
+}
+
+func TestDMLJobRenameSwapTargetAndSubqueryFailWithoutCorruption(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l,
+		step("CREATE TABLE g (id INT64, v INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE ref (id INT64, flag INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO g (id, v) VALUES (1, 10), (2, 20), (3, 30)"),
+		step("INSERT INTO ref (id, flag) VALUES (1, 1), (2, 1), (3, 1)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Target table rename + recreate swap.
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB DELETE FROM g",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID := parseJobIDTest(t, res.JobID)
+	out1 := listAndRunOneDMLChunk(t, l, 1)
+	if adv, ok := out1.(DMLChunkAdvanced); !ok || adv.Done || adv.ProcessedRows != 1 {
+		t.Fatalf("chunk 1 = %#v, want Advanced{1, false}", out1)
+	}
+	batch(t, l,
+		step("ALTER TABLE g RENAME TO g_old"),
+		step("CREATE TABLE g (id INT64, v INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO g (id, v) VALUES (1, 100), (2, 200), (5, 500)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	out2 := listAndRunOneDMLChunk(t, l, 10)
+	if df, ok := out2.(DMLChunkFailed); !ok || df.Reason != reasons.ObjectNotFound {
+		t.Fatalf("chunk 2 after target rename+swap = %#v, want DMLChunkFailed{OBJECT_NOT_FOUND}", out2)
+	}
+	if got := querySingleInt64s(t, l, "SELECT id FROM g ORDER BY id"); len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 5 {
+		t.Fatalf("new unrelated table g mutated: %v, want [1 2 5]", got)
+	}
+	if got := querySingleInt64s(t, l, "SELECT id FROM g_old ORDER BY id"); len(got) != 2 || got[0] != 2 || got[1] != 3 {
+		t.Fatalf("original table g_old unexpected rows: %v, want [2 3]", got)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jobID.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Subquery table rename + recreate swap.
+	res2, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE g_old SET v = 99 WHERE id IN (SELECT id FROM ref WHERE flag = 1)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2ID := parseJobIDTest(t, res2.JobID)
+	outS1 := listAndRunOneDMLChunk(t, l, 1)
+	if adv, ok := outS1.(DMLChunkAdvanced); !ok || adv.Done || adv.ProcessedRows != 1 {
+		t.Fatalf("subquery chunk 1 = %#v, want Advanced{1, false}", outS1)
+	}
+	batch(t, l,
+		step("ALTER TABLE ref RENAME TO ref_old"),
+		step("CREATE TABLE ref (id INT64, flag INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO ref (id, flag) VALUES (3, 1)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	outS2 := listAndRunOneDMLChunk(t, l, 10)
+	if df, ok := outS2.(DMLChunkFailed); !ok || df.Reason != reasons.ObjectNotFound {
+		t.Fatalf("chunk 2 after subquery rename+swap = %#v, want DMLChunkFailed{OBJECT_NOT_FOUND}", outS2)
+	}
+	if got := querySingleInt64s(t, l, "SELECT v FROM g_old ORDER BY id"); len(got) != 2 || got[0] != 99 || got[1] != 30 {
+		t.Fatalf("g_old mutated using swapped subquery table ref: %v, want [99 30]", got)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+job2ID.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDMLJobMidJobRevokeSelectAndDeletePrivileges(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l,
+		step("CREATE TABLE target (id INT64, v STRING, PRIMARY KEY (id))"),
+		step("CREATE TABLE secret (id INT64, s STRING, PRIMARY KEY (id))"),
+		step("CREATE ROLE r_sub"),
+		step("GRANT SELECT, UPDATE, DELETE, JOB ON TABLE target TO r_sub"),
+		step("GRANT SELECT ON TABLE secret TO r_sub"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO target (id, v) VALUES (1, 'a'), (2, 'b')"),
+		step("INSERT INTO secret (id, s) VALUES (1, 'TOP1'), (2, 'TOP2')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	tok := makeTokenJobCap(t, l, "r_sub", "t_sub", 21, tenant.Key{})
+
+	// 1. REVOKE SELECT on subquery table fails chunk with PERMISSION_DENIED.
+	res1, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE target SET v = (SELECT s FROM secret WHERE secret.id = target.id)",
+		Cap: tok,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1 := parseJobIDTest(t, res1.JobID)
+	batch(t, l, step("REVOKE SELECT ON TABLE secret FROM r_sub"))
+	if out := listAndRunOneDMLChunk(t, l, 10); out != (DMLChunkFailed{Reason: reasons.PermissionDenied}) {
+		t.Fatalf("chunk after REVOKE SELECT on secret = %#v, want DMLChunkFailed{PERMISSION_DENIED}", out)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+j1.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. REVOKE SELECT on target table (read by WHERE) fails chunk with PERMISSION_DENIED.
+	res2, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE target SET v = 'changed' WHERE id = 1",
+		Cap: tok,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2 := parseJobIDTest(t, res2.JobID)
+	batch(t, l, step("REVOKE SELECT ON TABLE target FROM r_sub"))
+	if out := listAndRunOneDMLChunk(t, l, 10); out != (DMLChunkFailed{Reason: reasons.PermissionDenied}) {
+		t.Fatalf("chunk after REVOKE SELECT on target = %#v, want DMLChunkFailed{PERMISSION_DENIED}", out)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+j2.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. DELETE job requires PrivDelete specifically (UPDATE alone does not suffice).
+	batch(t, l, step("GRANT SELECT ON TABLE target TO r_sub"))
+	res3, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB DELETE FROM target WHERE id = 2",
+		Cap: tok,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j3 := parseJobIDTest(t, res3.JobID)
+	batch(t, l, step("REVOKE DELETE ON TABLE target FROM r_sub"))
+	if out := listAndRunOneDMLChunk(t, l, 10); out != (DMLChunkFailed{Reason: reasons.PermissionDenied}) {
+		t.Fatalf("DELETE chunk after REVOKE DELETE (UPDATE still held) = %#v, want DMLChunkFailed{PERMISSION_DENIED}", out)
+	}
+	batch(t, l, step("GRANT DELETE ON TABLE target TO r_sub"), step("REVOKE UPDATE ON TABLE target FROM r_sub"))
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "RESUME JOB '"+j3.String()+"'", nil, tok); err != nil {
+		t.Fatalf("RESUME DELETE job with DELETE but no UPDATE: %v", err)
+	}
+	if adv, ok := listAndRunOneDMLChunk(t, l, 10).(DMLChunkAdvanced); !ok || !adv.Done || adv.ProcessedRows != 1 {
+		t.Fatalf("DELETE chunk with DELETE and no UPDATE did not succeed: %#v", adv)
+	}
+}
+
+func TestSingleShardBoundJWTControlJobLifecycle(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE t (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE ROLE r_jwt"),
+		step("GRANT SELECT, UPDATE, JOB ON TABLE t TO r_jwt"),
+		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_jwt'], tenant_type = 'tk_string', tenant_claim = 'tn')"),
+	)
+	tn, err := tkString(l, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtCap := makeBoundJWTJobCap(t, l, "https://idp.example", "idp", "sub-1", tn)
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		Tenant: tn,
+		SQL:    "START JOB UPDATE t SET v = 1",
+		Cap:    jwtCap,
+	}, nil)
+	if err != nil {
+		t.Fatalf("bound JWT StartJob: %v", err)
+	}
+	jid := res.JobID
+	if got, err := l.ControlJob(t.Context(), tn, fencetoken.Digest{}, "PAUSE JOB '"+jid+"'", nil, jwtCap); err != nil || got.State != "PAUSED" || !got.Changed {
+		t.Fatalf("bound JWT PAUSE JOB on single shard = (%+v, %v), want {PAUSED true}", got, err)
+	}
+	if got, err := l.ControlJob(t.Context(), tn, fencetoken.Digest{}, "RESUME JOB '"+jid+"'", nil, jwtCap); err != nil || got.State != "RUNNING" || !got.Changed {
+		t.Fatalf("bound JWT RESUME JOB on single shard = (%+v, %v), want {RUNNING true}", got, err)
+	}
+	if got, err := l.ControlJob(t.Context(), tn, fencetoken.Digest{}, "KILL JOB '"+jid+"'", nil, jwtCap); err != nil || got.State != "KILLED" || !got.Changed {
+		t.Fatalf("bound JWT KILL JOB on single shard = (%+v, %v), want {KILLED true}", got, err)
+	}
+}
+
+func TestDMLJobWideRowUpdateSplitsAndStatementMemoryTooLarge(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l, step("CREATE TABLE wide (id INT64, body STRING, PRIMARY KEY (id))"))
+	const nRows = 40
+	blob := strings.Repeat("a", (1<<20)-1024)
+	for i := range nRows {
+		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			{SQL: "INSERT INTO wide (id, body) VALUES ($id, $b)", Params: ParamMap{
+				"id": {State: ParamValue, Value: types.Int64Value(int64(i + 1))},
+				"b":  {State: ParamValue, Value: types.StringValue("seed")},
+			}},
+		}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE wide SET body = $b",
+		Cap: internalcap.MintLoopbackJob(),
+	}, ParamMap{"b": {State: ParamValue, Value: types.StringValue(blob)}}); err != nil {
+		t.Fatal(err)
+	}
+	chunks := 0
+	for {
+		out := listAndRunOneDMLChunk(t, l, DMLChunkMaxRows)
+		adv, ok := out.(DMLChunkAdvanced)
+		if !ok {
+			t.Fatalf("wide UPDATE chunk %d = %#v, want DMLChunkAdvanced", chunks+1, out)
+		}
+		chunks++
+		if adv.Done {
+			if adv.ProcessedRows != nRows {
+				t.Fatalf("wide UPDATE ProcessedRows = %d, want %d", adv.ProcessedRows, nRows)
+			}
+			break
+		}
+		if chunks > nRows {
+			t.Fatal("wide UPDATE did not terminate")
+		}
+	}
+	if chunks < 2 {
+		t.Fatalf("wide UPDATE finished in %d chunk(s), want split into >= 2 chunks", chunks)
+	}
+
+	// Verify statement_memory maps to DMLChunkTooLarge for maxRows > 1 and FAILED for maxRows == 1.
+	memErr := dberr.New(reasons.SizeLimitExceeded, "memory exceeded", dberr.Field(reasons.MetadataLimit, "statement_memory"))
+	res2, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE wide SET body = 'x'",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := ActiveDMLTask{TableID: tableIDOf(t, l, "wide"), JobID: parseJobIDTest(t, res2.JobID), Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}
+	coord := NewJobCoordinator(l)
+	if out, err := classifyDMLChunkErr(t.Context(), coord, l, task, memErr, 4); err != nil || out != (DMLChunkTooLarge{}) {
+		t.Fatalf("statement_memory with maxRows=4 = (%#v, %v), want DMLChunkTooLarge", out, err)
+	}
+	if out, err := classifyDMLChunkErr(t.Context(), coord, l, task, memErr, 1); err != nil || out != (DMLChunkFailed{Reason: reasons.SizeLimitExceeded}) {
+		t.Fatalf("statement_memory with maxRows=1 = (%#v, %v), want DMLChunkFailed{SIZE_LIMIT_EXCEEDED}", out, err)
+	}
+}
+
+func TestDMLJobKillBarrierErrorAndReleaseRetry(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	meta := attachRecordingLeaseTracker(l)
+	batch(t, l, step("CREATE TABLE kt (id INT64, v INT64, PRIMARY KEY (id))"))
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE kt SET v = 1",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid := res.JobID
+	tblID := tableIDOf(t, l, "kt")
+
+	// First KILL JOB commits KILLED, then fails at AwaitJobStopBarrier before releasing 0x29.
+	origRouter := l.router
+	br := &barrierRecordingRouter{ShardRouter: origRouter, err: dberr.New(reasons.LeaderUnavailable, "barrier lost")}
+	l.router = br
+	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid+"'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "KILL JOB barrier failure", err, reasons.LeaderUnavailable)
+	l.router = origRouter
+
+	meta.mu.Lock()
+	acqCount, relBefore := len(meta.acquired), len(meta.released)
+	meta.mu.Unlock()
+	if acqCount != 1 || relBefore != 0 {
+		t.Fatalf("after barrier failure: acquired=%d released=%d, want (1, 0)", acqCount, relBefore)
+	}
+
+	// Retry KILL JOB enters KILLED (changed=false) branch and releases the 0x29 lease.
+	meta.mu.Lock()
+	meta.releaseErr = dberr.New(reasons.LeaderUnavailable, "meta release failed")
+	meta.mu.Unlock()
+	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid+"'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "KILL JOB surfaces release error", err, reasons.LeaderUnavailable)
+
+	// Confirm succeeded completion also releases the 0x29 lease cleanly.
+	meta.mu.Lock()
+	meta.releaseErr = nil
+	meta.mu.Unlock()
+	res2, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE kt SET v = 2",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+res2.JobID+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatalf("KILL JOB releasing lease: %v", err)
+	}
+	meta.mu.Lock()
+	relAfterKill := append([]ids.ObjectID(nil), meta.released...)
+	meta.mu.Unlock()
+	if len(relAfterKill) != 1 || relAfterKill[0] != tblID {
+		t.Fatalf("released tables after KILL = %v, want [%d]", relAfterKill, tblID)
+	}
+
+	// SUCCEEDED releases 0x29 as well.
+	res3, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE kt SET v = 3",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res3
+	if adv, ok := listAndRunOneDMLChunk(t, l, 10).(DMLChunkAdvanced); !ok || !adv.Done {
+		t.Fatalf("expected SUCCEEDED chunk, got %#v", adv)
+	}
+	meta.mu.Lock()
+	relCount := len(meta.released)
+	meta.mu.Unlock()
+	if relCount != 2 {
+		t.Fatalf("released count after SUCCEEDED = %d, want 2", relCount)
+	}
+}
+
+func TestDMLJobPostCommitResolveErrAndResolveOutcomes(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	meta := attachRecordingLeaseTracker(l)
+	batch(t, l, step("CREATE TABLE rt (id INT64, v INT64, PRIMARY KEY (id))"))
+	tblID := tableIDOf(t, l, "rt")
+
+	// 1. Committed StartJob must return success even if reg.Resolve returns ErrTrackerReset.
+	origAdj := l.adj
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			ans, err := origAdj.Commit(ctx, req)
+			if err == nil && ans.Kind == commitrequest.Committed {
+				l.leases.Reset()
+			}
+			return ans, err
+		},
+	}
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE rt SET v = 1",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	l.adj = origAdj
+	if err != nil || res.JobID == "" {
+		t.Fatalf("committed StartJob with post-commit Resolve reset = (%+v, %v), want success", res, err)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+res.JobID+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. CommitResultUnknown passes OutcomeUnknownIndeterminate (keeping table protected).
+	l.leases.Reset()
+	meta.mu.Lock()
+	meta.released = nil
+	meta.mu.Unlock()
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 999999}, nil
+		},
+	}
+	_, _, err = l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE rt SET v = 2",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	l.adj = origAdj
+	wantReason(t, "CommitResultUnknown StartJob", err, reasons.CommitResultUnknown)
+	if _, rerr := l.leases.Reconcile(t.Context()); rerr != nil {
+		t.Fatal(rerr)
+	}
+	meta.mu.Lock()
+	relUnknown := len(meta.released)
+	meta.mu.Unlock()
+	if relUnknown != 0 {
+		t.Fatalf("OutcomeUnknownIndeterminate prematurely released lease (%d releases)", relUnknown)
+	}
+
+	// 3. Aborted non-conflict commit passes OutcomeAborted and releases lease immediately.
+	l.leases.Reset()
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "disk full")
+		},
+	}
+	_, _, err = l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE rt SET v = 3",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	l.adj = origAdj
+	wantReason(t, "aborted StartJob", err, reasons.DiskFull)
+	meta.mu.Lock()
+	relAborted := append([]ids.ObjectID(nil), meta.released...)
+	meta.mu.Unlock()
+	if len(relAborted) != 1 || relAborted[0] != tblID {
+		t.Fatalf("OutcomeAborted releases = %v, want [%d]", relAborted, tblID)
+	}
+}
+
+func TestDMLJobPermanentTypeMismatchAndErrorTable(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l,
+		step("CREATE TABLE main (id INT64, v STRING, PRIMARY KEY (id))"),
+		step("CREATE TABLE sub (id INT64, x INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO main (id, v) VALUES (1, 'a'), (2, 'b')"),
+		step("INSERT INTO sub (id, x) VALUES (1, 10), (2, 20)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE main SET v = 'hit' WHERE EXISTS (SELECT 1 FROM sub WHERE sub.id = main.id AND sub.x > 5)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if adv, ok := listAndRunOneDMLChunk(t, l, 1).(DMLChunkAdvanced); !ok || adv.Done {
+		t.Fatalf("chunk 1 = %#v, want non-terminal Advanced", adv)
+	}
+	batch(t, l,
+		step("ALTER TABLE sub DROP COLUMN x"),
+		step("ALTER TABLE sub ADD COLUMN x Nullable(STRING)"),
+	)
+	if out := listAndRunOneDMLChunk(t, l, 10); out != (DMLChunkFailed{Reason: reasons.TypeMismatch}) {
+		t.Fatalf("chunk after referenced column type change = %#v, want DMLChunkFailed{TYPE_MISMATCH}", out)
+	}
+
+	// Verify representative transient vs permanent classifications.
+	for _, r := range []reasons.Error{
+		reasons.TxConflict, reasons.SnapshotExpired, reasons.BufferFull, reasons.TenantQuotaExceeded, reasons.ServerBusy,
+	} {
+		if dmlChunkErrClasses.Get(r) != dmlChunkErrConflict {
+			t.Errorf("reason %s class = %d, want dmlChunkErrConflict", r.Reason(), dmlChunkErrClasses.Get(r))
+		}
+	}
+	for _, r := range []reasons.Error{
+		reasons.SqlSyntax, reasons.TypeMismatch, reasons.TenantMismatch, reasons.InvalidState, reasons.AssertionFailed, reasons.DiskFull, reasons.Internal,
+	} {
+		if dmlChunkErrClasses.Get(r) != dmlChunkErrPermanent {
+			t.Errorf("reason %s class = %d, want dmlChunkErrPermanent", r.Reason(), dmlChunkErrClasses.Get(r))
+		}
+	}
+}
+
+func TestDMLJobDropTypeCrossTenantSystemJobs(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE items (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+	)
+	tn, err := tkString(l, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		Tenant: tn,
+		SQL:    "START JOB UPDATE items SET v = 1",
+		Cap:    internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if adv, ok := listAndRunOneDMLChunk(t, l, 10).(DMLChunkAdvanced); !ok || !adv.Done {
+		t.Fatalf("expected SUCCEEDED chunk, got %#v", adv)
+	}
+	batch(t, l, step("DROP TABLE items"), step("DROP TYPE tk_string"))
+	rows := &queryRows{}
+	if err := l.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT tenant_type, tenant, state FROM system.jobs", nil, rows); err != nil {
+		t.Fatalf("CROSS TENANT SELECT system.jobs after DROP TYPE: %v", err)
+	}
+	if len(rows.Rows) != 1 || rows.Rows[0][0].AsString() != "public.tk_string" || rows.Rows[0][1].AsString() != "t1" || rows.Rows[0][2].AsString() != "SUCCEEDED" {
+		t.Fatalf("system.jobs after DROP TYPE = %v, want [[public.tk_string t1 SUCCEEDED]]", rows.Rows)
+	}
+}
+
+func TestDMLJobCompact600KiBSQLDoesNotReturnInternal(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	batch(t, l, step("CREATE TABLE bigsql (id INT64, v INT64, PRIMARY KEY (id))"))
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO bigsql (id, v) VALUES (1, 0)")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Compact "1+1+..." (~600 KiB) expands well past 1 MiB if canonically reformatted.
+	sql := "START JOB UPDATE bigsql SET v = " + strings.Repeat("1+", 300_000) + "1 WHERE id = 1"
+	if len(sql) < 600_000 || len(sql) >= 1<<20 {
+		t.Fatalf("test SQL length = %d, want [600000, 1048576)", len(sql))
+	}
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: sql,
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatalf("StartJob compact 600 KiB SQL failed: %v", err)
+	}
+}
+
+func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	spy := &spyStatsRecorder{}
+	l.stats = spy
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE ft (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE TABLE sh (id INT64, v STRING, PRIMARY KEY (id)) SHARED"),
+		step("CREATE QUEUE hq (p BYTES)"),
+	)
+	tn, err := tkString(l, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ExecuteTx(t.Context(), tn, []Step{
+		step("INSERT INTO ft (id, v) VALUES (1, 10), (2, 20), (3, 30)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO sh (id, v) VALUES (1, 'aa'), (2, 'bb')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Registration req.FencePrecondition + unbound/bound chunk FencePrecondition + FenceRejected.
+	tokFence := testFenceToken(t, 7)
+	origAdj := l.adj
+	var regFence *commitrequest.FencePrecondition
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			regFence = req.FencePrecondition
+			return origAdj.Commit(ctx, req)
+		},
+	}
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		Tenant: tn,
+		SQL:    "START JOB UPDATE ft SET v = v + 1",
+		Cap:    internalcap.MintLoopbackJob(),
+	}, nil)
+	l.adj = origAdj
+	if err != nil {
+		t.Fatal(err)
+	}
+	if regFence == nil || regFence.Token.Has() {
+		t.Fatalf("registration req.FencePrecondition = %+v, want non-nil unbound", regFence)
+	}
+	jid := parseJobIDTest(t, res.JobID)
+	activeKey, _ := keyspace.ActiveDmlJobKey(keyspaceTenantOf(tn), jid)
+	ftID := tableIDOf(t, l, "ft")
+	rowSpan, err := tablekey.TableRowSpan(ftID, keyspaceTenantOf(tn).Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify chunk records row OCC point reads, FencePrecondition, and tenant_stats.
+	var chunkFence *commitrequest.FencePrecondition
+	var sawRowRead bool
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			chunkFence = req.FencePrecondition
+			for _, r := range req.Reads {
+				if bytes.Compare(r.Lower, rowSpan.Start) >= 0 && bytes.Compare(r.Lower, rowSpan.End) < 0 {
+					sawRowRead = true
+				}
+			}
+			return origAdj.Commit(ctx, req)
+		},
+	}
+	if adv, ok := listAndRunOneDMLChunk(t, l, 1).(DMLChunkAdvanced); !ok || adv.Done || adv.ProcessedRows != 1 {
+		t.Fatalf("chunk 1 = %#v, want Advanced{1, false}", adv)
+	}
+	l.adj = origAdj
+	if chunkFence == nil || chunkFence.Token.Has() {
+		t.Fatalf("unbound chunk FencePrecondition = %+v, want non-nil zero token", chunkFence)
+	}
+	if !sawRowRead {
+		t.Fatal("chunk commit req.Reads omitted point read on visited row")
+	}
+	if len(spy.tenantTxs) == 0 {
+		t.Fatal("chunk commit did not record tenant_stats")
+	}
+
+	// Live system.jobs reports processed_rows=1 while RUNNING.
+	liveRows := &queryRows{}
+	if err := l.Query(t.Context(), tn, "SELECT state, processed_rows FROM system.jobs", nil, liveRows); err != nil {
+		t.Fatal(err)
+	}
+	if len(liveRows.Rows) != 1 || liveRows.Rows[0][0].AsString() != "RUNNING" || liveRows.Rows[0][1].AsUint64() != 1 {
+		t.Fatalf("live system.jobs = %v, want [[RUNNING 1]]", liveRows.Rows)
+	}
+
+	// OCC conflict (commitrequest.Aborted) returns DMLChunkConflict rather than FAILED.
+	abortOnce := true
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if abortOnce {
+				abortOnce = false
+				return commitrequest.Answer{Kind: commitrequest.Aborted, LSN: 12}, nil
+			}
+			return origAdj.Commit(ctx, req)
+		},
+	}
+	if _, ok := listAndRunOneDMLChunk(t, l, 1).(DMLChunkConflict); !ok {
+		t.Fatal("commitrequest.Aborted did not return DMLChunkConflict")
+	}
+	l.adj = origAdj
+
+	// Stale StopSeq returns DMLChunkStopped without mutating rows.
+	coord := NewJobCoordinator(l)
+	if out, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, ActiveDMLTask{
+		TableID: ftID,
+		JobID:   jid,
+		Tenant:  opt.Some(keyspaceTenantOf(tn)),
+		StopSeq: 99,
+	}, 1); err != nil || out != (DMLChunkStopped{}) {
+		t.Fatalf("stale StopSeq chunk = (%#v, %v), want DMLChunkStopped", out, err)
+	}
+
+	// PAUSE increments StopSeq; RESUME with fence binds SHA-256 on chunk FencePrecondition;
+	// *commitrequest.FenceRejected transitions job to FAILED/TENANT_FENCED.
+	if _, err := l.ControlJob(t.Context(), tn, fencetoken.Digest{}, "PAUSE JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	rawPaused, _ := readKV(t, l, activeKey)
+	recPaused, err := jobfmt.DecodeJobRecord(rawPaused)
+	if err != nil || recPaused.StopSeq != 1 {
+		t.Fatalf("StopSeq after PAUSE = (%+v, %v), want 1", recPaused.StopSeq, err)
+	}
+	if _, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: tn, Fence: tokFence, Steps: []Step{step("FENCE TENANT")}, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ControlJob(t.Context(), tn, tokFence, "RESUME JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	var boundFence *commitrequest.FencePrecondition
+	rejectOnce := true
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if rejectOnce {
+				rejectOnce = false
+				boundFence = req.FencePrecondition
+				return commitrequest.Answer{}, &commitrequest.FenceRejected{Fenced: true}
+			}
+			return origAdj.Commit(ctx, req)
+		},
+	}
+	outFR, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, ActiveDMLTask{
+		TableID: ftID,
+		JobID:   jid,
+		Tenant:  opt.Some(keyspaceTenantOf(tn)),
+		StopSeq: 1,
+	}, 1)
+	l.adj = origAdj
+	if err != nil || outFR != (DMLChunkFailed{Reason: reasons.TenantFenced}) {
+		t.Fatalf("FenceRejected chunk = (%#v, %v), want DMLChunkFailed{TENANT_FENCED}", outFR, err)
+	}
+	if boundFence == nil || boundFence.Token != tokFence {
+		t.Fatalf("bound chunk FencePrecondition = %+v, want %v", boundFence, tokFence)
+	}
+	rawFailed, _ := readKV(t, l, activeKey)
+	recFailed, err := jobfmt.DecodeJobRecord(rawFailed)
+	if err != nil || recFailed.StopSeq != 2 {
+		t.Fatalf("StopSeq after failDMLJob = (%+v, %v), want 2", recFailed.StopSeq, err)
+	}
+
+	// RESUME rejected under DISK_FULL (both FAILED and PAUSED and RUNNING changed=false).
+	origDF := l.diskFull
+	l.diskFull = func() bool { return true }
+	_, err = l.ControlJob(t.Context(), tn, tokFence, "RESUME JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "RESUME FAILED under DISK_FULL", err, reasons.DiskFull)
+	l.diskFull = origDF
+
+	// KILL JOB preserves processed_rows=1 on terminal 0x28 record.
+	if _, err := l.ControlJob(t.Context(), tn, tokFence, "KILL JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	termKey, err := keyspace.TenantJobKey(keyspaceTenantOf(tn), jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKilled, found := readKV(t, l, termKey)
+	if !found {
+		t.Fatal("missing killed 0x28 record")
+	}
+	recKilled, err := jobfmt.DecodeJobRecord(rawKilled)
+	if err != nil || recKilled.ProcessedRows != 1 {
+		t.Fatalf("killed record ProcessedRows = (%d, %v), want 1", recKilled.ProcessedRows, err)
+	}
+
+	// 2. RESUME on RUNNING (changed=false) rejected under DISK_FULL.
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE sh SET v = 'longer-shared-value'",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	shTasks, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+	if err != nil || len(shTasks) != 1 {
+		t.Fatalf("ListShardActiveDMLJobs(sh) = (%v, %v), want 1 task", shTasks, err)
+	}
+	l.diskFull = func() bool { return true }
+	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "RESUME JOB '"+shTasks[0].JobID.String()+"'", nil, internalcap.MintLoopbackJob())
+	l.diskFull = origDF
+	wantReason(t, "RESUME RUNNING under DISK_FULL", err, reasons.DiskFull)
+
+	// 3. holdsShared propagates SharedDataDelta on SHARED table DML chunk commit.
+	var gotDelta int64
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			gotDelta = req.SharedDataDelta
+			return origAdj.Commit(ctx, req)
+		},
+	}
+	if adv, ok := listAndRunOneDMLChunk(t, l, 10).(DMLChunkAdvanced); !ok || !adv.Done {
+		t.Fatalf("SHARED chunk = %#v, want Advanced{Done:true}", adv)
+	}
+	l.adj = origAdj
+	if gotDelta == 0 {
+		t.Fatal("SHARED DML chunk did not populate req.SharedDataDelta")
+	}
+
+	// 4. Hooked table rejected at chunk time with UNIMPLEMENTED.
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB DELETE FROM sh",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	shID := tableIDOf(t, l, "sh")
+	v, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	qTarget, _, _ := catalog.Get(v.Get).Name(catalog.PublicID, "hq")
+	descRaw, _, _ := catalog.Get(v.Get).Descriptor(shID)
+	_ = v.Close()
+	tblClone := descRaw.(*catalog.Table).Clone()
+	tblClone.MaxDeleteHookID = 1
+	tblClone.OnDeleteEmits = []catalog.OnDeleteEmit{{ID: 1, Name: "h1", Target: catalog.QueueTarget{ID: qTarget.ID}, Stage: catalog.StagePublic}}
+	encTbl, err := catalog.EncodeDescriptor(tblClone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(shID), Value: encTbl})
+	if out := listAndRunOneDMLChunk(t, l, 10); out != (DMLChunkFailed{Reason: reasons.Unimplemented}) {
+		t.Fatalf("chunk on newly hooked table = %#v, want DMLChunkFailed{UNIMPLEMENTED}", out)
+	}
+
+	// 5. KILL JOB on a RUNNING job copies processed_rows from 0x2b(0x02) onto 0x06.
+	batch(t, l, step("CREATE TABLE kp (id INT64, v INT64, PRIMARY KEY (id))"))
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO kp (id, v) VALUES (1, 10), (2, 20)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	kpRes, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE kp SET v = v + 1",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kpID := parseJobIDTest(t, kpRes.JobID)
+	kpTasks, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kpTask ActiveDMLTask
+	for _, tk := range kpTasks {
+		if tk.JobID == kpID {
+			kpTask = tk
+		}
+	}
+	if kpTask.JobID != kpID {
+		t.Fatalf("active task for kp job %s not found", kpID)
+	}
+	outKP, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, kpTask, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adv, ok := outKP.(DMLChunkAdvanced); !ok || adv.Done || adv.ProcessedRows != 1 {
+		t.Fatalf("kp chunk 1 = %#v, want Advanced{1, false}", outKP)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+kpID.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	rawKP, foundKP := readKV(t, l, keyspace.JobKey(kpID))
+	if !foundKP {
+		t.Fatal("missing killed 0x06 record for kp")
+	}
+	recKP, err := jobfmt.DecodeJobRecord(rawKP)
+	if err != nil || recKP.ProcessedRows != 1 {
+		t.Fatalf("killed RUNNING job ProcessedRows = (%d, %v), want 1", recKP.ProcessedRows, err)
+	}
+}

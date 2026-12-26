@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -33,6 +34,9 @@ const (
 	// MaxParamNameBytes is the maximum UTF-8 byte length of a named parameter,
 	// matching the 63-byte identifier limit.
 	MaxParamNameBytes = 63
+	// MaxTenantTypeNameBytes bounds the canonical <schema>.<type> name stored
+	// on a JobTenantRef (allowing identifier quoting).
+	MaxTenantTypeNameBytes = 512
 )
 
 // DMLScope is the sealed set of partition ownership scopes carried by a
@@ -118,12 +122,15 @@ type DMLRegistrationBoundTenant struct {
 
 func (DMLRegistrationBoundTenant) dmlRegistrationScope() {}
 
-// JobTenantRef identifies a tenant by its type ID and canonical string ID.
+// JobTenantRef identifies a tenant by its type ID, canonical string ID, and
+// optional canonical tenant type name (<schema>.<type>) for display after
+// DROP TYPE removes the catalog descriptor.
 //
 //exhaustruct:enforce
 type JobTenantRef struct {
-	TypeID ids.TenantTypeID
-	ID     string
+	TypeID   ids.TenantTypeID
+	ID       string
+	TypeName opt.Val[string]
 }
 
 // DMLJobSpec identifies the scope, statement shape, target table (and its
@@ -134,7 +141,7 @@ type JobTenantRef struct {
 type DMLJobSpec struct {
 	Scope             DMLScope
 	Statement         DMLStatement
-	TargetNamespaceID ids.ObjectID
+	TargetNamespaceID opt.Val[ids.ObjectID]
 	TargetTableID     ids.ObjectID
 	FrozenNow         ids.EpochMicros
 }
@@ -157,12 +164,31 @@ func validateJobTenantRef(ref JobTenantRef) error {
 	if ref.TypeID == ids.NoTenantType || ref.TypeID >= keyspace.MaxTenantTypeID {
 		return fmt.Errorf("tenant type ID %d is outside 1..%d", ref.TypeID, keyspace.MaxTenantTypeID-1)
 	}
+	if name, ok := ref.TypeName.Get(); ok {
+		if err := validateText("tenant type name", name, MaxTenantTypeNameBytes); err != nil {
+			return err
+		}
+	}
 	return validateTenantID(ref.ID)
+}
+
+func tenantTypeNameProto(name opt.Val[string]) *string {
+	if s, ok := name.Get(); ok {
+		return new(s)
+	}
+	return nil
 }
 
 func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 	if sp.TargetTableID == 0 {
 		return nil, errors.New("DML target table ID is zero")
+	}
+	var targetNS uint64
+	if ns, hasNS := sp.TargetNamespaceID.Get(); hasNS {
+		if ns == 0 {
+			return nil, errors.New("DML target namespace ID is zero")
+		}
+		targetNS = uint64(ns)
 	}
 	var pbKind internalv1.DMLStatementKind
 	var pbSource *uint64
@@ -213,8 +239,9 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		}
 		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_SINGLE_TENANT
 		pbTenant = &internalv1.TenantScope{
-			TenantTypeId: uint64(sc.Tenant.TypeID),
-			TenantId:     sc.Tenant.ID,
+			TenantTypeId:   uint64(sc.Tenant.TypeID),
+			TenantId:       sc.Tenant.ID,
+			TenantTypeName: tenantTypeNameProto(sc.Tenant.TypeName),
 		}
 		leaseEpoch = uint64(sc.LeaseEpoch)
 		credTenantBound = sc.CredentialTenantBound
@@ -245,7 +272,7 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		FrozenNowUnixMicros:   int64(sp.FrozenNow),
 		LeaseEpoch:            leaseEpoch,
 		CredentialTenantBound: credTenantBound,
-		TargetNamespaceId:     uint64(sp.TargetNamespaceID),
+		TargetNamespaceId:     targetNS,
 	}, nil
 }
 
@@ -290,9 +317,14 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		if msg.Tenant == nil {
 			return DMLJobSpec{}, errors.New("DML SINGLE_TENANT scope requires tenant")
 		}
+		typeName := opt.None[string]()
+		if msg.Tenant.TenantTypeName != nil {
+			typeName = opt.Some(*msg.Tenant.TenantTypeName)
+		}
 		ref := JobTenantRef{
-			TypeID: ids.TenantTypeID(msg.Tenant.GetTenantTypeId()),
-			ID:     msg.Tenant.GetTenantId(),
+			TypeID:   ids.TenantTypeID(msg.Tenant.GetTenantTypeId()),
+			ID:       msg.Tenant.GetTenantId(),
+			TypeName: typeName,
 		}
 		if err := validateJobTenantRef(ref); err != nil {
 			return DMLJobSpec{}, err
@@ -361,10 +393,14 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		return DMLJobSpec{}, fmt.Errorf("invalid DML job scope %d", msg.GetScope())
 	}
 
+	targetNS := opt.None[ids.ObjectID]()
+	if v := msg.GetTargetNamespaceId(); v != 0 {
+		targetNS = opt.Some(ids.ObjectID(v))
+	}
 	return DMLJobSpec{
 		Scope:             scope,
 		Statement:         stmt,
-		TargetNamespaceID: ids.ObjectID(msg.GetTargetNamespaceId()),
+		TargetNamespaceID: targetNS,
 		TargetTableID:     targetID,
 		FrozenNow:         ids.EpochMicros(msg.GetFrozenNowUnixMicros()),
 	}, nil
@@ -407,9 +443,14 @@ func failedTenantFromProto(msg *internalv1.FailedTenantRef) (JobTenantRef, error
 	if msg == nil {
 		return JobTenantRef{}, errors.New("failed tenant is nil")
 	}
+	typeName := opt.None[string]()
+	if msg.TenantTypeName != nil {
+		typeName = opt.Some(*msg.TenantTypeName)
+	}
 	ref := JobTenantRef{
-		TypeID: ids.TenantTypeID(msg.GetTenantTypeId()),
-		ID:     msg.GetTenantId(),
+		TypeID:   ids.TenantTypeID(msg.GetTenantTypeId()),
+		ID:       msg.GetTenantId(),
+		TypeName: typeName,
 	}
 	if err := validateJobTenantRef(ref); err != nil {
 		return JobTenantRef{}, err
@@ -427,11 +468,28 @@ type NamedParamValue struct {
 }
 
 // DMLExecPayload is the decoded value of a job_data (0x2b) subkey 0x01 record.
+// ReferencedTableIDs lists non-target table IDs read by subqueries, WITH CTEs,
+// and LINK paths, strictly sorted ascending.
 //
 //exhaustruct:enforce
 type DMLExecPayload struct {
-	RawSQL string
-	Params []NamedParamValue
+	RawSQL             string
+	Params             []NamedParamValue
+	ReferencedTableIDs []ids.ObjectID
+}
+
+func validateReferencedTableIDs(list []ids.ObjectID) error {
+	var prev ids.ObjectID
+	for i, id := range list {
+		if id == 0 {
+			return fmt.Errorf("referenced_table_ids[%d] is zero", i)
+		}
+		if i > 0 && id <= prev {
+			return fmt.Errorf("referenced_table_ids[%d] is not strictly ascending", i)
+		}
+		prev = id
+	}
+	return nil
 }
 
 // EncodeDMLExecPayload validates and deterministically encodes p as a
@@ -439,6 +497,16 @@ type DMLExecPayload struct {
 func EncodeDMLExecPayload(p DMLExecPayload) ([]byte, error) {
 	if err := validateText("raw_sql", p.RawSQL, MaxStatementBytes); err != nil {
 		return nil, fmt.Errorf("encode DML exec payload: %w", err)
+	}
+	if err := validateReferencedTableIDs(p.ReferencedTableIDs); err != nil {
+		return nil, fmt.Errorf("encode DML exec payload: %w", err)
+	}
+	var pbRefIDs []uint64
+	if len(p.ReferencedTableIDs) > 0 {
+		pbRefIDs = make([]uint64, len(p.ReferencedTableIDs))
+		for i, id := range p.ReferencedTableIDs {
+			pbRefIDs[i] = uint64(id)
+		}
 	}
 	var pbParams []*internalv1.NamedParamValue
 	if len(p.Params) > 0 {
@@ -472,8 +540,9 @@ func EncodeDMLExecPayload(p DMLExecPayload) ([]byte, error) {
 		}
 	}
 	b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&internalv1.DMLExecPayload{
-		RawSql: p.RawSQL,
-		Params: pbParams,
+		RawSql:             p.RawSQL,
+		Params:             pbParams,
+		ReferencedTableIds: pbRefIDs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode DML exec payload: %w", err)
@@ -496,6 +565,17 @@ func DecodeDMLExecPayload(data []byte) (DMLExecPayload, error) {
 	}
 	if err := validateText("raw_sql", msg.GetRawSql(), MaxStatementBytes); err != nil {
 		return DMLExecPayload{}, fmt.Errorf("decode DML exec payload: %w", err)
+	}
+	rawRefIDs := msg.GetReferencedTableIds()
+	var refIDs []ids.ObjectID
+	if len(rawRefIDs) > 0 {
+		refIDs = make([]ids.ObjectID, len(rawRefIDs))
+		for i, raw := range rawRefIDs {
+			refIDs[i] = ids.ObjectID(raw)
+		}
+		if err := validateReferencedTableIDs(refIDs); err != nil {
+			return DMLExecPayload{}, fmt.Errorf("decode DML exec payload: %w", err)
+		}
 	}
 	rawParams := msg.GetParams()
 	var params []NamedParamValue
@@ -527,7 +607,7 @@ func DecodeDMLExecPayload(data []byte) (DMLExecPayload, error) {
 			params[i] = NamedParamValue{Name: name, ValueBytes: bytes.Clone(val)}
 		}
 	}
-	return DMLExecPayload{RawSQL: msg.GetRawSql(), Params: params}, nil
+	return DMLExecPayload{RawSQL: msg.GetRawSql(), Params: params, ReferencedTableIDs: refIDs}, nil
 }
 
 // JobRowCursor is the decoded value of a job_data (0x2b) subkey 0x02 record.

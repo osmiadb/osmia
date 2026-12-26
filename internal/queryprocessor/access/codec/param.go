@@ -257,7 +257,7 @@ func readParamValue(b []byte, depth int) (types.Value, []byte, error) {
 		}
 		return types.JSONValue(doc), after, nil
 	case paramTagArray:
-		n, after, err := readParamCount(rest, "ARRAY")
+		n, after, err := readParamCount(rest, "ARRAY", 1)
 		if err != nil {
 			return types.Value{}, nil, err
 		}
@@ -269,7 +269,7 @@ func readParamValue(b []byte, depth int) (types.Value, []byte, error) {
 		}
 		return types.ArrayValue(elems), after, nil
 	case paramTagStruct:
-		n, after, err := readParamCount(rest, "STRUCT")
+		n, after, err := readParamCount(rest, "STRUCT", 1)
 		if err != nil {
 			return types.Value{}, nil, err
 		}
@@ -281,7 +281,7 @@ func readParamValue(b []byte, depth int) (types.Value, []byte, error) {
 		}
 		return types.StructValue(fields), after, nil
 	case paramTagMap:
-		n, after, err := readParamCount(rest, "MAP")
+		n, after, err := readParamCount(rest, "MAP", 2)
 		if err != nil {
 			return types.Value{}, nil, err
 		}
@@ -317,14 +317,14 @@ func readParamBytes(b []byte, what string) ([]byte, []byte, error) {
 	return rest[:n], rest[n:], nil
 }
 
-func readParamCount(b []byte, what string) (int, []byte, error) {
+func readParamCount(b []byte, what string, minElemBytes uint64) (int, []byte, error) {
 	n, sz := binary.Uvarint(b)
 	if sz <= 0 {
 		return 0, nil, fmt.Errorf("decode DML job parameter: invalid %s length", what)
 	}
 	rest := b[sz:]
-	if n > uint64(len(rest)) {
-		return 0, nil, fmt.Errorf("decode DML job parameter: %s count %d exceeds remaining %d bytes", what, n, len(rest))
+	if n > uint64(len(rest))/minElemBytes {
+		return 0, nil, fmt.Errorf("decode DML job parameter: %s count %d exceeds capacity of remaining %d bytes", what, n, len(rest))
 	}
 	return int(n), rest, nil
 }

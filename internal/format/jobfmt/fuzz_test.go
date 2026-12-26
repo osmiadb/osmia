@@ -45,7 +45,7 @@ func FuzzDecodeJobRecord(f *testing.F) {
 		Status: jobfmt.StatusFailed{
 			FinishedAt:   opt.None[ids.EpochMicros](),
 			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
-			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 1, ID: "tenant-a"}),
+			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 1, ID: "tenant-a", TypeName: opt.None[string]()}),
 		},
 		ProcessedRows: 5,
 		StartedAt:     ids.EpochMicros(100),
@@ -58,7 +58,7 @@ func FuzzDecodeJobRecord(f *testing.F) {
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             jobfmt.DMLCrossTenant{},
 			Statement:         jobfmt.DMLDelete{},
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     10,
 			FrozenNow:         ids.EpochMicros(100),
 		},
@@ -173,7 +173,7 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 		Status: jobfmt.StatusFailed{
 			FinishedAt:   opt.None[ids.EpochMicros](),
 			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
-			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 1, ID: "tenant-a"}),
+			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 1, ID: "tenant-a", TypeName: opt.None[string]()}),
 		},
 		ProcessedRows: 5,
 		StartedAt:     ids.EpochMicros(100),
@@ -186,7 +186,7 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             jobfmt.DMLCrossTenant{},
 			Statement:         jobfmt.DMLDelete{},
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     10,
 			FrozenNow:         ids.EpochMicros(100),
 		},
@@ -301,7 +301,7 @@ func FuzzDecodeDMLExecPayload(f *testing.F) {
 			{Name: "a", ValueBytes: []byte{0x08, 0x00}},
 			{Name: "b", ValueBytes: []byte{0x18, 0x2a}},
 		},
-	})
+		ReferencedTableIDs: nil})
 	if err != nil {
 		f.Fatal(err)
 	}

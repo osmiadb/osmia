@@ -670,9 +670,14 @@ type TenantScope struct {
 	// Skip: new message unread by old binaries.
 	TenantTypeId uint64 `protobuf:"varint,1,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
 	// Skip: new message unread by old binaries.
-	TenantId      string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TenantId string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	// Canonical tenant type name (<schema>.<type>) captured at job registration
+	// so system.jobs can display it after DROP TYPE removes the descriptor.
+	//
+	// Skip: new message unread by old binaries.
+	TenantTypeName *string `protobuf:"bytes,3,opt,name=tenant_type_name,json=tenantTypeName,proto3,oneof" json:"tenant_type_name,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *TenantScope) Reset() {
@@ -719,6 +724,13 @@ func (x *TenantScope) GetTenantId() string {
 	return ""
 }
 
+func (x *TenantScope) GetTenantTypeName() string {
+	if x != nil && x.TenantTypeName != nil {
+		return *x.TenantTypeName
+	}
+	return ""
+}
+
 // FailedTenantRef identifies the tenant chunk where a cross-tenant DML job
 // failed.
 type FailedTenantRef struct {
@@ -726,9 +738,15 @@ type FailedTenantRef struct {
 	// Skip: new message unread by old binaries.
 	TenantTypeId uint64 `protobuf:"varint,1,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
 	// Skip: new message unread by old binaries.
-	TenantId      string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TenantId string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	// Canonical tenant type name (<schema>.<type>) captured when the failure was
+	// recorded so system.jobs can display it after DROP TYPE removes the
+	// descriptor.
+	//
+	// Skip: new message unread by old binaries.
+	TenantTypeName *string `protobuf:"bytes,3,opt,name=tenant_type_name,json=tenantTypeName,proto3,oneof" json:"tenant_type_name,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FailedTenantRef) Reset() {
@@ -771,6 +789,13 @@ func (x *FailedTenantRef) GetTenantTypeId() uint64 {
 func (x *FailedTenantRef) GetTenantId() string {
 	if x != nil {
 		return x.TenantId
+	}
+	return ""
+}
+
+func (x *FailedTenantRef) GetTenantTypeName() string {
+	if x != nil && x.TenantTypeName != nil {
+		return *x.TenantTypeName
 	}
 	return ""
 }
@@ -983,10 +1008,15 @@ func (x *NamedParamValue) GetValueBytes() []byte {
 type DMLExecPayload struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Skip: new message unread by old binaries.
-	RawSql        string             `protobuf:"bytes,1,opt,name=raw_sql,json=rawSql,proto3" json:"raw_sql,omitempty"`
-	Params        []*NamedParamValue `protobuf:"bytes,2,rep,name=params,proto3" json:"params,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RawSql string             `protobuf:"bytes,1,opt,name=raw_sql,json=rawSql,proto3" json:"raw_sql,omitempty"`
+	Params []*NamedParamValue `protobuf:"bytes,2,rep,name=params,proto3" json:"params,omitempty"`
+	// Table IDs referenced by subqueries, WITH CTEs, and LINK paths at
+	// registration time (strictly sorted ascending, excluding target_table_id).
+	//
+	// Skip: new message unread by old binaries.
+	ReferencedTableIds []uint64 `protobuf:"varint,3,rep,packed,name=referenced_table_ids,json=referencedTableIds,proto3" json:"referenced_table_ids,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DMLExecPayload) Reset() {
@@ -1029,6 +1059,13 @@ func (x *DMLExecPayload) GetRawSql() string {
 func (x *DMLExecPayload) GetParams() []*NamedParamValue {
 	if x != nil {
 		return x.Params
+	}
+	return nil
+}
+
+func (x *DMLExecPayload) GetReferencedTableIds() []uint64 {
+	if x != nil {
+		return x.ReferencedTableIds
 	}
 	return nil
 }
@@ -1671,13 +1708,17 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"DDLJobSpec\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\x04R\vnamespaceId\x12\x19\n" +
 	"\btable_id\x18\x02 \x01(\x04R\atableId\x12'\n" +
-	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\"P\n" +
+	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\"\x94\x01\n" +
 	"\vTenantScope\x12$\n" +
 	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
-	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"T\n" +
+	"\ttenant_id\x18\x02 \x01(\tR\btenantId\x12-\n" +
+	"\x10tenant_type_name\x18\x03 \x01(\tH\x00R\x0etenantTypeName\x88\x01\x01B\x13\n" +
+	"\x11_tenant_type_name\"\x98\x01\n" +
 	"\x0fFailedTenantRef\x12$\n" +
 	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
-	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"\xf5\x04\n" +
+	"\ttenant_id\x18\x02 \x01(\tR\btenantId\x12-\n" +
+	"\x10tenant_type_name\x18\x03 \x01(\tH\x00R\x0etenantTypeName\x88\x01\x01B\x13\n" +
+	"\x11_tenant_type_name\"\xf5\x04\n" +
 	"\n" +
 	"DMLJobSpec\x12.\n" +
 	"\x05scope\x18\x01 \x01(\x0e2\x18.internal.v1.DMLJobScopeR\x05scope\x12P\n" +
@@ -1698,10 +1739,11 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\x0fNamedParamValue\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\vvalue_bytes\x18\x02 \x01(\fR\n" +
-	"valueBytes\"_\n" +
+	"valueBytes\"\x91\x01\n" +
 	"\x0eDMLExecPayload\x12\x17\n" +
 	"\araw_sql\x18\x01 \x01(\tR\x06rawSql\x124\n" +
-	"\x06params\x18\x02 \x03(\v2\x1c.internal.v1.NamedParamValueR\x06params\"q\n" +
+	"\x06params\x18\x02 \x03(\v2\x1c.internal.v1.NamedParamValueR\x06params\x120\n" +
+	"\x14referenced_table_ids\x18\x03 \x03(\x04R\x12referencedTableIds\"q\n" +
 	"\fJobRowCursor\x12\x19\n" +
 	"\bstop_seq\x18\x01 \x01(\x04R\astopSeq\x12%\n" +
 	"\x0eprocessed_rows\x18\x02 \x01(\x04R\rprocessedRows\x12\x1f\n" +
@@ -1851,6 +1893,8 @@ func file_internal_v1_job_proto_init() {
 		(*JobCredential_Jwt)(nil),
 	}
 	file_internal_v1_job_proto_msgTypes[3].OneofWrappers = []any{}
+	file_internal_v1_job_proto_msgTypes[6].OneofWrappers = []any{}
+	file_internal_v1_job_proto_msgTypes[7].OneofWrappers = []any{}
 	file_internal_v1_job_proto_msgTypes[8].OneofWrappers = []any{}
 	file_internal_v1_job_proto_msgTypes[13].OneofWrappers = []any{
 		(*JobRecord_Ddl)(nil),

@@ -65,7 +65,7 @@ func makeTestDMLJobRecord(
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             scope,
 			Statement:         stmt,
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     targetTableID,
 			FrozenNow:         startedAt,
 		},
@@ -99,9 +99,9 @@ func encodeTestTableWithReservation(t *testing.T, tableID ids.ObjectID, pending 
 func mustEncodePayload(t *testing.T, sql string) []byte {
 	t.Helper()
 	b, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
-		RawSQL: sql,
-		Params: []jobfmt.NamedParamValue{{Name: "p", ValueBytes: []byte{0x01, 0x02}}},
-	})
+		RawSQL:             sql,
+		Params:             []jobfmt.NamedParamValue{{Name: "p", ValueBytes: []byte{0x01, 0x02}}},
+		ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,8 +225,8 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 		tblOrphanPartner    = ids.ObjectID(20)
 		tblDropped          = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	tn2 := keyspace.ForTenant(1, "t2")
 	noTn := keyspace.NoTenant()
@@ -646,8 +646,8 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		tblLive    = ids.ObjectID(20)
 		tblDropped = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	noTn := keyspace.NoTenant()
 	s1 := shardmap.DataShardID(1)
@@ -808,7 +808,7 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 		tblLive = ids.ObjectID(30)
 		numJobs = 1000
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	s1 := shardmap.DataShardID(1)
 	bigPayload := mustEncodePayload(t, "UPDATE t SET v = '"+strings.Repeat("a", 8192)+"'")

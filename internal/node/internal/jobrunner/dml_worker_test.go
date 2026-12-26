@@ -6,6 +6,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -229,6 +230,156 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 		want := []string{"ddl", "dml", "ddl", "dml"}
 		if !slices.Equal(order, want) {
 			t.Fatalf("DDL/DML scheduling order = %v, want %v", order, want)
+		}
+	})
+}
+
+func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		const sh = ids.ShardID("shard_1")
+		j1 := testJobID(0x81)
+		j2 := testJobID(0x82)
+		j2Done := false
+		var j1Sizes []int
+		j1Calls := 0
+		cfg.ListShardActiveDMLJobs = func(_ context.Context, sid ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+			if sid != sh {
+				return nil, nil
+			}
+			tasks := []queryprocessor.ActiveDMLTask{{TableID: 10, JobID: j1, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}}
+			if !j2Done {
+				tasks = append(tasks, queryprocessor.ActiveDMLTask{TableID: 10, JobID: j2, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0})
+			}
+			return tasks, nil
+		}
+		cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error) {
+			if task.JobID == j2 {
+				j2Done = true
+				return queryprocessor.DMLChunkAdvanced{ProcessedRows: 1, Done: true}, nil
+			}
+			j1Sizes = append(j1Sizes, maxRows)
+			j1Calls++
+			if j1Calls == 1 {
+				return queryprocessor.DMLChunkConflict{}, nil
+			}
+			return queryprocessor.DMLChunkTooLarge{}, nil
+		}
+		r.cfg.Store(&cfg)
+		w := r.byID[sh]
+		// Step 1: j1 conflicts -> advances cursor to j1 and halves 4096 -> 2048.
+		next1, err := r.shardStep(t.Context(), w)
+		if err != nil || next1.After != conflictBackoffInterval {
+			t.Fatalf("step 1 = (%+v, %v), want conflict backoff", next1, err)
+		}
+		// Step 2: j2 MUST run next (no starvation by j1).
+		if _, err := r.shardStep(t.Context(), w); err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+		if !j2Done {
+			t.Fatal("j1 Conflict starved runnable j2")
+		}
+		// Step 3: j2 completes and j1 gets TooLarge -> halves 2048 -> 1024 and advances.
+		j2Done = false
+		next3, err := r.shardStep(t.Context(), w)
+		if err != nil || !next3.More {
+			t.Fatalf("step 3 = (%+v, %v), want More=true", next3, err)
+		}
+		if _, err := r.shardStep(t.Context(), w); err != nil {
+			t.Fatalf("step 4: %v", err)
+		}
+		if !j2Done {
+			t.Fatal("j1 TooLarge starved runnable j2")
+		}
+		if wantSizes := []int{4096, 2048}; !slices.Equal(j1Sizes, wantSizes) {
+			t.Fatalf("j1 maxRows = %v, want %v", j1Sizes, wantSizes)
+		}
+		w.mu.Lock()
+		gotAfterTooLarge := w.dmlChunkSizes[j1]
+		w.dmlChunkSizes[j1] = 256
+		w.mu.Unlock()
+		if gotAfterTooLarge != 1024 {
+			t.Fatalf("j1 chunk size after TooLarge = %d, want 1024", gotAfterTooLarge)
+		}
+		// Successful non-terminal chunk grows gradually instead of snapping to 4096.
+		cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error) {
+			return queryprocessor.DMLChunkAdvanced{ProcessedRows: 1, Done: false}, nil
+		}
+		if _, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: j1, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false); err != nil {
+			t.Fatalf("runDMLTask(Advanced): %v", err)
+		}
+		w.mu.Lock()
+		grown := w.dmlChunkSizes[j1]
+		w.mu.Unlock()
+		if grown <= 256 || grown >= queryprocessor.DMLChunkMaxRows {
+			t.Fatalf("j1 chunk size after 1 success from 256 = %d, want gradual growth strictly between 256 and %d", grown, queryprocessor.DMLChunkMaxRows)
+		}
+	})
+}
+
+func TestDMLWorkerRetriesWhileShardLeadsAndWakesOnMetaLeadership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		const sh = ids.ShardID("shard_1")
+		jobID := testJobID(0x91)
+		var calls int
+		metaReady := false
+		cfg.ListShardActiveDMLJobs = func(_ context.Context, sid ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+			if sid != sh || calls >= 2 {
+				return nil, nil
+			}
+			return []queryprocessor.ActiveDMLTask{{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}}, nil
+		}
+		cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, _ queryprocessor.ActiveDMLTask, _ int) (queryprocessor.DMLChunkOutcome, error) {
+			calls++
+			if !metaReady {
+				return queryprocessor.DMLChunkNotLeader{}, nil
+			}
+			return queryprocessor.DMLChunkAdvanced{ProcessedRows: 1, Done: true}, nil
+		}
+		w := r.byID[sh]
+		w.sweepNeeded.Store(false)
+		// While Data Shard still leads, NotLeader from Meta dependency schedules retryInterval.
+		next, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false)
+		if err != nil || next.After != retryInterval {
+			t.Fatalf("NotLeader while Data Shard leads = (%+v, %v), want After=%v", next, err, retryInterval)
+		}
+		// Losing Data Shard leadership sleeps without a timer.
+		f.mu.Lock()
+		f.shardLeading[sh] = false
+		f.mu.Unlock()
+		nextLost, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false)
+		if err != nil || nextLost != (background.Next{}) {
+			t.Fatalf("NotLeader after losing Data Shard leadership = (%+v, %v), want zero Next", nextLost, err)
+		}
+		// Meta leadership start wakes sleeping Data Shard workers without setting sweepNeeded.
+		// Start with Data Shard paused so w parks with no timer, then resume and wake via Meta.
+		calls = 0
+		f.mu.Lock()
+		f.shardLeading[sh] = false
+		f.mu.Unlock()
+		metaReady = true
+		r.Start(cfg)
+		t.Cleanup(func() { _ = r.Close() })
+		r.executor.RunUntilQuiet()
+		if calls != 0 {
+			t.Fatalf("ExecuteDMLChunk ran %d times while shard was not leading", calls)
+		}
+		f.mu.Lock()
+		f.shardLeading[sh] = true
+		f.mu.Unlock()
+		w.sweepNeeded.Store(false)
+		r.WakeShard(shardmap.MetaID, true)
+		r.executor.RunUntilQuiet()
+		if w.sweepNeeded.Load() {
+			t.Fatal("WakeShard(meta, true) must not set Data Shard sweepNeeded")
+		}
+		if calls != 1 {
+			t.Fatalf("ExecuteDMLChunk calls after Meta wake = %d, want 1", calls)
 		}
 	})
 }

@@ -22,100 +22,34 @@ import (
 // active_dml_job (0x2a), and tenant_job (0x28) visible in the Query's mode.
 // Mode 1 reads only the target tenant's spans on its Tenant Shard; Mode 2
 // reads Meta and Global (zero Tenant Shard fan-out); Mode 3 reads Meta, Global,
-// and all Tenant Shards. For DML jobs, statement comes from 0x2b(0x03) and
-// processed_rows on active 0x2a records comes from 0x2b(0x02) when present.
+// and all Tenant Shards. Each shard is read from a single snapshot so a job
+// transitioning from 0x2a to 0x28 never appears twice, and 0x2b(0x03) statement
+// / 0x2b(0x02) cursor point reads stay on the owning shard snapshot.
 func readJobs(c *Context, yield func(row systemviews.JobsRow[types.Value]) error) error {
 	if c.SystemJobsLookup == nil {
 		return errors.New("system.jobs reads the job records of the shards for the query mode, and the read has no reader of them")
 	}
 	var typeNames map[ids.TenantTypeID]dberr.Ident
-	lookupTypeName := func(typeID ids.TenantTypeID) (string, error) {
-		if typeNames == nil {
-			if c.Look == nil {
-				return "", errors.New("system.jobs cannot resolve tenant type name without a catalog scan")
-			}
+	lookupTypeName := func(ref jobfmt.JobTenantRef) (string, error) {
+		if typeNames == nil && c.Look != nil {
 			var err error
 			typeNames, err = catalog.Scan(c.Look).TenantTypeNames()
 			if err != nil {
 				return "", err
 			}
 		}
-		ident, ok := typeNames[typeID]
-		if !ok {
-			return "", fmt.Errorf("system.jobs found unknown tenant type ID %d", typeID)
+		if ident, ok := typeNames[ref.TypeID]; ok {
+			return ident.String(), nil
 		}
-		return ident.String(), nil
+		if name, ok := ref.TypeName.Get(); ok {
+			return name, nil
+		}
+		if c.Look == nil {
+			return "", errors.New("system.jobs cannot resolve tenant type name without a catalog scan")
+		}
+		return "", fmt.Errorf("system.jobs found unknown tenant type ID %d", ref.TypeID)
 	}
 
-	visit := func(active bool, key, value []byte) error {
-		if err := c.Acct.Pass(len(key) + len(value)); err != nil {
-			return err
-		}
-		rec, err := jobfmt.DecodeJobRecord(value)
-		if err != nil {
-			return err
-		}
-		match, err := jobMatchesMode(rec.Spec, c.Mode, c.Tenant)
-		if err != nil {
-			return fmt.Errorf("job %s: %w", rec.ID, err)
-		}
-		if !match {
-			return nil
-		}
-		stmtText := rec.Statement
-		processed := rec.ProcessedRows
-		if dml, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
-			kt := keyspace.NoTenant()
-			if sc, isSingle := dml.Scope.(jobfmt.DMLSingleTenant); isSingle {
-				kt = keyspace.ForTenant(sc.Tenant.TypeID, sc.Tenant.ID)
-			}
-			stmtKey, kerr := keyspace.JobStatementKey(kt, rec.ID)
-			if kerr != nil {
-				return kerr
-			}
-			stmtVal, foundStmt, serr := pointLookupJobData(c, stmtKey)
-			if serr != nil {
-				return serr
-			}
-			if foundStmt {
-				js, derr := jobfmt.DecodeJobStatement(stmtVal)
-				if derr != nil {
-					return fmt.Errorf("job %s statement: %w", rec.ID, derr)
-				}
-				stmtText = js.Statement
-			}
-			if active {
-				curKey, ckerr := keyspace.JobRowCursorKey(kt, rec.ID)
-				if ckerr != nil {
-					return ckerr
-				}
-				curVal, foundCur, cerr := pointLookupJobData(c, curKey)
-				if cerr != nil {
-					return cerr
-				}
-				if foundCur {
-					cur, derr := jobfmt.DecodeJobRowCursor(curVal)
-					if derr != nil {
-						return fmt.Errorf("job %s cursor: %w", rec.ID, derr)
-					}
-					processed = cur.ProcessedRows
-				}
-			}
-		}
-		row, err := projectJobRow(rec, stmtText, processed, lookupTypeName)
-		if err != nil {
-			return err
-		}
-		return yield(row)
-	}
-
-	if c.Mode == catalog.ModeNoTenant || c.Mode == catalog.ModeCrossTenant {
-		if err := c.SystemJobsLookup(c.Mode, keys.Job.Tag(), keys.Job.End(), func(_ ids.ShardID, key, value []byte) error {
-			return visit(false, key, value)
-		}); err != nil {
-			return err
-		}
-	}
 	scope, err := jobScopeForMode(c.Mode, c.Tenant)
 	if err != nil {
 		return err
@@ -124,23 +58,98 @@ func readJobs(c *Context, yield func(row systemviews.JobsRow[types.Value]) error
 	if err != nil {
 		return err
 	}
-	if err := c.SystemJobsLookup(c.Mode, activeSpan.Start, activeSpan.End, func(_ ids.ShardID, key, value []byte) error {
-		return visit(true, key, value)
-	}); err != nil {
-		return err
-	}
+	var termSpan keyspace.Span
 	if c.Mode == catalog.ModeTenant || c.Mode == catalog.ModeCrossTenant {
-		termSpan, err := keyspace.TenantJobSpan(scope)
+		termSpan, err = keyspace.TenantJobSpan(scope)
 		if err != nil {
 			return err
 		}
-		if err := c.SystemJobsLookup(c.Mode, termSpan.Start, termSpan.End, func(_ ids.ShardID, key, value []byte) error {
-			return visit(false, key, value)
+	}
+
+	return c.SystemJobsLookup(c.Mode, func(_ ids.ShardID, scan catalog.Scan) error {
+		visit := func(active bool, key, value []byte) error {
+			if err := c.Acct.Pass(len(key) + len(value)); err != nil {
+				return err
+			}
+			rec, err := jobfmt.DecodeJobRecord(value)
+			if err != nil {
+				return err
+			}
+			match, err := jobMatchesMode(rec.Spec, c.Mode, c.Tenant)
+			if err != nil {
+				return fmt.Errorf("job %s: %w", rec.ID, err)
+			}
+			if !match {
+				return nil
+			}
+			stmtText := rec.Statement
+			processed := rec.ProcessedRows
+			if dml, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
+				kt := keyspace.NoTenant()
+				if sc, isSingle := dml.Scope.(jobfmt.DMLSingleTenant); isSingle {
+					kt = keyspace.ForTenant(sc.Tenant.TypeID, sc.Tenant.ID)
+				}
+				stmtKey, kerr := keyspace.JobStatementKey(kt, rec.ID)
+				if kerr != nil {
+					return kerr
+				}
+				stmtVal, foundStmt, serr := lookupJobDataKey(c, scan, stmtKey)
+				if serr != nil {
+					return serr
+				}
+				if foundStmt {
+					js, derr := jobfmt.DecodeJobStatement(stmtVal)
+					if derr != nil {
+						return fmt.Errorf("job %s statement: %w", rec.ID, derr)
+					}
+					stmtText = js.Statement
+				}
+				if active {
+					curKey, ckerr := keyspace.JobRowCursorKey(kt, rec.ID)
+					if ckerr != nil {
+						return ckerr
+					}
+					curVal, foundCur, cerr := lookupJobDataKey(c, scan, curKey)
+					if cerr != nil {
+						return cerr
+					}
+					if foundCur {
+						cur, derr := jobfmt.DecodeJobRowCursor(curVal)
+						if derr != nil {
+							return fmt.Errorf("job %s cursor: %w", rec.ID, derr)
+						}
+						processed = cur.ProcessedRows
+					}
+				}
+			}
+			row, err := projectJobRow(rec, stmtText, processed, lookupTypeName)
+			if err != nil {
+				return err
+			}
+			return yield(row)
+		}
+
+		if c.Mode == catalog.ModeNoTenant || c.Mode == catalog.ModeCrossTenant {
+			if err := scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+				return visit(false, key, value)
+			}); err != nil {
+				return err
+			}
+		}
+		if err := scan(activeSpan.Start, activeSpan.End, func(key, value []byte) error {
+			return visit(true, key, value)
 		}); err != nil {
 			return err
 		}
-	}
-	return nil
+		if c.Mode == catalog.ModeTenant || c.Mode == catalog.ModeCrossTenant {
+			if err := scan(termSpan.Start, termSpan.End, func(key, value []byte) error {
+				return visit(false, key, value)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func jobScopeForMode(mode catalog.QueryMode, tn tenant.Key) (keyspace.Scope, error) {
@@ -160,13 +169,13 @@ func jobScopeForMode(mode catalog.QueryMode, tn tenant.Key) (keyspace.Scope, err
 	}
 }
 
-func pointLookupJobData(c *Context, key []byte) ([]byte, bool, error) {
+func lookupJobDataKey(c *Context, scan catalog.Scan, key []byte) ([]byte, bool, error) {
 	upper := append(slices.Clone(key), 0x00)
 	var (
 		out   []byte
 		found bool
 	)
-	err := c.SystemJobsLookup(c.Mode, key, upper, func(_ ids.ShardID, gk, gv []byte) error {
+	err := scan(key, upper, func(gk, gv []byte) error {
 		if !slices.Equal(gk, key) {
 			return nil
 		}
@@ -213,7 +222,7 @@ func projectJobRow(
 	rec jobfmt.JobRecord,
 	stmtText string,
 	processedRows uint64,
-	lookupTypeName func(ids.TenantTypeID) (string, error),
+	lookupTypeName func(jobfmt.JobTenantRef) (string, error),
 ) (systemviews.JobsRow[types.Value], error) {
 	if rec.Spec == nil {
 		return systemviews.JobsRow[types.Value]{}, fmt.Errorf("job %s has nil spec", rec.ID)
@@ -254,7 +263,7 @@ func projectJobRow(
 			errReason = types.StringValue(rs)
 		}
 		if ft, hasFT := st.FailedTenant.Get(); hasFT {
-			tnName, terr := lookupTypeName(ft.TypeID)
+			tnName, terr := lookupTypeName(ft)
 			if terr != nil {
 				return systemviews.JobsRow[types.Value]{}, terr
 			}
@@ -271,7 +280,7 @@ func projectJobRow(
 	tenantIDVal := types.Null()
 	if dml, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
 		if sc, isSingle := dml.Scope.(jobfmt.DMLSingleTenant); isSingle {
-			tnName, terr := lookupTypeName(sc.Tenant.TypeID)
+			tnName, terr := lookupTypeName(sc.Tenant)
 			if terr != nil {
 				return systemviews.JobsRow[types.Value]{}, terr
 			}

@@ -186,9 +186,9 @@ func TestDropTableReconcilesOrphanLeaseAndReportsSmallestJobID(t *testing.T) {
 		StopSeq:       0,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep, CredentialTenantBound: false},
+			Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep, CredentialTenantBound: false},
 			Statement:         jobfmt.DMLUpdate{},
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     liveTblID,
 			FrozenNow:         1,
 		},
@@ -245,7 +245,7 @@ func TestDropTableCascadePointDeletes0x29AndKillsDMLReservation(t *testing.T) {
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             jobfmt.DMLCrossTenant{},
 			Statement:         jobfmt.DMLUpdate{},
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     tblID,
 			FrozenNow:         10,
 		},

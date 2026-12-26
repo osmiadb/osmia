@@ -1,6 +1,8 @@
 package codec
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 	"uuid"
 
@@ -8,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 func TestParamValueRoundTripAllKindsAndErrors(t *testing.T) {
@@ -89,4 +92,32 @@ func TestParamValueRoundTripAllKindsAndErrors(t *testing.T) {
 	if _, _, err := DecodeParamValue(badJSON); err == nil {
 		t.Error("DecodeParamValue(bad JSON) succeeded")
 	}
+
+	// Reject MAP count exceeding len(rest)/2 (500 entries in 500 bytes).
+	craftMap := append(binary.AppendUvarint([]byte{paramTagMap}, 500), bytes.Repeat([]byte{paramTagNull}, 500)...)
+	if _, _, err := DecodeParamValue(craftMap); err == nil || !bytes.Contains([]byte(err.Error()), []byte("capacity")) {
+		t.Errorf("DecodeParamValue(oversized MAP) = %v, want capacity error", err)
+	}
+	// Reject ARRAY and STRUCT counts exceeding len(rest).
+	craftArr := append(binary.AppendUvarint([]byte{paramTagArray}, 5), bytes.Repeat([]byte{paramTagNull}, 4)...)
+	if _, _, err := DecodeParamValue(craftArr); err == nil || !bytes.Contains([]byte(err.Error()), []byte("capacity")) {
+		t.Errorf("DecodeParamValue(oversized ARRAY) = %v, want capacity error", err)
+	}
+	craftStruct := append(binary.AppendUvarint([]byte{paramTagStruct}, 5), bytes.Repeat([]byte{paramTagNull}, 4)...)
+	if _, _, err := DecodeParamValue(craftStruct); err == nil || !bytes.Contains([]byte(err.Error()), []byte("capacity")) {
+		t.Errorf("DecodeParamValue(oversized STRUCT) = %v, want capacity error", err)
+	}
+}
+
+func FuzzDecodeParamValue(f *testing.F) {
+	f.Add([]byte{paramTagNull})
+	f.Add([]byte{paramTagBool, 1})
+	f.Add(append(binary.AppendUvarint([]byte{paramTagMap}, 500), bytes.Repeat([]byte{paramTagNull}, 500)...))
+	f.Add(append(binary.AppendUvarint([]byte{paramTagArray}, 4), paramTagNull, paramTagNull, paramTagNull, paramTagNull))
+	f.Add(append(binary.AppendUvarint([]byte{paramTagString}, 3), 'a', 'b', 'c'))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fuzzcheck.AllocPerByte(t, max(len(data), 16), 128, func() {
+			_, _, _ = DecodeParamValue(data)
+		})
+	})
 }

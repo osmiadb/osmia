@@ -407,8 +407,9 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 				return nil, fmt.Errorf("encode job record: %w", err)
 			}
 			pbFailedTenant = &internalv1.FailedTenantRef{
-				TenantTypeId: uint64(ft.TypeID),
-				TenantId:     ft.ID,
+				TenantTypeId:   uint64(ft.TypeID),
+				TenantId:       ft.ID,
+				TenantTypeName: tenantTypeNameProto(ft.TypeName),
 			}
 		}
 		pbState = internalv1.JobState_JOB_STATE_FAILED

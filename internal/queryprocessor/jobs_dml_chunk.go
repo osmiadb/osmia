@@ -288,17 +288,6 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	// Privilege re-check against live Meta AuthSnapshot: DML + JOB on target
-	// table, plus ANY TENANT iff CredentialTenantBound is false.
-	allowed, privErr := c.checkDMLJobPrivilege(ctx, dmlSpec, rec.Owner)
-	if privErr != nil {
-		return classifyDMLChunkErr(ctx, c, p, task, privErr, maxRows)
-	}
-	if !allowed {
-		_ = closeTx()
-		return c.failDMLJob(ctx, p, task, reasons.PermissionDenied, "job owner no longer holds required privileges")
-	}
-
 	// Read 0x2b(0x01) payload and optional 0x2b(0x02) cursor.
 	rawPayload, foundPayload, err := tx.Get(nil, payloadKey)
 	if err != nil {
@@ -339,6 +328,33 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		_ = closeTx()
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+	}
+	// Verify every resolved table ID matches registration so a rename-and-recreate
+	// swap can never redirect reads or writes onto an unrelated table.
+	boundTargetID, boundRefIDs, idErr := dmlJobTableIDs(cp.Bound.Plan)
+	if idErr != nil {
+		_ = closeTx()
+		return nil, idErr
+	}
+	if boundTargetID != dmlSpec.TargetTableID {
+		_ = closeTx()
+		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table identity changed since job registration")
+	}
+	if !slices.Equal(boundRefIDs, payload.ReferencedTableIDs) {
+		_ = closeTx()
+		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "referenced table identity changed since job registration")
+	}
+	// Privilege re-check against live Meta AuthSnapshot: every privilege required
+	// by the bound statement (including SELECT on target, subquery, WITH, and LINK
+	// tables), DML + JOB on target table, and ANY TENANT iff CredentialTenantBound
+	// is false.
+	allowed, privErr := c.checkDMLJobPrivilege(ctx, dmlSpec, rec.Owner, cp.Bound.Privileges)
+	if privErr != nil {
+		return classifyDMLChunkErr(ctx, c, p, task, privErr, maxRows)
+	}
+	if !allowed {
+		_ = closeTx()
+		return c.failDMLJob(ctx, p, task, reasons.PermissionDenied, "job owner no longer holds required privileges")
 	}
 	pv, err := boundParamValues(chunkParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
@@ -508,7 +524,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 }
 
-func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.DMLJobSpec, owner jobfmt.JobOwner) (allowed bool, retErr error) {
+func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.DMLJobSpec, owner jobfmt.JobOwner, boundPrivs []authz.RequiredPrivilege) (allowed bool, retErr error) {
 	meta := c.meta
 	if meta == nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the meta shard leader is unavailable")
@@ -546,7 +562,11 @@ func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.D
 	if !isTbl {
 		return false, nil
 	}
-	schemaName, objName, _, ok, err := catalog.NewNameCache(s.Scan).Object(spec.TargetNamespaceID, spec.TargetTableID, catalog.KindTable)
+	nsID, hasNS := spec.TargetNamespaceID.Get()
+	if !hasNS {
+		return false, nil
+	}
+	schemaName, objName, _, ok, err := catalog.NewNameCache(s.Scan).Object(nsID, spec.TargetTableID, catalog.KindTable)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -561,10 +581,74 @@ func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.D
 	if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: target}) {
 		return false, nil
 	}
+	for _, req := range boundPrivs {
+		lookupReq := req
+		lookupReq.LinkPath = opt.None[authz.LinkPath]()
+		if !authSnap.HasRolesPrivilege(roles, lookupReq) {
+			return false, nil
+		}
+	}
 	return true, nil
 }
 
+type dmlChunkErrClass uint8
+
+const (
+	dmlChunkErrPermanent dmlChunkErrClass = iota
+	dmlChunkErrNotLeader
+	dmlChunkErrConflict
+	dmlChunkErrTooLarge
+	dmlChunkErrSizeLimit
+)
+
+var dmlChunkErrClasses = reasons.NewTable(reasons.Cases[dmlChunkErrClass]{
+	TxConflict:            dmlChunkErrConflict,
+	LeaderUnavailable:     dmlChunkErrNotLeader,
+	IssuerKeysUnavailable: dmlChunkErrPermanent,
+	CommitResultUnknown:   dmlChunkErrConflict,
+	QueryKilled:           dmlChunkErrPermanent,
+	AssertionFailed:       dmlChunkErrPermanent,
+	ReceiptInvalid:        dmlChunkErrPermanent,
+	WatermarkInvalid:      dmlChunkErrPermanent,
+	IdempotencyKeyReused:  dmlChunkErrPermanent,
+	CheckViolation:        dmlChunkErrPermanent,
+	NotNullViolation:      dmlChunkErrPermanent,
+	ReferenceViolation:    dmlChunkErrPermanent,
+	DependentsExist:       dmlChunkErrPermanent,
+	JobInProgress:         dmlChunkErrPermanent,
+	InvalidState:          dmlChunkErrPermanent,
+	TenantNotDrained:      dmlChunkErrPermanent,
+	TenantFenced:          dmlChunkErrPermanent,
+	UniqueViolation:       dmlChunkErrPermanent,
+	NamedEventExists:      dmlChunkErrPermanent,
+	ObjectAlreadyExists:   dmlChunkErrPermanent,
+	ObjectNotFound:        dmlChunkErrPermanent,
+	SqlSyntax:             dmlChunkErrPermanent,
+	TypeMismatch:          dmlChunkErrPermanent,
+	TenantMismatch:        dmlChunkErrPermanent,
+	InvalidRequest:        dmlChunkErrPermanent,
+	InvalidValue:          dmlChunkErrPermanent,
+	ValueOutOfRange:       dmlChunkErrPermanent,
+	DivisionByZero:        dmlChunkErrPermanent,
+	BufferFull:            dmlChunkErrConflict,
+	TenantQuotaExceeded:   dmlChunkErrConflict,
+	DiskFull:              dmlChunkErrPermanent,
+	TxTooLarge:            dmlChunkErrTooLarge,
+	SnapshotExpired:       dmlChunkErrConflict,
+	SizeLimitExceeded:     dmlChunkErrSizeLimit,
+	ServerBusy:            dmlChunkErrConflict,
+	DeadlineExceeded:      dmlChunkErrPermanent,
+	Cancelled:             dmlChunkErrPermanent,
+	PermissionDenied:      dmlChunkErrPermanent,
+	Unauthenticated:       dmlChunkErrPermanent,
+	Unimplemented:         dmlChunkErrPermanent,
+	Internal:              dmlChunkErrPermanent,
+})
+
 func classifyDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, task ActiveDMLTask, err error, maxRows int) (DMLChunkOutcome, error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
 	if isLeaderLost(err) {
 		return DMLChunkNotLeader{}, nil
 	}
@@ -578,25 +662,23 @@ func classifyDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, t
 		return DMLChunkConflict{}, nil
 	}
 	if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-		switch chunkErrClasses.Get(de.Reason()) {
-		case chunkErrNotLeader:
+		switch dmlChunkErrClasses.Get(de.Reason()) {
+		case dmlChunkErrNotLeader:
 			return DMLChunkNotLeader{}, nil
-		case chunkErrDiskFull:
-			return c.failDMLJob(ctx, p, task, reasons.DiskFull, de.Error())
-		case chunkErrConflict:
+		case dmlChunkErrConflict:
 			return DMLChunkConflict{}, nil
-		case chunkErrTooLarge:
+		case dmlChunkErrTooLarge:
 			if maxRows > 1 {
 				return DMLChunkTooLarge{}, nil
 			}
 			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
-		case chunkErrPermanent:
-			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
-		case chunkErrUnknown:
-			if de.Reason() == reasons.TenantFenced || de.Reason() == reasons.Unimplemented || de.Reason() == reasons.InvalidRequest {
-				return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
+		case dmlChunkErrSizeLimit:
+			if lim, ok := de.Value(reasons.MetadataLimit); ok && lim == "statement_memory" && maxRows > 1 {
+				return DMLChunkTooLarge{}, nil
 			}
-			return nil, err
+			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
+		case dmlChunkErrPermanent:
+			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
 		}
 	}
 	return nil, err

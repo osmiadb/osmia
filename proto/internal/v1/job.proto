@@ -101,6 +101,11 @@ message TenantScope {
   uint64 tenant_type_id = 1;
   // Skip: new message unread by old binaries.
   string tenant_id = 2;
+  // Canonical tenant type name (<schema>.<type>) captured at job registration
+  // so system.jobs can display it after DROP TYPE removes the descriptor.
+  //
+  // Skip: new message unread by old binaries.
+  optional string tenant_type_name = 3;
 }
 
 // FailedTenantRef identifies the tenant chunk where a cross-tenant DML job
@@ -110,6 +115,12 @@ message FailedTenantRef {
   uint64 tenant_type_id = 1;
   // Skip: new message unread by old binaries.
   string tenant_id = 2;
+  // Canonical tenant type name (<schema>.<type>) captured when the failure was
+  // recorded so system.jobs can display it after DROP TYPE removes the
+  // descriptor.
+  //
+  // Skip: new message unread by old binaries.
+  optional string tenant_type_name = 3;
 }
 
 // DMLJobSpec identifies the scope, target objects, fence binding, frozen time,
@@ -164,6 +175,11 @@ message DMLExecPayload {
   // Skip: new message unread by old binaries.
   string raw_sql = 1;
   repeated NamedParamValue params = 2;
+  // Table IDs referenced by subqueries, WITH CTEs, and LINK paths at
+  // registration time (strictly sorted ascending, excluding target_table_id).
+  //
+  // Skip: new message unread by old binaries.
+  repeated uint64 referenced_table_ids = 3;
 }
 
 // JobRowCursor is the value of a job_data key (0x2b) with subkey 0x02.

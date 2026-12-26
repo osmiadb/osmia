@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -514,7 +513,7 @@ func controlJobOnce(
 			ca := &commitAuth{
 				principal:  cap.Principal(),
 				tenant:     tn,
-				isCatalog:  owner == metaProc,
+				isCatalog:  kind == jobfmt.JobKindDDL,
 				privileges: privs,
 				audits:     audits,
 			}
@@ -607,7 +606,7 @@ func controlJobOnce(
 		ca := &commitAuth{
 			principal:  cap.Principal(),
 			tenant:     tn,
-			isCatalog:  owner == metaProc,
+			isCatalog:  kind == jobfmt.JobKindDDL,
 			privileges: privs,
 			audits:     audits,
 		}
@@ -643,6 +642,13 @@ func controlJobOnce(
 			}
 			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
 				return ControlJobResult{}, true, err
+			}
+			if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
+				if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
+					if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlSpec.TargetTableID); lerr != nil {
+						return ControlJobResult{}, true, lerr
+					}
+				}
 			}
 			return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: false}, true, nil
 		case jobfmt.JobStateSucceeded:
@@ -722,7 +728,7 @@ func controlJobOnce(
 		ca := &commitAuth{
 			principal:  cap.Principal(),
 			tenant:     tn,
-			isCatalog:  owner == metaProc,
+			isCatalog:  kind == jobfmt.JobKindDDL,
 			privileges: privs,
 			audits:     audits,
 		}
@@ -758,12 +764,8 @@ func controlJobOnce(
 		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
 			return ControlJobResult{}, true, err
 		}
-		if dmlTableToRelease != 0 && owner.leases != nil {
-			if lerr := owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, []ids.ObjectID{dmlTableToRelease}, nil); lerr != nil && owner.logger != nil {
-				owner.logger.Debug(ctx, "table job lease release failed after KILL JOB",
-					slog.Any("job_id", dberr.IdentOf(jobID)),
-					slog.Any("error", leaseSyncErrMsg(lerr)))
-			}
+		if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlTableToRelease); lerr != nil {
+			return ControlJobResult{}, true, lerr
 		}
 		return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: true}, true, nil
 	default:
@@ -837,29 +839,30 @@ func authorizeJobControlRecord(
 		if derr != nil {
 			return false, nil, canSeeJobs, derr
 		}
+		nsID, hasNS := sp.TargetNamespaceID.Get()
 		if !found {
 			// Dropped table fallback: require ALL or DROP on the target namespace.
-			if sp.TargetNamespaceID == 0 {
+			if !hasNS {
 				return false, nil, canSeeJobs, nil
 			}
-			schemaName, sfound, serr := names.Schema(sp.TargetNamespaceID)
+			schemaName, sfound, serr := names.Schema(nsID)
 			if serr != nil || !sfound {
 				return false, nil, canSeeJobs, serr
 			}
 			schemaTarget := authz.SchemaTarget(schemaName)
 			if authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAll, Target: schemaTarget}) {
-				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivAll, sp.TargetNamespaceID)}, canSeeJobs, nil
+				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivAll, nsID)}, canSeeJobs, nil
 			}
 			if authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: schemaTarget}) {
-				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivDrop, sp.TargetNamespaceID)}, canSeeJobs, nil
+				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivDrop, nsID)}, canSeeJobs, nil
 			}
 			return false, nil, canSeeJobs, nil
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl {
+		if !isTbl || !hasNS {
 			return false, nil, canSeeJobs, nil
 		}
-		schemaName, objName, _, ofound, oerr := names.Object(sp.TargetNamespaceID, tbl.ID, catalog.KindTable)
+		schemaName, objName, _, ofound, oerr := names.Object(nsID, tbl.ID, catalog.KindTable)
 		if oerr != nil || !ofound {
 			return false, nil, canSeeJobs, oerr
 		}
@@ -875,8 +878,8 @@ func authorizeJobControlRecord(
 			return false, nil, canSeeJobs, nil
 		}
 		outPrivs := []idempotency.PrivilegeEntry{
-			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, dmlPriv, sp.TargetNamespaceID, tbl.ID),
-			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivJob, sp.TargetNamespaceID, tbl.ID),
+			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, dmlPriv, nsID, tbl.ID),
+			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivJob, nsID, tbl.ID),
 		}
 		if _, isCross := sp.Scope.(jobfmt.DMLCrossTenant); isCross && tbl.HasTenant() {
 			if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(tbl.TenantTypeID())}) {

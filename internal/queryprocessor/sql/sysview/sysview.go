@@ -92,12 +92,12 @@ type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value [
 // the delivery of the events of EMIT ASYNC INTO on the shard.
 type ShardLookupFunc func(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error
 
-// JobsLookupFunc scans job record keys (0x06) in [lower, upper) for the
-// QueryMode mode without recording conflict reads: the single target Tenant
-// Shard in ModeTenant, the Meta Shard and the Global Shard in ModeNoTenant
-// (with no Tenant Shard scan), and the Meta Shard, the Global Shard, and
-// every Tenant Shard in ModeCrossTenant, each shard at most once.
-type JobsLookupFunc func(mode catalog.QueryMode, lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error
+// JobsLookupFunc reads each shard selected by mode from a single consistent
+// snapshot per shard without recording conflict reads: the single target
+// Tenant Shard in ModeTenant, the Meta Shard and the Global Shard in
+// ModeNoTenant (with no Tenant Shard access), and the Meta Shard, the Global
+// Shard, and every Tenant Shard in ModeCrossTenant, each shard at most once.
+type JobsLookupFunc func(mode catalog.QueryMode, fn func(shardID ids.ShardID, scan catalog.Scan) error) error
 
 // Context is what a reader of a view reads, in one run of a statement.
 type Context struct {

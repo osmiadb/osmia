@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -349,13 +350,13 @@ func TestTenantFenceUnfencePurgeInvokeRealStopBarrier(t *testing.T) {
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:                jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid},
+				Tenant:                jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid, TypeName: opt.None[string]()},
 				Registration:          jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tok.Sum()},
 				LeaseEpoch:            1,
 				CredentialTenantBound: false,
 			},
 			Statement:         jobfmt.DMLUpdate{},
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     target.ID,
 			FrozenNow:         10,
 		},

@@ -361,9 +361,9 @@ func TestDMLJobRegistrationLimitsSlotsAndStatementLeakProtection(t *testing.T) {
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 			Spec: jobfmt.DMLJobSpec{
-				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false},
+				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: "a", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false},
 				Statement:         jobfmt.DMLUpdate{},
-				TargetNamespaceID: 1,
+				TargetNamespaceID: opt.Some(ids.ObjectID(1)),
 				TargetTableID:     ids.ObjectID(90000 + i),
 				FrozenNow:         1,
 			},
@@ -646,7 +646,7 @@ func TestControlJobDMLTwoShardAndDroppedTableFallback(t *testing.T) {
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             jobfmt.DMLGlobal{LeaseEpoch: 1},
 			Statement:         jobfmt.DMLUpdate{},
-			TargetNamespaceID: nsTarget.ID,
+			TargetNamespaceID: opt.Some(nsTarget.ID),
 			TargetTableID:     ids.ObjectID(999999),
 			FrozenNow:         1,
 		},
@@ -666,7 +666,7 @@ func TestControlJobDMLTwoShardAndDroppedTableFallback(t *testing.T) {
 	// Dropped namespace falls back to admin only.
 	droppedNSRec := droppedRec
 	sp := droppedNSRec.Spec.(jobfmt.DMLJobSpec)
-	sp.TargetNamespaceID = ids.ObjectID(888888)
+	sp.TargetNamespaceID = opt.Some(ids.ObjectID(888888))
 	droppedNSRec.Spec = sp
 	if ok, _, _, err := authorizeJobControlRecord(lpAll, authSnap, v.Scan, droppedNSRec); err != nil || ok {
 		t.Fatalf("non-admin on dropped namespace = (%t, %v), want false", ok, err)

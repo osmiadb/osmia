@@ -130,9 +130,9 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 
 	// Mode 2 and Mode 3 return all DDL jobs; Mode 1 excludes DDL jobs even on a colocated shard.
 	var seenModes []catalog.QueryMode
-	lookup := func(mode catalog.QueryMode, lower, upper []byte, fn func(ids.ShardID, []byte, []byte) error) error {
+	lookup := func(mode catalog.QueryMode, fn func(ids.ShardID, catalog.Scan) error) error {
 		seenModes = append(seenModes, mode)
-		return s.scan(lower, upper, func(k, v []byte) error { return fn("meta", k, v) })
+		return fn("meta", s.scan)
 	}
 
 	c2 := s.context(t, "")
@@ -151,9 +151,9 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 		t.Fatalf("mode 1 returned DDL rows: %v", got)
 	}
 	wantModes := []catalog.QueryMode{
-		catalog.ModeNoTenant, catalog.ModeNoTenant,
-		catalog.ModeCrossTenant, catalog.ModeCrossTenant, catalog.ModeCrossTenant,
-		catalog.ModeTenant, catalog.ModeTenant,
+		catalog.ModeNoTenant,
+		catalog.ModeCrossTenant,
+		catalog.ModeTenant,
 	}
 	if !slices.Equal(seenModes, wantModes) {
 		t.Fatalf("SystemJobsLookup saw modes %v, want %v", seenModes, wantModes)
@@ -183,8 +183,8 @@ func TestSystemJobsErrorsAndAccountCheck(t *testing.T) {
 		Spec:          jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: 3},
 	})
 	lookupFor := func(st *state) JobsLookupFunc {
-		return func(_ catalog.QueryMode, lower, upper []byte, fn func(ids.ShardID, []byte, []byte) error) error {
-			return st.scan(lower, upper, func(k, v []byte) error { return fn("meta", k, v) })
+		return func(_ catalog.QueryMode, fn func(ids.ShardID, catalog.Scan) error) error {
+			return fn("meta", st.scan)
 		}
 	}
 
@@ -236,5 +236,127 @@ func TestSystemJobsErrorsAndAccountCheck(t *testing.T) {
 
 	if _, err := jobMatchesMode(nil, catalog.ModeNoTenant, tenant.Key{}); err == nil {
 		t.Fatal("jobMatchesMode(nil) succeeded, want error")
+	}
+}
+
+func TestSystemJobsDropTypeFallbackAndSingleShardSnapshot(t *testing.T) {
+	sh1 := newState()
+	sh2 := newState()
+	j1 := makeJobID(t, 0x11)
+	ktn := keyspace.ForTenant(99, "gone-tenant")
+	rec := jobfmt.JobRecord{
+		ID:            j1,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     1000,
+		StopSeq:       0,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLSingleTenant{
+				Tenant:                jobfmt.JobTenantRef{TypeID: 99, ID: "gone-tenant", TypeName: opt.Some("public.tk_dropped")},
+				Registration:          jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:            1,
+				CredentialTenantBound: false,
+			},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.Some(ids.ObjectID(1)),
+			TargetTableID:     2,
+			FrozenNow:         1000,
+		},
+	}
+	rawRec, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ak, err := keyspace.ActiveDmlJobKey(ktn, j1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk, err := keyspace.JobStatementKey(ktn, j1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := keyspace.JobRowCursorKey(ktn, j1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encStmt, err := jobfmt.EncodeJobStatement(jobfmt.JobStatement{Statement: "START JOB UPDATE t SET x = $x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encCur, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 0, ProcessedRows: 77, PrimaryKey: []byte{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh1.Put(ak, rawRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh1.Put(sk, encStmt); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh1.Put(ck, encCur); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed cross-tenant record referencing a dropped tenant type also falls back.
+	jFail := makeJobID(t, 0x12)
+	failRec := jobfmt.JobRecord{
+		ID:        jFail,
+		Statement: "",
+		Status: jobfmt.StatusFailed{
+			FinishedAt:   opt.None[ids.EpochMicros](),
+			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 98, ID: "t-dead", TypeName: opt.Some("public.tk_dead")}),
+		},
+		ProcessedRows: 3,
+		StartedAt:     2000,
+		StopSeq:       1,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.Some(ids.ObjectID(1)),
+			TargetTableID:     2,
+			FrozenNow:         2000,
+		},
+	}
+	rawFail, err := jobfmt.EncodeJobRecord(failRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh2.Put(keyspace.JobKey(jFail), rawFail); err != nil {
+		t.Fatal(err)
+	}
+
+	var sh1Calls, sh2Calls int
+	c := newState().crossContext(t)
+	c.SystemJobsLookup = func(_ catalog.QueryMode, fn func(ids.ShardID, catalog.Scan) error) error {
+		if err := fn("shard_1", func(lower, upper []byte, each func([]byte, []byte) error) error {
+			sh1Calls++
+			return sh1.scan(lower, upper, each)
+		}); err != nil {
+			return err
+		}
+		return fn("shard_2", func(lower, upper []byte, each func([]byte, []byte) error) error {
+			sh2Calls++
+			if slices.Equal(lower, sk) || slices.Equal(lower, ck) {
+				t.Fatalf("point read of shard_1 job_data %x fanned out to shard_2", lower)
+			}
+			return sh2.scan(lower, upper, each)
+		})
+	}
+	rows := read(t, systemviews.Jobs, c)
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows (%v), want 2", len(rows), rows)
+	}
+	if !strings.Contains(rows[0], "'public.tk_dropped'") || !strings.Contains(rows[0], "| 77 |") || !strings.Contains(rows[0], "START JOB UPDATE t SET x = $x") {
+		t.Fatalf("row 0 = %q, want dropped tenant type name, processed_rows=77, and statement", rows[0])
+	}
+	if !strings.Contains(rows[1], "'public.tk_dead'") || !strings.Contains(rows[1], "'t-dead'") {
+		t.Fatalf("row 1 = %q, want dropped failed_tenant_type public.tk_dead", rows[1])
+	}
+	if sh1Calls == 0 || sh2Calls != 4 {
+		t.Fatalf("scan counts = (sh1=%d, sh2=%d), want sh2=4 (0x06, 0x2a, 0x28, and jFail's own 0x2b/03 only)", sh1Calls, sh2Calls)
 	}
 }

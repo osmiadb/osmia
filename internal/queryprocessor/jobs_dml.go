@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 
@@ -41,8 +42,9 @@ const (
 	// at least one row has been visited.
 	DMLChunkTargetReadBytes = 4 << 20
 	// DMLChunkTargetWriteBytes bounds estimated key/value bytes written in one
-	// DML job chunk once at least one row has been visited.
-	DMLChunkTargetWriteBytes = 64 << 20
+	// DML job chunk once at least one row has been visited. Kept well below
+	// account.MemoryMax so wide rows split before hitting statement_memory.
+	DMLChunkTargetWriteBytes = 32 << 20
 )
 
 func keyspaceTenantOf(tn tenant.Key) keyspace.Tenant {
@@ -238,9 +240,28 @@ func startDMLJobOnce(
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
+	targetTbl, dmlStmt, err := dmlJobTargetOf(cp.Bound.Plan)
+	if err != nil {
+		recordOutcome(err, nil)
+		return StartJobResult{}, TxMeta{}, err
+	}
+	boundTargetID, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
+	if err != nil {
+		recordOutcome(err, nil)
+		return StartJobResult{}, TxMeta{}, err
+	}
+	if boundTargetID != targetTbl.Def.ID {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("DML target table ID mismatch: %d != %d", boundTargetID, targetTbl.Def.ID))
+	}
+	pos := j.Statement.Pos()
+	if pos < 0 || pos >= len(parsed.Text) {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("inner DML statement offset %d out of range for SQL length %d", pos, len(parsed.Text)))
+	}
+	rawSQL := parsed.Text[pos:]
 	payloadBytes, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
-		RawSQL: syntax.FormatDMLJobInner(j),
-		Params: encodedParams,
+		RawSQL:             rawSQL,
+		Params:             encodedParams,
+		ReferencedTableIDs: refTableIDs,
 	})
 	if err != nil {
 		recordOutcome(err, nil)
@@ -265,11 +286,6 @@ func startDMLJobOnce(
 		return StartJobResult{}, TxMeta{}, err
 	}
 
-	targetTbl, dmlStmt, err := dmlJobTargetOf(cp.Bound.Plan)
-	if err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
 	if len(targetTbl.Def.OnDeleteEmits) > 0 {
 		err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
 		recordOutcome(err, nil)
@@ -374,6 +390,10 @@ func startDMLJobOnce(
 		}
 	}()
 
+	tenantType, err := resolveTenantTypeIdent(p, req.Tenant)
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, err
+	}
 	var scope jobfmt.DMLScope
 	if id, hasTenant := req.Tenant.Get(); hasTenant {
 		var regScope jobfmt.DMLRegistrationScope = jobfmt.DMLRegistrationUnbound{}
@@ -381,8 +401,12 @@ func startDMLJobOnce(
 			regScope = jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: req.Fence.Sum()}
 		}
 		_, credBound := req.Cap.Principal().Scope().Tenant()
+		typeName := opt.None[string]()
+		if tt, hasTT := tenantType.Get(); hasTT {
+			typeName = opt.Some(tt.String())
+		}
 		scope = jobfmt.DMLSingleTenant{
-			Tenant:                jobfmt.JobTenantRef{TypeID: req.Tenant.TypeID(), ID: id},
+			Tenant:                jobfmt.JobTenantRef{TypeID: req.Tenant.TypeID(), ID: id, TypeName: typeName},
 			Registration:          regScope,
 			LeaseEpoch:            leaseEpoch,
 			CredentialTenantBound: credBound,
@@ -402,7 +426,7 @@ func startDMLJobOnce(
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             scope,
 			Statement:         dmlStmt,
-			TargetNamespaceID: targetNamespaceID,
+			TargetNamespaceID: opt.Some(targetNamespaceID),
 			TargetTableID:     targetTableID,
 			FrozenNow:         ids.EpochMicros(math.MaxInt64),
 		},
@@ -465,10 +489,6 @@ func startDMLJobOnce(
 		keyState.size = idempotency.RecordSize(keyState.record, response, keyState.fence, privBytes)
 	}
 
-	tenantType, err := resolveTenantTypeIdent(p, req.Tenant)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
 	var audits []interactive.AuditEntry
 	if entry, ok := buildAuditEntry(parsed, req.Tenant, tenantType); ok {
 		entry.JobID = opt.Some(jobID)
@@ -521,8 +541,10 @@ func startDMLJobOnce(
 			}
 		}
 		if rerr := reg.Resolve(context.WithoutCancel(ctx), ro); rerr != nil {
-			if err == nil {
-				err = mapLeaseErr(rerr)
+			if err == nil && p.logger != nil {
+				p.logger.Debug(ctx, "table job lease resolution failed after DML job commit",
+					slog.Any("job_id", dberr.IdentOf(jobID)),
+					slog.Any("error", leaseSyncErrMsg(rerr)))
 			}
 		}
 	}
@@ -548,6 +570,44 @@ func dmlJobTargetOf(pl plan.Plan) (bind.Table, jobfmt.DMLStatement, error) {
 	default:
 		return bind.Table{}, nil, dberr.Internal(fmt.Errorf("unexpected bound DML job plan %T", pl))
 	}
+}
+
+// dmlJobTableIDs returns the target table ID and the strictly ascending,
+// deduplicated list of non-target table IDs referenced by pl's scans,
+// subqueries, WITH CTEs, and LINK paths.
+func dmlJobTableIDs(pl plan.Plan) (targetID ids.ObjectID, refIDs []ids.ObjectID, err error) {
+	target, _, err := dmlJobTargetOf(pl)
+	if err != nil {
+		return 0, nil, err
+	}
+	if target.Def == nil || target.Def.ID == 0 {
+		return 0, nil, dberr.Internal(errors.New("bound DML job target table has no object ID"))
+	}
+	targetID = target.Def.ID
+	for _, sc := range plan.Scans(pl) {
+		if sc.Table.Def == nil || sc.Table.Def.ID == 0 || sc.Table.Def.ID == targetID {
+			continue
+		}
+		refIDs = append(refIDs, sc.Table.Def.ID)
+	}
+	for _, path := range plan.Paths(pl) {
+		if path.Target.Def == nil || path.Target.Def.ID == 0 || path.Target.Def.ID == targetID {
+			continue
+		}
+		refIDs = append(refIDs, path.Target.Def.ID)
+	}
+	if len(refIDs) == 0 {
+		return targetID, nil, nil
+	}
+	slices.Sort(refIDs)
+	return targetID, slices.Compact(refIDs), nil
+}
+
+func releaseKilledDMLJobLease(ctx context.Context, owner *Processor, jobID ids.JobID, tableID ids.ObjectID) error {
+	if tableID == 0 || owner.leases == nil {
+		return nil
+	}
+	return mapLeaseErr(owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, []ids.ObjectID{tableID}, nil))
 }
 
 func encodeDMLJobParams(table bind.ParamTable, params ParamMap) ([]jobfmt.NamedParamValue, error) {

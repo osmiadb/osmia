@@ -61,7 +61,7 @@ func makeModelDMLJob(
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             scope,
 			Statement:         stmt,
-			TargetNamespaceID: 0,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
 			TargetTableID:     targetTableID,
 			FrozenNow:         startedAt,
 		},
@@ -129,8 +129,8 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 		tblOrphanPartner    = ids.ObjectID(46)
 		tblDropped          = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	tn2 := keyspace.ForTenant(1, "t2")
 	noTn := keyspace.NoTenant()
@@ -167,7 +167,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 	t1KillOrphanRes, rawT1KillOrphanRes := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006205", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 10, 69, 1)
 	s2Paused, rawS2Paused := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006301", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 7, 70, 3)
 
-	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil})
+	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil, ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatal(err)
 	}

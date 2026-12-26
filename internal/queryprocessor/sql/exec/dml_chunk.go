@@ -114,6 +114,9 @@ func (d *tableDML) scanChunkRows(
 		lastPKBytes         []byte
 		whereExpr, hasWhere = where.Get()
 	)
+	limitHit := func() bool {
+		return writeBytes >= opts.MaxWriteBytes || d.acct.Memory() >= account.MemoryMax/2
+	}
 	type candidateRow struct {
 		key  []byte
 		size int64
@@ -148,7 +151,7 @@ func (d *tableDML) scanChunkRows(
 		}
 		hitWriteLimit := false
 		for i, cand := range batch {
-			if scannedRows > 0 && writeBytes >= opts.MaxWriteBytes {
+			if scannedRows > 0 && limitHit() {
 				reachedEnd = false
 				hitWriteLimit = true
 				break
@@ -201,7 +204,7 @@ func (d *tableDML) scanChunkRows(
 		if !batchFull {
 			break
 		}
-		if scannedRows >= opts.MaxRows || writeBytes >= opts.MaxWriteBytes {
+		if scannedRows >= opts.MaxRows || limitHit() {
 			reachedEnd = false
 			break
 		}

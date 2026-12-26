@@ -578,8 +578,8 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		tblOrphanPartner    = ids.ObjectID(56)
 		tblDropped          = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	tn2 := keyspace.ForTenant(1, "t2")
 	noTn := keyspace.NoTenant()
@@ -635,7 +635,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			StartedAt:     ids.EpochMicros(tBase / 1000),
 			StopSeq:       stopSeq,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: stmt, TargetNamespaceID: 0, TargetTableID: target, FrozenNow: ids.EpochMicros(tBase / 1000)},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: stmt, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: target, FrozenNow: ids.EpochMicros(tBase / 1000)},
 		}
 		enc, err := jobfmt.EncodeJobRecord(rec)
 		if err != nil {
@@ -707,7 +707,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 	t1KillOrphanRes, rawT1KillOrphanRes := makeDML("019512ef-0000-7000-8000-000000007208", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 10, 1)
 	s2Paused, rawS2Paused := makeDML("019512ef-0000-7000-8000-000000007301", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 7, 1)
 
-	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil})
+	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil, ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatal(err)
 	}

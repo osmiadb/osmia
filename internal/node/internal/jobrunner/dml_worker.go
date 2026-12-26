@@ -43,7 +43,7 @@ func (r *Runner) runDMLTask(ctx context.Context, cfg *Config, w *shardWorker, ta
 		if out.Done {
 			delete(w.dmlChunkSizes, task.JobID)
 		} else {
-			w.dmlChunkSizes[task.JobID] = queryprocessor.DMLChunkMaxRows
+			w.dmlChunkSizes[task.JobID] = min(queryprocessor.DMLChunkMaxRows, max(maxRows+1, maxRows+min(maxRows/2, 512)))
 		}
 		w.mu.Unlock()
 		if out.Done && !hasMore {
@@ -51,9 +51,14 @@ func (r *Runner) runDMLTask(ctx context.Context, cfg *Config, w *shardWorker, ta
 		}
 		return background.Next{More: true}, nil
 	case queryprocessor.DMLChunkConflict:
+		w.mu.Lock()
+		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
+		w.dmlChunkSizes[task.JobID] = max(1, maxRows/2)
+		w.mu.Unlock()
 		return background.Next{After: conflictBackoffInterval}, nil
 	case queryprocessor.DMLChunkTooLarge:
 		w.mu.Lock()
+		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
 		w.dmlChunkSizes[task.JobID] = max(1, maxRows/2)
 		w.mu.Unlock()
 		return background.Next{More: true}, nil
@@ -64,7 +69,14 @@ func (r *Runner) runDMLTask(ctx context.Context, cfg *Config, w *shardWorker, ta
 			return background.Next{}, nil
 		}
 		return background.Next{More: true}, nil
-	case queryprocessor.DMLChunkBackgroundPaused, queryprocessor.DMLChunkNotLeader:
+	case queryprocessor.DMLChunkBackgroundPaused:
+		return background.Next{}, nil
+	case queryprocessor.DMLChunkNotLeader:
+		if cfg.ShardLeading(w.shardID) {
+			// The Data Shard itself still leads; Meta or a dependency was
+			// unavailable, so retry instead of sleeping without a timer.
+			return background.Next{After: retryInterval}, nil
+		}
 		return background.Next{}, nil
 	default:
 		return background.Next{After: retryInterval}, nil

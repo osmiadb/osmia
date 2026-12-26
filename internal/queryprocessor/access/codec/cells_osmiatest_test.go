@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -212,5 +213,47 @@ func TestRowMarksPopulatedOnEncodeAndEncodeFrom(t *testing.T) {
 	m2, ok := next.Mark(colB)
 	if !ok || m2 != m {
 		t.Fatalf("EncodeFrom copied Row.Mark = (%+v, %t), want %+v", m2, ok, m)
+	}
+}
+
+// The row that EncodeFrom gives has the mark of each cell of a column that it
+// writes, which what counts the writes of a delete of that row reads.
+func TestRowMarksOfAWrittenColumnOfEncodeFrom(t *testing.T) {
+	restore := SetCellSplitForTest(int(CellMinimum))
+	defer restore()
+
+	def := catalog.NewTable(102)
+	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "b", Type: types.Of(types.Bytes)}} {
+		if _, err := def.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("t_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	tbl := Prepare(catalog.TableRef{Def: def, Name: "public.mkw"})
+	r, err := Encode(tbl, []types.Value{types.Int64Value(1), types.BytesValue("tiny")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := tbl.DecodeStored(r.Key(), r.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := st.Row(nil, NewNeed(2).Value(0).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := types.BytesValue(string(bytes.Repeat([]byte("y"), int(CellMinimum)+10)))
+	next, err := EncodeFrom(tbl, old, []types.Value{types.Int64Value(1), big}, []bool{false, true}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Cells()) != 1 {
+		t.Fatalf("EncodeFrom gave %d cells, want 1", len(next.Cells()))
+	}
+	want := []ColumnMark{{ColumnID: 2, Mark: next.Cells()[0].Mark}}
+	if got := next.Marks(); !slices.Equal(got, want) {
+		t.Errorf("EncodeFrom marks = %+v, want %+v", got, want)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -255,27 +254,30 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	probeMask := probeColumnMask(def)
 	probeNeed := maskNeed(probeMask)
 	cellAcct := account.NewRequest(context.Background(), rw.t.Tenant, account.User).Transaction(func() error { return nil }).Statement()
-	claimByOrigin := map[string]txn.RowChange{}
-	for _, ch := range changes {
+	// candidates holds, for each origin, the indexes of the puts that name it.
+	// Several puts can name one origin, as the two puts of a swap of primary
+	// keys in one statement do, so the claim of an old row belongs to one
+	// change and not to its origin.
+	candidates := map[string][]int{}
+	for i, ch := range changes {
 		if !ch.Deleted && ch.Origin != nil {
-			claimByOrigin[string(ch.Origin)] = ch
+			candidates[string(ch.Origin)] = append(candidates[string(ch.Origin)], i)
 		}
 	}
-	claims := map[string]rowClaimKind{}
+	claims := make([]rowClaimKind, len(changes))
 	var out []Change
 	var outSteps []opt.Val[int]
 	// Pass 1: remove every unclaimed pre-transaction row completely (deleted
-	// rows, same-key DELETE+INSERT replacements, overwritten targets,
-	// cross-tenant moves, and RowID mismatches) and remove only table_row,
-	// row_cell, and UNIQUE entries of same-tenant moved origins before Pass 2
-	// writes any put.
+	// rows, same-key DELETE+INSERT replacements, overwritten targets, and
+	// RowID mismatches) and remove only table_row, row_cell, and UNIQUE
+	// entries of moved origins before Pass 2 writes any put.
 	for _, ch := range changes {
-		compactOld, claim, err := rebuildRemoveOne(def, &t, ch, claimByOrigin, removeNeed, probeNeed, before, w, cw, cellAcct, probeMask)
+		compactOld, claim, err := rebuildRemoveOne(def, &t, ch, changes, candidates[string(ch.Key)], removeNeed, probeNeed, before, w, cw, cellAcct, probeMask)
 		if err != nil {
 			return err
 		}
-		if claim != rowClaimNone {
-			claims[string(ch.Key)] = claim
+		if c, ok := claim.Get(); ok {
+			claims[c.change] = c.kind
 			continue
 		}
 		if c, ok := compactOld.Get(); ok {
@@ -288,15 +290,11 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	written := make([][]writtenEntry, len(sets))
 	// Pass 2: stream one updated/inserted row at a time, releasing loaded cell
 	// payloads before advancing to the next row.
-	for _, ch := range changes {
+	for i, ch := range changes {
 		if ch.Deleted {
 			continue
 		}
-		var claim rowClaimKind
-		if ch.Origin != nil {
-			claim = claims[string(ch.Origin)]
-		}
-		c, err := b.rebuildOneRow(&t, old, def, rw.t.Name, rw.t.NameIdent, ch, claim, hasHidden, prevNeed, chNeed, newChecks, before, cw, cellAcct, written, probeMask)
+		c, err := b.rebuildOneRow(&t, old, def, rw.t.Name, rw.t.NameIdent, ch, claims[i], hasHidden, prevNeed, chNeed, newChecks, before, cw, cellAcct, written, probeMask)
 		if err != nil {
 			return err
 		}
@@ -319,8 +317,15 @@ type rowClaimKind uint8
 const (
 	rowClaimNone rowClaimKind = iota
 	rowClaimInPlace
-	rowClaimMovedSameTenant
+	rowClaimMoved
 )
+
+// rowClaim is the claim of one old row by the change that updates it: the
+// index of the change in the changes of the table, and how it updates it.
+type rowClaim struct {
+	change int
+	kind   rowClaimKind
+}
 
 func maskNeed(mask []bool) codec.Need {
 	nb := codec.NewNeed(len(mask))
@@ -347,91 +352,94 @@ func sameRowID(def *catalog.Table, oldRaw, chVal []byte) (bool, error) {
 	return oldRID == chRID || (oldRID != 0 && chRID == 0), nil
 }
 
-func sameKeyTenant(def *catalog.Table, k1, k2 []byte) bool {
-	if !def.HasTenant() {
-		return true
+// claimantOf returns the first change of candidates whose row is the old row
+// oldRaw, and none when no candidate has its row ID.
+func claimantOf(def *catalog.Table, oldRaw []byte, changes []txn.RowChange, candidates []int) (opt.Val[int], error) {
+	for _, i := range candidates {
+		same, err := sameRowID(def, oldRaw, changes[i].Value)
+		if err != nil {
+			return opt.None[int](), err
+		}
+		if same {
+			return opt.Some(i), nil
+		}
 	}
-	_, t1, _, err1 := tablekey.DecodeTableRowPrefix(k1, def.TenantTypeID())
-	_, t2, _, err2 := tablekey.DecodeTableRowPrefix(k2, def.TenantTypeID())
-	return err1 == nil && err2 == nil && t1 == t2
+	return opt.None[int](), nil
 }
 
 func rebuildRemoveOne(
 	def *catalog.Table,
 	t *codec.Table,
 	ch txn.RowChange,
-	claimByOrigin map[string]txn.RowChange,
+	changes []txn.RowChange,
+	candidates []int,
 	removeNeed, probeNeed codec.Need,
 	before func([]byte) ([]byte, bool, error),
 	w txn.RowWriter,
 	cw *changeWriter,
 	cellAcct *account.Statement,
 	probeMask []bool,
-) (compact opt.Val[Change], claim rowClaimKind, err error) {
+) (compact opt.Val[Change], claim opt.Val[rowClaim], err error) {
 	oldRaw, found, err := before(ch.Key)
 	if err != nil {
-		return opt.None[Change](), rowClaimNone, err
+		return opt.None[Change](), opt.None[rowClaim](), err
 	}
 	if !found {
 		if ch.Deleted {
 			if err := w.DeleteRow(ch.Key, &rows{t: t, from: ch.Origin}); err != nil {
-				return opt.None[Change](), rowClaimNone, err
+				return opt.None[Change](), opt.None[rowClaim](), err
 			}
 		}
-		return opt.None[Change](), rowClaimNone, nil
+		return opt.None[Change](), opt.None[rowClaim](), nil
 	}
-	if cl, ok := claimByOrigin[string(ch.Key)]; ok {
-		matchRID, rerr := sameRowID(def, oldRaw, cl.Value)
-		if rerr != nil {
-			return opt.None[Change](), rowClaimNone, rerr
+	claimant, err := claimantOf(def, oldRaw, changes, candidates)
+	if err != nil {
+		return opt.None[Change](), opt.None[rowClaim](), err
+	}
+	if n, ok := claimant.Get(); ok {
+		if bytes.Equal(changes[n].Key, ch.Key) {
+			return opt.None[Change](), opt.Some(rowClaim{change: n, kind: rowClaimInPlace}), nil
 		}
-		if matchRID {
-			if bytes.Equal(cl.Origin, cl.Key) {
-				return opt.None[Change](), rowClaimInPlace, nil
-			}
-			if sameKeyTenant(def, cl.Origin, cl.Key) {
-				rowScope := cellAcct.Scope()
-				defer rowScope.Release()
-				st, err := t.DecodeStored(ch.Key, oldRaw)
-				if err != nil {
-					return opt.None[Change](), rowClaimNone, err
-				}
-				oldRow, err := st.Row(&originCellLookup{before: before, scope: rowScope, loaded: map[string][]byte{}}, probeNeed)
-				if err != nil {
-					return opt.None[Change](), rowClaimNone, err
-				}
-				if err := cw.removeRowAndCells(oldRow.Key(), oldRow.Marks()); err != nil {
-					return opt.None[Change](), rowClaimNone, err
-				}
-				if err := cw.removeEntries(Change{Old: opt.Some(oldRow), N: -1}); err != nil {
-					return opt.None[Change](), rowClaimNone, err
-				}
-				return opt.None[Change](), rowClaimMovedSameTenant, nil
-			}
+		rowScope := cellAcct.Scope()
+		defer rowScope.Release()
+		st, err := t.DecodeStored(ch.Key, oldRaw)
+		if err != nil {
+			return opt.None[Change](), opt.None[rowClaim](), err
 		}
+		oldRow, err := st.Row(&originCellLookup{before: before, scope: rowScope, loaded: map[string][]byte{}}, probeNeed)
+		if err != nil {
+			return opt.None[Change](), opt.None[rowClaim](), err
+		}
+		if err := cw.removeRowAndCells(oldRow.Key(), oldRow.Marks()); err != nil {
+			return opt.None[Change](), opt.None[rowClaim](), err
+		}
+		if err := cw.removeEntries(Change{Old: opt.Some(oldRow), N: -1}); err != nil {
+			return opt.None[Change](), opt.None[rowClaim](), err
+		}
+		return opt.None[Change](), opt.Some(rowClaim{change: n, kind: rowClaimMoved}), nil
 	}
 	rowScope := cellAcct.Scope()
 	defer rowScope.Release()
 	st, err := t.DecodeStored(ch.Key, oldRaw)
 	if err != nil {
-		return opt.None[Change](), rowClaimNone, err
+		return opt.None[Change](), opt.None[rowClaim](), err
 	}
 	oldRow, err := st.Row(&originCellLookup{before: before, scope: rowScope, loaded: map[string][]byte{}}, removeNeed)
 	if err != nil {
-		return opt.None[Change](), rowClaimNone, err
+		return opt.None[Change](), opt.None[rowClaim](), err
 	}
 	if err := cw.removeRowAndCells(oldRow.Key(), oldRow.Marks()); err != nil {
-		return opt.None[Change](), rowClaimNone, err
+		return opt.None[Change](), opt.None[rowClaim](), err
 	}
 	c := Change{Old: opt.Some(oldRow), N: -1}
 	pc, err := cw.prepareOne(c, nil, nil, nil)
 	if err != nil {
-		return opt.None[Change](), rowClaimNone, err
+		return opt.None[Change](), opt.None[rowClaim](), err
 	}
 	if err := cw.removeSecondary(c, pc); err != nil {
-		return opt.None[Change](), rowClaimNone, err
+		return opt.None[Change](), opt.None[rowClaim](), err
 	}
-	return opt.Some(cloneWithoutCells(c, probeMask)), rowClaimNone, nil
+	return opt.Some(cloneWithoutCells(c, probeMask)), opt.None[rowClaim](), nil
 }
 
 func (b Builder) rebuildOneRow(
@@ -528,7 +536,7 @@ func (b Builder) rebuildOneRow(
 		if err := cw.removeCellOps(pc.cells); err != nil {
 			return Change{}, err
 		}
-	case rowClaimMovedSameTenant:
+	case rowClaimMoved:
 		// Pass 1 already removed old table_row, row_cell, and UNIQUE entries.
 		// Diff only row ID map / bitmap state so unchanged bits stay untouched.
 		if err := cw.removeRowIDSecondary(c, pc); err != nil {

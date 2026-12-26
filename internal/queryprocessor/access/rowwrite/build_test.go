@@ -403,11 +403,12 @@ func (w *run) begin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			kv, err := st.Row(nil, codec.Every())
+			pos, _ := w.tbl.Def.ColumnIndex(w.tbl.Def.PrimaryKey.Columns[0])
+			kv, err := st.Row(nil, codec.NewNeed(len(w.tbl.Def.Columns)).Value(int(pos)).Build())
 			if err != nil {
 				t.Fatal(err)
 			}
-			w.ids[kv.Values()[0].AsInt64()] = true
+			w.ids[kv.Values()[pos].AsInt64()] = true
 		}
 	}
 }
@@ -445,11 +446,23 @@ func (w *run) current(t *testing.T, id int64) codec.KVRow {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, err := st.Row(nil, codec.Every())
+	row, err := st.Row(tableWriterLookup{w: w.tx}, codec.Every())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return row
+}
+
+// statement writes the changes as one statement.
+func (w *run) statement(t *testing.T, changes ...Change) {
+	t.Helper()
+	stmt, err := w.tx.BeginStatement(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Apply(w.tx, stmt, &w.tbl, "VALUES", changes...); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
 }
 
 // random writes n statements that each change one row of the rows of the
@@ -955,5 +968,170 @@ func TestARowOfATenantBuildsAgainInItsTenant(t *testing.T) {
 	got := buildRows(t, tbl, renamed, nil, txn.RowChange{Key: row.Key(), Value: value})
 	if v, ok := got.puts[string(row.Key())]; !ok || !bytes.Equal(v, value) {
 		t.Errorf("the put builds %x at %x, want %x", v, row.Key(), value)
+	}
+}
+
+// wantSameState fails the test when the writes that BuildAgain builds again
+// with def give another state than the writes of the statements, and returns
+// that state.
+func (w *run) wantSameState(t *testing.T, def *catalog.Table) map[string][]byte {
+	t.Helper()
+	req, again, err := w.commit(t, def)
+	if err != nil {
+		t.Fatalf("BuildAgain: %v", err)
+	}
+	got, want := w.after(again), w.after(req)
+	if !maps.EqualFunc(got, want, bytes.Equal) {
+		for k, v := range want {
+			if !bytes.Equal(got[k], v) {
+				t.Errorf("key %x = %x, want %x", k, got[k], v)
+			}
+		}
+		for k, v := range got {
+			if _, ok := want[k]; !ok {
+				t.Errorf("key %x = %x, want none", k, v)
+			}
+		}
+	}
+	return got
+}
+
+// One statement that moves rows among their primary keys gives several puts
+// one origin, and BuildAgain still builds the state of the statements.
+func TestBuildAgainOfAPrimaryKeySwapInOneStatement(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// to holds the new ID of the row of each old ID, from 1.
+		to []int64
+	}{
+		{name: "swap", to: []int64{2, 1}},
+		{name: "rotation", to: []int64{2, 3, 1}},
+		{name: "reverse rotation", to: []int64{3, 1, 2}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := rand.New(rand.NewPCG(1, 2))
+			tbl := items(t)
+			var ids []int64
+			for i := range c.to {
+				ids = append(ids, int64(i+1))
+			}
+			w := newWrites(t, tbl, r, ids...)
+			var changes []Change
+			for i, to := range c.to {
+				old := w.current(t, int64(i+1))
+				values := slices.Clone(old.Values())
+				values[0] = types.Int64Value(to)
+				changes = append(changes, Change{Old: opt.Some(old), New: encoded(t, tbl, values), N: i})
+			}
+			w.statement(t, changes...)
+			w.wantSameState(t, renamed(tbl.Def))
+		})
+	}
+}
+
+// A row that moves to another tenant takes a row ID from the counter of that
+// tenant, which can be the row ID that it had, and BuildAgain builds the row
+// ID map, the bits, and the reverse entry of each tenant.
+func TestBuildAgainOfAMoveToAnotherTenantAndBack(t *testing.T) {
+	def := catalog.NewTable(16)
+	for _, c := range []catalog.Column{{Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {Name: "id", Type: int64Type}, {Name: "code", Type: nullString}} {
+		if _, err := def.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	def.TenantColumn = 1
+	def.TenantType = typestest.TenantTypeID
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddIndex(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddUnique("code_key", []catalog.ColumnID{3}); err != nil {
+		t.Fatal(err)
+	}
+	tblA := codec.Prepare(catalog.TableRef{Def: def, Name: "public.moved"})
+	tblA.Tenant = tenantID(t, "a")
+	tblB := tblA
+	tblB.Tenant = tenantID(t, "b")
+	row := func(tbl codec.Table, tn string) *codec.Row {
+		return encoded(t, tbl, []types.Value{types.StringValue(tn), types.Int64Value(1), types.StringValue("c")})
+	}
+	renamed := def.Clone()
+	renamed.Columns[2].Name = "renamed"
+
+	for _, c := range []struct {
+		name string
+		back bool
+	}{{name: "move"}, {name: "move and back", back: true}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := &run{tbl: tblA, base: map[string][]byte{}, lead: &accessTestLeader{counters: map[string]uint64{}}}
+			w.begin(t)
+			w.statement(t, Change{New: row(tblA, "a")})
+			req, failure, err := w.tx.Request()
+			if err != nil || failure != nil {
+				t.Fatalf("Request: %v, %v", failure, err)
+			}
+			applyRequest(w.base, req)
+			w.base[string(catalog.DescriptorKey(def.ID))] = encodedDefinition(t, def)
+			w.begin(t)
+
+			current := func(tbl codec.Table, key []byte) codec.KVRow {
+				v, found, err := w.tx.Lookup(key)
+				if err != nil || !found {
+					t.Fatalf("Lookup of the row: %v, %v", found, err)
+				}
+				st, err := tbl.DecodeStored(key, v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				kv, err := st.Row(nil, codec.Every())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return kv
+			}
+			a, b := row(tblA, "a"), row(tblB, "b")
+			w.tbl = tblB
+			w.statement(t, Change{Old: opt.Some(current(tblA, a.Key())), New: b})
+			if c.back {
+				w.tbl = tblA
+				w.statement(t, Change{Old: opt.Some(current(tblB, b.Key())), New: row(tblA, "a")})
+			}
+			w.wantSameState(t, renamed)
+		})
+	}
+}
+
+// The claim of an old row is for a change whose row has its row ID.
+func TestSameRowID(t *testing.T) {
+	ids7, ids8 := codec.PrependRowID(nil, 7), codec.PrependRowID(nil, 8)
+	// none holds a field and no row ID, and bad holds a row ID prefix that
+	// does not decode.
+	none, bad := []byte{1, 0}, []byte{0}
+	withIDs := items(t).Def
+	shared := withIDs.Clone()
+	shared.Shared = true
+	for _, c := range []struct {
+		name     string
+		def      *catalog.Table
+		old, new []byte
+		want     bool
+		wantErr  bool
+	}{
+		{name: "one row ID", def: withIDs, old: ids7, new: ids7, want: true},
+		{name: "another row ID", def: withIDs, old: ids7, new: ids8},
+		{name: "no new row ID", def: withIDs, old: ids7, new: none, want: true},
+		{name: "no old row ID", def: withIDs, old: none, new: ids7},
+		{name: "a shared table", def: shared, old: ids7, new: ids8, want: true},
+		{name: "an old value that does not decode", def: withIDs, old: bad, new: ids7, wantErr: true},
+		{name: "a new value that does not decode", def: withIDs, old: ids7, new: bad, wantErr: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := sameRowID(c.def, c.old, c.new)
+			if got != c.want || (err != nil) != c.wantErr {
+				t.Errorf("sameRowID = %v, %v; want %v, error %v", got, err, c.want, c.wantErr)
+			}
+		})
 	}
 }

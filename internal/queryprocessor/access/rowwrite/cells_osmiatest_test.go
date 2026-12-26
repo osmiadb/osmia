@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -856,7 +858,7 @@ func TestCellReadPathsPassAccount(t *testing.T) {
 	}
 }
 
-func TestBuildAgainMoveAndSwapPreservesUniqueAndCells(t *testing.T) {
+func TestBuildAgainMoveOntoADeletedRowPreservesUniqueAndCells(t *testing.T) {
 	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
 	defer restore()
 
@@ -966,17 +968,225 @@ func TestBuildAgainMoveAndSwapPreservesUniqueAndCells(t *testing.T) {
 		{Key: m2Null.Key(), Value: codec.PrependRowID(m2Null.Value(), 1), Origin: r1.Key(), Step: opt.Some(1)},
 	}, 1, 1)
 
-	// Case 2: Swap PK + UNIQUE + untouched external cells: id=1 <-> id=2.
-	s1, err := codec.Encode(tblOld, []types.Value{types.Int64Value(2), types.Int64Value(100), big1})
+}
+
+// A statement that swaps the primary keys of two rows with cells that it does
+// not change gives both puts one origin, and BuildAgain still builds each
+// row with its own cell and UNIQUE entry.
+func TestBuildAgainOfAPrimaryKeySwapKeepsTheCells(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	def := catalog.NewTable(96)
+	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "u", Type: types.Of(types.Int64)}, {Name: "big", Type: types.Of(types.Bytes)}} {
+		if _, err := def.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("t_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddUnique("t_u", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.sw"})
+	row := func(id int64) *codec.Row {
+		big := bytes.Repeat([]byte{byte('0' + id)}, int(codec.CellMinimum)+int(id))
+		return encoded(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(100 * id), types.BytesValue(string(big))})
+	}
+	w := &run{tbl: tbl, base: map[string][]byte{}, lead: &accessTestLeader{counters: map[string]uint64{}}}
+	w.begin(t)
+	w.statement(t, Change{New: row(1)}, Change{New: row(2), N: 1})
+	req, failure, err := w.tx.Request()
+	if err != nil || failure != nil {
+		t.Fatalf("Request: %v, %v", failure, err)
+	}
+	applyRequest(w.base, req)
+	w.base[string(catalog.DescriptorKey(def.ID))] = encodedDefinition(t, def)
+	w.begin(t)
+
+	var changes []Change
+	for i, id := range []int64{1, 2} {
+		old := w.current(t, id)
+		values := slices.Clone(old.Values())
+		values[0] = types.Int64Value(3 - id)
+		changes = append(changes, Change{Old: opt.Some(old), New: encoded(t, tbl, values), N: i})
+	}
+	w.statement(t, changes...)
+	renamed := def.Clone()
+	renamed.Columns[1].Name = "renamed"
+	state := w.wantSameState(t, renamed)
+
+	get := func(k []byte) ([]byte, bool, error) {
+		v, ok := state[string(k)]
+		return v, ok, nil
+	}
+	if err := codec.VerifyRowCells(func(lo, hi []byte, fn func(k, v []byte) error) error {
+		for _, k := range slices.Sorted(maps.Keys(state)) {
+			if k >= string(lo) && (hi == nil || k < string(hi)) {
+				if err := fn([]byte(k), state[k]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}, get); err != nil {
+		t.Fatalf("VerifyRowCells: %v", err)
+	}
+}
+
+// discardWriter takes the writes that a commit builds again and keeps none,
+// so that the heap holds only what Rows retains.
+type discardWriter struct{ *rebuildOrderSink }
+
+func (discardWriter) Put([]byte, []byte) error              { return nil }
+func (discardWriter) Delete([]byte) error                   { return nil }
+func (discardWriter) PutRow([]byte, []byte, txn.Rows) error { return nil }
+func (discardWriter) DeleteRow([]byte, txn.Rows) error      { return nil }
+func (discardWriter) SetBitmapBit([]byte, uint16) error     { return nil }
+func (discardWriter) ClearBitmapBit([]byte, uint16) error   { return nil }
+
+// BuildAgain holds the cells of one row at a time: what Rows retains on the
+// heap while it reads the cells of the next row does not grow with the rows
+// that it built or removed.
+func TestBuildAgainRetainsTheCellsOfOneRow(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	const (
+		numRows = 32
+		cellLen = 1 << 20
+		// retainedMax holds the old and the new cell of one row, and is
+		// far below the cells of all the rows.
+		retainedMax = 8 << 20
+	)
+	def := catalog.NewTable(97)
+	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "k", Type: types.Of(types.Int64)}} {
+		if _, err := def.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	arrType, err := types.ArrayOf(types.Of(types.String))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, err := codec.Encode(tblOld, []types.Value{types.Int64Value(1), types.Int64Value(200), big2})
+	arrID, err := def.AddColumn("arr", arrType)
 	if err != nil {
 		t.Fatal(err)
 	}
-	run("swap_pk_and_unique", []txn.RowChange{
-		{Key: s1.Key(), Value: codec.PrependRowID(s1.Value(), 1), Origin: r1.Key(), Step: opt.Some(0)},
-		{Key: s2.Key(), Value: codec.PrependRowID(s2.Value(), 2), Origin: r2.Key(), Step: opt.Some(1)},
-	}, 2, 2)
+	if err := def.SetPrimaryKey("t_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddIndex(arrID); err != nil {
+		t.Fatal(err)
+	}
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.one_row"})
+	renamed := def.Clone()
+	renamed.Columns[1].Name = "k2"
+	elems := make([]types.Value, 4)
+	for i := range elems {
+		elems[i] = types.StringValue(fmt.Sprintf("%d%s", i, strings.Repeat("a", cellLen/len(elems))))
+	}
+	row := func(id, k int64) *codec.Row {
+		return encoded(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(k), types.ArrayValue(elems)})
+	}
+
+	for _, c := range []struct {
+		name    string
+		deleted bool
+	}{{name: "update"}, {name: "delete", deleted: true}} {
+		t.Run(c.name, func(t *testing.T) {
+			before := map[string][]byte{}
+			var changes []txn.RowChange
+			for i := range numRows {
+				id := int64(i + 1)
+				old := row(id, 1)
+				before[string(old.Key())] = stored(old, uint64(id))
+				ck, err := rowvalue.CellKey(old.Key(), uint32(arrID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[string(ck)] = old.Cells()[0].Payload
+				ch := txn.RowChange{Key: old.Key(), Origin: old.Key(), Step: opt.Some(i), Deleted: c.deleted}
+				if !c.deleted {
+					next := row(id, 2)
+					ch.Value = stored(next, uint64(id))
+					ch.Cells = []txn.CellPut{{ColumnID: arrID, Payload: next.Cells()[0].Payload}}
+				}
+				changes = append(changes, ch)
+			}
+			live := func() int64 {
+				runtime.GC()
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				return int64(m.HeapAlloc)
+			}
+			var base, retained int64
+			reads := 0
+			get := func(k []byte) ([]byte, bool, error) {
+				v, ok := before[string(k)]
+				if _, _, err := rowvalue.DecodeCellKey(k); err == nil {
+					reads++
+					retained = max(retained, live()-base)
+				}
+				// The copy is what a store gives: the caller owns it.
+				return bytes.Clone(v), ok, nil
+			}
+			ResetRebuildStatsForTest()
+			base = live()
+			if err := (Builder{}).Rows(&rows{t: &tbl}, renamed, changes, get, discardWriter{&rebuildOrderSink{sink: newSink()}}); err != nil {
+				t.Fatalf("Builder.Rows: %v", err)
+			}
+			if reads < numRows {
+				t.Fatalf("Builder.Rows read %d cells, want one for each of %d rows", reads, numRows)
+			}
+			if retained > retainedMax {
+				t.Errorf("Builder.Rows retained %d KiB while it read the cells of %d rows, want at most %d KiB", retained>>10, numRows, retainedMax>>10)
+			}
+			if _, peak := RebuildStatsForTest(); peak < cellLen || peak > 2*cellLen+cellLen/2 {
+				t.Errorf("Builder.Rows charged %d bytes of cells at its peak, want the cells of one row", peak)
+			}
+			runtime.KeepAlive(before)
+			runtime.KeepAlive(changes)
+		})
+	}
+}
+
+// The lookup of Apply counts the cells that it loads through the account of
+// the statement, so a check that fails there stops the statement before it
+// writes.
+func TestApplyPassesTheCellsThatItLoadsThroughTheAccount(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	tbl := newCellTestTable(t, false)
+	big := types.BytesValue(string(bytes.Repeat([]byte("p"), 2<<20)))
+	r := encoded(t, tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(1)})
+	ck, err := rowvalue.CellKey(r.Key(), uint32(r.Cells()[0].ColumnID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &memTxn{keys: map[string][]byte{string(ck): r.Cells()[0].Payload}}
+	st, err := tbl.DecodeStored(r.Key(), stored(r, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := st.Row(nil, codec.NewNeed(3).Value(0).Value(2).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The statement moves the row and does not change its cell.
+	next, err := codec.EncodeFrom(tbl, old, []types.Value{types.Int64Value(2), types.HoleValue(0), types.Int64Value(1)}, []bool{true, false, false}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("stop")
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return stop }).Statement()
+	err = Apply(w, acct, &tbl, "VALUES", Change{Old: opt.Some(old), New: &next})
+	if !errors.Is(err, stop) {
+		t.Fatalf("Apply = %v, want the failure of the check", err)
+	}
+	if len(w.keys) != 1 {
+		t.Errorf("Apply wrote %d keys before the check of the cell that it loaded, want none", len(w.keys)-1)
+	}
 }

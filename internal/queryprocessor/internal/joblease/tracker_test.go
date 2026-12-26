@@ -1132,3 +1132,94 @@ func TestResetReturnsErrTrackerReset(t *testing.T) {
 		}
 	})
 }
+
+func openRegCount(tr *Tracker) int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return len(tr.openRegs)
+}
+
+func TestResolveDropsOpenRegistrationAndCancelsContext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome ResolveOutcome
+	}{
+		{"committed", OutcomeCommitted{}},
+		{"aborted", OutcomeAborted{}},
+		{"unknown_absent", OutcomeUnknownAbsent{}},
+		{"unknown_indeterminate", OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(5))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewTracker("shard_1", false, newFakeMeta(), emptyView)
+			r, err := tr.BeginRegistration(t.Context(), makeJobID(t, 1), []ids.ObjectID{10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := openRegCount(tr); n != 1 || r.Context().Err() != nil {
+				t.Fatalf("before Resolve: openRegs=%d ctx err=%v, want 1 and nil", n, r.Context().Err())
+			}
+			if err := r.Resolve(t.Context(), tc.outcome); err != nil {
+				t.Fatal(err)
+			}
+			if n := openRegCount(tr); n != 0 {
+				t.Fatalf("after Resolve: openRegs=%d, want 0", n)
+			}
+			if r.Context().Err() == nil {
+				t.Fatal("after Resolve: registration context is not canceled")
+			}
+		})
+	}
+}
+
+func TestFailedBeginRegistrationDropsOpenRegistrationAndCancelsContext(t *testing.T) {
+	meta := newFakeMeta()
+	failErr := errors.New("acquire failed")
+	var regCtx context.Context
+	meta.onAcquire = func(ctx context.Context, _ ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+		regCtx = ctx
+		return 0, failErr
+	}
+	tr := NewTracker("shard_1", false, meta, emptyView)
+	if _, err := tr.BeginRegistration(t.Context(), makeJobID(t, 1), []ids.ObjectID{10}); !errors.Is(err, failErr) {
+		t.Fatalf("BeginRegistration err = %v, want %v", err, failErr)
+	}
+	if n := openRegCount(tr); n != 0 {
+		t.Fatalf("after failed BeginRegistration: openRegs=%d, want 0", n)
+	}
+	if regCtx.Err() == nil {
+		t.Fatal("after failed BeginRegistration: registration context is not canceled")
+	}
+}
+
+func TestOverlappingReconcilesKeepReleasedJobsUntilLastFinishes(t *testing.T) {
+	var tr *Tracker
+	released := func() int {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.releasedDuringReconcile)
+	}
+	depth := 0
+	tr = NewTracker("shard_1", false, newFakeMeta(), func(context.Context) (View, error) {
+		depth++
+		if depth == 2 {
+			if err := tr.ReleaseJob(t.Context(), makeJobID(t, 1), []ids.ObjectID{10}, nil); err != nil {
+				return nil, err
+			}
+			return emptyView(t.Context())
+		}
+		// The second Reconcile runs to completion while the first is still open.
+		if _, err := tr.Reconcile(t.Context()); err != nil {
+			return nil, err
+		}
+		if n := released(); n != 1 {
+			t.Errorf("after inner Reconcile: releasedDuringReconcile has %d tables, want 1", n)
+		}
+		return emptyView(t.Context())
+	})
+	if _, err := tr.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := released(); n != 0 {
+		t.Fatalf("after last Reconcile: releasedDuringReconcile has %d tables, want 0", n)
+	}
+}

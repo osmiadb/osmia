@@ -75,7 +75,11 @@
 // threshold of the free space at which the owner refuses writes holds it,
 // and the owner reads it again as the state changes. Stats returns the
 // numbers of the metrics, and OnStall tells the owner when a Write starts
-// and ends a wait for a flush.
+// and ends a wait for a flush. A step adds the bytes that it wrote to
+// Stats.Written in the change that makes its state the current one, under
+// the same lock. So a call of Stats that shows the state of a step also has
+// its bytes, and also while the step still removes the files that it
+// replaced.
 //
 // A write has two parts. ReserveWrite waits for room for the next batch in
 // the active memtable, and returns a Reservation, which holds writeMu until
@@ -718,12 +722,14 @@
 //
 // # Files
 //
-// A file leaves the disk once, under the lock of the manifest: at the end of
-// the switch of a step, when no snapshot holds it, or at the Close of the
-// last snapshot that holds it. Close of the engine and Close of a snapshot
-// may run at the same time. Before a data file or a value file leaves the
-// disk, the engine forgets its Reader and closes it in the cache of open
-// files. A value file leaves when the state no longer names its name: the
+// A file leaves the disk once: at the end of the switch of a step, when no
+// snapshot holds it, or at the Close of the last snapshot that holds it. The
+// manifest claims the name of each obsolete file once, under its lock. Then,
+// without that lock, it has the engine forget and close the file, and it
+// removes the file. Close of the engine and Close of a snapshot may run at
+// the same time. Before a data file or a value file leaves the disk, the
+// engine forgets its Reader and closes it in the cache of open files. A value
+// file leaves when the state no longer names its name: the
 // rewrite of a value file gives a new name to the same ID, and the old name
 // leaves.
 //

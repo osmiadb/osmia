@@ -5,14 +5,15 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Hold keeps the files that a state names on the disk, until Release. A
 // file leaves the disk when no state that a hold keeps names it, and the
-// current state does not name it. The Dir counts the holds and removes the
-// files under one lock, so it removes each file once.
+// current state does not name it. The Dir counts the holds under one lock and
+// removes the files outside that lock, tracking each removal in progress
+// until it ends, so it removes each file once.
 type Hold struct {
 	d        *Dir
 	s        *State
@@ -46,13 +47,24 @@ func (d *Dir) Hold(s *State) (*Hold, error) {
 func (h *Hold) Release() error {
 	d := h.d
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if h.released {
+		d.mu.Unlock()
 		return nil
 	}
 	h.released = true
 	delete(d.holds, h)
-	return d.unhold(h.s)
+	err := d.fs.Err()
+	files := d.collectUnholdLocked(h.s, err == nil)
+	var onRemove func(base.FileName) error
+	if err == nil && len(files) > 0 {
+		onRemove = d.onRemove
+		d.markRemovingLocked(opt.None[string](), files)
+	}
+	d.mu.Unlock()
+	if err != nil || len(files) == 0 {
+		return err
+	}
+	return d.removeClaimed(opt.None[string](), files, onRemove)
 }
 
 // Copy is a hold of the durable state: the bytes of its manifest, and the
@@ -102,24 +114,39 @@ func (d *Dir) HeldBytes() uint64 {
 }
 
 // Close releases each hold that is not released, in the order in which the
-// Dir made them, and removes the files that only they kept. Then it releases
-// the lock file. After a break of the FS, Close removes nothing, releases the
-// lock file, and returns the first error. A second Close returns ErrClosed.
+// Dir made them, and removes the files that only they kept. It waits until
+// every removal in progress ends, including removals started by concurrent
+// Release calls, and then releases the lock file. After a break of the FS,
+// Close removes nothing, waits for removals already started, releases the lock
+// file, and returns the first error. A second Close returns ErrClosed.
 func (d *Dir) Close() error {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return ErrClosed
 	}
+	d.closed = true
 	open := slices.SortedFunc(maps.Keys(d.holds), func(a, b *Hold) int { return cmp.Compare(d.holds[a], d.holds[b]) })
-	var err error
+	err := d.fs.Err()
+	var files []base.FileName
 	for _, h := range open {
 		h.released = true
 		delete(d.holds, h)
-		err = base.JoinErr(err, d.unhold(h.s))
+		files = append(files, d.collectUnholdLocked(h.s, err == nil)...)
 	}
-	d.closed = true
+	var onRemove func(base.FileName) error
+	if err == nil && len(files) > 0 {
+		onRemove = d.onRemove
+		d.markRemovingLocked(opt.None[string](), files)
+	}
 	d.mu.Unlock()
+	if err == nil && len(files) > 0 {
+		err = d.removeClaimed(opt.None[string](), files, onRemove)
+	}
+	d.waitRemoving(func() bool { return len(d.removing) > 0 })
+	if err == nil {
+		err = d.fs.Err()
+	}
 	return base.JoinErr(err, d.lock.Close())
 }
 
@@ -146,17 +173,17 @@ func (d *Dir) hold(s *State) {
 	}
 }
 
-// unhold counts one hold of s less. When no hold keeps s, it removes each
-// file of s that no other state names, in the order of their names. After a
-// break of the FS, it removes nothing, and returns the first error. The
-// caller holds d.mu.
-func (d *Dir) unhold(s *State) error {
-	err := d.fs.Err()
+// collectUnholdLocked counts one hold of s less. When no hold keeps s, it
+// drops each file of s that no other state names from the held accounting,
+// and when collect is true returns those files in the order of their names.
+// The caller holds d.mu.
+func (d *Dir) collectUnholdLocked(s *State, collect bool) []base.FileName {
 	d.states[s]--
 	if d.states[s] > 0 {
-		return err
+		return nil
 	}
 	delete(d.states, s)
+	var out []base.FileName
 	for _, f := range s.Files() {
 		d.files[f.Name]--
 		if d.files[f.Name] > 0 {
@@ -164,14 +191,11 @@ func (d *Dir) unhold(s *State) error {
 		}
 		delete(d.files, f.Name)
 		d.bytes -= f.Size
-		if err == nil && d.onRemove != nil {
-			err = d.onRemove(f.Name)
-		}
-		if err == nil && !testport.Defect(defectFilesStay) {
-			err = d.fs.Remove(d.Path(f.Name))
+		if collect {
+			out = append(out, f.Name)
 		}
 	}
-	return err
+	return out
 }
 
 // defectFilesStay is the defect switch of the test-only build that keeps

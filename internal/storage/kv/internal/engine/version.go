@@ -71,6 +71,10 @@ type versionState struct {
 	// clock gave and of the newest time of the manifest at the open. It
 	// never goes back.
 	now time.Time
+	// written is the sum of the bytes that the steps wrote since the open,
+	// by the StepKind of each step. A step adds its bytes in the change that
+	// makes its state the current one.
+	written [StepRewriteValue + 1]uint64
 
 	// stepBytesMax holds the manifest-level bound of StepBytesMax, updated on
 	// open and every manifest switch. memStepMax holds the flush bound across
@@ -436,8 +440,9 @@ func (v *versionState) clearFrozenForSplit() {
 	v.mu.Unlock()
 }
 
-func (v *versionState) installFlush(next *manifest.State, f *mem, sum stateSummary) {
+func (v *versionState) installFlush(next *manifest.State, f *mem, sum stateSummary, w stepWrite) {
 	v.mu.Lock()
+	v.countLocked(w)
 	v.state = next
 	v.frozen = nil
 	v.durable = f.m.Last()
@@ -458,8 +463,19 @@ func (v *versionState) markReported(seq uint64) {
 	v.mu.Unlock()
 }
 
-func (v *versionState) swapState(next *manifest.State, sum stateSummary) {
+// stepWrite is what one step wrote: the bytes of its new files, under its
+// kind. The zero value is a change of the state that wrote no file.
+type stepWrite struct {
+	kind  StepKind
+	bytes uint64
+}
+
+// countLocked adds w to the bytes that the steps wrote. The caller holds mu.
+func (v *versionState) countLocked(w stepWrite) { v.written[w.kind] += w.bytes }
+
+func (v *versionState) swapState(next *manifest.State, sum stateSummary, w stepWrite) {
 	v.mu.Lock()
+	v.countLocked(w)
 	v.state = next
 	v.storeSummaryLocked(sum)
 	v.mu.Unlock()
@@ -575,17 +591,17 @@ func (v *versionState) planSnapshot() (cur *manifest.State, frozen bool, dense d
 	return v.state, v.frozen != nil, v.dense, v.usable()
 }
 
-func (v *versionState) statsSnapshot() (cur *manifest.State, memBytes, rangeDels int64, err error) {
+func (v *versionState) statsSnapshot() (cur *manifest.State, memBytes, rangeDels int64, written [StepRewriteValue + 1]uint64, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.usable(); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, written, err
 	}
 	memBytes = v.active.m.Size()
 	if v.frozen != nil {
 		memBytes += v.frozen.m.Size()
 	}
-	return v.state, memBytes, v.active.m.RangeDeletions(), nil
+	return v.state, memBytes, v.active.m.RangeDeletions(), v.written, nil
 }
 
 // pinLocked makes the memtable of h, whose flush ended and whose memory is

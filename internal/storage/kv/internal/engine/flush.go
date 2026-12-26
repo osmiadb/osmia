@@ -80,7 +80,7 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func
 	sum := summarizeState(next, &e.fixed)
 	if err := e.dir.Switch(next, out.news, func() {
 		hook(beforeSwap)
-		e.swap(next, f, sum)
+		e.swap(next, f, sum, stepWrite{kind: StepFlush, bytes: out.bytes})
 		hook(afterSwap)
 	}); err != nil {
 		return err
@@ -106,12 +106,12 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func
 // pinned while a snapshot holds it. A freeze that waited for the flush runs
 // in the same change when no Reservation is open and no FlushBusy.Wait call is
 // active. Otherwise it waits until both conditions end.
-func (e *Engine) swap(next *manifest.State, f *mem, sum stateSummary) {
+func (e *Engine) swap(next *manifest.State, f *mem, sum stateSummary, w stepWrite) {
 	if splitSwap {
 		e.versions.clearFrozenForSplit()
 		hook(betweenChanges)
 	}
-	e.versions.installFlush(next, f, sum)
+	e.versions.installFlush(next, f, sum, w)
 }
 
 // writeRun writes the newest item of each key of the memtable f into new

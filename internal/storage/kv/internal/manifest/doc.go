@@ -115,13 +115,18 @@
 // of the durable state and the bytes of its manifest. The current state
 // keeps its files too. A file leaves the disk when no state that something
 // keeps names it: Switch removes such files after the swap, and Release
-// removes them before it returns. The Dir counts the holds and removes the
-// files under one lock, in the order of their names, so it removes each file
-// once, also when Close and a Release run at the same time. The function of
-// SetOnRemove learns the name of each such file before it leaves the disk,
-// so that the caller can close the file and forget what it read of it.
-// HeldBytes is the size of the files that holds and copies keep and the
-// current state does not name.
+// removes them before it returns. The Dir counts the holds and claims the
+// names to remove under its lock, then calls the function of SetOnRemove and
+// removes each file outside that lock, in the order of their names, while
+// tracking the claimed names as removals in progress. So it removes each file
+// once, also when Close and a Release run at the same time, without blocking
+// holds or copies on the removal of files. Switch waits before it renames any
+// file whose name is still being removed, and Close waits until every removal
+// in progress ends before it releases the lock file. The function of
+// SetOnRemove learns the name of each such file directly before it leaves the
+// disk, without the lock of the Dir held, so that the caller can close the
+// file and forget what it read of it. HeldBytes is the size of the files that
+// holds and copies keep and the current state does not name.
 //
 // # Failures
 //

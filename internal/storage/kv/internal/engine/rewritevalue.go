@@ -203,7 +203,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	var checkErr error
 	err = e.dir.Switch(next, news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next, sum)
+		e.versions.swapState(next, sum, stepWrite{kind: StepRewriteValue, bytes: stats.written})
 	})
 	if err != nil {
 		return err

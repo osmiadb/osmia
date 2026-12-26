@@ -432,18 +432,17 @@ func stepWasUrgent(r engine.Result) bool {
 	return r.Kind == engine.StepFlush || r.Row == engine.RowUrgent || r.Row == engine.RowSlices
 }
 
-// ran counts the step r that ran, and its pace: an urgent step paces the
+// ran records the pace of the step r that ran: an urgent step paces the
 // next step of the store that is not urgent, and another step that did not
 // hold the turn, as held says, paces the steps of the Pool.
 func (s *EngineStore) ran(r engine.Result, held bool) {
-	s.metrics.recordStep(r)
 	if r.Kind == engine.StepFlush && r.Full {
 		testport.Scene(sceneMemTableFlushed)
 	}
 	s.pace.record(s.executor.Elapsed(), r, held)
 }
 
-// helped is the function Helped of the storage engine: it counts the step
+// helped is the function Helped of the storage engine: it paces the step
 // r that a Write of another store on the Pool ran on the store, and wakes
 // the task, which plans the steps after it. It does not wait.
 func (s *EngineStore) helped(r engine.Result) {
@@ -949,6 +948,11 @@ func (s *EngineStore) Stats() (EngineStats, error) {
 		DataFiles: st.DataFiles, ValueFiles: st.ValueFiles,
 	}
 	s.metrics.applyTo(&out)
+	for kind, n := range st.Written {
+		if i, ok := kindIndex(engine.StepKind(kind)); ok {
+			out.StepBytes[i] = n
+		}
+	}
 	var now time.Time
 	if s.liveNow != nil {
 		now = base.UptimeOrigin().Add(max(0, s.liveNow()))

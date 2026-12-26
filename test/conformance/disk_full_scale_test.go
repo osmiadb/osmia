@@ -246,10 +246,7 @@ func settleKVBaseLevel(t *testing.T, r *scaleServer) {
 	insertPad := func(id int64, size int) {
 		r.cl.batch(t, sqlStep("INSERT INTO kv_pad (id, body) VALUES ($p1, $p2)", int64Value(id), stringValue(strings.Repeat("p", size))))
 	}
-	if !procrunner.Until(processLimit, func() bool {
-		fams := endpointsScrape(t, r.s)
-		return endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2 && endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0
-	}) {
+	if _, ok := level0Settled(t, r.s, processLimit, func(map[string]*dto.MetricFamily) bool { return true }); !ok {
 		t.Fatal("timed out waiting for initial KV L0 merges to settle")
 	}
 	// Run one warmup flush to establish steadyBuf (including any lazily
@@ -258,12 +255,9 @@ func settleKVBaseLevel(t *testing.T, r *scaleServer) {
 	// one L0 run with no trailing row in global's active memtable.
 	warmFlush := storageStepBytes(endpointsScrape(t, r.s), "flush")
 	insertPad(0, 4150)
-	if !procrunner.Until(5*time.Second, func() bool {
-		fams := endpointsScrape(t, r.s)
-		return storageStepBytes(fams, "flush") > warmFlush &&
-			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2 &&
-			endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0
-	}) {
+	if _, ok := level0Settled(t, r.s, 5*time.Second, func(fams map[string]*dto.MetricFamily) bool {
+		return storageStepBytes(fams, "flush") > warmFlush
+	}); !ok {
 		t.Fatalf("timed out waiting for kv_pad warmup flush to settle (buf=%v l0=%v mergePending=%v)",
 			gauge(t, r.s, "osmia_storage_write_buffer_bytes"),
 			gauge(t, r.s, "osmia_storage_level0_runs"),

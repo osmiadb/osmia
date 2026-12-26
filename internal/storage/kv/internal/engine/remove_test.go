@@ -6,7 +6,9 @@ import (
 	"path"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
@@ -184,4 +186,99 @@ func TestCloseAndTheCloseOfSnapshotsRemoveEachFileOnce(t *testing.T) {
 			t.Fatalf("round %d: the data files %v stay", round, got)
 		}
 	}
+}
+
+// TestViewAndFreezeDoNotWaitOnRemoveWhileCloseWaits holds a VFS Remove during
+// obsolete file deletion and checks that opening a KV snapshot view and
+// freezing a memtable both complete immediately, while Close waits until
+// Remove is released.
+func TestViewAndFreezeDoNotWaitOnRemoveWhileCloseWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var target string
+		var enteredOnce bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var removed atomic.Int64
+		hfs := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnRemove: func(baseFS vfs.FS, name string) error {
+				baseName := path.Base(name)
+				mu.Lock()
+				match := target != "" && baseName == target && !enteredOnce
+				if match {
+					enteredOnce = true
+				}
+				mu.Unlock()
+				if match {
+					close(entered)
+					<-release
+					removed.Add(1)
+				}
+				return baseFS.Remove(name)
+			},
+		}
+		e := mustOpen(t, options(hfs, testFixed(), nil))
+		runState(t, e)
+		files := dataFiles(t, hfs)
+		if len(files) == 0 {
+			t.Fatal("the run wrote no data files")
+		}
+		s, err := e.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dropRuns(t, e)
+
+		mu.Lock()
+		target = files[0]
+		mu.Unlock()
+
+		snapDone := make(chan error, 1)
+		go func() { snapDone <- s.Close() }()
+		<-entered
+		synctest.Wait()
+
+		// Opening a snapshot view and freezing a memtable must not wait on Remove.
+		v, err := e.View()
+		if err != nil {
+			t.Fatalf("View while Remove blocked: %v", err)
+		}
+		if err := e.Write([]memtable.Op{set("new", "value")}, nil); err != nil {
+			t.Fatalf("Write while Remove blocked: %v", err)
+		}
+		if err := e.Freeze(); err != nil {
+			t.Fatalf("Freeze while Remove blocked: %v", err)
+		}
+		if e.versions.frozen == nil {
+			t.Fatal("Freeze did not freeze the active memtable")
+		}
+		if err := v.Close(); err != nil {
+			t.Fatalf("Close of new view while Remove blocked: %v", err)
+		}
+
+		// Engine.Close must wait until the in-flight Remove finishes.
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- e.Close() }()
+		synctest.Wait()
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Engine.Close returned (%v) while Remove was still blocked", err)
+		default:
+		}
+
+		close(release)
+		if err := <-snapDone; err != nil {
+			t.Fatalf("Snapshot.Close: %v", err)
+		}
+		if err := <-closeDone; err != nil {
+			t.Fatalf("Engine.Close: %v", err)
+		}
+		if got := removed.Load(); got != 1 {
+			t.Fatalf("removed %s %d times, want once", files[0], got)
+		}
+		if got := dataFiles(t, hfs); len(got) != 1 {
+			t.Fatalf("data files after Close = %v, want only the flushed file", got)
+		}
+	})
 }

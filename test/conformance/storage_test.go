@@ -1112,14 +1112,39 @@ func storageStepBytes(fams map[string]*dto.MetricFamily, kind string) float64 {
 	return 0
 }
 
-// drainLevel0 flushes pad batches via insertPad until a scrape shows that the
-// summed osmia_storage_step_bytes_total{kind="flush"} counter advanced,
-// osmia_storage_merge_pending_bytes is 0, the max osmia_storage_level0_runs
-// across all stores is below 2, extraSettled holds, and the summed
+// level0Settled waits until flushed holds, and then until a later scrape
+// shows that osmia_storage_merge_pending_bytes is 0 and that the max
+// osmia_storage_level0_runs across all stores is below 2. It returns one more
+// scrape, taken after both. The metrics of one scrape are not of one moment,
+// so each of the three reads is its own scrape: the second shows level 0 after
+// what flushed saw, and the third has the step bytes of each merge that the
+// second saw.
+func level0Settled(t *testing.T, s *osmiaServer, timeout time.Duration, flushed func(map[string]*dto.MetricFamily) bool) (map[string]*dto.MetricFamily, bool) {
+	t.Helper()
+	var settled map[string]*dto.MetricFamily
+	ok := procrunner.Until(timeout, func() bool {
+		if !flushed(endpointsScrape(t, s)) {
+			return false
+		}
+		fams := endpointsScrape(t, s)
+		if endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") != 0 ||
+			endpointsGauge(t, fams, "osmia_storage_level0_runs") >= 2 {
+			return false
+		}
+		settled = endpointsScrape(t, s)
+		return true
+	})
+	return settled, ok
+}
+
+// drainLevel0 flushes pad batches via insertPad until the summed
 // osmia_storage_step_bytes_total{kind="level0_merge"} counter advanced since
-// before the batch. Callers open an idle server with no in-flight writes.
-// Other stores may keep one level-0 run, and the level0_merge advance is
-// summed across all stores rather than identifying global directly.
+// before the batch. After each batch it waits, with level0Settled, for the
+// summed osmia_storage_step_bytes_total{kind="flush"} counter to advance and
+// extraSettled to hold, and then for level 0 to settle. Callers open an idle
+// server with no in-flight writes and level 0 settled. Other stores may keep
+// one level-0 run, and the level0_merge advance is summed across all stores
+// rather than identifying global directly.
 func drainLevel0(t *testing.T, s *osmiaServer, label string, timeout time.Duration, insertPad func(attempt int), extraSettled func(map[string]*dto.MetricFamily) bool) {
 	t.Helper()
 	for attempt := range 4 {
@@ -1127,18 +1152,10 @@ func drainLevel0(t *testing.T, s *osmiaServer, label string, timeout time.Durati
 		flushBefore := storageStepBytes(fams0, "flush")
 		mergeBefore := storageStepBytes(fams0, "level0_merge")
 		insertPad(attempt)
-		var settled map[string]*dto.MetricFamily
-		if !procrunner.Until(timeout, func() bool {
-			fams := endpointsScrape(t, s)
-			if storageStepBytes(fams, "flush") <= flushBefore ||
-				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") != 0 ||
-				endpointsGauge(t, fams, "osmia_storage_level0_runs") >= 2 ||
-				!extraSettled(fams) {
-				return false
-			}
-			settled = fams
-			return true
-		}) {
+		settled, ok := level0Settled(t, s, timeout, func(fams map[string]*dto.MetricFamily) bool {
+			return storageStepBytes(fams, "flush") > flushBefore && extraSettled(fams)
+		})
+		if !ok {
 			fams := endpointsScrape(t, s)
 			t.Fatalf("pad batch %d for %s did not flush and settle within %s (pending=%v buf=%v l0=%v mergePending=%v flush=%v l0m=%v)",
 				attempt, label, timeout,
@@ -1166,17 +1183,16 @@ func drainLevel0(t *testing.T, s *osmiaServer, label string, timeout time.Durati
 	)
 }
 
-// drainGlobalLevel0 waits for pending WAL bytes, pending merge bytes, and L0
-// runs to settle, then calls drainLevel0 with disjoint pad batches larger than
+// drainGlobalLevel0 waits for pending WAL bytes, and then pending merge bytes
+// and L0 runs, to settle, then calls drainLevel0 with disjoint pad batches larger than
 // smallCheckpointAmount.
 func drainGlobalLevel0(t *testing.T, r *storageServer, table string, startID int64) {
 	t.Helper()
-	eventually(t, "the merges before draining level 0", func() bool {
-		fams := endpointsScrape(t, r.s)
-		return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") == 0 &&
-			endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
-			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
-	})
+	if _, ok := level0Settled(t, r.s, consumePatience, func(fams map[string]*dto.MetricFamily) bool {
+		return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") == 0
+	}); !ok {
+		t.Fatal("timed out waiting for the merges before draining level 0")
+	}
 	const padRowsPerBatch = 3 * dropRowsPerBatch
 	padBody := stringValue(strings.Repeat("p", dropBodyBytes))
 	drainLevel0(t, r.s, table, consumePatience, func(attempt int) {

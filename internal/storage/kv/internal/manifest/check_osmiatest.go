@@ -15,9 +15,9 @@ import (
 // manifest of the current state, a data file or a value file that a held
 // state names, the lock file, or the temporary area (SE-5). With opened, the
 // temporary area must also be empty or absent, as Open leaves it. The Dir
-// lists the directory under its lock, so a file that a release removes at
-// the same time is either listed and still held, or not listed. Only the
-// test-only build has it.
+// lists the directory under its lock, so a file that a switch or a release
+// removes at the same time is either still held, tracked as a removal in
+// progress, or not listed. Only the test-only build has it.
 func (d *Dir) CheckNames(opened bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -41,6 +41,9 @@ func (d *Dir) CheckNames(opened bool) error {
 			if !empty {
 				return fmt.Errorf("the temporary area of the directory %s is not empty after the open (SE-5)", d.path)
 			}
+			continue
+		}
+		if _, ok := d.removing[n]; ok {
 			continue
 		}
 		if name, ok := base.ParseFileName(n); ok && d.files[name] > 0 {

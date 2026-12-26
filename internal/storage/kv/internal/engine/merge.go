@@ -409,7 +409,7 @@ func (e *Engine) merge(cur *manifest.State, st step) (Row, error) {
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next, sum)
+		e.versions.swapState(next, sum, stepWrite{kind: st.kind, bytes: stats.written})
 	})
 	if err != nil {
 		return st.row, err

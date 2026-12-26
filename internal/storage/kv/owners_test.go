@@ -113,11 +113,9 @@ func TestUrgentPaceAndStoreMetrics(t *testing.T) {
 	end := m.startStall()
 	clk.Advance(25 * time.Millisecond)
 	end()
-	m.recordStep(engine.Result{Kind: engine.StepFlush, Written: 123})
-	m.recordStep(engine.Result{Kind: engine.StepRewrite, Written: 456})
 	var stats EngineStats
 	m.applyTo(&stats)
-	if stats.WriteStall != 25*time.Millisecond || stats.StepBytes[kindFlush] != 123 || stats.StepBytes[kindRewriteData] != 456 {
-		t.Fatalf("applyTo stats = %+v, want stall=25ms flush=123 rewrite=456", stats)
+	if stats.WriteStall != 25*time.Millisecond {
+		t.Fatalf("applyTo stats = %+v, want stall=25ms", stats)
 	}
 }

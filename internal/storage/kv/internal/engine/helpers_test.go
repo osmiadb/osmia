@@ -248,7 +248,7 @@ func testStep(t testing.TB, e *Engine, files []manifest.NewFile, change func(b *
 	}
 	sum := summarizeState(next, &e.fixed)
 	if err := e.dir.Switch(next, files, func() {
-		e.versions.swapState(next, sum)
+		e.versions.swapState(next, sum, stepWrite{})
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -42,13 +42,11 @@ func (p *urgentPace) record(now time.Duration, r engine.Result, held bool) {
 	}
 }
 
-// storeMetrics owns write-stall duration and per-kind written byte counters
-// for one EngineStore.
+// storeMetrics owns the write-stall duration of one EngineStore.
 type storeMetrics struct {
 	clock clock.Clock
 	// stalled is the time in nanoseconds for which Writes waited for a flush.
-	stalled   atomic.Int64
-	stepBytes [stepKinds]atomic.Uint64
+	stalled atomic.Int64
 }
 
 func newStoreMetrics(clk clock.Clock) storeMetrics {
@@ -62,17 +60,7 @@ func (m *storeMetrics) startStall() func() {
 	return func() { m.stalled.Add(int64(m.clock.Now().Sub(start))) }
 }
 
-// recordStep adds the written bytes of r under its step kind counter.
-func (m *storeMetrics) recordStep(r engine.Result) {
-	if k, ok := kindIndex(r.Kind); ok {
-		m.stepBytes[k].Add(r.Written)
-	}
-}
-
-// applyTo populates the stall and per-kind step-byte metrics in out.
+// applyTo populates the stall metric in out.
 func (m *storeMetrics) applyTo(out *EngineStats) {
 	out.WriteStall = time.Duration(m.stalled.Load())
-	for i := range out.StepBytes {
-		out.StepBytes[i] = m.stepBytes[i].Load()
-	}
 }

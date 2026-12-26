@@ -531,8 +531,12 @@ func oldestDeleted(s *manifest.State) (at time.Time, ok bool) {
 }
 
 // Stats are the numbers of the engine that its owner shows as metrics. The
-// numbers of the memtables and of the state are of one moment.
+// numbers of the memtables and of the state, and Written, are of one moment.
 type Stats struct {
+	// Written is the bytes that the steps wrote since the open, by the
+	// StepKind of each step. It has the bytes of each step whose state the
+	// other numbers show.
+	Written [StepRewriteValue + 1]uint64
 	// MemtableBytes is the memory of the active memtable and of the frozen
 	// memtable, and RangeDeletions the number of the range deletions of the
 	// active memtable.
@@ -572,11 +576,11 @@ type Stats struct {
 
 // Stats returns the numbers of the engine. It reads no clock and no file.
 func (e *Engine) Stats() (Stats, error) {
-	cur, memBytes, rangeDels, err := e.versions.statsSnapshot()
+	cur, memBytes, rangeDels, written, err := e.versions.statsSnapshot()
 	if err != nil {
 		return Stats{}, err
 	}
-	st := Stats{MemtableBytes: memBytes, RangeDeletions: rangeDels}
+	st := Stats{Written: written, MemtableBytes: memBytes, RangeDeletions: rangeDels}
 	st.Level0Runs = len(cur.Runs(0))
 	t := targetsOf(cur, &e.fixed)
 	for level := 1; level < manifest.NumLevels-1; level++ {

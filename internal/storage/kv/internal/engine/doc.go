@@ -75,7 +75,11 @@
 // threshold of the free space at which the owner refuses writes holds it,
 // and the owner reads it again as the state changes. Stats returns the
 // numbers of the metrics, and OnStall tells the owner when a Write starts
-// and ends a wait for a flush.
+// and ends a wait for a flush. A step adds the bytes that it wrote to
+// Stats.Written in the change that makes its state the current one, under
+// the same lock. So a call of Stats that shows the state of a step also has
+// its bytes, and also while the step still removes the files that it
+// replaced.
 //
 // A write has two parts. ReserveWrite waits for room for the next batch in
 // the active memtable, and returns a Reservation, which holds writeMu until

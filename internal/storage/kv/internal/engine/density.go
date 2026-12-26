@@ -563,7 +563,7 @@ func writeHiddenUpdate(e *Engine, cur *manifest.State, level int, updates map[ba
 	var checkErr error
 	err = e.dir.Switch(next, nil, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next, sum)
+		e.versions.swapState(next, sum, stepWrite{})
 	})
 	if err != nil {
 		return err

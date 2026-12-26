@@ -97,7 +97,7 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next, sum)
+		e.versions.swapState(next, sum, stepWrite{kind: StepRewrite, bytes: stats.written})
 	})
 	if err != nil {
 		return err

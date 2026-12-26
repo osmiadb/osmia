@@ -262,7 +262,7 @@ func Open(o Options) (*Engine, error) {
 				if rebaseAll {
 					e.versions.resetTimelineState(next, localNow, sum)
 				} else {
-					e.versions.swapState(next, sum)
+					e.versions.swapState(next, sum, stepWrite{})
 					e.versions.tick(localNow)
 				}
 			}); err != nil {

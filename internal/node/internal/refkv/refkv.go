@@ -134,7 +134,9 @@ type GlobalState interface {
 
 // Open opens the projection in dir on fsys and aligns it with global,
 // rebuilding if the stored Root does not match global's LSN and catalog
-// version. Ownership of mem transfers to Store (or is closed on failure).
+// version. Ownership of mem transfers to Store (or is closed on failure); mem
+// may be nil when the projection's history belongs to a shared
+// commithistory.Pool reservation.
 func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *memlimit.Account) (*Store, error) {
 	opts.Group = keyspace.Group
 	store, err := kv.Open(fsys, dir, opts)

@@ -33,8 +33,9 @@
 // of the Adjudicators. The history of the committed writes of each
 // Adjudicator, and of the projection of the SHARED tables, holds its memory
 // as a reservation of the budget, which lowers the limits of the pools and
-// never drops an entry of a history. With no budget, the pools have no limit
-// but their own bounds of each shard.
+// drops its oldest segments when all histories together pass the history limit
+// of the budget. With no budget, the pools have no limit but their own bounds
+// of each shard.
 //
 // # SHARED tables
 //
@@ -320,14 +321,13 @@ type termState struct {
 }
 
 type shardUnit struct {
-	id         ids.ShardID
-	log        journal.Log
-	machine    *statemachine.Machine
-	run        *journalRun
-	applyMu    sync.Mutex
-	saved      logentry.LSN
-	history    *commithistory.CommitHistory
-	historyMem *memlimit.Account
+	id      ids.ShardID
+	log     journal.Log
+	machine *statemachine.Machine
+	run     *journalRun
+	applyMu sync.Mutex
+	saved   logentry.LSN
+	history *commithistory.CommitHistory
 	// state holds the term and Adjudicator that the node leads on the shard,
 	// or nil while the node does not lead the shard or is not ready.
 	state atomic.Pointer[termState]
@@ -619,7 +619,6 @@ func open(o Options) (*Node, error) {
 					cause = errors.Join(cause, fmt.Errorf("close shard %q state machine: %w", sh.id, cerr))
 				}
 			}
-			sh.historyMem.Close()
 		}
 		if cerr := tu.Close(); cerr != nil {
 			cause = errors.Join(cause, fmt.Errorf("close token usage tracker: %w", cerr))
@@ -673,15 +672,12 @@ func open(o Options) (*Node, error) {
 			saved = machines[i].AppliedLSN()
 		}
 		hist := commithistory.NewCommitHistory(saved)
-		histMem := memory.Reservation()
-		hist.Reserve(histMem)
 		shards = append(shards, &shardUnit{
 			id:            id,
 			log:           StopOnFailure(logs[i], o.Stop),
 			machine:       machines[i],
 			saved:         saved,
 			history:       hist,
-			historyMem:    histMem,
 			pendingAudits: queryprocessor.NewPendingAudits(),
 		})
 	}
@@ -702,7 +698,7 @@ func open(o Options) (*Node, error) {
 	}
 	refOpts := opts.Tables
 	refOpts.OwnStepSlot = true
-	ref, err := refkv.Open(refFS, refDir, refOpts, globalView, memory.Reservation())
+	ref, err := refkv.Open(refFS, refDir, refOpts, globalView, nil)
 	if cerr := globalView.Close(); cerr != nil {
 		if err == nil {
 			err = errors.Join(cerr, ref.Close())
@@ -1108,7 +1104,6 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		if cur := sh.state.Swap(nil); cur != nil {
 			cur.adj.StopWaiting()
 		}
-		sh.historyMem.Close()
 		sh.pendingAudits.Discard()
 	}
 	for _, sh := range n.shards {

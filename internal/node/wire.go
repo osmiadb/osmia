@@ -147,7 +147,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		initialWALShards: initialWALShards,
 		o:                o,
 	}
-	n.histPool = commithistory.NewPool(o.Clock, n.stopOnFailure)
+	n.histPool = commithistory.NewPool(o.Clock, n.stopOnFailure, commithistory.WithPoolBudget(memory))
 	for _, sh := range n.shards {
 		n.histPool.Add(sh.history)
 	}
@@ -480,11 +480,11 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	})
 	shipper, err := initBackupShipper(n, o)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, n.histPool.Close())
 	}
 	n.shipper = shipper
 	if err := n.diskMon.Refresh(); err != nil {
-		return nil, errors.Join(err, closeShipperIfAny(n.shipper))
+		return nil, errors.Join(err, n.histPool.Close(), closeShipperIfAny(n.shipper))
 	}
 	if o.Metrics != nil {
 		o.Metrics.ObserveStorage(n.metricsCol.Storage)
@@ -520,7 +520,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 				SpaceLow:       sn.SpaceLow,
 			}
 		}); err != nil {
-			return nil, errors.Join(fmt.Errorf("register disk metrics: %w", err), closeShipperIfAny(n.shipper))
+			return nil, errors.Join(fmt.Errorf("register disk metrics: %w", err), n.histPool.Close(), closeShipperIfAny(n.shipper))
 		}
 	}
 	n.columnar.Start()

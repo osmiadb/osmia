@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/keyrange"
 )
@@ -63,6 +64,14 @@ func anyOverlapAfter(recs []oracleRecord, pick func(oracleRecord) []Range, snap 
 // shard-cap drops, late pending records overflowing the 64-ticket ring, term
 // drops, and a non-monotonic jumping clock.
 func TestCommitHistoryFullOracleModel(t *testing.T) {
+	runCommitHistoryFullOracleModel(t, false)
+}
+
+func TestCommitHistoryFullOracleModelInPool(t *testing.T) {
+	runCommitHistoryFullOracleModel(t, true)
+}
+
+func runCommitHistoryFullOracleModel(t *testing.T, pooled bool) {
 	seeds := resolveModelSeeds(t)
 	keyPool := []string{"\x01a", "\x01b", "\x01c", "\x01d", "\x01e", "\x08f", "\x09g"}
 	genRange := func(r *rand.Rand) Range {
@@ -109,6 +118,21 @@ func TestCommitHistoryFullOracleModel(t *testing.T) {
 			WithSegmentSpan(segSpan),
 			WithClock(func() time.Time { return now }),
 		)
+		var (
+			pool      *Pool
+			poolLimit int64
+		)
+		if pooled {
+			poolLimit = int64(2000 + r.IntN(3000))
+			pool = NewPool(clock.Real{}, nil, WithPoolLimit(poolLimit), WithPoolSegmentFloor(4))
+			peerA := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan), WithClock(func() time.Time { return now }))
+			peerB := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan), WithClock(func() time.Time { return now }))
+			pool.Add(h)
+			pool.Add(peerA)
+			pool.Add(peerB)
+			peerA.Add(1, []Range{Point([]byte("\x01peer_a"))})
+			peerB.Add(1, []Range{Point([]byte("\x01peer_b"))})
+		}
 
 		var oracle []oracleRecord
 		pendingByLSN := map[logentry.LSN]oracleRecord{}
@@ -449,10 +473,20 @@ func TestCommitHistoryFullOracleModel(t *testing.T) {
 
 			checkQueries(step)
 			if step%50 == 0 || step == 259 {
-				if err := h.CheckInvariants(); err != nil {
+				if pool != nil {
+					if err := pool.CheckInvariants(); err != nil {
+						t.Fatalf("seed %d step %d: %v", seed, step, err)
+					}
+					if pool.Used() > poolLimit && h.hasDroppable.Load() {
+						t.Fatalf("seed %d step %d: pool used=%d > limit=%d with droppable segments", seed, step, pool.Used(), poolLimit)
+					}
+				} else if err := h.CheckInvariants(); err != nil {
 					t.Fatalf("seed %d step %d: %v", seed, step, err)
 				}
 			}
+		}
+		if pool != nil {
+			_ = pool.Close()
 		}
 	}
 

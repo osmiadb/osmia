@@ -6,46 +6,150 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
-const trimTaskName = "commit history trim"
+const (
+	trimTaskName = "commit history trim"
 
-// Pool owns the periodic age-trim maintenance task shared by all CommitHistory
+	// DefaultPoolSegmentFloor is the minimum member-scaled segment key-byte
+	// limit applied when a Pool enforces a node-wide memory limit.
+	DefaultPoolSegmentFloor int64 = 16 << 10
+)
+
+type poolConfig struct {
+	limit    opt.Val[int64]
+	mem      *memlimit.Account
+	segFloor int64
+}
+
+// PoolOption configures a Pool at construction time.
+type PoolOption func(*poolConfig)
+
+// WithPoolBudget binds the Pool to the HistoryLimit and one shared Reservation
+// account of b. A nil Budget disables the node-wide limit.
+func WithPoolBudget(b *memlimit.Budget) PoolOption {
+	return func(cfg *poolConfig) {
+		cfg.limit = b.HistoryLimit()
+		cfg.mem = b.Reservation()
+	}
+}
+
+// WithPoolLimit overrides the node-wide counted heap-byte limit of the Pool.
+// Values <= 0 disable the node-wide limit.
+func WithPoolLimit(limit int64) PoolOption {
+	return func(cfg *poolConfig) {
+		if limit > 0 {
+			cfg.limit = opt.Some(limit)
+			return
+		}
+		cfg.limit = opt.None[int64]()
+	}
+}
+
+// WithPoolSegmentFloor overrides the minimum member-scaled segment key-byte
+// limit. Values <= 0 use DefaultPoolSegmentFloor.
+func WithPoolSegmentFloor(floor int64) PoolOption {
+	return func(cfg *poolConfig) {
+		if floor > 0 {
+			cfg.segFloor = floor
+		}
+	}
+}
+
+// Pool owns the periodic age-trim maintenance task, shared memory-budget
+// reservation, and node-wide counted heap-byte cap for all CommitHistory
 // instances on one node (every shard replica and RefKV).
 //
-// Members are stored in a slice and trimmed in registration order so iteration
-// is deterministic.
+// Invariants:
+//   - Lock order is Pool.mu -> CommitHistory.mu -> memlimit.Account.mu.
+//   - relieve never blocks on Pool.mu or on any member's CommitHistory.mu:
+//     CommitHistory mutators invoke relieve only after releasing their own
+//     CommitHistory.mu, and relieve acquires both locks with TryLock. If
+//     Pool.mu is busy, the holder re-checks used before returning.
+//   - Victim selection under Pool.mu reads only each member's atomic
+//     countedBytes and hasDroppable fields (zero member locks during scan) and
+//     breaks ties by lowest registration index.
+//   - used equals the sum of countedBytes across all registered members, and
+//     mem (when non-nil) tracks the same total via matching Add deltas under
+//     each member's CommitHistory.mu (and during Add).
+//   - When limit is Some(cap), segBytes holds max(segFloor, cap/(16*members))
+//     so dropping one segment removes a small fraction of one member's share.
+//   - Members are stored in a slice and trimmed in registration order so
+//     iteration is deterministic.
 type Pool struct {
-	mu      sync.Mutex
-	members []*CommitHistory
-	task    *background.Task
-	clk     clock.Clock
-	onFail  func(error)
+	mu       sync.Mutex
+	members  []*CommitHistory
+	task     *background.Task
+	clk      clock.Clock
+	onFail   func(error)
+	limit    opt.Val[int64]
+	segFloor int64
+	mem      *memlimit.Account
+
+	used     atomic.Int64
+	segBytes atomic.Int64
+
+	// beforeRelieveUnlock runs in tests right before relieve releases mu.
+	beforeRelieveUnlock func()
 }
 
 // NewPool returns a Pool that schedules trim runs on clk and reports task
 // errors through onFail.
-func NewPool(clk clock.Clock, onFail func(error)) *Pool {
+func NewPool(clk clock.Clock, onFail func(error), opts ...PoolOption) *Pool {
 	if clk == nil {
 		clk = clock.Real{}
 	}
 	if onFail == nil {
 		onFail = func(error) {}
 	}
-	return &Pool{clk: clk, onFail: onFail}
+	cfg := poolConfig{segFloor: DefaultPoolSegmentFloor}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.segFloor <= 0 {
+		cfg.segFloor = DefaultPoolSegmentFloor
+	}
+	return &Pool{
+		clk:      clk,
+		onFail:   onFail,
+		limit:    cfg.limit,
+		segFloor: cfg.segFloor,
+		mem:      cfg.mem,
+	}
 }
 
-// Add registers h to be trimmed by p.
+// Add registers h with p, updates the member-scaled segment limit, charges h's
+// current counted heap bytes to p, and relieves any excess after unlocking.
 func (p *Pool) Add(h *CommitHistory) {
 	if h == nil {
 		return
 	}
 	p.mu.Lock()
+	if slices.Contains(p.members, h) {
+		p.mu.Unlock()
+		return
+	}
+	h.mu.Lock()
+	h.pool = p
+	cur := h.memoryLocked()
+	h.countedBytes.Store(cur)
+	h.hasDroppable.Store(len(h.segments) > 0 || len(h.pending) > 0)
+	h.mu.Unlock()
 	p.members = append(p.members, h)
+	if limit, ok := p.limit.Get(); ok {
+		p.segBytes.Store(max(p.segFloor, limit/(16*int64(len(p.members)))))
+	}
+	p.addUsed(cur)
 	p.mu.Unlock()
+	p.relieve()
 }
 
 // Start registers the 30 s Maintenance trim task on ex and schedules its first
@@ -61,22 +165,42 @@ func (p *Pool) Start(ex *background.Executor) {
 	t.Schedule(p.clk.Now().Add(SegmentSpan))
 }
 
-// Close stops the periodic trim task if started.
+// Close stops the periodic trim task if started and releases the shared
+// memory reservation.
 func (p *Pool) Close() error {
 	p.mu.Lock()
 	t := p.task
 	p.task = nil
+	mem := p.mem
 	p.mu.Unlock()
-	if t == nil {
-		return nil
+	var err error
+	if t != nil {
+		if terr := t.Close(); terr != nil && !errors.Is(terr, context.Canceled) {
+			err = fmt.Errorf("close the background task %s: %w", trimTaskName, terr)
+		}
 	}
-	if err := t.Close(); err != nil && !errors.Is(err, context.Canceled) {
-		return fmt.Errorf("close the background task %s: %w", trimTaskName, err)
-	}
-	return nil
+	mem.Close()
+	return err
 }
 
-// Trim drops expired segments from every registered CommitHistory in order.
+// Used returns the total counted heap bytes across all registered members.
+func (p *Pool) Used() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.used.Load()
+}
+
+// Limit returns the node-wide counted heap-byte limit of p, if configured.
+func (p *Pool) Limit() opt.Val[int64] {
+	if p == nil {
+		return opt.None[int64]()
+	}
+	return p.limit
+}
+
+// Trim drops expired segments from every registered CommitHistory in order and
+// then relieves any remaining node-wide memory excess.
 func (p *Pool) Trim() {
 	p.mu.Lock()
 	members := slices.Clone(p.members)
@@ -84,9 +208,140 @@ func (p *Pool) Trim() {
 	for _, h := range members {
 		h.Trim()
 	}
+	p.relieve()
+}
+
+// CheckInvariants verifies each registered member's invariants and that used
+// equals the sum of all members' counted heap bytes.
+func (p *Pool) CheckInvariants() error {
+	p.mu.Lock()
+	members := slices.Clone(p.members)
+	p.mu.Unlock()
+	var total int64
+	for i, h := range members {
+		if err := h.CheckInvariants(); err != nil {
+			return fmt.Errorf("member %d: %w", i, err)
+		}
+		total += h.Memory()
+	}
+	if got := p.used.Load(); got != total {
+		return fmt.Errorf("pool used=%d want %d", got, total)
+	}
+	return nil
 }
 
 func (p *Pool) step(context.Context) (background.Next, error) {
 	p.Trim()
 	return background.Next{At: p.clk.Now().Add(SegmentSpan)}, nil
+}
+
+func (p *Pool) addUsed(delta int64) {
+	p.used.Add(delta)
+	p.mem.Add(delta)
+}
+
+func (p *Pool) overLimit() bool {
+	limit, ok := p.limit.Get()
+	return ok && p.used.Load() > limit
+}
+
+// relieve drops segments from the largest members without ever blocking on
+// Pool.mu or any CommitHistory.mu. Re-checking overLimit after unlocking
+// closes the window where another caller pushed used over limit while Pool.mu
+// was busy.
+func (p *Pool) relieve() {
+	if p == nil {
+		return
+	}
+	for p.overLimit() {
+		if !p.mu.TryLock() {
+			return
+		}
+		for p.overLimit() {
+			if !p.dropOneLocked() {
+				p.mu.Unlock()
+				return
+			}
+		}
+		if p.beforeRelieveUnlock != nil {
+			p.beforeRelieveUnlock()
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *Pool) dropOneLocked() bool {
+	n := len(p.members)
+	if n == 0 {
+		return false
+	}
+	limit, ok := p.limit.Get()
+	if !ok {
+		return false
+	}
+	fairShare := limit / int64(n)
+	var (
+		tried     []int
+		contended bool
+	)
+	for {
+		bestIdx := -1
+		var bestBytes int64
+		for i, h := range p.members {
+			if slices.Contains(tried, i) || !h.hasDroppable.Load() {
+				continue
+			}
+			used := h.countedBytes.Load()
+			if contended && used <= fairShare {
+				continue
+			}
+			if bestIdx < 0 || used > bestBytes {
+				bestIdx = i
+				bestBytes = used
+			}
+		}
+		if bestIdx < 0 {
+			return false
+		}
+		locked, dropped := p.members[bestIdx].tryDropOneForPool()
+		if dropped {
+			return true
+		}
+		if !locked {
+			contended = true
+		}
+		tried = append(tried, bestIdx)
+	}
+}
+
+func (p *Pool) effectiveSegBytes(shardSeg int64) int64 {
+	if p != nil {
+		if ps := p.segBytes.Load(); ps > 0 && ps < shardSeg {
+			return ps
+		}
+	}
+	return shardSeg
+}
+
+// tryDropOneForPool attempts to acquire c.mu without blocking and drop c's
+// oldest applied segment, or oldest pending segment if no applied segment
+// exists. Caller holds c.pool.mu.
+func (c *CommitHistory) tryDropOneForPool() (locked, dropped bool) {
+	if !c.mu.TryLock() {
+		return false, false
+	}
+	prev := c.totalSizeLocked()
+	switch {
+	case len(c.segments) > 0:
+		c.dropOldestLocked(true)
+		dropped = true
+	case len(c.pending) > 0:
+		c.dropOldestLocked(false)
+		dropped = true
+	}
+	if dropped {
+		c.finishMutationLocked(prev)
+	}
+	c.mu.Unlock()
+	return true, dropped
 }

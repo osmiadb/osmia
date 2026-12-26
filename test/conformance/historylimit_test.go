@@ -96,7 +96,10 @@ func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 				t.Errorf("probe osmia exited with %d after SIGTERM, want 0", code)
 			}
 			for over := range 2 {
-				s, control := startControlledIn(t, c.configuration)
+				// Pass GOMEMLIMIT=4GiB so the Global Shard history and
+				// RefCommitHistory together stay under the node-wide history
+				// cap (512 MiB) and this test checks the shard cap alone.
+				s, control := startControlledIn(t, c.configuration, "GOMEMLIMIT=4GiB")
 				cl := newClient(t, s, c.entryPoint)
 				cl.execDDL(t, sqlStep(createHistoryKeys), sqlStep("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
 				// Insert one probe row of y larger than Meta's DDL history so

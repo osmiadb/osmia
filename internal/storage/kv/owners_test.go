@@ -107,15 +107,4 @@ func TestUrgentPaceAndStoreMetrics(t *testing.T) {
 	if !paced || until != 2500*time.Millisecond {
 		t.Fatalf("unheld non-urgent step pacer = (%t, %s), want (true, 2.5s)", paced, until)
 	}
-
-	clk := NewTestClock(time.Unix(100, 0))
-	m := newStoreMetrics(clk)
-	end := m.startStall()
-	clk.Advance(25 * time.Millisecond)
-	end()
-	var stats EngineStats
-	m.applyTo(&stats)
-	if stats.WriteStall != 25*time.Millisecond {
-		t.Fatalf("applyTo stats = %+v, want stall=25ms", stats)
-	}
 }

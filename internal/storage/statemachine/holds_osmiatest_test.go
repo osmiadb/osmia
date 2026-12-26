@@ -273,6 +273,8 @@ func TestFlushBusyNoStarvationUnderFastWrites(t *testing.T) {
 				}
 				return nil
 			}
+			var retry HoldRetry
+			defer func() { retry.Release() }()
 			<-started
 			<-ready
 			flushesAtStart = flushes.Load()
@@ -284,6 +286,8 @@ func TestFlushBusyNoStarvationUnderFastWrites(t *testing.T) {
 				}
 				lock()
 				attempt, err := m.BeginHold()
+				retry.Release()
+				retry = HoldRetry{}
 				unlock()
 				if err != nil {
 					holdErr = err
@@ -307,6 +311,7 @@ func TestFlushBusyNoStarvationUnderFastWrites(t *testing.T) {
 					case HoldArmed:
 						pending = r.Hold
 					case HoldRetry:
+						retry = r
 						continue
 					default:
 						holdErr = fmt.Errorf("unexpected flush busy result %T", res)
@@ -455,6 +460,8 @@ func TestFlushBusyNoStarvationUnderRecurringFreeze(t *testing.T) {
 				}
 				return nil
 			}
+			var retry HoldRetry
+			defer func() { retry.Release() }()
 			<-started
 			<-ready
 			flushesAtStart = flushes.Load()
@@ -466,6 +473,8 @@ func TestFlushBusyNoStarvationUnderRecurringFreeze(t *testing.T) {
 				}
 				lock()
 				attempt, err := m.BeginHold()
+				retry.Release()
+				retry = HoldRetry{}
 				unlock()
 				if err != nil {
 					holdErr = err
@@ -489,6 +498,7 @@ func TestFlushBusyNoStarvationUnderRecurringFreeze(t *testing.T) {
 					case HoldArmed:
 						pending = r.Hold
 					case HoldRetry:
+						retry = r
 						continue
 					default:
 						holdErr = fmt.Errorf("unexpected flush busy result %T", res)
@@ -534,13 +544,12 @@ func TestFlushBusyNoStarvationUnderRecurringFreeze(t *testing.T) {
 	})
 }
 
-func TestWriteStallWithAndWithoutFlushBusyWaiter(t *testing.T) {
+func TestApplyDoesNotWaitWithAndWithoutFlushBusyWaiter(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 
-	measure := func(t *testing.T, withWaiter bool) time.Duration {
+	run := func(t *testing.T, withWaiter bool) {
 		t.Helper()
-		var got time.Duration
 		synctest.Test(t, func(t *testing.T) {
 			var holdSync atomic.Bool
 			entered := make(chan struct{})
@@ -603,8 +612,6 @@ func TestWriteStallWithAndWithoutFlushBusyWaiter(t *testing.T) {
 			}
 			<-entered
 
-			// Fill the active memtable beyond the small 12 KiB threshold while
-			// flush 1 remains blocked on sync.
 			frozenStats, err := m.tables.Stats()
 			if err != nil {
 				t.Fatal(err)
@@ -643,6 +650,7 @@ func TestWriteStallWithAndWithoutFlushBusyWaiter(t *testing.T) {
 					case HoldArmed:
 						waiterErr = r.Hold.end(context.Canceled)
 					case HoldRetry:
+						r.Release()
 					default:
 						waiterErr = fmt.Errorf("unexpected flush busy result %T", res)
 					}
@@ -651,29 +659,15 @@ func TestWriteStallWithAndWithoutFlushBusyWaiter(t *testing.T) {
 				synctest.Wait()
 			}
 
-			before := fullStats.WriteStall
-			applyDone := make(chan struct{})
-			var applyErr error
-			aw := testworkers.Start(1, func(int) error {
-				applyErr = m.Apply(3, encodeBatch(3, 1, 128))
-				close(applyDone)
-				return nil
-			})
-			synctest.Wait()
-			select {
-			case <-applyDone:
-				t.Fatal("Apply did not block on full active memtable while flush was blocked")
-			default:
+			if canArm, err := m.tables.HoldSlotFree(); err != nil || canArm {
+				t.Fatalf("HoldSlotFree while flush blocked = (%t, %v), want (false, nil)", canArm, err)
 			}
-			<-clock.NewTimer(clock.Real{}, 10*time.Second).C()
+			// Apply must return immediately without waiting for the blocked flush.
+			if err := m.Apply(3, encodeBatch(3, 1, 128)); err != nil {
+				t.Fatalf("Apply(3) failed while flush was blocked: %v", err)
+			}
 			holdSync.Store(false)
 			relOnce()
-			if err := aw.Wait(); err != nil {
-				t.Fatal(err)
-			}
-			if applyErr != nil {
-				t.Fatalf("Apply(3): %v", applyErr)
-			}
 			if waiterW != nil {
 				if err := waiterW.Wait(); err != nil {
 					t.Fatal(err)
@@ -685,20 +679,11 @@ func TestWriteStallWithAndWithoutFlushBusyWaiter(t *testing.T) {
 			if err := fl.Wait(); err != nil {
 				t.Fatalf("fl.Wait: %v", err)
 			}
-			after, err := m.tables.Stats()
-			if err != nil {
-				t.Fatal(err)
-			}
-			got = after.WriteStall - before
 		})
-		return got
 	}
 
-	without := measure(t, false)
-	with := measure(t, true)
-	if without != 10*time.Second || with != 10*time.Second {
-		t.Fatalf("WriteStall without=%s with=%s, want 10s for both", without, with)
-	}
+	t.Run("without_waiter", func(t *testing.T) { run(t, false) })
+	t.Run("with_waiter", func(t *testing.T) { run(t, true) })
 }
 
 func TestDeliverHoldWaiterCanceledBetweenClaimAndDeliver(t *testing.T) {
@@ -821,9 +806,9 @@ func TestDeliverHoldWaiterCanceledBetweenClaimAndDeliver(t *testing.T) {
 				})
 				synctest.Wait()
 
-				// Pause AfterFlush (before markReported) until Apply has
-				// claimed the waiter and paused in holdDeliverHook, so
-				// FlushBusy.Wait cannot finish with HoldRetry ahead of Apply.
+				// Pause AfterFlush (before markReported) until flush 1 finishes
+				// freeing the frozen slot and Apply claims the waiter, pausing
+				// in holdDeliverHook before FlushBusy.Wait can finish with HoldRetry.
 				SetCommitHook(func(stage CommitStage) {
 					if stage == StageBeforeStreamReclaim {
 						<-stageRel
@@ -833,24 +818,24 @@ func TestDeliverHoldWaiterCanceledBetweenClaimAndDeliver(t *testing.T) {
 					hookHitOnc()
 					<-hookRel
 				})
+				holdSync.Store(false)
+				relOnce()
+				synctest.Wait()
+				// Once flush 1 installed (frozen slot empty, AfterFlush held),
+				// HoldSlotFree must report (true, nil) immediately so Apply/
+				// serviceHoldWaiter claims the waiter without waiting.
+				if canArm, err := m.tables.HoldSlotFree(); err != nil || !canArm {
+					t.Fatalf("HoldSlotFree after flush 1 installed = (%t, %v), want (true, nil)", canArm, err)
+				}
 				var applyErr error
 				aw := testworkers.Start(1, func(int) error {
 					if tc.failEnd {
-						// Call serviceHoldWaiter directly so a discarded p.end
-						// error cannot be masked by ReserveWrite seeing the
-						// broken FS afterwards.
 						applyErr = m.serviceHoldWaiter()
 						return nil
 					}
 					applyErr = m.Apply(3, encodeBatch(3, 1, 128))
 					return nil
 				})
-				synctest.Wait()
-
-				// Unblock flush 1 so Apply claims the waiter, calls BeginHold
-				// (arming a PendingHold at batch 2), and pauses in holdDeliverHook.
-				holdSync.Store(false)
-				relOnce()
 				<-hookHit
 				SetCommitHook(nil)
 

@@ -119,8 +119,6 @@ type EngineStore struct {
 	// pace owns urgent-step pacing for this store and routes unheld
 	// non-urgent steps to the Pool pacer.
 	pace urgentPace
-	// metrics owns write-stall duration and per-kind step-byte counters.
-	metrics storeMetrics
 
 	// reported is true after the Store called OnBroken. The storage engine
 	// keeps whether it broke or closed, and the error that broke it.
@@ -227,7 +225,6 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		cancelBroken: cancelBroken,
 		flush:        newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
 		pace:         newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
-		metrics:      newStoreMetrics(o.Clock),
 	}
 	if live, ok := engineTimeline.(engine.LiveTimeline); ok {
 		s.liveNow = live.Now
@@ -240,10 +237,8 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		ReleaseStep: s.releaseActiveStep,
 		OnBroken:    s.brokenBy,
 		Wake:        s.flush.signalWake,
-		OnStall:     s.metrics.startStall,
 		BeforeFlush: o.BeforeFlush,
 		AfterFlush:  o.AfterFlush,
-		Helped:      s.helped,
 		Pool:        pool.ep,
 	})
 	if err != nil {
@@ -315,8 +310,7 @@ func (s *EngineStore) stepFailed(err error) {
 	s.report(err)
 }
 
-// acquireStep acquires a private lease closure without mutating activeLease,
-// so concurrent Engine.help callers can wait and release independently.
+// acquireStep acquires a private lease closure without mutating activeLease.
 func (s *EngineStore) acquireStep(wait bool, brokenCtx context.Context) func() {
 	var (
 		l  *stepLease
@@ -442,14 +436,6 @@ func (s *EngineStore) ran(r engine.Result, held bool) {
 	s.pace.record(s.executor.Elapsed(), r, held)
 }
 
-// helped is the function Helped of the storage engine: it paces the step
-// r that a Write of another store on the Pool ran on the store, and wakes
-// the task, which plans the steps after it. It does not wait.
-func (s *EngineStore) helped(r engine.Result) {
-	s.ran(r, false)
-	s.task.Wake()
-}
-
 // flushLoop is the loop of the stage. After each wake, it runs the steps
 // while a frozen memtable waits for its flush, with no pace, until ctx ends
 // or the Store breaks. The task reports the break. It waits for a wake
@@ -555,9 +541,9 @@ func rangeOf(lower, upper []byte) base.Range {
 	return r
 }
 
-// Write gives the writes of b to the storage engine as one batch. It waits
-// while a memtable waits for its flush and the active memtable is full. A
-// Write that waits when the Store breaks returns the error that broke it.
+// Write gives the writes of b to the storage engine as one batch without
+// waiting for a flush. When a memtable already awaits flush, Write appends
+// directly to the active memtable and defers freezing until the flush ends.
 // The storage engine keeps the large values of b and its applied record, and
 // b never changes them. Write is ReserveWrite, and then Insert of the
 // Reservation with no function for the durability.
@@ -599,13 +585,9 @@ type Reservation struct {
 	r *engine.Reservation
 }
 
-// ReserveWrite waits until the Store has room for the next batch, as Write
-// does, and returns a Reservation of that room. Every wait of a write is in
-// ReserveWrite: Insert never waits for a flush. So an owner whose readers
-// take a lock that it holds around Insert takes that lock only after
-// ReserveWrite returned, and never calls ReserveWrite or Write while it holds
-// that lock. A ReserveWrite that waits when the Store breaks returns the
-// error that broke it.
+// ReserveWrite acquires the write lock and prepares the active memtable for
+// the next batch without waiting for a flush, returning a Reservation.
+// Insert never waits for a flush either.
 func (s *EngineStore) ReserveWrite() (Reservation, error) {
 	r, err := s.e.ReserveWrite()
 	if err != nil {
@@ -769,9 +751,12 @@ type FlushBusy struct {
 func (FlushBusy) isHoldAttempt() {}
 
 // Wait blocks until the in-flight frozen memtable finishes flushing, the Store
-// closes or breaks, or ctx is canceled.
-func (b FlushBusy) Wait(ctx context.Context) error {
-	return storeErr(b.b.Wait(ctx))
+// closes or breaks, or ctx is canceled. When err is nil, the caller invokes
+// release after retrying FreezeHold (or giving up) so deferred freezes stay
+// off until then.
+func (b FlushBusy) Wait(ctx context.Context) (release func(), err error) {
+	rel, err := b.b.Wait(ctx)
+	return rel, storeErr(err)
 }
 
 // FreezeHold freezes the active memtable and arms a manifest hold at the
@@ -792,11 +777,10 @@ func (s *EngineStore) FreezeHold() (HoldAttempt, error) {
 	}
 }
 
-// WaitForHoldSlot blocks until either no frozen memtable awaits flush
-// (returning true) or the active memtable is not full (returning false). It
-// returns an error only when the Store closes or breaks.
-func (s *EngineStore) WaitForHoldSlot() (canArm bool, err error) {
-	canArm, err = engine.WaitForHoldSlot(s.e)
+// HoldSlotFree reports without waiting whether no frozen memtable awaits
+// flush, returning an error when the Store closes or breaks.
+func (s *EngineStore) HoldSlotFree() (bool, error) {
+	canArm, err := engine.HoldSlotFree(s.e)
 	return canArm, storeErr(err)
 }
 
@@ -894,9 +878,6 @@ type EngineStats struct {
 	// number of the range deletions of the active memtable.
 	WriteBufferBytes          int64
 	WriteBufferRangeDeletions int64
-	// WriteStall is the time for which Writes waited for a flush, since the
-	// open.
-	WriteStall time.Duration
 	// Level0Runs is the number of the runs of level 0.
 	Level0Runs int
 	// MergePendingBytes is the sum of the bytes by which each level from 1
@@ -947,7 +928,6 @@ func (s *EngineStore) Stats() (EngineStats, error) {
 		DeletedDataFiles: st.DeletedFiles, ValueGarbageBytes: st.ValueGarbageBytes,
 		DataFiles: st.DataFiles, ValueFiles: st.ValueFiles,
 	}
-	s.metrics.applyTo(&out)
 	for kind, n := range st.Written {
 		if i, ok := kindIndex(engine.StepKind(kind)); ok {
 			out.StepBytes[i] = n

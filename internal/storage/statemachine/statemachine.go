@@ -422,9 +422,9 @@ func (m *Machine) RangeDeletes() uint64 { return m.rangeDeletes.Load() }
 // that opens again starts from the durable state, which holds no part of the
 // entry.
 //
-// The Table / State layer makes a write wait while it has too much data to
-// flush. When the layer breaks during that wait, Apply returns the error
-// that broke it, and the layer calls OnBroken of the Options.
+// Apply does not wait for KV memtable flushes. When the Table / State layer
+// breaks, Apply returns the error that broke it, and the layer calls OnBroken
+// of the Options.
 func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 	if m.failure() != nil {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, m.stopped())

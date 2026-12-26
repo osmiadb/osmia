@@ -23,10 +23,13 @@ const (
 // The floors of the pools: the limit of a pool never goes below its floor,
 // whatever the reservation.
 const (
-	// MemtablesFloor holds the active and the frozen memtable of one
-	// storage engine, so that each engine can fill its active memtable up
-	// to its own size while another flushes.
+	// MemtablesFloor is the smallest floor of the active and frozen memtables
+	// of the storage engines of the node.
 	MemtablesFloor = 32 << 20
+	// MemtablesFloorMax caps the floor of the memtables pool at G/4 for
+	// larger node budgets so reservations cannot shrink it below 64 MiB when
+	// the budget is at least 256 MiB.
+	MemtablesFloorMax = 64 << 20
 	// ChunksFloor holds a few column chunks.
 	ChunksFloor = 4 << 20
 	// CachesFloor holds the warm part of the caches of a few Adjudicators.
@@ -88,7 +91,8 @@ func NewBudget(memoryBudget int64) *Budget {
 		b.pooled += c.share
 		return c
 	}
-	b.memtables = class(MemtablesDivisor, MemtablesFloor)
+	memFloor := max(MemtablesFloor, min(MemtablesFloorMax, memoryBudget/MemtablesDivisor))
+	b.memtables = class(MemtablesDivisor, memFloor)
 	b.chunks = class(ChunksDivisor, ChunksFloor)
 	b.caches = class(CachesDivisor, CachesFloor)
 	return b

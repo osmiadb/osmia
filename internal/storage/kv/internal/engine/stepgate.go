@@ -20,9 +20,8 @@ type stepGate struct {
 	done stepBytes
 }
 
-func (g *stepGate) lock()         { g.mu.Lock() }
-func (g *stepGate) tryLock() bool { return g.mu.TryLock() }
-func (g *stepGate) unlock()       { g.mu.Unlock() }
+func (g *stepGate) lock()   { g.mu.Lock() }
+func (g *stepGate) unlock() { g.mu.Unlock() }
 
 // valueScanActive reports whether a value-file liveness scan currently runs
 // without holding mu. The caller holds mu.

@@ -193,25 +193,15 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 		t.Fatalf("memPool entries after open = %d, want 3", nEntries)
 	}
 
-	// Tie-break between e2 and e3 by smaller storeID (e2 < e3); writer e1 excluded.
-	mp.set(e1, 50)
-	mp.set(e2, 40)
-	mp.set(e3, 40)
+	mp.set(e1, 50, 0, false)
+	mp.set(e2, 40, 0, false)
+	mp.set(e3, 40, 0, false)
 	if got := mp.bytes(); got != 130 {
 		t.Fatalf("memPool bytes = %d, want 130", got)
 	}
-	if v := mp.victim(e1, nil); v != e2 {
-		t.Fatalf("victim = %p, want e2 (%p) on tie by storeID", v, e2)
-	}
-	if v := mp.victim(e1, []*Engine{e2}); v != e3 {
-		t.Fatalf("victim skipping e2 = %p, want e3 (%p)", v, e3)
-	}
-	mp.set(e3, 80)
+	mp.set(e3, 80, 0, false)
 	if got := mp.bytes(); got != 170 {
 		t.Fatalf("memPool bytes after update = %d, want 170", got)
-	}
-	if v := mp.victim(e1, nil); v != e3 {
-		t.Fatalf("victim after e3 grew = %p, want e3 (%p)", v, e3)
 	}
 
 	// Leave removes entry and subtracts its held bytes cleanly.

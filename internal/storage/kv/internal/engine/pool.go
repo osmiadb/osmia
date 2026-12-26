@@ -64,8 +64,10 @@ func (p *Pool) Files() *filepool.Pool { return p.files }
 // all stores attached to the Pool.
 func (p *Pool) PinnedMemoryBytes() int64 { return p.pins.Memory() }
 
-// Close closes the pool of open files, when NewPool made it.
+// Close disables memory gating, wakes registered listeners, and closes the
+// pool of open files when NewPool made it.
 func (p *Pool) Close() error {
+	p.mem.markBroken()
 	if !p.ownsFiles {
 		return nil
 	}

@@ -38,7 +38,7 @@ func TestAReservationTakesFromEachPoolInProportion(t *testing.T) {
 		share int64
 		floor int64
 	}{
-		{b.Memtables(), budget / MemtablesDivisor, MemtablesFloor},
+		{b.Memtables(), budget / MemtablesDivisor, MemtablesFloorMax},
 		{b.Chunks(), budget / ChunksDivisor, ChunksFloor},
 		{b.Caches(), budget / CachesDivisor, CachesFloor},
 	}
@@ -164,5 +164,43 @@ func TestThePartsOfThePoolPassItsLimitByOneLimitAtMost(t *testing.T) {
 		if c.Used() >= 2*c.Limit() {
 			t.Fatalf("%d owners hold %d bytes in a pool with the limit %d, want less than two times the limit", owners, c.Used(), c.Limit())
 		}
+	}
+}
+
+func TestMemtablesFloorByBudget(t *testing.T) {
+	const mib = int64(1 << 20)
+	for _, tc := range []struct {
+		budget    int64
+		wantShare int64
+		wantFloor int64
+	}{
+		{budget: 0, wantShare: math.MaxInt64, wantFloor: math.MaxInt64},
+		{budget: 64 * mib, wantShare: 32 * mib, wantFloor: 32 * mib},
+		{budget: 128 * mib, wantShare: 32 * mib, wantFloor: 32 * mib},
+		{budget: 256 * mib, wantShare: 64 * mib, wantFloor: 64 * mib},
+		{budget: 512 * mib, wantShare: 128 * mib, wantFloor: 64 * mib},
+		{budget: 1024 * mib, wantShare: 256 * mib, wantFloor: 64 * mib},
+		{budget: 2048 * mib, wantShare: 512 * mib, wantFloor: 64 * mib},
+	} {
+		b := NewBudget(tc.budget)
+		if got := b.Memtables().Limit(); got != tc.wantShare {
+			t.Fatalf("budget %d: memtables limit with no reservation = %d, want %d", tc.budget, got, tc.wantShare)
+		}
+		if b != nil {
+			r := b.Reservation()
+			r.Set(tc.budget * 16)
+			if got := b.Memtables().Limit(); got != tc.wantFloor {
+				t.Fatalf("budget %d: memtables limit under huge reservation = %d, want floor %d", tc.budget, got, tc.wantFloor)
+			}
+			r.Close()
+		}
+	}
+	b := NewBudget(512 * mib)
+	r := b.Reservation()
+	r.Set(64 * mib)
+	got := b.Memtables().Limit()
+	r.Close()
+	if got < 88*mib || got > 89*mib {
+		t.Fatalf("512 MiB budget with 64 MiB reservation: memtables limit = %d, want ~88.6 MiB", got)
 	}
 }

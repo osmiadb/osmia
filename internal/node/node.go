@@ -510,6 +510,7 @@ func open(o Options) (*Node, error) {
 	if o.Journals == nil {
 		walGate = gate.New(gate.Config{
 			WALLimit: opt.Some(gate.WALCapFromStart(o.CheckpointAmount)),
+			Memory:   pool,
 		})
 	}
 	switch {

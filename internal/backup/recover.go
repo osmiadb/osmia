@@ -275,9 +275,11 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			}
 			var latestBaseLSN logentry.LSN
 			if b, ok := r.latestBase[shard]; ok {
+				// The destination does not have the end of the upload, so
+				// the cooldown starts at the cut time of the manifest.
 				s.lastBase[shard] = baseRecord{
-					cutWall:   b.cutTime,
-					cutMono:   mono,
+					cut:       baseCut{wall: b.cutTime, mono: mono},
+					uploaded:  baseUploaded{wall: b.cutTime, mono: mono},
 					liveBytes: b.liveBytes,
 				}
 				latestBaseLSN = b.lsn

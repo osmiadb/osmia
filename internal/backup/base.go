@@ -82,6 +82,7 @@ type preparedManifest struct {
 type baseUploadState struct {
 	shard                ids.ShardID
 	gen                  backupfmt.BaseGen
+	cut                  baseCut
 	cutLSN               logentry.LSN
 	held                 HeldCheckpoint
 	files                []CheckpointFile
@@ -137,6 +138,7 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 			s.mu.Unlock()
 			return false, errBaseDeferredDiskFull
 		}
+		cut := baseCut{wall: s.clk.Now().UTC(), mono: clock.Monotonic()}
 		held, err := s.host.HoldShardCheckpoint(ctx, shard)
 		if err != nil {
 			s.mu.Lock()
@@ -150,6 +152,7 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 		b = &baseUploadState{
 			shard:                shard,
 			gen:                  gen,
+			cut:                  cut,
 			cutLSN:               held.LSN(),
 			held:                 held,
 			files:                held.Files(),
@@ -361,7 +364,7 @@ func (s *Shipper) prepareBaseManifest(myID ids.DatabaseID, b *baseUploadState) (
 	}
 	cutTime := b.held.LeaderTime().UTC()
 	if b.cutLSN == 0 || cutTime.IsZero() {
-		cutTime = s.clk.Now().UTC()
+		cutTime = b.cut.wall
 	}
 	manifest := backupfmt.BaseManifest{
 		Version:        backupfmt.ManifestVersion,
@@ -401,13 +404,12 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 	if err := s.store.Put(ctx, pm.key, pm.env); err != nil {
 		return err
 	}
+	uploaded := baseUploaded{wall: s.clk.Now().UTC(), mono: clock.Monotonic()}
 
 	var totalBytes int64
 	for _, f := range b.manifestFiles {
 		totalBytes += int64(f.Size)
 	}
-	wallNow := s.clk.Now().UTC()
-	mono := clock.Monotonic()
 	s.mu.Lock()
 	// Add every new manifest hash to the active GC reference set BEFORE
 	// removing them from inFlightHashes so GC can never observe a gap.
@@ -417,11 +419,11 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 		}
 	}
 	s.releaseInFlightLocked(b.hashes)
-	// Cadence tracks wall/monotonic cut time; manifest.CutTime remains the
-	// checkpoint entry's LeaderTime for retention B_anchor selection.
+	// manifest.CutTime is the checkpoint entry's LeaderTime for retention
+	// B_anchor selection, so it can differ from b.cut.
 	s.lastBase[b.shard] = baseRecord{
-		cutWall:   wallNow,
-		cutMono:   mono,
+		cut:       b.cut,
+		uploaded:  uploaded,
 		liveBytes: totalBytes,
 	}
 	s.shippedWALBytesSinceBase[b.shard] = b.postCutWALBytes

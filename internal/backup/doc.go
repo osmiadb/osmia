@@ -6,7 +6,7 @@
 //
 // Shipper owns all mutable shipping state under mu: per-shard shipped LSNs,
 // recovered base checkpoint LSNs, base generation counters, last base wall and
-// monotonic cut timestamps and live byte counts, WAL bytes since the last base,
+// monotonic cut and upload end timestamps and live byte counts, WAL bytes since the last base,
 // per-shard high timestamps, last completed send timestamps, the ref-counted
 // in-flight object hash set, the active GC reference set, the sealed marker
 // state, and per-subsystem failure state. mu is never held across store I/O,
@@ -106,8 +106,12 @@
 //   - Base upload: potential is unconfirmed held files then unsent bytes of
 //     the current file; each file progresses through the sealed baseFilePhase
 //     variants; each step transfers at most one part (8 MiB, or ceil(size /
-//     10,000) if larger); periodic 156h and 5m cooldown track wall/monotonic
-//     cut time while manifest.CutTime stores the checkpoint's LeaderTime.
+//     10,000) if larger); the 156h periodic cadence is measured from the wall
+//     and monotonic cut time, and the 5m cooldown from the wall and monotonic
+//     time at which the upload ended, so that retention GC has its turn however
+//     long an upload takes; manifest.CutTime stores the checkpoint's
+//     LeaderTime, or the cut time when the checkpoint has no entry; after a
+//     restart both are measured from manifest.CutTime.
 //   - Retention GC: list calls use ListPage and ListIncompletePage with page
 //     size <= 1,000 and key-based cursors that only advance; each step fetches
 //     one page, reads one manifest, deletes one candidate, or aborts one

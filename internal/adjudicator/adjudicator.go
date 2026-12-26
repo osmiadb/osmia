@@ -29,6 +29,12 @@
 // LEADER_UNAVAILABLE. An entry whose fate the Journal cannot tell answers
 // Unknown with COMMIT_RESULT_UNKNOWN.
 //
+// When the Journal gate is full, entryAppender waits in journalroom while
+// holding the token of serial, and never while holding counters.mu. Internal
+// counter housekeeping entries (flush, SaveNumbers, and the counter overflow
+// batch) wait with DiskFullAllowInternal, so DISK_FULL does not reject them
+// before their caller's own commit.
+//
 // The Adjudicator keeps its commit history in internal/commithistory.
 //
 // The history holds its memory in the budget of the node as a reservation:
@@ -513,11 +519,12 @@ type ConsumerCounts struct {
 // Adjudicator decides the commit requests of one term. Its methods are safe
 // for concurrent use.
 type Adjudicator struct {
-	journal Journal
-	// closed, notLeader, and entryLost are the errors of Config.
-	closed, notLeader, entryLost error
-	clock                        *LeaderClock
-	metrics                      Metrics
+	// appender owns Journal appends, gate waits, disk admission, and appended
+	// LSN/ticket state. entryLost is the error of Config.
+	appender  entryAppender
+	entryLost error
+	clock     *LeaderClock
+	metrics   Metrics
 
 	// serial holds one token. A commit holds it while it decides its
 	// request and appends the entry. A run alone holds it from its start to
@@ -529,18 +536,6 @@ type Adjudicator struct {
 	turn   chan struct{}
 	// waitApplied is the WaitApplied of the Config.
 	waitApplied func(logentry.LSN) <-chan struct{}
-	// diskFull and strictDiskFull mirror Config.IsDiskFull and
-	// Config.StrictClientDiskFullPolicy.
-	diskFull       func() bool
-	strictDiskFull bool
-	// appended is the LSN of the last entry that the Adjudicator appended,
-	// or the floor before the first one. lastTicket holds the Ticket of the
-	// last entry appended in this term, or zero before the first append. Only
-	// the holder of the token of serial uses them. appendedAtomic mirrors
-	// appended for concurrent readers.
-	appended       logentry.LSN
-	lastTicket     logentry.Ticket
-	appendedAtomic atomic.Uint64
 	// shardMapEpoch returns the current ShardMap epoch for entry stamping,
 	// and externalCatalog mirrors Config.ExternalCatalog.
 	shardMapEpoch   func() ids.ShardMapEpoch
@@ -584,8 +579,6 @@ type Adjudicator struct {
 	streams   streamCache
 	readChunk commitrequest.ReadChunk
 	readState commitrequest.ReadState
-	// waits holds the commits that wait for the Journal.
-	waits *waits
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
 	// waits and takes the contexts of the commits. Only tests set it.
 	beforeStop func()
@@ -619,15 +612,19 @@ func Start(c Config) *Adjudicator {
 		hist = commithistory.NewCommitHistoryWithBudget(c.Floor, c.MaxHistoryBytes)
 	}
 	a := &Adjudicator{
-		journal:         c.Journal,
-		closed:          c.Closed,
-		notLeader:       c.NotLeader,
+		appender: entryAppender{
+			journal:   c.Journal,
+			waits:     newWaits(),
+			disk:      diskGate{isDiskFull: c.IsDiskFull, changed: c.DiskChanged, strict: c.StrictClientDiskFullPolicy},
+			closed:    c.Closed,
+			notLeader: c.NotLeader,
+			appended:  c.Floor,
+		},
 		entryLost:       c.EntryLost,
 		clock:           lc,
 		metrics:         c.Metrics,
 		serial:          make(chan struct{}, 1),
 		turn:            make(chan struct{}, 1),
-		appended:        c.Floor,
 		shardMapEpoch:   c.ShardMapEpoch,
 		externalCatalog: c.ExternalCatalog,
 		floor:           c.Floor,
@@ -641,12 +638,9 @@ func Start(c Config) *Adjudicator {
 		streams:         newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,
-		waits:           newWaits(),
 		fences:          newFences(c.Fences),
 		fenceChanged:    c.FenceChanged,
 		waitApplied:     c.WaitApplied,
-		diskFull:        c.IsDiskFull,
-		strictDiskFull:  c.StrictClientDiskFullPolicy,
 	}
 	if sd, ok := c.SharedData.Get(); ok {
 		a.shared = sharedData{max: sd.MaxBytes, applied: sd.Applied}
@@ -656,7 +650,7 @@ func Start(c Config) *Adjudicator {
 	if cc, ok := c.Consumers.Get(); ok {
 		source, ready, a.nextDue = cc.Source, cc.Ready, cc.NextDue
 	}
-	a.appendedAtomic.Store(uint64(c.Floor))
+	a.appender.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(source, ready, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
 	a.streams.outbox = outboxstage.NewConfig(c.ShardID, c.ShardMapEpoch, commitrequest.OutboxQuotas())
@@ -703,7 +697,9 @@ func (a *Adjudicator) CatalogLSN() logentry.LSN { return logentry.LSN(a.catalogL
 
 // AppendedLSN returns the LSN of the last entry that the Adjudicator appended
 // to its journal, or the initial floor before the first append.
-func (a *Adjudicator) AppendedLSN() logentry.LSN { return logentry.LSN(a.appendedAtomic.Load()) }
+func (a *Adjudicator) AppendedLSN() logentry.LSN {
+	return logentry.LSN(a.appender.appendedAtomic.Load())
+}
 
 // lock takes the token of serial, after the token of turn, which it gives
 // back once it holds serial. It fails when ctx ends first.
@@ -824,7 +820,7 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 	if err := takeToken(ctx, a.serial); err != nil {
 		return nil, err
 	}
-	lsn := a.appended
+	lsn := a.appender.appended
 	if a.waitApplied == nil {
 		return &Alone{a: a, lsn: lsn}, nil
 	}
@@ -838,7 +834,7 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 	//detcheck:allow a run alone waits for the apply of the entries before it, the end of the term, or the end of its request
 	select {
 	case <-applied:
-	case <-a.waits.stopped():
+	case <-a.appender.waits.stopped():
 		return nil, dberr.New(reasons.LeaderUnavailable, "the term of the leader ended while the run alone waited for the shard to apply the entries before it, so the transaction did not commit")
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -846,7 +842,7 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 	if err := takeToken(ctx, a.serial); err != nil {
 		return nil, err
 	}
-	return &Alone{a: a, lsn: a.appended}, nil
+	return &Alone{a: a, lsn: a.appender.appended}, nil
 }
 
 // LSN returns the LSN of the last entry that the Adjudicator appended before
@@ -967,7 +963,7 @@ type preloaded struct {
 // released. The caller holds the token of serial.
 func (a *Adjudicator) end(pre *preloaded, ans commitrequest.Answer) {
 	if !pre.promoted.IsZero() && (ans.Kind != commitrequest.Committed || ans.Ticket != pre.promoted) {
-		a.waits.done(pre.promoted)
+		a.appender.waits.done(pre.promoted)
 	}
 	pre.promoted = logentry.Ticket{}
 	for i := range pre.drops {
@@ -983,10 +979,11 @@ func (a *Adjudicator) end(pre *preloaded, ans commitrequest.Answer) {
 // it takes the token for it, also when ctx ended, when the tries left
 // something to end.
 func (a *Adjudicator) endUnlocked(ctx context.Context, pre *preloaded) {
-	if pre.promoted.IsZero() && len(pre.drops) == 0 {
-		return
+	if !pre.promoted.IsZero() {
+		a.appender.waits.done(pre.promoted)
+		pre.promoted = logentry.Ticket{}
 	}
-	if err := a.lock(context.WithoutCancel(ctx)); err != nil {
+	if len(pre.drops) == 0 || a.lock(context.WithoutCancel(ctx)) != nil {
 		return
 	}
 	a.end(pre, commitrequest.Answer{})
@@ -1051,10 +1048,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
 	}
-	if err := a.checkDiskFullGate(req, fence.Writes()); err != nil {
+	policy, err := a.appender.disk.check(req, fence.Writes())
+	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if retry, err = a.promoteDue(ctx, pre, now, !alone); err != nil || retry {
+	if retry, err = a.promoteDue(ctx, pre, now, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	if !alone {
@@ -1070,7 +1068,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if retry, err := a.detachDropped(ctx, req, pre, now, !alone); err != nil || retry {
+	if retry, err := a.detachDropped(ctx, req, pre, now, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
@@ -1081,9 +1079,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appended + 1, sender: req.Tenant})
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
 	if errors.Is(err, errConsumerDropping) {
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appended, Read: -1}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appender.appended, Read: -1}, false, nil
 	}
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
@@ -1138,19 +1136,19 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+	ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
 	lsn := ticket.LSN()
 	if usedCommitPos && lsn != pos.LSN {
-		a.waits.done(ticket)
+		a.appender.waits.done(ticket)
 		return commitrequest.Answer{}, false, fmt.Errorf("the entry got the LSN %d, and its commit position holds the LSN %d that the Adjudicator gave it", lsn, pos.LSN)
 	}
 	if run.outboxUsedLSN() && lsn != run.outboxNext() {
 		// The Journal took the entry, and no caller of the commit waits
 		// for it.
-		a.waits.done(ticket)
+		a.appender.waits.done(ticket)
 		return commitrequest.Answer{}, false, fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.outboxNext())
 	}
 	if req.RefTicket != 0 {
@@ -1184,7 +1182,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 // conflict, history limit, floor violation, or backfill overlap on
 // RowOriginWrites. The caller holds the token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	return a.hist.DecideConflict(a.floor, a.appended, a.CatalogLSN(), req)
+	return a.hist.DecideConflict(a.floor, a.appender.appended, a.CatalogLSN(), req)
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of
@@ -1269,19 +1267,19 @@ func (a *Adjudicator) awaitEntry(ctx context.Context, ans commitrequest.Answer) 
 	if ans.Kind != commitrequest.Committed || ans.Ticket.IsZero() {
 		return ans, nil
 	}
-	wctx, stop := a.waits.until(ctx)
+	wctx, stop := a.appender.waits.until(ctx)
 	defer stop()
-	err := a.journal.WaitCommitted(wctx, ans.Ticket)
+	err := a.appender.journal.WaitCommitted(wctx, ans.Ticket)
 	if err == nil {
 		return ans, nil
 	}
-	a.waits.done(ans.Ticket)
+	a.appender.waits.done(ans.Ticket)
 	switch {
 	case a.entryLost != nil && errors.Is(err, a.entryLost):
 		return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "the log layer lost the entry of the transaction after a change of the leader, so the transaction did not commit")
 	case ctx.Err() != nil:
 		return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: ans.LSN, Ticket: ans.Ticket, OutboxDiscarded: ans.OutboxDiscarded, Err: ctx.Err()}, nil
-	case a.waits.passed():
+	case a.appender.waits.passed():
 		return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: ans.LSN, Ticket: ans.Ticket, OutboxDiscarded: ans.OutboxDiscarded, Err: dberr.New(reasons.CommitResultUnknown, "the server stopped waiting for the log layer to confirm the commit of the entry of the transaction, because the wait for the transactions in progress reached its limit while the server stops; the transaction may have committed or not")}, nil
 	}
 	return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: ans.LSN, Ticket: ans.Ticket, OutboxDiscarded: ans.OutboxDiscarded, Err: dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")}, nil
@@ -1290,7 +1288,7 @@ func (a *Adjudicator) awaitEntry(ctx context.Context, ans commitrequest.Answer) 
 // Release records that the caller of the commit of the entry of ticket,
 // which the Adjudicator answered with Committed, no longer waits for the
 // entry.
-func (a *Adjudicator) Release(ticket logentry.Ticket) { a.waits.done(ticket) }
+func (a *Adjudicator) Release(ticket logentry.Ticket) { a.appender.waits.done(ticket) }
 
 // StopWaiting ends the wait of each commit for the Journal, and closes the
 // channel of Stopped. A commit whose entry the Journal has not committed
@@ -1311,12 +1309,12 @@ func (a *Adjudicator) StopWaiting() []context.Context {
 	for _, acc := range a.accounts {
 		acc.Close()
 	}
-	return a.waits.stop()
+	return a.appender.waits.stop()
 }
 
 // Stopped returns a channel that closes when StopWaiting is called. The
 // caller of a commit stops its own wait for the entry then.
-func (a *Adjudicator) Stopped() <-chan struct{} { return a.waits.stopped() }
+func (a *Adjudicator) Stopped() <-chan struct{} { return a.appender.waits.stopped() }
 
 // objectIDs gives the object IDs. A transaction takes an ID from it, and not
 // from the state of its snapshot, so the ID is not a read of the transaction,

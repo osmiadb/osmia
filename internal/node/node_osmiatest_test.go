@@ -83,8 +83,8 @@ func TestApplySamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
 }
 
 // On the first apply after startup or after a checkpoint (when no deadline is
-// armed yet), arming the deadline must not bypass pendingBefore and checkpoint
-// an entry while a later committed entry waits to apply.
+// armed yet), the background checkpoint stage must wait for a later committed
+// entry to apply before flushing.
 func TestFirstApplyAfterCheckpointSamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()

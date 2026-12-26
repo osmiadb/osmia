@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/journalroom"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -35,17 +37,17 @@ func (a *Adjudicator) WaitClosed(ctx context.Context) error {
 	if err := a.lockRead(ctx); err != nil {
 		return err
 	}
-	ticket := a.lastTicket
+	ticket := a.appender.lastTicket
 	a.unlock()
-	if a.waits.passed() {
+	if a.appender.waits.passed() {
 		return dberr.New(reasons.LeaderUnavailable, "the term of the leader ended while waiting for the closed timestamp to commit")
 	}
 	if ticket.IsZero() {
 		return nil
 	}
-	wctx, stop := a.waits.until(ctx)
+	wctx, stop := a.appender.waits.until(ctx)
 	defer stop()
-	err := a.journal.WaitCommitted(wctx, ticket)
+	err := a.appender.journal.WaitCommitted(wctx, ticket)
 	if err == nil {
 		return nil
 	}
@@ -54,7 +56,7 @@ func (a *Adjudicator) WaitClosed(ctx context.Context) error {
 		return dberr.New(reasons.LeaderUnavailable, "the log layer lost the entry while waiting for the closed timestamp to commit")
 	case ctx.Err() != nil:
 		return ctx.Err()
-	case a.waits.passed():
+	case a.appender.waits.passed():
 		return dberr.New(reasons.LeaderUnavailable, "the term of the leader ended while waiting for the closed timestamp to commit")
 	default:
 		return fmt.Errorf("wait for closed timestamp ticket at LSN %d: %w", ticket.LSN(), err)
@@ -98,12 +100,12 @@ func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.
 	}
 	posCat := entryCatalog
 	if changesCatalog && !hasTarget {
-		posCat = a.appended + 1
+		posCat = a.appender.appended + 1
 	} else if !hasTarget {
 		posCat = a.catalog
 	}
 	pos = commitrequest.CommitPos{
-		LSN:            a.appended + 1,
+		LSN:            a.appender.appended + 1,
 		RefLSN:         refLSN,
 		CatalogVersion: ids.CatalogVersion(posCat),
 		ShardMapEpoch:  a.currentEpoch(),
@@ -111,14 +113,56 @@ func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.
 	return entryCatalog, pos
 }
 
-// append appends the entry of mutations with the leader time now and causal
-// metadata, and returns its Ticket. The caller holds the token of serial, so
-// the leader times of the entries do not go back in the order of their LSNs.
+// entryAppender encodes entries, hands them over to the Journal, waits for
+// gate room via journalroom, tracks appended tickets and LSNs, and maps
+// Journal errors.
 //
-// When append fails, the Journal did not take the entry, and never commits
-// it. It fails with LEADER_UNAVAILABLE when the Journal is closed, or when
-// the node is not the leader.
-func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Ticket, error) {
+// Only the holder of serial reads or writes appended and lastTicket and calls
+// try, append, or waitRoom. appendedAtomic mirrors appended for concurrent
+// readers.
+type entryAppender struct {
+	journal        Journal
+	waits          *waits
+	disk           diskGate
+	closed         error
+	notLeader      error
+	appended       logentry.LSN
+	lastTicket     logentry.Ticket
+	appendedAtomic atomic.Uint64
+}
+
+func (e *entryAppender) signals(policy commitrequest.DiskFullPolicy) journalroom.Signals {
+	return journalroom.Signals{
+		TermDone:    e.waits.stopped(),
+		DiskChanged: e.disk.changed,
+		CheckDiskFull: func() error {
+			return e.disk.checkPolicy(policy)
+		},
+	}
+}
+
+func (e *entryAppender) record(ticket logentry.Ticket) {
+	e.appended = ticket.LSN()
+	e.lastTicket = ticket
+	e.appendedAtomic.Store(uint64(ticket.LSN()))
+}
+
+func (e *entryAppender) mapErr(ctx context.Context, n int, err error) error {
+	if de, ok := errors.AsType[*dberr.Error](err); ok && (de.Reason() == reasons.DiskFull || de.Reason() == reasons.LeaderUnavailable) {
+		return err
+	}
+	switch {
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		return ctx.Err()
+	case e.closed != nil && errors.Is(err, e.closed):
+		return dberr.New(reasons.LeaderUnavailable, "the log layer is closed, so the transaction did not commit")
+	case e.notLeader != nil && errors.Is(err, e.notLeader):
+		return dberr.New(reasons.LeaderUnavailable, "the node is not the leader of the log layer, so the transaction did not commit")
+	}
+	return fmt.Errorf("append the entry of %d mutations: %w", n, err)
+}
+
+func encodeEntry(now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) ([]byte, error) {
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LeaderTime:     now,
 		CatalogVersion: catalogVersion,
@@ -127,36 +171,90 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 		Mutations:      mutations,
 	})
 	if err != nil {
-		return logentry.Ticket{}, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
+		return nil, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
 	}
-	a.waits.handOver(ctx)
-	res, err := a.journal.Append(ctx, data)
-	var ticket logentry.Ticket
-	if err == nil {
-		switch v := res.(type) {
-		case logentry.Accepted:
-			ticket = v.Ticket
-		case logentry.Full:
-			a.waits.handedOver(logentry.Ticket{}, false)
-			return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: the journal gate is full", len(mutations))
-		default:
-			a.waits.handedOver(logentry.Ticket{}, false)
-			return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: unexpected journal append result %T", len(mutations), res)
+	return data, nil
+}
+
+func (e *entryAppender) run(ctx context.Context, n int, fn func(context.Context) (logentry.Appended, error)) (logentry.Appended, error) {
+	e.waits.handOver(ctx)
+	res, err := fn(ctx)
+	if err != nil {
+		e.waits.handedOver(logentry.Ticket{}, false)
+		return nil, e.mapErr(ctx, n, err)
+	}
+	switch v := res.(type) {
+	case logentry.Accepted:
+		e.waits.handedOver(v.Ticket, true)
+		e.record(v.Ticket)
+		return v, nil
+	case logentry.Full:
+		e.waits.handedOver(logentry.Ticket{}, false)
+		return v, nil
+	default:
+		e.waits.handedOver(logentry.Ticket{}, false)
+		return nil, fmt.Errorf("append the entry of %d mutations: unexpected journal append result %T", n, res)
+	}
+}
+
+// try encodes mutations with the leader time now and causal metadata and
+// makes one non-waiting append attempt to the Journal. The caller holds the
+// token of serial.
+//
+// When try returns logentry.Accepted, waits has recorded the ticket as handed
+// over and appended, lastTicket, and appendedAtomic are updated. When try
+// returns logentry.Full or an error, the Journal did not take the entry and
+// waits has cleared the hand-over.
+func (e *entryAppender) try(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Appended, error) {
+	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, mutations)
+	if err != nil {
+		return nil, err
+	}
+	return e.run(ctx, len(mutations), func(ctx context.Context) (logentry.Appended, error) {
+		return e.journal.Append(ctx, data)
+	})
+}
+
+// append appends the entry of mutations with the leader time now and causal
+// metadata, waiting in journalroom when the gate is full, and returns its
+// Ticket. The caller holds the token of serial, so the leader times of the
+// entries do not go back in the order of their LSNs.
+//
+// When append fails, the Journal did not take the entry, and never commits
+// it. It fails with LEADER_UNAVAILABLE when the Journal is closed, when the
+// node is not the leader, or when the leader term ends while waiting.
+func (e *entryAppender) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
+	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, mutations)
+	if err != nil {
+		return logentry.Ticket{}, err
+	}
+	var accepted logentry.Accepted
+	_, err = e.run(ctx, len(mutations), func(ctx context.Context) (logentry.Appended, error) {
+		var aerr error
+		accepted, aerr = journalroom.Append(ctx, e.signals(policy), func(ctx context.Context) (logentry.Appended, error) {
+			return e.journal.Append(ctx, data)
+		})
+		if aerr != nil {
+			return nil, aerr
 		}
+		return accepted, nil
+	})
+	if err != nil {
+		return logentry.Ticket{}, err
 	}
-	a.waits.handedOver(ticket, err == nil)
-	switch {
-	case err == nil:
-		a.appended = ticket.LSN()
-		a.lastTicket = ticket
-		a.appendedAtomic.Store(uint64(ticket.LSN()))
-		return ticket, nil
-	case ctx.Err() != nil:
-		return logentry.Ticket{}, ctx.Err()
-	case a.closed != nil && errors.Is(err, a.closed):
-		return logentry.Ticket{}, dberr.New(reasons.LeaderUnavailable, "the log layer is closed, so the transaction did not commit")
-	case a.notLeader != nil && errors.Is(err, a.notLeader):
-		return logentry.Ticket{}, dberr.New(reasons.LeaderUnavailable, "the node is not the leader of the log layer, so the transaction did not commit")
+	return accepted.Ticket, nil
+}
+
+// waitRoom waits in journalroom until opened closes, ctx ends, the term ends,
+// or policy rejects the write under DISK_FULL. It records ctx in waits so
+// StopWaiting returns it while waiting, and uses n as the mutation count when
+// formatting unexpected errors.
+func (e *entryAppender) waitRoom(ctx context.Context, policy commitrequest.DiskFullPolicy, opened <-chan struct{}, n int) error {
+	e.waits.handOver(ctx)
+	err := journalroom.Wait(ctx, e.signals(policy), opened)
+	e.waits.handedOver(logentry.Ticket{}, false)
+	if err != nil {
+		return e.mapErr(ctx, n, err)
 	}
-	return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: %w", len(mutations), err)
+	return nil
 }

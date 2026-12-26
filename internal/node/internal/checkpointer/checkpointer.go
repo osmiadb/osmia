@@ -3,29 +3,30 @@
 //
 // Invariants:
 //   - Two handles separate control from apply: *Checkpointer exposes Start,
-//     Close, Acquire, MarkSnapshotInstalled, Pending, SetDue,
+//     Close, Acquire, MarkSnapshotInstalled, Pending, RequestAmount, SetDue,
 //     TriggerAfterReplay, TriggerNow, and Checkpoint, while Applier exposes
-//     only Pending and AfterApply to the journal apply loop.
+//     only AfterApply to the journal apply loop.
 //   - Each checkpoint follows four steps:
 //     1. In Checkpoint and runStageCycle, consume dueAt, amountDue, and
 //     timeDue under dueMu, read each shard's CommittedLSN as target, and call
 //     Cut so entries <= target sit in sealed CommitLog segments.
 //     2. In the background stage loop only, wait for every shard's WaitApplied
 //     up to target (or context cancellation) with no lock held and before
-//     acquiring turn. Direct Checkpoint calls and AfterApply fallbacks
-//     never wait for apply, avoiding cycles with InstallSnapshot (which
-//     runs on the apply goroutine and takes turn) and with colbuild (which
-//     holds AcquireShard before calling Checkpoint).
+//     acquiring turn. Direct Checkpoint calls never wait for apply, avoiding
+//     cycles with InstallSnapshot (which runs on the apply goroutine and takes
+//     turn) and with colbuild (which holds AcquireShard before calling
+//     Checkpoint).
 //     3. Acquire turn (a single-slot semaphore channel so testing/synctest
 //     treats waiting as durable), save uptime, and freeze/flush every shard
 //     in parallel.
 //     4. Under each shard's apply lock, read CheckpointLSN if the journal has
 //     not been synced since New and the shard did not flush, update saved
-//     with the LSN returned by Machine.CheckpointLSN (never target), and
-//     unlock the apply lock before calling Checkpointed so the apply lock
-//     never covers a CommitLog fsync or segment removal. If Checkpointed
-//     fails, saved is restored under the apply lock and journalSynced stays
-//     false so a later retry reports the LSN again.
+//     with min(CheckpointLSN, target) so Checkpointed never reports an entry
+//     committed after step 1's Cut (and therefore still in an unsealed active
+//     segment), and unlock the apply lock before calling Checkpointed so the
+//     apply lock never covers a CommitLog fsync or segment removal. If
+//     Checkpointed fails, saved is restored under the apply lock and
+//     journalSynced stays false so a later retry reports the LSN again.
 //   - Lock ordering is strictly turn -> commitlog.checkpointer.mu, turn ->
 //     dueMu, and turn -> shard apply lock. dueMu is a leaf relative to turn.
 //     No apply lock or dueMu is held across Cut, WaitApplied, SaveUptime,
@@ -33,12 +34,7 @@
 //   - Because Checkpoint and runStageCycle consume triggers before Cut rather
 //     than under turn, any request arriving after Cut and before turn remains
 //     set and starts the next checkpoint on the stage without waiting for the
-//     timer. The AfterApply fallback acquires turn first before re-checking
-//     pending bytes, consuming triggers, and calling Cut, so concurrent
-//     waiting shards re-check under turn and do not issue redundant cuts.
-//     This cannot deadlock because Checkpoint and runStageCycle do not hold
-//     turn across Cut, and Cut never acquires turn, dueMu, or a shard's apply
-//     lock.
+//     timer.
 //   - The background stage marks running = true and ensures stageDone is
 //     non-nil under dueMu before unlocking to check pendingBytes, and clears
 //     running via setIdleLocked if pendingBytes < Config.Amount skips the
@@ -49,12 +45,9 @@
 //     amountDue || timeDue. A small Maintenance task ("checkpoint") waits only
 //     on dueAt, sets timeDue, and wakes the stage when dueAt arrives.
 //   - AfterApply arms dueAt via SetDue without setting amountDue, and sets
-//     amountDue and wakes the stage when pending bytes both before and after
-//     the apply reach Config.Amount (or when waiting for turn at limitAmounts
-//     times Config.Amount drops pending bytes into [amount, limitAmounts*amount)).
-//     At limitAmounts times Config.Amount outside startup replay, AfterApply
-//     acquires turn, re-checks pending bytes, and runs cut, flush, and notify
-//     inline without waiting for apply.
+//     amountDue and wakes the stage when startup replay is finished and
+//     pending bytes reach Config.Amount. AfterApply never runs a checkpoint
+//     inline or waits for one.
 //   - journalSynced tracks whether each shard's durable CheckpointLSN has been
 //     reported to the Journal at least once since New (guarded by turn),
 //     closing crashes between State Machine flush and ShardLog.Checkpointed on
@@ -83,10 +76,6 @@ const (
 	stageName = "checkpoint"
 )
 
-// limitAmounts is how many times Config.Amount the pending CommitLog bytes
-// reach before an apply makes the checkpoint itself.
-const limitAmounts = 4
-
 // closedChan is returned by caughtUp when the stage holds no pending or active
 // checkpoint work.
 var closedChan = func() chan struct{} {
@@ -97,8 +86,7 @@ var closedChan = func() chan struct{} {
 
 // Applier is the apply-path handle of a Checkpointer exposed to journalRun.
 type Applier interface {
-	Pending() int64
-	AfterApply(id ids.ShardID, lsn logentry.LSN, pendingBefore int64) error
+	AfterApply(id ids.ShardID, lsn logentry.LSN)
 }
 
 // ApplyGuard represents an acquired shard apply lock and grants access to the
@@ -255,48 +243,22 @@ func (c *Checkpointer) Pending() int64 {
 }
 
 // AfterApply arms the time-driven checkpoint deadline and advances startup
-// replay tracking for shard id at applied lsn. When pendingBefore and the
-// current pending CommitLog bytes both reach the amount, it requests an
-// amount-driven check on the stage, which makes the checkpoint. When both
-// reach limitAmounts times the amount and the startup replay is over, it waits
-// for the turn and runs cut, flush, and notify inline without waiting for
-// apply, unless pending bytes dropped below that limit by then.
-func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN, pendingBefore int64) error {
+// replay tracking for shard id at applied lsn. Outside startup replay, when
+// pending WAL bytes reach Config.Amount, it requests an amount-driven check on
+// the background stage. It never runs a checkpoint inline or waits for one.
+func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN) {
 	c.SetDue()
 	replaying := c.markStartupApplied(id, lsn)
-	pending := min(pendingBefore, c.pendingBytes())
-	if pending < c.amount {
-		return nil
+	if replaying || c.pendingBytes() < c.amount {
+		return
 	}
-	if replaying || pending < limitAmounts*c.amount {
-		c.requestAmount()
-		return nil
-	}
-	release := c.Acquire()
-	p := c.pendingBytes()
-	if p < limitAmounts*c.amount {
-		if p >= c.amount {
-			// Set amountDue before releasing turn so a checkpoint starting
-			// right after clears it instead of leaving a stale request.
-			c.setAmountDue()
-			release()
-			c.wakeStage()
-			return nil
-		}
-		release()
-		return nil
-	}
-	c.consumeTriggers()
-	if err := c.cut(); err != nil {
-		release()
-		return fmt.Errorf("cut CommitLog before checkpoint: %w", err)
-	}
-	armed, err := c.flushAndNotify()
-	release()
-	if armed {
-		c.timer.Wake()
-	}
-	return err
+	c.requestAmount()
+}
+
+// RequestAmount marks an amount-driven checkpoint due and wakes the background
+// stage without modifying the time-driven deadline.
+func (c *Checkpointer) RequestAmount() {
+	c.requestAmount()
 }
 
 func (c *Checkpointer) ensureActiveLocked() {
@@ -570,7 +532,7 @@ func (c *Checkpointer) runStageCycle(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	release := c.Acquire()
-	armed, err := c.flushAndNotify()
+	armed, err := c.flushAndNotify(targets)
 	release()
 	return armed, err
 }
@@ -591,11 +553,12 @@ func (c *Checkpointer) readTargets() []logentry.LSN {
 // never waits for apply.
 func (c *Checkpointer) Checkpoint() error {
 	c.consumeTriggers()
+	targets := c.readTargets()
 	if err := c.cut(); err != nil {
 		return fmt.Errorf("cut CommitLog before checkpoint: %w", err)
 	}
 	release := c.Acquire()
-	armed, err := c.flushAndNotify()
+	armed, err := c.flushAndNotify(targets)
 	release()
 	if armed {
 		c.timer.Wake()
@@ -605,8 +568,10 @@ func (c *Checkpointer) Checkpoint() error {
 
 // flushAndNotify runs steps 3 and 4 for a caller that holds turn and reports
 // whether it armed dueAt from zero. It never clears triggers and never wakes
-// the timer task, so callers wake the timer when it returns true.
-func (c *Checkpointer) flushAndNotify() (bool, error) {
+// the timer task, so callers wake the timer when it returns true. It caps
+// flushed LSNs at targets so Checkpointed never advances past the Cut taken
+// before step 3.
+func (c *Checkpointer) flushAndNotify(targets []logentry.LSN) (bool, error) {
 	if err := c.saveUptime(); err != nil {
 		return false, fmt.Errorf("save uptime before checkpoint: %w", err)
 	}
@@ -635,6 +600,7 @@ func (c *Checkpointer) flushAndNotify() (bool, error) {
 			}
 			callCP = cp
 		}
+		callCP = min(callCP, targets[i])
 		savedBefore := g.Saved()
 		needNotify := callCP > savedBefore || (!c.journalSynced[i] && callCP > 0)
 		saved := savedBefore

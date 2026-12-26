@@ -1,6 +1,7 @@
 package gate_test
 
 import (
+	"math"
 	"os"
 	"testing"
 
@@ -373,5 +374,34 @@ func TestGateInvariantPanics(t *testing.T) {
 			}()
 			tc.run()
 		})
+	}
+}
+
+func TestWALCapFromStartAndSetOnPress(t *testing.T) {
+	if got, want := gate.WALCapFromStart(64<<20), int64(192<<20); got != want {
+		t.Fatalf("WALCapFromStart(64 MiB) = %d, want %d", got, want)
+	}
+	for _, bad := range []int64{0, -1, math.MaxInt64/gate.WALCapFactor + 1} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("WALCapFromStart(%d) did not panic", bad)
+				}
+			}()
+			gate.WALCapFromStart(bad)
+		}()
+	}
+	var calls int
+	g := gate.New(gate.Config{WALLimit: opt.Some(gate.WALCapFromStart(10))})
+	g.Press()
+	g.SetOnPress(func() { calls++ })
+	g.Press()
+	if calls != 1 {
+		t.Fatalf("SetOnPress calls = %d, want 1", calls)
+	}
+	g.Close()
+	g.Press()
+	if calls != 1 {
+		t.Fatalf("Press after Close invoked callback: calls = %d, want 1", calls)
 	}
 }

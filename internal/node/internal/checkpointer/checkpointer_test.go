@@ -184,23 +184,19 @@ func TestAfterApplyWakesTheTaskAtTheAmount(t *testing.T) {
 		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
 		cp.Start()
 		for _, c := range []struct {
-			name            string
-			before, pending int64
-			want            int64
+			name    string
+			pending int64
+			want    int64
 		}{
-			{"both under the amount", 98, 99, 0},
-			{"the bytes before the apply under the amount", 99, 120, 0},
-			{"the bytes now under the amount", 100, 99, 0},
-			{"both at the amount", 100, 100, 1},
-			{"both one byte under the limit", limitAmounts*100 - 1, limitAmounts*100 - 1, 2},
+			{"under the amount", 99, 0},
+			{"at the amount", 100, 1},
+			{"at three times the amount", 3 * 100, 2},
 		} {
 			pending.Store(c.pending)
 			before := made.Load()
 			// Hold turn across AfterApply so any inline checkpoint would block.
 			release := cp.Acquire()
-			if err := cp.AfterApply(ids.ShardID("global"), 1, c.before); err != nil {
-				t.Fatal(err)
-			}
+			cp.AfterApply(ids.ShardID("global"), 1)
 			if made.Load() != before {
 				t.Fatalf("%s: AfterApply made a checkpoint", c.name)
 			}
@@ -215,78 +211,6 @@ func TestAfterApplyWakesTheTaskAtTheAmount(t *testing.T) {
 		}
 		if !cp.due().IsZero() {
 			t.Fatalf("due = %v after the last checkpoint, want zero", cp.due())
-		}
-	})
-}
-
-// An apply at limitAmounts times the amount makes the checkpoint itself: the
-// stage does not run here.
-func TestAfterApplyMakesTheCheckpointAtTheLimit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		var pending atomic.Int64
-		pending.Store(limitAmounts * 100)
-		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
-		if err := cp.AfterApply(ids.ShardID("global"), 1, pending.Load()); err != nil {
-			t.Fatal(err)
-		}
-		if got := made.Load(); got != 1 {
-			t.Fatalf("AfterApply at the limit made %d checkpoints, want 1", got)
-		}
-		cp.Start()
-		ex.RunUntilQuiet()
-		if got := made.Load(); got != 1 {
-			t.Fatalf("the stage made %d checkpoints after the one of the apply, want none", got-1)
-		}
-	})
-}
-
-// The applies of several shards reach the limit while one checkpoint holds
-// the turn. That checkpoint takes the pending bytes under the limit, so none
-// of them makes another one.
-func TestTheAppliesThatWaitedForACheckpointMakeNoOther(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		var pending atomic.Int64
-		pending.Store(limitAmounts * 100)
-		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
-		release := cp.Acquire()
-		done := make(chan error, 3)
-		for i := range cap(done) {
-			go func() { done <- cp.AfterApply(ids.ShardID("global"), logentry.LSN(i+1), limitAmounts*100) }()
-		}
-		synctest.Wait()
-		if len(done) != 0 {
-			t.Fatal("an apply at the limit did not wait for the turn")
-		}
-		pending.Store(limitAmounts*100 - 1)
-		release()
-		for range cap(done) {
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-		}
-		if got := made.Load(); got != 0 {
-			t.Fatalf("the applies made %d checkpoints after the turn, want none", got)
-		}
-		cp.Start()
-		ex.RunUntilQuiet()
-		if got := made.Load(); got != 1 {
-			t.Fatalf("the stage made %d checkpoints for the remaining bytes above amount, want 1", got)
 		}
 	})
 }
@@ -308,9 +232,7 @@ func TestTheTaskWaitsForAnApplyWhenACheckpointLeavesTheAmount(t *testing.T) {
 		cp := amountCheckpointer(t, ex, clk, &pending, 150, &made)
 		cp.Start()
 		for want := int64(1); want <= 2; want++ {
-			if err := cp.AfterApply(ids.ShardID("global"), logentry.LSN(want), pending.Load()); err != nil {
-				t.Fatal(err)
-			}
+			cp.AfterApply(ids.ShardID("global"), logentry.LSN(want))
 			ex.RunUntilQuiet()
 			if got := made.Load(); got != want {
 				t.Fatalf("after %d applies, %d checkpoints are made, want %d", want, got, want)
@@ -366,9 +288,7 @@ func TestTheTaskDoesNotSpinWhenCommittedEntryKeepsPendingAtAmount(t *testing.T) 
 			}
 		})
 
-		if err := cp.AfterApply(ids.ShardID("global"), 0, 150); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 0)
 		ex.RunUntilQuiet()
 		if got := made.Load(); got != 1 {
 			t.Fatalf("after stage checkpoint with committed>saved and pending>=amount, made = %d, want 1", got)
@@ -738,9 +658,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 		if err := m1.Apply(1, encode("a")); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.AfterApply(ids.ShardID("global"), 1, 10); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 1)
 		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
 			t.Fatalf("due after partial replay = %v, want %v", got, want)
 		}
@@ -748,9 +666,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 		if err := m1.Apply(2, encode("b")); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.AfterApply(ids.ShardID("global"), 2, 10); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 2)
 		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
 			t.Fatalf("due while shard_1 still lags = %v, want %v", got, want)
 		}
@@ -768,9 +684,9 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 	})
 }
 
-// While the startup replay runs, an apply at the limit of the pending bytes
-// does not wait for the turn: a checkpoint at each replayed entry would free
-// no segment. The last apply of the replay and the ones after it wait.
+// During startup replay and afterward, AfterApply never waits for the
+// checkpoint turn even when pending bytes exceed three times the amount; the
+// replay completion trigger schedules one checkpoint on the stage.
 func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
@@ -789,7 +705,7 @@ func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
-			PendingBytes: func() int64 { return limitAmounts * 100 },
+			PendingBytes: func() int64 { return 3 * 100 },
 			Cut:          func() error { return nil },
 			SaveUptime:   func() error { made++; return nil },
 			FlushRef:     func() error { return nil },
@@ -808,6 +724,7 @@ func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 			}},
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
 		})
+		cp.Start()
 		t.Cleanup(func() {
 			if err := cp.Close(); err != nil {
 				t.Error(err)
@@ -815,153 +732,16 @@ func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 		})
 		cp.TriggerAfterReplay()
 		release := cp.Acquire()
-		done := make(chan error, 1)
 		for lsn := logentry.LSN(1); lsn <= 3; lsn++ {
-			go func() { done <- cp.AfterApply(ids.ShardID("global"), lsn, limitAmounts*100) }()
-			synctest.Wait()
-			if waits := len(done) == 0; waits != (lsn == 3) {
-				t.Fatalf("the apply of LSN %d of a replay up to LSN 3 waits for the turn: %v", lsn, waits)
-			}
-			if lsn < 3 {
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
-			}
+			cp.AfterApply(ids.ShardID("global"), lsn)
+		}
+		if made != 0 {
+			t.Fatalf("AfterApply ran %d inline checkpoints while turn was held, want 0", made)
 		}
 		release()
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+		ex.RunUntilQuiet()
 		if made != 1 {
-			t.Fatalf("the applies made %d checkpoints, want the one after the replay", made)
-		}
-	})
-}
-
-// On the first apply after startup or after a checkpoint (when dueAt is zero),
-// pendingBefore < amount and pendingBytes >= amount must not trigger an
-// amount-driven checkpoint because the timer-arm wake from SetDue is not an
-// amount request.
-func TestFirstApplyAfterCheckpointHonorsPendingBeforeSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		var pending atomic.Int64
-		pending.Store(120)
-		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
-		cp.Start()
-
-		if err := cp.AfterApply(ids.ShardID("global"), 1, 99); err != nil {
-			t.Fatal(err)
-		}
-		ex.RunUntilQuiet()
-		if got := made.Load(); got != 0 {
-			t.Fatalf("AfterApply with pendingBefore=99 (<100) and dueAt=0 triggered %d checkpoint(s), want 0", got)
-		}
-	})
-}
-
-// When an in-flight Checkpoint lowers pendingBytes from >= limitAmounts*amount
-// into [amount, limitAmounts*amount) while dueAt is already armed, an
-// AfterApply that waited on Acquire must wake the task so the remaining bytes
-// are checkpointed without waiting for the time-driven deadline.
-func TestAfterApplyAtLimitWakesTaskWhenPendingDropsBetweenAmountAndLimit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		m := openTestMachine(t, clk, ex, "global")
-		var mu sync.Mutex
-		var saved logentry.LSN
-		var pending atomic.Int64
-		pending.Store(50)
-		var made atomic.Int64
-		inSave := make(chan struct{})
-		releaseSave := make(chan struct{})
-		holdFirst := true
-
-		cp := New(Config{
-			Clock:        clk,
-			Executor:     ex,
-			Amount:       100,
-			Interval:     25 * time.Minute,
-			PendingBytes: pending.Load,
-			Cut:          func() error { return nil },
-			SaveUptime: func() error {
-				made.Add(1)
-				if holdFirst {
-					holdFirst = false
-					close(inSave)
-					<-releaseSave
-					pending.Add(-60)
-				}
-				return nil
-			},
-			FlushRef: func() error { return nil },
-			WakeDisk: func() {},
-			Shards: []Shard{{
-				ID:           ids.ShardID("global"),
-				IsGlobal:     true,
-				Machine:      m,
-				CommittedLSN: func() logentry.LSN { return 2 },
-				WaitApplied:  func(logentry.LSN) <-chan struct{} { return closedChan },
-				Checkpointed: func(logentry.LSN) error { return nil },
-				LockApply: func() ApplyGuard {
-					mu.Lock()
-					return testApplyGuard{mu: &mu, saved: &saved}
-				},
-			}},
-			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
-		})
-		cp.Start()
-		t.Cleanup(func() {
-			if err := cp.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-
-		cpDone := make(chan error, 1)
-		go func() { cpDone <- cp.Checkpoint() }()
-		<-inSave
-
-		// A small apply while pending < amount arms dueAt and leaves the stage
-		// sleeping until the time-driven deadline.
-		if err := cp.AfterApply(ids.ShardID("global"), 1, 50); err != nil {
-			t.Fatal(err)
-		}
-		ex.RunUntilQuiet()
-
-		// Concurrent commits push pending to 410 (>= limitAmounts*100 = 400).
-		pending.Store(410)
-		applyDone := make(chan error, 1)
-		go func() { applyDone <- cp.AfterApply(ids.ShardID("global"), 2, 410) }()
-		synctest.Wait()
-		if len(applyDone) != 0 {
-			t.Fatal("AfterApply at limit did not wait for in-flight Checkpoint")
-		}
-
-		// In-flight Checkpoint drops pending from 410 to 350 (in [amount, limit)).
-		close(releaseSave)
-		if err := <-cpDone; err != nil {
-			t.Fatal(err)
-		}
-		if err := <-applyDone; err != nil {
-			t.Fatal(err)
-		}
-
-		ex.RunUntilQuiet()
-		if got := made.Load(); got != 2 {
-			t.Fatalf("after Checkpoint left pending=%d (>= amount=100) and AfterApply returned, made = %d checkpoints, want 2 (task asleep until %v)", pending.Load(), got, cp.due())
+			t.Fatalf("the stage made %d checkpoints after replay completed, want 1", made)
 		}
 	})
 }
@@ -1015,9 +795,7 @@ func TestCheckpointOutsideTaskWakesTaskForRearmedDeadline(t *testing.T) {
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.AfterApply(ids.ShardID("global"), 1, 1); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 1)
 		ex.RunUntilQuiet()
 		if _, err := clk.Advance(31 * time.Minute); err != nil {
 			t.Fatal(err)
@@ -1030,7 +808,7 @@ func TestCheckpointOutsideTaskWakesTaskForRearmedDeadline(t *testing.T) {
 }
 
 // Checkpoint must clear amountDue so a stale amount request does not survive
-// and bypass pendingBefore on the next apply.
+// to the next apply when pending bytes are below the amount.
 func TestCheckpointClearsStaleAmountDue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
@@ -1045,141 +823,16 @@ func TestCheckpointClearsStaleAmountDue(t *testing.T) {
 		var made atomic.Int64
 		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
 
-		if err := cp.AfterApply(ids.ShardID("global"), 1, 100); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 1)
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
 		cp.Start()
-		pending.Store(120)
-		if err := cp.AfterApply(ids.ShardID("global"), 2, 99); err != nil {
-			t.Fatal(err)
-		}
+		pending.Store(99)
+		cp.AfterApply(ids.ShardID("global"), 2)
 		ex.RunUntilQuiet()
 		if got := made.Load(); got != 1 {
-			t.Fatalf("after Checkpoint cleared pending and next apply had pendingBefore=99 (<100), made = %d checkpoints, want 1", got)
-		}
-	})
-}
-
-// When an inline checkpoint in AfterApply re-arms dueAt after the task went
-// idle on a zero deadline, AfterApply must wake the task so the new deadline
-// is not lost.
-func TestAfterApplyInlineCheckpointWakesTaskForRearmedDeadline(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		m := openTestMachine(t, clk, ex, "global")
-		var mu sync.Mutex
-		var saved logentry.LSN
-		var committedMu sync.Mutex
-		var committed logentry.LSN
-		var pending atomic.Int64
-		var made atomic.Int64
-		inFirstSave := make(chan struct{})
-		releaseFirstSave := make(chan struct{})
-
-		cp := New(Config{
-			Clock:        clk,
-			Executor:     ex,
-			Amount:       100,
-			Interval:     30 * time.Minute,
-			PendingBytes: pending.Load,
-			Cut:          func() error { return nil },
-			SaveUptime: func() error {
-				switch made.Add(1) {
-				case 1:
-					close(inFirstSave)
-					<-releaseFirstSave
-				case 2:
-					committedMu.Lock()
-					committed = 1
-					committedMu.Unlock()
-					pending.Store(0)
-				}
-				return nil
-			},
-			FlushRef: func() error { return nil },
-			WakeDisk: func() {},
-			Shards: []Shard{{
-				ID:       ids.ShardID("global"),
-				IsGlobal: true,
-				Machine:  m,
-				CommittedLSN: func() logentry.LSN {
-					committedMu.Lock()
-					defer committedMu.Unlock()
-					return committed
-				},
-				WaitApplied:  func(logentry.LSN) <-chan struct{} { return closedChan },
-				Checkpointed: func(logentry.LSN) error { return nil },
-				LockApply: func() ApplyGuard {
-					mu.Lock()
-					return testApplyGuard{mu: &mu, saved: &saved}
-				},
-			}},
-			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
-		})
-		cp.Start()
-		t.Cleanup(func() {
-			if err := cp.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-
-		release := cp.Acquire()
-		cpDone := make(chan error, 1)
-		go func() { cpDone <- cp.Checkpoint() }()
-		synctest.Wait()
-		if len(cpDone) != 0 {
-			t.Fatal("Checkpoint did not wait for Acquire")
-		}
-
-		pending.Store(limitAmounts * 100)
-		applyDone := make(chan error, 1)
-		go func() { applyDone <- cp.AfterApply(ids.ShardID("global"), 1, limitAmounts*100) }()
-		synctest.Wait()
-		if len(applyDone) != 0 {
-			t.Fatal("AfterApply at limit did not wait for Acquire")
-		}
-		if cp.due().IsZero() {
-			t.Fatal("AfterApply did not arm dueAt before waiting for Acquire")
-		}
-
-		// Releasing turn lets the queued Checkpoint run first; it clears dueAt
-		// and pauses in SaveUptime while the timer task steps and goes idle.
-		release()
-		<-inFirstSave
-		if steps := ex.RunUntilQuiet()[taskName]; steps == 0 {
-			t.Fatal("checkpoint task did not step while first checkpoint held SaveUptime")
-		}
-
-		close(releaseFirstSave)
-		if err := <-cpDone; err != nil {
-			t.Fatal(err)
-		}
-		if err := <-applyDone; err != nil {
-			t.Fatal(err)
-		}
-		ex.RunUntilQuiet()
-		if got := made.Load(); got != 2 {
-			t.Fatalf("after queued Checkpoint and inline AfterApply checkpoint, made = %d, want 2", got)
-		}
-		if cp.due().IsZero() {
-			t.Fatal("inline AfterApply checkpoint did not re-arm dueAt when CommittedLSN rose")
-		}
-
-		if _, err := clk.Advance(31 * time.Minute); err != nil {
-			t.Fatal(err)
-		}
-		ex.RunUntilQuiet()
-		if got := made.Load(); got != 3 {
-			t.Fatalf("%d checkpoints are made after the deadline, want 3: inline AfterApply checkpoint did not wake the task", got)
+			t.Fatalf("after Checkpoint cleared pending and next apply had pending=99 (<100), made = %d checkpoints, want 1", got)
 		}
 	})
 }
@@ -1364,4 +1017,118 @@ func TestStageRemainsBusyAcrossPendingBytes(t *testing.T) {
 			t.Fatal("caughtUp did not report idle after below-amount check skipped cycle")
 		}
 	})
+}
+
+func TestCheckpointedCapsAtCutTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stage bool
+	}{
+		{name: "stage_cycle", stage: true},
+		{name: "direct_checkpoint", stage: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				ex := background.New(background.Options{Clock: clk, Stepped: true})
+				t.Cleanup(func() {
+					if err := ex.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				m := openTestMachine(t, clk, ex, "global")
+				encode := func(k string) []byte {
+					data, err := logentry.EncodeEntry(logentry.Entry{
+						LeaderTime: clk.Now(),
+						Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(k), Value: []byte("v")}},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return data
+				}
+				if err := m.Apply(1, encode("k1")); err != nil {
+					t.Fatal(err)
+				}
+
+				var mu sync.Mutex
+				var saved logentry.LSN
+				var committed atomic.Uint64
+				committed.Store(1)
+				var pendingVal atomic.Int64
+				pendingVal.Store(100)
+				var injected atomic.Bool
+				var cpCalls []logentry.LSN
+
+				cp := New(Config{
+					Clock:        clk,
+					Executor:     ex,
+					Amount:       100,
+					Interval:     30 * time.Minute,
+					PendingBytes: func() int64 { return pendingVal.Load() },
+					Cut: func() error {
+						// Commit and apply LSN 2 after readTargets captured LSN 1
+						// so LSN 2 is outside this Cut boundary.
+						if injected.CompareAndSwap(false, true) {
+							if err := m.Apply(2, encode("k2")); err != nil {
+								return err
+							}
+							committed.Store(2)
+						}
+						return nil
+					},
+					SaveUptime: func() error { return nil },
+					FlushRef:   func() error { return nil },
+					WakeDisk:   func() {},
+					Shards: []Shard{{
+						ID:           ids.ShardID("global"),
+						IsGlobal:     true,
+						Machine:      m,
+						CommittedLSN: func() logentry.LSN { return logentry.LSN(committed.Load()) },
+						WaitApplied:  func(logentry.LSN) <-chan struct{} { return closedChan },
+						Checkpointed: func(lsn logentry.LSN) error {
+							cpCalls = append(cpCalls, lsn)
+							return nil
+						},
+						LockApply: func() ApplyGuard {
+							mu.Lock()
+							return testApplyGuard{mu: &mu, saved: &saved}
+						},
+					}},
+					StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+				})
+				t.Cleanup(func() {
+					if err := cp.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+
+				if tc.stage {
+					cp.Start()
+					cp.requestAmount()
+					ex.RunUntilQuiet()
+				} else {
+					if err := cp.Checkpoint(); err != nil {
+						t.Fatalf("Checkpoint: %v", err)
+					}
+				}
+				if len(cpCalls) != 1 || cpCalls[0] != 1 {
+					t.Fatalf("first Checkpointed calls = %v, want [1] (capped at Cut target)", cpCalls)
+				}
+				mu.Lock()
+				gotSaved := saved
+				mu.Unlock()
+				if gotSaved != 1 {
+					t.Fatalf("saved after first checkpoint = %d, want 1", gotSaved)
+				}
+
+				if err := cp.Checkpoint(); err != nil {
+					t.Fatalf("second Checkpoint: %v", err)
+				}
+				if len(cpCalls) != 2 || cpCalls[1] != 2 {
+					t.Fatalf("Checkpointed calls after second checkpoint = %v, want [1 2]", cpCalls)
+				}
+			})
+		})
+	}
 }

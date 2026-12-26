@@ -8,12 +8,15 @@
 //   - IsDiskFull, StopBytes, FreeBytes, DiskSpaceLow, and Snapshot perform only
 //     atomic loads and never acquire mu, so they are safe under any applyMu,
 //     KV gate, or Stream gate.
-//   - mu is a leaf lock held only by Refresh and callback registration.
-//     Refresh never acquires applyMu, KV gates, or Stream gates, and releases
-//     mu before calling stopOnFailure, logger.Log, testport.Scene, or
+//   - mu is a leaf lock held only by Refresh, callback registration, and
+//     Changed. Refresh never acquires applyMu, KV gates, or Stream gates, and
+//     releases mu before calling stopOnFailure, logger.Log, testport.Scene, or
 //     transition and recovery callbacks.
 //   - The DISK_FULL state is one TransitionGen, which grows by one under mu on
-//     each transition. Concurrent Refresh calls can deliver callbacks out of
+//     each transition. On each transition, mu protects closing and replacing
+//     the channel returned by Changed after incrementing TransitionGen, so a
+//     caller that observes the closed channel sees the new state from
+//     IsDiskFull. Concurrent Refresh calls can deliver callbacks out of
 //     order, so a consumer that keeps the state drops a TransitionGen that is
 //     not newer than the one it holds. OnRecover callbacks are wake-ups only.
 //   - disk_write_stop_bytes is the saturating sum of W_KV (max StepBytesMax
@@ -155,10 +158,11 @@ type Monitor struct {
 	diskSpaceLow atomic.Bool
 
 	// mu is a leaf lock protecting ring, wasLow, writes of transition,
-	// onTransition, and onRecover.
+	// changed, onTransition, and onRecover.
 	mu           sync.Mutex
 	ring         sampleRing
 	wasLow       bool
+	changed      chan struct{}
 	onTransition []func(TransitionGen)
 	onRecover    []func()
 }
@@ -176,6 +180,7 @@ func New(cfg Config) *Monitor {
 		kvStores:      slices.Clone(cfg.KVStores),
 		refStepMax:    cfg.RefStepMax,
 		dataShards:    slices.Clone(cfg.DataShards),
+		changed:       make(chan struct{}),
 	}
 	m.lastWake.Store(math.MinInt64)
 	return m
@@ -223,6 +228,16 @@ func (m *Monitor) OnRecover(fn func()) {
 	m.mu.Lock()
 	m.onRecover = append(m.onRecover, fn)
 	m.mu.Unlock()
+}
+
+// Changed returns a channel that closes on the next transition into or out of
+// DISK_FULL. Callers must capture Changed before checking IsDiskFull or
+// attempting a write so a concurrent transition cannot be missed.
+func (m *Monitor) Changed() <-chan struct{} {
+	m.mu.Lock()
+	ch := m.changed
+	m.mu.Unlock()
+	return ch
 }
 
 // IsDiskFull reports whether free disk space is currently below
@@ -357,6 +372,8 @@ func (m *Monitor) refresh() error {
 	}
 	if enteredFull || exitedFull {
 		gen = TransitionGen(m.transition.Add(1))
+		close(m.changed)
+		m.changed = make(chan struct{})
 		transitionCbs = slices.Clone(m.onTransition)
 	}
 	if exitedFull {

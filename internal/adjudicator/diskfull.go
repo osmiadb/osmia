@@ -11,19 +11,32 @@ import (
 
 const sceneDiskFullRejected = testport.DiskFullRejected
 
-func (a *Adjudicator) isDiskFull() bool {
-	return a.diskFull != nil && a.diskFull()
+type diskGate struct {
+	isDiskFull func() bool
+	changed    func() <-chan struct{}
+	strict     bool
 }
 
-func (a *Adjudicator) checkDiskFullGate(req commitrequest.Request, fenceWrites bool) error {
+func (g diskGate) full() bool {
+	return g.isDiskFull != nil && g.isDiskFull()
+}
+
+func (g diskGate) check(req commitrequest.Request, fenceWrites bool) (commitrequest.DiskFullPolicy, error) {
 	if req.NoWrite() && !fenceWrites {
-		return nil
+		return commitrequest.DiskFullAllowInternal, nil
 	}
-	policy, err := a.resolveDiskFullPolicy(req, fenceWrites)
+	policy, err := g.resolvePolicy(req, fenceWrites)
 	if err != nil {
-		return err
+		return commitrequest.DiskFullPolicyUnset, err
 	}
-	if !a.isDiskFull() {
+	if err := g.checkPolicy(policy); err != nil {
+		return commitrequest.DiskFullPolicyUnset, err
+	}
+	return policy, nil
+}
+
+func (g diskGate) checkPolicy(policy commitrequest.DiskFullPolicy) error {
+	if !g.full() {
 		return nil
 	}
 	switch policy {
@@ -47,7 +60,7 @@ func (a *Adjudicator) checkDiskFullGate(req commitrequest.Request, fenceWrites b
 	}
 }
 
-func (a *Adjudicator) resolveDiskFullPolicy(req commitrequest.Request, fenceWrites bool) (commitrequest.DiskFullPolicy, error) {
+func (g diskGate) resolvePolicy(req commitrequest.Request, fenceWrites bool) (commitrequest.DiskFullPolicy, error) {
 	switch req.DiskFullPolicy {
 	case commitrequest.DiskFullAllowInternal, commitrequest.DiskFullAdmitClient, commitrequest.DiskFullRejectClient:
 		return req.DiskFullPolicy, nil
@@ -55,7 +68,7 @@ func (a *Adjudicator) resolveDiskFullPolicy(req commitrequest.Request, fenceWrit
 		if isPureStreamOp(req, fenceWrites) {
 			return commitrequest.DefaultDiskFullPolicy(req.StreamOps), nil
 		}
-		if a.strictDiskFull {
+		if g.strict {
 			return commitrequest.DiskFullPolicyUnset, fmt.Errorf("commit request has unset disk full policy")
 		}
 		return commitrequest.DiskFullAllowInternal, nil

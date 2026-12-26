@@ -434,10 +434,11 @@ func walFiles(t *testing.T, dir string) []uint64 {
 func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	entries, size := sizedEntries(t, 10)
-	// Each entry is a frame (+36 bytes header), and each frame starts a new segment.
-	// The fourth entry reaches the amount, and so does the eighth.
-	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1}))
+	entries, _ := sizedEntries(t, 10)
+	// Each entry is counted by gate.EntryBytes (entry header plus payload).
+	// Each frame starts a new segment, and the fourth and eighth entries reach amount.
+	amount := 4 * gate.EntryBytes(entries[0])
+	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: amount, SegmentSize: 1}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -468,7 +469,7 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 		t.Errorf("the WAL segments are %v after the checkpoint at LSN 8 (after4: %v), want segments up to LSN 8 dropped", after8, after4)
 	}
 
-	s, err = Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1}))
+	s, err = Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: amount, SegmentSize: 1}))
 	if err != nil {
 		t.Fatalf("open the storage again: %v", err)
 	}

@@ -75,15 +75,6 @@ func RowIDCounterMark(tableID catalog.ObjectID, kt keyspace.Tenant) (commitreque
 // that a write was in a change, or the error of a defect of the caller.
 const rebuiltRow = "a row that the transaction wrote"
 
-// Rows writes the changes of the rows of the table of r to w, built with
-// the definition def, through the changeWriter of the table, as txn.Builder
-// says. It builds, checks, and probes the rows in the order of txn.CompareSteps,
-// so the first failure and the recorded RebuildReads follow the order of the
-// statements and not the order of the keys.
-func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, before func([]byte) ([]byte, bool, error), w txn.RowWriter) error {
-	return b.rowsStreaming(r, def, changes, before, w)
-}
-
 func withStepIndex(err error, step opt.Val[int]) error {
 	s, ok := step.Get()
 	if !ok {

@@ -270,7 +270,13 @@ func (rg *rowGroupBuilder) addRow(r *colpart.Row, newTenant bool) error {
 				b.oversized.set(row)
 				b.oversizedCount++
 				appendStr(b, nil)
-				hi, ok := colpart.StringUpperBound(v.String)
+				var hi []byte
+				var ok bool
+				if v.Oversized {
+					hi, ok = colpart.StringPrefixUpperBound(v.String)
+				} else {
+					hi, ok = colpart.StringUpperBound(v.String)
+				}
 				if !ok {
 					return fmt.Errorf("%w: a STRING value of the column %d has no upper bound", errWriterUse, c.col.ID)
 				}

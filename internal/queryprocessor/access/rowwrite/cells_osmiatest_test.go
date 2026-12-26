@@ -5,17 +5,23 @@ package rowwrite
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
+	"fmt"
+	"maps"
+	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -467,6 +473,510 @@ func TestStructDroppedFieldSameStoredColumnAndLoadCellCorruption(t *testing.T) {
 	if _, err := codec.LoadCell(&countingCellLookup{data: map[string][]byte{string(ck): corrupted}}, ck, mark); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("corrupted SHA-256 cell err = %v, want ErrDataCorrupted", err)
 	}
-	_ = ids.ColumnID(0)
-	_ = binary.BigEndian
+}
+
+type rebuildOrderSink struct {
+	*sink
+	onPutRow func(key []byte)
+}
+
+func (s *rebuildOrderSink) IsDropped([]byte) bool              { return false }
+func (s *rebuildOrderSink) TouchesTable(catalog.ObjectID) bool { return false }
+func (s *rebuildOrderSink) PutRow(k, v []byte, r txn.Rows) error {
+	if s.onPutRow != nil {
+		s.onPutRow(k)
+	}
+	return s.sink.PutRow(k, v, r)
+}
+func (s *rebuildOrderSink) RecordRebuildRead(catalog.ReadSource, commitrequest.Range, opt.Val[int]) error {
+	return nil
+}
+
+func TestBuildAgainStreamingIndexedArrayNoPreload(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	defOld := catalog.NewTable(93)
+	pkID, err := defOld.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defOld.AddColumn("k", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	arrType, err := types.ArrayOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrID, err := defOld.AddColumn("arr", arrType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := defOld.SetPrimaryKey("t_pkey", []catalog.ColumnID{pkID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defOld.AddIndex(arrID); err != nil {
+		t.Fatal(err)
+	}
+	tblOld := codec.Prepare(catalog.TableRef{Def: defOld, Name: "public.arr_stream"})
+	defNew := defOld.Clone()
+	if _, err := defNew.AddColumn("extra", typestest.Nullable(types.Of(types.Int64))); err != nil {
+		t.Fatal(err)
+	}
+	defNew.Columns[len(defNew.Columns)-1].HasOriginDefault = true
+
+	const numRows = 32
+	elems := make([]types.Value, 100)
+	for i := range elems {
+		elems[i] = types.StringValue(fmt.Sprintf("%04d-%s", i, strings.Repeat("a", 1000)))
+	}
+	arrVal := types.ArrayValue(elems)
+
+	beforeKV := map[string][]byte{}
+	changes := make([]txn.RowChange, 0, numRows)
+	rowKeyOwner := map[string]int{}
+	for i := range numRows {
+		id := int64(i + 1)
+		r, err := codec.Encode(tblOld, []types.Value{types.Int64Value(id), types.Int64Value(1), arrVal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rid := ids.RowID(id)
+		beforeKV[string(r.Key())] = codec.PrependRowID(r.Value(), rid)
+		for _, c := range r.Cells() {
+			ck, err := rowvalue.CellKey(r.Key(), uint32(c.ColumnID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeKV[string(ck)] = c.Payload
+			rowKeyOwner[string(ck)] = i
+		}
+		next, err := codec.Encode(tblOld, []types.Value{types.Int64Value(id), types.Int64Value(2), arrVal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cells []txn.CellPut
+		for _, c := range next.Cells() {
+			cells = append(cells, txn.CellPut{ColumnID: c.ColumnID, Payload: c.Payload})
+		}
+		changes = append(changes, txn.RowChange{
+			Key:    next.Key(),
+			Value:  codec.PrependRowID(next.Value(), rid),
+			Origin: bytes.Clone(r.Key()),
+			Step:   opt.Some(i),
+			Cells:  cells,
+		})
+	}
+
+	cellReads := 0
+	putRows := 0
+	maxLead := 0
+	before := func(k []byte) ([]byte, bool, error) {
+		if idx, isCell := rowKeyOwner[string(k)]; isCell {
+			cellReads++
+			if lead := idx - putRows; lead > maxLead {
+				maxLead = lead
+			}
+		}
+		v, ok := beforeKV[string(k)]
+		return v, ok, nil
+	}
+	rw := &rebuildOrderSink{
+		sink:     newSink(),
+		onPutRow: func([]byte) { putRows++ },
+	}
+	ResetRebuildStatsForTest()
+	if err := (Builder{}).Rows(&rows{t: &tblOld}, defNew, changes, before, rw); err != nil {
+		t.Fatalf("Builder.Rows: %v", err)
+	}
+	_, peak := RebuildStatsForTest()
+	if maxLead != 0 {
+		t.Fatalf("BuildAgain preloaded cells %d rows ahead of PutRow (must stream 1 row at a time)", maxLead)
+	}
+	if cellReads > 2*numRows {
+		t.Fatalf("BuildAgain read indexed Array cells %d times for %d rows, want <= %d (no preload pass)", cellReads, numRows, 2*numRows)
+	}
+	if peak == 0 || peak > 512<<10 {
+		t.Fatalf("BuildAgain peak cell bytes = %d, want (0, 512 KiB]", peak)
+	}
+
+	// cloneWithoutCells must compact non-probe columns on c.Old to holes and clear marks.
+	sampleKey := changes[0].Key
+	st, err := tblOld.DecodeStored(sampleKey, beforeKV[string(sampleKey)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := st.Row(&countingCellLookup{data: beforeKV}, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	compacted := cloneWithoutCells(Change{Old: opt.Some(kv), N: -1}, probeColumnMask(defNew))
+	compOld, ok := compacted.Old.Get()
+	if !ok {
+		t.Fatal("compacted Old missing")
+	}
+	if len(compOld.Marks()) != 0 {
+		t.Fatalf("compacted Old retained %d marks, want 0", len(compOld.Marks()))
+	}
+	if _, isHole := types.HoleMemorySize(compOld.Values()[2]); !isHole {
+		t.Fatalf("compacted Old retained non-probe indexed Array value instead of hole")
+	}
+}
+
+func TestBuildAgainCellMemoryBoundReturnsErrNewRule(t *testing.T) {
+	restoreSplit := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restoreSplit()
+	restoreLim := SetRebuildCellLimitForTest(512 << 10)
+	defer restoreLim()
+
+	defOld := catalog.NewTable(94)
+	pkID, err := defOld.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defOld.AddColumn("k", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defOld.AddColumn("big", types.Of(types.Bytes)); err != nil {
+		t.Fatal(err)
+	}
+	if err := defOld.SetPrimaryKey("t_pkey", []catalog.ColumnID{pkID}); err != nil {
+		t.Fatal(err)
+	}
+	tblOld := codec.Prepare(catalog.TableRef{Def: defOld, Name: "public.lim_stream"})
+	defNew := defOld.Clone()
+	if _, err := defNew.AddColumn("extra", typestest.Nullable(types.Of(types.Int64))); err != nil {
+		t.Fatal(err)
+	}
+	defNew.Columns[len(defNew.Columns)-1].HasOriginDefault = true
+
+	big1M := types.BytesValue(string(bytes.Repeat([]byte("z"), 1<<20)))
+	r, err := codec.Encode(tblOld, []types.Value{types.Int64Value(1), types.Int64Value(1), big1M})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeKV := map[string][]byte{string(r.Key()): codec.PrependRowID(r.Value(), 1)}
+	var cells []txn.CellPut
+	for _, c := range r.Cells() {
+		ck, err := rowvalue.CellKey(r.Key(), uint32(c.ColumnID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeKV[string(ck)] = c.Payload
+		cells = append(cells, txn.CellPut{ColumnID: c.ColumnID, Payload: c.Payload})
+	}
+	// Make Builder.Rows load the 1 MiB cell by adding a CHECK constraint reading col 2.
+	ch := []txn.RowChange{{
+		Key:    r.Key(),
+		Value:  codec.PrependRowID(r.Value(), 1),
+		Origin: bytes.Clone(r.Key()),
+		Step:   opt.Some(0),
+		Cells:  cells,
+	}}
+	ckID, err := defNew.AddCheck("ck_big", catalog.Expression{SQL: "byte_length(big) > 0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ckID
+	rw := &rebuildOrderSink{sink: newSink()}
+	b := Builder{
+		Default:    func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil },
+		CheckReads: func(*catalog.Table, string, catalog.Check) ([]int, error) { return []int{2}, nil },
+		Check:      func(*catalog.Table, string, dberr.Ident, catalog.Check, []types.Value) error { return nil },
+	}
+	err = b.Rows(&rows{t: &tblOld}, defNew, ch, func(k []byte) ([]byte, bool, error) {
+		v, ok := beforeKV[string(k)]
+		return v, ok, nil
+	}, rw)
+	if !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("Builder.Rows over cell memory bound = %v, want txn.ErrNewRule", err)
+	}
+}
+
+func TestDeleteWriteSizeIncludesRowCellDeletes(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	tbl := newCellTestTable(t, false)
+	big := types.BytesValue(string(bytes.Repeat([]byte("d"), int(codec.CellMinimum)+64)))
+	r, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(7)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Cells()) != 1 {
+		t.Fatalf("expected 1 external cell, got %d", len(r.Cells()))
+	}
+	ck, err := rowvalue.CellKey(r.Key(), uint32(r.Cells()[0].ColumnID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := map[string][]byte{string(ck): r.Cells()[0].Payload}
+	st, err := tbl.DecodeStored(r.Key(), r.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := st.Row(&countingCellLookup{data: store}, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Compare against the same row encoded inline (no cell mark).
+	restoreOff := codec.SetCellSplitForTest(0)
+	inlineRow, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(7)})
+	restoreOff()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	baseSize, err := DeleteWriteSize(acct, tbl, inlineRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := baseSize + int64(len(ck))
+	gotEncoded, err := DeleteWriteSize(acct, tbl, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotFromKV, err := DeleteWriteSize(acct, tbl, kv.Row())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotEncoded != want || gotFromKV != want {
+		t.Fatalf("DeleteWriteSize encoded=%d kv.Row=%d, want %d (base %d + cellKey %d)", gotEncoded, gotFromKV, want, baseSize, len(ck))
+	}
+}
+
+func TestWriteBackfillColumnRowDeletesRemovedCells(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	tbl := newCellTestTable(t, false)
+	big := types.BytesValue(string(bytes.Repeat([]byte("b"), int(codec.CellMinimum)+64)))
+	oldRow, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := rowvalue.CellKey(oldRow.Key(), uint32(oldRow.Cells()[0].ColumnID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &memTxn{keys: map[string][]byte{string(ck): oldRow.Cells()[0].Payload}}
+	st, err := tbl.DecodeStored(oldRow.Key(), codec.PrependRowID(oldRow.Value(), 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKV, err := st.Row(&countingCellLookup{data: w.keys}, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRow, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), types.BytesValue("tiny"), types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteBackfillColumnRow(w, &tbl, oldKV, &nextRow); err != nil {
+		t.Fatalf("WriteBackfillColumnRow: %v", err)
+	}
+	if _, still := w.keys[string(ck)]; still {
+		t.Fatalf("WriteBackfillColumnRow failed to delete shrunk row_cell %x", ck)
+	}
+}
+
+func TestPrepareChargesMovedCellMemory(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	tbl := newCellTestTable(t, false)
+	big := types.BytesValue(string(bytes.Repeat([]byte("m"), int(codec.CellMinimum)+128)))
+	r1, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 = r1.WithRowID(1)
+	ck, err := rowvalue.CellKey(r1.Key(), uint32(r1.Cells()[0].ColumnID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := r1.Cells()[0].Payload
+	w := &memTxn{keys: map[string][]byte{string(ck): payload}}
+	st, err := tbl.DecodeStored(r1.Key(), codec.PrependRowID(r1.Value(), 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv1, err := st.Row(&countingCellLookup{data: w.keys}, codec.NewNeed(3).Value(0).Value(2).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := codec.EncodeFrom(tbl, kv1, []types.Value{types.Int64Value(2), types.HoleValue(0), types.Int64Value(1)}, []bool{true, false, false}, nil, &countingCellLookup{data: w.keys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	scope := acct.Scope()
+	defer scope.Release()
+	cw, err := newChangeWriter(w, acct, &tbl, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cw.prepare([]Change{{Old: opt.Some(kv1), New: &next}}, tableWriterLookup{w: w, acct: acct}, heldScope{acct: scope}); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if scope.Memory() != int64(len(payload)) {
+		t.Fatalf("prepare charged %d bytes to heldScope, want %d", scope.Memory(), len(payload))
+	}
+}
+
+func TestCellReadPathsPassAccount(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	tbl := newCellTestTable(t, false)
+	big := types.BytesValue(string(bytes.Repeat([]byte("c"), 1<<20)))
+	r, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := rowvalue.CellKey(r.Key(), uint32(r.Cells()[0].ColumnID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &memTxn{keys: map[string][]byte{
+		string(r.Key()): codec.PrependRowID(r.Value(), 1),
+		string(ck):      r.Cells()[0].Payload,
+	}}
+
+	var checks int
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		return nil
+	}).Statement()
+	if _, found, err := Conflict(w, acct, tbl, catalog.PKKey(), r, codec.Every()); err != nil || !found {
+		t.Fatalf("Conflict = (%t, %v), want (true, nil)", found, err)
+	}
+	if checks == 0 {
+		t.Fatal("Conflict on 1 MiB cell did not trigger acct.Pass check")
+	}
+}
+
+func TestBuildAgainMoveAndSwapPreservesUniqueAndCells(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	defOld := catalog.NewTable(95)
+	pkID, err := defOld.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uID, err := defOld.AddColumn("u", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defOld.AddColumn("big", typestest.Nullable(types.Of(types.Bytes))); err != nil {
+		t.Fatal(err)
+	}
+	if err := defOld.SetPrimaryKey("t_pkey", []catalog.ColumnID{pkID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defOld.AddUnique("t_u", []catalog.ColumnID{uID}); err != nil {
+		t.Fatal(err)
+	}
+	tblOld := codec.Prepare(catalog.TableRef{Def: defOld, Name: "public.mv"})
+	defNew := defOld.Clone()
+	if _, err := defNew.AddColumn("extra", typestest.Nullable(types.Of(types.Int64))); err != nil {
+		t.Fatal(err)
+	}
+	defNew.Columns[len(defNew.Columns)-1].HasOriginDefault = true
+
+	big1 := types.BytesValue(string(bytes.Repeat([]byte("1"), int(codec.CellMinimum)+10)))
+	big2 := types.BytesValue(string(bytes.Repeat([]byte("2"), int(codec.CellMinimum)+20)))
+	r1, err := codec.Encode(tblOld, []types.Value{types.Int64Value(1), types.Int64Value(100), big1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := codec.Encode(tblOld, []types.Value{types.Int64Value(2), types.Int64Value(200), big2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 = r1.WithRowID(1)
+	r2 = r2.WithRowID(2)
+	seed := &memTxn{keys: map[string][]byte{}}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if err := Apply(seed, acct, &tblOld, "VALUES", Change{New: &r1}, Change{New: &r2}); err != nil {
+		t.Fatal(err)
+	}
+	beforeKV := seed.keys
+
+	run := func(name string, changes []txn.RowChange, wantRows, wantUnique int) {
+		t.Run(name, func(t *testing.T) {
+			s := newSink()
+			rw := &rebuildOrderSink{sink: s}
+			b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil }}
+			if err := b.Rows(&rows{t: &tblOld}, defNew, changes, func(k []byte) ([]byte, bool, error) {
+				v, ok := beforeKV[string(k)]
+				return v, ok, nil
+			}, rw); err != nil {
+				t.Fatalf("Builder.Rows: %v", err)
+			}
+			// Overlay final buffer state onto pre-tx beforeKV (last write wins).
+			final := maps.Clone(beforeKV)
+			for k := range s.deleted {
+				delete(final, k)
+			}
+			for k, v := range s.puts {
+				final[k] = v
+			}
+			if err := codec.VerifyRowCells(func(lo, hi []byte, fn func(k, v []byte) error) error {
+				for k, v := range final {
+					if bytes.Compare([]byte(k), lo) >= 0 && (hi == nil || bytes.Compare([]byte(k), hi) < 0) {
+						if err := fn([]byte(k), v); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}, func(k []byte) ([]byte, bool, error) {
+				v, ok := final[string(k)]
+				return v, ok, nil
+			}); err != nil {
+				t.Fatalf("VerifyRowCells: %v", err)
+			}
+			gotRows, gotUQ := 0, 0
+			for k := range final {
+				kd, ok := keys.KindOf([]byte(k))
+				if !ok {
+					continue
+				}
+				if kd == keys.TableRow {
+					gotRows++
+				}
+				if kd == keys.UniqueEntry {
+					gotUQ++
+				}
+			}
+			if gotRows != wantRows || gotUQ != wantUnique {
+				t.Fatalf("got (rows:%d unique:%d), want (%d, %d)", gotRows, gotUQ, wantRows, wantUnique)
+			}
+		})
+	}
+	// Case 1: DELETE id=2 (with big2 cell), MOVE id=1 -> id=2 with u=200 and big=NULL.
+	m2Null, err := codec.Encode(tblOld, []types.Value{types.Int64Value(2), types.Int64Value(200), types.Null()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run("delete_then_move_onto", []txn.RowChange{
+		{Key: r1.Key(), Deleted: true, Origin: r1.Key(), Step: opt.Some(0)},
+		{Key: m2Null.Key(), Value: codec.PrependRowID(m2Null.Value(), 1), Origin: r1.Key(), Step: opt.Some(1)},
+	}, 1, 1)
+
+	// Case 2: Swap PK + UNIQUE + untouched external cells: id=1 <-> id=2.
+	s1, err := codec.Encode(tblOld, []types.Value{types.Int64Value(2), types.Int64Value(100), big1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := codec.Encode(tblOld, []types.Value{types.Int64Value(1), types.Int64Value(200), big2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run("swap_pk_and_unique", []txn.RowChange{
+		{Key: s1.Key(), Value: codec.PrependRowID(s1.Value(), 1), Origin: r1.Key(), Step: opt.Some(0)},
+		{Key: s2.Key(), Value: codec.PrependRowID(s2.Value(), 2), Origin: r2.Key(), Step: opt.Some(1)},
+	}, 2, 2)
 }

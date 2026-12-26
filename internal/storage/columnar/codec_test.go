@@ -273,6 +273,24 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 	// Min and a Max.
 	only := []colpart.Row{{RowID: 1, PK: []byte("1"), Values: []colpart.Value{{String: high}}}, {RowID: 2, PK: []byte("2"), Values: []colpart.Value{{Null: true}}}}
 	seal(t, s, 11, cols, only)
+
+	// A 64-byte prefix marked Oversized (from an external row_cell mark) must
+	// raise its last non-0xFF byte so actual strings stay <= ZoneMap.Max.
+	prefix64 := bytes.Repeat([]byte("a"), colpart.ZoneStringBoundBytes)
+	fullOversized := append(bytes.Clone(prefix64), bytes.Repeat([]byte("z"), 300)...)
+	seal(t, s, 13, cols, []colpart.Row{
+		{RowID: 1, PK: []byte("1"), Values: []colpart.Value{{Oversized: true, String: prefix64}}},
+	})
+	snapZ := s.Snapshot()
+	defer snapZ.Close()
+	z13, ok := snapZ.TableProjection(13).Parts()[0].ZoneMap(0, 7)
+	want13 := append(bytes.Repeat([]byte("a"), colpart.ZoneStringBoundBytes-1), 'b')
+	if !ok || !z13.MinMax.IsSome() || z13.OversizedCount != 1 || !bytes.Equal(zoneRange(z13).Min, prefix64) || !bytes.Equal(zoneRange(z13).Max, want13) {
+		t.Fatalf("oversized mark prefix ZoneMap = %+v, want Min=%q Max=%q", z13, prefix64, want13)
+	}
+	if bytes.Compare(fullOversized, zoneRange(z13).Max) > 0 {
+		t.Fatalf("actual oversized string exceeds ZoneMap.Max %q", zoneRange(z13).Max)
+	}
 	snap2 := s.Snapshot()
 	defer snap2.Close()
 	z, _ = snap2.TableProjection(11).Parts()[0].ZoneMap(0, 7)

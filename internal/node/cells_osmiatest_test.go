@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -253,7 +254,14 @@ func TestVerifyViewDetectsRowCellMismatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ck, cv []byte
+	var rowKey, rowVal, ck, cv []byte
+	if err := v.Scan(keys.TableRow.Tag(), keys.TableRow.End(), func(k, val []byte) error {
+		rowKey, rowVal = bytes.Clone(k), bytes.Clone(val)
+		return nil
+	}); err != nil {
+		_ = v.Close()
+		t.Fatal(err)
+	}
 	if err := v.Scan(keys.RowCell.Tag(), keys.RowCell.End(), func(k, val []byte) error {
 		ck, cv = bytes.Clone(k), bytes.Clone(val)
 		return nil
@@ -262,8 +270,8 @@ func TestVerifyViewDetectsRowCellMismatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = v.Close()
-	if len(ck) == 0 {
-		t.Fatal("expected row_cell key")
+	if len(ck) == 0 || len(rowKey) == 0 {
+		t.Fatal("expected table_row and row_cell entries")
 	}
 
 	applyMut := func(mut logentry.Mutation) {
@@ -299,11 +307,35 @@ func TestVerifyViewDetectsRowCellMismatches(t *testing.T) {
 	applyMut(logentry.TablePut{Key: ck, Value: badHash})
 	expectCorrupt("wrong_sha256")
 
-	// 2. Corrupt prefix bytes.
-	badPfx := bytes.Clone(cv)
-	badPfx[10] ^= 0xff
-	applyMut(logentry.TablePut{Key: ck, Value: badPfx})
-	expectCorrupt("wrong_prefix")
+	// 2. Corrupt StringPrefix inside the table_row mark while keeping the cell
+	// bytes valid (so SHA-256 matches and prefix verification itself catches it).
+	applyMut(logentry.TablePut{Key: ck, Value: cv})
+	rid, _, err := rowvalue.DecodeRowIDPrefix(rowVal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badMarkRow []byte
+	if rid != 0 {
+		badMarkRow = rowvalue.AppendRowIDPrefix(nil, rid)
+	}
+	if err := rowvalue.WalkMarks(rowVal, func(colID uint32, m rowvalue.Mark) error {
+		m.StringPrefix[5] ^= 0xff
+		badMarkRow = rowvalue.EncodeMarkField(badMarkRow, colID, m)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	applyMut(logentry.TablePut{Key: rowKey, Value: badMarkRow})
+	vwPfx, err := c.n.global.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyView(vwPfx); !errors.Is(err, diskerr.ErrDataCorrupted) || !strings.Contains(err.Error(), "prefix") {
+		_ = vwPfx.Close()
+		t.Fatalf("wrong_prefix: VerifyView err = %v, want ErrDataCorrupted mentioning prefix", err)
+	}
+	_ = vwPfx.Close()
+	applyMut(logentry.TablePut{Key: rowKey, Value: rowVal})
 
 	// 3. Wrong length.
 	applyMut(logentry.TablePut{Key: ck, Value: cv[:len(cv)-1]})
@@ -932,5 +964,345 @@ func TestBuildAgainWithExistingIndexesAndExternalCells(t *testing.T) {
 		if !ok || !bytes.Equal(gv, wv) {
 			t.Fatalf("secondary entry %x differs: ok=%v got=%x want=%x", []byte(k), ok, gv, wv)
 		}
+	}
+}
+
+// End-to-end sealed .cpart test for external STRING 64-byte mark prefix ZoneMap
+// upper bound: exact equality and range predicates must match KV results.
+func TestSealedTableExternalStringZoneMapBound(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	c := openColNodeWith(t, nil, 16)
+	c.ddl(
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE str_zm (tn tk_string, id INT64, s STRING, PRIMARY KEY (id)) TENANT KEY (tn)",
+	)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	prefix64 := strings.Repeat("a", 64)
+	exact := prefix64 + strings.Repeat("z", int(codec.CellMinimum))
+	for i := int64(1); i <= 20; i++ {
+		if _, err := c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{
+			{SQL: "INSERT INTO str_zm (id, s) VALUES ($p1, $p2)", Params: queryprocessor.ParamMap{
+				"p1": pv(types.Int64Value(i)),
+				"p2": pv(types.StringValue(exact)),
+			}},
+		}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.run()
+	if len(parts(sh)) == 0 {
+		t.Fatal("expected sealed .cpart file for str_zm")
+	}
+	for _, tc := range []struct {
+		name  string
+		sql   string
+		param string
+	}{
+		{"eq", "SELECT id FROM str_zm WHERE s = $p1", exact},
+		{"gt_prefix64", "SELECT id FROM str_zm WHERE s > $p1", prefix64},
+		{"ge_exact", "SELECT id FROM str_zm WHERE s >= $p1", exact},
+	} {
+		var rows collectRows
+		if err := c.p.Query(t.Context(), tn, tc.sql, queryprocessor.ParamMap{"p1": pv(types.StringValue(tc.param))}, &rows); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(rows.rows) != 20 {
+			t.Fatalf("%s: got %d rows from sealed .cpart table, want 20 (ZoneMap pruned valid oversized STRING)", tc.name, len(rows.rows))
+		}
+	}
+	verifyShardView(t, sh)
+}
+
+// BuildAgain with writer OFF must preserve UNIQUE entries across same-key
+// DELETE+INSERT, DELETE+move-onto-deleted-PK, and PK+UNIQUE swap.
+func TestBuildAgainDeleteInsertSamePKPreservesUnique_WriterOff(t *testing.T) {
+	runCase := func(name string, seed, stmts []string, dupSQL string, wantUnique int) {
+		t.Run(name, func(t *testing.T) {
+			c := openColNodeWith(t, nil, 64)
+			c.ddl(
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE au (tn tk_string, id INT64, u INT64, k INT64, PRIMARY KEY (id), UNIQUE (u), INDEX (k)) TENANT KEY (tn)",
+			)
+			tns, shards := c.tenants(1, true)
+			tn, sh := tns[0], shards[0]
+			c.exec(tn, seed...)
+			rowwrite.ResetRebuildStatsForTest()
+			if err := c.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+				for _, s := range stmts {
+					if _, err := it.Execute(queryprocessor.Step{SQL: s}); err != nil {
+						return queryprocessor.Rollback, err
+					}
+				}
+				_, meta, err := c.p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: "ALTER TABLE au ADD COLUMN extra Nullable(INT64) DEFAULT 7"}}, nil, nil)
+				if err != nil {
+					return queryprocessor.Rollback, err
+				}
+				return queryprocessor.Commit, c.n.syncer.SyncShardsTo(t.Context(), meta.CatalogVersion, sh.id)
+			}); err != nil {
+				t.Fatalf("tx: %v", err)
+			}
+			if calls, _ := rowwrite.RebuildStatsForTest(); calls < 1 {
+				t.Fatalf("expected BuildAgain to run, got calls=%d", calls)
+			}
+			v, err := sh.machine.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tid := mustTableIDOnMeta(t, c.n, "au")
+			uqCount := 0
+			for _, span := range catalog.SecondaryRowSpans(tid) {
+				if kd, ok := keys.KindOf(span.Start); ok && kd == keys.UniqueEntry {
+					if err := v.Scan(span.Start, span.End, func([]byte, []byte) error { uqCount++; return nil }); err != nil {
+						_ = v.Close()
+						t.Fatal(err)
+					}
+				}
+			}
+			_ = v.Close()
+			if uqCount != wantUnique {
+				t.Fatalf("unique entry count = %d, want %d", uqCount, wantUnique)
+			}
+			_, err = c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{{SQL: dupSQL}}, nil, nil)
+			if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.UniqueViolation {
+				t.Fatalf("duplicate insert err = %v, want UNIQUE_VIOLATION", err)
+			}
+		})
+	}
+	runCase("delete_insert_same_pk",
+		[]string{"INSERT INTO au (id, u, k) VALUES (1, 100, 5)"},
+		[]string{"DELETE FROM au WHERE id = 1", "INSERT INTO au (id, u, k) VALUES (1, 100, 6)"},
+		"INSERT INTO au (id, u, k) VALUES (2, 100, 7)",
+		1,
+	)
+	runCase("delete_insert_swap_pk_and_unique",
+		[]string{"INSERT INTO au (id, u, k) VALUES (1, 100, 5), (2, 200, 6)"},
+		[]string{
+			"DELETE FROM au WHERE id = 1",
+			"DELETE FROM au WHERE id = 2",
+			"INSERT INTO au (id, u, k) VALUES (2, 100, 5)",
+			"INSERT INTO au (id, u, k) VALUES (1, 200, 6)",
+		},
+		"INSERT INTO au (id, u, k) VALUES (3, 200, 7)",
+		2,
+	)
+}
+
+// BuildAgain with writer ON must leave zero orphan cells after same-key
+// DELETE+INSERT (large -> NULL, large -> inline, large -> different large) and
+// in-place shrink (large -> inline).
+func TestBuildAgainDeleteInsertAndShrinkNoOrphanCell(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	bigA := string(bytes.Repeat([]byte("a"), 20<<10))
+	bigB := string(bytes.Repeat([]byte("b"), 24<<10))
+	for _, tc := range []struct {
+		name  string
+		steps []queryprocessor.Step
+	}{
+		{"delete_insert_null", []queryprocessor.Step{
+			{SQL: "DELETE FROM au WHERE id = 1"},
+			{SQL: "INSERT INTO au (id, big) VALUES (1, NULL)"},
+		}},
+		{"delete_insert_inline", []queryprocessor.Step{
+			{SQL: "DELETE FROM au WHERE id = 1"},
+			{SQL: "INSERT INTO au (id, big) VALUES (1, $p1)", Params: queryprocessor.ParamMap{"p1": pv(types.BytesValue("tiny"))}},
+		}},
+		{"delete_insert_different_large", []queryprocessor.Step{
+			{SQL: "DELETE FROM au WHERE id = 1"},
+			{SQL: "INSERT INTO au (id, big) VALUES (1, $p1)", Params: queryprocessor.ParamMap{"p1": pv(types.BytesValue(bigB))}},
+		}},
+		{"inplace_shrink_inline", []queryprocessor.Step{
+			{SQL: "UPDATE au SET big = $p1 WHERE id = 1", Params: queryprocessor.ParamMap{"p1": pv(types.BytesValue("tiny"))}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := openColNodeWith(t, nil, 64)
+			c.ddl(
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE au (tn tk_string, id INT64, big Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)",
+			)
+			tns, shards := c.tenants(1, true)
+			tn, sh := tns[0], shards[0]
+			if _, err := c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{
+				{SQL: "INSERT INTO au (id, big) VALUES (1, $p1)", Params: queryprocessor.ParamMap{"p1": pv(types.BytesValue(bigA))}},
+			}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			rowwrite.ResetRebuildStatsForTest()
+			if err := c.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+				for _, s := range tc.steps {
+					if _, err := it.Execute(s); err != nil {
+						return queryprocessor.Rollback, err
+					}
+				}
+				_, meta, err := c.p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: "ALTER TABLE au ADD COLUMN extra Nullable(INT64) DEFAULT 7"}}, nil, nil)
+				if err != nil {
+					return queryprocessor.Rollback, err
+				}
+				return queryprocessor.Commit, c.n.syncer.SyncShardsTo(t.Context(), meta.CatalogVersion, sh.id)
+			}); err != nil {
+				t.Fatalf("tx: %v", err)
+			}
+			if calls, _ := rowwrite.RebuildStatsForTest(); calls < 1 {
+				t.Fatalf("expected BuildAgain to run, got calls=%d", calls)
+			}
+			verifyShardView(t, sh)
+		})
+	}
+}
+
+// BuildAgain on 32 rows holding 100 KB indexed Array(STRING) must keep peak
+// cell memory bounded to one row and leave zero row_cell mismatches.
+func TestBuildAgainStreamingIndexedArray(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	c := openColNodeWith(t, nil, 64)
+	c.ddl(
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE au_arr (tn tk_string, id INT64, k INT64, arr Array(STRING), PRIMARY KEY (id), INDEX (arr)) TENANT KEY (tn)",
+	)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	el := make([]types.Value, 100)
+	for i := range el {
+		el[i] = types.StringValue(fmt.Sprintf("%04d-%s", i, strings.Repeat("a", 1000)))
+	}
+	for i := int64(1); i <= 32; i++ {
+		if _, err := c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{
+			{SQL: "INSERT INTO au_arr (id, k, arr) VALUES ($p1, 1, $p2)", Params: queryprocessor.ParamMap{
+				"p1": pv(types.Int64Value(i)),
+				"p2": pv(types.ArrayValue(el)),
+			}},
+		}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rowwrite.ResetRebuildStatsForTest()
+	if err := c.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+		if _, err := it.Execute(queryprocessor.Step{SQL: "UPDATE au_arr SET k = 2"}); err != nil {
+			return queryprocessor.Rollback, err
+		}
+		_, meta, err := c.p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: "ALTER TABLE au_arr ADD COLUMN extra Nullable(INT64) DEFAULT 7"}}, nil, nil)
+		if err != nil {
+			return queryprocessor.Rollback, err
+		}
+		return queryprocessor.Commit, c.n.syncer.SyncShardsTo(t.Context(), meta.CatalogVersion, sh.id)
+	}); err != nil {
+		t.Fatalf("tx: %v", err)
+	}
+	calls, peak := rowwrite.RebuildStatsForTest()
+	if calls < 1 || peak == 0 || peak > 512<<10 {
+		t.Fatalf("BuildAgain indexed Array stats: calls=%d peak=%d, want calls>=1 and 0 < peak <= 512 KiB", calls, peak)
+	}
+	verifyShardView(t, sh)
+}
+
+// ComputeSharedDataDelta and tx write accounting must match with cell splitting
+// ON vs OFF across SHARED insert, update, and delete.
+func TestComputeSharedDataDeltaAndTxWritesSplitParity(t *testing.T) {
+	measure := func(split bool) (deltas []int64) {
+		restore := codec.SetCellSplitForTest(0)
+		if split {
+			restore = codec.SetCellSplitForTest(int(codec.CellMinimum))
+		}
+		defer restore()
+
+		c := openColNodeWith(t, nil, 64)
+		c.ddl("CREATE TABLE sh_d (id INT64, b BYTES, PRIMARY KEY (id)) SHARED")
+		big1 := types.BytesValue(string(bytes.Repeat([]byte("1"), 20<<10)))
+		big2 := types.BytesValue(string(bytes.Repeat([]byte("2"), 28<<10)))
+		steps := [][]queryprocessor.Step{
+			{{SQL: "INSERT INTO sh_d (id, b) VALUES (1, $p1)", Params: queryprocessor.ParamMap{"p1": pv(big1)}}},
+			{{SQL: "UPDATE sh_d SET b = $p1 WHERE id = 1", Params: queryprocessor.ParamMap{"p1": pv(big2)}}},
+			{{SQL: "DELETE FROM sh_d WHERE id = 1"}},
+		}
+		var prevBytes int64
+		for _, st := range steps {
+			if _, err := c.p.ExecuteTx(t.Context(), tenant.Key{}, st, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			var rows collectRows
+			if err := c.p.Query(t.Context(), tenant.Key{}, "SELECT size_bytes FROM system.table_stats WHERE table_name = 'sh_d'", nil, &rows); err != nil {
+				t.Fatal(err)
+			}
+			cur := int64(rows.rows[0][0].AsUint64())
+			deltas = append(deltas, cur-prevBytes)
+			prevBytes = cur
+		}
+		// Also verify ComputeSharedDataDelta directly on a log entry delta for
+		// a 20 KiB insert (kills M14 even independently of table_stats).
+		v, err := c.n.global.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mv, err := c.n.meta.machine.Views().View()
+		if err != nil {
+			_ = v.Close()
+			t.Fatal(err)
+		}
+		target, _, err := catalog.Get(mv.Get).Name(catalog.PublicID, "sh_d")
+		if err != nil {
+			_ = mv.Close()
+			_ = v.Close()
+			t.Fatal(err)
+		}
+		desc, _, err := catalog.Get(mv.Get).Descriptor(target.ID)
+		if err != nil {
+			_ = mv.Close()
+			_ = v.Close()
+			t.Fatal(err)
+		}
+		def := desc.(*catalog.Table)
+		ct := codec.Prepare(catalog.TableRef{Def: def, Name: "public.sh_d"})
+		r, err := codec.Encode(ct, []types.Value{types.Int64Value(9), big1})
+		if err != nil {
+			_ = mv.Close()
+			_ = v.Close()
+			t.Fatal(err)
+		}
+		req := commitrequest.Request{
+			Mutations: []logentry.Mutation{logentry.TablePut{Key: r.Key(), Value: r.Value()}},
+		}
+		var txWrites []int64
+		for _, cell := range r.Cells() {
+			ck, cerr := rowvalue.CellKey(r.Key(), uint32(cell.ColumnID))
+			if cerr != nil {
+				_ = mv.Close()
+				_ = v.Close()
+				t.Fatal(cerr)
+			}
+			req.Mutations = append(req.Mutations, logentry.TablePut{Key: ck, Value: cell.Payload})
+		}
+		var acctWrites int64
+		for _, m := range req.Mutations {
+			if p, ok := m.(logentry.TablePut); ok {
+				acctWrites += account.WriteSize(p.Key, p.Value)
+			}
+		}
+		txWrites = append(txWrites, acctWrites)
+		if err := queryprocessor.ComputeSharedDataDelta(&req, v.Get, catalog.Get(mv.Get)); err != nil {
+			_ = mv.Close()
+			_ = v.Close()
+			t.Fatal(err)
+		}
+		_ = mv.Close()
+		_ = v.Close()
+		deltas = append(deltas, req.SharedDataDelta, txWrites[0])
+		return deltas
+	}
+	off := measure(false)
+	on := measure(true)
+	for i := range off {
+		if on[i] != off[i] {
+			t.Fatalf("delta[%d] mismatch: split=%d inline=%d (all split=%v inline=%v)", i, on[i], off[i], on, off)
+		}
+	}
+	if on[3] < 20<<10 {
+		t.Fatalf("ComputeSharedDataDelta = %d, want >= 20 KiB", on[3])
 	}
 }

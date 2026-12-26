@@ -366,8 +366,9 @@ func newRowGroup(cols []column, rows []row) *rowGroup {
 				zm.NullCount++
 				continue
 			}
-			lo, hi := bound(c, v)
-			if c.kind == colpart.KindString && (len(v.AsString()) > OversizedBytes || slices.Contains(r.oversized, i)) {
+			oversized := c.kind == colpart.KindString && (len(v.AsString()) > OversizedBytes || slices.Contains(r.oversized, i))
+			lo, hi := bound(c, v, oversized)
+			if oversized {
 				zm.OversizedCount++
 			}
 			r, ok := zm.MinMax.Get()
@@ -385,9 +386,13 @@ func newRowGroup(cols []column, rows []row) *rowGroup {
 }
 
 // bound returns the encodings of v for the Min and the Max of a ZoneMap.
-func bound(c column, v types.Value) (lo, hi []byte) {
+func bound(c column, v types.Value, oversized bool) (lo, hi []byte) {
 	if c.kind == colpart.KindString {
-		hi, _ = colpart.StringUpperBound([]byte(v.AsString()))
+		if oversized {
+			hi, _ = colpart.StringPrefixUpperBound([]byte(v.AsString()))
+		} else {
+			hi, _ = colpart.StringUpperBound([]byte(v.AsString()))
+		}
 		return colpart.StringLowerBound([]byte(v.AsString())), hi
 	}
 	b, _ := colscan.ZoneValue(c.typ, v)

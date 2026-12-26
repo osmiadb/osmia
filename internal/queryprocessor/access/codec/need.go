@@ -356,11 +356,12 @@ func (s Stored) Row(look Lookup, need Need) (KVRow, error) {
 		})
 	}
 	s.fillMissing(values, need)
+	row := newRow(values, ownedKey, s.rowID, false, nil).WithMissing(s.missing)
+	row.marks = s.marks
 	return KVRow{
 		def:   s.def,
-		row:   newRow(values, ownedKey, s.rowID, false, nil).WithMissing(s.missing),
+		row:   row,
 		raw:   raw,
-		marks: s.marks,
 		valid: true,
 	}, nil
 }
@@ -374,17 +375,16 @@ type KVRow struct {
 	def   *catalog.Table
 	row   Row
 	raw   []rawField
-	marks []ColumnMark
 	valid bool
 }
 
 // Marks returns all external cell marks on k in ascending column ID order
 // (preserved across WithoutRaw so DELETE and UPDATE clean up orphan cells).
-func (k KVRow) Marks() []ColumnMark { return k.marks }
+func (k KVRow) Marks() []ColumnMark { return k.row.marks }
 
 // Mark returns the external cell mark for column id, or false when none exists.
 func (k KVRow) Mark(id catalog.ColumnID) (rowvalue.Mark, bool) {
-	return findColumnMark(k.marks, id)
+	return findColumnMark(k.row.marks, id)
 }
 
 // Row returns the underlying Row value.
@@ -416,6 +416,25 @@ func (k KVRow) WithCursor(cursor []types.Value) KVRow {
 func (k KVRow) WithoutRaw() KVRow {
 	k.raw = nil
 	return k
+}
+
+// Compact returns a copy of k retaining only key, row ID, missing IDs, and the
+// column values marked true in keep, replacing other columns with holes and
+// clearing raw fields and external cell marks.
+func (k KVRow) Compact(keep []bool) KVRow {
+	vals := make([]types.Value, len(k.row.Values))
+	for i, v := range k.row.Values {
+		if i < len(keep) && keep[i] {
+			vals[i] = v
+		} else {
+			vals[i] = types.HoleValue(0)
+		}
+	}
+	return KVRow{
+		def:   k.def,
+		row:   newRow(vals, k.row.key, k.row.rowID, k.row.lacksLate, k.row.cursor).WithMissing(k.row.missing),
+		valid: k.valid,
+	}
 }
 
 func (k KVRow) rawField(id catalog.ColumnID) (rawField, bool) {

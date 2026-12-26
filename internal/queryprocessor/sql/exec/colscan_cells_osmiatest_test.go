@@ -21,6 +21,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -220,5 +222,215 @@ func TestDMLChunkReadBoundWithExternalCells(t *testing.T) {
 	}
 	if res.ReachedEnd || res.ProcessedRows == 0 || res.ProcessedRows > 2 {
 		t.Fatalf("DML chunk with 1 MiB split rows and 2 MiB MaxReadBytes = %+v, want 1..2 rows and ReachedEnd=false", res)
+	}
+}
+
+func TestScanBitmapPageUniqueAndRowOriginTieCountedParity(t *testing.T) {
+	buildWorld := func(split bool) *pageTestTxn {
+		restore := codec.SetCellSplitForTest(0)
+		if split {
+			restore = codec.SetCellSplitForTest(int(codec.CellMinimum))
+		}
+		defer restore()
+
+		tbl := catalog.NewTable(55)
+		idCol, err := tbl.AddColumn("id", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vCol, err := tbl.AddColumn("v", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		uCol, err := tbl.AddColumn("u", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tbl.AddColumn("b", typestest.Nullable(types.Of(types.Bytes))); err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.SetPrimaryKey("t_pkey", []catalog.ColumnID{idCol}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tbl.AddIndex(vCol); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tbl.AddUnique("t_u", []catalog.ColumnID{uCol}); err != nil {
+			t.Fatal(err)
+		}
+		tx := newPageTestTxn(oneTable{t: tbl})
+		at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		big := types.BytesValue(string(bytes.Repeat([]byte("x"), 1<<20)))
+		for i := range int64(3) {
+			row, err := codec.Encode(at, []types.Value{types.Int64Value(i + 1), types.Int64Value(1), types.Int64Value(10 + i), big})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tx
+	}
+	txInline := buildWorld(false)
+	txSplit := buildWorld(true)
+
+	// 1. ScanBitmap fetchAndEmit (kills B3).
+	_, scanBMInline := runColWithScan(t, txInline, "SELECT id, b FROM t WHERE v = 1", false)
+	_, scanBMSplit := runColWithScan(t, txSplit, "SELECT id, b FROM t WHERE v = 1", false)
+	if scanBMSplit != scanBMInline || scanBMSplit < 3<<20 {
+		t.Fatalf("ScanBitmap fetchAndEmit ScannedBytes: split=%d inline=%d", scanBMSplit, scanBMInline)
+	}
+
+	// 2. scanEntries via UNIQUE index (kills M22).
+	_, scanUQInline := runColWithScan(t, txInline, "SELECT id, b FROM t WHERE u = 11", false)
+	_, scanUQSplit := runColWithScan(t, txSplit, "SELECT id, b FROM t WHERE u = 11", false)
+	if scanUQSplit != scanUQInline || scanUQSplit < 1<<20 {
+		t.Fatalf("scanEntries UNIQUE ScannedBytes: split=%d inline=%d", scanUQSplit, scanUQInline)
+	}
+
+	// 3. ScanPage byte cutoff and scanned bytes (kills M12).
+	runPage := func(tx *pageTestTxn) (rows int, hasMore bool, scanned uint64) {
+		parsed, perr := syntax.ParseCanonical("SELECT id, b FROM t ORDER BY id ASC")
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: tx.cat, Reads: tx.cat}, bind.Request{Paginated: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		res, err := ExecutePage(tx, acct, plan.Build(bound.Statement), nil, &pageTestLeader{}, PageRequest{
+			Size:        10,
+			Fingerprint: QueryFingerprint(parsed, nil, tenant.Key{}),
+			ScanLimit:   pageScanLimit(t, 1024),
+		})
+		if err != nil {
+			t.Fatalf("ExecutePage: %v", err)
+		}
+		return len(res.Rows), res.NextPageToken != "", acct.ScannedBytes()
+	}
+	inRows, inMore, inScan := runPage(txInline)
+	spRows, spMore, spScan := runPage(txSplit)
+	if !spMore || spRows != 1 || spRows != inRows || spMore != inMore || spScan != inScan {
+		t.Fatalf("ScanPage cutoff parity: split=(rows:%d more:%t scan:%d) inline=(rows:%d more:%t scan:%d)", spRows, spMore, spScan, inRows, inMore, inScan)
+	}
+
+	// 4. Cross-link rowOriginTie counted size (kills M23).
+	buildCross := func(split bool) (*pageTestTxn, multiCatalog) {
+		restore := codec.SetCellSplitForTest(0)
+		if split {
+			restore = codec.SetCellSplitForTest(int(codec.CellMinimum))
+		}
+		defer restore()
+
+		parents := catalog.NewTable(120)
+		_, _ = parents.AddColumn("id", types.Of(types.Int64))
+		_, _ = parents.AddColumn("name", typestest.Nullable(types.Of(types.String)))
+		if err := parents.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parents.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		// Child has NO bitmap indexes and starts PK with parent_id so
+		// cross-link ORDER BY uses collectPKPrefixTies -> rowOriginTie.
+		children := catalog.NewTable(121)
+		_, _ = children.AddColumn("parent_id", types.Of(types.Int64))
+		_, _ = children.AddColumn("id", types.Of(types.Int64))
+		_, _ = children.AddColumn("big", typestest.Nullable(types.Of(types.Bytes)))
+		if err := children.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := children.AddLink(catalog.Link{Name: "p", Columns: []catalog.ColumnID{1}, TargetTable: parents.ID, TargetSchema: "public", TargetName: "parents", Enforced: true}); err != nil {
+			t.Fatal(err)
+		}
+		cat := newMultiCatalog(namedTable{"parents", parents}, namedTable{"children", children})
+		tx := newPageTestTxn(cat)
+		execSQL(t, tx, cat, "INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b')")
+		pChild := codec.Prepare(catalog.TableRef{Def: children, Name: "public.children"})
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		big := types.BytesValue(string(bytes.Repeat([]byte("r"), 1<<20)))
+		for i := range int64(2) {
+			row, err := codec.Encode(pChild, []types.Value{types.Int64Value(i + 1), types.Int64Value(1), big})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rowwrite.Apply(tx, acct, &pChild, "VALUES", rowwrite.Change{New: &row}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tx, cat
+	}
+	txCInline, catInline := buildCross(false)
+	txCSplit, catSplit := buildCross(true)
+	runCross := func(tx *pageTestTxn, cat multiCatalog) (rows int, hasMore bool, scanned uint64) {
+		parsed, perr := syntax.ParseCanonical("SELECT c.parent_id, c.id, c.big, c.p.name FROM children AS c ORDER BY c.p.name ASC")
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Paginated: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		res, err := ExecutePage(tx, acct, plan.Build(bound.Statement), nil, &pageTestLeader{}, PageRequest{
+			Size:        10,
+			Fingerprint: QueryFingerprint(parsed, nil, tenant.Key{}),
+			ScanLimit:   pageScanLimit(t, 1<<20+4096),
+		})
+		if err != nil {
+			t.Fatalf("ExecutePage cross-link: %v", err)
+		}
+		return len(res.Rows), res.NextPageToken != "", acct.ScannedBytes()
+	}
+	cInRows, cInMore, cInScan := runCross(txCInline, catInline)
+	cSpRows, cSpMore, cSpScan := runCross(txCSplit, catSplit)
+	if !cSpMore || cSpRows != 1 || cSpRows != cInRows || cSpMore != cInMore || cSpScan != cInScan {
+		t.Fatalf("rowOriginTie parity: split=(rows:%d more:%t scan:%d) inline=(rows:%d more:%t scan:%d)", cSpRows, cSpMore, cSpScan, cInRows, cInMore, cInScan)
+	}
+}
+
+func TestAccesstestOversizedStringZoneMapBound(t *testing.T) {
+	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
+	defer restore()
+
+	tbl := catalog.NewTable(88)
+	pkID, err := tbl.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sID, err := tbl.AddColumn("s", types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t_pkey", []catalog.ColumnID{pkID}); err != nil {
+		t.Fatal(err)
+	}
+	tx := newPageTestTxn(oneTable{t: tbl})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.s"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	prefix64 := strings.Repeat("a", 64)
+	fullStr := prefix64 + strings.Repeat("z", int(codec.CellMinimum))
+	r, err := codec.Encode(at, []types.Value{types.Int64Value(1), types.StringValue(fullStr)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &r}); err != nil {
+		t.Fatal(err)
+	}
+	proj := accesstest.New()
+	if err := proj.Seal(at, keyspace.NoTenant(), tx.nextNum, 16, colState{tx}); err != nil {
+		t.Fatal(err)
+	}
+	zm, ok := proj.TableProjection(tbl.ID).Parts()[0].ZoneMap(0, sID)
+	rng, has := zm.MinMax.Get()
+	wantMax := append(bytes.Repeat([]byte("a"), 63), 'b')
+	if !ok || !has || zm.OversizedCount != 1 || !bytes.Equal(rng.Max, wantMax) {
+		t.Fatalf("accesstest ZoneMap = %+v, want OversizedCount=1 Max=%q", zm, wantMax)
+	}
+	if bytes.Compare([]byte(fullStr), rng.Max) > 0 {
+		t.Fatalf("actual oversized string exceeds accesstest ZoneMap.Max %q", rng.Max)
 	}
 }

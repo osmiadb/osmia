@@ -133,7 +133,7 @@ func (cw *changeWriter) prepare(changes []Change, oldLook codec.Lookup, held hel
 				return err
 			}
 		}
-		return cw.pass(n)
+		return nil
 	}
 	for i, ch := range changes {
 		pc, err := cw.prepareOne(ch, oldLook, nil, charge)
@@ -180,6 +180,10 @@ func (cw *changeWriter) removeSecondary(c Change, pc preparedChange) error {
 	if err := cw.removeEntries(c); err != nil {
 		return err
 	}
+	return cw.removeRowIDSecondary(c, pc)
+}
+
+func (cw *changeWriter) removeRowIDSecondary(c Change, pc preparedChange) error {
 	old, hasOld := c.Old.Get()
 	if !cw.ids || !hasOld || old.RowID() == 0 {
 		return nil
@@ -439,7 +443,7 @@ func apply(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.Con
 	}
 	cellHeld := cw.scope()
 	defer cellHeld.release()
-	prep, err := cw.prepare(changes, tableWriterLookup{w: tx, src: codec.KeyOf(*t, catalog.PKKey())}, cellHeld)
+	prep, err := cw.prepare(changes, tableWriterLookup{w: tx, src: codec.KeyOf(*t, catalog.PKKey()), acct: acct}, cellHeld)
 	if err != nil {
 		return err
 	}
@@ -529,7 +533,7 @@ func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.
 	}
 	cellHeld := cw.scope()
 	defer cellHeld.release()
-	prep, err := cw.prepare([]Change{ch}, tableWriterLookup{w: tx, src: codec.KeyOf(*t, catalog.PKKey())}, cellHeld)
+	prep, err := cw.prepare([]Change{ch}, tableWriterLookup{w: tx, src: codec.KeyOf(*t, catalog.PKKey()), acct: acct}, cellHeld)
 	if err != nil {
 		return err
 	}

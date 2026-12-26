@@ -81,6 +81,9 @@ type Row struct {
 	// cells holds out-of-line column payloads produced by Encode or EncodeFrom
 	// when cell splitting is enabled.
 	cells []Cell
+	// marks holds external cell marks in ascending column ID order, captured
+	// during encode or Stored.Row.
+	marks []ColumnMark
 }
 
 func newRow(values []types.Value, key []byte, rowID ids.RowID, lacksLate bool, cursor []types.Value) Row {
@@ -173,16 +176,12 @@ func (r Row) Size() int { return int(rowvalue.CountedSize(r.key, r.value)) }
 // EncodeFrom in ascending column ID order. The caller does not change it.
 func (r Row) Cells() []Cell { return r.cells }
 
-// Mark returns the decoded external cell mark of column id stored in r.value,
-// or false when column id is inline, NULL, or absent.
+// Marks returns all external cell marks on r in ascending column ID order.
+// The caller does not change the slice.
+func (r Row) Marks() []ColumnMark { return r.marks }
+
+// Mark returns the decoded external cell mark of column id on r, or false
+// when column id is inline, NULL, or absent.
 func (r Row) Mark(id catalog.ColumnID) (rowvalue.Mark, bool) {
-	var found rowvalue.Mark
-	var ok bool
-	_ = rowvalue.WalkMarks(r.value, func(cid uint32, m rowvalue.Mark) error {
-		if catalog.ColumnID(cid) == id {
-			found, ok = m, true
-		}
-		return nil
-	})
-	return found, ok
+	return findColumnMark(r.marks, id)
 }

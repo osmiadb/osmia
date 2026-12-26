@@ -9,7 +9,7 @@ import (
 
 func omittedFieldValue(c catalog.Column, null bool, payload []byte) (types.Value, error) {
 	if null {
-		return types.HoleValue(valueSlotBytes), nil
+		return types.HoleValue(types.ValueSlotBytes), nil
 	}
 	size, err := payloadMemorySize(c.Type, c.MaxFieldID, payload)
 	if err != nil {
@@ -19,5 +19,5 @@ func omittedFieldValue(c catalog.Column, null bool, payload []byte) (types.Value
 }
 
 func omittedOriginValue(v types.Value) types.Value {
-	return types.HoleValue(valueMemorySize(v))
+	return types.HoleValue(types.ValueMemorySize(v))
 }

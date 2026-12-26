@@ -262,18 +262,6 @@ func CellKey(rowKey []byte, colID uint32) ([]byte, error) {
 	return out, nil
 }
 
-// CellKeyPrefix returns the row_cell key prefix shared by all external cells
-// of the table row at rowKey.
-func CellKeyPrefix(rowKey []byte) ([]byte, error) {
-	if len(rowKey) < 2 || rowKey[0] != keys.TableRow.Tag()[0] {
-		return nil, fmt.Errorf("build row_cell prefix: invalid table_row key of %d bytes", len(rowKey))
-	}
-	out := make([]byte, len(rowKey))
-	out[0] = keys.RowCell.Tag()[0]
-	copy(out[1:], rowKey[1:])
-	return out, nil
-}
-
 // DecodeCellKey validates cellKey and returns the table_row key body (bytes
 // after the leading tag) and the column ID without allocating.
 func DecodeCellKey(cellKey []byte) (rowKeyTail []byte, colID uint32, err error) {
@@ -349,7 +337,11 @@ func CountedSize(key, value []byte) int64 {
 			return 0
 		}
 		if kind == keys.TableRow {
-			return int64(len(key)) + CountedValueSize(value)
+			valSize := CountedValueSize(value)
+			if valSize > math.MaxInt64-int64(len(key)) {
+				return int64(len(key) + len(value))
+			}
+			return int64(len(key)) + valSize
 		}
 	}
 	return int64(len(key) + len(value))

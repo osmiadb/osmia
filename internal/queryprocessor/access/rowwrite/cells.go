@@ -2,11 +2,11 @@ package rowwrite
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -22,12 +22,22 @@ type cellOps struct {
 }
 
 type tableWriterLookup struct {
-	w   TableWriter
-	src catalog.ReadSource
+	w    TableWriter
+	src  catalog.ReadSource
+	acct *account.Statement
 }
 
 func (l tableWriterLookup) Lookup(key []byte) ([]byte, bool, error) {
-	return l.w.Get(l.src, key)
+	val, found, err := l.w.Get(l.src, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if l.acct != nil {
+		if err := l.acct.Pass(len(key) + len(val)); err != nil {
+			return nil, false, err
+		}
+	}
+	return val, found, nil
 }
 
 func findCell(cells []codec.Cell, id catalog.ColumnID) (codec.Cell, bool) {
@@ -258,12 +268,13 @@ func (cw *changeWriter) prepareOne(
 func cloneWithoutCells(c Change, probeCols []bool) Change {
 	out := Change{N: c.N}
 	if old, ok := c.Old.Get(); ok {
-		out.Old = opt.Some(old.WithoutRaw())
+		out.Old = opt.Some(old.Compact(probeCols))
 	}
 	if c.New != nil {
-		vals := slices.Clone(c.New.Values)
-		for i := range vals {
+		vals := make([]types.Value, len(c.New.Values))
+		for i, v := range c.New.Values {
 			if i < len(probeCols) && probeCols[i] {
+				vals[i] = v
 				continue
 			}
 			// Leave only probe/key columns materialized; non-probe columns

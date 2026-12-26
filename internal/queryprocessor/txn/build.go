@@ -847,7 +847,9 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			}
 			t.writes.baseRows[id] = base
 		}
-		t.writes.forgetTable(id, g.changes)
+		if err := t.writes.forgetTable(id, g.changes); err != nil {
+			return nil, err
+		}
 		w := newRebuilt(&t.writes.buffer, touched, &probes, g.changes)
 		if err := b.Rows(base, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
@@ -925,7 +927,7 @@ func sameDefinition(a, b catalog.Descriptor) (bool, error) {
 // puts are attached to their matching RowChange.Cells so BuildAgain can read
 // transaction-buffered payloads. The account no longer counts the forgotten
 // writes.
-func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
+func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) error {
 	for _, ch := range changes {
 		k := string(ch.Key)
 		b.acct.Unwrite(ch.Key, b.writes[k].value)
@@ -945,13 +947,14 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 				var colID uint32
 				var err error
 				rowKeyBuf, colID, err = rowvalue.WriteRowKeyFromCellKey(rowKeyBuf, []byte(k))
-				if err == nil {
-					if cellMap == nil {
-						cellMap = map[string][]CellPut{}
-					}
-					rk := string(rowKeyBuf)
-					cellMap[rk] = append(cellMap[rk], CellPut{ColumnID: ids.ColumnID(colID), Payload: w.value})
+				if err != nil {
+					return err
 				}
+				if cellMap == nil {
+					cellMap = map[string][]CellPut{}
+				}
+				rk := string(rowKeyBuf)
+				cellMap[rk] = append(cellMap[rk], CellPut{ColumnID: ids.ColumnID(colID), Payload: w.value})
 			}
 			b.acct.Unwrite([]byte(k), w.value)
 			delete(b.writes, k)
@@ -970,6 +973,7 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 		}
 	}
 	b.order = keyOrder{base: slices.Sorted(maps.Keys(b.writes))}
+	return nil
 }
 
 // rebuilt is the RowWriter of the writes that a Builder builds again into the

@@ -2,11 +2,16 @@
 
 package rowwrite
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+)
 
 var (
 	rebuildRowsCalls     atomic.Int64
 	rebuildPeakCellBytes atomic.Int64
+	testRebuildCellLimit atomic.Int64
 )
 
 func recordRebuildRowsCall() { rebuildRowsCalls.Add(1) }
@@ -18,6 +23,20 @@ func recordRebuildCellBytes(n int64) {
 			return
 		}
 	}
+}
+
+func rebuildCellLimit() int64 {
+	if n := testRebuildCellLimit.Load(); n > 0 {
+		return n
+	}
+	return account.MemoryMax
+}
+
+// SetRebuildCellLimitForTest overrides the per-row BuildAgain cell memory
+// limit in osmiatest builds and returns a restore function.
+func SetRebuildCellLimitForTest(limit int64) func() {
+	prev := testRebuildCellLimit.Swap(limit)
+	return func() { testRebuildCellLimit.Store(prev) }
 }
 
 // ResetRebuildStatsForTest zeroes BuildAgain row-stream counters and peak

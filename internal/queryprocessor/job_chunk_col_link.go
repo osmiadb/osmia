@@ -69,20 +69,20 @@ func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName str
 	}
 }
 
-func (p preparedDefaultBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
-	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, _ []types.Value) (types.Value, error) {
+func (p preparedDefaultBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+	return applyColumnBackfill(tx, ct, row, p.colID, p.colPos, func(col catalog.Column, _ []types.Value) (types.Value, error) {
 		return bind.EvalDefault(ct.NameIdent, col, p.expr, env.Now, env.IDs)
 	})
 }
 
-func (p preparedGeneratedBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
-	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
+func (p preparedGeneratedBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+	return applyColumnBackfill(tx, ct, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
 		return bind.EvalGenerated(ct.NameIdent, col, p.expr, values, env.Now, env.IDs)
 	})
 }
 
-func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
-	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
+func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+	return applyColumnBackfill(tx, ct, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
 		mk, err := rowwrite.Counter(*ct, col, values)
 		if err != nil {
 			return types.Value{}, err
@@ -101,9 +101,18 @@ func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, row
 
 type txCellLookup struct{ tx *txn.Tx }
 
-func (l txCellLookup) Lookup(key []byte) ([]byte, bool, error) { return l.tx.Get(nil, key) }
+func (l txCellLookup) Lookup(key []byte) ([]byte, bool, error) {
+	val, found, err := l.tx.Get(nil, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := l.tx.Account().Pass(len(key) + len(val)); err != nil {
+		return nil, false, err
+	}
+	return val, found, nil
+}
 
-func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, _ []byte, row codec.KVRow, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
+func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, row codec.KVRow, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
 	if !row.IsMissing(colID) {
 		return false, 0, nil
 	}

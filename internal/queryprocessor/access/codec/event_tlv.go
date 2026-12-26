@@ -68,6 +68,9 @@ func DecodeEventColumnsInto(cols []catalog.Column, project []int, data []byte, o
 		if err != nil {
 			return fmt.Errorf("decode the columns of an event: %w", err)
 		}
+		if f.IsMark() {
+			return fmt.Errorf("decode the columns of an event: the column ID %d carries an external cell mark", f.ID)
+		}
 		last, rest = f.ID, after
 		for next < len(order) && uint64(cols[order[next]].ID) < f.ID {
 			next++

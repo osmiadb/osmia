@@ -292,7 +292,7 @@ func FuzzDecodeRow(f *testing.F) {
 	}
 	_ = stBig
 	payload := append(binary.AppendUvarint(nil, 81), bytes.Repeat([]byte("a"), 80)...)
-	m := rowvalue.Mark{EncodedLength: uint64(len(payload)), MemorySize: uint64(valueSlotBytes + len(payload)), SHA256: sha256.Sum256(payload), HasPrefix: true}
+	m := rowvalue.Mark{EncodedLength: uint64(len(payload)), MemorySize: uint64(types.ValueSlotBytes + len(payload)), SHA256: sha256.Sum256(payload), HasPrefix: true}
 	copy(m.StringPrefix[:], payload[:rowvalue.MarkStringPrefixBytes])
 	markVal := rowvalue.AppendRowIDPrefix(nil, 7)
 	markVal = rowvalue.EncodeMarkField(markVal, 2, m)

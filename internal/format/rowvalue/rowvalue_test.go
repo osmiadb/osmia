@@ -86,13 +86,6 @@ func TestCellKeyAndMarkRoundTrip(t *testing.T) {
 	if ck[0] != keys.RowCell.Tag()[0] {
 		t.Fatalf("tag = %x, want %x", ck[0], keys.RowCell.Tag()[0])
 	}
-	prefix, err := CellKeyPrefix(rowKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.HasPrefix(ck, prefix) {
-		t.Fatalf("CellKey %x lacks prefix %x", ck, prefix)
-	}
 	gotRow, colID, err := WriteRowKeyFromCellKey(nil, ck)
 	if err != nil || colID != 0x01020304 || !bytes.Equal(gotRow, rowKey) {
 		t.Fatalf("WriteRowKeyFromCellKey = (%x, %d, %v), want (%x, %d, nil)", gotRow, colID, err, rowKey, 0x01020304)
@@ -143,5 +136,31 @@ func TestDecodeMarkRejectsInvalidInputs(t *testing.T) {
 	}
 	if _, _, err := DecodeCellKey([]byte{keys.RowCell.Tag()[0], 0x01, 0x00, 0x00, 0x00, 0x00}); err == nil {
 		t.Error("zero column ID accepted by DecodeCellKey")
+	}
+}
+
+func TestCountedSizeGuardsInt64Overflow(t *testing.T) {
+	rowKey := append(keys.TableRow.Tag(), 0x05, 0x01, 0x02)
+	// A mark whose EncodedLength produces CountedValueSize == math.MaxInt64
+	// must fall back to physical size instead of wrapping negative when
+	// len(rowKey) is added.
+	const colID = uint32(1)
+	const rid = uint64(1)
+	prefixLen := 1 + UvarintLen(rid)
+	idLen := UvarintLen(uint64(colID))
+	// Choose encLen so prefixLen + idLen + UvarintLen(encLen+1) + encLen == math.MaxInt64.
+	encLen := uint64(math.MaxInt64) - uint64(prefixLen+idLen+9)
+	if UvarintLen(encLen+1) != 9 {
+		t.Fatalf("unexpected uvarint len %d for %d", UvarintLen(encLen+1), encLen+1)
+	}
+	val := EncodeMarkField(AppendRowIDPrefix(nil, rid), colID, Mark{
+		EncodedLength: encLen,
+		MemorySize:    100,
+	})
+	if got := CountedValueSize(val); got != math.MaxInt64 {
+		t.Fatalf("CountedValueSize = %d, want math.MaxInt64", got)
+	}
+	if got, want := CountedSize(rowKey, val), int64(len(rowKey)+len(val)); got != want {
+		t.Fatalf("CountedSize on overflow = %d, want physical %d", got, want)
 	}
 }

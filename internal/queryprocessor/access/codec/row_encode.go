@@ -154,7 +154,14 @@ func EncodeOmit(t Table, values []types.Value, omit []catalog.ColumnID) (Row, er
 			slices.Sort(missing)
 		}
 	}
-	return Row{Values: values, key: key, value: value, missing: missing, cells: cells}, nil
+	var marks []ColumnMark
+	if len(cells) > 0 {
+		marks = make([]ColumnMark, len(cells))
+		for i, c := range cells {
+			marks[i] = ColumnMark{ColumnID: c.ColumnID, Mark: c.Mark}
+		}
+	}
+	return Row{Values: values, key: key, value: value, missing: missing, cells: cells, marks: marks}, nil
 }
 
 // EncodeRow returns the key and the value of the row of t with the values
@@ -339,6 +346,7 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 	}
 	var value []byte
 	var cells []Cell
+	var marks []ColumnMark
 	var missing []catalog.ColumnID
 	if len(omit) > 0 {
 		missing = slices.Clone(omit)
@@ -361,16 +369,20 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 			if err := checkValue(def, c, values[pos]); err != nil {
 				return Row{}, fmt.Errorf("encode a row: %w", err)
 			}
+			prevCells := len(cells)
 			value = appendEncodedField(value, c, values[pos], true, &cells)
+			if len(cells) > prevCells {
+				marks = append(marks, ColumnMark{ColumnID: c.ID, Mark: cells[len(cells)-1].Mark})
+			}
 			continue
 		}
 		if raw, hasRaw := old.rawField(c.ID); hasRaw {
 			if raw.isMark {
+				m, merr := raw.mark()
+				if merr != nil {
+					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, merr)
+				}
 				if HasDroppedStructFields(c) {
-					m, merr := raw.mark()
-					if merr != nil {
-						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, merr)
-					}
 					ck, kerr := rowvalue.CellKey(old.Key(), uint32(c.ID))
 					if kerr != nil {
 						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, kerr)
@@ -384,15 +396,20 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
 					}
 					if changed {
+						prevCells := len(cells)
 						var aerr error
 						if value, aerr = appendRawPayload(value, c, stripped, true, &cells); aerr != nil {
 							return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, aerr)
+						}
+						if len(cells) > prevCells {
+							marks = append(marks, ColumnMark{ColumnID: c.ID, Mark: cells[len(cells)-1].Mark})
 						}
 						kept[pos] = true
 						continue
 					}
 				}
 				value = append(value, raw.raw...)
+				marks = append(marks, ColumnMark{ColumnID: c.ID, Mark: m})
 				kept[pos] = true
 				continue
 			}
@@ -431,7 +448,7 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 		slices.Sort(missing)
 		missing = slices.Compact(missing)
 	}
-	return Row{Values: values, key: key, value: value, missing: missing, kept: kept, cells: cells}, nil
+	return Row{Values: values, key: key, value: value, missing: missing, kept: kept, cells: cells, marks: marks}, nil
 }
 
 func notNullError(t Table, c catalog.Column) error {
@@ -581,7 +598,7 @@ func appendEncodedField(dst []byte, c catalog.Column, v types.Value, split bool,
 	if split {
 		if thr := cellSplitThreshold(); thr > 0 && size >= thr {
 			payload := appendPayload(make([]byte, 0, size), c.Type, v)
-			m := makeCellMark(c, payload, valueMemorySize(v))
+			m := makeCellMark(c, payload, types.ValueMemorySize(v))
 			*cells = append(*cells, Cell{ColumnID: c.ID, Payload: payload, Mark: m})
 			return rowvalue.EncodeMarkField(dst, uint32(c.ID), m)
 		}

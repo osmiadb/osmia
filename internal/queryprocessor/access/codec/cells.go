@@ -24,10 +24,6 @@ const CellMinimum = storagefixed.LargeValueThreshold
 const _ = uint(rowvalue.MarkHeaderBase - (rowMaxBytes + 2))
 const _ = uint(CellMinimum - storagefixed.LargeValueThreshold)
 
-// valueSlotBytes matches account.ValueSlotBytes for computing the exact
-// in-memory size carried by holes without creating a codec -> account cycle.
-const valueSlotBytes = 64
-
 // Cell is one out-of-line column payload produced by Encode or EncodeFrom.
 type Cell struct {
 	ColumnID catalog.ColumnID
@@ -139,30 +135,44 @@ func VerifyRowCells(
 ) error {
 	var markCount uint64
 	if err := scan(keys.TableRow.Tag(), keys.TableRow.End(), func(key, value []byte) error {
-		return rowvalue.WalkMarks(value, func(colID uint32, m rowvalue.Mark) error {
+		var cbErr error
+		werr := rowvalue.WalkMarks(value, func(colID uint32, m rowvalue.Mark) error {
 			cellKey, err := rowvalue.CellKey(key, colID)
 			if err != nil {
-				return diskerr.Corrupted(err)
+				cbErr = diskerr.Corrupted(err)
+				return cbErr
 			}
 			cellVal, found, err := get(cellKey)
 			if err != nil {
-				return err
+				cbErr = err
+				return cbErr
 			}
 			if !found {
-				return diskerr.Corrupted(fmt.Errorf("table_row %x column %d references missing row_cell %x", key, colID, cellKey))
+				cbErr = diskerr.Corrupted(fmt.Errorf("table_row %x column %d references missing row_cell %x", key, colID, cellKey))
+				return cbErr
 			}
 			if uint64(len(cellVal)) != m.EncodedLength {
-				return diskerr.Corrupted(fmt.Errorf("row_cell %x has %d bytes, mark on table_row %x column %d expects %d", cellKey, len(cellVal), key, colID, m.EncodedLength))
+				cbErr = diskerr.Corrupted(fmt.Errorf("row_cell %x has %d bytes, mark on table_row %x column %d expects %d", cellKey, len(cellVal), key, colID, m.EncodedLength))
+				return cbErr
 			}
 			if sum := sha256.Sum256(cellVal); sum != m.SHA256 {
-				return diskerr.Corrupted(fmt.Errorf("row_cell %x SHA-256 mismatch against mark on table_row %x column %d", cellKey, key, colID))
+				cbErr = diskerr.Corrupted(fmt.Errorf("row_cell %x SHA-256 mismatch against mark on table_row %x column %d", cellKey, key, colID))
+				return cbErr
 			}
 			if m.HasPrefix && !bytes.Equal(cellVal[:rowvalue.MarkStringPrefixBytes], m.StringPrefix[:]) {
-				return diskerr.Corrupted(fmt.Errorf("row_cell %x string prefix mismatch against mark on table_row %x column %d", cellKey, key, colID))
+				cbErr = diskerr.Corrupted(fmt.Errorf("row_cell %x string prefix mismatch against mark on table_row %x column %d", cellKey, key, colID))
+				return cbErr
 			}
 			markCount++
 			return nil
 		})
+		if cbErr != nil {
+			return cbErr
+		}
+		if werr != nil {
+			return diskerr.Corrupted(werr)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -236,15 +246,15 @@ func payloadMemorySize(t types.Type, maxField types.FieldID, b []byte) (int, err
 	switch t.Kind() {
 	case types.Bool, types.Int64, types.Uint64, types.Float64, types.Decimal,
 		types.UUID, types.Timestamp, types.Date, types.Interval:
-		return valueSlotBytes, nil
+		return types.ValueSlotBytes, nil
 	case types.String, types.Bytes, types.JSON:
-		return valueSlotBytes + len(b), nil
+		return types.ValueSlotBytes + len(b), nil
 	case types.Array:
 		n, rest, err := count(b, "elements of the Array")
 		if err != nil {
 			return 0, err
 		}
-		sum := valueSlotBytes
+		sum := types.ValueSlotBytes
 		elem := t.Elem()
 		for i := range n {
 			var ep []byte
@@ -266,7 +276,7 @@ func payloadMemorySize(t types.Type, maxField types.FieldID, b []byte) (int, err
 		if err != nil {
 			return 0, err
 		}
-		sum := valueSlotBytes
+		sum := types.ValueSlotBytes
 		kt, vt := t.Key(), t.Value()
 		for i := range n {
 			var kp, vp []byte
@@ -292,7 +302,7 @@ func payloadMemorySize(t types.Type, maxField types.FieldID, b []byte) (int, err
 		return sum, nil
 	case types.Struct:
 		fields := t.Fields()
-		sum := valueSlotBytes + len(fields)*valueSlotBytes
+		sum := types.ValueSlotBytes + len(fields)*types.ValueSlotBytes
 		var last uint64
 		for rest := b; len(rest) > 0; {
 			id, n := rowvalue.Uvarint(rest)
@@ -322,43 +332,12 @@ func payloadMemorySize(t types.Type, maxField types.FieldID, b []byte) (int, err
 			if err != nil {
 				return 0, fmt.Errorf("the field %s of the Struct: %w", fields[i].Name, err)
 			}
-			sum += fm - valueSlotBytes
+			sum += fm - types.ValueSlotBytes
 		}
 		return sum, nil
 	case types.Nominal:
 	}
 	return 0, fmt.Errorf("the type %s has no payload", t)
-}
-
-func valueMemorySize(v types.Value) int {
-	n := valueSlotBytes
-	if v.IsNull() {
-		return n
-	}
-	switch v.Kind() {
-	case types.String:
-		n += len(v.AsString())
-	case types.Bytes:
-		n += len(v.AsBytes())
-	case types.JSON:
-		n += len(v.AsJSON())
-	case types.Array:
-		for _, e := range v.Elems() {
-			n += valueMemorySize(e)
-		}
-	case types.Map:
-		for i := range v.Entries() {
-			k, e := v.Entry(i)
-			n += valueMemorySize(k) + valueMemorySize(e)
-		}
-	case types.Struct:
-		for _, f := range v.Fields() {
-			n += valueMemorySize(f)
-		}
-	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-		types.UUID, types.Timestamp, types.Date, types.Interval, types.Nominal:
-	}
-	return n
 }
 
 func appendRawPayload(dst []byte, c catalog.Column, payload []byte, split bool, cells *[]Cell) (out []byte, err error) {

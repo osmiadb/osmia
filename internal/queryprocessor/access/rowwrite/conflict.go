@@ -45,7 +45,7 @@ func Conflict(tx TableWriter, acct *account.Statement, t codec.Table, k catalog.
 	if err != nil {
 		return codec.KVRow{}, false, err
 	}
-	kv, err := st.Row(tableWriterLookup{w: tx, src: codec.KeyOf(t, k)}, need)
+	kv, err := st.Row(tableWriterLookup{w: tx, src: codec.KeyOf(t, k), acct: acct}, need)
 	if err != nil {
 		return codec.KVRow{}, false, err
 	}

@@ -250,6 +250,31 @@ func TestR3SuccessfulDropResumeFails(t *testing.T) {
 	})
 }
 
+func TestR3DropFailsWhenResumeWriteFails(t *testing.T) {
+	l := setupCrossR1Tables(t, clock.NewVirtual(clock.Real{}), "a")
+	j := startCrossUpdate(t, l, "a")
+	var newTblID ids.ObjectID
+	l.router = &r2Router{ShardRouter: l.router, hookJob: j, hook: func() error {
+		if err := r2Drop(t.Context(), l,
+			"ALTER TABLE a RENAME TO a_old",
+			"CREATE TABLE a (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		); err != nil {
+			return err
+		}
+		newTblID = mustTable(t, l, "a").ID
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.JobKey(j), Value: []byte{0xff}})
+		return nil
+	}}
+
+	err := r2Drop(t.Context(), l, "DROP TABLE a CASCADE")
+	if err == nil || !strings.Contains(err.Error(), "decode job record") {
+		t.Fatalf("DROP TABLE a CASCADE = %v, want a job record decode error", err)
+	}
+	if got := mustTable(t, l, "a").ID; got != newTblID {
+		t.Fatalf("table a ID = %v, want %v", got, newTblID)
+	}
+}
+
 func TestR3DropIfExistsAlreadyDroppedResumesAtomically(t *testing.T) {
 	l := setupCrossR1Tables(t, clock.NewVirtual(clock.Real{}), "a")
 	j := startCrossUpdate(t, l, "a")

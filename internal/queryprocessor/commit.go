@@ -360,9 +360,6 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 				}
 			}
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
-				if _, isConflict := errors.AsType[conflictError](err); isConflict {
-					return commitResult{}, err
-				}
 				return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, err)
 			}
 			emitted, settled, purged = streamOpStats(req.StreamOps)

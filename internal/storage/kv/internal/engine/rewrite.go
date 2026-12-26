@@ -16,7 +16,7 @@ import (
 // rewriteStats are the counts of one rewrite.
 type rewriteStats struct {
 	// row is the row of the order that chose the rewrite.
-	row int
+	row Row
 	// at is the place of the data file.
 	at place
 	// read is the size of the data file plus the bytes of the blocks that the
@@ -93,10 +93,11 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
 	}
+	sum := summarizeState(next, &e.fixed)
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next)
+		e.versions.swapState(next, sum)
 	})
 	if err != nil {
 		return err

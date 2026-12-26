@@ -41,8 +41,12 @@ type DataFile struct {
 	// Verified is the time up to which overwrites and single-row deletes have
 	// been removed from the file, or none when absent from the record.
 	Verified opt.Val[time.Time]
+	// Hidden is the estimated bytes of older items that the file's delete
+	// marks hide in lower levels, or none when unmeasured. It is an
+	// estimate and filter, not an exact upper bound.
+	Hidden opt.Val[uint64]
 
-	// ext holds any trailing extension bytes after Verified.
+	// ext holds any trailing extension bytes after Verified and Hidden.
 	ext []byte
 }
 
@@ -238,10 +242,12 @@ func (f *DataFile) check() error {
 		return fmt.Errorf("the data file %s has %d delete marks and %d value references, more than its %d items", f.Name, f.DeleteMarks, f.ValueRefs, f.Items)
 	case f.RawBytes < f.ValueRefs*base.ValueRefSize:
 		return fmt.Errorf("the data file %s has %d raw bytes, fewer than the %d bytes of its %d value references", f.Name, f.RawBytes, f.ValueRefs*base.ValueRefSize, f.ValueRefs)
+	case f.Hidden.IsSome() && !f.Verified.IsSome():
+		return fmt.Errorf("the data file %s has a hidden byte estimate without a verified time", f.Name)
 	case len(f.ext) > 0 && !f.Verified.IsSome():
 		return fmt.Errorf("the data file %s has %d trailing extension bytes without a verified time", f.Name, len(f.ext))
-	case f.Verified.IsSome() && uint64(timeSize)+uint64(len(f.ext)) > math.MaxUint32:
-		return fmt.Errorf("the extension of the data file %s has %d bytes, more than the %d that a manifest holds", f.Name, uint64(timeSize)+uint64(len(f.ext)), uint32(math.MaxUint32))
+	case f.Verified.IsSome() && uint64(dataFileExtLen(f.Hidden, f.ext)) > math.MaxUint32:
+		return fmt.Errorf("the extension of the data file %s has %d bytes, more than the %d that a manifest holds", f.Name, uint64(dataFileExtLen(f.Hidden, f.ext)), uint32(math.MaxUint32))
 	}
 	if v, ok := f.Verified.Get(); ok {
 		if err := checkTime(v, "the verified time of the data file "+f.Name.String()); err != nil {

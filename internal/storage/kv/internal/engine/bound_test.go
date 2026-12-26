@@ -72,7 +72,7 @@ func writeKeys(t *testing.T, e *Engine, keys [][]byte, size int) uint64 {
 // stepWithin runs the next step, which must be of the kind k, and fails the
 // test unless the step read the input of raw bytes and items that the test
 // expects, and wrote at most its bound: the raw bytes of its input,
-// itemOverhead for each item, and fileOverhead for each file that it wrote,
+// itemOverheadOf for each item, and fileOverheadOf for each file that it wrote,
 // and at most the bytes that it may write.
 func stepWithin(t *testing.T, e *Engine, k StepKind, raw, items uint64) Result {
 	t.Helper()
@@ -86,7 +86,7 @@ func stepWithin(t *testing.T, e *Engine, k StepKind, raw, items uint64) Result {
 	if r.Raw != raw || r.Items != items {
 		t.Errorf("the %s counts an input of %d items of %d raw bytes, want %d items of %d raw bytes", k, r.Items, r.Raw, items, raw)
 	}
-	bound := e.boundFor(boundInput{raw: r.Raw, items: r.Items}, uint64(r.Files))
+	bound := boundForOf(&e.fixed, boundInput{raw: r.Raw, items: r.Items}, uint64(r.Files))
 	if r.Written > bound || r.Written > uint64(r.MayWrite) {
 		t.Errorf("the %s of %d items of %d raw bytes wrote %d bytes in %d files, more than its bound %d or the %d bytes that it may write", k, r.Items, r.Raw, r.Written, r.Files, bound, r.MayWrite)
 	}

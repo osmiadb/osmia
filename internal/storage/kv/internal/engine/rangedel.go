@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
@@ -205,6 +206,8 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 			if (f.RangeDeleted.IsZero() || at.Before(f.RangeDeleted)) && !defectOn(defectFlushRecordsNoDeletionTime) {
 				f.RangeDeleted = at
 			}
+			// A cut or trimmed slice invalidates the stored Hidden estimate.
+			f.Hidden = opt.None[uint64]()
 		}
 		facts = append(facts, f)
 	}

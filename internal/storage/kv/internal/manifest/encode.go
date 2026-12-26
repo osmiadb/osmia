@@ -28,6 +28,8 @@ const (
 	checksumSize = 4
 	// timeSize is the size of a time: a flag byte and 8 bytes.
 	timeSize = 1 + 8
+	// hiddenSize is the size of a Hidden estimate: a flag byte and 8 bytes.
+	hiddenSize = 1 + 8
 	// timelineIDSize is the size of a cumulative-uptime timeline ID in bytes.
 	timelineIDSize = len(base.TimelineID{})
 	// dataFileSize is the size of the record of a data file with no
@@ -79,7 +81,7 @@ func (s *State) size() int {
 		for _, r := range l.runs {
 			n += 4 + 4
 			for i := range r.files {
-				n += dataFileSize + timeExtSize(r.files[i].Verified, r.files[i].ext) - 4
+				n += dataFileSize + dataFileExtSize(r.files[i].Verified, r.files[i].Hidden, r.files[i].ext) - 4
 			}
 			for _, sl := range r.slices {
 				upper, _ := sl.Range.Upper.Key()
@@ -139,6 +141,42 @@ func appendRun(b []byte, r *Run) []byte {
 	return b
 }
 
+func appendOptUint64(b []byte, v opt.Val[uint64]) []byte {
+	n, ok := v.Get()
+	if !ok {
+		return le.AppendUint64(append(b, 0), 0)
+	}
+	return le.AppendUint64(append(b, 1), n)
+}
+
+func dataFileExtLen(hidden opt.Val[uint64], ext []byte) int {
+	if !hidden.IsSome() && len(ext) == 0 {
+		return timeSize
+	}
+	return timeSize + hiddenSize + len(ext)
+}
+
+func dataFileExtSize(v opt.Val[time.Time], hidden opt.Val[uint64], ext []byte) int {
+	if !v.IsSome() {
+		return 4
+	}
+	return 4 + dataFileExtLen(hidden, ext)
+}
+
+func appendDataFileExt(b []byte, v opt.Val[time.Time], hidden opt.Val[uint64], ext []byte) []byte {
+	t, ok := v.Get()
+	if !ok {
+		return appendBytes(b, nil)
+	}
+	b = le.AppendUint32(b, uint32(dataFileExtLen(hidden, ext)))
+	b = appendTime(b, t)
+	if !hidden.IsSome() && len(ext) == 0 {
+		return b
+	}
+	b = appendOptUint64(b, hidden)
+	return append(b, ext...)
+}
+
 func appendTimeExt(b []byte, v opt.Val[time.Time], ext []byte) []byte {
 	t, ok := v.Get()
 	if !ok {
@@ -183,7 +221,7 @@ func appendDataFile(b []byte, f *DataFile) []byte {
 	b = le.AppendUint64(b, f.ValueRefs)
 	b = le.AppendUint64(b, f.RawBytes)
 	b = appendTime(b, f.RangeDeleted)
-	return appendTimeExt(b, f.Verified, f.ext)
+	return appendDataFileExt(b, f.Verified, f.Hidden, f.ext)
 }
 
 func appendValueFile(b []byte, f *ValueFile) []byte {
@@ -433,7 +471,7 @@ func (r *reader) dataFile(f *DataFile) {
 	f.ValueRefs = r.u64()
 	f.RawBytes = r.u64()
 	f.RangeDeleted = r.time()
-	f.Verified, f.ext = r.timeExt()
+	f.Verified, f.Hidden, f.ext = r.dataFileExt()
 }
 
 func (r *reader) valueFile(f *ValueFile) {
@@ -469,15 +507,10 @@ func (r *reader) timelineExt() (opt.Val[base.TimelineID], []byte) {
 	return opt.Some(id), rest
 }
 
-func (r *reader) timeExt() (opt.Val[time.Time], []byte) {
-	at := r.off
-	p := r.bytes()
-	if r.err != nil || len(p) == 0 {
-		return opt.None[time.Time](), nil
-	}
+func (r *reader) parseTimeExt(at uint64, p []byte) (opt.Val[time.Time], []byte, bool) {
 	if len(p) < timeSize {
 		r.fail(at, "a file record extension has %d bytes, fewer than the %d bytes of a verified time", len(p), timeSize)
-		return opt.None[time.Time](), nil
+		return opt.None[time.Time](), nil, false
 	}
 	flag := p[0]
 	n := le.Uint64(p[1:timeSize])
@@ -486,19 +519,72 @@ func (r *reader) timeExt() (opt.Val[time.Time], []byte) {
 	case 0:
 		if n != 0 {
 			r.fail(at, "a verified time that is not set is not 0")
-			return opt.None[time.Time](), nil
+			return opt.None[time.Time](), nil, false
 		}
 	case 1:
 		t = time.Unix(0, int64(n)).UTC()
 	default:
 		r.fail(at, "a verified time flag byte is not 0 or 1")
-		return opt.None[time.Time](), nil
+		return opt.None[time.Time](), nil, false
 	}
 	var rest []byte
 	if len(p) > timeSize {
 		rest = p[timeSize:]
 	}
-	return opt.Some(t), rest
+	return opt.Some(t), rest, true
+}
+
+func (r *reader) timeExt() (opt.Val[time.Time], []byte) {
+	at := r.off
+	p := r.bytes()
+	if r.err != nil || len(p) == 0 {
+		return opt.None[time.Time](), nil
+	}
+	v, rest, ok := r.parseTimeExt(at, p)
+	if !ok {
+		return opt.None[time.Time](), nil
+	}
+	return v, rest
+}
+
+func (r *reader) dataFileExt() (opt.Val[time.Time], opt.Val[uint64], []byte) {
+	at := r.off
+	p := r.bytes()
+	if r.err != nil || len(p) == 0 {
+		return opt.None[time.Time](), opt.None[uint64](), nil
+	}
+	v, rest, ok := r.parseTimeExt(at, p)
+	if !ok || len(rest) == 0 {
+		return v, opt.None[uint64](), nil
+	}
+	if len(rest) < hiddenSize {
+		r.fail(at, "a data file extension has %d bytes, fewer than the %d bytes of a verified time and a hidden byte estimate", len(p), timeSize+hiddenSize)
+		return opt.None[time.Time](), opt.None[uint64](), nil
+	}
+	var hidden opt.Val[uint64]
+	flag := rest[0]
+	n := le.Uint64(rest[1:hiddenSize])
+	switch flag {
+	case 0:
+		if n != 0 {
+			r.fail(at, "a hidden byte estimate that is not set is not 0")
+			return opt.None[time.Time](), opt.None[uint64](), nil
+		}
+		if len(rest) == hiddenSize {
+			r.fail(at, "a hidden byte estimate that is not set has no trailing extension bytes")
+			return opt.None[time.Time](), opt.None[uint64](), nil
+		}
+	case 1:
+		hidden = opt.Some(n)
+	default:
+		r.fail(at, "a hidden byte estimate flag byte is not 0 or 1")
+		return opt.None[time.Time](), opt.None[uint64](), nil
+	}
+	var ext []byte
+	if len(rest) > hiddenSize {
+		ext = rest[hiddenSize:]
+	}
+	return v, hidden, ext
 }
 
 // corrupted returns an error with the mark of corrupted data.

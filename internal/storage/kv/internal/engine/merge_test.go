@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -290,7 +291,7 @@ func checkAboveTheBase(t *testing.T) error {
 	})
 	var first error
 	if st := nextStep(e.current(), false, noTime, false, &e.fixed); st.kind != StepPushDown || st.level != 3 {
-		first = fmt.Errorf("the first step is the %v of row %d, want the push-down from level 3", st.kind, st.row)
+		first = fmt.Errorf("the first step is the %v of %s, want the push-down from level 3", st.kind, st.row)
 	}
 	for {
 		ran, err := e.Step()
@@ -343,7 +344,7 @@ func TestAPushDownTakesTheFileAfterTheMergePosition(t *testing.T) {
 		if c.pos != "" {
 			setPosition(t, e, 3, c.pos)
 		}
-		p := e.planPushDown(e.current(), 3)
+		p := e.planPushDown(e.current(), 3, opt.None[base.FileName]())
 		if len(p.taken) != 1 || !p.taken[c.want] {
 			t.Errorf("at the position %q, the push-down took %v, want %s", c.pos, p.taken, c.want)
 		}
@@ -497,7 +498,7 @@ func TestReadersOnSnapshotsSeeWholeBatchesWhileTheStepsMerge(t *testing.T) {
 	var kinds [StepMergeLevel0 + 1]int
 	readWhileWriting(t, e, func() (bool, error) {
 		for {
-			cur, frozen, _ := e.versions.planSnapshot()
+			cur, frozen, _, _ := e.versions.planSnapshot()
 			st := nextStep(cur, frozen, noTime, false, &e.fixed)
 			kinds[st.kind]++
 			ran, err := e.Step()

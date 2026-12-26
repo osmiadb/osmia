@@ -93,14 +93,14 @@ func TestUrgentPaceAndStoreMetrics(t *testing.T) {
 	}
 
 	// Held non-urgent step does not charge poolPacer; unheld non-urgent step does.
-	up.record(2*time.Second, engine.Result{Kind: engine.StepMergeLevel0, Row: 5, Written: 500}, true)
+	up.record(2*time.Second, engine.Result{Kind: engine.StepMergeLevel0, Row: engine.RowMergeLevel0, Written: 500}, true)
 	poolPacer.mu.Lock()
 	paced = poolPacer.paced
 	poolPacer.mu.Unlock()
 	if paced {
 		t.Fatal("held non-urgent step charged pool pacer")
 	}
-	up.record(2*time.Second, engine.Result{Kind: engine.StepMergeLevel0, Row: 5, Written: 500}, false)
+	up.record(2*time.Second, engine.Result{Kind: engine.StepMergeLevel0, Row: engine.RowMergeLevel0, Written: 500}, false)
 	poolPacer.mu.Lock()
 	paced, until := poolPacer.paced, poolPacer.until
 	poolPacer.mu.Unlock()

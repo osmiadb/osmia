@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -47,23 +48,99 @@ func (k StepKind) String() string {
 	return "unknown step"
 }
 
-// step is a step that the order chooses: its kind, the number of the row
-// that chose it, for a push-down the level from which it pushes data down,
-// for the rewrite of a data file the data file, and for the rewrite of a
-// value file its ID.
+// Row identifies a row in the order of the steps.
+type Row uint8
+
+const (
+	// RowNone means no row of the order matched.
+	RowNone Row = iota
+	// RowFlush flushes the frozen memtable while level 0 has fewer runs than
+	// Level0RunsMax.
+	RowFlush
+	// RowUrgent rewrites a data file or value file whose earliest urgent
+	// deadline is due.
+	RowUrgent
+	// RowSlices rewrites the data file with the most slices when the state
+	// has more than ExtraSlicesMax extra slices.
+	RowSlices
+	// RowDensePushDown pushes down the data file in levels 1 to 5 with the
+	// highest hidden-to-read ratio >= 1/2 when no frozen memtable waits.
+	RowDensePushDown
+	// RowPushDown pushes down from the highest level in 1 to 5 above its
+	// size target.
+	RowPushDown
+	// RowDenseLevel0 merges level 0 into the base level when hidden bytes
+	// reach 1/2 of the merge read.
+	RowDenseLevel0
+	// RowMergeLevel0 merges level 0 into the base level when level 0 has
+	// Level0MergeRuns runs or more.
+	RowMergeLevel0
+	// RowFileSlices rewrites the data file with the most slices when a data
+	// file has more than DataFileSlicesMax slices.
+	RowFileSlices
+	// RowRewrite rewrites a data file or value file whose earliest start
+	// deadline is due.
+	RowRewrite
+	// RowValue rewrites the value file with the smallest ID whose referenced
+	// bytes are under half of its bytes of values or under half of
+	// ValueSplitMin, while level 0 has fewer runs than Level0RunsMax.
+	RowValue
+)
+
+// String names the row, for the messages of the tests.
+func (r Row) String() string {
+	switch r {
+	case RowNone:
+		return "no row"
+	case RowFlush:
+		return "RowFlush"
+	case RowUrgent:
+		return "RowUrgent"
+	case RowSlices:
+		return "RowSlices"
+	case RowDensePushDown:
+		return "RowDensePushDown"
+	case RowPushDown:
+		return "RowPushDown"
+	case RowDenseLevel0:
+		return "RowDenseLevel0"
+	case RowMergeLevel0:
+		return "RowMergeLevel0"
+	case RowFileSlices:
+		return "RowFileSlices"
+	case RowRewrite:
+		return "RowRewrite"
+	case RowValue:
+		return "RowValue"
+	}
+	return "unknown row"
+}
+
+// step is a step that the order chooses: its kind, the row of the order that
+// chose it, for a push-down the level from which it pushes data down (and for
+// RowDensePushDown the chosen data file), for the rewrite of a data file the
+// data file, and for the rewrite of a value file its ID.
 type step struct {
 	kind       StepKind
-	row        int
+	row        Row
+	optional   bool
 	level      int
 	file       base.FileName
 	value      base.ValueFileID
 	byVerified bool
 }
 
+func (st step) chosenFile() opt.Val[base.FileName] {
+	if st.row == RowDensePushDown {
+		return opt.Some(st.file)
+	}
+	return opt.None[base.FileName]()
+}
+
 // stepInput is what the next step depends on: the state, whether a frozen
 // memtable waits for its flush, the time of the engine, whether the engine is
 // in InspectMode, the fixed values, and what comes from the state: the
-// targets of the levels, and the counts of the slices.
+// targets of the levels, the dense candidates, and the counts of the slices.
 type stepInput struct {
 	state   *manifest.State
 	frozen  bool
@@ -71,49 +148,56 @@ type stepInput struct {
 	inspect bool
 	fixed   *base.Fixed
 	targets levelTargets
+	dense   denseCandidates
 	slices  *sliceCounts
 }
 
-// orderRow is a row of the order of the steps: its number, and the function
-// that returns its step when its condition holds.
+// orderRow is a row of the order of the steps: its Row constant, whether it
+// may yield when the disk has no room, and the function that returns its step
+// when its condition holds.
 type orderRow struct {
-	n    int
-	take func(in *stepInput) (step, bool)
+	row      Row
+	optional bool
+	take     func(in *stepInput) (step, bool)
 }
 
 // order is the order of the steps: the next step is the step of the first
 // row whose condition holds.
 var order = [...]orderRow{
-	{n: 1, take: flushRow},
-	{n: 2, take: urgentRow},
-	{n: 3, take: slicesRow},
-	{n: 4, take: pushDownRow},
-	{n: 5, take: mergeLevel0Row},
-	{n: 6, take: fileSlicesRow},
-	{n: 7, take: rewriteRow},
-	{n: 8, take: valueRow},
+	{row: RowFlush, take: flushRow},
+	{row: RowUrgent, take: urgentRow},
+	{row: RowSlices, take: slicesRow},
+	{row: RowDensePushDown, optional: true, take: densePushDownRow},
+	{row: RowPushDown, take: pushDownRow},
+	{row: RowDenseLevel0, optional: true, take: denseLevel0Row},
+	{row: RowMergeLevel0, take: mergeLevel0Row},
+	{row: RowFileSlices, take: fileSlicesRow},
+	{row: RowRewrite, take: rewriteRow},
+	{row: RowValue, take: valueRow},
 }
 
-// nextStep returns the next step for the state s, when a frozen memtable
-// waits for its flush or not, at the time now of the engine. When inspect is
-// true, no rewrite row matches. It reads nothing else, so the same state and
-// time give the same step.
-func nextStep(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed) step {
-	in := stepInput{state: s, frozen: frozen, now: now, inspect: inspect, fixed: f, targets: targetsOf(s, f)}
+// nextStepWith returns the next step using precomputed dense candidates. When
+// allowOptional is false, optional rows are skipped.
+func nextStepWith(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed, dense denseCandidates, allowOptional bool) step {
+	in := stepInput{state: s, frozen: frozen, now: now, inspect: inspect, fixed: f, targets: targetsOf(s, f), dense: dense}
 	rows := order[:]
 	if level0First {
-		rows = swapRows(rows, 4, 5)
+		rows = swapRows(rows, RowPushDown, RowMergeLevel0)
 	}
 	for _, r := range rows {
+		if r.optional && !allowOptional {
+			continue
+		}
 		if st, ok := r.take(&in); ok {
-			st.row = r.n
+			st.row = r.row
+			st.optional = r.optional
 			return st
 		}
 	}
 	return step{kind: StepNone}
 }
 
-// flushRow is the row 1: a frozen memtable waits, and level 0 has fewer runs
+// flushRow is RowFlush: a frozen memtable waits, and level 0 has fewer runs
 // than Level0RunsMax.
 func flushRow(in *stepInput) (step, bool) {
 	if !in.frozen || int64(len(in.state.Runs(0))) >= in.fixed.Level0RunsMax {
@@ -122,24 +206,38 @@ func flushRow(in *stepInput) (step, bool) {
 	return step{kind: StepFlush}, true
 }
 
-// swapRows returns a copy of rows with the rows of the numbers a and b in
-// the place of each other.
-func swapRows(rows []orderRow, a, b int) []orderRow {
-	out := append([]orderRow(nil), rows...)
-	var i, j int
-	for k, r := range out {
-		switch r.n {
-		case a:
-			i = k
-		case b:
-			j = k
-		}
-	}
+// swapRows returns a copy of rows with rows a and b swapped.
+func swapRows(rows []orderRow, a, b Row) []orderRow {
+	out := slices.Clone(rows)
+	i := slices.IndexFunc(out, func(r orderRow) bool { return r.row == a })
+	j := slices.IndexFunc(out, func(r orderRow) bool { return r.row == b })
 	out[i], out[j] = out[j], out[i]
 	return out
 }
 
-// urgentRow is the row 2: a data file or a value file whose earliest erasure
+// densePushDownRow is RowDensePushDown: a data file in levels 1 to 5 whose
+// hidden bytes reach 1/2 of its push-down read, when no frozen memtable waits.
+func densePushDownRow(in *stepInput) (step, bool) {
+	if in.inspect || in.frozen {
+		return step{}, false
+	}
+	c, ok := in.dense.pushDown.Get()
+	if !ok {
+		return step{}, false
+	}
+	return step{kind: StepPushDown, level: c.level, file: c.file}, true
+}
+
+// denseLevel0Row is RowDenseLevel0: level 0 whose hidden bytes reach 1/2 of
+// its merge read.
+func denseLevel0Row(in *stepInput) (step, bool) {
+	if in.inspect || !in.dense.level0 {
+		return step{}, false
+	}
+	return step{kind: StepMergeLevel0}, true
+}
+
+// urgentRow is RowUrgent: a data file or a value file whose earliest erasure
 // deadline min(RangeDeleted+RewriteUrgentAge, Verified+OldVersionRewriteUrgentAge)
 // is due.
 func urgentRow(in *stepInput) (step, bool) {
@@ -149,7 +247,7 @@ func urgentRow(in *stepInput) (step, bool) {
 	return rewriteDue(in, in.fixed.RewriteUrgentAge, in.fixed.OldVersionRewriteUrgentAge)
 }
 
-// slicesRow is the row 3: the extra slices of the state, the slices beyond
+// slicesRow is RowSlices: the extra slices of the state, the slices beyond
 // one for each data file, are more than ExtraSlicesMax. The rewrite is of
 // the data file with the most slices. Only a range deletion makes an extra
 // slice, and a rewrite leaves new files of one slice each, so the rewrites
@@ -165,7 +263,7 @@ func slicesRow(in *stepInput) (step, bool) {
 	return step{kind: StepRewrite, file: c.file}, true
 }
 
-// fileSlicesRow is the row 6: a data file has more than DataFileSlicesMax
+// fileSlicesRow is RowFileSlices: a data file has more than DataFileSlicesMax
 // slices. The rewrite is of the data file with the most slices.
 func fileSlicesRow(in *stepInput) (step, bool) {
 	if in.inspect {
@@ -178,7 +276,7 @@ func fileSlicesRow(in *stepInput) (step, bool) {
 	return step{kind: StepRewrite, file: c.file}, true
 }
 
-// rewriteRow is the row 7: a data file or a value file whose earliest erasure
+// rewriteRow is RowRewrite: a data file or a value file whose earliest erasure
 // deadline min(RangeDeleted+RewriteStartAge, Verified+OldVersionRewriteStartAge)
 // is due.
 func rewriteRow(in *stepInput) (step, bool) {
@@ -188,7 +286,7 @@ func rewriteRow(in *stepInput) (step, bool) {
 	return rewriteDue(in, in.fixed.RewriteStartAge, in.fixed.OldVersionRewriteStartAge)
 }
 
-// valueRow is the row 8: a value file whose estimate of the referenced bytes
+// valueRow is RowValue: a value file whose estimate of the referenced bytes
 // is less than half of its bytes of values, or less than half of
 // ValueSplitMin, while level 0 has fewer runs than Level0RunsMax. The
 // rewrite is of the one with the smallest ID.
@@ -325,7 +423,7 @@ func (in *stepInput) counts() *sliceCounts {
 	return c
 }
 
-// pushDownRow is the row 4: a level from 1 to 5 is larger than its target.
+// pushDownRow is RowPushDown: a level from 1 to 5 is larger than its target.
 // The push-down is from the highest such level.
 func pushDownRow(in *stepInput) (step, bool) {
 	for level := manifest.NumLevels - 2; level >= 1; level-- {
@@ -336,7 +434,7 @@ func pushDownRow(in *stepInput) (step, bool) {
 	return step{}, false
 }
 
-// mergeLevel0Row is the row 5: level 0 has Level0MergeRuns runs or more. A
+// mergeLevel0Row is RowMergeLevel0: level 0 has Level0MergeRuns runs or more. A
 // level 0 with no run has nothing to merge.
 func mergeLevel0Row(in *stepInput) (step, bool) {
 	n := int64(len(in.state.Runs(0)))

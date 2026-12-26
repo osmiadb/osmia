@@ -15,7 +15,7 @@ import (
 type valueTotals struct {
 	// rows and outcomes count the rewrites of the value files by the row
 	// that chose them and by what they did.
-	rows     map[int]int
+	rows     map[engine.Row]int
 	outcomes map[string]int
 	// splits is the number of the value files that merges wrote.
 	splits int
@@ -24,7 +24,7 @@ type valueTotals struct {
 // countValues counts the steps of the value files into t until the test
 // ends.
 func countValues(t *testing.T, v *valueTotals) {
-	v.rows, v.outcomes = map[int]int{}, map[string]int{}
+	v.rows, v.outcomes = map[engine.Row]int{}, map[string]int{}
 	engine.SetOnValue(t, func(c engine.ValueCounts) {
 		v.rows[c.Row]++
 		v.outcomes[c.Outcome]++
@@ -34,8 +34,9 @@ func countValues(t *testing.T, v *valueTotals) {
 
 // TestTheListsOfTheValueFilesReachEachRowAndOutcome runs the lists of the
 // model test of the value files, and counts the rewrites of the value files
-// by their rows and their outcomes. Each row of the value files runs (2, 7,
-// and 8), the rewrites remove, dissolve, and copy value files, and merges
+// by their rows and their outcomes. Each row of the value files runs
+// (RowUrgent, RowRewrite, and RowValue), the rewrites remove, dissolve, and
+// copy value files, and merges
 // write value files, so the model test checks each of them. A rewrite that
 // finds each value live needs a range deletion between the keys of a value
 // file that deletes none of its values, which the lists do not make: the
@@ -52,9 +53,9 @@ func TestTheListsOfTheValueFilesReachEachRowAndOutcome(t *testing.T) {
 		}
 	}
 	t.Logf("the rewrites of the value files: rows %v, outcomes %v; the merges wrote %d value files", v.rows, v.outcomes, v.splits)
-	for _, row := range []int{2, 7, 8} {
+	for _, row := range []engine.Row{engine.RowUrgent, engine.RowRewrite, engine.RowValue} {
 		if v.rows[row] == 0 {
-			t.Errorf("no rewrite of a value file of row %d ran", row)
+			t.Errorf("no rewrite of a value file of %s ran", row)
 		}
 	}
 	for _, o := range []string{"removed", "dissolved", "copied"} {
@@ -69,7 +70,7 @@ func TestTheListsOfTheValueFilesReachEachRowAndOutcome(t *testing.T) {
 
 // valueStopSeeds are the seeds of the lists of the model test of the value
 // files that stop at each boundary, each of stopOps operations. Their steps
-// rewrite value files by the rows 2, 7, and 8, and remove, dissolve, and
+// rewrite value files by RowUrgent, RowRewrite, and RowValue, and remove, dissolve, and
 // copy them.
 var valueStopSeeds = []uint64{48, 56, 54}
 

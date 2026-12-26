@@ -82,11 +82,11 @@ func TestTheCheckOfTheReferencesFindsAMergeThatPutsAnOlderItemAbove(t *testing.T
 }
 
 // rewriteNewer rewrites the value file of the newer run of twoValueFiles,
-// whose values are each live, by the row 7: the rewrite keeps it.
+// whose values are each live, by RowRewrite: the rewrite keeps it.
 func rewriteNewer(t *testing.T) error {
 	e := mustOpen(t, options(vfs.NewMem(), valueFixed(), nil))
 	want := twoValueFiles(t, e)
-	if err := runValueRewrite(e, 2, 7); err != nil {
+	if err := runValueRewrite(e, 2, RowRewrite); err != nil {
 		return err
 	}
 	if _, ok := e.current().ValueFile(2); !ok {
@@ -243,7 +243,7 @@ func referenced(t *testing.T, e *Engine, s *manifest.State) uint64 {
 // round, the clock passes RewriteStartAge and the steps run until none is
 // left. Then the number of the value files is not more than the bytes of the
 // values that the references of the state name, divided by half of
-// ValueSplitMin: the rewrites of the row 8 remove the smaller value files.
+// ValueSplitMin: the rewrites of RowValue remove the smaller value files.
 func TestTheNumberOfValueFilesStaysUnderTheBound(t *testing.T) {
 	stats, err := valueFilesBound(t)
 	if err != nil {
@@ -252,13 +252,13 @@ func TestTheNumberOfValueFilesStaysUnderTheBound(t *testing.T) {
 	t.Logf("the rounds: %s", stats)
 }
 
-// TestTheBoundFindsAnOrderWithoutTheRow8 takes the row 8 out of the order of
+// TestTheBoundFindsAnOrderWithoutRowValue takes RowValue out of the order of
 // the steps. The value files with few live values stay, and their number
 // passes the bound.
-func TestTheBoundFindsAnOrderWithoutTheRow8(t *testing.T) {
+func TestTheBoundFindsAnOrderWithoutRowValue(t *testing.T) {
 	withDefect(t, &noValueRow)
 	if _, err := valueFilesBound(t); err == nil {
-		t.Fatal("the bound of the number of the value files held with no row 8")
+		t.Fatal("the bound of the number of the value files held with no RowValue")
 	}
 }
 
@@ -271,7 +271,7 @@ func valueFilesBound(t *testing.T) (string, error) {
 	o := options(vfs.NewMem(), f, nil)
 	c := o.Clock.(*TestClock)
 	e := mustOpen(t, o)
-	rows := map[int]int{}
+	rows := map[Row]int{}
 	setHook(t, &onValue, func(s valueStats) { rows[s.row]++ })
 	rng := rand.New(rand.NewPCG(5, 6))
 	half := uint64(f.ValueSplitMin / 2)
@@ -306,14 +306,14 @@ func valueFilesBound(t *testing.T) (string, error) {
 		}
 	}
 	stats := fmt.Sprintf("at most %d value files at once, the rewrites of each row %v", most, rows)
-	if most < 3 || rows[8] == 0 {
+	if most < 3 || rows[RowValue] == 0 {
 		return "", fmt.Errorf("the rounds are too small to check the bound: %s", stats)
 	}
 	return stats, nil
 }
 
 // TestAFlushOvertakesTheCheckOfTheValuesOfARewrite runs the rewrite of a
-// value file of 8 values, 2 of them live, as the row 8 chooses it. The
+// value file of 8 values, 2 of them live, as RowValue chooses it. The
 // rewrite checks the liveness of the values without the lock of the steps,
 // and a hook writes, freezes, and flushes a batch meanwhile: the flush runs
 // at once. When the batch replaces the value of a7, the rewrite looks up the
@@ -354,7 +354,7 @@ func TestAFlushOvertakesTheCheckOfTheValuesOfARewrite(t *testing.T) {
 			var outcomes []string
 			setHook(t, &onValue, func(s valueStats) { outcomes = append(outcomes, s.outcome.String()) })
 			runs := len(e.current().Runs(0))
-			if err := runValueRewrite(e, id, 8); err != nil {
+			if err := runValueRewrite(e, id, RowValue); err != nil {
 				t.Fatal(err)
 			}
 			if len(flushed) != 1 || !flushed[0] {
@@ -379,7 +379,7 @@ func TestAFlushOvertakesTheCheckOfTheValuesOfARewrite(t *testing.T) {
 }
 
 // TestFlushesThatFillLevel0StopTheDissolveOfARewrite runs the rewrite of a
-// value file of 8 values, 1 of them live, as the row 8 chooses it, with
+// value file of 8 values, 1 of them live, as RowValue chooses it, with
 // level 0 one run under Level0RunsMax. The rewrite checks the liveness of
 // the values without the lock of the steps, and a hook flushes batches
 // meanwhile until level 0 has Level0RunsMax runs. The one live value is
@@ -404,7 +404,7 @@ func TestFlushesThatFillLevel0StopTheDissolveOfARewrite(t *testing.T) {
 	})
 	var outcomes []string
 	setHook(t, &onValue, func(s valueStats) { outcomes = append(outcomes, s.outcome.String()) })
-	if err := runValueRewrite(e, id, 8); err != nil {
+	if err := runValueRewrite(e, id, RowValue); err != nil {
 		t.Fatal(err)
 	}
 	if flushes == 0 {

@@ -11,6 +11,17 @@ var onSwap atomic.Pointer[func(swapPoint)]
 // hook runs onSwap at the point p.
 func hook(p swapPoint) { runHook(&onSwap, p) }
 
+// onBeforeBounds, when it holds a function, runs inside summarizeState before
+// acquiring versionState.mu.
+var onBeforeBounds atomic.Pointer[func()]
+
+// beforeBounds runs onBeforeBounds.
+func beforeBounds() {
+	if fn := onBeforeBounds.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
 // onWoken, when it holds a function, runs in wait after the wait ends,
 // before wait takes the lock again. A test sets it to choose what changes
 // before the waiting call looks at the engine again.
@@ -78,8 +89,8 @@ var (
 	// level0AsLevel makes the places older than a run of level 0 the levels
 	// 1 to 6 only, as for a level, with no older run of level 0.
 	level0AsLevel bool
-	// level0First puts the merge of level 0 before the push-downs in the
-	// order of the steps.
+	// level0First puts RowMergeLevel0 before RowPushDown in the order of the
+	// steps.
 	level0First bool
 	// moveIgnoresOverlap moves a data file whatever it overlaps in the level
 	// after the destination.
@@ -124,7 +135,7 @@ var (
 	// noValueTimes makes the flush record no time on a value file whose
 	// keys its range deletions hold in part.
 	noValueTimes bool
-	// noValueRow takes the row 8 out of the order of the steps.
+	// noValueRow takes RowValue out of the order of the steps.
 	noValueRow bool
 	// noFileOverhead makes the bound of the bytes of a step leave out the
 	// fixed amount of each new file.

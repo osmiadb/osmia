@@ -426,11 +426,11 @@ func freshStepBytesMax(e *Engine) int64 {
 	cur := e.versions.state
 	active, frozen := e.versions.active, e.versions.frozen
 	e.versions.mu.Unlock()
-	b := e.boundsOf(cur)
+	b := boundsOfState(cur, &e.fixed)
 	want := max(b.level0, b.pushDown, b.rewrite)
 	for _, m := range []*mem{active, frozen} {
 		if m != nil {
-			want = max(want, e.bound(boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
+			want = max(want, boundOf(&e.fixed, boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
 		}
 	}
 	return want
@@ -459,7 +459,7 @@ func TestStepBytesMaxMatchesFreshRecomputation(t *testing.T) {
 	}
 
 	// Flush multiple overlapping L0 runs and step manually so a non-flush
-	// merge (swapState) deduplicates keys and changes boundsOf(state).
+	// merge (swapState) deduplicates keys and changes boundsOfState(state, fixed).
 	nonFlushChanged := false
 	for range 6 {
 		mustWrite(t, e, "", ops...)

@@ -246,8 +246,9 @@ func testStep(t testing.TB, e *Engine, files []manifest.NewFile, change func(b *
 	if err != nil {
 		t.Fatal(err)
 	}
+	sum := summarizeState(next, &e.fixed)
 	if err := e.dir.Switch(next, files, func() {
-		e.versions.swapState(next)
+		e.versions.swapState(next, sum)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -335,6 +336,13 @@ func items(t testing.TB, e *Engine, name base.FileName) []base.Item {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// nextStep returns the next step for the state s, when a frozen memtable
+// waits for its flush or not, at the time now of the engine. When inspect is
+// true, no rewrite or dense row matches.
+func nextStep(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed) step {
+	return nextStepWith(s, frozen, now, inspect, f, denseCandidatesOf(s, f), true)
 }
 
 // clockOf returns the TestClock of the engine.

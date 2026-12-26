@@ -72,7 +72,8 @@ func SetLevel0AsLevel(on bool) { level0AsLevel = on }
 type RewriteCounts struct {
 	// Row is the row of the order of the steps that chose the rewrite, and
 	// Level the level of the data file.
-	Row, Level                                           int
+	Row                                                  Row
+	Level                                                int
 	Read, Written                                        uint64
 	NewFiles                                             int
 	ItemsRead, ItemsWritten, MarksDropped, ItemsShadowed uint64
@@ -116,7 +117,7 @@ func SetWalkIgnoresRanges(on bool) { walkIgnoresRanges = on }
 type ValueCounts struct {
 	// Row is the row of the order of the steps that chose the rewrite, and
 	// Outcome what it did: "removed", "kept", "dissolved", or "copied".
-	Row     int
+	Row     Row
 	Outcome string
 	// Checked and Live are the numbers of the values that it checked and
 	// that were live, and LiveBytes the bytes of the live ones.

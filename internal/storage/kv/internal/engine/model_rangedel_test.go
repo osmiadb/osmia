@@ -13,7 +13,7 @@ import (
 // of the slices that the deletes of ranges of a list pass. A data file with
 // two slices passes DataFileSlicesMax, and a state with two extra slices
 // passes ExtraSlicesMax, so that the steps reach each row of the rewrites:
-// one extra slice reaches the row 6, and two reach the row 3. The advances
+// one extra slice reaches RowFileSlices, and two reach RowSlices. The advances
 // of the clock reach the rows of the times.
 func rewriteModelFixed() base.Fixed {
 	f := modelFixed()

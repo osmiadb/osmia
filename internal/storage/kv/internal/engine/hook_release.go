@@ -18,6 +18,10 @@ func valueDone(valueStats) {}
 // the hook of a test at a point of the switch of a flush.
 func hook(swapPoint) {}
 
+// beforeBounds does nothing in the release build. In the test-only build, it
+// runs the hook of a test inside summarizeState.
+func beforeBounds() {}
+
 // liveScanned does nothing in the release build. In the test-only build, it
 // runs the hook of a test after the check of the liveness of the rewrite of a
 // value file, before the rewrite takes the lock of the steps again.

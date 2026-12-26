@@ -20,7 +20,7 @@ type Result struct {
 	// Kind is the kind of the next step, and Row the row of the order that
 	// chose it. Kind is StepNone when there was no step.
 	Kind StepKind
-	Row  int
+	Row  Row
 	// MayWrite is the most bytes that the step may write: the raw bytes of
 	// the items of its input, a fixed amount for each item, and a fixed
 	// amount for each file that it may write. Raw and Items are the raw
@@ -124,7 +124,10 @@ func (e *Engine) inputOf(cur *manifest.State, st step, f *mem) (boundInput, int)
 		if st.kind == StepMergeLevel0 {
 			p = e.planLevel0(cur, targetsOf(cur, &e.fixed).base)
 		} else {
-			p = e.planPushDown(cur, st.level)
+			p = e.planPushDown(cur, st.level, st.chosenFile())
+		}
+		if p == nil {
+			return boundInput{}, 0
 		}
 		var in boundInput
 		var ss []base.Slice
@@ -164,30 +167,30 @@ func rewriteCuts(cur *manifest.State, at place, r *manifest.Run, in *input) int 
 	return cuts
 }
 
-// itemOverhead returns the most bytes beyond its raw bytes that a step
+// itemOverheadOf returns the most bytes beyond its raw bytes that a step
 // writes for one item of its input: what a data file holds for an item
 // (datafile.ItemOverhead), and, when the step moves its large value into a
 // value file, the reference in the data file in place of the value and the
 // entry of the value in the table of the value file. The raw bytes of the
 // large value count its record and its key in the value file.
-func (e *Engine) itemOverhead() uint64 {
+func itemOverheadOf(fixed *base.Fixed) uint64 {
 	if defectOn(defectBoundOfRawBytes) {
 		return 0
 	}
-	return uint64(max(datafile.ItemOverhead(e.fixed), 0)) + base.ValueRefSize + valuefile.ValueOverhead
+	return uint64(max(datafile.ItemOverhead(*fixed), 0)) + base.ValueRefSize + valuefile.ValueOverhead
 }
 
-// fileOverhead returns the most bytes that one new file of a step holds
+// fileOverheadOf returns the most bytes that one new file of a step holds
 // beyond its items: datafile.FileOverhead, which is more than
 // valuefile.FileOverhead.
-func (e *Engine) fileOverhead() uint64 {
+func fileOverheadOf(fixed *base.Fixed) uint64 {
 	if noFileOverhead || defectOn(defectBoundOfRawBytes) {
 		return 0
 	}
-	return max(uint64(max(datafile.FileOverhead(e.fixed), 0)), valuefile.FileOverhead)
+	return max(uint64(max(datafile.FileOverhead(*fixed), 0)), valuefile.FileOverhead)
 }
 
-// filesMax returns the most files that a step with the input in and the
+// filesMaxOf returns the most files that a step with the input in and the
 // cuts may write. A step starts a new data file after the item at which the
 // file reached DataFileSizeTarget, and at each of the cuts: a slice of the
 // destination that lies in the range of the input and is not an input, and
@@ -199,22 +202,22 @@ func (e *Engine) fileOverhead() uint64 {
 // file holds one item at least. A step starts a new value file after the
 // value at which the file reached ValueFileSizeTarget, and for each group
 // that it moves into value files, which has ValueSplitMin raw bytes or more.
-func (e *Engine) filesMax(in boundInput, cuts int) uint64 {
-	budget := addSat(in.raw, mulSat(in.items, e.itemOverhead()))
+func filesMaxOf(fixed *base.Fixed, in boundInput, cuts int) uint64 {
+	budget := addSat(in.raw, mulSat(in.items, itemOverheadOf(fixed)))
 	sized := in.items
-	if target, cf := uint64(max(e.fixed.DataFileSizeTarget, 0)), e.fileOverhead(); target > cf {
+	if target, cf := uint64(max(fixed.DataFileSizeTarget, 0)), fileOverheadOf(fixed); target > cf {
 		sized = min(sized, budget/(target-cf))
 	}
 	per := func(target int64) uint64 { return in.raw / uint64(max(target, 1)) }
-	values := min(in.items, addSat(per(e.fixed.ValueFileSizeTarget), per(e.fixed.ValueSplitMin))+1)
+	values := min(in.items, addSat(per(fixed.ValueFileSizeTarget), per(fixed.ValueSplitMin))+1)
 	return addSat(addSat(sized, uint64(max(cuts, 0))+1), values)
 }
 
-// boundFor returns the bound of the bytes of a step with the input in that
-// writes files new files: the raw bytes of the input, itemOverhead for each
-// of its items, and fileOverhead for each new file.
-func (e *Engine) boundFor(in boundInput, files uint64) uint64 {
-	return addSat(addSat(in.raw, mulSat(in.items, e.itemOverhead())), mulSat(files, e.fileOverhead()))
+// boundForOf returns the bound of the bytes of a step with the input in that
+// writes files new files: the raw bytes of the input, itemOverheadOf for each
+// of its items, and fileOverheadOf for each new file.
+func boundForOf(fixed *base.Fixed, in boundInput, files uint64) uint64 {
+	return addSat(addSat(in.raw, mulSat(in.items, itemOverheadOf(fixed))), mulSat(files, fileOverheadOf(fixed)))
 }
 
 // checkBytes returns an error when the step r on the state cur wrote more
@@ -229,12 +232,12 @@ func (e *Engine) checkBytes(cur *manifest.State, r Result) error {
 	in := boundInput{raw: r.Raw, items: r.Items}
 	var err error
 	switch {
-	case r.Written > e.boundFor(in, uint64(max(r.Files, 0))):
-		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than its bound of %d bytes for %d items of %d raw bytes (SE-11)", r.Kind, r.Written, r.Files, e.boundFor(in, uint64(max(r.Files, 0))), r.Items, r.Raw)
+	case r.Written > boundForOf(&e.fixed, in, uint64(max(r.Files, 0))):
+		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than its bound of %d bytes for %d items of %d raw bytes (SE-11)", r.Kind, r.Written, r.Files, boundForOf(&e.fixed, in, uint64(max(r.Files, 0))), r.Items, r.Raw)
 	case r.Written > uint64(max(r.MayWrite, 0)):
 		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than the %d bytes that it may write (SE-11)", r.Kind, r.Written, r.Files, r.MayWrite)
-	case r.Kind != StepFlush && r.MayWrite > e.boundsOf(cur).of(r.Kind):
-		err = fmt.Errorf("the %s may write %d bytes, more than the %d bytes of its bound in the threshold of the steps", r.Kind, r.MayWrite, e.boundsOf(cur).of(r.Kind))
+	case r.Kind != StepFlush && r.MayWrite > boundsOfState(cur, &e.fixed).of(r.Kind):
+		err = fmt.Errorf("the %s may write %d bytes, more than the %d bytes of its bound in the threshold of the steps", r.Kind, r.MayWrite, boundsOfState(cur, &e.fixed).of(r.Kind))
 	}
 	if err != nil {
 		return e.fs.Fail(err)
@@ -242,10 +245,10 @@ func (e *Engine) checkBytes(cur *manifest.State, r Result) error {
 	return nil
 }
 
-// bound returns the most bytes that a step with the input in and the cuts
-// may write: boundFor the most files that it may write.
-func (e *Engine) bound(in boundInput, cuts int) int64 {
-	return int64(min(e.boundFor(in, e.filesMax(in, cuts)), math.MaxInt64))
+// boundOf returns the most bytes that a step with the input in and the cuts
+// may write: boundForOf for the most files that it may write.
+func boundOf(fixed *base.Fixed, in boundInput, cuts int) int64 {
+	return int64(min(boundForOf(fixed, in, filesMaxOf(fixed, in, cuts)), math.MaxInt64))
 }
 
 // addSat returns a + b, or the largest uint64 when the sum is larger.
@@ -356,10 +359,10 @@ func (b stepBounds) of(k StepKind) int64 {
 	return 0
 }
 
-// boundsOf returns the bounds of the steps on the levels of the state cur,
-// as StepBytesMax says.
-func (e *Engine) boundsOf(cur *manifest.State) stepBounds {
-	t := targetsOf(cur, &e.fixed)
+// boundsOfState computes stepBounds from cur and fixed without taking any
+// Engine lock.
+func boundsOfState(cur *manifest.State, fixed *base.Fixed) stepBounds {
+	t := targetsOf(cur, fixed)
 	var level0 boundInput
 	for _, f := range filesAt(cur, 0) {
 		level0 = level0.plus(dataInput(f))
@@ -369,14 +372,14 @@ func (e *Engine) boundsOf(cur *manifest.State) stepBounds {
 			level0 = level0.plus(dataInput(f))
 		}
 	}
-	b := stepBounds{level0: e.bound(level0, cutsIn(cur, t.base, base.Range{Upper: base.NoUpper()}, nil))}
+	b := stepBounds{level0: boundOf(fixed, level0, cutsIn(cur, t.base, base.Range{Upper: base.NoUpper()}, nil))}
 	var below map[base.FileName]*input
 	for level := manifest.NumLevels - 1; level >= 0; level-- {
 		here := map[base.FileName]*input{}
 		for i, r := range cur.Runs(level) {
 			for _, in := range filesOf(r, func(base.FileName) bool { return true }) {
 				here[in.file.Name] = in
-				b.rewrite = max(b.rewrite, e.bound(dataInput(in.file), rewriteCuts(cur, place{level: level, run: i}, r, in)))
+				b.rewrite = max(b.rewrite, boundOf(fixed, dataInput(in.file), rewriteCuts(cur, place{level: level, run: i}, r, in)))
 				if level == 0 || level == manifest.NumLevels-1 {
 					continue
 				}
@@ -388,13 +391,13 @@ func (e *Engine) boundsOf(cur *manifest.State) stepBounds {
 					ss = append(ss, below[name].slices...)
 				}
 				names[in.file.Name] = true
-				b.pushDown = max(b.pushDown, e.bound(sum, cutsIn(cur, level+1, spanOf(ss), names)))
+				b.pushDown = max(b.pushDown, boundOf(fixed, sum, cutsIn(cur, level+1, spanOf(ss), names)))
 			}
 		}
 		below = here
 	}
 	for _, f := range cur.ValueFiles() {
-		b.rewrite = max(b.rewrite, e.bound(valueInput(f), 0))
+		b.rewrite = max(b.rewrite, boundOf(fixed, valueInput(f), 0))
 	}
 	return b
 }
@@ -405,11 +408,11 @@ type Plan struct {
 	// Kind is the kind of the next step, or StepNone.
 	Kind StepKind
 	// Urgent is true when the owner runs the next step with no wait: a
-	// frozen memtable waits for its flush, or the row 2 or the row 3 of the
-	// order chose the step. Frozen is true when a frozen memtable waits.
+	// frozen memtable waits for its flush, or RowUrgent or RowSlices chose
+	// the step. Frozen is true when a frozen memtable waits.
 	Urgent, Frozen bool
 	// Rewrite is the earliest engine timestamp at which a file reaches its
-	// row-7 rewrite start deadline (min of RangeDeleted+RewriteStartAge and
+	// RowRewrite start deadline (min of RangeDeleted+RewriteStartAge and
 	// Verified+OldVersionRewriteStartAge). It is zero when no file has one
 	// or in InspectMode.
 	Rewrite time.Time
@@ -418,7 +421,7 @@ type Plan struct {
 // Plan returns the plan of the next step. In LiveTimeline mode it reads
 // LiveTimeline.Now, as the choice of a step does.
 func (e *Engine) Plan() (Plan, error) {
-	cur, frozen, err := e.versions.planSnapshot()
+	cur, frozen, dense, err := e.versions.planSnapshot()
 	if err != nil {
 		return Plan{}, err
 	}
@@ -427,8 +430,8 @@ func (e *Engine) Plan() (Plan, error) {
 	if !inspect {
 		now = e.tick()
 	}
-	st := nextStep(cur, frozen, now, inspect, &e.fixed)
-	p := Plan{Kind: st.kind, Urgent: frozen || st.row == 2 || st.row == 3, Frozen: frozen}
+	st := nextStepWith(cur, frozen, now, inspect, &e.fixed, dense, true)
+	p := Plan{Kind: st.kind, Urgent: frozen || st.row == RowUrgent || st.row == RowSlices, Frozen: frozen}
 	if !inspect {
 		if at, ok := earliestStartDeadline(cur, &e.fixed); ok {
 			p.Rewrite = at

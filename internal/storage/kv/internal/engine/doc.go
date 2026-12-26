@@ -43,15 +43,20 @@
 // StepIfRoom chooses the next step, and runs it only when the free space of
 // the disk is at least the bytes that the step may write (see "The bound of
 // a step" below). Without room, StepIfRoom runs nothing and reports it,
-// which is not a failure. Its result gives the kind and the row of the
+// which is not a failure. For the optional rows (RowDensePushDown and
+// RowDenseLevel0), when the disk has no room, StepIfRoom re-chooses in the
+// same call with optional rows disabled; if no non-optional step exists, it
+// returns the first Result with NoRoom set so the owner waits
+// RoomRetryInterval instead of spinning. Non-optional rows are never skipped.
+// Its result gives the kind and the row of the
 // step, the bytes that it may write, the input that its bound counts, the
 // bytes that it read and wrote, and whether a flush flushed a memtable that
 // a Write froze because it was full.
 //
 // Plan returns what the owner needs to wait between the steps: the kind of
 // the next step, whether a frozen memtable waits, whether the step is urgent
-// (a frozen memtable waits, or the row 2 or the row 3 chose it), and the
-// earliest engine timestamp at which the row 7 holds for a file (zero in
+// (a frozen memtable waits, or RowUrgent or RowSlices chose it), and the
+// earliest engine timestamp at which RowRewrite holds for a file (zero in
 // InspectMode). StepBytesMax returns the most bytes that a step may write on the
 // current state: the largest of the bound of the flush of each memtable, of
 // the merge of level 0 with all the data files of the base level, of the
@@ -149,8 +154,8 @@
 //
 // # The bound of a step
 //
-// A step writes at most the raw bytes of the items of its input, itemOverhead
-// for each of them, and fileOverhead for each new file (SE-11). The raw bytes
+// A step writes at most the raw bytes of the items of its input, itemOverheadOf
+// for each of them, and fileOverheadOf for each new file (SE-11). The raw bytes
 // of an item are base.Fixed.RawBytes: its key and its value, and its key
 // once more and the checksums of its chunks when its value is large. The
 // engine computes the bound before the step, from the manifest and the
@@ -177,7 +182,7 @@
 // valuefile.FileOverhead. The raw bytes of a large value count its record
 // and its key in a value file, so a moved item adds at most the reference
 // (base.ValueRefSize) and valuefile.ValueOverhead to what a data file holds
-// for an item: itemOverhead is the sum. fileOverhead is the larger of the
+// for an item: itemOverheadOf is the sum. fileOverheadOf is the larger of the
 // two overheads of a file. The bound holds for keys of at most
 // base.MaxKeySize bytes, the keys of the Table / State layer. Insert refuses
 // a batch with a longer key, or a longer bound of a range: the callers never
@@ -193,7 +198,7 @@
 // range, and a new value file at ValueFileSizeTarget and for each group of
 // at least ValueSplitMin bytes. The Size of a data file is at most the bound
 // of the items that it holds, so a file that ends at DataFileSizeTarget takes
-// at least DataFileSizeTarget less fileOverhead of the bound of the input,
+// at least DataFileSizeTarget less fileOverheadOf of the bound of the input,
 // and each data file holds an item. The result of the step holds that bound,
 // MayWrite, and the input that it counts.
 //
@@ -413,36 +418,49 @@
 // in InspectMode, and on the fixed values. The order is a table of rows, and
 // the next step is the step of the first row whose condition holds:
 //
-//	row  condition                                        step
-//	1    a frozen memtable waits, and level 0 has fewer   the flush
-//	     runs than Level0RunsMax
-//	2    a data file or a value file has an earliest      the rewrite of the
-//	     deadline min(RangeDeleted+RewriteUrgentAge,      file with the
-//	     Verified+OldVersionRewriteUrgentAge) <= now      earliest deadline
-//	3    the state has more than ExtraSlicesMax extra     the rewrite of the
-//	     slices                                           data file with the
-//	                                                      most slices
-//	4    a level from 1 to 5 is larger than its target    the push-down from
-//	                                                      the highest such
-//	                                                      level
-//	5    level 0 has Level0MergeRuns runs or more         the merge of level 0
-//	6    a data file has more than DataFileSlicesMax      the rewrite of the
-//	     slices                                           one with the most
-//	                                                      slices
-//	7    a data file or a value file has an earliest      the rewrite of the
-//	     deadline min(RangeDeleted+RewriteStartAge,       file with the
-//	     Verified+OldVersionRewriteStartAge) <= now       earliest deadline
-//	8    a value file has an estimate of the referenced   the rewrite of the
-//	     bytes under half of its bytes of values, or      one with the
-//	     under half of ValueSplitMin, and level 0 has     smallest ID
-//	     fewer runs than Level0RunsMax
+//	row               condition                               step
+//	RowFlush          a frozen memtable waits, and level 0    the flush
+//	                  has fewer runs than Level0RunsMax
+//	RowUrgent         a data file or a value file has an      the rewrite of the
+//	                  earliest deadline                       file with the
+//	                  min(RangeDeleted+RewriteUrgentAge,      earliest deadline
+//	                  Verified+OldVersionRewriteUrgentAge)
+//	                  <= now
+//	RowSlices         the state has more than ExtraSlicesMax  the rewrite of the
+//	                  extra slices                            data file with the
+//	                                                          most slices
+//	RowDensePushDown  a data file in levels 1 to 5 has        the push-down of
+//	                  delete-mark hidden bytes >= 1/2 of its  the data file with
+//	                  push-down read, and no frozen memtable  the highest ratio
+//	                  waits
+//	RowPushDown       a level from 1 to 5 is larger than its  the push-down from
+//	                  target                                  the highest such
+//	                                                          level
+//	RowDenseLevel0    level 0 has delete-mark hidden bytes    the merge of
+//	                  >= 1/2 of its merge read                level 0
+//	RowMergeLevel0    level 0 has Level0MergeRuns runs or     the merge of
+//	                  more                                    level 0
+//	RowFileSlices     a data file has more than               the rewrite of the
+//	                  DataFileSlicesMax slices                one with the most
+//	                                                          slices
+//	RowRewrite        a data file or a value file has an      the rewrite of the
+//	                  earliest deadline                       file with the
+//	                  min(RangeDeleted+RewriteStartAge,       earliest deadline
+//	                  Verified+OldVersionRewriteStartAge)
+//	                  <= now
+//	RowValue          a value file has an estimate of the     the rewrite of the
+//	                  referenced bytes under half of its      one with the
+//	                  bytes of values, or under half of       smallest ID
+//	                  ValueSplitMin, and level 0 has fewer
+//	                  runs than Level0RunsMax
 //
-// In InspectMode, rows 2, 3, 6, 7, and 8 never match. Of two files with the
-// same deadline in row 2 or row 7, it picks the oldest place first (level 6
-// down to level 1, then level 0 run 0 up to the newest), then a data file
-// before a value file, then the smaller data file name, then the smaller
-// value file ID. Of two data files with the most slices that the row 3 or
-// the row 6 would take, it takes the one with the smaller name. The row 8
+// In InspectMode, RowUrgent, RowSlices, RowDensePushDown, RowDenseLevel0,
+// RowFileSlices, RowRewrite, and RowValue never match. Of two files with the
+// same deadline in RowUrgent or RowRewrite, it picks the oldest place first
+// (level 6 down to level 1, then level 0 run 0 up to the newest), then a data
+// file before a value file, then the smaller data file name, then the smaller
+// value file ID. Of two data files with the most slices that RowSlices or
+// RowFileSlices would take, it takes the one with the smaller name. RowValue
 // compares the halves as 2a < b, with no division that rounds.
 //
 // The extra slices of the state are its slices beyond one for each data
@@ -451,25 +469,51 @@
 // all the slices would hold back the merges for the amount of the data
 // alone, and a rewrite of a data file with one slice makes no fewer slices.
 // Only a range deletion makes an extra slice, when it splits a slice in two,
-// and a rewrite leaves new files of one slice each, so the rewrites of row 3
-// end.
+// and a rewrite leaves new files of one slice each, so the rewrites of
+// RowSlices end.
 //
-// Row 2 comes before the merges, so that the deleted data leaves the disk in
-// its time also when the writes keep level 0 full: then the flush and Write
-// wait for the urgent rewrites. Row 3 comes before them too, so that the
-// number of the slices, and the size of the manifest, stay bounded. The rows
-// 6 to 8 come after the merges, so that the rewrites that are not urgent do
-// not hold back the merges, and a merge that takes a narrowed data file as
-// its input makes its rewrite needless. The row 8 waits for room in level 0,
-// because its rewrite can add a run there.
+// RowUrgent comes before the merges, so that the deleted data leaves the disk
+// in its time also when the writes keep level 0 full: then the flush and
+// Write wait for the urgent rewrites. RowSlices comes before them too, so that
+// the number of the slices, and the size of the manifest, stay bounded.
+// RowFileSlices, RowRewrite, and RowValue come after the merges, so that the
+// rewrites that are not urgent do not hold back the merges, and a merge that
+// takes a narrowed data file as its input makes its rewrite needless. RowValue
+// waits for room in level 0, because its rewrite can add a run there.
 //
-// Row 4 comes before row 5 for two reasons, and both must hold. The merge of
-// level 0 writes into the base level, so data in a level above the base
-// level would stay above newer data, and a read would find the older value
-// first. And the merge of level 0 reads the data files of the base level
-// that level 0 overlaps, which is bounded only while the base level is
-// within its target. Row 4 takes the highest level first, so that the level
-// below makes room before it takes the data of the level above.
+// RowPushDown comes before RowDenseLevel0 and RowMergeLevel0 for two reasons,
+// and both must hold. The merge of level 0 writes into the base level, so data
+// in a level above the base level would stay above newer data, and a read
+// would find the older value first. And the merge of level 0 reads the data
+// files of the base level that level 0 overlaps, which is bounded only while
+// the base level is within its target. RowPushDown takes the highest level
+// first, so that the level below makes room before it takes the data of the
+// level above.
+//
+// RowDensePushDown is disabled while a frozen memtable awaits flush so that a
+// waiting flush does not queue behind a backlog of dense push-downs; a writer
+// permanently faster than background pace keeps the non-dense space behavior
+// until load subsides. RowDensePushDown picks the file with the highest
+// hidden-to-read ratio (breaking ties by higher level, then smaller name)
+// without advancing the level's round-robin merge position. Before writing any
+// merge output for RowDensePushDown or RowDenseLevel0, the engine re-measures
+// live hidden bytes across all lower levels (using per-overlapped-slice
+// sampling and datafile.MeteredPeekCache, accounting read bytes into
+// Result.Read). manifest.DataFile.Hidden is an estimate and row-selection
+// filter, not an exact upper bound: hidden key count never grows, but hidden
+// bytes (Fixed.RawBytes scaled by Size/RawBytes plus unscaled Ref.Size) can
+// grow slightly when a lower merge moves an inline value into a value file.
+// Range deletions clear Hidden on cut or trimmed files, and new merge outputs
+// leave Hidden unset. Over a multi-hop sequence where delete marks cross live
+// intermediate levels to reach deep dead data, extra writes are up to about 2x
+// the hidden bytes for each level that the marks still cross. When live
+// re-measurement is below half of the step's read bytes, the step writes only
+// a manifest update storing the lower Hidden value (or runs RowMergeLevel0 if
+// level 0 already holds Level0MergeRuns runs).
+//
+// Step bounds and dense-merge candidates are precomputed from the next
+// manifest.State outside versionState.mu so snapshot open (View) never waits
+// for them.
 //
 // The targets come from the size S of level 6: the sum of the sizes of its
 // data files. The number of the levels in use, h, is the smallest number
@@ -585,7 +629,7 @@
 //
 //   - with no live value, the value file leaves the state, and the rewrite
 //     writes no file;
-//   - when the row 8 chose the rewrite and the live values have fewer bytes
+//   - when RowValue chose the rewrite and the live values have fewer bytes
 //     than half of ValueSplitMin, the rewrite dissolves the value file: it
 //     reads each live value whole, with its checksums, and writes them as
 //     values, in the order of their keys, into new data files that end at
@@ -604,7 +648,7 @@
 // changes, and the references stay right: they hold the ID and the ordinal.
 // The dissolve comes before the case of each value live: a value file under
 // half of ValueSplitMin with each value live would otherwise stay as it is,
-// and the row 8 would take it again with no end. The check of the liveness
+// and RowValue would take it again with no end. The check of the liveness
 // reads no value: it looks up the keys in the data files. The rewrite reads
 // the values only to dissolve or copy them.
 //
@@ -619,7 +663,7 @@
 // state; when that state no longer has the value file, the rewrite ends
 // with no change. The steps that ran meanwhile can fill level 0, so when
 // the rewrite would dissolve the value file and level 0 has Level0RunsMax
-// runs, it also ends with no change, and the row 8 waits for room again. It checks the free space of the disk after the check of
+// runs, it also ends with no change, and RowValue waits for room again. It checks the free space of the disk after the check of
 // the liveness, and writes its files and switches the manifest with stepGate.mu
 // held, as each step does. One rewrite of a value file checks its values at
 // a time: a step that chooses another one waits for it, and so does Close

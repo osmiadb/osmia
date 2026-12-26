@@ -3,7 +3,8 @@
 //
 // Invariants:
 //   - Every key kind in defs/keys is explicitly classified in tracksHistoryKind
-//     through keys.NewTable so a new key kind fails to compile until classified.
+//     through keys.NewTable; exhaustruct in golangci-lint (not the Go compiler)
+//     fails on a new key kind until classified.
 //   - TableRow, IndexEntry, UniqueEntry, Descriptor, Name, and RowIdMap are
 //     always tracked. StreamEvent is tracked except tenant-stats keys
 //     (streamkey.IsTenantStatsKey). ConsumerState is tracked only for DLQ

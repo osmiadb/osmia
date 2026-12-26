@@ -38,7 +38,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -245,7 +244,7 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 	var total int64
 	err = catalog.Scan(v.Scan).SharedTables(func(id catalog.ObjectID) error {
 		shared[id] = struct{}{}
-		for _, span := range SharedSpans(id) {
+		for _, span := range catalog.SharedSpans(id) {
 			err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 				total += int64(len(key) + len(value))
 				return put(key, value)
@@ -281,21 +280,6 @@ func (s *Store) empty() (bool, error) {
 		return false, nil
 	}
 	return err == nil, err
-}
-
-// SharedSpans returns the data key spans of table id: rows, secondary index
-// entries, unique entries, and row ID map.
-func SharedSpans(id ids.ObjectID) []keyspace.Span {
-	return []keyspace.Span{
-		tablekey.TableRowGroupSpan(id),
-		tablekey.IndexEntryGroupSpan(id),
-		tablekey.UniqueEntryGroupSpan(id),
-		tablekey.RowIdMapGroupSpan(id),
-	}
-}
-
-func sharedKind(k keys.Kind) bool {
-	return k == keys.TableRow || k == keys.IndexEntry || k == keys.UniqueEntry || k == keys.RowIdMap
 }
 
 func refCatalogWatchKind(key []byte) bool {
@@ -354,7 +338,7 @@ func (s *Store) changeOf(e logentry.Entry) (change, error) {
 	}
 	shared := func(key []byte) bool {
 		kind, group, ok := keyspace.GroupID(key)
-		if !ok || !sharedKind(kind) {
+		if !ok || !catalog.IsRowDataKind(kind) {
 			return false
 		}
 		id := ids.ObjectID(group)

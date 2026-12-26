@@ -34,6 +34,7 @@ func notOutboxParty([]byte) (outboxParty, error) {
 	return outboxPartyNone{}, nil
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var outboxPartyOf = keys.NewTable(keys.Cases[func([]byte) (outboxParty, error)]{
 	OutboxMeta: func(key []byte) (outboxParty, error) {
 		k, err := outboxkey.DecodeOutboxMetaKey(key)
@@ -157,6 +158,7 @@ func skipColumnarTenant([]byte, ids.TenantTypeID) (opt.Val[keyspace.Tenant], err
 	return opt.None[keyspace.Tenant](), nil
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var columnarTenantOf = keys.NewTable(keys.Cases[func([]byte, ids.TenantTypeID) (opt.Val[keyspace.Tenant], error)]{
 	ColumnarPart: skipColumnarTenant,
 	ColumnarWatermark: func(key []byte, typ ids.TenantTypeID) (opt.Val[keyspace.Tenant], error) {

@@ -13,6 +13,7 @@ import (
 )
 
 func TestDeriveTracksAlwaysTrackedAndSkipsUntrackedKinds(t *testing.T) {
+	// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 	tracked := keys.NewTable(keys.Cases[bool]{
 		TableRow:          true,
 		IndexEntry:        true,

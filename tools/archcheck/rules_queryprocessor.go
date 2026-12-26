@@ -213,7 +213,6 @@ var queryprocessorComponents = map[string]Component{
 		MayUse: []string{
 			"commitrequest",
 			"format/keyspace",
-			"format/keyspace/tablekey",
 			"format/logentry",
 			"format/shardmap",
 			"queryprocessor/account",
@@ -229,6 +228,9 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/sql/exec",
 			"queryprocessor/txn",
 			"queryprocessor/types/tenant",
+		},
+		MayTestUse: []string{
+			"format/keyspace/tablekey",
 		},
 	},
 	"queryprocessor/internal/joblease": {
@@ -392,6 +394,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/types/tenant",
 		},
 		MayTestUse: []string{
+			"queryprocessor/internal/keyroute",
 			"storage/kv",
 			"storage/statemachine",
 		},

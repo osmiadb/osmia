@@ -12,9 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -405,7 +403,7 @@ func (s *schemaUseTracker) wrote(m logentry.Mutation) {
 // holds key.
 func (s *schemaUseTracker) clearTruncated(key []byte, sp *Savepoint) {
 	for id := range s.truncated {
-		if span := tablekey.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
+		if span := catalog.RowSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
 			sp.beforeTruncated(s, id)
 			delete(s.truncated, id)
 		}
@@ -918,7 +916,7 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 		b.acct.Unwrite(ch.Key, b.writes[k].value)
 		delete(b.writes, k)
 	}
-	for _, span := range []keyspace.Span{tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
+	for _, span := range catalog.SecondaryRowSpans(id) {
 		s := keyspaceSpan(span)
 		for _, k := range b.keys(s) {
 			b.acct.Unwrite([]byte(k), b.writes[k].value)
@@ -1018,7 +1016,7 @@ func survivingMarks(c catalog.Reader, b Builder, marks []commitrequest.Mark) ([]
 	out := marks[:0:0]
 	for _, m := range marks {
 		kind, id, ok := keyspace.GroupID(m.Key)
-		if !ok || kind != keys.AutoIncrement && kind != keys.RowIdCounter {
+		if !ok || !catalog.IsCounterKind(kind) {
 			out = append(out, m)
 			continue
 		}

@@ -1012,6 +1012,7 @@ func sameIncomingTarget(old, def *catalog.Table, o, l catalog.IncomingTableLink)
 
 func keepOtherCounter(*catalog.Table, []byte) (bool, error) { return true, nil }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []byte) (bool, error)]{
 	RowIdCounter: func(def *catalog.Table, _ []byte) (bool, error) {
 		return catalog.HasRowIDs(def), nil

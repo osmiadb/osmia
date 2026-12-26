@@ -16,22 +16,14 @@ func RowSpan(id ObjectID) keyspace.Span { return tablekey.TableRowGroupSpan(id) 
 // the AUTO_INCREMENT columns, and the row ID counter, in that order. They hold
 // no key of another table, and the keys of every tenant.
 func TableSpans(id ObjectID) []keyspace.Span {
-	return append(TruncateSpans(id),
-		tablekey.AutoIncrementGroupSpan(id),
-		tablekey.RowIdCounterGroupSpan(id),
-	)
+	return append(TruncateSpans(id), counterGroupSpans(id)...)
 }
 
 // TruncateSpans returns the spans of the rows, the index entries, the unique
 // entries, and the row ID map of the table id, of every tenant, in that order.
 // It excludes auto_increment and row_id_counter so TRUNCATE preserves counters.
 func TruncateSpans(id ObjectID) []keyspace.Span {
-	return []keyspace.Span{
-		tablekey.TableRowGroupSpan(id),
-		tablekey.IndexEntryGroupSpan(id),
-		tablekey.UniqueEntryGroupSpan(id),
-		tablekey.RowIdMapGroupSpan(id),
-	}
+	return rowDataGroupSpans(id, true)
 }
 
 // DroppedSpans returns the spans of the keys of the table that the change

@@ -211,6 +211,7 @@ func notTableTenant(k keys.Kind, _ []byte, _ ids.TenantTypeID) (keyspace.Tenant,
 	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s has no table tenant decoder", k.Name())
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	TableRow: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, typ)
@@ -341,6 +342,7 @@ func notTenantOrGlobalKey(k keys.Kind, _ []byte) (keyspace.Tenant, error) {
 	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s is not a tenant-or-global key", k.Name())
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte) (keyspace.Tenant, error)]{
 	ActiveDmlJob: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
 		kt, _, err := keyspace.DecodeActiveDmlJobKey(key)
@@ -391,6 +393,7 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	TableJobLease:     notTenantOrGlobalKey,
 })
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	ActiveDmlJob:      noTenantActiveDmlJobRange,
 	JobData:           noTenantJobDataRange,
@@ -511,6 +514,7 @@ func notStreamKey(k keys.Kind, _ []byte) (keyspace.Tenant, error) {
 	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s is not a key of a Stream", k.Name())
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte) (keyspace.Tenant, error)]{
 	StreamEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
 		_, kt, _, err := streamkey.DecodeStreamEventPrefix(key)
@@ -606,6 +610,7 @@ func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
 
 func noNoTenantRange([]byte, []byte) bool { return false }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	StreamEvent:       noTenantStreamRange,
 	ConsumerState:     noTenantConsumerRange,
@@ -727,6 +732,7 @@ func notOutboxKey(k keys.Kind, _ []byte) (keyspace.Tenant, keyspace.Span, error)
 	return keyspace.Tenant{}, keyspace.Span{}, fmt.Errorf("a key of the kind %s is not a key of EMIT ASYNC INTO", k.Name())
 }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error)]{
 	OutboxMeta: func(_ keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
 		if outboxkey.OutboxShardMetaSpan().Contains(key) {

@@ -24,6 +24,7 @@ func purgeOf(tn keyspace.Tenant, requireDrained bool) commitrequest.TenantPurge 
 
 func notTenantKey(*testing.T, []byte, keyspace.Tenant) bool { return false }
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn keyspace.Tenant) bool]{
 	OutboxMeta: func(t *testing.T, key []byte, tn keyspace.Tenant) bool {
 		span, err := outboxkey.OutboxSenderMetaSpan(tn.Scope())

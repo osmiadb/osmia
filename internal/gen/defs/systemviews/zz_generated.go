@@ -1697,9 +1697,9 @@ var _ *[Count + 1]viewEntry = &viewTable
 // An error or a log line names the view with it.
 func (v View) IdentName() string { return viewTable[v.i].name }
 
-// Cases holds one value of V for each view of the list. exhaustruct fails on
-// a literal of it that does not set every field, so a new view of the list
-// does not compile until each literal gives its value.
+// Cases holds one value of V for each view of the list. exhaustruct in
+// golangci-lint (not the Go compiler) fails on a literal of it that does
+// not set every field until each literal gives its value.
 //
 //exhaustruct:enforce
 type Cases[V any] struct {

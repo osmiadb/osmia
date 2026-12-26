@@ -60,7 +60,7 @@ func globalProjection(n *Node) (map[string]string, refkv.Root, error) {
 	}
 	var total int64
 	err = catalog.Scan(v.Scan).SharedTables(func(id catalog.ObjectID) error {
-		for _, span := range refkv.SharedSpans(id) {
+		for _, span := range catalog.SharedSpans(id) {
 			err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 				total += int64(len(key) + len(value))
 				return put(key, value)

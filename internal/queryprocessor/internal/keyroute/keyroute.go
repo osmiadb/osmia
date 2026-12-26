@@ -3,9 +3,10 @@
 // the kind, which also says whether they are the data of the rows of a
 // table, and whether they begin with the ID of an object.
 //
-// One table gives these facts for every kind of the list of keys. A new kind
-// does not compile until the table gives its facts, so no code routes a kind
-// by a fallback that it did not choose.
+// One table gives these facts for every kind of the list of keys. exhaustruct
+// in golangci-lint (not the Go compiler) fails on a new kind until the table
+// gives its facts, so no code routes a kind by a fallback that it did not
+// choose.
 package keyroute
 
 import (

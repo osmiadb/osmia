@@ -389,10 +389,6 @@ func (d *tableDML) number(t codec.Table, auto []bind.AutoColumn, row []types.Val
 // codec.Encode does. The expression of a generated column reads no
 // generated column, so the order of generated does not matter.
 func encodeRow(t codec.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (codec.Row, error) {
-	return encodeRowOmit(t, row, generated, nil, env)
-}
-
-func encodeRowOmit(t codec.Table, row []types.Value, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env) (codec.Row, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
@@ -400,7 +396,7 @@ func encodeRowOmit(t codec.Table, row []types.Value, generated []bind.ColumnExpr
 		}
 		row[g.Pos] = v
 	}
-	return codec.EncodeOmit(t, row, omit)
+	return codec.Encode(t, row)
 }
 
 func fillWriteOnlyDefaults(row []types.Value, written []bool, def *catalog.Table, old codec.KVRow, defaults []bind.ColumnExpr, env *bind.Env) (bool, error) {
@@ -442,6 +438,49 @@ func hasMissingWriteOnlyGen(def *catalog.Table, old codec.KVRow) bool {
 	})
 }
 
+// rewrittenRow is the row that the assignments of an UPDATE make from an
+// old row.
+type rewrittenRow struct {
+	next codec.Row
+	// write says that the statement must write next: a public column changed,
+	// or the row lacks a value that a write-only column needs.
+	write         bool
+	publicChanged bool
+}
+
+// rewriteRow returns the row that the assignments set of SET of p make from
+// old, with its generated columns and the values of its write-only columns,
+// and checks its column and CHECK rules. Every column that it gives a value
+// is encoded from that value, and every other column keeps the bytes of old.
+func rewriteRow(p *plan.Update, set []int, t codec.Table, old codec.KVRow, env *bind.Env) (rewrittenRow, error) {
+	oldVals := old.Values()
+	row := slices.Clone(oldVals)
+	written := make([]bool, len(t.Def.Columns))
+	if err := assign(row, oldVals, p.Targets, p.Values, set, env); err != nil {
+		return rewrittenRow{}, err
+	}
+	for _, i := range set {
+		written[p.Targets[i]] = true
+	}
+	filledWO, err := fillWriteOnlyDefaults(row, written, t.Def, old, p.WriteOnlyDefaults, env)
+	if err != nil {
+		return rewrittenRow{}, err
+	}
+	next, err := encodeRowOmitFrom(t, old, row, written, p.Generated, writeOnlyOmitted(t.Def, old), env)
+	if err != nil {
+		return rewrittenRow{}, err
+	}
+	if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
+		return rewrittenRow{}, err
+	}
+	publicChanged := !samePublicStoredRow(old, next, t.Def.Columns)
+	return rewrittenRow{
+		next:          next,
+		write:         filledWO || hasMissingWriteOnlyGen(t.Def, old) || publicChanged,
+		publicChanged: publicChanged,
+	}, nil
+}
+
 // update runs the plan p of an UPDATE. It reads the range of the scan
 // through Scan, and evaluates each row for which WHERE holds and that ORDER
 // BY and LIMIT take (writtenRows), in the order of ORDER BY. The expressions
@@ -476,32 +515,16 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	var matched, changed uint64
 	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, func(old codec.KVRow, size int) error {
 		oldVals := old.Values()
-		row := slices.Clone(oldVals)
-		written := make([]bool, len(t.Def.Columns))
-		if err := assign(row, oldVals, p.Targets, p.Values, set, env); err != nil {
-			return err
-		}
-		for _, i := range set {
-			written[p.Targets[i]] = true
-		}
-		filledWO, err := fillWriteOnlyDefaults(row, written, t.Def, old, p.WriteOnlyDefaults, env)
+		rw, err := rewriteRow(p, set, t, old, env)
 		if err != nil {
 			return err
 		}
-		omit := writeOnlyOmitted(t.Def, old)
-		next, err := encodeRowOmitFrom(t, old, row, written, p.Generated, omit, env)
-		if err != nil {
-			return err
-		}
-		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
-			return err
-		}
+		next, publicChanged := rw.next, rw.publicChanged
 		if err := d.validateDeleteHooks(p.Scan.Table, t, next, env); err != nil {
 			return err
 		}
 		matched++
-		publicChanged := !samePublicStoredRow(old, next, t.Def.Columns)
-		if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
+		if !rw.write {
 			if p.Items == nil {
 				return nil
 			}

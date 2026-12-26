@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -44,6 +45,9 @@ func mustOpen(t *testing.T, fsys vfs.FS, opts Options) *CommitLog {
 	t.Helper()
 	if opts.Executor == nil {
 		opts.Executor = backgroundtest.New(t, clock.Real{})
+	}
+	if opts.Gate == nil {
+		opts.Gate = gate.New(gate.Config{})
 	}
 	c, err := Open(fsys, dir, opts)
 	if err != nil {

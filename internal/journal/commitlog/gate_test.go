@@ -282,11 +282,37 @@ func TestGateCountsMatchIndependentModel(t *testing.T) {
 	})
 }
 
+func TestOpenRejectsNilGate(t *testing.T) {
+	fsys := vfs.NewMem()
+	if _, err := Open(fsys, dir, Options{}); err == nil {
+		t.Fatal("Open with nil Gate succeeded, want error")
+	}
+	if _, err := fsys.Stat(dir); err == nil {
+		t.Fatalf("Open with nil Gate created %s", dir)
+	}
+}
+
 func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 	t.Run("close", func(t *testing.T) {
 		fsys := vfs.NewMem()
-		g := gate.New(gate.Config{WALLimit: opt.Some[int64](1)})
-		c, err := Open(fsys, dir, Options{
+		var (
+			c          *CommitLog
+			presses    int
+			sawPending bool
+		)
+		g := gate.New(gate.Config{
+			WALLimit: opt.Some[int64](1),
+			OnPress: func() {
+				presses++
+				if c != nil {
+					// Must not hold State.mu when invoking OnPress.
+					_ = c.PendingBytes()
+					sawPending = true
+				}
+			},
+		})
+		var err error
+		c, err = Open(fsys, dir, Options{
 			Gate:     g,
 			Executor: backgroundtest.New(t, clock.Real{}),
 		})
@@ -306,6 +332,9 @@ func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 		if !ok {
 			t.Fatalf("second Append = %T, want logentry.Full", res)
 		}
+		if presses != 1 || !sawPending {
+			t.Fatalf("OnPress presses=%d sawPending=%v, want 1 and true", presses, sawPending)
+		}
 		if err := c.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -322,8 +351,23 @@ func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 	t.Run("fail", func(t *testing.T) {
 		var f faults
 		fsys := hookFS(vfs.NewMem(), f.hook)
-		g := gate.New(gate.Config{WALLimit: opt.Some[int64](1)})
-		c := mustOpen(t, fsys, Options{Gate: g})
+		var (
+			c          *CommitLog
+			presses    int
+			sawPending bool
+		)
+		g := gate.New(gate.Config{
+			WALLimit: opt.Some[int64](1),
+			OnPress: func() {
+				presses++
+				if c != nil {
+					// Must not hold State.mu when invoking OnPress.
+					_ = c.PendingBytes()
+					sawPending = true
+				}
+			},
+		})
+		c = mustOpen(t, fsys, Options{Gate: g})
 		s := mustShard(t, c, "s0")
 		f.arm(opSync, isSegment)
 		first := journaltest.MustAppend(t, t.Context(), s, []byte("fail-me"))
@@ -334,6 +378,9 @@ func TestGateClosesOnCommitLogCloseAndWriteFail(t *testing.T) {
 		full, ok := res.(logentry.Full)
 		if !ok {
 			t.Fatalf("second Append = %T, want logentry.Full", res)
+		}
+		if presses != 1 || !sawPending {
+			t.Fatalf("OnPress presses=%d sawPending=%v, want 1 and true", presses, sawPending)
 		}
 		if werr := s.WaitCommitted(t.Context(), first); !errors.Is(werr, journal.ErrWriteFailed) {
 			t.Fatalf("WaitCommitted = %v, want ErrWriteFailed", werr)

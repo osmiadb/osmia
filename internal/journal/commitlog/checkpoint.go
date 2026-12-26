@@ -22,7 +22,7 @@ import (
 //
 // Invariants:
 //   - Lock ordering is strictly checkpointer.mu -> reclaim.Remover.sem ->
-//     segindex.Index.readMu -> logstate.State.mu.
+//     segindex.Index.readMu -> logstate.State.mu -> gate.Gate.mu.
 //   - Rotation waits run after state.AdvanceCheckpoint and before
 //     remover.ReclaimEligible, and reclaim.Remover exposes no lock primitives,
 //     so Remover.sem can never be held across a rotation wait.

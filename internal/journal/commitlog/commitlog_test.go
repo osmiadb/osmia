@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -356,7 +357,7 @@ func TestOpenFailsWhenItCannotMakeTheLogDurable(t *testing.T) {
 
 			f := &faults{}
 			f.arm(tc.op, tc.match)
-			if _, err := Open(hookFS(mem, f.hook), dir, Options{}); !errors.Is(err, journal.ErrWriteFailed) || !errors.Is(err, errInjected) {
+			if _, err := Open(hookFS(mem, f.hook), dir, Options{Gate: gate.New(gate.Config{})}); !errors.Is(err, journal.ErrWriteFailed) || !errors.Is(err, errInjected) {
 				t.Fatalf("Open = %v, want ErrWriteFailed with errInjected", err)
 			}
 
@@ -427,7 +428,7 @@ func TestOpenReportsCorruptedData(t *testing.T) {
 	}
 	wantCorrupted := func(t *testing.T, fsys vfs.FS, what string) {
 		t.Helper()
-		c, err := Open(fsys, dir, Options{SegmentSize: 1, Executor: backgroundtest.New(t, clock.Real{})})
+		c, err := Open(fsys, dir, Options{SegmentSize: 1, Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})})
 		if !errors.Is(err, journal.ErrDataCorrupted) {
 			if err == nil {
 				mustClose(t, c)
@@ -569,7 +570,7 @@ func TestOpenFormatVersionLockAndDirErrors(t *testing.T) {
 			_, err := f.WriteAt(data[:hdrLen], 0)
 			return err
 		})
-		_, err := Open(fsys, dir, Options{})
+		_, err := Open(fsys, dir, Options{Gate: gate.New(gate.Config{})})
 		if err == nil || errors.Is(err, journal.ErrDataCorrupted) || errors.Is(err, journal.ErrWriteFailed) {
 			t.Fatalf("Open = %v, want non-corruption non-write error", err)
 		}
@@ -581,7 +582,7 @@ func TestOpenFormatVersionLockAndDirErrors(t *testing.T) {
 	t.Run("LOCK contention", func(t *testing.T) {
 		fsys := vfs.NewMem()
 		mustOpen(t, fsys, Options{})
-		if c2, err := Open(fsys, dir, Options{Executor: backgroundtest.New(t, clock.Real{})}); err == nil {
+		if c2, err := Open(fsys, dir, Options{Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})}); err == nil {
 			mustClose(t, c2)
 			t.Fatal("second Open succeeded while locked")
 		} else if errors.Is(err, journal.ErrDataCorrupted) || errors.Is(err, journal.ErrWriteFailed) {
@@ -591,13 +592,13 @@ func TestOpenFormatVersionLockAndDirErrors(t *testing.T) {
 
 	t.Run("missing parent or file at dir", func(t *testing.T) {
 		fsys := vfs.NewMem()
-		if _, err := Open(fsys, "/no/commitlog", Options{}); err == nil {
+		if _, err := Open(fsys, "/no/commitlog", Options{Gate: gate.New(gate.Config{})}); err == nil {
 			t.Error("Open under missing parent succeeded")
 		}
 		if err := writeFile(fsys, dir, nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(fsys, dir, Options{}); err == nil {
+		if _, err := Open(fsys, dir, Options{Gate: gate.New(gate.Config{})}); err == nil {
 			t.Error("Open on file path succeeded")
 		}
 	})
@@ -677,7 +678,7 @@ func TestReadFailuresAndRunCorruption(t *testing.T) {
 		mem, _ := build(t)
 		f := &faults{}
 		f.arm(opRead, isSegment)
-		if _, err := Open(hookFS(mem, f.hook), dir, Options{}); !errors.Is(err, journal.ErrDataCorrupted) || !errors.Is(err, errInjected) {
+		if _, err := Open(hookFS(mem, f.hook), dir, Options{Gate: gate.New(gate.Config{})}); !errors.Is(err, journal.ErrDataCorrupted) || !errors.Is(err, errInjected) {
 			t.Fatalf("Open = %v, want ErrDataCorrupted with errInjected", err)
 		}
 	})
@@ -1008,7 +1009,7 @@ func TestScanShard(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		c, err := Open(liveFS, liveDir, Options{SegmentSize: 80, Executor: backgroundtest.New(t, clock.Real{})})
+		c, err := Open(liveFS, liveDir, Options{SegmentSize: 80, Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1065,7 +1066,7 @@ func TestScanShard(t *testing.T) {
 
 		// Opening the archived segments records checkpointed=4 in the later
 		// segment headers, yet ScanShard replays from LSN 1.
-		archived, err := Open(archiveFS, archiveDir, Options{Executor: backgroundtest.New(t, clock.Real{})})
+		archived, err := Open(archiveFS, archiveDir, Options{Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1081,7 +1082,7 @@ func TestScanShard(t *testing.T) {
 
 		// Opening only the live directory (whose LSN 1..4 segments were deleted)
 		// fails ScanShard with ErrDataCorrupted.
-		live, err := Open(liveFS, liveDir, Options{Executor: backgroundtest.New(t, clock.Real{})})
+		live, err := Open(liveFS, liveDir, Options{Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatal(err)
 		}

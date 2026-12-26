@@ -37,6 +37,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -537,7 +538,7 @@ func checkSeededWAL(
 		f.AddViolation("OP-2", "copy restored wal: %v", err)
 		return nil
 	}
-	cl, err := commitlog.Open(restoredMem, walMemDst, commitlog.Options{Clock: clock.Real{}})
+	cl, err := commitlog.Open(restoredMem, walMemDst, commitlog.Options{Clock: clock.Real{}, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		f.AddViolation("OP-2", "open seeded commitlog: %v", err)
 		return nil

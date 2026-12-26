@@ -60,9 +60,8 @@ type Log struct {
 	// share it.
 	order *atomic.Uint64
 	// gate tracks pending WAL bytes across the Log or its owning Cluster.
-	// ownsGate is true only for standalone Logs created by New.
-	gate     *gate.Gate
-	ownsGate bool
+	// Lock ordering: Log.mu -> gate.Gate.mu. Press runs outside Log.mu.
+	gate *gate.Gate
 }
 
 // entry is an entry that a Log keeps.
@@ -80,12 +79,12 @@ const term logentry.Term = 1
 
 // New returns a Log with no entries.
 func New() *Log {
-	return newLog(new(atomic.Uint64), gate.New(gate.Config{}), true)
+	return newLog(new(atomic.Uint64), gate.New(gate.Config{}))
 }
 
 // newLog returns a Log with no entries that orders its entries with order.
-func newLog(order *atomic.Uint64, g *gate.Gate, ownsGate bool) *Log {
-	return &Log{changed: make(chan struct{}), leading: make(chan struct{}), order: order, gate: g, ownsGate: ownsGate}
+func newLog(order *atomic.Uint64, g *gate.Gate) *Log {
+	return &Log{changed: make(chan struct{}), leading: make(chan struct{}), order: order, gate: g}
 }
 
 // last returns the LSN of the last entry. l.mu must be held.
@@ -356,9 +355,6 @@ func (l *Log) end() bool {
 	l.mu.Unlock()
 	if freed > 0 {
 		l.gate.Free(freed)
-	}
-	if l.ownsGate {
-		l.gate.Close()
 	}
 	return true
 }

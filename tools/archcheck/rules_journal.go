@@ -38,12 +38,18 @@ var journalComponents = map[string]Component{
 			"journal/commitlog/internal/logstate",
 			"journal/commitlog/internal/segindex",
 		},
+		MayTestUse: []string{
+			"journal/gate",
+		},
 	},
 	"journal/commitlog/internal/segindex": {
 		MayUse: []string{
 			"journal",
 			"format/logentry",
 			"journal/commitlog/internal/logstate",
+		},
+		MayTestUse: []string{
+			"journal/gate",
 		},
 	},
 	"journal/mem": {

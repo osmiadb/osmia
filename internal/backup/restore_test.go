@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -1166,7 +1167,7 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 		}
 	}
 	// Verify post-fixup CommitLog seed matches Meta LSN=2, Global LSN=1, shard_65 LSN=2.
-	cl, err := commitlog.Open(mem, "/parent/restored/wal", commitlog.Options{Clock: clock.Real{}})
+	cl, err := commitlog.Open(mem, "/parent/restored/wal", commitlog.Options{Clock: clock.Real{}, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatal(err)
 	}

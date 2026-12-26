@@ -48,6 +48,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace/tablekey",
 			"journal",
 			"journal/commitlog",
+			"journal/gate",
 			"journal/mem",
 			"queryprocessor/types/decimal",
 			"queryprocessor/types/jsonvalue",

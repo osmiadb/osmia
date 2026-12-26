@@ -41,7 +41,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			name:    "disk",
 			durable: true,
 			open: func(t *testing.T, dir string) shardCluster {
-				cl, err := commitlog.Open(vfs.OS{}, dir, commitlog.Options{SegmentSize: walSegmentSize})
+				cl, err := commitlog.Open(vfs.OS{}, dir, commitlog.Options{SegmentSize: walSegmentSize, Gate: gate.New(gate.Config{})})
 				if err != nil {
 					t.Fatalf("commitlog.Open: %v", err)
 				}

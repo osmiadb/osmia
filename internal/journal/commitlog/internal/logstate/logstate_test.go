@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 )
 
 func newTestState(t *testing.T) (*State, *Shard) {
@@ -14,6 +15,7 @@ func newTestState(t *testing.T) (*State, *Shard) {
 	s := New(Config{
 		NextSeq:      2,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 		Segments: []SegmentInit{
 			{
 				Meta:   SegmentMeta{Path: "/wal/1", Seq: 1, Start: 32, End: 32},
@@ -73,6 +75,7 @@ func TestBeginCloseIsIdempotentAndReturnsStoppers(t *testing.T) {
 	s := New(Config{
 		NextSeq:      2,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 		Segments: []SegmentInit{
 			{Meta: SegmentMeta{Path: "/wal/1", Seq: 1, Start: 32, End: 32}, Shards: make(map[ShardNum]ShardSpan)},
 		},
@@ -112,10 +115,45 @@ func TestAdvanceCheckpointNoopVsRotation(t *testing.T) {
 	}
 }
 
+func TestNewPanicsOnNilGate(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New with nil Gate did not panic")
+		}
+	}()
+	New(Config{NextSeq: 1, NextShardNum: 1})
+}
+
 func TestRecordCommittedReturnsErrorWithoutSegments(t *testing.T) {
-	s := New(Config{NextSeq: 1, NextShardNum: 1})
+	s := New(Config{NextSeq: 1, NextShardNum: 1, Gate: gate.New(gate.Config{})})
 	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 0, time.Time{}); err == nil {
 		t.Fatal("RecordCommitted on empty segments returned nil error, want non-nil")
+	}
+}
+
+func TestRecordCommittedRejectsInvalidEntryBytes(t *testing.T) {
+	s, sh := newTestState(t)
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, -1, time.Time{}); err == nil {
+		t.Fatal("RecordCommitted with negative entryBytes returned nil, want error")
+	}
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 1, time.Time{}); err == nil {
+		t.Fatal("RecordCommitted with entryBytes > unwrittenEntryBytes (0) returned nil, want error")
+	}
+
+	payload := []byte("hello")
+	res := s.Enqueue(sh, payload, 1024)
+	if _, ok := res.(Enqueued); !ok {
+		t.Fatalf("Enqueue = %#v, want Enqueued", res)
+	}
+	rw, ok := s.NextWrite(1024).(RotateAndWriteGroup)
+	if !ok {
+		t.Fatalf("NextWrite = %T, want RotateAndWriteGroup", rw)
+	}
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes+1, time.Time{}); err == nil {
+		t.Fatal("RecordCommitted with entryBytes exceeding unwrittenEntryBytes returned nil, want error")
+	}
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, time.Time{}); err != nil {
+		t.Fatalf("valid RecordCommitted after rejected calls failed: %v", err)
 	}
 }
 

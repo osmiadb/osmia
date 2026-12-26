@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
@@ -54,6 +55,7 @@ func TestInstallSegmentDropsEmptyHeadAndSyncsDir(t *testing.T) {
 	st := logstate.New(logstate.Config{
 		NextSeq:      2,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 		Segments:     []logstate.SegmentInit{{Meta: meta1, Shards: map[logstate.ShardNum]logstate.ShardSpan{}}},
 	})
 	idx := segindex.New(hfs, st, []logstate.SegmentMeta{meta1})
@@ -96,6 +98,7 @@ func TestReclaimEligibleStopsBeforeRemoveOnReaderCloseError(t *testing.T) {
 	st := logstate.New(logstate.Config{
 		NextSeq:      3,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 		Segments: []logstate.SegmentInit{
 			{Meta: meta1, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
 			{Meta: meta2, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},

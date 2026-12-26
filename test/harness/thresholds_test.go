@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 )
@@ -25,7 +26,7 @@ func (h *commitlogHandle) Close() error {
 }
 
 func openCommitLog(disk vfs.FS, dir string) (journal.Log, error) {
-	cl, err := commitlog.Open(disk, filepath.Join(dir, "wal"), commitlog.Options{})
+	cl, err := commitlog.Open(disk, filepath.Join(dir, "wal"), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		return nil, err
 	}

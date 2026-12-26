@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -120,6 +121,7 @@ func (sc *clScenario) checkpointAt(b int) (completed, started map[string]logentr
 // what it recovers, appends an entry to each shard, and checks both again
 // after a loss of power.
 func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commitlog.Options, shards []string, appended, mustHave, cpCompleted, cpStarted map[string]logentry.LSN) (err error) {
+	opts.Gate = gate.New(gate.Config{})
 	cl, err := commitlog.Open(rec, commitLogDir, opts)
 	if err != nil {
 		return fmt.Errorf("commitlog.Open: %w", err)
@@ -209,6 +211,7 @@ func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commit
 	if err != nil {
 		return fmt.Errorf("second Crash: %w", err)
 	}
+	opts.Gate = gate.New(gate.Config{})
 	cl2, err := commitlog.Open(again, commitLogDir, opts)
 	if err != nil {
 		return fmt.Errorf("Open after second crash: %w", err)
@@ -242,7 +245,9 @@ func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commit
 func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 	opts := commitlog.Options{SegmentSize: 180}
 	rec := vfs.NewRecording(vfs.NewMem())
-	cl, err := commitlog.Open(rec, commitLogDir, opts)
+	openOpts := opts
+	openOpts.Gate = gate.New(gate.Config{})
+	cl, err := commitlog.Open(rec, commitLogDir, openOpts)
 	if err != nil {
 		t.Fatalf("commitlog.Open: %v", err)
 	}
@@ -401,7 +406,9 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 
 	// Verify the idle shard's original entries no longer exist on disk, yet
 	// reopening recovers committed=2, checkpointed=2, and rejects < 2.
-	clRe, err := commitlog.Open(rec, commitLogDir, opts)
+	reopenOpts := opts
+	reopenOpts.Gate = gate.New(gate.Config{})
+	clRe, err := commitlog.Open(rec, commitLogDir, reopenOpts)
 	if err != nil {
 		t.Fatalf("reopen after workload: %v", err)
 	}
@@ -531,7 +538,7 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 
 		rec := vfs.NewRecording(vfs.NewMem())
 		hfs := newHookSyncFS(rec, release)
-		cl, err := commitlog.Open(hfs, commitLogDir, commitlog.Options{})
+		cl, err := commitlog.Open(hfs, commitLogDir, commitlog.Options{Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -606,7 +613,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	// multi-shard group-commit writes and checkpoints.
 	const warm = 2
 	startDisk := vfs.NewMem()
-	clWarm, err := commitlog.Open(startDisk, commitLogDir, opts)
+	warmOpts := opts
+	warmOpts.Gate = gate.New(gate.Config{})
+	clWarm, err := commitlog.Open(startDisk, commitLogDir, warmOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +634,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	}
 
 	rec := vfs.NewRecording(startDisk)
-	cl, err := commitlog.Open(rec, commitLogDir, opts)
+	liveOpts := opts
+	liveOpts.Gate = gate.New(gate.Config{})
+	cl, err := commitlog.Open(rec, commitLogDir, liveOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -778,7 +789,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 			checked[key] = true
 			disks.Add(1)
 
-			clRe, err := commitlog.Open(disk, commitLogDir, opts)
+			reOpts := opts
+			reOpts.Gate = gate.New(gate.Config{})
+			clRe, err := commitlog.Open(disk, commitLogDir, reOpts)
 			if err != nil {
 				return fmt.Errorf("boundary %d (%v) with %q: commitlog.Open: %w", b, opBefore(ops, b), c.name, err)
 			}

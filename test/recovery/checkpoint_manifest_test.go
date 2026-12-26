@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -52,7 +53,7 @@ func checkpointEntries(t *testing.T, n int) [][]byte {
 
 func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 	t.Helper()
-	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, node.WALDir), commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, node.WALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}

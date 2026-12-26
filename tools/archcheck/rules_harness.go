@@ -126,6 +126,7 @@ var checkInternal = []string{
 	"gen/internalv1",
 	"gen/osmia/v1",
 	"journal/commitlog",
+	"journal/gate",
 	"opt",
 	"queryprocessor/access/codec",
 	"queryprocessor/account",

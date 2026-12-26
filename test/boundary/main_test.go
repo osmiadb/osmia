@@ -161,7 +161,7 @@ var commitlogStates sync.Map
 
 func openCommitLog(t *testing.T, dir string) journal.Log {
 	t.Helper()
-	cl, err := commitlog.Open(vfs.OS{}, dir, commitlog.Options{SegmentSize: walSegmentSize})
+	cl, err := commitlog.Open(vfs.OS{}, dir, commitlog.Options{SegmentSize: walSegmentSize, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open the CommitLog in %s: %v", dir, err)
 	}

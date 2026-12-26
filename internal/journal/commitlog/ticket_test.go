@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 )
 
@@ -30,7 +31,7 @@ func TestShardLogRunUsesTermZeroForRecoveryAndTermOneForLiveAppends(t *testing.T
 	fs := vfs.OS{}
 	shID := ids.ShardID("shard_1")
 
-	cl1, err := Open(fs, dir, Options{})
+	cl1, err := Open(fs, dir, Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("Open 1: %v", err)
 	}
@@ -55,7 +56,7 @@ func TestShardLogRunUsesTermZeroForRecoveryAndTermOneForLiveAppends(t *testing.T
 		t.Fatalf("Close log 1: %v", err)
 	}
 
-	cl2, err := Open(fs, dir, Options{})
+	cl2, err := Open(fs, dir, Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("Open 2: %v", err)
 	}

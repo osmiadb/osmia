@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -182,7 +183,7 @@ func TestOpenAndSeedSyncParentForNonCanonicalDirSpellings(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				c, err := Open(rec, sp.dir, Options{})
+				c, err := Open(rec, sp.dir, Options{Gate: gate.New(gate.Config{})})
 				if err != nil {
 					t.Fatalf("Open(%q): %v", sp.dir, err)
 				}
@@ -197,7 +198,7 @@ func TestOpenAndSeedSyncParentForNonCanonicalDirSpellings(t *testing.T) {
 				if _, err := disk.Stat("/srv/wal"); err != nil {
 					t.Fatalf("after power loss, /srv/wal: %v", err)
 				}
-				c2, err := Open(disk, sp.dir, Options{})
+				c2, err := Open(disk, sp.dir, Options{Gate: gate.New(gate.Config{})})
 				if err != nil {
 					t.Fatalf("reopen(%q): %v", sp.dir, err)
 				}
@@ -225,7 +226,7 @@ func TestOpenAndSeedSyncParentForNonCanonicalDirSpellings(t *testing.T) {
 		if _, err := disk.Stat("/srv/wal"); err != nil {
 			t.Fatalf("after power loss, /srv/wal: %v", err)
 		}
-		c, err := Open(disk, "/srv/wal/", Options{})
+		c, err := Open(disk, "/srv/wal/", Options{Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatalf("Open after Seed: %v", err)
 		}

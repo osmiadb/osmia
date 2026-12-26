@@ -26,7 +26,7 @@ type Cluster struct {
 	// order is the counter that the Logs of the Cluster share.
 	order atomic.Uint64
 
-	// Lock ordering: mu -> Log.mu.
+	// Lock ordering: mu -> Log.mu -> gate.Gate.mu.
 	mu     sync.Mutex
 	closed bool
 	gate   *gate.Gate
@@ -67,7 +67,7 @@ func (c *Cluster) Shard(id ids.ShardID) (*Log, error) {
 	if _, ok := c.shards[id]; ok {
 		return nil, fmt.Errorf("open the journal of shard %q: the cluster opened it already, and opens each shard once", id)
 	}
-	l := newLog(&c.order, c.gate, false)
+	l := newLog(&c.order, c.gate)
 	if floor, ok := c.floors[id]; ok {
 		l.cloneFloor = floor
 	}

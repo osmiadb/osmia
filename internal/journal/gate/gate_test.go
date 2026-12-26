@@ -326,3 +326,52 @@ func TestGateChannelLifecycleAndSingleEntryOverLimit(t *testing.T) {
 		t.Fatalf("Take after Close mutated counts: wal=%d unapplied=%d", g.WALBytes(), g.UnappliedBytes())
 	}
 }
+
+func TestGateInvariantPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func()
+	}{
+		{
+			name: "non_positive_wal_limit",
+			run:  func() { gate.New(gate.Config{WALLimit: opt.Some[int64](0)}) },
+		},
+		{
+			name: "non_positive_mem_limit",
+			run:  func() { gate.New(gate.Config{MemLimit: opt.Some[int64](-1)}) },
+		},
+		{
+			name: "negative_seed",
+			run:  func() { gate.New(gate.Config{}).Seed(-1) },
+		},
+		{
+			name: "negative_take",
+			run:  func() { gate.New(gate.Config{}).Take(-1) },
+		},
+		{
+			name: "negative_applied",
+			run:  func() { gate.New(gate.Config{}).Applied(-1) },
+		},
+		{
+			name: "applied_exceeds_unapplied",
+			run:  func() { gate.New(gate.Config{}).Applied(1) },
+		},
+		{
+			name: "negative_free",
+			run:  func() { gate.New(gate.Config{}).Free(-1) },
+		},
+		{
+			name: "free_exceeds_wal",
+			run:  func() { gate.New(gate.Config{}).Free(1) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s did not panic", tc.name)
+				}
+			}()
+			tc.run()
+		})
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node"
@@ -113,7 +114,7 @@ func runLife(path string) error {
 	if spec.Load && spec.Kill != nil {
 		kill = startKill(*spec.Kill, t, rec)
 	}
-	cl, err := commitlog.Open(disk, spec.Data, commitlog.Options{})
+	cl, err := commitlog.Open(disk, spec.Data, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		if halt.Fatal(err) {
 			return h.Stop(ctx, err)

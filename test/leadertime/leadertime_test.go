@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -140,7 +141,7 @@ type node struct {
 func startNode(t *testing.T, disk vfs.FS, base clock.Clock, gen int) *node {
 	t.Helper()
 	ex := backgroundtest.New(t, clock.Real{})
-	cl, err := commitlog.Open(disk, walDir, commitlog.Options{Executor: ex})
+	cl, err := commitlog.Open(disk, walDir, commitlog.Options{Executor: ex, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}

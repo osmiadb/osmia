@@ -30,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
@@ -422,7 +423,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	}
 
 	// Verify checkpointed LSNs on CommitLog and recovery across reopen.
-	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{SegmentSize: 4 << 10})
+	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{SegmentSize: 4 << 10, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open CommitLog after close: %v", err)
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -490,7 +491,7 @@ func readAllCommits(ctx context.Context, disk vfs.FS, removedFiles []namedFile) 
 			return nil, nil, nil, err
 		}
 	}
-	cl, err := commitlog.Open(copied, into, commitlog.Options{})
+	cl, err := commitlog.Open(copied, into, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open the CommitLog of the crash scenario from its first entry: %w", err)
 	}
@@ -785,7 +786,7 @@ func (sc *serverScenario) evalUniqueDiskCrash(
 			return
 		}
 	}
-	cl, err := commitlog.Open(disk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
+	cl, err := commitlog.Open(disk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		stopped("the CommitLog did not open after the crash: %v", err)
 		return

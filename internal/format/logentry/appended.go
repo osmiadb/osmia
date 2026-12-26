@@ -13,8 +13,9 @@ type Accepted struct {
 func (Accepted) isAppended() {}
 
 // Full reports that the Journal did not accept the entry because a gate limit
-// is reached. Opened closes when room may be available, or when the Journal
-// closes or fails.
+// is reached. Opened closes when room may be available, or when the shared
+// log (CommitLog or Cluster) closes or fails. Closing one shard Log does not
+// close Opened.
 type Full struct {
 	Opened <-chan struct{}
 }

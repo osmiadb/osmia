@@ -6,9 +6,22 @@
 // timestamps for segment age tracking, and close/failure state.
 //
 // Invariants:
-//   - State.mu is the innermost lock of a CommitLog. No method in this package
-//     acquires any external lock, invokes a caller callback, or blocks on a
-//     channel while holding State.mu.
+//   - Lock ordering is State.mu -> gate.Gate.mu. gate.Gate.mu is a leaf mutex.
+//     Enqueue, BeginClose, Fail, and AdvanceCheckpoint may call Gate methods
+//     while holding State.mu. No method in this package acquires any other
+//     external lock, invokes a caller callback (Press runs outside State.mu in
+//     commitlog), or blocks on a channel while holding State.mu.
+//   - While failed == nil, unwrittenEntryBytes equals the sum of
+//     gate.EntryBytes across entries queued in pending.
+//   - Each segment's pendingEntryBytes tracks the committed gate.EntryBytes
+//     stored in that segment: New seeds segments from the first uncheckpointed
+//     segment onward from SegmentInit.EntryBytes, RecordCommitted adds each
+//     flushed frame's entryBytes to the tail segment, and every segment in the
+//     maximal checkpointed prefix has pendingEntryBytes == 0.
+//   - AdvanceCheckpoint zeroes newly covered checkpointed-prefix segments and
+//     calls Gate.Free with their sum, so while failed == nil, the CommitLog's
+//     contribution to Gate.WALBytes() equals unwrittenEntryBytes plus the sum
+//     of pendingEntryBytes across surviving segments.
 //   - Waiters that must block (CloseHandleAndWait) always release State.mu
 //     before receiving on a notification channel.
 //   - Segments in State.segments are ordered by ascending Seq. Only the writer

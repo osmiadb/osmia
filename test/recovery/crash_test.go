@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -401,7 +402,9 @@ func checkRecovery(ctx context.Context, ex *background.Executor, disk *vfs.Mem, 
 
 // openWALOn opens the CommitLog in the directory "wal" on disk.
 func openWALOn(disk vfs.FS) (*walHandle, error) {
-	cl, err := commitlog.Open(disk, "wal", walOptions)
+	opts := walOptions
+	opts.Gate = gate.New(gate.Config{})
+	cl, err := commitlog.Open(disk, "wal", opts)
 	if err != nil {
 		return nil, fmt.Errorf("open the CommitLog: %w", err)
 	}

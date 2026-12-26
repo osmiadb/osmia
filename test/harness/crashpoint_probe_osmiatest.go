@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -936,7 +937,7 @@ func probeAtomicWriteAndRecheckpoint(
 	}
 
 	// Reopen CommitLog and every shard's State Machine to verify AppliedLSN <= CommittedLSN.
-	cl, err := commitlog.Open(probeDisk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
+	cl, err := commitlog.Open(probeDisk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)}, nil)...), didAtomicWrite
 	}

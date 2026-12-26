@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -95,7 +96,7 @@ func segmentFilePath(dir string, seq uint64) string {
 
 func writeSegmentedWAL(t *testing.T, ctx context.Context, walDir string, count int) ([]commitlog.FrameEntry, []uint64) {
 	t.Helper()
-	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{SegmentSize: 1})
+	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{SegmentSize: 1, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open commitlog: %v", err)
 	}
@@ -391,7 +392,7 @@ func TestCopyLiveWALActiveTailExtendedAndArchivedBetweenPasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	disk := newKeepDisk(vfs.OS{}, walDir, linkInto(removed))
-	cl, err := commitlog.Open(disk, walDir, commitlog.Options{SegmentSize: 4 << 10})
+	cl, err := commitlog.Open(disk, walDir, commitlog.Options{SegmentSize: 4 << 10, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open commitlog: %v", err)
 	}
@@ -525,7 +526,7 @@ func TestReadIssuerIDsTracksLifecycleAndRequiresMeta(t *testing.T) {
 		if err := os.MkdirAll(removed, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{SegmentSize: 1})
+		cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{SegmentSize: 1, Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatalf("open commitlog: %v", err)
 		}
@@ -595,7 +596,7 @@ func TestReadIssuerIDsTracksLifecycleAndRequiresMeta(t *testing.T) {
 		if err := os.MkdirAll(removed, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{SegmentSize: 1})
+		cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{SegmentSize: 1, Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatalf("open commitlog: %v", err)
 		}

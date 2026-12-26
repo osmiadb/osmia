@@ -32,7 +32,7 @@ func (EnqueueFailed) enqueueResult() {}
 
 func (s *State) initGateLocked(g *gate.Gate, segments []SegmentInit) {
 	if g == nil {
-		g = gate.New(gate.Config{})
+		panic("logstate.New: gate must not be nil")
 	}
 	s.gate = g
 	first := s.firstUncheckpointedSegmentLocked()

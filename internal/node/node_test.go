@@ -69,7 +69,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 		t.Fatalf("close the storage: %v", err)
 	}
 
-	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open the CommitLog after close: %v", err)
 	}
@@ -730,5 +730,58 @@ func TestOpenShardLogsCleanupNoNilWrap(t *testing.T) {
 	}
 	if _, aerr := openedMeta.Append(t.Context(), []byte("x")); !errors.Is(aerr, journal.ErrClosed) {
 		t.Fatalf("Append to cleaned-up meta log = %v, want ErrClosed", aerr)
+	}
+}
+
+func TestNodeAppendIncrementsWALGate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inMemory bool
+	}{
+		{name: "disk", inMemory: false},
+		{name: "in_memory", inMemory: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := testHalter()
+			opts := Options{
+				FS:       vfs.OS{},
+				Dir:      filepath.Join(t.TempDir(), "data"),
+				Clock:    clock.Real{},
+				Stop:     h.Stop,
+				InMemory: tc.inMemory,
+			}
+			if tc.inMemory {
+				opts.FS = nil
+				opts.Dir = ""
+			}
+			n, err := Open(withExecutor(t, opts))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := n.Close(t.Context(), false); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			})
+			if n.walGate == nil {
+				t.Fatal("walGate is nil")
+			}
+			before := n.walGate.WALBytes()
+			data, err := logentry.EncodeEntry(logentry.Entry{
+				LeaderTime: time.Unix(1, 0),
+				Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("gate-k"), Value: []byte("gate-v")}},
+			})
+			if err != nil {
+				t.Fatalf("EncodeEntry: %v", err)
+			}
+			tk := journaltest.MustAppend(t, t.Context(), n.global.log, data)
+			want := before + gate.EntryBytes(data)
+			if got := n.walGate.WALBytes(); got != want {
+				t.Fatalf("walGate.WALBytes() after Append = %d, want %d (before=%d entry=%d)", got, want, before, gate.EntryBytes(data))
+			}
+			if err := n.global.log.WaitCommitted(t.Context(), tk); err != nil {
+				t.Fatalf("WaitCommitted: %v", err)
+			}
+		})
 	}
 }

@@ -55,7 +55,8 @@ type Log interface {
 	// assigned its Ticket; WaitCommitted waits for the commit. When it
 	// returns logentry.Full, the Journal did not receive the entry because a
 	// gate limit is reached; Opened closes when room may be available, or
-	// when the Journal closes or fails.
+	// when the shared log (CommitLog or Cluster) closes or fails. Closing
+	// one shard Log does not close Opened.
 	//
 	// The leader gives accepted entries LSNs in the order in which it
 	// receives them (1, 2, 3, ...). Append does not wait for the commit.

@@ -376,6 +376,11 @@ func TestFileStoreGivesNoAnswerThatItCannotSync(t *testing.T) {
 						}
 					}
 					dir := path.Join("/backup", path.Dir(key.String()))
+					if key == manifest && !present {
+						// Delete removed the empty base directory, so its
+						// parent owns the absence of the manifest.
+						dir = path.Dir(dir)
+					}
 					st = openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
 						if class == vfs.ClassSync && name == dir {
 							return syscall.EIO
@@ -885,4 +890,211 @@ func TestFileStoreCloseErrorAfterFailedSettleIsNeverAnAnswer(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
+	const basesDir = "/backup/shards/meta/bases"
+	m1, err := backupfmt.BaseManifestKey("meta", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := backupfmt.BaseManifestKey("meta", 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listBaseDirs := func(t *testing.T, fsys vfs.FS) []string {
+		t.Helper()
+		dirs, err := fsys.List(basesDir)
+		if err != nil {
+			t.Fatalf("List(%q): %v", basesDir, err)
+		}
+		return dirs
+	}
+
+	t.Run("removes_empty_dir_and_keeps_non_empty_dir", func(t *testing.T) {
+		rec := newBackupDisk(t)
+		st := openFileStore(t, rec)
+		if err := st.Put(t.Context(), m1, []byte("m1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Delete(t.Context(), m1); err != nil {
+			t.Fatal(err)
+		}
+		if got := listBaseDirs(t, rec); len(got) != 0 {
+			t.Fatalf("bases/ subdirs after Delete(m1) = %q, want empty", got)
+		}
+
+		// A base directory holding an extra file must stay intact when the
+		// manifest is deleted.
+		if err := st.Put(t.Context(), m2, []byte("m2")); err != nil {
+			t.Fatal(err)
+		}
+		m2Dir := path.Join("/backup", path.Dir(m2.String()))
+		extraPath := path.Join(m2Dir, "keep")
+		f, err := rec.Create(extraPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Delete(t.Context(), m2); err != nil {
+			t.Fatal(err)
+		}
+		wantDir := path.Base(m2Dir)
+		if got := listBaseDirs(t, rec); !slices.Equal(got, []string{wantDir}) {
+			t.Fatalf("bases/ subdirs with sibling file = %q, want [%q]", got, wantDir)
+		}
+		if _, err := rec.Stat(extraPath); err != nil {
+			t.Fatalf("sibling file %q disappeared: %v", extraPath, err)
+		}
+	})
+
+	t.Run("list_consistent_after_crash_at_every_op", func(t *testing.T) {
+		rec := newBackupDisk(t)
+		st := openFileStore(t, rec)
+		if err := st.Put(t.Context(), m1, []byte("m1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Put(t.Context(), m2, []byte("m2")); err != nil {
+			t.Fatal(err)
+		}
+		afterPuts := len(rec.Ops())
+		if err := st.Delete(t.Context(), m1); err != nil {
+			t.Fatal(err)
+		}
+		ops := rec.Ops()
+		m1Dir := path.Join("/backup", path.Dir(m1.String()))
+		m1Path := path.Join("/backup", m1.String())
+		m1UnlinkSyncedAt := -1
+		for i := afterPuts; i < len(ops); i++ {
+			if ops[i].Kind == vfs.OpSyncDir && ops[i].Path == m1Dir {
+				m1UnlinkSyncedAt = i
+				break
+			}
+		}
+		if m1UnlinkSyncedAt < 0 {
+			t.Fatalf("did not find sync of %q during Delete(m1)", m1Dir)
+		}
+		for b := range len(ops) + 1 {
+			disk, err := rec.Crash(b, vfs.LoseUnsynced)
+			if err != nil {
+				t.Fatalf("Crash(%d): %v", b, err)
+			}
+			r, err := objstore.OpenReader(t.Context(), "file:///backup", objstore.Options{FS: disk})
+			if err != nil {
+				t.Fatalf("OpenReader at %d: %v", b, err)
+			}
+			page, err := r.ListPage(t.Context(), "", opt.None[objstore.PageCursor](), 0)
+			_ = r.Close()
+			if err != nil {
+				t.Fatalf("ListPage at boundary %d: %v", b, err)
+			}
+			if page.NextCursor.IsSome() {
+				t.Fatalf("boundary %d: unexpected pagination cursor %v", b, page.NextCursor)
+			}
+			objs := page.Objects
+			_, statErr := disk.Stat(m1Path)
+			diskHasM1 := statErr == nil
+			listedM1 := slices.ContainsFunc(objs, func(obj objstore.ObjectInfo) bool { return obj.Key == m1 })
+			if listedM1 != diskHasM1 {
+				t.Fatalf("boundary %d: listedM1=%t diskHasM1=%t (objs=%v)", b, listedM1, diskHasM1, objs)
+			}
+			if b > m1UnlinkSyncedAt && listedM1 {
+				t.Fatalf("boundary %d: m1 reappeared after unlink sync at %d", b, m1UnlinkSyncedAt)
+			}
+			if b > afterPuts {
+				listedM2 := slices.ContainsFunc(objs, func(obj objstore.ObjectInfo) bool { return obj.Key == m2 })
+				if !listedM2 {
+					t.Fatalf("boundary %d: durable m2 missing from List: %v", b, objs)
+				}
+			}
+		}
+		disk, err := rec.Crash(len(ops), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDir := path.Base(path.Dir(m2.String()))
+		if got := listBaseDirs(t, disk); !slices.Equal(got, []string{wantDir}) {
+			t.Fatalf("bases/ subdirs after final crash = %q, want [%q]", got, wantDir)
+		}
+	})
+
+	t.Run("bases_sync_error_fails_delete_and_recovers_on_retry", func(t *testing.T) {
+		for _, mode := range []string{"retry_delete_same_store", "retry_delete_after_crash", "retry_put_after_fault"} {
+			t.Run(mode, func(t *testing.T) {
+				rec := newBackupDisk(t)
+				failBasesSync := false
+				hit := false
+				st := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
+					if failBasesSync && class == vfs.ClassSync && name == basesDir {
+						hit = true
+						return syscall.EIO
+					}
+					return nil
+				}))
+				if err := st.Put(t.Context(), m1, []byte("m1")); err != nil {
+					t.Fatal(err)
+				}
+				// A running store has settled bases/ before a Delete.
+				if _, err := st.List(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+				failBasesSync = true
+				for _, attempt := range []string{"Delete", "second Delete"} {
+					hit = false
+					err := st.Delete(t.Context(), m1)
+					if !hit {
+						t.Fatalf("%s: sync fault on %q did not fire, err = %v", attempt, basesDir, err)
+					}
+					if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
+						errors.Is(err, objstore.ErrNotFound) ||
+						errors.Is(err, objstore.ErrAlreadyExists) {
+						t.Fatalf("%s with bases sync failure = %v, want *StoreError for I/O failure", attempt, err)
+					}
+				}
+				failBasesSync = false
+				switch mode {
+				case "retry_delete_same_store":
+					if err := st.Delete(t.Context(), m1); err != nil {
+						t.Fatalf("retry Delete: %v", err)
+					}
+					if got := listBaseDirs(t, rec); len(got) != 0 {
+						t.Fatalf("bases/ subdirs after retry Delete = %q, want empty", got)
+					}
+					disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := listBaseDirs(t, disk); len(got) != 0 {
+						t.Fatalf("bases/ subdirs after crash = %q, want empty", got)
+					}
+				case "retry_delete_after_crash":
+					disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The unlink of manifest.pb was already durable, while the
+					// directory removal was lost.
+					if _, exists := get(t, openFileStore(t, disk), m1); exists {
+						t.Fatalf("manifest m1 reappeared after crash")
+					}
+					reopened := openFileStore(t, disk)
+					if err := reopened.Delete(t.Context(), m1); err != nil {
+						t.Fatalf("Delete after crash: %v", err)
+					}
+					if got := listBaseDirs(t, disk); len(got) != 0 {
+						t.Fatalf("bases/ subdirs after post-crash Delete = %q, want empty", got)
+					}
+				case "retry_put_after_fault":
+					if err := st.Put(t.Context(), m1, []byte("recreated")); err != nil {
+						t.Fatalf("retry Put: %v", err)
+					}
+					if data, exists := afterPowerLoss(t, rec, m1); !exists || data != "recreated" {
+						t.Fatalf("after power loss: exists=%t data=%q, want true, %q", exists, data, "recreated")
+					}
+				}
+			})
+		}
+	})
 }

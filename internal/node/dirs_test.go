@@ -393,3 +393,74 @@ func TestUnreferencedShardDirReturnsCorrupted(t *testing.T) {
 		})
 	}
 }
+
+type syncRecordFS struct {
+	vfs.FS
+	synced []string
+}
+
+func (f *syncRecordFS) OpenDir(name string) (vfs.Dir, error) {
+	d, err := f.FS.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return &syncRecordDir{Dir: d, name: name, synced: &f.synced}, nil
+}
+
+type syncRecordDir struct {
+	vfs.Dir
+	name   string
+	synced *[]string
+}
+
+func (d *syncRecordDir) Sync() error {
+	*d.synced = append(*d.synced, d.name)
+	return d.Dir.Sync()
+}
+
+func TestMakeDataDirSyncsRealParentForRelativeSpellings(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	b := filepath.Join(a, "b")
+	c := filepath.Join(b, "c")
+	if err := os.MkdirAll(c, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(c)
+
+	cases := []struct {
+		name       string
+		dir        string
+		wantParent string
+	}{
+		{name: "dot", dir: ".", wantParent: b},
+		{name: "dotdot", dir: "..", wantParent: a},
+		{name: "dotdot_dotdot", dir: filepath.Join("..", ".."), wantParent: root},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &syncRecordFS{FS: vfs.OS{}}
+			if err := makeDataDir(rec, tc.dir); err != nil {
+				t.Fatalf("makeDataDir(%q): %v", tc.dir, err)
+			}
+			wantInfo, err := os.Stat(tc.wantParent)
+			if err != nil {
+				t.Fatalf("stat want parent %q: %v", tc.wantParent, err)
+			}
+			var matched bool
+			for _, synced := range rec.synced {
+				gotInfo, err := os.Stat(synced)
+				if err != nil {
+					t.Fatalf("stat synced dir %q: %v", synced, err)
+				}
+				if os.SameFile(wantInfo, gotInfo) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("makeDataDir(%q) synced %q, want real parent %q", tc.dir, rec.synced, tc.wantParent)
+			}
+		})
+	}
+}

@@ -23,6 +23,12 @@ import (
 // A sync that succeeds after a failed one counts as durable. The store takes
 // itself for the only writer of the destination, and does not make the name of
 // the root directory durable.
+//
+// publish and link ensure parent directories while holding mu so a concurrent
+// remove cannot delete an empty directory between directory creation and name
+// publication. remove deletes an emptied direct child of a tracked
+// syncChildren directory only after the file removal inside it is durable,
+// while holding mu.
 type durableNames struct {
 	root vfs.Root
 
@@ -41,34 +47,69 @@ func newDurableNames(root vfs.Root) *durableNames {
 	return &durableNames{root: root, settled: make(map[string]struct{})}
 }
 
-// publish gives the synced file at oldname the name newname and syncs the
-// directory of newname.
+// publish ensures the parent directories of newname exist and are durable,
+// gives the synced file at oldname the name newname, and syncs the directory
+// of newname, all while holding mu.
 func (n *durableNames) publish(oldname, newname string) error {
 	dir := path.Dir(newname)
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := n.ensureDirLocked(dir); err != nil {
+		return err
+	}
 	return n.changeLocked(dir, func() error { return n.root.Rename(oldname, newname) })
 }
 
-// link gives the synced file at oldname the new name newname and syncs the
-// directory of newname. If newname already exists, it settles that directory
-// while holding mu; a settle error is mapped via mapSyncErr rather than
-// ErrAlreadyExists.
+// link ensures the parent directories of newname exist and are durable, gives
+// the synced file at oldname the new name newname, and syncs the directory of
+// newname, all while holding mu. If newname already exists, it settles that
+// directory while holding mu; a settle error is mapped via mapSyncErr rather
+// than ErrAlreadyExists.
 func (n *durableNames) link(oldname, newname string) error {
 	dir := path.Dir(newname)
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := n.ensureDirLocked(dir); err != nil {
+		return err
+	}
 	return n.changeOrSettleLocked(dir, fs.ErrExist, func() error { return n.root.Link(oldname, newname) })
 }
 
 // remove deletes name and syncs its directory. If name does not exist, it
 // settles that directory while holding mu and returns nil; a settle error is
 // mapped via mapSyncErr rather than ErrNotFound.
+//
+// When the directory of name is a direct child of a tracked syncChildren
+// directory, remove deletes that directory if it is empty and syncs its
+// parent, all while holding mu and only after the unlink inside it is durable.
 func (n *durableNames) remove(name string) error {
 	dir := path.Dir(name)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	err := n.changeOrSettleLocked(dir, fs.ErrNotExist, func() error { return n.root.Remove(name) })
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if entry, ok := lookupTrackedDir(dir); ok && entry.syncChildren && path.Dir(dir) == entry.dir {
+		return n.removeEmptyDirLocked(dir, entry.dir)
+	}
+	return nil
+}
+
+// removeEmptyDirLocked removes dir when it exists and is empty, and syncs
+// parent. Callers must hold mu and ensure any removal inside dir is durable.
+func (n *durableNames) removeEmptyDirLocked(dir, parent string) error {
+	entries, err := n.root.List(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return mapFileErr(err)
+	}
+	if len(entries) > 0 {
+		return nil
+	}
+	err = n.changeOrSettleLocked(parent, fs.ErrNotExist, func() error { return n.root.Remove(dir) })
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -187,6 +228,14 @@ func (n *durableNames) ensureDir(dir string) error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	return n.ensureDirLocked(cleaned)
+}
+
+func (n *durableNames) ensureDirLocked(dir string) error {
+	cleaned := path.Clean(dir)
+	if cleaned == "." {
+		return nil
+	}
 	cur := "."
 	for seg := range strings.SplitSeq(cleaned, "/") {
 		next := path.Join(cur, seg)

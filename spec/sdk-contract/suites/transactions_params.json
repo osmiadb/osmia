@@ -42,13 +42,6 @@
                     }
                   },
                   {
-                    "expect_client": {
-                      "transaction": {
-                        "commit": {}
-                      }
-                    }
-                  },
-                  {
                     "send_server": {
                       "transaction": {
                         "step": {
@@ -74,6 +67,13 @@
                             ]
                           }
                         }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
                       }
                     }
                   },
@@ -1212,6 +1212,14 @@
               "check_rows": true
             }
           }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
         ]
       },
       "error_claims": [
@@ -1524,6 +1532,14 @@
               "check_rows": true
             }
           }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
         ]
       },
       "error_claims": [
@@ -1781,6 +1797,14 @@
                 }
               ],
               "check_rows": true
+            }
+          }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
             }
           }
         ]
@@ -4673,6 +4697,14 @@
             }
           ]
         },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
         "outcome": {
           "expected_result_count": 1,
           "check_result_count": true,
@@ -4866,6 +4898,14 @@
                 }
               ],
               "check_rows": true
+            }
+          }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
             }
           }
         ]

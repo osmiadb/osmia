@@ -189,6 +189,14 @@
             }
           ]
         },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
         "outcome": {
           "expect_non_empty_job_id": true,
           "expected_replayed": true,

@@ -306,6 +306,7 @@ jobs:
           bin=$(mktemp -d)
           CGO_ENABLED=1 go build -trimpath -race -o "$bin/osmia" ./cmd/osmia
           CGO_ENABLED=1 go build -trimpath -race -tags osmiatest -o "$bin/osmia-test" ./cmd/osmia
+          CGO_ENABLED=1 go build -trimpath -race -o "$bin/osmia-sdk-testserver" ./cmd/osmia-sdk-testserver
           rm -r "$bin"
       - name: Get the recorded crash scenario
         if: ${{ matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result == 'success' }}

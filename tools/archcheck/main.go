@@ -62,8 +62,9 @@
 // its component lists, such as a white-box test that runs the component with
 // other components.
 //
-// Outside internal/, archcheck checks cmd/, test/conformance, test/querygen,
-// test/rangegen, test/boundary, test/harness/history, test/harness/sqlmodel,
+// Outside internal/, archcheck checks cmd/, cmd/osmia-sdk-testserver,
+// test/conformance, test/sdkcontract, test/querygen, test/rangegen,
+// test/boundary, test/harness/history, test/harness/sqlmodel,
 // test/harness/workload, and test/harness/check via rules_harness.go.
 //
 // directives.go scans Go comments under cmd/, internal/, tools/, and test/
@@ -616,12 +617,18 @@ func check(r Rules, pkgs []Package) []string {
 		prod := Package{ImportPath: p.ImportPath, Imports: p.Imports}
 		tests := Package{ImportPath: p.ImportPath, TestImports: p.TestImports, XTestImports: p.XTestImports}
 		switch {
+		case isUnder(p.ImportPath, "cmd/osmia-sdk-testserver"):
+			findings = append(findings, checkSuiteImports(prod, testserverAllowedInternal, testserverPolicy)...)
+			findings = append(findings, checkSuiteImports(tests, testserverTestAllowedInternal, testserverTestPolicy)...)
 		case isUnder(p.ImportPath, "cmd"):
 			findings = append(findings, checkSuiteImports(prod, cmdAllowedInternal, cmdPolicy)...)
 			findings = append(findings, checkSuiteImports(tests, cmdTestAllowedInternal, cmdTestPolicy)...)
 		case isUnder(p.ImportPath, "test/conformance"):
 			findings = append(findings, checkSuiteImports(p, conformanceAllowedInternal, conformancePolicy)...)
 			findings = append(findings, checkModuleImports(p, conformanceAllowedModule, conformanceModulePolicy)...)
+		case isUnder(p.ImportPath, "test/sdkcontract"):
+			findings = append(findings, checkSuiteImports(p, sdkcontractAllowedInternal, sdkcontractPolicy)...)
+			findings = append(findings, checkModuleImports(p, sdkcontractAllowedModule, sdkcontractModulePolicy)...)
 		case isUnder(p.ImportPath, "test/querygen"):
 			findings = append(findings, checkSuiteImports(prod, generatorAllowedInternal, generatorPolicy)...)
 			findings = append(findings, checkModuleImports(prod, generatorAllowedModule, generatorModulePolicy)...)

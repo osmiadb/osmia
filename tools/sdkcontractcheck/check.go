@@ -19,11 +19,16 @@
 //     server_stream_call, open_bidi, recv_bidi). In surrogate scenarios,
 //     headers.matches_slot must reference a slot whose capture occurs at a
 //     strictly earlier client_transcript position than the matched
-//     interaction starts, and whose surrogate interaction declares
-//     x-osmia-catalog-version in response_headers. An interaction that
+//     interaction starts, whose surrogate interaction declares
+//     x-osmia-catalog-version in response_headers, and with no intervening
+//     matched interaction emitting a different x-osmia-catalog-version value
+//     before the slot is first bound by matches_slot. An interaction that
 //     client_transcript does not match is accepted only when match_mode is
 //     STRICT_ORDER, the interaction is optional, and the capturing
-//     interaction precedes it in script order.
+//     interaction precedes it in script order (with no intervening matched
+//     interaction emitting a different value before first bind).
+//   - client_transcript assert_quiescent is allowed only in surrogate
+//     scenarios because it inspects recorded surrogate exchanges.
 //   - Every protobuf enum value in manifest and suite messages is defined,
 //     and presence-bearing boolean oneof flags must be true when set.
 //   - Every RpcProcedure matches its exchange, request payload, response
@@ -159,27 +164,31 @@ type serverBackend interface {
 	isServerBackend()
 	allowsTestService() bool
 	allowsClockControl() bool
+	allowsAssertQuiescent() bool
 }
 
 type noBackend struct{}
 
-func (noBackend) isServerBackend()         {}
-func (noBackend) allowsTestService() bool  { return false }
-func (noBackend) allowsClockControl() bool { return false }
+func (noBackend) isServerBackend()            {}
+func (noBackend) allowsTestService() bool     { return false }
+func (noBackend) allowsClockControl() bool    { return false }
+func (noBackend) allowsAssertQuiescent() bool { return false }
 
 type surrogateBackend struct{}
 
-func (surrogateBackend) isServerBackend()         {}
-func (surrogateBackend) allowsTestService() bool  { return false }
-func (surrogateBackend) allowsClockControl() bool { return false }
+func (surrogateBackend) isServerBackend()            {}
+func (surrogateBackend) allowsTestService() bool     { return false }
+func (surrogateBackend) allowsClockControl() bool    { return false }
+func (surrogateBackend) allowsAssertQuiescent() bool { return true }
 
 type realServerBackend struct {
 	isolated bool
 }
 
-func (realServerBackend) isServerBackend()           {}
-func (realServerBackend) allowsTestService() bool    { return true }
-func (b realServerBackend) allowsClockControl() bool { return b.isolated }
+func (realServerBackend) isServerBackend()            {}
+func (realServerBackend) allowsTestService() bool     { return true }
+func (b realServerBackend) allowsClockControl() bool  { return b.isolated }
+func (realServerBackend) allowsAssertQuiescent() bool { return false }
 
 type procKind uint8
 

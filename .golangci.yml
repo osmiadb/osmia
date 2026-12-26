@@ -178,6 +178,12 @@ linters:
         linters:
           - forbidigo
         text: build an error of the server with dberr\.New
+      # The standalone SDK surrogate server emits scripted gRPC errors
+      # including arbitrary codes, unknown reasons, and status-only errors.
+      - path: ^cmd/osmia-sdk-testserver/
+        linters:
+          - forbidigo
+        text: build an error of the server with dberr\.New
       # The package of logs writes the line of a generated event.
       - path: ^internal/logging/
         linters:

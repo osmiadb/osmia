@@ -308,6 +308,17 @@ type catalogCapture struct {
 	interaction opt.Val[interactionIdx]
 }
 
+type matchedInteraction struct {
+	pos eventPos
+	idx interactionIdx
+}
+
+type validSlotMatch struct {
+	where  string
+	slot   slotName
+	capIdx interactionIdx
+}
+
 func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateScript, events []*contractv1.TranscriptEvent) {
 	interactions := script.GetInteractions()
 	consumed := make([]bool, len(interactions))
@@ -341,9 +352,15 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 		return opt.None[interactionIdx]()
 	}
 
+	catalogValues := make([]opt.Val[string], len(interactions))
+	for i, it := range interactions {
+		catalogValues[i] = catalogVersionHeaderValue(it)
+	}
+
 	captures := map[slotName]catalogCapture{}
 	interactionStartPos := map[interactionIdx]eventPos{}
 	streamInteraction := map[streamID]opt.Val[interactionIdx]{}
+	var matchedOrder []matchedInteraction
 
 	for i, ev := range events {
 		pos := eventPos(i)
@@ -354,16 +371,19 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 			curIdx = matchNext(act.UnaryCall.GetProcedure())
 			if matched, ok := curIdx.Get(); ok {
 				interactionStartPos[matched] = pos
+				matchedOrder = append(matchedOrder, matchedInteraction{pos: pos, idx: matched})
 			}
 		case *contractv1.TranscriptEvent_ServerStreamCall:
 			curIdx = matchNext(act.ServerStreamCall.GetProcedure())
 			if matched, ok := curIdx.Get(); ok {
 				interactionStartPos[matched] = pos
+				matchedOrder = append(matchedOrder, matchedInteraction{pos: pos, idx: matched})
 			}
 		case *contractv1.TranscriptEvent_OpenBidi:
 			curIdx = matchNext(act.OpenBidi.GetProcedure())
 			if matched, ok := curIdx.Get(); ok {
 				interactionStartPos[matched] = pos
+				matchedOrder = append(matchedOrder, matchedInteraction{pos: pos, idx: matched})
 			}
 			if id := streamID(act.OpenBidi.GetStreamId()); id != "" {
 				streamInteraction[id] = curIdx
@@ -393,6 +413,12 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 		}
 	}
 
+	validMatched := map[interactionIdx]validSlotMatch{}
+	var unplayedOptional []struct {
+		idx   interactionIdx
+		match validSlotMatch
+	}
+
 	for i, it := range interactions {
 		idx := interactionIdx(i)
 		ms, ok := it.GetHeaders().GetMinCatalogVersion().(*contractv1.HeaderExpectation_MatchesSlot)
@@ -414,24 +440,78 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 			continue
 		}
 		capIdx, hasCapIdx := capEntry.interaction.Get()
-		if !hasCapIdx || !interactionHasCatalogVersionHeader(interactions[capIdx]) {
+		var hasCatalogVal bool
+		if hasCapIdx {
+			_, hasCatalogVal = catalogValues[capIdx].Get()
+		}
+		if !hasCapIdx || !hasCatalogVal {
 			c.addf("%s.headers.matches_slot %q references a capture whose surrogate interaction does not emit %s response header", where, name, catalogVersionHeader)
 			continue
 		}
 		if startPos, matched := interactionStartPos[idx]; matched {
 			if capEntry.pos >= startPos {
 				c.addf("%s.headers.matches_slot %q must be captured at a client_transcript step strictly before this interaction starts", where, name)
+				continue
 			}
+			validMatched[idx] = validSlotMatch{where: where, slot: name, capIdx: capIdx}
 			continue
 		}
 		if script.GetMatchMode() == contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER && it.GetOptional() && capIdx < idx {
+			unplayedOptional = append(unplayedOptional, struct {
+				idx   interactionIdx
+				match validSlotMatch
+			}{
+				idx:   idx,
+				match: validSlotMatch{where: where, slot: name, capIdx: capIdx},
+			})
 			continue
 		}
 		c.addf("%s.headers.matches_slot %q cannot verify prior capture because interaction is not matched by client_transcript", where, name)
 	}
+
+	var latest opt.Val[string]
+	firstBind := map[slotName]interactionIdx{}
+	for _, m := range matchedOrder {
+		if vm, ok := validMatched[m.idx]; ok {
+			if _, bound := firstBind[vm.slot]; !bound {
+				wantVal, _ := catalogValues[vm.capIdx].Get()
+				if curLatest, hasLatest := latest.Get(); hasLatest {
+					if curLatest != wantVal {
+						c.addf("%s.headers.matches_slot %q expects %s %q from interaction %q, but latest emitted value before first bind is %q",
+							vm.where, vm.slot, catalogVersionHeader, wantVal, interactions[vm.capIdx].GetInteractionId(), curLatest)
+					} else {
+						firstBind[vm.slot] = m.idx
+					}
+				}
+			}
+		}
+		if emitted, ok := catalogValues[m.idx].Get(); ok {
+			latest = opt.Some(emitted)
+		}
+	}
+
+	for _, uo := range unplayedOptional {
+		if bindIdx, ok := firstBind[uo.match.slot]; ok && bindIdx < uo.idx {
+			continue
+		}
+		wantVal, _ := catalogValues[uo.match.capIdx].Get()
+		var latestBefore opt.Val[string]
+		for _, m := range matchedOrder {
+			if m.idx >= uo.idx {
+				break
+			}
+			if emitted, ok := catalogValues[m.idx].Get(); ok {
+				latestBefore = opt.Some(emitted)
+			}
+		}
+		if curLatest, hasLatest := latestBefore.Get(); hasLatest && curLatest != wantVal {
+			c.addf("%s.headers.matches_slot %q expects %s %q from interaction %q, but latest emitted value before first bind is %q",
+				uo.match.where, uo.match.slot, catalogVersionHeader, wantVal, interactions[uo.match.capIdx].GetInteractionId(), curLatest)
+		}
+	}
 }
 
-func interactionHasCatalogVersionHeader(it *contractv1.SurrogateInteraction) bool {
+func catalogVersionHeaderValue(it *contractv1.SurrogateInteraction) opt.Val[string] {
 	var hdrs map[string]string
 	switch ex := it.GetExchange().(type) {
 	case *contractv1.SurrogateInteraction_Unary:
@@ -441,14 +521,15 @@ func interactionHasCatalogVersionHeader(it *contractv1.SurrogateInteraction) boo
 	case *contractv1.SurrogateInteraction_BidiStream:
 		hdrs = ex.BidiStream.GetResponseHeaders()
 	case nil:
-		return false
+		return opt.None[string]()
 	}
-	for k, v := range hdrs {
-		if strings.EqualFold(k, catalogVersionHeader) && strings.TrimSpace(v) != "" {
-			return true
+	res := opt.None[string]()
+	for _, k := range slices.Sorted(maps.Keys(hdrs)) {
+		if strings.EqualFold(k, catalogVersionHeader) && strings.TrimSpace(hdrs[k]) != "" {
+			res = opt.Some(hdrs[k])
 		}
 	}
-	return false
+	return res
 }
 
 func (c *scenarioChecker) checkSurrogateKeyExpectation(where string, ke *contractv1.KeyExpectation) {
@@ -602,6 +683,9 @@ func (c *scenarioChecker) checkTranscriptEvent(idx int, ev *contractv1.Transcrip
 	case *contractv1.TranscriptEvent_TestServiceCall:
 		c.checkTranscriptTestServiceCall(where+".test_service_call", act.TestServiceCall)
 	case *contractv1.TranscriptEvent_AssertQuiescent:
+		if !c.backend.allowsAssertQuiescent() {
+			c.addf("%s requires server_script.surrogate", where+".assert_quiescent")
+		}
 		c.checkForbiddenProcedures(where+".assert_quiescent", act.AssertQuiescent.GetForbiddenProcedures())
 	case nil:
 		c.addf("%s.action must be set", where)

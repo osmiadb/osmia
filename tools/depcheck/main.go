@@ -87,6 +87,16 @@ var targets = []Target{
 			"google.golang.org/protobuf",
 		},
 	},
+	{
+		Name:    "cmd/osmia-sdk-testserver",
+		Pattern: "./cmd/osmia-sdk-testserver",
+		Allowed: []string{
+			"connectrpc.com/connect/v2",
+			"google.golang.org/genproto",
+			"google.golang.org/genproto/googleapis/rpc",
+			"google.golang.org/protobuf",
+		},
+	},
 }
 
 // Module holds the module path reported by go list.

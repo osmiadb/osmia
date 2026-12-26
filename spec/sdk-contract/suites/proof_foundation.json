@@ -737,15 +737,6 @@
           "close_bidi": {
             "stream_id": "c2"
           }
-        },
-        {
-          "step_id": "assert_no_extra_extend",
-          "client_id": "admin",
-          "assert_quiescent": {
-            "forbidden_procedures": [
-              "RPC_PROCEDURE_EXTEND"
-            ]
-          }
         }
       ],
       "sdk_expectations": {

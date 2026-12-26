@@ -703,7 +703,7 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 		},
 		{
 			name:  "undefined_forbidden_procedure",
-			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[{"step_id":"q","assert_quiescent":{"forbidden_procedures":[99]}}]}`),
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(infoInteraction) + `,"client_transcript":[{"step_id":"q","assert_quiescent":{"forbidden_procedures":[99]}}]}`),
 			want:  "undefined enum value 99 for osmia.sdkcontract.v1.RpcProcedure",
 		},
 
@@ -799,10 +799,57 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 		},
 		{
 			name: "catalog_slot_on_assert_quiescent_invalid",
-			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(infoInteraction) + `,"client_transcript":[
 				{"step_id":"q","capture_catalog_version_slot":"cv","assert_quiescent":{}}
 			]}`),
 			want: "capture_catalog_version_slot is only valid on unary_call, server_stream_call, open_bidi, or recv_bidi",
+		},
+		{
+			name: "matches_slot_overwritten_before_first_bind_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i2","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,` + ddlCall("s1", "older") + `,` + infoCall + `]}`),
+			want: `headers.matches_slot "newer" expects x-osmia-catalog-version "8" from interaction "i0", but latest emitted value before first bind is "7"`,
+		},
+		{
+			name: "matches_slot_bound_before_later_version_valid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`+
+					`,`+ddlInteraction("i2", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i3","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,` + infoCall + `,` + ddlCall("s2", "older") + `,{"step_id":"b","unary_call":{"procedure":"RPC_PROCEDURE_GET_SERVER_INFO","request":{"get_server_info":{}},"expect":{"ok_message":{"get_server_info":{}}}}}]}`),
+		},
+		{
+			name: "matches_slot_unplayed_optional_after_different_version_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i2","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,` + ddlCall("s1", "older") + `]}`),
+			want: `headers.matches_slot "newer" expects x-osmia-catalog-version "8" from interaction "i0", but latest emitted value before first bind is "7"`,
+		},
+		{
+			name: "matches_slot_unplayed_optional_before_later_bind_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i2","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`+
+					`,`+ddlInteraction("i3", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,{"interaction_id":"i4","procedure":"RPC_PROCEDURE_CONTROL","headers":{"matches_slot":"newer"},"unary":{"request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"outcome":{"ok_unary":{"control":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,` + ddlCall("s1", "") + `,` + ddlCall("s3", "") + `,{"step_id":"s4","unary_call":{"procedure":"RPC_PROCEDURE_CONTROL","request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"expect":{"ok_message":{"control":{}}}}}]}`),
+			want: `headers.matches_slot "newer" expects x-osmia-catalog-version "8" from interaction "i0", but latest emitted value before first bind is "7"`,
+		},
+		{
+			name: "matches_slot_unplayed_optional_after_prior_bind_valid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_CONTROL","headers":{"matches_slot":"newer"},"unary":{"request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"outcome":{"ok_unary":{"control":{}}}}}`+
+					`,`+ddlInteraction("i2", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i3","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,{"step_id":"s1","unary_call":{"procedure":"RPC_PROCEDURE_CONTROL","request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"expect":{"ok_message":{"control":{}}}}},` + ddlCall("s2", "") + `]}`),
 		},
 		{
 			name: "matches_slot_prior_interaction_strict_valid",
@@ -1096,10 +1143,17 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 		},
 		{
 			name: "forbidden_procedures_unspecified",
-			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(infoInteraction) + `,"client_transcript":[
 				{"step_id":"q","assert_quiescent":{"forbidden_procedures":["RPC_PROCEDURE_UNSPECIFIED"]}}
 			]}`),
 			want: "forbidden_procedures[0] must not be RPC_PROCEDURE_UNSPECIFIED",
+		},
+		{
+			name: "assert_quiescent_on_real_server_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"q","assert_quiescent":{"forbidden_procedures":["RPC_PROCEDURE_EXTEND"]}}
+			]}`),
+			want: "assert_quiescent requires server_script.surrogate",
 		},
 		{
 			name:  "error_claim_unspecified_condition",

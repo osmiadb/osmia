@@ -48,6 +48,9 @@ type Model struct {
 	// jobProgress tracks the latest committed Data Shard 0x27 job_progress by
 	// shard and raw key.
 	jobProgress map[shardProgressKey]appliedProgress
+	// jobRowCursors tracks the latest committed Data Shard 0x2b subkey 0x02
+	// row cursor by shard and raw key.
+	jobRowCursors map[shardProgressKey]jobfmt.JobRowCursor
 	// jobSince holds the LSN that registered each job, and rowSince the LSN
 	// that inserted each row of rows.
 	jobSince map[ids.JobID]logentry.LSN
@@ -185,6 +188,7 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		jobRecords:    map[ids.JobID]jobfmt.JobRecord{},
 		jobLeases:     map[catalog.ObjectID]map[string]bool{},
 		jobProgress:   map[shardProgressKey]appliedProgress{},
+		jobRowCursors: map[shardProgressKey]jobfmt.JobRowCursor{},
 		jobSince:      map[ids.JobID]logentry.LSN{},
 		rowSince:      map[catalog.ObjectID]map[string]logentry.LSN{},
 		versions:      map[string][]*TableVersion{},
@@ -1045,6 +1049,9 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 		return err
 	}
 	if err := m.applyJobProgressMutations(shard, lsn, ch.JobProgress); err != nil {
+		return err
+	}
+	if err := m.applyJobRowCursorMutations(shard, ch.JobData); err != nil {
 		return err
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {

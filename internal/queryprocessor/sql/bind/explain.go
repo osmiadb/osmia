@@ -48,22 +48,25 @@ func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 	return &Explain{Statement: s}, nil
 }
 
-// bindStartJob binds START JOB <statement>. START JOB ALTER TABLE ADD INDEX
-// binds to a *DDLJobPlan for execution. Other statements that bind fail with
-// UNIMPLEMENTED, and so does START JOB CROSS TENANT, which reads the tables
-// across the tenants as no statement of this server does. An UPDATE or a
-// DELETE of a job takes no ORDER BY, LIMIT, or RETURNING: the job applies the
-// statement to each row once, a chunk at a time, so it has no order of all
-// the rows to cut, and no result to return.
+// bindStartJob binds START JOB <statement>. START JOB ALTER TABLE binds to a
+// *DDLJobPlan, and single-partition and CROSS TENANT UPDATE/DELETE bind to
+// *Update or *Delete for execution. Other statements that bind (including
+// INSERT ... SELECT and tables with ON DELETE EMIT INTO hooks) fail with
+// UNIMPLEMENTED. An UPDATE or a DELETE of a job takes no ORDER BY, LIMIT, or
+// RETURNING: the job applies the statement to each row once, a chunk at a
+// time, so it has no order of all the rows to cut, and no result to return.
 func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if err := jobRows(s.Statement); err != nil {
 		return nil, err
 	}
 	if s.CrossTenant {
-		if err := b.recordStartJobCrossTenant(s.Statement); err != nil {
-			return nil, err
+		if !CheckCrossTenantDMLJobSyntaxStmt(s) {
+			if err := b.recordStartJobCrossTenant(s.Statement); err != nil {
+				return nil, err
+			}
+			return nil, notBuilt(dberr.Sprintf("this server does not build START JOB CROSS TENANT"))
 		}
-		return nil, notBuilt(dberr.Sprintf("this server does not build START JOB CROSS TENANT"))
+		b.s.ec.cross = true
 	}
 	b.s.ec.job = true
 	st, err := b.statement(s.Statement)
@@ -80,7 +83,7 @@ func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if plan, ok := st.(*DDLJobPlan); ok {
 		return plan, nil
 	}
-	if err := validateDMLJob(st, b.s.out); err != nil {
+	if err := validateDMLJob(st, s.CrossTenant, b.s.out); err != nil {
 		return nil, err
 	}
 	switch st.(type) {

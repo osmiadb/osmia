@@ -235,8 +235,12 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 		DeleteShardJobs: func(context.Context, ids.ShardID, []ids.JobID) (int, bool, error) {
 			return 0, false, nil
 		},
-		ListShardActiveDMLJobs: nil,
-		ExecuteDMLChunk:        nil,
+		ListShardActiveDMLJobs:      nil,
+		ExecuteDMLChunk:             nil,
+		ListActiveMetaDMLJobs:       nil,
+		ListShardCrossTenantDMLJobs: nil,
+		ExecuteCrossTenantDMLChunk:  nil,
+		FinalizeCrossTenantDMLJob:   nil,
 	}
 	t.Cleanup(func() {
 		if err := r.Close(); err != nil {

@@ -524,7 +524,7 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 
 	// 6. Unimplemented & CLI-local statements keep their own errors ahead of DISK_FULL,
 	// while supported single-partition DML StartJob is rejected with DISK_FULL.
-	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB CROSS TENANT DELETE FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
+	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB CROSS TENANT INSERT INTO t (id) SELECT id FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantDiskFullReason(t, "StartJob cross-tenant", err, reasons.Unimplemented)
 	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantDiskFullReason(t, "StartJob single-partition", err, reasons.DiskFull)

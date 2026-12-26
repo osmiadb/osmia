@@ -32,8 +32,11 @@ type CursorNotStarted struct{}
 
 func (CursorNotStarted) progressCursor() {}
 
-// CursorAfterRow marks progress immediately after PrimaryKey. TenantID is
-// absent on the Global Shard and present on a Tenant Shard; tenant_type_id is
+// CursorAfterRow marks progress immediately after PrimaryKey on the Global
+// Shard (TenantID absent), or marks a mid-tenant position on a Tenant Shard
+// (TenantID present, PrimaryKey empty while the PK cursor lives in 0x2b
+// subkey 0x02). A Tenant Shard CursorAfterRow with a non-empty PrimaryKey is
+// accepted for decoding older-form progress records. tenant_type_id is
 // encoded in the 0x27 key prefix.
 //
 //exhaustruct:enforce
@@ -91,7 +94,8 @@ func EncodeJobProgress(p JobProgress) ([]byte, error) {
 			NotStarted: &internalv1.CursorNotStarted{},
 		}
 	case CursorAfterRow:
-		if len(c.PrimaryKey) == 0 {
+		tenantID, hasTenant := c.TenantID.Get()
+		if !hasTenant && len(c.PrimaryKey) == 0 {
 			return nil, errors.New("encode job progress: primary key is empty")
 		}
 		if len(c.PrimaryKey) > MaxPrimaryKeyBytes {
@@ -100,7 +104,7 @@ func EncodeJobProgress(p JobProgress) ([]byte, error) {
 		afterRow := &internalv1.CursorAfterRow{
 			PrimaryKey: bytes.Clone(c.PrimaryKey),
 		}
-		if tenantID, ok := c.TenantID.Get(); ok {
+		if hasTenant {
 			if err := validateTenantID(tenantID); err != nil {
 				return nil, fmt.Errorf("encode job progress: %w", err)
 			}
@@ -164,7 +168,7 @@ func DecodeJobProgress(data []byte) (JobProgress, error) {
 			return JobProgress{}, errors.New("decode job progress: after_row cursor is nil")
 		}
 		pk := c.AfterRow.GetPrimaryKey()
-		if len(pk) == 0 {
+		if c.AfterRow.TenantId == nil && len(pk) == 0 {
 			return JobProgress{}, errors.New("decode job progress: primary key is empty")
 		}
 		if len(pk) > MaxPrimaryKeyBytes {

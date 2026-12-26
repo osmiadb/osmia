@@ -25,7 +25,10 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-func chunkCursorRange(tbl *catalog.Table, c JobBackfillChunkCommit, prior opt.Val[appliedProgress], add func(invariant, format string, args ...any)) (startKey, endKey []byte, hasRange bool) {
+func chunkCursorRange(m *Model, shard opt.Val[ids.ShardID], tbl *catalog.Table, c JobBackfillChunkCommit, prior opt.Val[appliedProgress], add func(invariant, format string, args ...any)) (startKey, endKey []byte, hasRange bool) {
+	if tbl.HasTenant() {
+		return tenantChunkCursorRange(m, shard, tbl, c, prior, add)
+	}
 	rowSpan := catalog.RowSpan(tbl.ID)
 	startKey = rowSpan.Start
 	if prev, ok := prior.Get(); ok {
@@ -71,6 +74,112 @@ func chunkCursorRange(tbl *catalog.Table, c JobBackfillChunkCommit, prior opt.Va
 			add("TX-2", "backfill chunk for job %s moved cursor backwards to %x < %x", c.Meta.JobID, lastKey, startKey)
 		}
 	case jobfmt.CursorNotStarted, jobfmt.CursorAfterTenant:
+		add("TX-2", "backfill chunk for job %s wrote unexpected cursor %T", c.Meta.JobID, c.Progress.Cursor)
+		return nil, nil, false
+	}
+	return startKey, endKey, true
+}
+
+func tenantChunkCursorRange(m *Model, shard opt.Val[ids.ShardID], tbl *catalog.Table, c JobBackfillChunkCommit, prior opt.Val[appliedProgress], add func(invariant, format string, args ...any)) (startKey, endKey []byte, hasRange bool) {
+	tt := tbl.TenantTypeID()
+	bSpan, err := tablekey.TableRowSpan(tbl.ID, keyspace.BucketsForType(tt, c.Bucket, c.Bucket+1))
+	if err != nil {
+		add("TX-2", "backfill chunk for job %s has invalid bucket %d: %v", c.Meta.JobID, c.Bucket, err)
+		return nil, nil, false
+	}
+	startKey = bSpan.Start
+	if prev, ok := prior.Get(); ok {
+		switch cur := prev.progress.Cursor.(type) {
+		case jobfmt.CursorBucketDone:
+			if cur.ThroughBucket >= c.Bucket {
+				startKey = bSpan.End
+			}
+		case jobfmt.CursorAfterTenant:
+			prevSpan, perr := tablekey.TableRowSpan(tbl.ID, keyspace.ForTenant(tt, cur.TenantID).Scope())
+			if perr != nil {
+				add("TX-2", "backfill chunk for job %s has invalid prior tenant cursor: %v", c.Meta.JobID, perr)
+				return nil, nil, false
+			}
+			startKey = prevSpan.End
+		case jobfmt.CursorAfterRow:
+			tid, hasTID := cur.TenantID.Get()
+			if !hasTID {
+				add("TX-2", "backfill chunk for job %s has prior tenant CursorAfterRow without tenant_id", c.Meta.JobID)
+				return nil, nil, false
+			}
+			kt := keyspace.ForTenant(tt, tid)
+			pk := cur.PrimaryKey
+			if len(pk) == 0 {
+				ck, kerr := keyspace.JobRowCursorKey(kt, c.Meta.JobID)
+				if kerr != nil {
+					add("TX-2", "backfill chunk for job %s cannot build prior 0x2b cursor key: %v", c.Meta.JobID, kerr)
+					return nil, nil, false
+				}
+				rc, found := m.jobRowCursors[shardProgressKey{shard: shard, key: string(ck)}]
+				if !found {
+					// Purged mid-job: only CursorAfterTenant skip is valid.
+					if at, isSkip := c.Progress.Cursor.(jobfmt.CursorAfterTenant); isSkip && at.TenantID == tid {
+						return bSpan.Start, bSpan.Start, true
+					}
+					add("TX-2", "backfill chunk for job %s missing prior 0x2b row cursor for unpurged progression", c.Meta.JobID)
+					return nil, nil, false
+				}
+				pk = rc.PrimaryKey
+			}
+			lastKey, kerr := codec.TableRowKeyFromPK(tbl.ID, kt, pk)
+			if kerr != nil {
+				add("TX-2", "backfill chunk for job %s has undecodable prior cursor: %v", c.Meta.JobID, kerr)
+				return nil, nil, false
+			}
+			startKey = append(lastKey, 0x00)
+		case jobfmt.CursorNotStarted:
+		}
+	}
+	switch cur := c.Progress.Cursor.(type) {
+	case jobfmt.CursorBucketDone:
+		if cur.ThroughBucket < c.Bucket || cur.ThroughBucket >= keyspace.BucketCount {
+			add("TX-2", "backfill chunk for job %s wrote invalid CursorBucketDone through bucket %d for key bucket %d", c.Meta.JobID, cur.ThroughBucket, c.Bucket)
+			return nil, nil, false
+		}
+		doneSpan, serr := tablekey.TableRowSpan(tbl.ID, keyspace.BucketsForType(tt, c.Bucket, cur.ThroughBucket+1))
+		if serr != nil {
+			add("TX-2", "backfill chunk for job %s cannot build bucket done span: %v", c.Meta.JobID, serr)
+			return nil, nil, false
+		}
+		endKey = doneSpan.End
+	case jobfmt.CursorAfterTenant:
+		tSpan, perr := tablekey.TableRowSpan(tbl.ID, keyspace.ForTenant(tt, cur.TenantID).Scope())
+		if perr != nil {
+			add("TX-2", "backfill chunk for job %s has invalid after-tenant cursor: %v", c.Meta.JobID, perr)
+			return nil, nil, false
+		}
+		endKey = tSpan.End
+	case jobfmt.CursorAfterRow:
+		if len(cur.PrimaryKey) > 0 {
+			add("TX-2", "backfill chunk for job %s wrote primary key bytes to 0x27 on tenant table; store mid-tenant PK cursor in 0x2b", c.Meta.JobID)
+			return nil, nil, false
+		}
+		tid, hasTID := cur.TenantID.Get()
+		if !hasTID {
+			add("TX-2", "backfill chunk for job %s wrote tenant CursorAfterRow without tenant_id", c.Meta.JobID)
+			return nil, nil, false
+		}
+		rc, hasRC := c.RowCursor.Get()
+		if !hasRC {
+			add("TX-2", "backfill chunk for job %s wrote empty-PK CursorAfterRow without 0x2b row cursor", c.Meta.JobID)
+			return nil, nil, false
+		}
+		kt := keyspace.ForTenant(tt, tid)
+		lastKey, kerr := codec.TableRowKeyFromPK(tbl.ID, kt, rc.PrimaryKey)
+		if kerr != nil {
+			add("TX-2", "backfill chunk for job %s has undecodable 0x2b cursor: %v", c.Meta.JobID, kerr)
+			return nil, nil, false
+		}
+		endKey = append(lastKey, 0x00)
+		if bytes.Compare(lastKey, startKey) < 0 {
+			add("TX-2", "backfill chunk for job %s moved cursor backwards to %x < %x", c.Meta.JobID, lastKey, startKey)
+		}
+	case jobfmt.CursorNotStarted:
 		add("TX-2", "backfill chunk for job %s wrote unexpected cursor %T", c.Meta.JobID, c.Progress.Cursor)
 		return nil, nil, false
 	}
@@ -168,8 +277,14 @@ func checkBackfillChunk(m *Model, shard opt.Val[ids.ShardID], c JobBackfillChunk
 	if c.Progress.StopSeq != hdr.StopSeq {
 		add("TX-2", "backfill chunk for job %s has progress stop_seq %d, want %d", c.Meta.JobID, c.Progress.StopSeq, hdr.StopSeq)
 	}
-	if c.TenantTypeID != tbl.TenantTypeID() || c.Bucket != 0 {
-		add("TX-2", "backfill chunk for job %s has job_progress prefix (%d, %d), want (%d, 0)", c.Meta.JobID, c.TenantTypeID, c.Bucket, tbl.TenantTypeID())
+	if c.TenantTypeID != tbl.TenantTypeID() {
+		add("TX-2", "backfill chunk for job %s has job_progress tenant_type_id %d, want %d", c.Meta.JobID, c.TenantTypeID, tbl.TenantTypeID())
+	}
+	if !tbl.HasTenant() && c.Bucket != 0 {
+		add("TX-2", "backfill chunk for job %s on non-tenant table has job_progress bucket %d, want 0", c.Meta.JobID, c.Bucket)
+	}
+	if tbl.HasTenant() && c.Bucket >= keyspace.BucketCount {
+		add("TX-2", "backfill chunk for job %s has job_progress bucket %d outside 0..%d", c.Meta.JobID, c.Bucket, keyspace.BucketCount-1)
 	}
 	if c.Progress.JobID != c.Meta.JobID {
 		add("TX-2", "backfill chunk key job ID %s mismatches payload job ID %s", c.Meta.JobID, c.Progress.JobID)
@@ -179,7 +294,7 @@ func checkBackfillChunk(m *Model, shard opt.Val[ids.ShardID], c JobBackfillChunk
 	if prev, ok := m.jobProgress[shardProgressKey{shard: shard, key: c.ProgressKey}]; ok {
 		prior = opt.Some(prev)
 	}
-	startKey, endKey, hasRange := chunkCursorRange(tbl, c, prior, add)
+	startKey, endKey, hasRange := chunkCursorRange(m, shard, tbl, c, prior, add)
 	var eligible []string
 	if hasRange {
 		eligible = eligibleRowsInRange(m, shard, tbl, startKey, endKey)

@@ -659,28 +659,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 		case checkcore.IsStatsKey(key), checkcore.IsCompletedKey(key):
 			vs = append(vs, checkStatsOrCompletedPlacement(sm, shardID, key, value, where)...)
 		case checkcore.IsJobProgressKey(key):
-			if shardID == shardmap.MetaID {
-				vs = append(vs, ShardViolation("SH-1", "job_progress key %x placed on %q (%s)", key, shardID, where))
-				return
-			}
-			tt, bucket, _, derr := keyspace.DecodeJobProgressKey(key)
-			if derr != nil {
-				vs = append(vs, ShardViolation("SH-1", "shard %q (%s) has job_progress key %x, which does not decode: %v", shardID, where, key, derr))
-				return
-			}
-			if shardID == shardmap.GlobalID {
-				if tt != ids.NoTenantType || bucket != 0 {
-					vs = append(vs, ShardViolation("SH-1", "global shard %q (%s) has job_progress key %x with non-zero prefix (%d, %d)", shardID, where, key, tt, bucket))
-				}
-				return
-			}
-			if tt == ids.NoTenantType || tt >= keyspace.MaxTenantTypeID || bucket >= keyspace.BucketCount {
-				vs = append(vs, ShardViolation("SH-1", "tenant shard %q (%s) has job_progress key %x with invalid prefix (%d, %d)", shardID, where, key, tt, bucket))
-				return
-			}
-			if !shardOwnsJobProgressBucket(sm, shardID, tt, bucket) {
-				vs = append(vs, ShardViolation("SH-1", "tenant shard %q (%s) does not own job_progress key %x for tenant type %d bucket %d", shardID, where, key, tt, bucket))
-			}
+			vs = append(vs, checkJobProgressPlacement(sm, shardID, key, value, where)...)
 		default:
 			if handled, jvs := checkDMLJobPlacement(sm, shardID, key, value, where); handled {
 				vs = append(vs, jvs...)

@@ -419,10 +419,10 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 		t.Fatalf("START JOB INSERT privileges = %+v", b.Privileges)
 	}
 
-	// START JOB CROSS TENANT records ANY TENANT + JOB + UPDATE before UNIMPLEMENTED.
+	// START JOB CROSS TENANT records ANY TENANT + JOB + UPDATE and binds cleanly.
 	b, err = bindPriv(t, pc, "START JOB CROSS TENANT UPDATE public.tk SET v = 1", Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("START JOB CROSS TENANT err = %v, want UNIMPLEMENTED", err)
+	if err != nil {
+		t.Fatalf("START JOB CROSS TENANT err = %v, want nil", err)
 	}
 	tkTarget := authz.TableTarget(pub, vn(t, "table", "tk"))
 	if !hasPriv(b, authz.PrivAnyTenant, authz.TenantTypeTarget(typestest.TenantTypeID)) ||
@@ -607,8 +607,8 @@ func TestStartJobFullPrivilegeCollection(t *testing.T) {
 
 	// START JOB CROSS TENANT UPDATE/DELETE collects target-column SELECT + subquery privileges.
 	b, err = bindPriv(t, pc, "START JOB CROSS TENANT UPDATE public.tk SET v = v + 1 WHERE EXISTS (SELECT 1 FROM public.shared_t WHERE shared_t.id = tk.id)", Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("START JOB CROSS TENANT UPDATE err = %v, want UNIMPLEMENTED", err)
+	if err != nil {
+		t.Fatalf("START JOB CROSS TENANT UPDATE err = %v, want nil", err)
 	}
 	for _, want := range []struct {
 		p authz.Privilege
@@ -626,8 +626,8 @@ func TestStartJobFullPrivilegeCollection(t *testing.T) {
 	}
 
 	b, err = bindPriv(t, pc, "START JOB CROSS TENANT DELETE FROM public.tk WHERE v > 0", Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("START JOB CROSS TENANT DELETE err = %v, want UNIMPLEMENTED", err)
+	if err != nil {
+		t.Fatalf("START JOB CROSS TENANT DELETE err = %v, want nil", err)
 	}
 	if !hasPriv(b, authz.PrivSelect, tkTarget) || !hasPriv(b, authz.PrivDelete, tkTarget) || !hasPriv(b, authz.PrivJob, tkTarget) {
 		t.Fatalf("START JOB CROSS TENANT DELETE privileges = %+v", b.Privileges)

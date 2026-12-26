@@ -332,6 +332,30 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 // or nil. The transaction of a run knows each statement by its index, so
 // the first read that conflicted belongs to the first statement that met a
 // conflict.
+type stoppedCrossJob struct {
+	jobID     ids.JobID
+	processed uint64
+}
+
+func lookupStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID) (uint64, bool) {
+	for _, e := range list {
+		if e.jobID == jobID {
+			return e.processed, true
+		}
+	}
+	return 0, false
+}
+
+func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, processed uint64) []stoppedCrossJob {
+	for i := range list {
+		if list[i].jobID == jobID {
+			list[i].processed = processed
+			return list
+		}
+	}
+	return append(list, stoppedCrossJob{jobID: jobID, processed: processed})
+}
+
 type batchRun struct {
 	req    *account.Request
 	parsed []*syntax.Parsed
@@ -394,6 +418,7 @@ type batchRun struct {
 	privs            []idempotency.PrivilegeEntry
 	nonLifecycle     bool
 	killedJobs       []killedJobEntry
+	stoppedCrossJobs []stoppedCrossJob
 	tenant           tenantTxAccum
 }
 

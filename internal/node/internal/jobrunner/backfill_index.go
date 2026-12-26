@@ -59,12 +59,28 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			return background.Next{After: retryInterval}, nil
 		}
 	}
+	var crossTasks []queryprocessor.CrossTenantDMLTask
+	if cfg.ListShardCrossTenantDMLJobs != nil {
+		crossTasks, err = cfg.ListShardCrossTenantDMLJobs(ctx, w.shardID)
+		if err != nil {
+			if isLeaderLost(err) {
+				return background.Next{}, nil
+			}
+			return background.Next{After: retryInterval}, nil
+		}
+	}
 	if cfg.IsDiskFull() {
 		if len(dmlTasks) > 0 && cfg.ExecuteDMLChunk != nil {
 			w.mu.Lock()
 			task := pickDMLRoundRobin(dmlTasks, w.lastDML)
 			w.mu.Unlock()
-			return r.runDMLTask(ctx, cfg, w, task, len(dmlTasks) > 1)
+			return r.runDMLTask(ctx, cfg, w, task, len(dmlTasks) > 1 || len(crossTasks) > 0)
+		}
+		if len(crossTasks) > 0 && cfg.ExecuteCrossTenantDMLChunk != nil {
+			w.mu.Lock()
+			task := pickCrossDMLRoundRobin(crossTasks, w.lastCrossDML)
+			w.mu.Unlock()
+			return r.runCrossTenantDMLTask(ctx, cfg, w, task, len(crossTasks) > 1)
 		}
 		return background.Next{After: diskFullWaitInterval}, nil
 	}
@@ -75,7 +91,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 		return background.Next{After: retryInterval}, nil
 	}
-	if len(tasks) == 0 && len(dmlTasks) == 0 {
+	if len(tasks) == 0 && len(dmlTasks) == 0 && len(crossTasks) == 0 {
 		return background.Next{}, nil
 	}
 
@@ -86,15 +102,44 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{After: foregroundYieldInterval}, nil
 	}
 	w.consecutiveYields = 0
-	runDML := len(dmlTasks) > 0 && (len(tasks) == 0 || w.turnDML)
-	w.turnDML = !runDML
-	if runDML {
+	const (
+		pickDDL uint8 = iota
+		pickDML
+		pickCross
+	)
+	chosen := pickDDL
+	for range uint8(3) {
+		cand := w.turnKind % 3
+		w.turnKind = (w.turnKind + 1) % 3
+		if cand == pickDDL && len(tasks) > 0 {
+			chosen = pickDDL
+			break
+		}
+		if cand == pickDML && len(dmlTasks) > 0 {
+			chosen = pickDML
+			break
+		}
+		if cand == pickCross && len(crossTasks) > 0 {
+			chosen = pickCross
+			break
+		}
+	}
+	totalOther := len(tasks) + len(dmlTasks) + len(crossTasks) - 1
+	switch chosen {
+	case pickDML:
 		dmlTask := pickDMLRoundRobin(dmlTasks, w.lastDML)
 		w.mu.Unlock()
 		if cfg.ExecuteDMLChunk == nil {
 			return background.Next{}, nil
 		}
-		return r.runDMLTask(ctx, cfg, w, dmlTask, len(dmlTasks) > 1 || len(tasks) > 0)
+		return r.runDMLTask(ctx, cfg, w, dmlTask, totalOther > 0)
+	case pickCross:
+		crossTask := pickCrossDMLRoundRobin(crossTasks, w.lastCrossDML)
+		w.mu.Unlock()
+		if cfg.ExecuteCrossTenantDMLChunk == nil {
+			return background.Next{}, nil
+		}
+		return r.runCrossTenantDMLTask(ctx, cfg, w, crossTask, totalOther > 0)
 	}
 	task := pickRoundRobin(tasks, w.last)
 	maxRows := w.chunkSizes[task.JobID]
@@ -149,7 +194,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		w.mu.Unlock()
 		if out.Done {
 			r.WakeMeta()
-			if len(tasks) == 1 && len(dmlTasks) == 0 {
+			if len(tasks) == 1 && len(dmlTasks) == 0 && len(crossTasks) == 0 {
 				return background.Next{}, nil
 			}
 		}

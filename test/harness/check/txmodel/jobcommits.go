@@ -152,15 +152,19 @@ func (c JobProgressCommit) acceptJobCommit(v jobCommitVisitor) { v.progress(c) }
 func (JobProgressCommit) IsClientOp() bool                     { return false }
 
 // JobBackfillChunkCommit represents a Data Shard backfill or validation chunk
-// writing 0x27 job_progress and strictly scoped auxiliary/row writes.
+// writing 0x27 job_progress (plus optional 0x2b subkey 0x02 row cursor for
+// tenant tables) and strictly scoped auxiliary/row writes.
 type JobBackfillChunkCommit struct {
-	Meta         JobCommitMeta
-	TableID      opt.Val[ids.ObjectID]
-	TenantTypeID ids.TenantTypeID
-	Bucket       uint16
-	ProgressKey  string
-	Progress     jobfmt.JobProgress
-	LeaderTime   time.Time
+	Meta             JobCommitMeta
+	TableID          opt.Val[ids.ObjectID]
+	TenantTypeID     ids.TenantTypeID
+	Bucket           uint16
+	ProgressKey      string
+	Progress         jobfmt.JobProgress
+	RowCursorKey     opt.Val[string]
+	RowCursor        opt.Val[jobfmt.JobRowCursor]
+	RowCursorDeleted bool
+	LeaderTime       time.Time
 }
 
 func (c JobBackfillChunkCommit) acceptJobCommit(v jobCommitVisitor) { v.backfillChunk(c) }
@@ -317,6 +321,28 @@ func (m *Model) applyJobProgressMutations(shard opt.Val[ids.ShardID], lsn logent
 	return nil
 }
 
+func (m *Model) applyJobRowCursorMutations(shard opt.Val[ids.ShardID], muts []logentry.Mutation) error {
+	for _, mut := range muts {
+		switch mm := mut.(type) {
+		case logentry.TablePut:
+			if _, _, err := keyspace.DecodeJobRowCursorKey(mm.Key); err != nil {
+				continue
+			}
+			cur, err := jobfmt.DecodeJobRowCursor(mm.Value)
+			if err != nil {
+				return fmt.Errorf("invalid job_data row cursor for key %x: %w", mm.Key, err)
+			}
+			m.jobRowCursors[shardProgressKey{shard: shard, key: string(mm.Key)}] = cur
+		case logentry.TableDelete:
+			if _, _, err := keyspace.DecodeJobRowCursorKey(mm.Key); err != nil {
+				continue
+			}
+			delete(m.jobRowCursors, shardProgressKey{shard: shard, key: string(mm.Key)})
+		}
+	}
+	return nil
+}
+
 // JobRecord returns the latest committed Meta job record for jid, if known.
 func (m *Model) JobRecord(jid ids.JobID) (jobfmt.JobRecord, bool) {
 	rec, ok := m.jobRecords[jid]
@@ -362,24 +388,88 @@ func ClassifyJobCommit(m *Model, shard opt.Val[ids.ShardID], leaderTime time.Tim
 			if err != nil {
 				return nil, false
 			}
+			var (
+				rowCurKey opt.Val[string]
+				rowCur    opt.Val[jobfmt.JobRowCursor]
+				rowCurDel bool
+			)
+			for _, dm := range ch.JobData {
+				switch dmm := dm.(type) {
+				case logentry.TablePut:
+					if _, djid, derr := keyspace.DecodeJobRowCursorKey(dmm.Key); derr != nil || djid != jid {
+						return nil, false
+					}
+					cur, cerr := jobfmt.DecodeJobRowCursor(dmm.Value)
+					if cerr != nil {
+						return nil, false
+					}
+					rowCurKey = opt.Some(string(dmm.Key))
+					rowCur = opt.Some(cur)
+				case logentry.TableDelete:
+					if _, djid, derr := keyspace.DecodeJobRowCursorKey(dmm.Key); derr != nil || djid != jid {
+						return nil, false
+					}
+					rowCurKey = opt.Some(string(dmm.Key))
+					rowCurDel = true
+				default:
+					return nil, false
+				}
+			}
 			tblID := opt.None[ids.ObjectID]()
 			if tbl, _, ok := findPendingDDLForJob(m, jid); ok {
 				tblID = opt.Some(tbl.ID)
 			}
 			return JobBackfillChunkCommit{
-				Meta:         JobCommitMeta{JobID: jid},
-				TableID:      tblID,
-				TenantTypeID: tt,
-				Bucket:       bucket,
-				ProgressKey:  string(firstPut.Key),
-				Progress:     prog,
-				LeaderTime:   leaderTime,
+				Meta:             JobCommitMeta{JobID: jid},
+				TableID:          tblID,
+				TenantTypeID:     tt,
+				Bucket:           bucket,
+				ProgressKey:      string(firstPut.Key),
+				Progress:         prog,
+				RowCursorKey:     rowCurKey,
+				RowCursor:        rowCur,
+				RowCursorDeleted: rowCurDel,
+				LeaderTime:       leaderTime,
 			}, true
 		}
 		if hasDel {
+			for _, dm := range ch.JobData {
+				dmm, ok := dm.(logentry.TableDelete)
+				if !ok {
+					return nil, false
+				}
+				_, djid, derr := keyspace.DecodeJobRowCursorKey(dmm.Key)
+				if derr != nil {
+					return nil, false
+				}
+				delIDs = append(delIDs, djid)
+			}
 			return JobProgressCleanupCommit{JobIDs: delIDs}, true
 		}
 		return nil, false
+	}
+	if len(ch.JobData) > 0 && len(ch.Jobs) == 0 && len(ch.Tables) == 0 && len(ch.Types) == 0 &&
+		len(ch.Puts) == 0 && len(ch.Deletes) == 0 && len(ch.Entries) == 0 && len(ch.Ranges) == 0 &&
+		len(ch.ActiveDMLJobs) == 0 && len(ch.TenantJobs) == 0 && len(ch.Records) == 0 && len(ch.JobLeases) == 0 {
+		if sid, known := shard.Get(); known && sid != shardmap.MetaID {
+			var delIDs []ids.JobID
+			for _, dm := range ch.JobData {
+				dmm, ok := dm.(logentry.TableDelete)
+				if !ok {
+					delIDs = nil
+					break
+				}
+				_, djid, derr := keyspace.DecodeJobRowCursorKey(dmm.Key)
+				if derr != nil {
+					delIDs = nil
+					break
+				}
+				delIDs = append(delIDs, djid)
+			}
+			if len(delIDs) > 0 {
+				return JobProgressCleanupCommit{JobIDs: delIDs}, true
+			}
+		}
 	}
 
 	if len(ch.Jobs) > 0 {

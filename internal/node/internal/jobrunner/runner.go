@@ -109,12 +109,16 @@ type Config struct {
 	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
 	// ReportRetentionError records a non-LEADER_UNAVAILABLE error of a
 	// retention step that retries with backoff.
-	ReportRetentionError      func(ctx context.Context, shardID ids.ShardID, err error)
-	ReadShardJobSnapshot      func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
-	ReadShardJobSnapshotChunk func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (queryprocessor.JobShardSnapshotChunk, error)
-	DeleteShardJobs           func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
-	ListShardActiveDMLJobs    func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.ActiveDMLTask, error)
-	ExecuteDMLChunk           func(ctx context.Context, shardID ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error)
+	ReportRetentionError        func(ctx context.Context, shardID ids.ShardID, err error)
+	ReadShardJobSnapshot        func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
+	ReadShardJobSnapshotChunk   func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (queryprocessor.JobShardSnapshotChunk, error)
+	DeleteShardJobs             func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
+	ListShardActiveDMLJobs      func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.ActiveDMLTask, error)
+	ExecuteDMLChunk             func(ctx context.Context, shardID ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error)
+	ListActiveMetaDMLJobs       func(ctx context.Context) ([]queryprocessor.MetaDMLJob, error)
+	ListShardCrossTenantDMLJobs func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error)
+	ExecuteCrossTenantDMLChunk  func(ctx context.Context, shardID ids.ShardID, task queryprocessor.CrossTenantDMLTask, maxRows int, hooks queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error)
+	FinalizeCrossTenantDMLJob   func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
 }
 
 type taskCursor struct {
@@ -128,14 +132,16 @@ type shardWorker struct {
 	retention   *retentionWorker
 	sweepNeeded atomic.Bool
 
-	mu                sync.Mutex
-	last              taskCursor
-	lastDML           taskCursor
-	turnDML           bool
-	chunkSizes        map[ids.JobID]int
-	dmlChunkSizes     map[ids.JobID]int
-	singleConflicts   map[ids.JobID]int
-	consecutiveYields int
+	mu                 sync.Mutex
+	last               taskCursor
+	lastDML            taskCursor
+	lastCrossDML       taskCursor
+	turnKind           uint8
+	chunkSizes         map[ids.JobID]int
+	dmlChunkSizes      map[ids.JobID]int
+	crossDMLChunkSizes map[ids.JobID]int
+	singleConflicts    map[ids.JobID]int
+	consecutiveYields  int
 }
 
 // Runner owns the Meta DDL stage driver, per-shard single-worker round-robin
@@ -162,11 +168,12 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 	byID := make(map[ids.ShardID]*shardWorker, len(idsCopy))
 	for i, sid := range idsCopy {
 		w := &shardWorker{
-			shardID:         sid,
-			retention:       newRetentionWorker(sid),
-			chunkSizes:      map[ids.JobID]int{},
-			dmlChunkSizes:   map[ids.JobID]int{},
-			singleConflicts: map[ids.JobID]int{},
+			shardID:            sid,
+			retention:          newRetentionWorker(sid),
+			chunkSizes:         map[ids.JobID]int{},
+			dmlChunkSizes:      map[ids.JobID]int{},
+			crossDMLChunkSizes: map[ids.JobID]int{},
+			singleConflicts:    map[ids.JobID]int{},
 		}
 		w.sweepNeeded.Store(true)
 		workers[i] = w

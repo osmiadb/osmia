@@ -87,6 +87,21 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 	reconciled := map[leaseTableShard]bool{}
 	for {
 		results, err := runBatchOnce(p, ctx, b, targetShard)
+		if stopErr, isStop := errors.AsType[*crossTenantDropStopError](err); isStop && ctx.Err() == nil {
+			coord := NewJobCoordinator(p)
+			for _, jid := range stopErr.jobIDs {
+				folded, ferr := pauseAndFoldCrossTenantDML(coord, ctx, jid)
+				if ferr != nil {
+					return nil, ferr
+				}
+				b.stoppedCrossJobs = setStoppedCrossJob(b.stoppedCrossJobs, jid, folded)
+			}
+			b.runs = 0
+			b.seen = 0
+			b.conflicted = nil
+			b.limited = false
+			continue
+		}
 		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
 		if !retry {
 			return results, resolved

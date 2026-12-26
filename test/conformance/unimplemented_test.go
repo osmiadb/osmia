@@ -49,7 +49,7 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			startJob, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT DELETE FROM t"})
+			startJob, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT INSERT INTO t (id) SELECT id FROM t"})
 			jobStarted := record(t, "StartJob", startJob, err)
 			for _, got := range []outcome{
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
@@ -81,8 +81,8 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			}
 		}
 
-		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT DELETE FROM t", DryRun: true})
-		check("StartJobRequest (START JOB CROSS TENANT DELETE)", record(t, "StartJob", job, err))
+		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT INSERT INTO t (id) SELECT id FROM t", DryRun: true})
+		check("StartJobRequest (START JOB CROSS TENANT INSERT)", record(t, "StartJob", job, err))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

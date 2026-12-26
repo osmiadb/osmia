@@ -169,6 +169,11 @@ func (p PendingExceptions) afterCursor(el pendingElem, shard ids.ShardID, rawKey
 	case jobfmt.CursorBucketDone:
 		return c.ThroughBucket < keyspace.BucketCount-1
 	case jobfmt.CursorAfterRow:
+		if len(c.PrimaryKey) == 0 {
+			// Mid-tenant PK cursor lives in 0x2b; treat conservatively as
+			// potentially un-backfilled.
+			return true
+		}
 		kt := keyspace.NoTenant()
 		if tid, hasTID := c.TenantID.Get(); hasTID {
 			kt = keyspace.ForTenant(p.tenantTypeID, tid)

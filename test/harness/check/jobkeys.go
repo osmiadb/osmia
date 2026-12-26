@@ -15,6 +15,38 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
+func checkJobProgressPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, value opt.Val[[]byte], where string) []history.Violation {
+	if shardID == shardmap.MetaID {
+		return []history.Violation{ShardViolation("SH-1", "job_progress key %x placed on %q (%s)", key, shardID, where)}
+	}
+	tt, bucket, _, derr := keyspace.DecodeJobProgressKey(key)
+	if derr != nil {
+		return []history.Violation{ShardViolation("SH-1", "shard %q (%s) has job_progress key %x, which does not decode: %v", shardID, where, key, derr)}
+	}
+	if shardID == shardmap.GlobalID {
+		if tt != ids.NoTenantType || bucket != 0 {
+			return []history.Violation{ShardViolation("SH-1", "global shard %q (%s) has job_progress key %x with non-zero prefix (%d, %d)", shardID, where, key, tt, bucket)}
+		}
+		return nil
+	}
+	if tt == ids.NoTenantType || tt >= keyspace.MaxTenantTypeID || bucket >= keyspace.BucketCount {
+		return []history.Violation{ShardViolation("SH-1", "tenant shard %q (%s) has job_progress key %x with invalid prefix (%d, %d)", shardID, where, key, tt, bucket)}
+	}
+	if !shardOwnsJobProgressBucket(sm, shardID, tt, bucket) {
+		return []history.Violation{ShardViolation("SH-1", "tenant shard %q (%s) does not own job_progress key %x for tenant type %d bucket %d", shardID, where, key, tt, bucket)}
+	}
+	if v, hasVal := value.Get(); hasVal {
+		prog, perr := jobfmt.DecodeJobProgress(v)
+		if perr != nil {
+			return []history.Violation{ShardViolation("SH-1", "tenant shard %q (%s) has undecodable job_progress value for key %x: %v", shardID, where, key, perr)}
+		}
+		if cur, ok := prog.Cursor.(jobfmt.CursorAfterRow); ok && len(cur.PrimaryKey) > 0 {
+			return []history.Violation{ShardViolation("SH-1", "tenant shard %q (%s) wrote primary key bytes to job_progress key %x; store mid-tenant PK cursor in job_data (0x2b)", shardID, where, key)}
+		}
+	}
+	return nil
+}
+
 func checkDMLJobPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, value opt.Val[[]byte], where string) (handled bool, vs []history.Violation) {
 	switch {
 	case bytes.HasPrefix(key, keys.Job.Tag()):

@@ -171,6 +171,11 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
+
+	if tbl.HasTenant() {
+		return c.executeTenantDDLChunk(ctx, p, s, shardID, task, tbl, tableName, tableNameStr, backfill, maxRows, alone)
+	}
+
 	progKey := keyspace.JobProgressKey(task.TenantTypeID, 0, task.JobID)
 	var processedRows uint64
 	var startKey []byte
@@ -372,6 +377,326 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 			}
 		}
 		return ChunkAdvanced{ProcessedRows: nextProcessed, Done: reachedEnd}, nil
+	default:
+		return ChunkConflict{LastLSN: ans.LSN}, nil
+	}
+}
+
+func (c *JobCoordinator) executeTenantDDLChunk(
+	ctx context.Context,
+	p *Processor,
+	s *snapshots.Handle,
+	shardID ids.ShardID,
+	task PendingDDLTask,
+	tbl *catalog.Table,
+	tableName dberr.Ident,
+	tableNameStr string,
+	backfill preparedBackfill,
+	maxRows int,
+	alone Alone,
+) (out ChunkOutcome, retErr error) {
+	sm, err := shardMapOf(c.meta)
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	tt := tbl.TenantTypeID()
+	owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tt)
+	work, err := nextBucketWork(s.Scan, owned, task.TableID, tt, task.JobID)
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	tx := txn.New(s, p.txLeader(alone), newRequest(ctx, tenant.Key{}))
+	txOpen := true
+	closeTx := func() error {
+		if !txOpen {
+			return nil
+		}
+		txOpen = false
+		return tx.Close()
+	}
+	defer func() {
+		if cerr := closeTx(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+
+	var (
+		progKey         []byte
+		bucketProcessed uint64
+		nextProcessed   uint64
+		reportProcessed uint64
+		nextCursor      jobfmt.ProgressCursor
+		backfillWrites  []commitrequest.Range
+		reachedShardEnd bool
+		commitCursorKey []byte
+		commitCursorVal []byte
+		delCursorKey    []byte
+	)
+
+	switch w := work.(type) {
+	case bucketWorkAllDone:
+		return ChunkAdvanced{ProcessedRows: w.totalProcessed, Done: true}, nil
+	case bucketWorkEmptySpan:
+		progKey = w.progKey
+		if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
+			return classifyChunkError(gerr, maxRows)
+		}
+		if _, _, rerr := firstRowInSpan(tx.LookupRange, w.rangeStart, w.rangeEnd); rerr != nil {
+			return classifyChunkError(rerr, maxRows)
+		}
+		entries, eerr := scanJobProgressOnView(s.Scan, tt, task.JobID)
+		if eerr != nil {
+			return nil, eerr
+		}
+		reachedShardEnd = isShardFinishedAfter(entries, owned, w.bucket, w.throughBucket)
+		nextProcessed = w.bucketProcessed
+		reportProcessed = totalProcessedAfter(entries, w.bucket, nextProcessed)
+		nextCursor = jobfmt.CursorBucketDone{ThroughBucket: w.throughBucket}
+	case bucketWorkResumeTenant, bucketWorkStartTenant:
+		var (
+			kt         keyspace.Tenant
+			tenantID   string
+			legacyPK   []byte
+			startKey   []byte
+			endKey     []byte
+			hadCursor  bool
+			tenantDone uint64
+		)
+		switch tw := w.(type) {
+		case bucketWorkResumeTenant:
+			progKey = tw.progKey
+			bucketProcessed = tw.bucketProcessed
+			tenantID = tw.tenantID
+			kt = keyspace.ForTenant(tt, tenantID)
+			legacyPK = tw.legacyPK
+			if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
+				return classifyChunkError(gerr, maxRows)
+			}
+			curKey, kerr := keyspace.JobRowCursorKey(kt, task.JobID)
+			if kerr != nil {
+				return nil, kerr
+			}
+			rawCur, foundCur, gerr := tx.Get(nil, curKey)
+			if gerr != nil {
+				return classifyChunkError(gerr, maxRows)
+			}
+			if !foundCur && len(legacyPK) == 0 {
+				// Tenant was purged mid-job (0x2b wiped): advance without scanning rows.
+				nextProcessed = bucketProcessed
+				nextCursor = jobfmt.CursorAfterTenant{TenantID: tenantID}
+				break
+			}
+			var resumePK []byte
+			if foundCur {
+				cur, derr := jobfmt.DecodeJobRowCursor(rawCur)
+				if derr != nil {
+					return nil, derr
+				}
+				resumePK = cur.PrimaryKey
+				tenantDone = cur.ProcessedRows
+				hadCursor = true
+				delCursorKey = curKey
+			} else {
+				resumePK = legacyPK
+			}
+			lastKey, kerr := codec.TableRowKeyFromPK(task.TableID, kt, resumePK)
+			if kerr != nil {
+				return nil, kerr
+			}
+			tSpan, serr := codec.TableRowSpan(task.TableID, kt.Scope())
+			if serr != nil {
+				return nil, serr
+			}
+			startKey, endKey = append(lastKey, 0x00), tSpan.End
+			commitCursorKey = curKey
+		case bucketWorkStartTenant:
+			progKey = tw.progKey
+			bucketProcessed = tw.bucketProcessed
+			kt = tw.tenant
+			tenantID, _ = kt.ID()
+			if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
+				return classifyChunkError(gerr, maxRows)
+			}
+			if _, _, rerr := firstRowInSpan(tx.LookupRange, tw.gapStart, tw.gapEnd); rerr != nil {
+				return classifyChunkError(rerr, maxRows)
+			}
+			tSpan, serr := codec.TableRowSpan(task.TableID, kt.Scope())
+			if serr != nil {
+				return nil, serr
+			}
+			startKey, endKey = tSpan.Start, tSpan.End
+			curKey, kerr := keyspace.JobRowCursorKey(kt, task.JobID)
+			if kerr != nil {
+				return nil, kerr
+			}
+			commitCursorKey = curKey
+		}
+
+		if nextCursor == nil {
+			ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
+			env := &bind.Env{Now: tx.Time(), IDs: p.lead}
+			var (
+				chunkRows   int
+				readBytes   int
+				writeBytes  int
+				reachedEnd  = true
+				lastPKBytes []byte
+			)
+			if bytes.Compare(startKey, endKey) < 0 {
+				scanErr := s.Scan(startKey, endKey, func(key, value []byte) error {
+					rowSize := len(key) + len(value)
+					if chunkRows >= maxRows || (chunkRows > 0 && (readBytes+rowSize > BackfillTargetReadBytes || writeBytes >= BackfillTargetWriteBytes)) {
+						reachedEnd = false
+						return errBackfillChunkDone
+					}
+					curVal, exists, gerr := tx.Get(nil, key)
+					if gerr != nil {
+						return gerr
+					}
+					if !exists {
+						return nil
+					}
+					values, rowID, missing, derr := ct.DecodeRowWithMissing(key, curVal)
+					if derr != nil {
+						return derr
+					}
+					row := codec.NewRow(values, key, rowID, false, nil).WithMissing(missing)
+					rowKT, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &row)
+					if kerr != nil {
+						return kerr
+					}
+					rewroteRow, wb, werr := backfill.applyRow(tx, &ct, key, curVal, row, rowKT, pkBytes, dberr.Sprintf("row of table %d", tbl.ID), env)
+					if werr != nil {
+						return werr
+					}
+					if rewroteRow {
+						backfillWrites = append(backfillWrites, commitrequest.Point(bytes.Clone(key)))
+					}
+					chunkRows++
+					readBytes += rowSize
+					writeBytes += wb
+					lastPKBytes = bytes.Clone(pkBytes)
+					return nil
+				})
+				if scanErr != nil && !errors.Is(scanErr, errBackfillChunkDone) {
+					return classifyChunkError(scanErr, maxRows)
+				}
+			}
+			nextProcessed = bucketProcessed + uint64(chunkRows)
+			if reachedEnd {
+				nextCursor = jobfmt.CursorAfterTenant{TenantID: tenantID}
+				commitCursorKey = nil
+				if !hadCursor {
+					delCursorKey = nil
+				}
+			} else {
+				encodedCur, eerr := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{
+					StopSeq:       task.Expected.StopSeq,
+					ProcessedRows: tenantDone + uint64(chunkRows),
+					PrimaryKey:    lastPKBytes,
+				})
+				if eerr != nil {
+					return nil, eerr
+				}
+				commitCursorVal = encodedCur
+				delCursorKey = nil
+				// Zero tenant PK bytes in 0x27: mid-tenant PK lives exclusively in 0x2b.
+				nextCursor = jobfmt.CursorAfterRow{TenantID: opt.Some(tenantID), PrimaryKey: nil}
+			}
+		}
+	}
+
+	if len(commitCursorKey) > 0 && len(commitCursorVal) > 0 {
+		if err := tx.Put(commitCursorKey, commitCursorVal); err != nil {
+			return classifyChunkError(err, maxRows)
+		}
+	} else if len(delCursorKey) > 0 {
+		if err := tx.Delete(delCursorKey); err != nil {
+			return classifyChunkError(err, maxRows)
+		}
+	}
+	encodedProg, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+		JobID:         task.JobID,
+		StopSeq:       task.Expected.StopSeq,
+		ProcessedRows: nextProcessed,
+		Cursor:        nextCursor,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Put(progKey, encodedProg); err != nil {
+		return classifyChunkError(err, maxRows)
+	}
+	req, failure, err := tx.Request()
+	if err != nil {
+		return classifyChunkError(err, maxRows)
+	}
+	if failure != nil {
+		return classifyChunkError(failure, maxRows)
+	}
+	req.Tenant = sharedrefs.RefTenant(tenant.Key{})
+	req.DiskFullPolicy = commitrequest.DiskFullRejectClient
+	if !testport.Enabled || !testport.Defect(testport.DefectJobBackfillConflictsWithReads) {
+		req.Writes = stripBackfillWrites(req.Writes, backfillWrites)
+		req.BackfillWrites = backfillWrites
+	} else {
+		req.BackfillWrites = nil
+	}
+	req.RowOriginWrites = nil
+	if p.holdsShared() {
+		if err := ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
+			return classifyChunkError(err, maxRows)
+		}
+	}
+	if err := closeTx(); err != nil {
+		return nil, err
+	}
+
+	var ans commitrequest.Answer
+	if alone != nil {
+		ans, err = alone.Commit(ctx, req)
+	} else {
+		if testport.Enabled {
+			testport.Stall(testport.Disk, testport.JobChunkCommitHold)
+		}
+		ans, err = p.adj.Commit(ctx, req)
+	}
+	if err != nil {
+		return classifyChunkError(err, maxRows)
+	}
+	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
+	switch ans.Kind {
+	case commitrequest.Aborted:
+		return ChunkConflict{LastLSN: ans.LSN}, nil
+	case commitrequest.BuildAgain:
+		if testport.Enabled {
+			testport.Scene(testport.JobChunkBuiltAgain)
+		}
+		if ignoreStopFence {
+			return ChunkConflict{LastLSN: ans.Catalog}, nil
+		}
+		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
+		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
+			return ChunkFenceChanged{}, nil
+		}
+		if ferr != nil {
+			return classifyChunkError(ferr, maxRows)
+		}
+		return ChunkConflict{LastLSN: target}, nil
+	case commitrequest.Unknown:
+		return ChunkConflict{LastLSN: ans.LSN}, nil
+	case commitrequest.Committed:
+		p.snapshots.Expire()
+		if err := p.applied(ctx, ans.Ticket); err != nil {
+			return classifyChunkError(err, maxRows)
+		}
+		if !reachedShardEnd {
+			if testport.Enabled {
+				testport.Stall(testport.Disk, testport.BackfillChunkHold)
+			}
+			reportProcessed = nextProcessed
+		}
+		return ChunkAdvanced{ProcessedRows: reportProcessed, Done: reachedShardEnd}, nil
 	default:
 		return ChunkConflict{LastLSN: ans.LSN}, nil
 	}

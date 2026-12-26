@@ -194,11 +194,11 @@ func TestDMLJobRegistrationLimitsSlotsAndStatementLeakProtection(t *testing.T) {
 	}
 	ktn := keyspaceTenantOf(tn)
 
-	// Fail-closed gates: CROSS TENANT, INSERT SELECT, and ON DELETE EMIT INTO.
+	// Fail-closed gates: CROSS TENANT INSERT SELECT, INSERT SELECT, and ON DELETE EMIT INTO.
 	for name, sql := range map[string]string{
-		"cross tenant":    "START JOB CROSS TENANT DELETE FROM items",
-		"insert select":   "START JOB INSERT INTO gitems (id, note) SELECT id, note FROM other",
-		"on delete emits": "START JOB DELETE FROM src_hook",
+		"cross tenant insert": "START JOB CROSS TENANT INSERT INTO items (id) SELECT id FROM items",
+		"insert select":       "START JOB INSERT INTO gitems (id, note) SELECT id, note FROM other",
+		"on delete emits":     "START JOB DELETE FROM src_hook",
 	} {
 		_, _, ferr := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Cap: internalcap.MintLoopbackJob()}, nil)
 		wantReason(t, "fail-closed "+name, ferr, reasons.Unimplemented)

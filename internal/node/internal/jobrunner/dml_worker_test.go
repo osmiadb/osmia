@@ -224,6 +224,10 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 				dmlRemaining--
 				return queryprocessor.DMLChunkAdvanced{Done: dmlRemaining == 0}, nil
 			},
+			ListActiveMetaDMLJobs:       nil,
+			ListShardCrossTenantDMLJobs: nil,
+			ExecuteCrossTenantDMLChunk:  nil,
+			FinalizeCrossTenantDMLJob:   nil,
 		}
 		r.Start(cfg)
 		t.Cleanup(func() { _ = r.Close() })

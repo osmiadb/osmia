@@ -4,10 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
-	"time"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -335,17 +333,32 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 			if !mt.ok {
 				continue
 			}
-			raw, found, gerr := v.Get(keyspace.JobProgressKey(tbl.TenantTypeID(), 0, hdr.JobID))
-			if gerr != nil {
-				return nil, errors.Join(gerr, v.Close())
-			}
-			if found {
-				prog, derr := jobfmt.DecodeJobProgress(raw)
-				if derr != nil {
-					return nil, errors.Join(derr, v.Close())
+			if tbl.HasTenant() {
+				sm, serr := shardMapOf(c.meta)
+				if serr != nil {
+					return nil, errors.Join(serr, v.Close())
 				}
-				if cur, done := prog.Cursor.(jobfmt.CursorBucketDone); done && cur.ThroughBucket >= keyspace.BucketCount-1 {
+				owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tbl.TenantTypeID())
+				entries, eerr := scanJobProgressOnView(v.Scan, tbl.TenantTypeID(), hdr.JobID)
+				if eerr != nil {
+					return nil, errors.Join(eerr, v.Close())
+				}
+				if _, allDone, _, _ := summarizeShardProgress(owned, entries); allDone {
 					continue
+				}
+			} else {
+				raw, found, gerr := v.Get(keyspace.JobProgressKey(tbl.TenantTypeID(), 0, hdr.JobID))
+				if gerr != nil {
+					return nil, errors.Join(gerr, v.Close())
+				}
+				if found {
+					prog, derr := jobfmt.DecodeJobProgress(raw)
+					if derr != nil {
+						return nil, errors.Join(derr, v.Close())
+					}
+					if cur, done := prog.Cursor.(jobfmt.CursorBucketDone); done && cur.ThroughBucket >= keyspace.BucketCount-1 {
+						continue
+					}
 				}
 			}
 			out = append(out, PendingDDLTask{
@@ -370,8 +383,9 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 }
 
 // ReadShardProgress returns the decoded 0x27 progress record for jobID on
-// shardID, or found=false when none exists yet, reading locally applied state
-// without opening a foreground snapshot.
+// shardID (aggregating across all owned virtual buckets when tenantTypeID is
+// non-zero), or found=false when none exists yet, reading locally applied
+// state without opening a foreground snapshot.
 func (c *JobCoordinator) ReadShardProgress(_ context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error) {
 	var zero jobfmt.JobProgress
 	p, ok := c.processorFor(shardID)
@@ -381,6 +395,38 @@ func (c *JobCoordinator) ReadShardProgress(_ context.Context, shardID ids.ShardI
 	v, err := p.storage.View()
 	if err != nil {
 		return zero, false, snapshots.StateStopped()
+	}
+	if tenantTypeID != ids.NoTenantType {
+		sm, serr := shardMapOf(c.meta)
+		if serr != nil {
+			return zero, false, errors.Join(serr, v.Close())
+		}
+		owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tenantTypeID)
+		entries, eerr := scanJobProgressOnView(v.Scan, tenantTypeID, jobID)
+		if cerr := v.Close(); cerr != nil {
+			return zero, false, errors.Join(eerr, cerr)
+		}
+		if eerr != nil {
+			return zero, false, eerr
+		}
+		total, allDone, cur, anyFound := summarizeShardProgress(owned, entries)
+		if allDone {
+			return jobfmt.JobProgress{
+				JobID:         jobID,
+				StopSeq:       0,
+				ProcessedRows: total,
+				Cursor:        jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1},
+			}, true, nil
+		}
+		if !anyFound {
+			return zero, false, nil
+		}
+		return jobfmt.JobProgress{
+			JobID:         jobID,
+			StopSeq:       0,
+			ProcessedRows: total,
+			Cursor:        cur,
+		}, true, nil
 	}
 	raw, found, err := v.Get(keyspace.JobProgressKey(tenantTypeID, 0, jobID))
 	if cerr := v.Close(); cerr != nil {
@@ -770,11 +816,13 @@ func (c *JobCoordinator) updateJobProgressOnce(ctx context.Context, jobID ids.Jo
 	return err
 }
 
-// SweepOrphanProgress deletes 0x27 progress keys on shardID whose Meta job
-// record (0x06) is missing or terminal. It confirms Meta leadership and
-// applied state and re-reads all non-terminal 0x06 records on every retry
-// iteration. It returns the number of keys that it deleted, or no value when it
-// did not sweep: BackgroundPaused is set, or it has no processor for shardID.
+// SweepOrphanProgress deletes 0x27 progress keys and stale 0x2b subkey 0x02
+// row cursors on shardID whose Meta job record (0x06) is missing or terminal
+// (never deleting 0x2b cursors belonging to live local 0x2a single-partition
+// DML jobs). It confirms Meta leadership and applied state and re-reads all
+// non-terminal 0x06 records on every retry iteration. It returns the number
+// of keys that it deleted, or no value when it did not sweep: BackgroundPaused
+// is set, or it has no processor for shardID.
 func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -816,22 +864,55 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 		if ctrl.BackgroundPaused {
 			return opt.None[int](), nil
 		}
-		var orphans [][]byte
-		if seen == 0 {
-			v, err := p.storage.View()
-			if err != nil {
-				return opt.None[int](), snapshots.StateStopped()
-			}
-			err = v.Scan(keys.JobProgress.Tag(), keys.JobProgress.End(), func(key, _ []byte) error {
+		type orphanCursor struct {
+			key       []byte
+			activeKey []byte
+		}
+		var orphanProg [][]byte
+		var orphanCursors []orphanCursor
+		collectOrphans := func(scan func(lower, upper []byte, fn func(key, value []byte) error) error, get func(key []byte) ([]byte, bool, error)) error {
+			if serr := scan(keys.JobProgress.Tag(), keys.JobProgress.End(), func(key, _ []byte) error {
 				_, _, jid, derr := keyspace.DecodeJobProgressKey(key)
 				if derr != nil {
 					return derr
 				}
 				if _, ok := active[jid]; !ok {
-					orphans = append(orphans, append([]byte(nil), key...))
+					orphanProg = append(orphanProg, append([]byte(nil), key...))
 				}
 				return nil
+			}); serr != nil {
+				return serr
+			}
+			return scan(keys.JobData.Tag(), keys.JobData.End(), func(key, _ []byte) error {
+				ktn, jid, derr := keyspace.DecodeJobRowCursorKey(key)
+				if derr != nil {
+					return nil
+				}
+				if _, ok := active[jid]; ok {
+					return nil
+				}
+				activeKey, kerr := keyspace.ActiveDmlJobKey(ktn, jid)
+				if kerr != nil {
+					return kerr
+				}
+				if _, hasLocal, gerr := get(activeKey); gerr != nil {
+					return gerr
+				} else if hasLocal {
+					return nil
+				}
+				orphanCursors = append(orphanCursors, orphanCursor{
+					key:       append([]byte(nil), key...),
+					activeKey: activeKey,
+				})
+				return nil
 			})
+		}
+		if seen == 0 {
+			v, err := p.storage.View()
+			if err != nil {
+				return opt.None[int](), snapshots.StateStopped()
+			}
+			err = collectOrphans(v.Scan, v.Get)
 			if cerr := v.Close(); cerr != nil {
 				return opt.None[int](), errors.Join(err, cerr)
 			}
@@ -843,16 +924,7 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			if err != nil {
 				return opt.None[int](), err
 			}
-			err = s.Scan(keys.JobProgress.Tag(), keys.JobProgress.End(), func(key, _ []byte) error {
-				_, _, jid, derr := keyspace.DecodeJobProgressKey(key)
-				if derr != nil {
-					return derr
-				}
-				if _, ok := active[jid]; !ok {
-					orphans = append(orphans, append([]byte(nil), key...))
-				}
-				return nil
-			})
+			err = collectOrphans(s.Scan, s.Get)
 			if cerr := s.Close(); cerr != nil {
 				return opt.None[int](), errors.Join(err, cerr)
 			}
@@ -860,7 +932,7 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 				return opt.None[int](), err
 			}
 		}
-		if len(orphans) == 0 {
+		if len(orphanProg) == 0 && len(orphanCursors) == 0 {
 			return opt.Some(0), nil
 		}
 		s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
@@ -868,13 +940,37 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			return opt.None[int](), err
 		}
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
-		for _, k := range orphans {
+		deleted := 0
+		for _, k := range orphanProg {
 			if _, _, gerr := tx.Get(nil, k); gerr != nil {
 				return opt.None[int](), abort(tx, gerr)
 			}
 			if derr := tx.Delete(k); derr != nil {
 				return opt.None[int](), abort(tx, derr)
 			}
+			deleted++
+		}
+		for _, oc := range orphanCursors {
+			if _, hasLocal, gerr := tx.Get(nil, oc.activeKey); gerr != nil {
+				return opt.None[int](), abort(tx, gerr)
+			} else if hasLocal {
+				continue
+			}
+			if _, found, gerr := tx.Get(nil, oc.key); gerr != nil {
+				return opt.None[int](), abort(tx, gerr)
+			} else if !found {
+				continue
+			}
+			if derr := tx.Delete(oc.key); derr != nil {
+				return opt.None[int](), abort(tx, derr)
+			}
+			deleted++
+		}
+		if deleted == 0 {
+			if cerr := tx.Close(); cerr != nil {
+				return opt.None[int](), cerr
+			}
+			return opt.Some(0), nil
 		}
 		_, err = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
 		if cf, isConflict := errors.AsType[conflictError](err); isConflict && ctx.Err() == nil {
@@ -884,7 +980,7 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 		if err != nil {
 			return opt.None[int](), err
 		}
-		return opt.Some(len(orphans)), nil
+		return opt.Some(deleted), nil
 	}
 }
 
@@ -916,207 +1012,4 @@ func truncateUTF8(s string, maxBytes int) string {
 		maxBytes--
 	}
 	return s[:maxBytes]
-}
-
-// FinishedJobInfo carries the metadata needed to evaluate finished-job
-// retention for one terminal 0x06 job record.
-type FinishedJobInfo struct {
-	ID         ids.JobID
-	FinishedAt ids.EpochMicros
-	Bytes      int64
-}
-
-// JobShardCounts holds per-state job counts and total encoded 0x06 record
-// bytes (key + value) for one shard.
-type JobShardCounts struct {
-	ShardID     ids.ShardID
-	Running     uint64
-	Paused      uint64
-	Succeeded   uint64
-	Failed      uint64
-	Killed      uint64
-	RecordBytes uint64
-}
-
-// JobShardSnapshot bundles a shard's job counts, terminal records, and the
-// shard leader wall-clock timestamp observed alongside them.
-type JobShardSnapshot struct {
-	Counts    JobShardCounts
-	Finished  []FinishedJobInfo
-	LeaderNow ids.EpochMicros
-}
-
-// JobScanChunk is the maximum number of 0x06 job records scanned in one
-// retention step.
-const JobScanChunk = 1000
-
-// JobShardSnapshotChunk holds one bounded chunk of persisted 0x06 job records
-// scanned from a shard. Next is present when additional records remain at or
-// after Next.
-type JobShardSnapshotChunk struct {
-	Counts    JobShardCounts
-	Finished  []FinishedJobInfo
-	LeaderNow ids.EpochMicros
-	Next      opt.Val[ids.JobID]
-}
-
-var errJobChunkFull = errors.New("job snapshot chunk limit reached")
-
-// ReadShardJobSnapshot reads all persisted 0x06 job records on shardID from
-// locally applied state without opening a foreground snapshot, pairing them
-// with the shard leader's current wall-clock timestamp.
-func (c *JobCoordinator) ReadShardJobSnapshot(_ context.Context, shardID ids.ShardID) (JobShardSnapshot, error) {
-	chunk, err := c.readShardJobSnapshot(shardID, opt.None[ids.JobID](), opt.None[int]())
-	if err != nil {
-		return JobShardSnapshot{}, err
-	}
-	return JobShardSnapshot{
-		Counts:    chunk.Counts,
-		Finished:  chunk.Finished,
-		LeaderNow: chunk.LeaderNow,
-	}, nil
-}
-
-// ReadShardJobSnapshotChunk reads at most limit persisted 0x06 job records on
-// shardID starting at startFrom (or the beginning of keys.Job when absent),
-// returning Next when more records remain.
-func (c *JobCoordinator) ReadShardJobSnapshotChunk(_ context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (JobShardSnapshotChunk, error) {
-	if limit <= 0 {
-		return JobShardSnapshotChunk{}, fmt.Errorf("job snapshot chunk limit %d must be positive", limit)
-	}
-	return c.readShardJobSnapshot(shardID, startFrom, opt.Some(limit))
-}
-
-func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit opt.Val[int]) (JobShardSnapshotChunk, error) {
-	p, ok := c.processorFor(shardID)
-	if !ok {
-		return JobShardSnapshotChunk{}, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
-	}
-	v, err := p.storage.View()
-	if err != nil {
-		return JobShardSnapshotChunk{}, snapshots.StateStopped()
-	}
-	lower := keys.Job.Tag()
-	if startID, hasStart := startFrom.Get(); hasStart {
-		lower = keyspace.JobKey(startID)
-	}
-	maxRecords, bounded := limit.Get()
-	chunk := JobShardSnapshotChunk{
-		Counts:    JobShardCounts{ShardID: shardID},
-		LeaderNow: ids.EpochMicrosOf(p.adj.LeaderTime().Truncate(time.Microsecond)),
-	}
-	read := 0
-	scanErr := v.Scan(lower, keys.Job.End(), func(key, value []byte) error {
-		if bounded && read == maxRecords {
-			nextID, derr := keyspace.DecodeJobKey(key)
-			if derr != nil {
-				return derr
-			}
-			chunk.Next = opt.Some(nextID)
-			return errJobChunkFull
-		}
-		read++
-		sum, derr := jobfmt.DecodeJobRecordSummary(value)
-		if derr != nil {
-			return derr
-		}
-		sz := int64(len(key) + len(value))
-		chunk.Counts.RecordBytes += uint64(sz)
-		switch sum.State {
-		case jobfmt.JobStateRunning:
-			chunk.Counts.Running++
-		case jobfmt.JobStatePaused:
-			chunk.Counts.Paused++
-		case jobfmt.JobStateSucceeded:
-			chunk.Counts.Succeeded++
-		case jobfmt.JobStateFailed:
-			chunk.Counts.Failed++
-		case jobfmt.JobStateKilled:
-			chunk.Counts.Killed++
-		}
-		if sum.State.IsTerminal(sum.Kind) {
-			if fin, hasFin := sum.FinishedAt.Get(); hasFin {
-				chunk.Finished = append(chunk.Finished, FinishedJobInfo{
-					ID:         sum.ID,
-					FinishedAt: fin,
-					Bytes:      sz,
-				})
-			}
-		}
-		return nil
-	})
-	if errors.Is(scanErr, errJobChunkFull) {
-		scanErr = nil
-	}
-	if cerr := v.Close(); cerr != nil {
-		return JobShardSnapshotChunk{}, errors.Join(scanErr, cerr)
-	}
-	if scanErr != nil {
-		return JobShardSnapshotChunk{}, scanErr
-	}
-	return chunk, nil
-}
-
-// DeleteShardJobs transactionally deletes terminal 0x06 job records named by
-// jobIDs on shardID. It skips records that are missing or no longer terminal,
-// quiesces silently when ControlState.BackgroundPaused is true, and commits
-// with DiskFullAllowInternal because deletions reclaim space.
-func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error) {
-	if len(jobIDs) == 0 {
-		return 0, false, nil
-	}
-	p, ok := c.processorFor(shardID)
-	if !ok {
-		return 0, false, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
-	}
-	var seen logentry.LSN
-	for {
-		paused, perr := c.IsBackgroundPaused(ctx)
-		if perr != nil {
-			return 0, false, perr
-		}
-		if paused {
-			return 0, true, nil
-		}
-		s, serr := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
-		if serr != nil {
-			return 0, false, serr
-		}
-		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
-		if shardID == shardmap.MetaID {
-			ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
-			if cerr != nil {
-				return 0, false, abort(tx, cerr)
-			}
-			if ctrl.BackgroundPaused {
-				return 0, true, tx.Close()
-			}
-		}
-		var n int
-		for _, jid := range jobIDs {
-			rec, found, rerr := readMetaJobInTx(tx, jid)
-			if rerr != nil {
-				return 0, false, abort(tx, rerr)
-			}
-			if !found || rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
-				continue
-			}
-			if derr := tx.Delete(keyspace.JobKey(jid)); derr != nil {
-				return 0, false, abort(tx, derr)
-			}
-			n++
-		}
-		if n == 0 {
-			return 0, false, tx.Close()
-		}
-		_, cerr := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
-		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
-			seen = max(seen, cf.last)
-			continue
-		}
-		if cerr != nil {
-			return 0, false, cerr
-		}
-		return n, false, nil
-	}
 }

@@ -36,7 +36,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		want   reasons.Error
 	}{
 		{"an UPDATE of one tenant", tn, "START JOB UPDATE t SET s = 'x' WHERE id = $p1", id, reasons.Error{}},
-		{"a DELETE across the tenants", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
+		{"a DELETE across the tenants", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM t WHERE id = $p1", id, reasons.Error{}},
 		{"an ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.Error{}},
 		{"an ALTER TABLE with a tenant ID", tn, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.InvalidRequest},
 		{"CROSS TENANT with a tenant ID", tn, "START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
@@ -125,7 +125,7 @@ func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 		want   reasons.Error
 	}{
 		{"a DELETE of one tenant", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", id, reasons.Error{}},
-		{"a DELETE across the tenants", tenant.Key{}, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.Unimplemented},
+		{"a DELETE across the tenants", tenant.Key{}, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.Error{}},
 		{"CROSS TENANT with a tenant ID", tn, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
 		{"a parameter that the request omits", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", nil, reasons.InvalidRequest},
 		{"a parameter that the statement does not have", tn, "EXPLAIN START JOB DELETE FROM t", id, reasons.InvalidRequest},
@@ -174,7 +174,8 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 		want   reasons.Error
 	}{
 		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil, reasons.Error{}},
-		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", nil, reasons.Unimplemented},
+		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
+		{"CROSS TENANT INSERT", tenant.Key{}, "START JOB CROSS TENANT INSERT INTO jt (id) SELECT id FROM jt", nil, reasons.Unimplemented},
 		{"one tenant", tn, "START JOB INSERT INTO jt (id) SELECT id FROM jt", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
 		{"no tenant", tenant.Key{}, "START JOB INSERT INTO g (id) SELECT id FROM g", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
 	} {

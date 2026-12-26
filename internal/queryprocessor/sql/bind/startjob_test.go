@@ -20,7 +20,7 @@ func TestStartJobBindsItsStatement(t *testing.T) {
 		want reasons.Error
 	}{
 		{"START JOB UPDATE t SET s = $s WHERE id = $id", reasons.Error{}},
-		{"START JOB CROSS TENANT UPDATE t SET s = 'x'", reasons.Unimplemented},
+		{"START JOB CROSS TENANT UPDATE t SET s = 'x'", reasons.InvalidRequest},
 		{"START JOB DELETE FROM t WHERE id < $id", reasons.Error{}},
 		{"START JOB INSERT INTO t (id) SELECT id + 100 FROM t", reasons.Unimplemented},
 		{"START JOB INSERT INTO t (id) VALUES (1)", reasons.InvalidRequest},

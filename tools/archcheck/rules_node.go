@@ -56,6 +56,7 @@ var nodeComponents = map[string]Component{
 		MayTestUse: []string{
 			"backup/objstore",
 			"format/backupfmt",
+			"format/jobfmt",
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
 			"queryprocessor/auth/internalcap",

@@ -136,13 +136,13 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, items, where, lazy, uq := uniqueOrderTables(t)
-			opts := PageScanOptions{Need: codec.Every(), Where: where, ScanLimit: UnlimitedPageScan()}
+			opts := PageScanOptions{Where: where, ScanLimit: UnlimitedPageScan()}
 			if c.links {
 				opts.LazyLinks = lazy
 			}
 			tx.resetCounters()
 			var got []int64
-			res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, opts, func(row codec.Row, _ int) (PageAction, error) {
+			res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, codec.Every(), nil, opts, func(row codec.Row, _ int) (PageAction, error) {
 				id := row.Values[0].AsInt64()
 				got = append(got, id)
 				if id == c.last {
@@ -169,7 +169,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	t.Run("cutoff at a row out of where", func(t *testing.T) {
 		tx, items, where, _, uq := uniqueOrderTables(t)
 		var got []int64
-		res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, PageScanOptions{Need: codec.Every(), Reverse: true, Where: where, ScanLimit: mustBytesLimit(t, 1)}, func(row codec.Row, _ int) (PageAction, error) {
+		res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, codec.Every(), nil, PageScanOptions{Reverse: true, Where: where, ScanLimit: mustBytesLimit(t, 1)}, func(row codec.Row, _ int) (PageAction, error) {
 			got = append(got, row.Values[0].AsInt64())
 			return PageContinue, nil
 		})
@@ -184,7 +184,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	t.Run("bitmap scan", func(t *testing.T) {
 		tx, items, where, lazy, uq := uniqueOrderTables(t)
 		var got []int64
-		if err := ScanBitmap(source.TransactionalScan(tx, tx), statement(t), items, BitmapScanOptions{Need: codec.Every(), Where: where, LazyLinks: lazy, OrderByKey: true, KeyRange: Range{Key: uq}}, func(row codec.Row, _ int) (bool, error) {
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), statement(t), items, codec.Every(), BitmapScanOptions{Where: where, LazyLinks: lazy, OrderByKey: true, KeyRange: Range{Key: uq}}, func(row codec.Row, _ int) (bool, error) {
 			got = append(got, row.Values[0].AsInt64())
 			return true, nil
 		}); err != nil {

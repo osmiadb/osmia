@@ -666,7 +666,7 @@ var errRecorded = errors.New("the range is recorded")
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
 func Scan(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
-	return scanRows(tx, acct, t, r, cols, need, src, false, rowSink{row: fn})
+	return scanRows(tx, acct, t, r, cols, need, src, false, anyRowSink{fn: fn})
 }
 
 // ScanReverse reads the rows of t in the ranges of r through tx as Scan
@@ -676,7 +676,7 @@ func Scan(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range,
 // that fn stopped at up to the end of the range. A scan of every tenant of
 // t calls Keep only for the tenants of r.Tenants.Keys.
 func ScanReverse(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
-	return scanRows(tx, acct, t, r, cols, need, src, true, rowSink{row: fn})
+	return scanRows(tx, acct, t, r, cols, need, src, true, anyRowSink{fn: fn})
 }
 
 // scanRows reads the rows of t in the ranges of r through tx as Scan does,
@@ -687,13 +687,9 @@ func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 	}
 	reader := cells.New(tx, acct)
 	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {
-		kv, err := reader.Decode(t, bytes.Clone(key), value, need)
-		if err != nil {
-			return false, err
-		}
 		size := len(key) + len(value)
 		acct.AddScanBytes(uint64(size))
-		return out.sendKV(kv, size)
+		return decodeSendRow(out, reader, t, bytes.Clone(key), value, need, size, nil)
 	})
 }
 

@@ -1,6 +1,8 @@
 package access
 
 import (
+	"fmt"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -11,104 +13,192 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// rowSink delivers either a general codec.Row (which may come from a covering
-// index or .cpart projection) or strictly a KV-decoded codec.KVRow.
-type rowSink struct {
-	row func(codec.Row, int) (bool, error)
-	kv  func(codec.KVRow, int) (bool, error)
+// rowSink is a sealed sum of a general codec.Row sink (which may receive
+// covering-index or .cpart rows) and a KV-only codec.KVRow sink. Only
+// anyRowSink offers sendRow, so non-KV branches cannot target a kvRowSink.
+type rowSink interface {
+	rowSink()
+	pageSink() pageRowSink
 }
 
-func (s rowSink) sendKV(kr codec.KVRow, size int) (bool, error) {
-	if s.kv != nil {
-		return s.kv(kr, size)
-	}
-	return s.row(kr.Row(), size)
+type anyRowSink struct {
+	fn func(codec.Row, int) (bool, error)
 }
 
-func (s rowSink) sendNonKV(r codec.Row, size int) (bool, error) {
-	if s.kv != nil {
-		panic("access: non-KV row emitted to KV-only scan")
-	}
-	return s.row(r, size)
+func (anyRowSink) rowSink() {}
+
+func (s anyRowSink) sendRow(r codec.Row, size int) (bool, error) {
+	return s.fn(r, size)
 }
 
-func (s rowSink) kvOnly() bool { return s.kv != nil }
-
-func (s rowSink) pageSink() pageRowSink {
-	if s.kv != nil {
-		return pageRowSink{kv: func(kr codec.KVRow, size int) (PageAction, error) {
-			more, err := s.kv(kr, size)
-			if err != nil || !more {
-				return PageStop, err
-			}
-			return PageContinue, nil
-		}}
-	}
-	return pageRowSink{row: func(row codec.Row, size int) (PageAction, error) {
-		more, err := s.row(row, size)
-		if err != nil || !more {
-			return PageStop, err
-		}
-		return PageContinue, nil
+func (s anyRowSink) pageSink() pageRowSink {
+	return anyPageSink{fn: func(r codec.Row, size int) (PageAction, error) {
+		return pageMore(s.fn(r, size))
 	}}
 }
 
-// pageRowSink delivers either a general codec.Row or strictly a codec.KVRow
-// for paginated scans.
-type pageRowSink struct {
-	row func(codec.Row, int) (PageAction, error)
-	kv  func(codec.KVRow, int) (PageAction, error)
+type kvRowSink struct {
+	fn func(codec.KVRow, int) (bool, error)
 }
 
-func (s pageRowSink) sendKV(kr codec.KVRow, size int) (PageAction, error) {
-	if s.kv != nil {
-		return s.kv(kr, size)
+func (kvRowSink) rowSink() {}
+
+func (s kvRowSink) pageSink() pageRowSink {
+	return kvPageSink{fn: func(kr codec.KVRow, size int) (PageAction, error) {
+		return pageMore(s.fn(kr, size))
+	}}
+}
+
+// pageRowSink is a sealed sum of a general paginated codec.Row sink and a
+// KV-only paginated codec.KVRow sink.
+type pageRowSink interface {
+	pageRowSink()
+}
+
+type anyPageSink struct {
+	fn func(codec.Row, int) (PageAction, error)
+}
+
+func (anyPageSink) pageRowSink() {}
+
+func (s anyPageSink) sendRow(r codec.Row, size int) (PageAction, error) {
+	return s.fn(r, size)
+}
+
+type kvPageSink struct {
+	fn func(codec.KVRow, int) (PageAction, error)
+}
+
+func (kvPageSink) pageRowSink() {}
+
+// crossLinkSink is a sealed sum of a general paginated cross-link codec.Row
+// sink and a KV-only paginated cross-link codec.KVRow sink.
+type crossLinkSink interface {
+	crossLinkSink()
+}
+
+type anyCrossLinkSink struct {
+	fn func(codec.Row, types.Value, int) (PageAction, error)
+}
+
+func (anyCrossLinkSink) crossLinkSink() {}
+
+type kvCrossLinkSink struct {
+	fn func(codec.KVRow, types.Value, int) (PageAction, error)
+}
+
+func (kvCrossLinkSink) crossLinkSink() {}
+
+func pageMore(more bool, err error) (PageAction, error) {
+	if err != nil || !more {
+		return PageStop, err
 	}
-	return s.row(kr.Row(), size)
+	return PageContinue, nil
 }
 
-func (s pageRowSink) sendNonKV(r codec.Row, size int) (PageAction, error) {
-	if s.kv != nil {
-		panic("access: non-KV row emitted to KV-only scan")
+func decodeSendRow(out rowSink, reader cells.Reader, t codec.Table, key, value []byte, need codec.Need, size int, check func([]types.Value) (bool, error)) (bool, error) {
+	switch s := out.(type) {
+	case anyRowSink:
+		row, err := reader.DecodeRead(t, key, value, need)
+		if err != nil {
+			return false, err
+		}
+		if check != nil {
+			if ok, err := check(row.Values); err != nil || !ok {
+				return err == nil, err
+			}
+		}
+		return s.fn(row, size)
+	case kvRowSink:
+		kv, err := reader.Decode(t, key, value, need)
+		if err != nil {
+			return false, err
+		}
+		if check != nil {
+			if ok, err := check(kv.Values()); err != nil || !ok {
+				return err == nil, err
+			}
+		}
+		return s.fn(kv, size)
+	default:
+		return false, fmt.Errorf("access: unknown rowSink %T", out)
 	}
-	return s.row(r, size)
 }
 
-func (s pageRowSink) kvOnly() bool { return s.kv != nil }
+func decodeSendPage(out pageRowSink, reader cells.Reader, t codec.Table, key, value []byte, need codec.Need, size int, after func([]types.Value) (cursor []types.Value, emit bool, err error)) (PageAction, error) {
+	switch s := out.(type) {
+	case anyPageSink:
+		row, err := reader.DecodeRead(t, key, value, need)
+		if err != nil {
+			return PageStop, err
+		}
+		if after != nil {
+			cursor, emit, err := after(row.Values)
+			if err != nil {
+				return PageStop, err
+			}
+			if !emit {
+				return PageContinue, nil
+			}
+			if cursor != nil {
+				row = row.WithCursor(cursor)
+			}
+		}
+		return s.fn(row, size)
+	case kvPageSink:
+		kv, err := reader.Decode(t, key, value, need)
+		if err != nil {
+			return PageStop, err
+		}
+		if after != nil {
+			cursor, emit, err := after(kv.Values())
+			if err != nil {
+				return PageStop, err
+			}
+			if !emit {
+				return PageContinue, nil
+			}
+			if cursor != nil {
+				kv = kv.WithCursor(cursor)
+			}
+		}
+		return s.fn(kv, size)
+	default:
+		return PageStop, fmt.Errorf("access: unknown pageRowSink %T", out)
+	}
+}
 
 // ScanKV reads table_row KV entries of t in r and passes strictly KV-decoded
 // codec.KVRow values to fn (never covering-index or .cpart rows).
 func ScanKV(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, need codec.Need, src catalog.ReadSource, fn func(row codec.KVRow, size int) (bool, error)) error {
-	return scanRows(tx, acct, t, r, nil, need, src, false, rowSink{kv: fn})
+	return scanRows(tx, acct, t, r, nil, need, src, false, kvRowSink{fn: fn})
 }
 
 // ScanReverseKV reads table_row KV entries of t in r in reverse key order and
 // passes strictly KV-decoded codec.KVRow values to fn.
 func ScanReverseKV(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, need codec.Need, src catalog.ReadSource, fn func(row codec.KVRow, size int) (bool, error)) error {
-	return scanRows(tx, acct, t, r, nil, need, src, true, rowSink{kv: fn})
+	return scanRows(tx, acct, t, r, nil, need, src, true, kvRowSink{fn: fn})
 }
 
 // ScanBitmapKV reads table_row KV entries matching opts and passes strictly
 // KV-decoded codec.KVRow values to fn (ignoring opts.Columns and opts.Columnar).
-func ScanBitmapKV(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapScanOptions, fn func(row codec.KVRow, size int) (bool, error)) error {
+func ScanBitmapKV(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, fn func(row codec.KVRow, size int) (bool, error)) error {
 	opts.Columns = nil
 	opts.Columnar = nil
-	return scanBitmap(tx, acct, t, opts, rowSink{kv: fn})
+	return scanBitmap(tx, acct, t, need, opts, kvRowSink{fn: fn})
 }
 
 // ScanBitmapPageKV reads table_row KV entries in bitmap index order and passes
 // strictly KV-decoded codec.KVRow values to fn (ignoring opts.Columns).
-func ScanBitmapPageKV(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, fn func(row codec.KVRow, size int) (PageAction, error)) (BitmapPageResult, error) {
+func ScanBitmapPageKV(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapPageOptions, fn func(row codec.KVRow, size int) (PageAction, error)) (BitmapPageResult, error) {
 	opts.Columns = nil
-	return scanBitmapPage(tx, acct, t, opts, pageRowSink{kv: fn})
+	return scanBitmapPage(tx, acct, t, need, opts, kvPageSink{fn: fn})
 }
 
 // ScanCrossLinkPageKV reads table_row KV entries in 1-hop cross-link order
 // and passes strictly KV-decoded codec.KVRow values to fn.
-func ScanCrossLinkPageKV(tx source.ScanSource, acct *account.Statement, t codec.Table, opts CrossLinkPageOptions, fn func(row codec.KVRow, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
-	return scanCrossLinkPage(tx, acct, t, opts, func(kr codec.KVRow, orderVal types.Value, size int) (PageAction, error) {
-		return fn(kr, orderVal, size)
-	})
+func ScanCrossLinkPageKV(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts CrossLinkPageOptions, fn func(row codec.KVRow, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
+	return scanCrossLinkPage(tx, acct, t, need, opts, kvCrossLinkSink{fn: fn})
 }
 
 func needWithExtras(width int, base codec.Need, add func(*codec.NeedBuilder)) codec.Need {
@@ -188,8 +278,8 @@ func decodeColumns(tx source.ScanSource, acct *account.Statement, t codec.Table,
 	for _, pos := range cols {
 		nb.Value(int(pos))
 	}
-	kv, err := cells.New(tx, acct).Decode(t, key, val, nb.Build())
-	return kv.Values(), err
+	row, err := cells.New(tx, acct).DecodeRead(t, key, val, nb.Build())
+	return row.Values, err
 }
 
 func decodeHopRow(tx source.ScanSource, acct *account.Statement, t codec.Table, key, val []byte, cols []scanplan.LinkCol[catalog.ReadSource]) ([]types.Value, ids.RowID, error) {
@@ -197,6 +287,6 @@ func decodeHopRow(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 	for _, col := range cols {
 		b.Value(int(col.ColPos))
 	}
-	kv, err := cells.New(tx, acct).Decode(t, key, val, b.Build())
-	return kv.Values(), kv.RowID(), err
+	row, err := cells.New(tx, acct).DecodeRead(t, key, val, b.Build())
+	return row.Values, row.RowID(), err
 }

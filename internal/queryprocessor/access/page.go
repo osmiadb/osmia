@@ -135,8 +135,6 @@ type PageScanOptions struct {
 	// holds NULL in the columns of the constraint. It reads no row of such
 	// an entry, unless the scan stops past ScanLimit right after it.
 	NonNullKey bool
-	// Need selects which columns to decode from table_row KV entries.
-	Need codec.Need
 }
 
 // PageAction controls ScanPage after each processed entry.
@@ -299,11 +297,11 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
-	return scanPage(tx, acct, t, r, src, opts, pageRowSink{row: fn})
+func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, need codec.Need, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
+	return scanPage(tx, acct, t, r, need, src, opts, anyPageSink{fn: fn})
 }
 
-func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, opts PageScanOptions, out pageRowSink) (PageScanResult, error) {
+func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, need codec.Need, src catalog.ReadSource, opts PageScanOptions, out pageRowSink) (PageScanResult, error) {
 	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var clipLower, clipUpper []byte
 	if opts.Boundary != nil {
@@ -384,6 +382,20 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		}
 	}
 
+	// Build each Need once per scan instead of per row.
+	rowNeed := probeNeed(len(t.Def.Columns), need, lazyProbes)
+	var (
+		lookaheadNeed codec.Need
+		entryRowNeed  codec.Need
+	)
+	if len(lazyProbes) > 0 {
+		lookaheadNeed = probesOnlyNeed(len(t.Def.Columns), lazyProbes)
+	}
+	if entries != nil {
+		entryRowNeed = entryNeed(len(t.Def.Columns), need, entries, lazyProbes)
+	}
+	reader := cells.New(tx, acct)
+
 	// inWhere reports whether the row with the value rowVal is in whereBM.
 	inWhere := func(rowVal []byte) (bool, error) {
 		rowID, _, err := codec.DecodeRowIDPrefix(t.Def.ID, rowVal)
@@ -442,13 +454,12 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 				return false, err
 			}
 		}
-		kv, err := cells.New(tx, acct).Decode(t, rowKey, rowVal, probesOnlyNeed(len(t.Def.Columns), lazyProbes))
+		row, err := reader.DecodeRead(t, rowKey, rowVal, lookaheadNeed)
 		if err != nil {
 			return false, err
 		}
-		values := kv.Values()
 		for _, p := range lazyProbes {
-			ok, err := p.probeRowValues(tx, acct, values, nil)
+			ok, err := p.probeRowValues(tx, acct, row.Values, nil)
 			if err != nil || !ok {
 				return false, err
 			}
@@ -522,23 +533,20 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 						return nil
 					}
 				}
-				rowNeed := probeNeed(len(t.Def.Columns), opts.Need, lazyProbes)
-				kv, err := cells.New(tx, acct).Decode(t, bytes.Clone(key), value, rowNeed)
-				if err != nil {
-					return err
-				}
-				values := kv.Values()
-				res.LastScannedRow = values
-				for _, p := range lazyProbes {
-					ok, err := p.probeRowValues(tx, acct, values, &res.ScannedBytes)
-					if err != nil {
-						return err
+				var err error
+				mode, err = decodeSendPage(out, reader, t, bytes.Clone(key), value, rowNeed, int(entrySize), func(values []types.Value) ([]types.Value, bool, error) {
+					res.LastScannedRow = values
+					for _, p := range lazyProbes {
+						ok, perr := p.probeRowValues(tx, acct, values, &res.ScannedBytes)
+						if perr != nil {
+							return nil, false, perr
+						}
+						if !ok {
+							return nil, false, nil
+						}
 					}
-					if !ok {
-						return nil
-					}
-				}
-				mode, err = out.sendKV(kv, int(entrySize))
+					return nil, true, nil
+				})
 				if err != nil {
 					return err
 				}
@@ -601,35 +609,28 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			if err := tx.RecordReadKey(src, rowKey); err != nil {
 				return err
 			}
-			rowNeed := entryNeed(len(t.Def.Columns), opts.Need, entries, lazyProbes)
-			kv, err := cells.New(tx, acct).Decode(t, rowKey, rowVal, rowNeed)
-			if err != nil {
-				return err
-			}
-			values := kv.Values()
-			cursor, err := entries.CursorValues(values, entryVals)
-			if err != nil {
-				return err
-			}
-			passed = nil
-			if cursor != nil {
-				res.LastScannedRow = cursor
-			} else {
-				res.LastScannedRow = values
-			}
-			for _, p := range lazyProbes {
-				ok, err := p.probeRowValues(tx, acct, values, &res.ScannedBytes)
-				if err != nil {
-					return err
+			mode, err = decodeSendPage(out, reader, t, rowKey, rowVal, entryRowNeed, len(rowKey)+len(rowVal), func(values []types.Value) ([]types.Value, bool, error) {
+				cursor, cerr := entries.CursorValues(values, entryVals)
+				if cerr != nil {
+					return nil, false, cerr
 				}
-				if !ok {
-					return nil
+				passed = nil
+				if cursor != nil {
+					res.LastScannedRow = cursor
+				} else {
+					res.LastScannedRow = values
 				}
-			}
-			if cursor != nil {
-				kv = kv.WithCursor(cursor)
-			}
-			mode, err = out.sendKV(kv, len(rowKey)+len(rowVal))
+				for _, p := range lazyProbes {
+					ok, perr := p.probeRowValues(tx, acct, values, &res.ScannedBytes)
+					if perr != nil {
+						return nil, false, perr
+					}
+					if !ok {
+						return nil, false, nil
+					}
+				}
+				return cursor, true, nil
+			})
 			if err != nil {
 				return err
 			}
@@ -654,7 +655,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 	if res.CutOff && passed != nil {
 		// The token of the cutoff holds the place of the row in each item
 		// of ORDER BY, and items can follow the columns of the constraint.
-		if res.LastScannedRow, err = passedRow(tx, acct, t, entries, src, passed, opts.Need); err != nil {
+		if res.LastScannedRow, err = passedRow(tx, acct, t, entries, src, passed, entryRowNeed); err != nil {
 			return res, err
 		}
 	}
@@ -682,14 +683,13 @@ func passedRow(tx source.ScanSource, acct *account.Statement, t codec.Table, e *
 	if err := tx.RecordReadKey(src, rowKey); err != nil {
 		return nil, err
 	}
-	kv, err := cells.New(tx, acct).Decode(t, rowKey, rowVal, entryNeed(len(t.Def.Columns), need, e, nil))
+	row, err := cells.New(tx, acct).DecodeRead(t, rowKey, rowVal, need)
 	if err != nil {
 		return nil, err
 	}
-	values := kv.Values()
-	cursor, err := e.CursorValues(values, entryVals)
+	cursor, err := e.CursorValues(row.Values, entryVals)
 	if cursor != nil || err != nil {
 		return cursor, err
 	}
-	return values, nil
+	return row.Values, nil
 }

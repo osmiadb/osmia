@@ -3,11 +3,14 @@ package queryprocessor
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -192,11 +195,7 @@ func TestUpdatePreservesRawFieldsAndDropsResidualAndDeleteOnlyColumns(t *testing
 		t.Fatal("row 1 missing")
 	}
 	ct1 := codec.Prepare(catalog.TableRef{Def: mustTable(t, l, "raw_t"), Name: "public.raw_t"})
-	st1, err := ct1.DecodeStored(k1, v1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantSmallRaw, ok := st1.RawField(smallColID)
+	wantSmallRaw, ok := rawFieldInRow(t, ct1.Def.ID, v1, smallColID)
 	if !ok {
 		t.Fatal("missing raw field for small_unread")
 	}
@@ -207,35 +206,34 @@ func TestUpdatePreservesRawFieldsAndDropsResidualAndDeleteOnlyColumns(t *testing
 	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	k2, v2, ok := qpRawRow(t, l, "raw_t", []types.Value{types.Int64Value(1)})
+	_, v2, ok := qpRawRow(t, l, "raw_t", []types.Value{types.Int64Value(1)})
 	if !ok {
 		t.Fatal("row 1 missing after UPDATE")
 	}
-	st2, err := ct1.DecodeStored(k2, v2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotSmallRaw, ok := st2.RawField(smallColID)
+	gotSmallRaw, ok := rawFieldInRow(t, ct1.Def.ID, v2, smallColID)
 	if !ok || !bytes.Equal(gotSmallRaw, wantSmallRaw) {
 		t.Fatalf("small_unread raw bytes changed: got (%x, %v), want %x", gotSmallRaw, ok, wantSmallRaw)
 	}
-	if st2.HasField(origColID) {
+	fids2, err := codec.RowFieldIDs(ct1.Def.ID, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(fids2, origColID) {
 		t.Fatalf("absent HasOriginDefault column %d was materialized on UPDATE", origColID)
 	}
 
 	// DROP COLUMN old_col: UPDATE of x removes old_col's residual field ID.
 	batch(t, l, step("ALTER TABLE raw_t DROP COLUMN old_col"))
 	defAfterDrop := mustTable(t, l, "raw_t")
-	kBeforeDropUpd, vBeforeDropUpd, ok := qpRawRow(t, l, "raw_t", []types.Value{types.Int64Value(1)})
+	_, vBeforeDropUpd, ok := qpRawRow(t, l, "raw_t", []types.Value{types.Int64Value(1)})
 	if !ok {
 		t.Fatal("row 1 missing after DROP COLUMN")
 	}
-	ctDrop := codec.Prepare(catalog.TableRef{Def: defAfterDrop, Name: "public.raw_t"})
-	stBeforeDropUpd, err := ctDrop.DecodeStored(kBeforeDropUpd, vBeforeDropUpd)
+	fidsBeforeDropUpd, err := codec.RowFieldIDs(defAfterDrop.ID, vBeforeDropUpd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !stBeforeDropUpd.HasField(oldColID) {
+	if !slices.Contains(fidsBeforeDropUpd, oldColID) {
 		t.Fatalf("expected residual dropped column %d before UPDATE", oldColID)
 	}
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
@@ -247,12 +245,12 @@ func TestUpdatePreservesRawFieldsAndDropsResidualAndDeleteOnlyColumns(t *testing
 	if !ok {
 		t.Fatal("row 1 missing after UPDATE following DROP COLUMN")
 	}
-	stAfterDropUpd, err := ctDrop.DecodeStored(kAfterDropUpd, vAfterDropUpd)
+	fidsAfterDropUpd, err := codec.RowFieldIDs(defAfterDrop.ID, vAfterDropUpd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stAfterDropUpd.HasField(oldColID) {
-		t.Fatalf("UPDATE retained dropped column %d: fields=%v", oldColID, stAfterDropUpd.FieldIDs())
+	if slices.Contains(fidsAfterDropUpd, oldColID) {
+		t.Fatalf("UPDATE retained dropped column %d: fields=%v", oldColID, fidsAfterDropUpd)
 	}
 
 	// StageDeleteOnly column: UPDATE of x omits its field ID.
@@ -290,17 +288,154 @@ func TestUpdatePreservesRawFieldsAndDropsResidualAndDeleteOnlyColumns(t *testing
 	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	kAfterDelUpd, vAfterDelUpd, ok := qpRawRow(t, l, "raw_t", []types.Value{types.Int64Value(1)})
+	_, vAfterDelUpd, ok := qpRawRow(t, l, "raw_t", []types.Value{types.Int64Value(1)})
 	if !ok {
 		t.Fatal("row 1 missing after UPDATE with StageDeleteOnly column")
 	}
-	ctDel := codec.Prepare(catalog.TableRef{Def: mustTable(t, l, "raw_t"), Name: "public.raw_t"})
-	stAfterDelUpd, err := ctDel.DecodeStored(kAfterDelUpd, vAfterDelUpd)
+	fidsAfterDelUpd, err := codec.RowFieldIDs(defDel.ID, vAfterDelUpd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stAfterDelUpd.HasField(delColID) {
-		t.Fatalf("UPDATE retained StageDeleteOnly column %d: fields=%v", delColID, stAfterDelUpd.FieldIDs())
+	if slices.Contains(fidsAfterDelUpd, delColID) {
+		t.Fatalf("UPDATE retained StageDeleteOnly column %d: fields=%v", delColID, fidsAfterDelUpd)
+	}
+	_ = k1
+}
+
+func rawFieldInRow(t *testing.T, tableID catalog.ObjectID, value []byte, wantID catalog.ColumnID) ([]byte, bool) {
+	t.Helper()
+	_, rest, err := codec.DecodeRowIDPrefix(tableID, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(rest) > 0 {
+		start := rest
+		id, n := binary.Uvarint(rest)
+		if n <= 0 {
+			t.Fatal("bad column id varint")
+		}
+		rest = rest[n:]
+		hdr, hn := binary.Uvarint(rest)
+		if hn <= 0 {
+			t.Fatal("bad header varint")
+		}
+		rest = rest[hn:]
+		var payloadLen uint64
+		if hdr > 0 {
+			payloadLen = hdr - 1
+		}
+		after := rest[payloadLen:]
+		if catalog.ColumnID(id) == wantID {
+			return start[:len(start)-len(after)], true
+		}
+		rest = after
+	}
+	return nil, false
+}
+
+type reuseStore struct{ Storage }
+
+func (s reuseStore) View() (View, error) {
+	v, err := s.Storage.View()
+	if err != nil {
+		return nil, err
+	}
+	return reuseView{v}, nil
+}
+
+type reuseView struct{ View }
+
+func reuseScan(fn func(k, v []byte) error) func(k, v []byte) error {
+	var kb, vb []byte
+	return func(k, v []byte) error {
+		kb, vb = append(kb[:0], k...), append(vb[:0], v...)
+		return fn(kb, vb)
+	}
+}
+
+func (v reuseView) Scan(lo, hi []byte, fn func(k, v []byte) error) error {
+	return v.View.Scan(lo, hi, reuseScan(fn))
+}
+
+func (v reuseView) ScanReverse(lo, hi []byte, fn func(k, v []byte) error) error {
+	return v.View.ScanReverse(lo, hi, reuseScan(fn))
+}
+
+func (v reuseView) Cursor() (cursor.RangeCursor, error) {
+	c, err := v.View.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return reuseCursor{c}, nil
+}
+
+type reuseCursor struct{ cursor.RangeCursor }
+
+func (c reuseCursor) Scan(lo, hi []byte, fn func(k, v []byte) error) error {
+	return c.RangeCursor.Scan(lo, hi, reuseScan(fn))
+}
+
+func (c reuseCursor) ScanReverse(lo, hi []byte, fn func(k, v []byte) error) error {
+	return c.RangeCursor.ScanReverse(lo, hi, reuseScan(fn))
+}
+
+func TestSortedUpdateWithReusedScanBuffers(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TABLE z (id INT64, x INT64, note STRING, PRIMARY KEY (id))"))
+	for i := 1; i <= 4; i++ {
+		batch(t, l, step(fmt.Sprintf("INSERT INTO z (id, x, note) VALUES (%d, %d, '%s')", i, 10*i, strings.Repeat(string(rune('a'+i)), 8))))
+	}
+	l.storage = reuseStore{l.storage}
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("UPDATE z SET x = 0 WHERE id > 0 ORDER BY x LIMIT 2")}, nil, nil); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	var qr queryRows
+	if err := l.Query(t.Context(), tenant.Key{}, "SELECT id, x, note FROM z ORDER BY id", nil, &qr); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range qr.Rows {
+		want := strings.Repeat(string(rune('a'+i+1)), 8)
+		if r[2].AsString() != want {
+			t.Errorf("row %d note=%q want %q", r[0].AsInt64(), r[2].AsString(), want)
+		}
+	}
+}
+
+func TestUpdateStripsDroppedStructField(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TABLE sf (id INT64, x INT64, a Struct(keep STRING, d STRING), PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO sf (id, x, a) VALUES (1, 10, STRUCT('keep-me', 'drop-me'))"),
+	}, nil, nil); err != nil {
+		t.Fatalf("INSERT sf: %v", err)
+	}
+	batch(t, l,
+		step("ALTER TABLE sf ALTER COLUMN a DROP FIELD d"),
+	)
+	_, vBefore, ok := qpRawRow(t, l, "sf", []types.Value{types.Int64Value(1)})
+	if !ok || !bytes.Contains(vBefore, []byte("drop-me")) {
+		t.Fatalf("expected residual dropped field bytes before UPDATE (ok=%v)", ok)
+	}
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("UPDATE sf SET x = 20 WHERE id = 1"),
+	}, nil, nil); err != nil {
+		t.Fatalf("UPDATE sf: %v", err)
+	}
+	_, vAfter, ok := qpRawRow(t, l, "sf", []types.Value{types.Int64Value(1)})
+	if !ok {
+		t.Fatal("row 1 missing after UPDATE")
+	}
+	if bytes.Contains(vAfter, []byte("drop-me")) {
+		t.Fatalf("UPDATE retained dropped struct field bytes in %x", vAfter)
+	}
+	var qr queryRows
+	if err := l.Query(t.Context(), tenant.Key{}, "SELECT id, x, a.keep FROM sf WHERE id = 1", nil, &qr); err != nil {
+		t.Fatal(err)
+	}
+	if len(qr.Rows) != 1 || qr.Rows[0][1].AsInt64() != 20 || qr.Rows[0][2].AsString() != "keep-me" {
+		t.Fatalf("unexpected row after UPDATE: %v", qr.Rows)
 	}
 }
 

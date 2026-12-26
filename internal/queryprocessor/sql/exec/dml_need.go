@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -11,45 +12,14 @@ import (
 )
 
 func readNeed(s *plan.Scan, env *bind.Env) codec.Need {
-	return codec.NeedOfPositions(len(s.Table.Def.Columns), s.ReadColumnsIn(env))
-}
-
-func addWriteOldMeta(nb *codec.NeedBuilder, t codec.Table) {
-	def := t.Def
-	for _, u := range def.Uniques {
-		for _, cid := range u.Columns {
-			if pos, ok := def.ColumnIndex(cid); ok {
-				nb.Value(int(pos))
-			}
-		}
+	if s.Table.Reads == nil {
+		return codec.Every()
 	}
-	for _, ix := range def.Indexes {
-		if pos, ok := def.ColumnIndex(ix.Column); ok {
-			nb.Value(int(pos))
-		}
+	cols := s.ReadColumnsIn(env)
+	if len(cols) == 0 {
+		return codec.None()
 	}
-	for _, l := range def.Links {
-		for _, cid := range l.Columns {
-			if pos, ok := def.ColumnIndex(cid); ok {
-				nb.Value(int(pos))
-			}
-		}
-	}
-	for _, l := range def.IncomingTableLinks {
-		if positions, ok := def.KeyPositions(l.TargetUnique); ok {
-			for _, pos := range positions {
-				nb.Value(int(pos))
-			}
-		}
-	}
-	if t.Links != nil {
-		for i := range t.Links.TableTargets {
-			nb.Values(t.Links.TableTargets[i].Columns)
-		}
-		for i := range t.Links.TableIncoming {
-			nb.Values(t.Links.TableIncoming[i].Key)
-		}
-	}
+	return codec.NewNeed(len(s.Table.Def.Columns)).Values(cols).Build()
 }
 
 func addDeleteHookReads(nb *codec.NeedBuilder, def *catalog.Table, hooks []bind.DeleteHook) {
@@ -63,12 +33,12 @@ func addDeleteHookReads(nb *codec.NeedBuilder, def *catalog.Table, hooks []bind.
 }
 
 func updateNeed(p *plan.Update, set []int, t codec.Table, env *bind.Env) codec.Need {
-	cols := p.Scan.ReadColumnsIn(env)
-	if cols == nil {
+	if p.Scan.Table.Reads == nil {
 		return codec.Every()
 	}
+	cols := p.Scan.ReadColumnsIn(env)
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(cols)
-	addWriteOldMeta(nb, t)
+	rowwrite.AddWriteOldColumns(nb, t)
 	addDeleteHookReads(nb, t.Def, p.Scan.Table.DeleteHooks)
 	for _, i := range set {
 		nb.Compare(p.Targets[i])
@@ -80,12 +50,12 @@ func updateNeed(p *plan.Update, set []int, t codec.Table, env *bind.Env) codec.N
 }
 
 func deleteNeed(p *plan.Delete, t codec.Table, env *bind.Env) codec.Need {
-	cols := p.Scan.ReadColumnsIn(env)
-	if cols == nil {
+	if p.Scan.Table.Reads == nil {
 		return codec.Every()
 	}
+	cols := p.Scan.ReadColumnsIn(env)
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(cols)
-	addWriteOldMeta(nb, t)
+	rowwrite.AddWriteOldColumns(nb, t)
 	addDeleteHookReads(nb, t.Def, p.Scan.Table.DeleteHooks)
 	return nb.Build()
 }
@@ -102,7 +72,7 @@ func upsertOldNeed(p *plan.Insert, used []int, t codec.Table, env *bind.Env) cod
 		cols = slices.DeleteFunc(slices.Clone(cols), omits)
 	}
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(cols)
-	addWriteOldMeta(nb, t)
+	rowwrite.AddWriteOldColumns(nb, t)
 	addDeleteHookReads(nb, t.Def, p.Table.DeleteHooks)
 	for _, i := range used {
 		nb.Compare(p.OnConflict.Update.Targets[i])

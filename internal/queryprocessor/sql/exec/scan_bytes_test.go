@@ -120,10 +120,9 @@ func TestScannedBytesAccountingAcrossKVAndColumnar(t *testing.T) {
 		t.Fatalf("Transactional(col).Columnar() = (%v, %v, %v)", colSrc, ok, err)
 	}
 	col.proj.Batches = 0
-	if err := colscan.ScanColumnar(source.TransactionalScan(col, col), colAcct, at, req, nil, &colscan.Options{
+	if err := colscan.ScanColumnar(source.TransactionalScan(col, col), colAcct, at, req, codec.Every(), nil, &colscan.Options{
 		Columnar: colSrc,
 		Columns:  []int{0, 1, 2, 3, 4},
-		Need:     codec.Every(),
 	}, func(codec.Row, int) (bool, error) {
 		return true, nil
 	}); err != nil {
@@ -218,8 +217,9 @@ func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
 		wideAcct,
 		at,
 		keyspace.NoTenant(),
+		codec.Every(),
 		nil,
-		&colscan.Options{Columnar: colSrc, Columns: []int{0, 1, 4}, Need: codec.Every()},
+		&colscan.Options{Columnar: colSrc, Columns: []int{0, 1, 4}},
 		true,
 		bm,
 		func(ids.RowID) (bool, error) { return true, nil },

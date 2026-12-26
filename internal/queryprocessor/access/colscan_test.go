@@ -507,13 +507,13 @@ func TestAColumnarScanGivesTheRowsOfAScanOfTheKVStore(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			opts := &colscan.Options{Columnar: source.TransactionalColumnar(colTx), Need: codec.Every()}
+			opts := &colscan.Options{Columnar: source.TransactionalColumnar(colTx)}
 			stmt := beginColStmt(t, colTx, 1)
 			req, err := rng.SpanRequest(tbl, stmt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, tbl, req, colSource("rows"), opts, func(row codec.Row, size int) (bool, error) {
+			if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, tbl, req, codec.Every(), colSource("rows"), opts, func(row codec.Row, size int) (bool, error) {
 				got = append(got, scanned{rowText(row.Values), size})
 				return true, nil
 			}); err != nil {
@@ -542,12 +542,12 @@ func TestABitmapScanReadsTheSealedRowsFromTheFiles(t *testing.T) {
 	var cols []int
 	scan := func(tx *txn.Tx, tbl codec.Table, col bool, unordered bool) []scanned {
 		t.Helper()
-		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Unordered: unordered, Columns: cols, Need: codec.Every()}
+		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Unordered: unordered, Columns: cols}
 		if col {
-			opts.Columnar = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: cols, Need: codec.Every()}
+			opts.Columnar = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: cols}
 		}
 		var out []scanned
-		if err := access.ScanBitmap(source.TransactionalScan(tx, tx), beginColStmt(t, tx, 1), tbl, opts, func(row codec.Row, size int) (bool, error) {
+		if err := access.ScanBitmap(source.TransactionalScan(tx, tx), beginColStmt(t, tx, 1), tbl, codec.Every(), opts, func(row codec.Row, size int) (bool, error) {
 			if cols != nil {
 				// A row of the files has the size of the whole row, which
 				// a caller of some columns does not count.
@@ -654,13 +654,13 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	points := map[keys.Kind]int{}
 	tx := w.tx(true, points)
 	n := 0
-	opts := &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: []int{colTenant, colID, colScore, colRatio}, Need: codec.Every()}
+	opts := &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: []int{colTenant, colID, colScore, colRatio}}
 	stmt := beginColStmt(t, tx, 0)
 	req, err := rng.SpanRequest(w.tbl, stmt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), opts, func(codec.Row, int) (bool, error) {
+	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, codec.Every(), colSource("rows"), opts, func(codec.Row, int) (bool, error) {
 		n++
 		return true, nil
 	}); err != nil {
@@ -683,13 +683,13 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	tx = w.tx(true, points)
 	late, fetched, kept := 0, 0, 0
 	readOf := map[int64]int{}
-	opts = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Late: []int{colNote, colDoc}, Need: codec.Every()}
+	opts = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Late: []int{colNote, colDoc}}
 	stmt = beginColStmt(t, tx, 0)
 	req, err = rng.SpanRequest(w.tbl, stmt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
+	err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, codec.Every(), colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
 		before := points[keys.TableRow]
 		id := row.Values[colID].AsInt64()
 		if row.Values[colNote].IsNull() || row.Values[colDoc].IsNull() {
@@ -723,13 +723,13 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 
 	w.proj.RowGroups = 0
 	tx = w.tx(true, nil)
-	opts = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: []int{colTenant, colID, colScore}, Zones: []colscan.ZoneBound{{Pos: colScore, Lo: zone(t, 2000), LoIncl: true}}, Need: codec.Every()}
+	opts = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: []int{colTenant, colID, colScore}, Zones: []colscan.ZoneBound{{Pos: colScore, Lo: zone(t, 2000), LoIncl: true}}}
 	stmt = beginColStmt(t, tx, 0)
 	req, err = rng.SpanRequest(w.tbl, stmt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
+	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, codec.Every(), colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
 		if v := row.Values[colScore]; !v.IsNull() && v.AsInt64() >= 2000 {
 			t.Errorf("a scan of a Row Group whose zone is out of the bound gives %v", row.Values)
 		}
@@ -761,13 +761,13 @@ func TestAColumnarScanFailsWithTheErrorOfAFile(t *testing.T) {
 	tx := w.tx(true, nil)
 	tbl := w.tbl
 	tbl.Tenant = w.tenants[0]
-	opts := &colscan.Options{Columnar: source.TransactionalColumnar(tx), Need: codec.Every()}
+	opts := &colscan.Options{Columnar: source.TransactionalColumnar(tx)}
 	stmt := beginColStmt(t, tx, 0)
 	req, err := (access.Range{Key: catalog.PKKey()}).SpanRequest(tbl, stmt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, req, colSource("rows"), opts, func(codec.Row, int) (bool, error) {
+	err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, req, codec.Every(), colSource("rows"), opts, func(codec.Row, int) (bool, error) {
 		return true, nil
 	})
 	if !errors.Is(err, corrupt) {
@@ -811,12 +811,12 @@ func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
 	}
 	scan := func(tx *txn.Tx, col bool) []scanned {
 		t.Helper()
-		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Unordered: true, Columns: cols, Need: codec.Every()}
+		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Unordered: true, Columns: cols}
 		if col {
-			opts.Columnar = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: cols, Need: codec.Every()}
+			opts.Columnar = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: cols}
 		}
 		var out []scanned
-		if err := access.ScanBitmap(source.TransactionalScan(tx, tx), beginColStmt(t, tx, 1), tbl, opts, func(row codec.Row, _ int) (bool, error) {
+		if err := access.ScanBitmap(source.TransactionalScan(tx, tx), beginColStmt(t, tx, 1), tbl, codec.Every(), opts, func(row codec.Row, _ int) (bool, error) {
 			out = append(out, scanned{row: colsText(row.Values, cols)})
 			return true, nil
 		}); err != nil {
@@ -873,12 +873,12 @@ func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
 	where := access.RangePred{IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}}
 	scan := func(tx *txn.Tx, col bool) []scanned {
 		t.Helper()
-		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Columns: cols, Need: codec.Every()}
+		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Columns: cols}
 		if col {
-			opts.Columnar = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: cols, Need: codec.Every()}
+			opts.Columnar = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: cols}
 		}
 		var out []scanned
-		if err := access.ScanBitmap(source.TransactionalScan(tx, tx), beginColStmt(t, tx, 1), tbl, opts, func(row codec.Row, _ int) (bool, error) {
+		if err := access.ScanBitmap(source.TransactionalScan(tx, tx), beginColStmt(t, tx, 1), tbl, codec.Every(), opts, func(row codec.Row, _ int) (bool, error) {
 			out = append(out, scanned{row: colsText(row.Values, cols)})
 			return true, nil
 		}); err != nil {
@@ -943,13 +943,13 @@ func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
 	tbl := w.tbl
 	tbl.Tenant = w.tenants[0]
 	for _, col := range []txn.Columnar{failingView{tx, failure}, failingFiles{tx, failure}} {
-		opts := &colscan.Options{Columnar: source.TransactionalColumnar(col), Columns: []int{colTenant, colID}, Need: codec.Every()}
+		opts := &colscan.Options{Columnar: source.TransactionalColumnar(col), Columns: []int{colTenant, colID}}
 		stmt := beginColStmt(t, tx, 0)
 		req, err := (access.Range{Key: catalog.PKKey()}).SpanRequest(tbl, stmt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, req, colSource("rows"), opts, func(codec.Row, int) (bool, error) {
+		err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, req, codec.Every(), colSource("rows"), opts, func(codec.Row, int) (bool, error) {
 			return true, nil
 		})
 		if !errors.Is(err, failure) {
@@ -998,13 +998,13 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	opts := &colscan.Options{Columnar: source.TransactionalColumnar(colTx), Columns: cols, Need: codec.Every()}
+	opts := &colscan.Options{Columnar: source.TransactionalColumnar(colTx), Columns: cols}
 	stmt := beginColStmt(t, colTx, 1)
 	req, err := rng.SpanRequest(w.tbl, stmt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, w.tbl, req, colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
+	if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, w.tbl, req, codec.Every(), colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
 		got = append(got, scanned{row: colsText(row.Values, cols)})
 		return true, nil
 	}); err != nil {

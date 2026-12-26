@@ -104,6 +104,9 @@ func TestBuildAgainStageWriteOnlyColumnModes(t *testing.T) {
 			x := row[1].AsInt64()
 			return types.Int64Value(x * 2), nil
 		},
+		GeneratedReads: func(*catalog.Table, string, catalog.Column) ([]int, error) {
+			return []int{1}, nil
+		},
 		AllocAuto: func(_ *catalog.Table, _ dberr.Ident, c catalog.Column, _ []types.Value) (types.Value, error) {
 			if c.ID != aiID {
 				return types.Null(), nil

@@ -305,13 +305,13 @@ func (sp *semiPlanner) choosePageRange(pp *plan.PagePlan, left []types.Value, en
 		if err != nil || !ok {
 			return err
 		}
-		opts := access.PageScanOptions{Reverse: reverse, ScanLimit: scanLimit, Need: codec.None()}
+		opts := access.PageScanOptions{Reverse: reverse, ScanLimit: scanLimit}
 		if t, has := tok.Get(); has {
 			if b, ok := buildPageBoundary(pp, rng, t); ok {
 				opts.Boundary = b
 			}
 		}
-		_, err = access.ScanPage(sp.tx.unrecorded().scanSource(), scope, sp.tables.table(s.Table.TableRef), rng, s, opts, func(codec.Row, int) (access.PageAction, error) {
+		_, err = access.ScanPage(sp.tx.unrecorded().scanSource(), scope, sp.tables.table(s.Table.TableRef), rng, codec.None(), s, opts, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -443,8 +443,8 @@ var pullSeed = maphash.MakeSeed()
 func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar, o.Need = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, []int{}, nil, codec.None()
-		_, err := access.ScanBitmapPage(tx, acct, sp.tables.table(s.Table.TableRef), o, func(codec.Row, int) (access.PageAction, error) {
+		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, []int{}, nil
+		_, err := access.ScanBitmapPage(tx, acct, sp.tables.table(s.Table.TableRef), codec.None(), o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -456,8 +456,8 @@ func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptio
 func (sp *semiPlanner) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columnar, o.Need = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, nil, codec.None()
-		_, err := access.ScanCrossLinkPage(tx, acct, sp.tables.table(s.Table.TableRef), o, func(codec.Row, types.Value, int) (access.PageAction, error) {
+		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, nil
+		_, err := access.ScanCrossLinkPage(tx, acct, sp.tables.table(s.Table.TableRef), codec.None(), o, func(codec.Row, types.Value, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -470,8 +470,8 @@ func (sp *semiPlanner) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPag
 func (sp *semiPlanner) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit, o.Need = where, countScanLimit(o.ScanLimit), codec.None()
-		_, err := access.ScanPage(tx, acct, sp.tables.table(s.Table.TableRef), rng, src, o, func(codec.Row, int) (access.PageAction, error) {
+		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
+		_, err := access.ScanPage(tx, acct, sp.tables.table(s.Table.TableRef), rng, codec.None(), src, o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err

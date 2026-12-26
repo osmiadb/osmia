@@ -62,7 +62,7 @@ func TestScannedBytesTablesAndLookaheadExclusion(t *testing.T) {
 	}
 
 	pageAcct := pageStatement(t)
-	pageRes, err := ScanPage(source.TransactionalScan(tx, tx), pageAcct, tbl, Range{Key: catalog.PKKey()}, nil, PageScanOptions{Need: codec.Every(), ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
+	pageRes, err := ScanPage(source.TransactionalScan(tx, tx), pageAcct, tbl, Range{Key: catalog.PKKey()}, codec.Every(), nil, PageScanOptions{ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
 		return PageContinue, nil
 	})
 	if err != nil {
@@ -74,14 +74,14 @@ func TestScannedBytesTablesAndLookaheadExclusion(t *testing.T) {
 
 	// Lookahead after row 1 must not add row 2 bytes.
 	lookAcct := pageStatement(t)
-	lookRes, err := ScanPage(source.TransactionalScan(tx, tx), lookAcct, tbl, Range{Key: catalog.PKKey()}, nil, PageScanOptions{Need: codec.Every(), ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
+	lookRes, err := ScanPage(source.TransactionalScan(tx, tx), lookAcct, tbl, Range{Key: catalog.PKKey()}, codec.Every(), nil, PageScanOptions{ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
 		return PageLookahead, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	stopAcct := pageStatement(t)
-	stopRes, err := ScanPage(source.TransactionalScan(tx, tx), stopAcct, tbl, Range{Key: catalog.PKKey()}, nil, PageScanOptions{Need: codec.Every(), ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
+	stopRes, err := ScanPage(source.TransactionalScan(tx, tx), stopAcct, tbl, Range{Key: catalog.PKKey()}, codec.Every(), nil, PageScanOptions{ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
 		return PageStop, nil
 	})
 	if err != nil {
@@ -100,7 +100,7 @@ func TestScannedBytesTablesAndLookaheadExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	uqPageAcct := pageStatement(t)
-	uqPageRes, err := ScanPage(source.TransactionalScan(tx, tx), uqPageAcct, tbl, Range{Key: uqKey}, nil, PageScanOptions{Need: codec.Every(), ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
+	uqPageRes, err := ScanPage(source.TransactionalScan(tx, tx), uqPageAcct, tbl, Range{Key: uqKey}, codec.Every(), nil, PageScanOptions{ScanLimit: UnlimitedPageScan()}, func(codec.Row, int) (PageAction, error) {
 		return PageContinue, nil
 	})
 	if err != nil {
@@ -334,8 +334,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 
 		// ScanCrossLinkPage: acct.ScannedBytes() must equal exact res.ScannedBytes (> 0).
 		pageAcct := statement(t)
-		pageRes, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), pageAcct, ms, CrossLinkPageOptions{
-			Need: codec.Every(),
+		pageRes, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), pageAcct, ms, codec.Every(), CrossLinkPageOptions{
 			Hop: scanplan.LinkHop[codec.Table, catalog.ReadSource]{
 				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
 				Origin:   ms,
@@ -388,8 +387,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			mapBytes += uint64(len(mk) + len(tx.keys[string(mk)]))
 			return true
 		})
-		if err := ScanBitmap(source.TransactionalScan(tx, tx), noBM, ms, BitmapScanOptions{
-			Need: codec.Every(),
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), noBM, ms, codec.Every(), BitmapScanOptions{
 			LazyLinks: []AdaptiveLinkPred{{
 				Link: BitmapLinkExpr{
 					Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
@@ -491,8 +489,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 
 		// ScanBitmapPage: acct.ScannedBytes() equals res.ScannedBytes.
 		bmPageAcct := statement(t)
-		bmPageRes, err := ScanBitmapPage(source.TransactionalScan(tx, tx), bmPageAcct, items, BitmapPageOptions{
-			Need:           codec.Every(),
+		bmPageRes, err := ScanBitmapPage(source.TransactionalScan(tx, tx), bmPageAcct, items, codec.Every(), BitmapPageOptions{
 			OrderIndexID:   grpIdx,
 			Desc:           false,
 			NullsFirst:     false,
@@ -605,8 +602,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 		defer localEval.Release()
 		localAcct := statement(t)
 		var localEmit int
-		if err := ScanBitmap(source.TransactionalScan(tx, tx), localAcct, items, BitmapScanOptions{
-			Need:      codec.Every(),
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), localAcct, items, codec.Every(), BitmapScanOptions{
 			Where:     EqPred{IndexID: grpIdx, Value: types.Int64Value(1)},
 			LazyLinks: []AdaptiveLinkPred{lazyItemPred},
 		}, func(codec.Row, int) (bool, error) {
@@ -627,8 +623,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 		pkLazyAcct := statement(t)
 		var pkRowsBytes uint64
 		var pkEmit int
-		if err := ScanBitmap(source.TransactionalScan(tx, tx), pkLazyAcct, pkItems, BitmapScanOptions{
-			Need:      codec.Every(),
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), pkLazyAcct, pkItems, codec.Every(), BitmapScanOptions{
 			LazyLinks: []AdaptiveLinkPred{lazyPKPred},
 		}, func(_ codec.Row, size int) (bool, error) {
 			pkEmit++
@@ -657,8 +652,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 		// (c) no local bitmap filter with a forward-index lazy probe and a second lazy probe.
 		fwdLazyAcct := statement(t)
 		var fwdEmit int
-		if err := ScanBitmap(source.TransactionalScan(tx, tx), fwdLazyAcct, items, BitmapScanOptions{
-			Need:      codec.Every(),
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), fwdLazyAcct, items, codec.Every(), BitmapScanOptions{
 			LazyLinks: []AdaptiveLinkPred{lazyItemPred, lazyItemPred},
 		}, func(codec.Row, int) (bool, error) {
 			fwdEmit++
@@ -693,13 +687,12 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			scan func(acct *account.Statement) (opt.Val[int64], error)
 		}{
 			{"ScanPage", func(acct *account.Statement) (opt.Val[int64], error) {
-				res, err := ScanPage(source.TransactionalScan(failing, failing), acct, items, Range{Key: catalog.PKKey()}, nil, PageScanOptions{Need: codec.Every(), Where: where, LazyLinks: links, ScanLimit: UnlimitedPageScan()}, noRow)
+				res, err := ScanPage(source.TransactionalScan(failing, failing), acct, items, Range{Key: catalog.PKKey()}, codec.Every(), nil, PageScanOptions{Where: where, LazyLinks: links, ScanLimit: UnlimitedPageScan()}, noRow)
 				return opt.Some(res.ScannedBytes), err
 			}},
 			{"ScanBitmapPage", func(acct *account.Statement) (opt.Val[int64], error) {
-				res, err := ScanBitmapPage(source.TransactionalScan(failing, failing), acct, items, BitmapPageOptions{
+				res, err := ScanBitmapPage(source.TransactionalScan(failing, failing), acct, items, codec.Every(), BitmapPageOptions{
 					OrderPageOptions: OrderPageOptions{
-						Need:         codec.Every(),
 						OrderIndexID: grpIdx,
 						Desc:         false,
 						NullsFirst:   false,
@@ -725,9 +718,8 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 				return opt.Some(res.ScannedBytes), err
 			}},
 			{"ScanCrossLinkPage", func(acct *account.Statement) (opt.Val[int64], error) {
-				res, err := ScanCrossLinkPage(source.TransactionalScan(failing, failing), acct, items, CrossLinkPageOptions{
+				res, err := ScanCrossLinkPage(source.TransactionalScan(failing, failing), acct, items, codec.Every(), CrossLinkPageOptions{
 					OrderPageOptions: OrderPageOptions{
-						Need:         codec.Every(),
 						OrderIndexID: flagIdx,
 						Desc:         false,
 						NullsFirst:   false,
@@ -751,7 +743,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 				return opt.Some(res.ScannedBytes), err
 			}},
 			{"ScanBitmap", func(acct *account.Statement) (opt.Val[int64], error) {
-				return opt.None[int64](), ScanBitmap(source.TransactionalScan(failing, failing), acct, items, BitmapScanOptions{Need: codec.Every(), Where: where, LazyLinks: links}, func(codec.Row, int) (bool, error) { return true, nil })
+				return opt.None[int64](), ScanBitmap(source.TransactionalScan(failing, failing), acct, items, codec.Every(), BitmapScanOptions{Where: where, LazyLinks: links}, func(codec.Row, int) (bool, error) { return true, nil })
 			}},
 		} {
 			acct := statement(t)

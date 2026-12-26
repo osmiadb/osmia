@@ -70,6 +70,8 @@ type mixedUpsert struct {
 	t            codec.Table
 	env          *bind.Env
 	of           dberr.ConstMsg
+	used         []int
+	need         codec.Need
 	preRows      [][]types.Value
 	fixed        map[autoSlot]uint64
 	observedBase map[string]uint64
@@ -81,6 +83,7 @@ type mixedUpsert struct {
 }
 
 func newMixedUpsert(d *tableDML, p *plan.Insert, fill opt.Val[types.Value], t codec.Table, env *bind.Env) *mixedUpsert {
+	used := usedAssignments(p.OnConflict.Update.Optional, env)
 	return &mixedUpsert{
 		d:            d,
 		p:            p,
@@ -88,6 +91,8 @@ func newMixedUpsert(d *tableDML, p *plan.Insert, fill opt.Val[types.Value], t co
 		t:            t,
 		env:          env,
 		of:           rowsOf(p),
+		used:         used,
+		need:         upsertOldNeed(p, used, t, env),
 		fixed:        map[autoSlot]uint64{},
 		observedBase: map[string]uint64{},
 		lastAssigned: map[string]uint64{},
@@ -142,7 +147,7 @@ func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Resu
 		if err := m.d.validateDeleteHooks(m.p.Table, m.t, row, m.env); err != nil {
 			return err
 		}
-		return m.d.upsertRow(m.p, &m.t, &u, row, i, m.of, m.env, rowInsertRaises, &m.insertRaises, &m.stmtFloor)
+		return m.d.upsertRow(m.p, &m.t, &u, row, i, m.of, m.used, m.need, m.env, rowInsertRaises, &m.insertRaises, &m.stmtFloor)
 	}
 
 	if attempt == 0 {

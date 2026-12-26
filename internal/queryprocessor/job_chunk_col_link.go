@@ -18,7 +18,6 @@ import (
 )
 
 type preparedDefaultBackfill struct {
-	width  int
 	colID  catalog.ColumnID
 	colPos catalog.ColPos
 	expr   bind.EvalExpr
@@ -32,7 +31,6 @@ type preparedGeneratedBackfill struct {
 }
 
 type preparedAutoIncrementBackfill struct {
-	width  int
 	colID  catalog.ColumnID
 	colPos catalog.ColPos
 }
@@ -53,7 +51,7 @@ func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName str
 		if err != nil {
 			return nil, err
 		}
-		return preparedDefaultBackfill{width: len(tbl.Columns), colID: colID, colPos: pos, expr: expr}, nil
+		return preparedDefaultBackfill{colID: colID, colPos: pos, expr: expr}, nil
 	case col.Generated != nil:
 		expr, err := bind.CompileGenerated(cat, tbl, tableName, col)
 		if err != nil {
@@ -65,7 +63,7 @@ func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName str
 		}
 		return preparedGeneratedBackfill{colID: colID, colPos: pos, expr: expr, reads: codec.NewNeed(len(tbl.Columns)).Values(cols).Build()}, nil
 	case col.AutoIncrement:
-		return preparedAutoIncrementBackfill{width: len(tbl.Columns), colID: colID, colPos: pos}, nil
+		return preparedAutoIncrementBackfill{colID: colID, colPos: pos}, nil
 	default:
 		return nil, fmt.Errorf("the column %d of table %d has no DEFAULT, generated expression, or AUTO_INCREMENT", colID, tbl.ID)
 	}

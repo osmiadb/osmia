@@ -1,5 +1,6 @@
-// Package cells decodes KV table rows through codec.Stored.Row using a
-// codec.Lookup backed by source.ScanSource and accounted in account.Statement.
+// Package cells decodes KV table rows through codec.Stored.ReadRow and
+// codec.Stored.Row using a codec.Lookup backed by source.ScanSource and
+// accounted in account.Statement.
 package cells
 
 import (
@@ -44,8 +45,18 @@ func (r Reader) Lookup(key []byte) ([]byte, bool, error) {
 	return val, found, nil
 }
 
+// DecodeRead validates key and value via t.DecodeStored and finishes decoding
+// for need as a plain codec.Row without retaining raw-field bytes.
+func (r Reader) DecodeRead(t codec.Table, key, value []byte, need codec.Need) (codec.Row, error) {
+	st, err := t.DecodeStored(key, value)
+	if err != nil {
+		return codec.Row{}, err
+	}
+	return st.ReadRow(r, need)
+}
+
 // Decode validates key and value via t.DecodeStored and finishes decoding for
-// need using r as the codec.Lookup.
+// need as an owning codec.KVRow suitable for rowwrite.Change.Old and EncodeFrom.
 func (r Reader) Decode(t codec.Table, key, value []byte, need codec.Need) (codec.KVRow, error) {
 	st, err := t.DecodeStored(key, value)
 	if err != nil {

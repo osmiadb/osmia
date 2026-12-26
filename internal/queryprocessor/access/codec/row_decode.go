@@ -140,6 +140,15 @@ func (t Table) rowDecoder() (*rowDecoder, error) {
 // key and of the tenant column, and NULL for each other column. The key
 // has a tenant ID when t has a tenant column.
 func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, error) {
+	return d.decodeKeyOpt(t, key, true)
+}
+
+func (d *rowDecoder) validateKey(t *catalog.Table, key []byte) error {
+	_, err := d.decodeKeyOpt(t, key, false)
+	return err
+}
+
+func (d *rowDecoder) decodeKeyOpt(t *catalog.Table, key []byte, wantValues bool) ([]types.Value, error) {
 	id, kt, values, err := tablekey.DecodeTableRowKey(key, t.TenantTypeID(), d.kinds)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: %w", t.ID, err)
@@ -147,10 +156,20 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	if catalog.ObjectID(id) != t.ID {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: the key is of the table %d", t.ID, id)
 	}
-	row := make([]types.Value, len(t.Columns))
+	var row []types.Value
+	if wantValues {
+		row = make([]types.Value, len(t.Columns))
+	}
+	var tenantPK types.Value
 	for i, v := range values {
-		if row[d.pk[i]], err = KeyValueOf(d.values[i], v); err != nil {
+		dv, err := KeyValueOf(d.values[i], v)
+		if err != nil {
 			return nil, fmt.Errorf("decode the key of a row of the table %d: the column %q of the primary key: %w", t.ID, t.Columns[d.pk[i]].Name, err)
+		}
+		if wantValues {
+			row[d.pk[i]] = dv
+		} else if d.pk[i] == d.tenant {
+			tenantPK = dv
 		}
 	}
 	if d.tenant < 0 {
@@ -158,13 +177,21 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	}
 	c := t.Columns[d.tenant]
 	v, err := d.tenantValue(t, kt)
-	switch {
-	case err != nil:
+	if err != nil {
 		return nil, err
-	case inPrimaryKey(t, c.ID) && !types.Equal(row[d.tenant], v):
-		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID is not the value of the tenant column %q in the primary key", t.ID, c.Name)
 	}
-	row[d.tenant] = v
+	if inPrimaryKey(t, c.ID) {
+		pkVal := tenantPK
+		if wantValues {
+			pkVal = row[d.tenant]
+		}
+		if !types.Equal(pkVal, v) {
+			return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID is not the value of the tenant column %q in the primary key", t.ID, c.Name)
+		}
+	}
+	if wantValues {
+		row[d.tenant] = v
+	}
 	return row, nil
 }
 
@@ -313,10 +340,9 @@ func RowFieldIDs(tableID catalog.ObjectID, value []byte) ([]catalog.ColumnID, er
 }
 
 // DecodeStored validates the key and field framing of a table_row KV entry
-// and returns an opaque Stored retaining the raw encoded field bytes of every
-// column present in value (including dropped columns), while distinguishing
-// absent HasOriginDefault columns. Call Stored.Row to finish decoding for a
-// specific Need.
+// and returns an opaque Stored referencing key and value slices (including
+// dropped columns), while distinguishing absent HasOriginDefault columns. Call
+// Stored.ReadRow for reads or Stored.Row for writes that need an owning KVRow.
 //
 // It reads the rows of every tenant, whatever the tenant of the transaction
 // is. It skips the internal row ID prefix when present, and fails when value
@@ -328,50 +354,45 @@ func (tbl Table) DecodeStored(key, value []byte) (Stored, error) {
 	if err != nil {
 		return Stored{}, err
 	}
-	keyValues, err := d.decodeKey(t, key)
+	if err := d.validateKey(t, key); err != nil {
+		return Stored{}, err
+	}
+	rowID, userRest, err := DecodeRowIDPrefix(t.ID, value)
 	if err != nil {
 		return Stored{}, err
 	}
-	rowID, rest, err := DecodeRowIDPrefix(t.ID, value)
-	if err != nil {
-		return Stored{}, err
+	var seenBuf [64]bool
+	var seen []bool
+	if len(t.Columns) <= len(seenBuf) {
+		seen = seenBuf[:len(t.Columns)]
+	} else {
+		seen = make([]bool, len(t.Columns))
 	}
-	seen := make([]bool, len(t.Columns))
-	var fields []rawField
+	fieldCnt := 0
 	var last uint64
 	next := 0
-	for len(rest) > 0 {
-		start := rest
+	for rest := userRest; len(rest) > 0; {
 		at := len(value) - len(rest)
 		f, after, err := cutField(value, rest, last)
 		if err != nil {
 			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
 		}
-		id, header, payload := f.id, f.header, f.payload
-		if id > uint64(t.MaxColumnID) {
-			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
+		if f.id > uint64(t.MaxColumnID) {
+			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, f.id, t.MaxColumnID)
 		}
-		raw := start[:len(start)-len(after)]
-		last, rest = id, after
-		for next < len(d.byID) && uint64(d.byID[next].id) < id {
+		last, rest = f.id, after
+		fieldCnt++
+		for next < len(d.byID) && uint64(d.byID[next].id) < f.id {
 			next++
 		}
-		pos := -1
-		if next < len(d.byID) && uint64(d.byID[next].id) == id {
-			pos = d.byID[next].pos
+		if next < len(d.byID) && uint64(d.byID[next].id) == f.id {
+			pos := d.byID[next].pos
 			c := t.Columns[pos]
 			if d.inKey[pos] {
 				return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
 			}
 			seen[pos] = true
 		}
-		fields = append(fields, rawField{
-			id:      catalog.ColumnID(id),
-			pos:     pos,
-			null:    header == 0,
-			payload: payload,
-			raw:     raw,
-		})
 	}
 	var missing []catalog.ColumnID
 	for pos, c := range t.Columns {
@@ -387,13 +408,13 @@ func (tbl Table) DecodeStored(key, value []byte) (Stored, error) {
 		slices.Sort(missing)
 	}
 	return Stored{
-		def:       t,
-		dec:       d,
-		key:       key,
-		rowID:     rowID,
-		keyValues: keyValues,
-		fields:    fields,
-		missing:   missing,
+		def:      t,
+		dec:      d,
+		key:      key,
+		rest:     userRest,
+		rowID:    rowID,
+		missing:  missing,
+		fieldCnt: fieldCnt,
 	}, nil
 }
 

@@ -1005,8 +1005,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 				var boundary *BitmapPageBoundary
 				for pageNum := 0; ; pageNum++ {
 					var pageRows []codec.Row
-					res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-						Need:           codec.Every(),
+					res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, codec.Every(), BitmapPageOptions{
 						OrderIndexID:   2,
 						Desc:           desc,
 						NullsFirst:     nullsFirst,
@@ -1059,8 +1058,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 				boundary = nil
 				for pageNum := 0; ; pageNum++ {
 					var pageRows []codec.Row
-					res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-						Need:           codec.Every(),
+					res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, codec.Every(), BitmapPageOptions{
 						OrderIndexID:   2,
 						Desc:           desc,
 						NullsFirst:     nullsFirst,
@@ -1116,8 +1114,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	//    and page-scoped OCC span excludes later values (score = 30, NULL).
 	m.resetCounters()
 	var firstTwo []codec.Row
-	resLA, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-		Need:           codec.Every(),
+	resLA, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, codec.Every(), BitmapPageOptions{
 		OrderIndexID:   2,
 		Desc:           false,
 		NullsFirst:     false,
@@ -1183,8 +1180,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	cutoffs := 0
 	for {
 		var pageRows []codec.Row
-		res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-			Need:           codec.Every(),
+		res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, codec.Every(), BitmapPageOptions{
 			OrderIndexID:   2,
 			Desc:           false,
 			NullsFirst:     false,
@@ -1504,8 +1500,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 
 	// 2. ScanBitmap with adaptive LazyLinks (pullBackChainFromTarget path).
 	var gotIDs []int64
-	err = ScanBitmap(source.TransactionalScan(tx, tx), acct, tasks, BitmapScanOptions{
-		Need:      codec.Every(),
+	err = ScanBitmap(source.TransactionalScan(tx, tx), acct, tasks, codec.Every(), BitmapScanOptions{
 		LazyLinks: []AdaptiveLinkPred{{Link: linkPred}},
 	}, func(row codec.Row, _ int) (bool, error) {
 		gotIDs = append(gotIDs, row.Values[0].AsInt64())
@@ -1574,7 +1569,6 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		}
 
 		opts := CrossLinkPageOptions{
-			Need: codec.Every(),
 			Hop: scanplan.LinkHop[codec.Table, catalog.ReadSource]{
 				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
 				Origin:   milestones,
@@ -1601,7 +1595,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			Columnar:     nil,
 		}
 		var emitted int
-		res, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, milestones, opts, func(_ codec.Row, _ types.Value, _ int) (PageAction, error) {
+		res, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, milestones, codec.Every(), opts, func(_ codec.Row, _ types.Value, _ int) (PageAction, error) {
 			emitted++
 			return PageContinue, nil
 		})
@@ -1702,8 +1696,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// Non-paginated (ScanLimit = UnlimitedPageScan()): rejected items must not trigger table_row lookups.
 		tx.resetCounters()
 		var gotIDs []int64
-		_, err = ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			Need:           codec.Every(),
+		_, err = ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, codec.Every(), BitmapPageOptions{
 			OrderIndexID:   grpIdx,
 			Desc:           false,
 			NullsFirst:     false,
@@ -1749,8 +1742,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		}
 
 		// Paginated lookahead: probeBytes from the lookahead row must not be charged into ScannedBytes.
-		res1, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			Need:           codec.Every(),
+		res1, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, codec.Every(), BitmapPageOptions{
 			OrderIndexID:   grpIdx,
 			Desc:           false,
 			NullsFirst:     false,
@@ -1777,8 +1769,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ScanBitmapPage lookahead: %v", err)
 		}
-		resStop, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			Need:           codec.Every(),
+		resStop, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, codec.Every(), BitmapPageOptions{
 			OrderIndexID:   grpIdx,
 			Desc:           false,
 			NullsFirst:     false,
@@ -1815,8 +1806,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// A lookahead after the last item that passes the probes finds no
 		// more: the items after it fail the probes.
 		var passed int
-		resLast, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			Need:           codec.Every(),
+		resLast, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, codec.Every(), BitmapPageOptions{
 			OrderIndexID:   grpIdx,
 			Desc:           false,
 			NullsFirst:     false,

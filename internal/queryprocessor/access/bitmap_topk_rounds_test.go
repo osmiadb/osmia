@@ -109,8 +109,7 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	}
 	tx := newSortedTxn(m, prefix)
 	var got []int64
-	res, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), tbl, BitmapPageOptions{
-		Need:           codec.Every(),
+	res, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), tbl, codec.Every(), BitmapPageOptions{
 		OrderIndexID:   idxB,
 		Desc:           false,
 		NullsFirst:     false,

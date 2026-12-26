@@ -65,8 +65,12 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 	if err != nil {
 		return err
 	}
-	var cover *entryCover
-	if !out.kvOnly() {
+	var (
+		cover  *entryCover
+		anyOut anyRowSink
+	)
+	if s, ok := out.(anyRowSink); ok {
+		anyOut = s
 		cover, err = newEntryCover(e, cols)
 		if err != nil {
 			return err
@@ -83,7 +87,7 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 				return false, err
 			}
 			acct.AddScanBytes(uint64(len(key)))
-			return out.sendNonKV(row, len(key))
+			return anyOut.sendRow(row, len(key))
 		}
 		rowKey, err := e.RowKey(key)
 		if err != nil {
@@ -96,11 +100,7 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 		if !found {
 			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 		}
-		kv, err := reader.Decode(t, rowKey, value, need)
-		if err != nil {
-			return false, err
-		}
 		acct.AddScanBytes(uint64(len(key) + len(rowKey) + len(value)))
-		return out.sendKV(kv, len(rowKey)+len(value))
+		return decodeSendRow(out, reader, t, rowKey, value, need, len(rowKey)+len(value), nil)
 	})
 }

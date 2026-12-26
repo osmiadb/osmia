@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"slices"
@@ -10,7 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// NeedLevel specifies how much of a column Stored.Row materializes.
+// NeedLevel specifies how much of a column Stored.ReadRow or Stored.Row
+// materializes.
 type NeedLevel uint8
 
 const (
@@ -34,12 +36,12 @@ const (
 	needColumns
 )
 
-// Need specifies, for each column position of a table, whether Stored.Row
-// leaves it as a hole, materializes it for comparison (NeedCompare), or
-// decodes its full value (NeedValue).
+// Need specifies, for each column position of a table, whether Stored.ReadRow
+// and Stored.Row leave it as a hole, materialize it for comparison
+// (NeedCompare), or decode its full value (NeedValue).
 //
-// The zero Need is invalid and causes Stored.Row to panic: callers must build
-// Need with Every, None, NeedOfPositions, or NewNeed.
+// The zero Need is invalid and causes Stored.ReadRow and Stored.Row to panic:
+// callers must build Need with Every, None, or NewNeed.
 type Need struct {
 	mode   needMode
 	levels []NeedLevel
@@ -51,18 +53,6 @@ func Every() Need { return Need{mode: needEvery} }
 // None returns a Need requesting no non-key columns (key and tenant columns
 // are always decoded from the row key).
 func None() Need { return Need{mode: needNoneMode} }
-
-// NeedOfPositions returns Every when positions is nil, None when positions is
-// empty, or a Need requesting NeedValue for each position in positions.
-func NeedOfPositions(width int, positions []int) Need {
-	if positions == nil {
-		return Every()
-	}
-	if len(positions) == 0 {
-		return None()
-	}
-	return NewNeed(width).Values(positions).Build()
-}
 
 // NeedBuilder constructs an immutable Need for a table with a fixed column count.
 type NeedBuilder struct {
@@ -108,11 +98,12 @@ func (b *NeedBuilder) Compares(positions []int) *NeedBuilder {
 	return b
 }
 
-// Build returns the immutable Need described by b.
+// Build returns an immutable Need snapshot described by b. Subsequent edits to
+// b do not affect the returned Need.
 func (b *NeedBuilder) Build() Need {
 	for _, l := range b.levels {
 		if l != NeedNone {
-			return Need{mode: needColumns, levels: b.levels}
+			return Need{mode: needColumns, levels: slices.Clone(b.levels)}
 		}
 	}
 	return Need{mode: needNoneMode}
@@ -123,7 +114,7 @@ func (b *NeedBuilder) Build() Need {
 func (n Need) Level(pos int) NeedLevel {
 	switch n.mode {
 	case needInvalid:
-		panic("codec: zero Need is invalid; use Every, None, NeedOfPositions, or NewNeed")
+		panic("codec: zero Need is invalid; use Every, None, or NewNeed")
 	case needEvery:
 		return NeedValue
 	case needNoneMode:
@@ -144,63 +135,42 @@ type Lookup interface {
 	Lookup(key []byte) (value []byte, found bool, err error)
 }
 
+// rawFieldBytes is the deterministic in-memory metadata size of one rawField
+// entry (24B slice header + 4B id + 4B pos + 1B hdrLen + 1B null + 6B pad).
+const rawFieldBytes = 40
+
 type rawField struct {
-	id      catalog.ColumnID
-	pos     int // position in def.Columns, or -1 for a dropped column
-	null    bool
-	payload []byte
-	raw     []byte // exact [uvarint(id), uvarint(header), payload...] bytes
+	raw    []byte // exact [uvarint(id), uvarint(header), payload...] bytes
+	id     catalog.ColumnID
+	pos    int32 // position in def.Columns, or -1 for a dropped column
+	hdrLen uint8 // byte offset of payload inside raw
+	null   bool
 }
 
-// Stored holds the validated key values, internal row ID, and raw encoded
-// field bytes of a decoded table_row KV entry (including dropped columns),
-// while distinguishing absent HasOriginDefault columns.
+func (f rawField) payload() []byte { return f.raw[f.hdrLen:] }
+
+// Stored holds the validated framing of a decoded table_row KV entry (including
+// dropped columns) while distinguishing absent HasOriginDefault columns.
 //
 // Callers must not mutate the key or value slices passed to DecodeStored
-// while Stored or any KVRow derived from it is retained.
+// before ReadRow or Row returns. ReadRow returns a plain Row with no raw-field
+// allocation or copy; Row clones key and value bytes so the returned KVRow
+// owns all bytes it retains.
 type Stored struct {
-	def       *catalog.Table
-	dec       *rowDecoder
-	key       []byte
-	rowID     ids.RowID
-	keyValues []types.Value
-	fields    []rawField // strictly ascending by id
-	missing   []catalog.ColumnID
+	def      *catalog.Table
+	dec      *rowDecoder
+	key      []byte
+	rest     []byte // user-column bytes after any internal row ID prefix
+	rowID    ids.RowID
+	missing  []catalog.ColumnID
+	fieldCnt int
 }
-
-// Key returns the row key bytes passed to DecodeStored.
-func (s Stored) Key() []byte { return s.key }
 
 // RowID returns the internal row ID decoded from the row value prefix (0 when absent).
 func (s Stored) RowID() ids.RowID { return s.rowID }
 
 // Missing returns the sorted column IDs of absent HasOriginDefault columns.
 func (s Stored) Missing() []catalog.ColumnID { return s.missing }
-
-// HasField reports whether column id was physically encoded in the KV value.
-func (s Stored) HasField(id catalog.ColumnID) bool {
-	_, ok := findRawField(s.fields, id)
-	return ok
-}
-
-// RawField returns the raw encoded field bytes ([uvarint(id), uvarint(header),
-// payload...]) for column id if physically present in the KV value.
-func (s Stored) RawField(id catalog.ColumnID) ([]byte, bool) {
-	f, ok := findRawField(s.fields, id)
-	if !ok {
-		return nil, false
-	}
-	return f.raw, true
-}
-
-// FieldIDs returns the ascending column IDs physically encoded in the KV value.
-func (s Stored) FieldIDs() []catalog.ColumnID {
-	out := make([]catalog.ColumnID, len(s.fields))
-	for i, f := range s.fields {
-		out[i] = f.id
-	}
-	return out
-}
 
 func findRawField(fields []rawField, id catalog.ColumnID) (rawField, bool) {
 	i, ok := slices.BinarySearchFunc(fields, id, func(f rawField, target catalog.ColumnID) int {
@@ -212,39 +182,35 @@ func findRawField(fields []rawField, id catalog.ColumnID) (rawField, bool) {
 	return fields[i], true
 }
 
-// Row finishes decoding s for the columns requested by need and returns a
-// KVRow carrying the raw encoded fields for EncodeFrom. Columns outside need
-// hold a hole Value carrying their exact memory size in test builds with holes
-// enabled (and their decoded value in release builds). Key and tenant columns
-// are always decoded.
-func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
+func (s Stored) validate(need Need) error {
 	if s.def == nil || s.dec == nil {
-		return KVRow{}, fmt.Errorf("decode a row: Stored is zero")
+		return fmt.Errorf("decode a row: Stored is zero")
 	}
 	// Validate need even for a key-only table with zero non-key columns.
 	if need.mode == needInvalid {
-		panic("codec: zero Need is invalid; use Every, None, NeedOfPositions, or NewNeed")
+		panic("codec: zero Need is invalid; use Every, None, or NewNeed")
 	}
-	values := slices.Clone(s.keyValues)
-	for _, f := range s.fields {
-		if f.pos < 0 {
-			continue
-		}
-		c := s.def.Columns[f.pos]
-		var (
-			v   types.Value
-			err error
-		)
-		if need.Level(f.pos) != NeedNone {
-			v, err = decodeField(c, f.null, f.payload)
-		} else {
-			v, err = omittedFieldValue(c, f.null, f.payload)
-		}
-		if err != nil {
-			return KVRow{}, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", s.def.ID, c.Name, err)
-		}
-		values[f.pos] = v
+	return nil
+}
+
+func (s Stored) decodeFieldValue(pos int, null bool, payload []byte, need Need) (types.Value, error) {
+	c := s.def.Columns[pos]
+	var (
+		v   types.Value
+		err error
+	)
+	if need.Level(pos) != NeedNone {
+		v, err = decodeField(c, null, payload)
+	} else {
+		v, err = omittedFieldValue(c, null, payload)
 	}
+	if err != nil {
+		return types.Value{}, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", s.def.ID, c.Name, err)
+	}
+	return v, nil
+}
+
+func (s Stored) fillMissing(values []types.Value, need Need) {
 	for _, id := range s.missing {
 		pos, found := s.def.ColumnIndex(id)
 		if !found {
@@ -256,14 +222,108 @@ func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
 			values[pos] = omittedOriginValue(s.dec.origins[pos])
 		}
 	}
+}
+
+// ReadRow finishes decoding s for the columns requested by need and returns a
+// plain Row without cloning value bytes or allocating raw-field metadata.
+// Columns outside need hold a hole Value carrying their exact memory size in
+// test builds with holes enabled (and their decoded value in release builds).
+// Key and tenant columns are always decoded.
+func (s Stored) ReadRow(_ Lookup, need Need) (Row, error) {
+	if err := s.validate(need); err != nil {
+		return Row{}, err
+	}
+	values, err := s.dec.decodeKey(s.def, s.key)
+	if err != nil {
+		return Row{}, err
+	}
+	byID := s.dec.byID
+	next := 0
+	var last uint64
+	for rest := s.rest; len(rest) > 0; {
+		f, after, err := cutField(s.rest, rest, last)
+		if err != nil {
+			return Row{}, fmt.Errorf("decode the value of a row of the table %d: %w", s.def.ID, err)
+		}
+		last, rest = f.id, after
+		for next < len(byID) && uint64(byID[next].id) < f.id {
+			next++
+		}
+		if next >= len(byID) || uint64(byID[next].id) != f.id {
+			continue
+		}
+		pos := byID[next].pos
+		v, err := s.decodeFieldValue(pos, f.header == 0, f.payload, need)
+		if err != nil {
+			return Row{}, err
+		}
+		values[pos] = v
+	}
+	s.fillMissing(values, need)
+	return newRow(values, s.key, s.rowID, false, nil).WithMissing(s.missing), nil
+}
+
+// Row finishes decoding s for the columns requested by need and returns a
+// KVRow that owns cloned copies of its key and raw field bytes for EncodeFrom.
+// Columns outside need hold a hole Value carrying their exact memory size in
+// test builds with holes enabled (and their decoded value in release builds).
+// Key and tenant columns are always decoded.
+func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
+	if err := s.validate(need); err != nil {
+		return KVRow{}, err
+	}
+	values, err := s.dec.decodeKey(s.def, s.key)
+	if err != nil {
+		return KVRow{}, err
+	}
+	ownedKey := bytes.Clone(s.key)
+	ownedRest := bytes.Clone(s.rest)
+	var raw []rawField
+	if s.fieldCnt > 0 {
+		raw = make([]rawField, 0, s.fieldCnt)
+	}
+	byID := s.dec.byID
+	next := 0
+	var last uint64
+	for rest := ownedRest; len(rest) > 0; {
+		start := rest
+		f, after, err := cutField(ownedRest, rest, last)
+		if err != nil {
+			return KVRow{}, fmt.Errorf("decode the value of a row of the table %d: %w", s.def.ID, err)
+		}
+		rawBytes := start[:len(start)-len(after)]
+		hdrLen := len(rawBytes) - len(f.payload)
+		last, rest = f.id, after
+		for next < len(byID) && uint64(byID[next].id) < f.id {
+			next++
+		}
+		pos := -1
+		if next < len(byID) && uint64(byID[next].id) == f.id {
+			pos = byID[next].pos
+			v, err := s.decodeFieldValue(pos, f.header == 0, f.payload, need)
+			if err != nil {
+				return KVRow{}, err
+			}
+			values[pos] = v
+		}
+		raw = append(raw, rawField{
+			raw:    rawBytes,
+			id:     catalog.ColumnID(f.id),
+			pos:    int32(pos),
+			hdrLen: uint8(hdrLen),
+			null:   f.header == 0,
+		})
+	}
+	s.fillMissing(values, need)
 	return KVRow{
-		row:   newRow(values, s.key, s.rowID, false, nil).WithMissing(s.missing),
-		raw:   s.fields,
+		row:   newRow(values, ownedKey, s.rowID, false, nil).WithMissing(s.missing),
+		raw:   raw,
 		valid: true,
 	}, nil
 }
 
 // KVRow is a Row decoded from a KV table_row entry by Stored.Row.
+// It owns its key and raw field bytes independently of the scan buffer.
 // Only Stored.Row constructs a valid KVRow, preventing .cpart projection rows
 // and covering-index rows from being passed as rowwrite.Change.Old at compile
 // time.
@@ -291,26 +351,23 @@ func (k KVRow) Missing() []catalog.ColumnID { return k.row.missing }
 // IsMissing reports whether column id was omitted from the row's KV payload.
 func (k KVRow) IsMissing(id catalog.ColumnID) bool { return k.row.IsMissing(id) }
 
-// WithRowID returns a copy of k carrying rowID.
-func (k KVRow) WithRowID(rowID ids.RowID) KVRow {
-	k.row.rowID = rowID
-	return k
-}
-
 // WithCursor returns a copy of k carrying cursor values.
 func (k KVRow) WithCursor(cursor []types.Value) KVRow {
 	k.row.cursor = cursor
 	return k
 }
 
-// RawField returns the raw encoded field bytes for column id if physically
-// present in the decoded KV value.
-func (k KVRow) RawField(id catalog.ColumnID) ([]byte, bool) {
-	f, ok := findRawField(k.raw, id)
-	if !ok {
-		return nil, false
-	}
-	return f.raw, true
+// WithoutRaw returns a copy of k with its retained raw-field slice cleared,
+// suitable for delete paths that never call EncodeFrom.
+func (k KVRow) WithoutRaw() KVRow {
+	k.raw = nil
+	return k
+}
+
+// RawMetaBytes returns the deterministic in-memory metadata bytes of k's
+// retained raw-field slice (0 after WithoutRaw).
+func (k KVRow) RawMetaBytes() int {
+	return len(k.raw) * rawFieldBytes
 }
 
 func (k KVRow) rawField(id catalog.ColumnID) (rawField, bool) {

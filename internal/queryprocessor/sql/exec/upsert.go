@@ -84,6 +84,12 @@ func (d *tableDML) upsert(p *plan.Insert, fill opt.Val[types.Value], env *bind.E
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
+	var used []int
+	need := codec.None()
+	if set := p.OnConflict.Update; set != nil {
+		used = usedAssignments(set.Optional, env)
+		need = upsertOldNeed(p, used, t, env)
+	}
 	of := rowsOf(p)
 	var pending pendingRaises
 	decide := func(i int, values []types.Value) error {
@@ -92,7 +98,7 @@ func (d *tableDML) upsert(p *plan.Insert, fill opt.Val[types.Value], env *bind.E
 		if err != nil {
 			return err
 		}
-		return d.upsertRow(p, &t, &u, row, i, of, env, insertRaises, &pending, &pending)
+		return d.upsertRow(p, &t, &u, row, i, of, used, need, env, insertRaises, &pending, &pending)
 	}
 	rowErrs, err := insertRowPipeline(p).run(d.rows, env, decide)
 	if err == nil {
@@ -150,14 +156,8 @@ func (d *tableDML) upsert(p *plan.Insert, fill opt.Val[types.Value], env *bind.E
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // rowwrite.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
+func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, used []int, need codec.Need, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
 	set := p.OnConflict.Update
-	var used []int
-	need := codec.None()
-	if set != nil {
-		used = usedAssignments(set.Optional, env)
-		need = upsertOldNeed(p, used, *t, env)
-	}
 	var old codec.KVRow
 	var key catalog.Key
 	found := false

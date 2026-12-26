@@ -158,7 +158,7 @@ func TestEncodeFromPreservesRawAndExcludesDroppedAndDeleteOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeStored: %v", err)
 	}
-	wantSmallRaw, ok := st.RawField(base.Columns[2].ID)
+	wantSmallRaw, ok := rawFieldInValue(t, tbl.Def.ID, rawVal, base.Columns[2].ID)
 	if !ok {
 		t.Fatal("missing raw field for small")
 	}
@@ -178,19 +178,243 @@ func TestEncodeFromPreservesRawAndExcludesDroppedAndDeleteOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeFrom with >32 MiB dropped+DELETE_ONLY residual bytes failed: %v", err)
 	}
-	nextSt, err := tbl.DecodeStored(next.Key(), next.Value())
-	if err != nil {
-		t.Fatalf("DecodeStored(next): %v", err)
-	}
-	gotSmallRaw, ok := nextSt.RawField(base.Columns[2].ID)
+	gotSmallRaw, ok := rawFieldInValue(t, tbl.Def.ID, next.Value(), base.Columns[2].ID)
 	if !ok || !bytes.Equal(gotSmallRaw, wantSmallRaw) {
 		t.Fatalf("small raw bytes = (%x, %v), want %x", gotSmallRaw, ok, wantSmallRaw)
 	}
-	if !next.IsMissing(base.Columns[3].ID) || nextSt.HasField(base.Columns[3].ID) {
-		t.Fatalf("absent HasOriginDefault column was materialized: missing=%v hasField=%v", next.Missing(), nextSt.HasField(base.Columns[3].ID))
+	nextFields, err := RowFieldIDs(tbl.Def.ID, next.Value())
+	if err != nil {
+		t.Fatalf("RowFieldIDs(next): %v", err)
 	}
-	if nextSt.HasField(base.Columns[4].ID) || nextSt.HasField(6) {
-		t.Fatalf("EncodeFrom copied DELETE_ONLY or dropped field: fieldIDs=%v", nextSt.FieldIDs())
+	if !next.IsMissing(base.Columns[3].ID) || slices.Contains(nextFields, base.Columns[3].ID) {
+		t.Fatalf("absent HasOriginDefault column was materialized: missing=%v fields=%v", next.Missing(), nextFields)
+	}
+	if slices.Contains(nextFields, base.Columns[4].ID) || slices.Contains(nextFields, 6) {
+		t.Fatalf("EncodeFrom copied DELETE_ONLY or dropped field: fieldIDs=%v", nextFields)
+	}
+}
+
+func rawFieldInValue(t *testing.T, tableID catalog.ObjectID, value []byte, wantID catalog.ColumnID) ([]byte, bool) {
+	t.Helper()
+	_, rest, err := DecodeRowIDPrefix(tableID, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last uint64
+	for len(rest) > 0 {
+		start := rest
+		f, after, err := cutField(value, rest, last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if catalog.ColumnID(f.id) == wantID {
+			return start[:len(start)-len(after)], true
+		}
+		last, rest = f.id, after
+	}
+	return nil, false
+}
+
+func TestNeedBuilderBuildIsImmutable(t *testing.T) {
+	b := NewNeed(4).Value(0)
+	built := b.Build()
+	b.Value(2)
+	if got := built.Level(2); got != NeedNone {
+		t.Fatalf("mutating NeedBuilder after Build altered built Need: Level(2)=%v, want NeedNone", got)
+	}
+	if got := built.Level(0); got != NeedValue {
+		t.Fatalf("built.Level(0)=%v, want NeedValue", got)
+	}
+}
+
+func TestKVRowOwnsBytesAcrossBufferReuse(t *testing.T) {
+	def := catalog.NewTable(306)
+	_, _ = def.AddColumn("id", int64Type)
+	_, _ = def.AddColumn("x", int64Type)
+	_, _ = def.AddColumn("note", stringType)
+	_ = def.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	tbl := Prepare(catalog.TableRef{Def: def, Name: "public.own", NameIdent: identOf("public", "own")})
+	r1, err := Encode(tbl, []types.Value{types.Int64Value(1), types.Int64Value(10), types.StringValue("first-row")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := Encode(tbl, []types.Value{types.Int64Value(2), types.Int64Value(20), types.StringValue("OTHER-ROW")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbuf := slices.Clone(r1.Key())
+	vbuf := slices.Clone(r1.Value())
+	st, err := tbl.DecodeStored(kbuf, vbuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := st.Row(nil, NewNeed(3).Compare(1).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite the scan buffers with row 2.
+	copy(kbuf, r2.Key())
+	copy(vbuf, r2.Value())
+
+	vals := slices.Clone(kv.Values())
+	vals[1] = types.Int64Value(99)
+	next, err := EncodeFrom(tbl, kv, vals, []bool{false, true, false}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(next.Key(), r1.Key()) {
+		t.Fatalf("next key corrupted by buffer reuse: got %x want %x", next.Key(), r1.Key())
+	}
+	stNext, err := tbl.DecodeStored(next.Key(), next.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := stNext.ReadRow(nil, Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read.Values[2].AsString(); got != "first-row" {
+		t.Fatalf("unread column corrupted by buffer reuse: got %q want %q", got, "first-row")
+	}
+	// Verify WithoutRaw clears metadata and RawMetaBytes reports exact bytes.
+	if got := kv.RawMetaBytes(); got != 2*rawFieldBytes {
+		t.Fatalf("kv.RawMetaBytes() = %d, want %d", got, 2*rawFieldBytes)
+	}
+	dropped := kv.WithoutRaw()
+	if got := dropped.RawMetaBytes(); got != 0 {
+		t.Fatalf("dropped.RawMetaBytes() = %d, want 0", got)
+	}
+}
+
+func TestEncodeFromStripsDroppedStructFieldsAndExcludesFromRowLimit(t *testing.T) {
+	innerRaw := typestest.Must(types.StructOf([]types.Field{
+		{Name: "keep", Type: types.Of(types.String)},
+		{Name: "drop_inner", Type: types.Of(types.String)},
+	}))
+	arrRaw := typestest.Must(types.ArrayOf(innerRaw))
+	mapRaw := typestest.Must(types.MapOf(types.Of(types.String), innerRaw))
+	outerRaw := typestest.Must(types.StructOf([]types.Field{
+		{Name: "keep_top", Type: types.Of(types.String)},
+		{Name: "drop_top", Type: types.Of(types.String)},
+		{Name: "nested", Type: innerRaw},
+	}))
+
+	defBefore := catalog.NewTable(307)
+	for _, c := range []struct {
+		name string
+		typ  types.Type
+	}{
+		{"id", int64Type},
+		{"x", int64Type},
+		{"s", outerRaw},
+		{"a", arrRaw},
+		{"m", mapRaw},
+	} {
+		if _, err := defBefore.AddColumn(c.name, c.typ); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := defBefore.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	outerAfter, err := defBefore.Columns[2].Type.DropStructField([]string{"drop_top"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerAfter, err = outerAfter.DropStructField([]string{"nested", "drop_inner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrAfter, err := defBefore.Columns[3].Type.DropStructField([]string{"drop_inner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapAfter, err := defBefore.Columns[4].Type.DropStructField([]string{"drop_inner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblBefore := Prepare(catalog.TableRef{Def: defBefore, Name: "public.st", NameIdent: identOf("public", "st")})
+	huge := strings.Repeat("z", rowMaxBytes/2+1024)
+	mv, err := types.MapValue(
+		[]types.Value{types.StringValue("k")},
+		[]types.Value{types.StructValue([]types.Value{types.StringValue("mv-keep"), types.StringValue("mv-drop")})},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, rawVal, err := tblBefore.EncodeRow([]types.Value{
+		types.Int64Value(1),
+		types.Int64Value(10),
+		types.StructValue([]types.Value{
+			types.StringValue("top-keep"),
+			types.StringValue(huge),
+			types.StructValue([]types.Value{types.StringValue("in-keep"), types.StringValue(huge)}),
+		}),
+		types.ArrayValue([]types.Value{
+			types.StructValue([]types.Value{types.StringValue("arr-keep"), types.StringValue("arr-drop")}),
+		}),
+		mv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawVal) <= rowMaxBytes {
+		t.Fatalf("setup rawVal len = %d, want > %d", len(rawVal), rowMaxBytes)
+	}
+
+	defAfter := defBefore.Clone()
+	defAfter.Columns[2].Type = outerAfter
+	defAfter.Columns[3].Type = arrAfter
+	defAfter.Columns[4].Type = mapAfter
+	tblAfter := Prepare(catalog.TableRef{Def: defAfter, Name: "public.st", NameIdent: identOf("public", "st")})
+
+	st, err := tblAfter.DecodeStored(key, rawVal)
+	if err != nil {
+		t.Fatalf("DecodeStored: %v", err)
+	}
+	oldKV, err := st.Row(nil, NewNeed(len(defAfter.Columns)).Compare(1).Build())
+	if err != nil {
+		t.Fatalf("Stored.Row: %v", err)
+	}
+	vals := slices.Clone(oldKV.Values())
+	vals[1] = types.Int64Value(20)
+	next, err := EncodeFrom(tblAfter, oldKV, vals, []bool{false, true, false, false, false}, nil)
+	if err != nil {
+		t.Fatalf("EncodeFrom with >32 MiB dropped struct fields failed: %v", err)
+	}
+	for _, needle := range []string{"arr-drop", "mv-drop"} {
+		if bytes.Contains(next.Value(), []byte(needle)) {
+			t.Errorf("EncodeFrom retained dropped struct field bytes %q", needle)
+		}
+	}
+	for _, pos := range []int{2, 3, 4} {
+		if !next.KeptFromOld(pos) {
+			t.Errorf("column %d KeptFromOld=false after stripping dropped struct fields, want true", pos)
+		}
+	}
+	if len(next.Value()) >= 1024 {
+		t.Fatalf("stripped row value len = %d, want < 1024", len(next.Value()))
+	}
+	stNext, err := tblAfter.DecodeStored(next.Key(), next.Value())
+	if err != nil {
+		t.Fatalf("DecodeStored(next): %v", err)
+	}
+	got, err := stNext.ReadRow(nil, Every())
+	if err != nil {
+		t.Fatalf("ReadRow(next): %v", err)
+	}
+	if got.Values[2].Fields()[0].AsString() != "top-keep" || got.Values[2].Fields()[1].Fields()[0].AsString() != "in-keep" {
+		t.Errorf("struct live fields corrupted: %v", got.Values[2])
+	}
+	if got.Values[3].Elems()[0].Fields()[0].AsString() != "arr-keep" {
+		t.Errorf("array struct live field corrupted: %v", got.Values[3])
+	}
+	if got.Values[4].Entries() != 1 {
+		t.Fatalf("map entries = %d, want 1", got.Values[4].Entries())
+	}
+	_, mVal := got.Values[4].Entry(0)
+	if mVal.Fields()[0].AsString() != "mv-keep" {
+		t.Errorf("map struct live field corrupted: %v", mVal)
 	}
 }
 
@@ -265,6 +489,79 @@ func TestEncodeFromChecksPendingNotNullAndTenantType(t *testing.T) {
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.InvalidValue {
 		t.Fatalf("EncodeFrom pending tenant type on unread invalid string = %v, want INVALID_VALUE", err)
+	}
+
+	// Pending SET NOT NULL rejects absent HasOriginDefault column whose origin default is NULL.
+	defOrigNN := catalog.NewTable(308)
+	_, _ = defOrigNN.AddColumn("id", int64Type)
+	_, _ = defOrigNN.AddColumn("x", int64Type)
+	_, _ = defOrigNN.AddColumn("n", nullString)
+	_ = defOrigNN.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	defOrigNN.Columns[2].HasOriginDefault = true
+	defOrigNN.PendingDDL = []catalog.PendingDDL{catalog.PendingSetNotNull{
+		Header:   catalog.PendingDDLHeader{Stage: catalog.StageWriteOnly},
+		ColumnID: 3,
+	}}
+	tblOrigNN := Prepare(catalog.TableRef{Def: defOrigNN, Name: "public.onn", NameIdent: identOf("public", "onn")})
+	var rawOrigNN []byte
+	rawOrigNN = appendField(rawOrigNN, defOrigNN.Columns[1], types.Int64Value(1))
+	keyOrigNN, err := tblOrigNN.RowKey([]types.Value{types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stOrigNN, err := tblOrigNN.DecodeStored(keyOrigNN, rawOrigNN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOrigNN, err := stOrigNN.Row(nil, NewNeed(3).Compare(1).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valsOrigNN := slices.Clone(oldOrigNN.Values())
+	valsOrigNN[1] = types.Int64Value(2)
+	_, err = EncodeFrom(tblOrigNN, oldOrigNN, valsOrigNN, []bool{false, true, false}, nil)
+	de, ok = errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.NotNullViolation {
+		t.Fatalf("EncodeFrom pending NOT NULL on absent NULL origin default = %v, want NOT_NULL_VIOLATION", err)
+	}
+
+	// Pending SetColumnTenantType rejects absent HasOriginDefault column with invalid tenant string.
+	defOrigTT := catalog.NewTable(309)
+	_, _ = defOrigTT.AddColumn("id", int64Type)
+	_, _ = defOrigTT.AddColumn("x", int64Type)
+	_, _ = defOrigTT.AddColumn("tn", stringType)
+	_ = defOrigTT.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	defOrigTT.Columns[2].HasOriginDefault = true
+	defOrigTT.Columns[2].OriginDefault = mustOrigin(t, defOrigTT.Columns[2], types.StringValue("INVALID TENANT!"))
+	defOrigTT.PendingDDL = []catalog.PendingDDL{catalog.PendingSetColumnTenantType{
+		Header:       catalog.PendingDDLHeader{Stage: catalog.StageWriteOnly},
+		ColumnID:     3,
+		TenantTypeID: typestest.TenantTypeID,
+		Schema:       "public",
+		Name:         "tid",
+		NullChange:   catalog.TenantNullKeep,
+	}}
+	tblOrigTT := Prepare(catalog.TableRef{Def: defOrigTT, Name: "public.ott", NameIdent: identOf("public", "ott")})
+	var rawOrigTT []byte
+	rawOrigTT = appendField(rawOrigTT, defOrigTT.Columns[1], types.Int64Value(1))
+	keyOrigTT, err := tblOrigTT.RowKey([]types.Value{types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stOrigTT, err := tblOrigTT.DecodeStored(keyOrigTT, rawOrigTT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOrigTT, err := stOrigTT.Row(nil, NewNeed(3).Compare(1).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valsOrigTT := slices.Clone(oldOrigTT.Values())
+	valsOrigTT[1] = types.Int64Value(2)
+	_, err = EncodeFrom(tblOrigTT, oldOrigTT, valsOrigTT, []bool{false, true, false}, nil)
+	de, ok = errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.InvalidValue {
+		t.Fatalf("EncodeFrom pending tenant type on absent invalid origin default = %v, want INVALID_VALUE", err)
 	}
 }
 

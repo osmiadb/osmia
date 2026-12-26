@@ -474,7 +474,7 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	var pending pendingRaises
 	var returned []codec.Row
 	var matched, changed uint64
-	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, func(old codec.KVRow, size int) error {
+	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, codec.KVRow.RawMetaBytes, func(old codec.KVRow, size int) error {
 		oldVals := old.Values()
 		row := slices.Clone(oldVals)
 		written := make([]bool, len(t.Def.Columns))
@@ -517,7 +517,7 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 				return err
 			}
 		}
-		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + old.RawMetaBytes() + account.RowMemorySize(next.Size(), next.Values)); err != nil {
 			return err
 		}
 		pending.merge(rowRaises)
@@ -626,7 +626,11 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
 	need := deleteNeed(p, t, env)
 	var removed []rowwrite.Change
-	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, func(old codec.KVRow, size int) error {
+	err := writtenRowsOf(d, &p.Scan, p.Where, p.Written, env, codec.KVRow.Values, nil, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
+		return d.scanner.scanKVWhere(&p.Scan, p.Where, need, env, func(row codec.KVRow, size int) (bool, error) {
+			return scanFn(row.WithoutRaw(), size)
+		})
+	}, func(old codec.KVRow, size int) error {
 		if err := d.acct.Hold(account.RowMemorySize(size, old.Values())); err != nil {
 			return err
 		}
@@ -658,52 +662,10 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	return returnedRows(d.acct, p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, written, env)
 }
 
-func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, need codec.Need, env *bind.Env, fn func(old codec.KVRow, size int) error) error {
-	limit, err := count(w.Limit, env)
-	if err != nil || limit == 0 {
-		return err
-	}
-	if w.Sort != nil {
-		type candidate struct {
-			row  codec.KVRow
-			size int
-		}
-		scope := d.acct.Scope()
-		defer scope.Release()
-		top := newTopHeap[candidate](d.acct, w.Sort, limit, scope)
-		err := d.scanner.scanKVWhere(s, where, need, env, func(row codec.KVRow, size int) (bool, error) {
-			return true, top.offer(candidate{row: row, size: size}, row.Values(), size, env)
-		})
-		if err != nil {
-			return err
-		}
-		rows, err := top.sorted()
-		if err != nil {
-			return err
-		}
-		for _, c := range rows {
-			if err := fn(c.item.row, c.item.size); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	scanRows := func() error {
-		return d.scanner.scanKVWhere(s, where, need, env, func(row codec.KVRow, size int) (bool, error) {
-			if err := fn(row, size); err != nil {
-				return false, err
-			}
-			if limit > 0 {
-				limit--
-			}
-			return limit != 0, nil
-		})
-	}
-	if limit > 0 && s.Bitmap != nil && (len(s.Bitmap.OrderBy) > 0 || s.Bitmap.CrossLinkOrder != nil) {
-		_, hasWhere := where.Get()
-		return d.scanner.withWant(s, uint64(limit), hasWhere && !s.Bitmap.Exact, scanRows)
-	}
-	return scanRows()
+func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, need codec.Need, env *bind.Env, extraMem func(codec.KVRow) int, fn func(old codec.KVRow, size int) error) error {
+	return writtenRowsOf(d, s, where, w, env, codec.KVRow.Values, extraMem, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
+		return d.scanner.scanKVWhere(s, where, need, env, scanFn)
+	}, fn)
 }
 
 // writtenRows calls fn with each row of the scan s for which where holds and
@@ -722,20 +684,40 @@ func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w p
 // take. The working memory counts the rows that the topHeap holds until the
 // last call of fn returns.
 func (d *tableDML) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, env *bind.Env, fn func(old codec.Row, size int) error) error {
+	return writtenRowsOf(d, s, where, w, env, func(r codec.Row) []types.Value { return r.Values }, nil, func(scanFn func(row codec.Row, size int) (bool, error)) error {
+		return d.scanner.scanWhere(s, where, env, scanFn)
+	}, fn)
+}
+
+func writtenRowsOf[R any](
+	d *tableDML,
+	s *plan.Scan,
+	where opt.Val[bind.EvalExpr],
+	w plan.Written,
+	env *bind.Env,
+	valuesOf func(R) []types.Value,
+	extraMem func(R) int,
+	scan func(func(row R, size int) (bool, error)) error,
+	fn func(old R, size int) error,
+) error {
 	limit, err := count(w.Limit, env)
 	if err != nil || limit == 0 {
 		return err
 	}
 	if w.Sort != nil {
 		type candidate struct {
-			row  codec.Row
+			row  R
 			size int
 		}
 		scope := d.acct.Scope()
 		defer scope.Release()
 		top := newTopHeap[candidate](d.acct, w.Sort, limit, scope)
-		err := d.scanner.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
-			return true, top.offer(candidate{row: row, size: size}, row.Values, size, env)
+		err := scan(func(row R, size int) (bool, error) {
+			extra := 0
+			if extraMem != nil {
+				extra = extraMem(row)
+			}
+			return true, top.offer(candidate{row: row, size: size}, valuesOf(row), size, extra, env)
 		})
 		if err != nil {
 			return err
@@ -752,7 +734,7 @@ func (d *tableDML) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w pla
 		return nil
 	}
 	scanRows := func() error {
-		return d.scanner.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
+		return scan(func(row R, size int) (bool, error) {
 			if err := fn(row, size); err != nil {
 				return false, err
 			}

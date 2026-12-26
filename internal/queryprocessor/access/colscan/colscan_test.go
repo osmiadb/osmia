@@ -199,7 +199,7 @@ func TestSpanRequestValidation(t *testing.T) {
 	tx := &fakeScanSource{}
 	scanTx := source.TransactionalScan(tx, tx)
 	colTx := source.TransactionalColumnar(tx)
-	if err := ScanColumnar(scanTx, acct, tbl, SpanRequest{}, nil, &Options{Columnar: colTx}, func(codec.Row, int) (bool, error) { return true, nil }); err == nil {
+	if err := ScanColumnar(scanTx, acct, tbl, SpanRequest{}, codec.Every(), nil, &Options{Columnar: colTx}, func(codec.Row, int) (bool, error) { return true, nil }); err == nil {
 		t.Errorf("ScanColumnar accepted zero SpanRequest")
 	}
 }
@@ -253,7 +253,7 @@ func TestScanColumnarReturnsUncommittedPutOverSealedRow(t *testing.T) {
 	scanSrc := source.TransactionalScan(src, src)
 	colSrc := source.TransactionalColumnar(col)
 	var got []int64
-	if err := ScanColumnar(scanSrc, acct, tbl, req, nil, &Options{Columnar: colSrc, Need: codec.Every()}, func(row codec.Row, _ int) (bool, error) {
+	if err := ScanColumnar(scanSrc, acct, tbl, req, codec.Every(), nil, &Options{Columnar: colSrc}, func(row codec.Row, _ int) (bool, error) {
 		got = append(got, row.Values[1].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -264,7 +264,7 @@ func TestScanColumnarReturnsUncommittedPutOverSealedRow(t *testing.T) {
 	}
 
 	// FilterInFiles must also exclude the row with an uncommitted put from fileBM.
-	s, err := New(scanSrc, acct, tbl, nil, &Options{Columnar: colSrc})
+	s, err := NewMeta(scanSrc, acct, tbl, nil, colSrc, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestReadPKsSkipsDirtyPK(t *testing.T) {
 		},
 	}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	s, err := NewMeta(source.TransactionalScan(src, src), acct, tbl, nil, source.TransactionalColumnar(col), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestPartsCountsBatchRowsOnEmptyBatches(t *testing.T) {
 		checks++
 		return nil
 	}).Statement()
-	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	s, err := newScan(source.TransactionalScan(src, src), acct, tbl, nil, codec.Every(), &Options{Columnar: source.TransactionalColumnar(col)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestPartsCountsBatchRowsOnEmptyBatches(t *testing.T) {
 		expChecks++
 		return expired
 	}).Statement()
-	sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	sExp, err := newScan(source.TransactionalScan(src, src), expAcct, tbl, nil, codec.Every(), &Options{Columnar: source.TransactionalColumnar(col)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +499,7 @@ func TestDeliverCountsBatchBytes(t *testing.T) {
 		checks++
 		return nil
 	}).Statement()
-	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{
+	s, err := newScan(source.TransactionalScan(src, src), acct, tbl, nil, codec.Every(), &Options{
 		Columnar: source.TransactionalColumnar(col),
 		Batch: func(*ColBatch) (bool, error) {
 			batchCalls++
@@ -523,7 +523,7 @@ func TestDeliverCountsBatchBytes(t *testing.T) {
 		expChecks++
 		return expired
 	}).Statement()
-	sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{
+	sExp, err := newScan(source.TransactionalScan(src, src), expAcct, tbl, nil, codec.Every(), &Options{
 		Columnar: source.TransactionalColumnar(col),
 		Batch: func(*ColBatch) (bool, error) {
 			batchCalls++
@@ -562,7 +562,7 @@ func TestColCursorSeekCountsBatchRows(t *testing.T) {
 		checks++
 		return nil
 	}).Statement()
-	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	s, err := newScan(source.TransactionalScan(src, src), acct, tbl, nil, codec.Every(), &Options{Columnar: source.TransactionalColumnar(col)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +585,7 @@ func TestColCursorSeekCountsBatchRows(t *testing.T) {
 		expChecks++
 		return expired
 	}).Statement()
-	sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	sExp, err := newScan(source.TransactionalScan(src, src), expAcct, tbl, nil, codec.Every(), &Options{Columnar: source.TransactionalColumnar(col)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,12 +619,12 @@ func TestReadGroupRowsCountsBatchRows(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		run  func(s *Scan, ct *Tenant, g Group, visited *int) error
+		run  func(s *MetaScan, ct *Tenant, g Group, visited *int) error
 	}{
 		{
 			name: "ReadGroup",
-			run: func(s *Scan, ct *Tenant, g Group, visited *int) error {
-				return s.ReadGroup(ct, g, emptyBM, 0, func(ids.RowID, *colpart.Vec, int, *ColBatch) error {
+			run: func(s *MetaScan, ct *Tenant, g Group, visited *int) error {
+				return s.ReadGroup(ct, g, emptyBM, 0, func(ids.RowID, *colpart.Vec, int, *MetaBatch) error {
 					*visited++
 					return nil
 				})
@@ -632,7 +632,7 @@ func TestReadGroupRowsCountsBatchRows(t *testing.T) {
 		},
 		{
 			name: "ReadPKs",
-			run: func(s *Scan, ct *Tenant, g Group, visited *int) error {
+			run: func(s *MetaScan, ct *Tenant, g Group, visited *int) error {
 				return s.ReadPKs(ct, g, emptyBM, func(ids.RowID, []byte) error {
 					*visited++
 					return nil
@@ -648,7 +648,7 @@ func TestReadGroupRowsCountsBatchRows(t *testing.T) {
 				checks++
 				return nil
 			}).Statement()
-			s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+			s, err := NewMeta(source.TransactionalScan(src, src), acct, tbl, nil, source.TransactionalColumnar(col), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -674,7 +674,7 @@ func TestReadGroupRowsCountsBatchRows(t *testing.T) {
 				expChecks++
 				return expired
 			}).Statement()
-			sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+			sExp, err := NewMeta(source.TransactionalScan(src, src), expAcct, tbl, nil, source.TransactionalColumnar(col), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

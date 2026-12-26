@@ -246,6 +246,9 @@ func TestBuilderRowsProbesChecksUniquesAndLinksAndRepointedTargetUnique(t *testi
 			}
 			return nil
 		},
+		CheckReads: func(*catalog.Table, string, catalog.Check) ([]int, error) {
+			return []int{0}, nil
+		},
 	}
 	err := bCheck.Rows(&rows{t: &tbl}, withCheckWO, []txn.RowChange{{Key: bad.Key(), Value: badVal}}, func([]byte) ([]byte, bool, error) { return nil, false, nil }, newRecordingSink())
 	wantReason(t, "newly staged WRITE_ONLY CHECK", err, reasons.CheckViolation)
@@ -746,6 +749,34 @@ func TestBuilderRowsFailClosedOnNilCallbacks(t *testing.T) {
 	})
 	if err := emptyBuilder.Rows(&rows{t: &tbl}, withLink, []txn.RowChange{{Key: row.Key(), Value: storedRow}}, nilBefore, newRecordingSink()); !errors.Is(err, txn.ErrNewRule) {
 		t.Fatalf("new outgoing link with nil Catalog/Scan = %v, want ErrNewRule", err)
+	}
+
+	// New active CHECK with nil CheckReads fails closed with ErrNewRule (not codec.Every).
+	withCheckReads := Builder{
+		Default: emptyBuilder.Default,
+		Check:   func(*catalog.Table, string, dberr.Ident, catalog.Check, []types.Value) error { return nil },
+	}
+	if err := withCheckReads.Rows(&rows{t: &tbl}, withCheck, []txn.RowChange{{Key: row.Key(), Value: storedRow}}, nilBefore, newRecordingSink()); !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("new CHECK with nil CheckReads = %v, want ErrNewRule", err)
+	}
+
+	// New hidden generated column with nil GeneratedReads fails closed with ErrNewRule (not codec.Every).
+	withGen := base.Clone()
+	genID, err := withGen.AddColumn("g", int64Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genPos, _ := withGen.ColumnIndex(genID)
+	withGen.Columns[genPos].Stage = catalog.StageWriteOnly
+	withGen.Columns[genPos].Generated = &catalog.Expression{SQL: "id + 1"}
+	withGenBuilder := Builder{
+		Default: emptyBuilder.Default,
+		Generated: func(*catalog.Table, string, dberr.Ident, catalog.Column, []types.Value) (types.Value, error) {
+			return types.Int64Value(2), nil
+		},
+	}
+	if err := withGenBuilder.Rows(&rows{t: &tbl}, withGen, []txn.RowChange{{Key: row.Key(), Value: storedRow}}, nilBefore, newRecordingSink()); !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("new generated column with nil GeneratedReads = %v, want ErrNewRule", err)
 	}
 }
 

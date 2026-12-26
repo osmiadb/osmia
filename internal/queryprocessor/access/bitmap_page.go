@@ -123,8 +123,6 @@ type OrderPageOptions struct {
 	Where BitmapPredicate
 	// LazyLinks optionally filters rows with adaptive cross-link predicates.
 	LazyLinks []AdaptiveLinkPred
-	// Need selects which columns to decode from table_row KV entries.
-	Need codec.Need
 	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
 	OrderSource catalog.ReadSource
 	// RowSource attributes row_id_map, table_row, and 0x01 reads for OCC.
@@ -219,11 +217,11 @@ type bitmapPagePhase struct {
 // the keys of the scan hold every column of opts.Columns, it gives each row
 // from them without fetching table_row, and counts the bytes of those keys
 // alone.
-func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, fn func(row codec.Row, size int) (PageAction, error)) (BitmapPageResult, error) {
-	return scanBitmapPage(tx, acct, t, opts, pageRowSink{row: fn})
+func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapPageOptions, fn func(row codec.Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+	return scanBitmapPage(tx, acct, t, need, opts, anyPageSink{fn: fn})
 }
 
-func scanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, out pageRowSink) (BitmapPageResult, error) {
+func scanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapPageOptions, out pageRowSink) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
@@ -251,11 +249,11 @@ func scanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table
 		}
 		lazyProbes = st.probes
 	}
-	return scanBitmapPageWithProbes(tx, acct, t, opts, whereBM, lazyProbes, extraBytes, out)
+	return scanBitmapPageWithProbes(tx, acct, t, need, opts, whereBM, lazyProbes, extraBytes, out)
 }
 
-func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, out pageRowSink) (BitmapPageResult, error) {
-	s, err := newOrderScan(tx, acct, t, opts, whereBM, lazyProbes, initialScannedBytes, out)
+func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, out pageRowSink) (BitmapPageResult, error) {
+	s, err := newOrderScan(tx, acct, t, need, opts, whereBM, lazyProbes, initialScannedBytes, out)
 	if err != nil {
 		acct.AddScanBytes(uint64(initialScannedBytes))
 		return BitmapPageResult{ScannedBytes: initialScannedBytes}, err

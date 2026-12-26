@@ -81,7 +81,6 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 		Want:         opt.None[uint64](),
 		Residual:     false,
 		Columnar:     nil,
-		Need:         codec.Every(),
 	}
 	if _, err := validBase.validate(); err != nil {
 		t.Fatalf("valid options failed validation: %v", err)
@@ -192,8 +191,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 		var ids []int64
 		switch name {
 		case "bitmap_forward", "bitmap_topk":
-			_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), origins, BitmapPageOptions{
-				Need:           codec.Every(),
+			_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), origins, codec.Every(), BitmapPageOptions{
 				OrderIndexID:   oGrpIdx,
 				Desc:           false,
 				NullsFirst:     false,
@@ -221,8 +219,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 			})
 			return ids, err
 		default:
-			_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), statement(t), origins, CrossLinkPageOptions{
-				Need:         codec.Every(),
+			_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), statement(t), origins, codec.Every(), CrossLinkPageOptions{
 				Hop:          hop,
 				OrderIndexID: tGrpIdx,
 				Desc:         false,
@@ -390,8 +387,7 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 			run := func(residual bool, fn func(id int64) PageAction) ([]int64, int64) {
 				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				var got []int64
-				_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
-					Need:         codec.Every(),
+				_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, codec.Every(), CrossLinkPageOptions{
 					Hop:          hop,
 					OrderIndexID: tGrpIdx,
 					Desc:         false,
@@ -696,8 +692,7 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 					got         []string
 					callbackMem int64
 				)
-				_, err = ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
-					Need:         codec.Every(),
+				_, err = ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, codec.Every(), CrossLinkPageOptions{
 					Hop:          hop,
 					OrderIndexID: tGrpIdx,
 					Desc:         false,

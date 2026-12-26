@@ -364,82 +364,42 @@ func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value
 	return sc.scanColsWithAcct(sc.acct, s, env, left, hook, fn)
 }
 
+// execScanSink is a sealed delivery for tableScanner.scanExec: either a plain
+// codec.Row read (eligible for covering entries and .cpart projections) or a
+// strictly KV-decoded codec.KVRow write input.
+type execScanSink interface {
+	execScanSink()
+}
+
+type readExecSink struct {
+	hook *colHook
+	fn   func(row codec.Row, size int) (bool, error)
+}
+
+func (readExecSink) execScanSink() {}
+
+type kvExecSink struct {
+	need codec.Need
+	fn   func(row codec.KVRow, size int) (bool, error)
+}
+
+func (kvExecSink) execScanSink() {}
+
 func (sc *tableScanner) scanColsWithAcct(scanAcct *account.Statement, s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
-	c := sc.cursors.claim(scanCursor{s})
-	defer c.release()
-	var scope *account.Statement
-	defer func() {
-		if scope != nil {
-			scope.Release()
-		}
-	}()
-	getAcct := func() *account.Statement {
-		if scope == nil {
-			scope = sc.acct.Scope()
-		}
-		return scope
-	}
-	var tenants access.Tenants
-	switch {
-	case s.Table.EveryTenant():
-		ts, ok, err := sc.foldTenants(s, left, env, getAcct)
-		if err != nil || !ok {
-			return err
-		}
-		tenants = ts
-	case s.Fold != nil:
-		row, skip, err := sc.foldRow(s, left, env)
-		if err != nil || skip {
-			return err
-		}
-		left = row
-	}
-	if s.Bitmap != nil {
-		return sc.scanBitmap(scanAcct, s, c, env, left, getAcct, hook, fn)
-	}
-	buf := &rangeBuffer{}
-	if c != nil {
-		buf = &c.ranges
-	}
-	if err := sc.semis.chooseRange(s, left, env, sc.acct); err != nil {
-		return err
-	}
-	rng, ok, err := values(s.Range, left, env, getAcct, buf)
-	if err != nil || !ok {
-		return err
-	}
-	rng.Tenants = tenants
-	if done, err := sc.scanColumnar(s, rng, hook, env, fn); done {
-		return err
-	}
-	tx, err := sc.cursors.reader(c)
-	if err != nil {
-		return err
-	}
-	scan := access.Scan
-	if s.Reverse {
-		scan = access.ScanReverse
-	}
-	return scan(tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, s.ColumnsIn(env), readNeed(s, env), s, func(row codec.Row, size int) (bool, error) {
-		more, err := fn(row, size)
-		if err != nil || !more {
-			return false, err
-		}
-		return true, sc.acct.Pass(size)
-	})
+	return sc.scanExec(scanAcct, s, env, left, readExecSink{hook: hook, fn: fn})
 }
 
 func (sc *tableScanner) scanKVWhere(s *plan.Scan, where opt.Val[bind.EvalExpr], need codec.Need, env *bind.Env, fn func(row codec.KVRow, size int) (bool, error)) error {
-	return sc.scanKVCols(sc.acct, s, need, env, nil, func(row codec.KVRow, size int) (bool, error) {
+	return sc.scanExec(sc.acct, s, env, nil, kvExecSink{need: need, fn: func(row codec.KVRow, size int) (bool, error) {
 		ok, err := holds(where, row.Values(), env)
 		if err != nil || !ok {
 			return err == nil, err
 		}
 		return fn(row, size)
-	})
+	}})
 }
 
-func (sc *tableScanner) scanKVCols(scanAcct *account.Statement, s *plan.Scan, need codec.Need, env *bind.Env, left []types.Value, fn func(row codec.KVRow, size int) (bool, error)) error {
+func (sc *tableScanner) scanExec(scanAcct *account.Statement, s *plan.Scan, env *bind.Env, left []types.Value, sink execScanSink) error {
 	c := sc.cursors.claim(scanCursor{s})
 	defer c.release()
 	var scope *account.Statement
@@ -470,7 +430,7 @@ func (sc *tableScanner) scanKVCols(scanAcct *account.Statement, s *plan.Scan, ne
 		left = row
 	}
 	if s.Bitmap != nil {
-		return sc.scanBitmapKV(scanAcct, s, c, need, env, left, getAcct, fn)
+		return sc.scanBitmapExec(scanAcct, s, c, env, left, getAcct, sink)
 	}
 	buf := &rangeBuffer{}
 	if c != nil {
@@ -484,168 +444,49 @@ func (sc *tableScanner) scanKVCols(scanAcct *account.Statement, s *plan.Scan, ne
 		return err
 	}
 	rng.Tenants = tenants
+	if rs, isRead := sink.(readExecSink); isRead {
+		if done, err := sc.scanColumnar(s, rng, rs.hook, env, rs.fn); done {
+			return err
+		}
+	}
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
 		return err
 	}
-	scan := access.ScanKV
-	if s.Reverse {
-		scan = access.ScanReverseKV
-	}
-	return scan(tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, need, s, func(row codec.KVRow, size int) (bool, error) {
-		more, err := fn(row, size)
-		if err != nil || !more {
-			return false, err
+	tbl := sc.tables.table(s.Table.TableRef)
+	switch out := sink.(type) {
+	case readExecSink:
+		scan := access.Scan
+		if s.Reverse {
+			scan = access.ScanReverse
 		}
-		return true, sc.acct.Pass(size)
-	})
+		return scan(tx, scanAcct, tbl, rng, s.ColumnsIn(env), readNeed(s, env), s, func(row codec.Row, size int) (bool, error) {
+			more, err := out.fn(row, size)
+			if err != nil || !more {
+				return false, err
+			}
+			return true, sc.acct.Pass(size)
+		})
+	case kvExecSink:
+		scan := access.ScanKV
+		if s.Reverse {
+			scan = access.ScanReverseKV
+		}
+		return scan(tx, scanAcct, tbl, rng, out.need, s, func(row codec.KVRow, size int) (bool, error) {
+			more, err := out.fn(row, size)
+			if err != nil || !more {
+				return false, err
+			}
+			return true, sc.acct.Pass(size)
+		})
+	}
+	return nil
 }
 
-func (sc *tableScanner) scanBitmapKV(scanAcct *account.Statement, s *plan.Scan, c *cursor, need codec.Need, env *bind.Env, left []types.Value, getAcct func() *account.Statement, fn func(row codec.KVRow, size int) (bool, error)) error {
-	tx, err := sc.cursors.reader(c)
-	if err != nil {
-		return err
-	}
-	bp := s.Bitmap
-	rowSource := bitmapRowSource(bp)
-	baseHasBM := catalog.HasPublicBitmapIndexes(s.Table.Def)
-	where := usedWhere(bp.Where, env)
-
-	if clo := bp.CrossLinkOrder; clo != nil {
-		opts, semis, scope, empty, err := sc.crossLinkOrderOptions(s, left, env, false)
-		defer scope.release()
-		if err != nil || empty {
-			return err
-		}
-		opts.ScanLimit = access.UnlimitedPageScan()
-		opts.Need = need
-		if opts.Where, err = sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.crossLinkPageCount(s, opts)); err != nil {
-			return err
-		}
-		if w, ok := sc.wants[s]; ok {
-			opts.Want, opts.Residual = opt.Some(w.n), w.residual
-		}
-		_, err = access.ScanCrossLinkPageKV(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.KVRow, _ types.Value, size int) (access.PageAction, error) {
-			if more, err := fn(row, size); err != nil || !more {
-				return access.PageStop, err
-			}
-			if err := sc.acct.Pass(0); err != nil {
-				return access.PageStop, err
-			}
-			return access.PageContinue, nil
-		})
-		return err
-	}
-
-	if len(bp.OrderBy) > 0 {
-		opts, semis, scope, empty, err := sc.bitmapOrderOptions(s, left, env, false)
-		defer scope.release()
-		if err != nil || empty {
-			return err
-		}
-		opts.ScanLimit = access.UnlimitedPageScan()
-		opts.Need = need
-		if opts.Where, err = sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.bitmapPageCount(s, opts)); err != nil {
-			return err
-		}
-		if w, ok := sc.wants[s]; ok {
-			opts.Want, opts.Residual = opt.Some(w.n), w.residual
-		}
-		_, err = access.ScanBitmapPageKV(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.KVRow, size int) (access.PageAction, error) {
-			if more, err := fn(row, size); err != nil || !more {
-				return access.PageStop, err
-			}
-			if err := sc.acct.Pass(0); err != nil {
-				return access.PageStop, err
-			}
-			return access.PageContinue, nil
-		})
-		return err
-	}
-
-	whereExpr, semis, err := sc.evalTopLevelBitmap(where, left, env, getAcct, rowSource)
-	if err != nil {
-		return err
-	}
-	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
-
-	keyRange := access.Range{Key: bp.OrderKey}
-	wholeKey := bp.OrderKey.Kind() == catalog.PrimaryKeyKind
-	if bp.OrderByKey {
-		r, empty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
-		if empty {
-			return nil
-		}
-		if r != nil {
-			keyRange, wholeKey = *r, false
-		}
-		localWhere = rest
-	}
-
-	opts := access.BitmapScanOptions{
-		LazyLinks:   lazyLinks,
-		OrderByKey:  bp.OrderByKey,
-		OrderPKDesc: bp.OrderPKDesc,
-		KeyRange:    keyRange,
-		KeySource:   bp.OrderSource,
-		PKSource:    bp.PKSource,
-		RowSource:   rowSource,
-		Need:        need,
-	}
-	withWhere := func(where access.BitmapPredicate) access.BitmapScanOptions {
-		o := opts
-		switch {
-		case where != nil || len(lazyLinks) > 0 || bp.OrderByKey:
-			o.Where = where
-		case localWhere != nil || len(semis) > 0:
-			o.OrderByKey, o.KeyRange, o.KeySource = true, access.Range{Key: catalog.PKKey()}, rowSource
-		default:
-			o.Where = access.AllRowsPred{Source: rowSource}
-		}
-		return o
-	}
-	rows := scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
-		rng, src := access.Range{Key: catalog.PKKey()}, rowSource
-		if bp.OrderByKey {
-			rng = keyRange
-			if bp.OrderSource != nil {
-				src = bp.OrderSource
-			}
-		}
-		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind() == catalog.UniqueKeyKind, Need: codec.None()}
-		_, err := access.ScanPage(tx, acct, sc.tables.table(s.Table.TableRef), rng, src, opts, func(codec.Row, int) (access.PageAction, error) {
-			return pageAction(row()), nil
-		})
-		return err
-	})
-	chosen, err := sc.semis.chooseBitmap(s, localWhere, semis, env, sc.acct, func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
-		if !baseHasBM || where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
-			return rows(tx, acct, where, limit)
-		}
-		res, err := access.EvalBitmap(tx, acct, sc.tables.table(s.Table.TableRef), where)
-		if err != nil {
-			return 0, false, err
-		}
-		defer res.Release()
-		acct.AddScanBytes(uint64(res.ScannedBytes))
-		return res.Rows.Cardinality(), true, nil
-	})
-	if err != nil {
-		return err
-	}
-	opts = withWhere(chosen)
-	return access.ScanBitmapKV(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.KVRow, size int) (bool, error) {
-		if more, err := fn(row, size); err != nil || !more {
-			return false, err
-		}
-		return true, sc.acct.Pass(0)
-	})
-}
-
-// scanBitmap reads the rows of a scan through its Bitmap. A scan in the
+// scanBitmapExec reads the rows of a scan through its Bitmap. A scan in the
 // order of bitmap indexes is never the heap read of a page, so it counts on
 // sc.acct; the other one counts on scanAcct.
-func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
+func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, sink execScanSink) error {
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
 		return err
@@ -654,6 +495,7 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 	rowSource := bitmapRowSource(bp)
 	baseHasBM := catalog.HasPublicBitmapIndexes(s.Table.Def)
 	where := usedWhere(bp.Where, env)
+	tbl := sc.tables.table(s.Table.TableRef)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
 		opts, semis, scope, empty, err := sc.crossLinkOrderOptions(s, left, env, false)
@@ -662,22 +504,34 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 			return err
 		}
 		opts.ScanLimit = access.UnlimitedPageScan()
-		opts.Need = readNeed(s, env)
 		if opts.Where, err = sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.crossLinkPageCount(s, opts)); err != nil {
 			return err
 		}
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		_, err = access.ScanCrossLinkPage(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
-			if more, err := fn(row, size); err != nil || !more {
-				return access.PageStop, err
-			}
-			if err := sc.acct.Pass(0); err != nil {
-				return access.PageStop, err
-			}
-			return access.PageContinue, nil
-		})
+		switch out := sink.(type) {
+		case readExecSink:
+			_, err = access.ScanCrossLinkPage(tx, sc.acct, tbl, readNeed(s, env), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
+				if more, err := out.fn(row, size); err != nil || !more {
+					return access.PageStop, err
+				}
+				if err := sc.acct.Pass(0); err != nil {
+					return access.PageStop, err
+				}
+				return access.PageContinue, nil
+			})
+		case kvExecSink:
+			_, err = access.ScanCrossLinkPageKV(tx, sc.acct, tbl, out.need, opts, func(row codec.KVRow, _ types.Value, size int) (access.PageAction, error) {
+				if more, err := out.fn(row, size); err != nil || !more {
+					return access.PageStop, err
+				}
+				if err := sc.acct.Pass(0); err != nil {
+					return access.PageStop, err
+				}
+				return access.PageContinue, nil
+			})
+		}
 		return err
 	}
 
@@ -690,23 +544,35 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 			return err
 		}
 		opts.ScanLimit = access.UnlimitedPageScan()
-		opts.Need = readNeed(s, env)
 		if opts.Where, err = sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.bitmapPageCount(s, opts)); err != nil {
 			return err
 		}
-		opts.Columns = s.ColumnsIn(env)
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		_, err = access.ScanBitmapPage(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
-			if more, err := fn(row, size); err != nil || !more {
-				return access.PageStop, err
-			}
-			if err := sc.acct.Pass(0); err != nil {
-				return access.PageStop, err
-			}
-			return access.PageContinue, nil
-		})
+		switch out := sink.(type) {
+		case readExecSink:
+			opts.Columns = s.ColumnsIn(env)
+			_, err = access.ScanBitmapPage(tx, sc.acct, tbl, readNeed(s, env), opts, func(row codec.Row, size int) (access.PageAction, error) {
+				if more, err := out.fn(row, size); err != nil || !more {
+					return access.PageStop, err
+				}
+				if err := sc.acct.Pass(0); err != nil {
+					return access.PageStop, err
+				}
+				return access.PageContinue, nil
+			})
+		case kvExecSink:
+			_, err = access.ScanBitmapPageKV(tx, sc.acct, tbl, out.need, opts, func(row codec.KVRow, size int) (access.PageAction, error) {
+				if more, err := out.fn(row, size); err != nil || !more {
+					return access.PageStop, err
+				}
+				if err := sc.acct.Pass(0); err != nil {
+					return access.PageStop, err
+				}
+				return access.PageContinue, nil
+			})
+		}
 		return err
 	}
 
@@ -769,8 +635,8 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 				src = bp.OrderSource
 			}
 		}
-		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind() == catalog.UniqueKeyKind, Need: codec.None()}
-		_, err := access.ScanPage(tx, acct, sc.tables.table(s.Table.TableRef), rng, src, opts, func(codec.Row, int) (access.PageAction, error) {
+		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind() == catalog.UniqueKeyKind}
+		_, err := access.ScanPage(tx, acct, tbl, rng, codec.None(), src, opts, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -782,7 +648,7 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 		// The candidates of a scan of each live row, in the order of its
 		// row IDs or of its primary key, are the rows of the bitmap of its
 		// predicate.
-		res, err := access.EvalBitmap(tx, acct, sc.tables.table(s.Table.TableRef), where)
+		res, err := access.EvalBitmap(tx, acct, tbl, where)
 		if err != nil {
 			return 0, false, err
 		}
@@ -794,20 +660,30 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 		return err
 	}
 	opts = withWhere(chosen)
-	opts.Columns = s.ColumnsIn(env)
-	opts.Need = readNeed(s, env)
-	opts.Unordered = s.Unordered || hook != nil && hook.unordered
-	col, err := sc.columnar(s, false, !opts.Unordered)
-	if err != nil {
-		return err
-	}
-	opts.Columnar = colOpts(col, s, nil, env)
-	return access.ScanBitmap(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (bool, error) {
-		if more, err := fn(row, size); err != nil || !more {
-			return false, err
+	switch out := sink.(type) {
+	case readExecSink:
+		opts.Columns = s.ColumnsIn(env)
+		opts.Unordered = s.Unordered || out.hook != nil && out.hook.unordered
+		col, err := sc.columnar(s, false, !opts.Unordered)
+		if err != nil {
+			return err
 		}
-		return true, sc.acct.Pass(0)
-	})
+		opts.Columnar = colOpts(col, s, nil, env)
+		return access.ScanBitmap(tx, scanAcct, tbl, readNeed(s, env), opts, func(row codec.Row, size int) (bool, error) {
+			if more, err := out.fn(row, size); err != nil || !more {
+				return false, err
+			}
+			return true, sc.acct.Pass(0)
+		})
+	case kvExecSink:
+		return access.ScanBitmapKV(tx, scanAcct, tbl, out.need, opts, func(row codec.KVRow, size int) (bool, error) {
+			if more, err := out.fn(row, size); err != nil || !more {
+				return false, err
+			}
+			return true, sc.acct.Pass(0)
+		})
+	}
+	return nil
 }
 
 // scanRows runs the Scan n: it passes the rows of its ranges, each with the

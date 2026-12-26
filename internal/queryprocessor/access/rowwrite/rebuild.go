@@ -99,9 +99,11 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	if err != nil {
 		return err
 	}
-	chNeed, err := rebuildNeed(old, def, rw.t.Name, b, false)
-	if err != nil {
-		return err
+	var chNeed codec.Need
+	if slices.ContainsFunc(changes, func(ch txn.RowChange) bool { return !ch.Deleted }) {
+		if chNeed, err = rebuildNeed(old, def, rw.t.Name, b, false); err != nil {
+			return err
+		}
 	}
 	removed := map[string]codec.KVRow{}
 	removedRaw := map[string][]byte{}
@@ -240,32 +242,7 @@ func withStepIndex(err error, step opt.Val[int]) error {
 
 func rebuildNeed(old, def *catalog.Table, name string, b Builder, forPrev bool) (codec.Need, error) {
 	nb := codec.NewNeed(len(def.Columns))
-	for _, u := range def.Uniques {
-		for _, cid := range u.Columns {
-			if pos, ok := def.ColumnIndex(cid); ok {
-				nb.Value(int(pos))
-			}
-		}
-	}
-	for _, ix := range def.Indexes {
-		if pos, ok := def.ColumnIndex(ix.Column); ok {
-			nb.Value(int(pos))
-		}
-	}
-	for _, l := range def.Links {
-		for _, cid := range l.Columns {
-			if pos, ok := def.ColumnIndex(cid); ok {
-				nb.Value(int(pos))
-			}
-		}
-	}
-	for _, l := range def.IncomingTableLinks {
-		if positions, ok := def.KeyPositions(l.TargetUnique); ok {
-			for _, pos := range positions {
-				nb.Value(int(pos))
-			}
-		}
-	}
+	AddWriteOldColumns(nb, codec.Table{TableRef: catalog.TableRef{Def: def}})
 	for pos, c := range def.Columns {
 		oldPos, inOld := old.ColumnIndex(c.ID)
 		typeChanged := inOld && !old.Columns[oldPos].Type.Identical(c.Type)
@@ -273,7 +250,7 @@ func rebuildNeed(old, def *catalog.Table, name string, b Builder, forPrev bool) 
 			nb.Value(pos)
 			if !forPrev && c.Generated != nil && wasHiddenInOld(old, c.ID) {
 				if b.GeneratedReads == nil {
-					return codec.Every(), nil
+					return codec.Need{}, txn.ErrNewRule
 				}
 				cols, err := b.GeneratedReads(def, name, c)
 				if err != nil {
@@ -292,7 +269,7 @@ func rebuildNeed(old, def *catalog.Table, name string, b Builder, forPrev bool) 
 				continue
 			}
 			if b.CheckReads == nil {
-				return codec.Every(), nil
+				return codec.Need{}, txn.ErrNewRule
 			}
 			cols, err := b.CheckReads(def, name, ck)
 			if err != nil {

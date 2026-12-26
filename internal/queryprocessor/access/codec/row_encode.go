@@ -223,11 +223,13 @@ func valueColumns(t *catalog.Table) []int {
 // where written[pos] is true (or that lives in the row key), values[pos] is
 // validated and encoded as EncodeOmit does. For every other column present in
 // t.Def, not StageDeleteOnly, and not in omit, EncodeFrom copies old's raw
-// encoded field bytes verbatim (or preserves an absent HasOriginDefault
-// column as absent) while checking pending SET NOT NULL and tenant-type rules
-// against raw nullness or payload. Fields whose column ID t.Def lacks (dropped
-// columns) and StageDeleteOnly columns are never copied and do not count
-// against the row size limit.
+// encoded field bytes verbatim (stripping dropped struct field IDs when a
+// column type contains a struct whose raw bytes carry unknown field IDs) or
+// preserves an absent HasOriginDefault column as absent, while checking pending
+// SET NOT NULL and tenant-type rules against raw nullness or payload. Fields
+// whose column ID t.Def lacks (dropped columns), StageDeleteOnly columns, and
+// dropped struct fields are never copied and do not count against the row size
+// limit.
 func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit []catalog.ColumnID) (Row, error) {
 	if !old.valid {
 		return Row{}, fmt.Errorf("encode a row of the table %d: old row is not a KVRow", t.Def.ID)
@@ -276,7 +278,7 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 				continue
 			}
 			if !writeType.NonNull().Identical(c.Type.NonNull()) {
-				v, err := decodeField(c, false, raw.payload)
+				v, err := decodeField(c, false, raw.payload())
 				if err != nil {
 					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
 				}
@@ -343,6 +345,19 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 			continue
 		}
 		if raw, hasRaw := old.rawField(c.ID); hasRaw {
+			if !raw.null && hasStructType(c.Type) {
+				stripped, changed, err := stripDroppedFields(c, raw.payload())
+				if err != nil {
+					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
+				}
+				if changed {
+					value = binary.AppendUvarint(value, uint64(c.ID))
+					value = binary.AppendUvarint(value, uint64(len(stripped))+1)
+					value = append(value, stripped...)
+					kept[pos] = true
+					continue
+				}
+			}
 			value = append(value, raw.raw...)
 			kept[pos] = true
 			continue

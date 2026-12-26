@@ -90,7 +90,7 @@ func (sc *tableScanner) scanColumnar(s *plan.Scan, rng access.Range, hook *colHo
 	if err != nil {
 		return true, err
 	}
-	return true, colscan.ScanColumnar(sc.tx.scanSource(), sc.acct, t, req, s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
+	return true, colscan.ScanColumnar(sc.tx.scanSource(), sc.acct, t, req, readNeed(s, env), s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -105,7 +105,7 @@ func colOpts(col source.ColumnarSource, s *plan.Scan, hook *colHook, env *bind.E
 	if col == nil {
 		return nil
 	}
-	opts := &colscan.Options{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil, Need: readNeed(s, env)}
+	opts := &colscan.Options{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
 		opts.Late = slices.DeleteFunc(opts.Late, func(pos int) bool { return !slices.Contains(needed, pos) })

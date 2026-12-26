@@ -1615,6 +1615,13 @@ func TestSnapshotDoesNotAcquireStoreMu(t *testing.T) {
 	// Closing a snapshot whose fileSet is still current also skips Store.mu.
 	snap.Close()
 	s.mu.Unlock()
+	// A second Close keeps the reference that the Store holds. It runs without
+	// Store.mu, so a lost reference fails here and does not block.
+	snap.Close()
+	if got := s.current.Load().refs.Load(); got != 1 {
+		t.Fatalf("refs of the current fileSet after a second Close = %d, want 1", got)
+	}
+	s.Snapshot().Close()
 	if c, f := h.counts(); c != 0 || f != 0 {
 		t.Errorf("OnCorrupt ran %d times and OnFatalIO %d times", c, f)
 	}

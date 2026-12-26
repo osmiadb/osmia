@@ -1223,3 +1223,81 @@ func TestOverlappingReconcilesKeepReleasedJobsUntilLastFinishes(t *testing.T) {
 		t.Fatalf("after last Reconcile: releasedDuringReconcile has %d tables, want 0", n)
 	}
 }
+
+type scanErrView struct {
+	err error
+}
+
+func (v scanErrView) LSN() logentry.LSN { return 0 }
+
+func (v scanErrView) Get([]byte) ([]byte, bool, error) { return nil, false, nil }
+
+func (v scanErrView) Scan(_, _ []byte, _ func(key, value []byte) error) error { return v.err }
+
+func TestReconcileWrapsCorruptActiveDMLRecords(t *testing.T) {
+	tn := keyspace.ForTenant(ids.TenantTypeID(70000), "t1")
+	j1 := makeJobID(t, 1)
+	j2 := makeJobID(t, 2)
+	k1, err := keyspace.ActiveDmlJobKey(tn, j1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validScope := jobfmt.DMLSingleTenant{
+		Tenant:       jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"},
+		Registration: jobfmt.DMLRegistrationUnbound{},
+		LeaseEpoch:   1,
+	}
+	globalScope := jobfmt.DMLGlobal{LeaseEpoch: 1}
+
+	cases := []struct {
+		name string
+		data map[string][]byte
+	}{
+		{
+			name: "corrupt_key",
+			data: map[string][]byte{
+				string(append(bytes.Clone(keys.ActiveDmlJob.Tag()), 0xff)): encodeActiveDML(t, j1, validScope, jobfmt.DMLUpdate{}, 10, 0, 0),
+			},
+		},
+		{
+			name: "corrupt_value",
+			data: map[string][]byte{
+				string(k1): {0xff, 0xff},
+			},
+		},
+		{
+			name: "record_id_mismatch",
+			data: map[string][]byte{
+				string(k1): encodeActiveDML(t, j2, validScope, jobfmt.DMLUpdate{}, 10, 0, 0),
+			},
+		},
+		{
+			name: "invalid_scope_global_on_tenant_shard",
+			data: map[string][]byte{
+				string(k1): encodeActiveDML(t, j1, globalScope, jobfmt.DMLUpdate{}, 10, 0, 0),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewTracker("shard_1", false, newFakeMeta(), func(context.Context) (View, error) {
+				return memView{data: tc.data}, nil
+			})
+			_, rerr := tr.Reconcile(t.Context())
+			if !errors.Is(rerr, ErrCorruptRecord) {
+				t.Fatalf("Reconcile err = %v, want ErrCorruptRecord", rerr)
+			}
+		})
+	}
+
+	t.Run("scan_io_error_not_wrapped", func(t *testing.T) {
+		ioErr := errors.New("storage read failed")
+		tr := NewTracker("shard_1", false, newFakeMeta(), func(context.Context) (View, error) {
+			return scanErrView{err: ioErr}, nil
+		})
+		_, rerr := tr.Reconcile(t.Context())
+		if !errors.Is(rerr, ioErr) || errors.Is(rerr, ErrCorruptRecord) {
+			t.Fatalf("Reconcile err = %v, want %v without ErrCorruptRecord", rerr, ioErr)
+		}
+	})
+}

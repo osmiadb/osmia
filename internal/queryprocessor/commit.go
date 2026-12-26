@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"slices"
@@ -467,7 +468,7 @@ func tenantPausedJobEvents(req commitrequest.Request, get func([]byte) ([]byte, 
 			return nil, err
 		}
 		if !found {
-			continue
+			return nil, dberr.Internal(fmt.Errorf("active_dml_job %s missing from pre-commit snapshot", dberr.IdentOf(rec.ID)))
 		}
 		oldRec, err := jobfmt.DecodeJobRecord(rawOld)
 		if err != nil {
@@ -499,6 +500,8 @@ func leaseSyncErrMsg(err error) dberr.Msg {
 		return dberr.Const("context canceled")
 	case errors.Is(err, joblease.ErrTrackerReset):
 		return dberr.Const("table job lease tracker reset")
+	case errors.Is(err, joblease.ErrCorruptRecord):
+		return dberr.Const("corrupt active DML job record")
 	default:
 		return dberr.Const("reconcile failed")
 	}
@@ -513,6 +516,7 @@ func afterTenantCommit(ctx context.Context, p *Processor, req commitrequest.Requ
 	case req.FenceTransition.Fence != commitrequest.NoFenceStep || purged:
 		barrierErr = p.router.AwaitJobStopBarrier(ctx, StopTenantJobs{Tenant: req.Tenant}, 0)
 	case req.FenceTransition.Unfence == commitrequest.UnfenceForce:
+		var errs []error
 		for _, m := range req.Mutations {
 			put, ok := m.(logentry.TablePut)
 			if !ok || !bytes.HasPrefix(put.Key, keys.ActiveDmlJob.Tag()) {
@@ -524,10 +528,11 @@ func afterTenantCommit(ctx context.Context, p *Processor, req commitrequest.Requ
 			}
 			if rec.State() == jobfmt.JobStatePaused {
 				if err := p.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: rec.ID, StopSeq: rec.StopSeq}, 0); err != nil {
-					return err
+					errs = append(errs, err)
 				}
 			}
 		}
+		barrierErr = errors.Join(errs...)
 	}
 	if purged && p.leases != nil {
 		// PURGE TENANT is already durable and applied on this shard. A bounded
@@ -535,7 +540,7 @@ func afterTenantCommit(ctx context.Context, p *Processor, req commitrequest.Requ
 		// runs even when the local chunk barrier returned an error; Meta lazily
 		// reconciles stale 0x29 leases on the next DROP TABLE or cross-tenant
 		// DML slot check.
-		leaseCtx, cancelLease := context.WithTimeout(ctx, purgeLeaseSyncTimeout)
+		leaseCtx, cancelLease := context.WithTimeout(context.WithoutCancel(ctx), purgeLeaseSyncTimeout)
 		_, lerr := p.leases.Reconcile(leaseCtx)
 		cancelLease()
 		if lerr != nil && p.logger != nil {

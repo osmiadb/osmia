@@ -245,11 +245,12 @@ func hasSegFirst(st *stream, first ids.StreamPos) bool {
 	return false
 }
 
-func (s *Store) sealDueTailsLocked(now time.Duration) (bool, error) {
+func (s *Store) sealDueTailsLocked(now time.Duration) (bool, []detachedWriter) {
 	if s.live == nil || (testport.Enabled && testport.Defect(defectStreamKeepsPurgedTail)) {
 		return false, nil
 	}
 	sealed := false
+	var toClose []detachedWriter
 	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
 		st := s.streams[id]
 		last := st.lastSegment()
@@ -259,9 +260,7 @@ func (s *Store) sealDueTailsLocked(now time.Duration) (bool, error) {
 		last.sealed = true
 		sealed = true
 		if last.w != nil && !last.dirty {
-			if err := last.w.Close(); err != nil {
-				return false, s.failLocked(fmt.Errorf("close sealed tail segment %s of stream %d: %w", last.file.path, id, diskerr.WriteFailed(err)))
-			}
+			toClose = append(toClose, detachedWriter{streamID: id, path: last.file.path, w: last.w})
 			last.w = nil
 		}
 		switch {
@@ -273,7 +272,7 @@ func (s *Store) sealDueTailsLocked(now time.Duration) (bool, error) {
 			s.mayReclaim(last.eraseLSN)
 		}
 	}
-	return sealed, nil
+	return sealed, toClose
 }
 
 // Maintain seals any tail segments past TailRotateAge, removes ready retired
@@ -288,8 +287,8 @@ func (s *Store) Maintain(durableLSN, minOpenViewLSN logentry.LSN) (res Maintenan
 			s.live.OnReclaim()
 		}
 	}()
-	s.reclaiming.Lock()
-	defer s.reclaiming.Unlock()
+	s.lockReclaiming()
+	defer s.unlockReclaiming()
 	res, reclaimed, err = s.reclaim(durableLSN, minOpenViewLSN)
 	return res, err
 }

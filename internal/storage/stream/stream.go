@@ -57,17 +57,18 @@
 // same way: it writes the next generation of its file with the records that
 // are not deleted, and names in its header the end of the segment and the
 // LSN of the last deletion of a position of the segment, the compacted LSN.
-// It reads and writes the records in steps of 64 KiB without the lock of the
-// Store, so that the Appends and the reads go on, and syncs the new file. It
-// opens, creates, and renames the files under the lock, while the directory
-// of the stream is the one that it chose the segment in: an Append to the ID
-// of a dropped stream gives the name of the directory to a new stream. It
-// syncs the directory after the rename. The file of the generation before stays
-// until the compacted LSN is ready: a snapshot before that LSN, and a start
-// at a root before it, read the deleted events that the new file left out.
-// A segment compacts again only after that file is gone, so a segment has at
-// most two files. So the disk holds at most about twice the bytes of the
-// live events of a stream, besides its last segment.
+// It opens, creates, and renames the files under syncing without holding mu,
+// and reads, writes, and syncs the new file without holding either syncing or
+// mu, so that Appends, reads, and Syncs go on. It checks under mu that the
+// directory of the stream is still the one that it chose the segment in: an
+// Append to the ID of a dropped stream moves the dropped stream's directory
+// aside and gives the name to a new stream. It syncs the directory after the
+// rename. The file of the generation before stays until the compacted LSN is
+// ready: a snapshot before that LSN, and a start at a root before it, read
+// the deleted events that the new file left out. A segment compacts again
+// only after that file is gone, so a segment has at most two files. So the
+// disk holds at most about twice the bytes of the live events of a stream,
+// besides its last segment.
 //
 // A drop frees the ID of the stream at once: the stream then has no
 // position, as a stream that never got an event, whether or not Reclaim
@@ -78,6 +79,33 @@
 // dropped one share no file, and a read at an LSN before the drop still
 // reads the dropped one. Cut removes such a directory when the root is at
 // the drop or after it, and moves it back otherwise.
+//
+// # Concurrency and lock order
+//
+// A Store acquires its locks in this strict order:
+//
+//	reclaiming -> RewriteGate -> syncing -> mu -> (gate.mu, stampEmitter.qMu)
+//
+// stampEmitter.drainMu -> stampEmitter.qMu is never acquired under mu.
+//
+// reclaiming serializes Reclaim and Maintain calls and makes Close wait for
+// any running compaction. RewriteGate serializes segment rewrites across Stores
+// on a node. syncing serializes Sync, Close, the removal and directory-sync
+// steps of Reclaim and Maintain, and the open/create and rename/sync steps of
+// compaction; syncing is never held while a compaction copies records or waits
+// for RewriteGate. mu guards in-memory metadata only and is never held across
+// a disk Sync, Remove, RemoveAll, or Rename, with one exception: an Append to
+// the ID of a dropped stream that the Store still keeps releases mu, acquires
+// syncing and then mu, and re-checks before moveDropped renames the dropped
+// stream's directory and syncs the store directory under both locks. A dropped
+// stream stays in Store.dropped until RemoveAll of its directory ends, so no
+// unlocked RemoveAll races moveDropped.
+//
+// Sync snapshots dirty segment handles with their written sizes and dirty
+// directory generations under mu, runs the VFS syncs under syncing without mu,
+// and re-locks mu to clear a segment's dirty flag only if its file, handle,
+// and written size did not change in between, and to advance directory synced
+// generations only to the snapshotted values.
 //
 // # Durability and the root
 //
@@ -189,10 +217,11 @@ const readBufferSize = 64 << 10
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Store is the Stream layer in one directory. Its methods are safe for
-// concurrent use: one method runs at a time, and a method waits for the one
-// that runs, except the reads of ReadPosition and the reads and writes of a
-// compaction in Reclaim, which run without the lock. So a Sync can run on
-// another goroutine than the Appends.
+// concurrent use: mu guards in-memory metadata, syncing serializes Sync,
+// Close, removals, and compaction create/rename steps without holding mu
+// across disk Sync, Remove, RemoveAll, or Rename (except moveDropped when an
+// Append reuses the ID of a dropped stream that the Store still keeps), and
+// ReadPosition reads and compaction record copies run without either lock.
 //
 // When a write, a sync, a removal, a compaction, or a read fails with a disk
 // error or corrupted data, the Store breaks and calls OnBroken once. Every
@@ -204,11 +233,6 @@ type Store struct {
 	onBroken    func(error)
 	live        *LiveTimeline
 	stamps      stampEmitter
-
-	// reclaiming lets one Reclaim run at a time, and makes Close wait for
-	// the compaction that a Reclaim runs without mu. A method that holds it
-	// takes mu after it.
-	reclaiming sync.Mutex
 
 	// files opens the segment files for reading, by their paths. The Store
 	// evicts a file from it before it removes the file or moves its
@@ -226,15 +250,24 @@ type Store struct {
 
 	// mu guards the fields below.
 	mu sync.Mutex
+	// waitCond wakes waiters of reclaiming and syncing, which are logical
+	// locks backed by booleans under mu so waiters are durably blocked in
+	// testing/synctest bubbles without per-Store channel allocations.
+	// Lock order: reclaiming -> RewriteGate -> syncing -> mu.
+	waitCond   sync.Cond
+	reclaiming bool
+	syncing    bool
 	// streams holds the streams that have a position and that Delete did
 	// not drop.
 	streams map[logentry.StreamID]*stream
 	// dropped holds the streams that Delete dropped and that Reclaim did
-	// not remove yet, in the order of their drops.
+	// not finish removing yet, in the order of their drops.
 	dropped []*stream
-	// rootDirty says that a stream directory was made or removed since the
-	// last Sync.
-	rootDirty bool
+	// rootGen advances whenever a stream directory is created or removed;
+	// rootSynced is the highest generation made durable by a store-directory
+	// Sync.
+	rootGen    uint64
+	rootSynced uint64
 	// nextReclaim is the lowest LSN at which Reclaim can remove or compact
 	// something, or noReclaim when there is nothing. So Reclaim returns at
 	// once while it is not ready.
@@ -269,9 +302,14 @@ type stream struct {
 	dropLSN logentry.LSN
 	// dirExists says that the directory of the stream exists.
 	dirExists bool
-	// dirDirty says that a segment was made or removed since the last Sync.
-	dirDirty bool
+	// dirGen advances whenever a segment is created or removed; dirSynced is
+	// the highest generation made durable by a directory Sync.
+	dirGen    uint64
+	dirSynced uint64
 }
+
+func (st *stream) dirDirty() bool { return st.dirGen != st.dirSynced }
+func (s *Store) rootDirty() bool  { return s.rootGen != s.rootSynced }
 
 // segment is one segment of a stream: the positions from first up to end.
 type segment struct {
@@ -376,6 +414,7 @@ func Open(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, opts 
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 	}
 	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, onBroken: opts.OnBroken, live: live, gate: iogate.New(breakRuns), streams: map[logentry.StreamID]*stream{}, nextReclaim: noReclaim}
+	s.waitCond.L = &s.mu
 	if live != nil {
 		s.stamps.emit = live.OnSegmentDeleted
 	}
@@ -669,15 +708,29 @@ func (s *Store) reportIfBroken(err error) {
 func (s *Store) Append(id logentry.StreamID, position logentry.StreamPos, events [][]byte) (err error) {
 	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	for i, ev := range events {
 		if int64(len(ev)) > maxEventSize {
+			s.mu.Unlock()
 			return fmt.Errorf("append %d events to stream %d at position %d: event %d has %d bytes, more than the %d bytes of a record", len(events), id, position, i, len(ev), int64(maxEventSize))
 		}
 	}
+	// Reusing the ID of a dropped stream still in s.dropped must serialize
+	// moveDropped against any unlocked RemoveAll via syncing -> mu.
+	if _, ok := s.streams[id]; !ok && position == 0 && hasDroppedDirLocked(s, filepath.Join(s.dir, formatNumber(uint64(id)))) {
+		s.mu.Unlock()
+		s.lockSyncing()
+		defer s.unlockSyncing()
+		s.mu.Lock()
+		if err := s.check(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	defer s.mu.Unlock()
 	st, ok := s.streams[id]
 	if !ok {
 		if position != 0 {
@@ -804,7 +857,7 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 			return nil, err
 		}
 		st.dirExists = true
-		s.rootDirty = true
+		s.rootGen++
 	}
 	seg := &segment{first: st.end, end: st.end, file: &segFile{path: filepath.Join(st.dir, segmentName(st.end, 0))}}
 	var f vfs.File
@@ -817,7 +870,7 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 	}
 	seg.w = f
 	st.segments = append(st.segments, seg)
-	st.dirDirty = true
+	st.dirGen++
 	if err := s.gate.Run(func() error {
 		_, werr := f.WriteAt(appendSegmentHeader(nil, segmentHeader{}), 0)
 		return werr
@@ -981,53 +1034,9 @@ func (s *Store) Scan(id logentry.StreamID, fn func(pos logentry.StreamPos, event
 // streams, and the removed ones.
 func (s *Store) Sync() (err error) {
 	defer func() { s.reportIfBroken(err) }()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return err
-	}
-	if err := s.sync(); err != nil {
-		return s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
-	}
-	return nil
-}
-
-// sync syncs the files, then the directories of the streams, and then the
-// directory of the store, so that each name is durable only after what it
-// names.
-func (s *Store) sync() error {
-	all := s.all()
-	for _, st := range all {
-		for i, seg := range st.segments {
-			if seg.dirty {
-				if err := s.gate.Run(seg.w.Sync); err != nil {
-					return err
-				}
-				seg.dirty = false
-			}
-			if (i < len(st.segments)-1 || seg.sealed) && seg.w != nil {
-				if err := seg.w.Close(); err != nil {
-					return err
-				}
-				seg.w = nil
-			}
-		}
-	}
-	for _, st := range all {
-		if st.dirDirty {
-			if err := s.gate.Run(func() error { return syncDir(s.fs, st.dir) }); err != nil {
-				return err
-			}
-			st.dirDirty = false
-		}
-	}
-	if s.rootDirty {
-		if err := s.gate.Run(func() error { return syncDir(s.fs, s.dir) }); err != nil {
-			return err
-		}
-		s.rootDirty = false
-	}
-	return nil
+	s.lockSyncing()
+	defer s.unlockSyncing()
+	return syncStore(s)
 }
 
 // all returns the streams of the Store, and then the dropped streams that it
@@ -1038,48 +1047,6 @@ func (s *Store) all() []*stream {
 		out = append(out, s.streams[id])
 	}
 	return append(out, s.dropped...)
-}
-
-// Close syncs the Store, and closes its files, after the compaction that a
-// Reclaim runs. After Close, every method that returns an error returns
-// ErrClosed. When the Store is broken, Close closes the files, and returns
-// the error that broke it.
-func (s *Store) Close() (err error) {
-	defer func() { s.reportIfBroken(err) }()
-	s.reclaiming.Lock()
-	defer s.reclaiming.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrClosed
-	}
-	// check breaks the Store with a close that failed for another store.
-	err = s.check()
-	if err == nil {
-		if serr := s.sync(); serr != nil {
-			err = s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(serr)))
-		}
-	}
-	s.closed = true
-	if cerr := s.files.Close(); cerr != nil {
-		err = s.failCloseLocked(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.dir, diskerr.Corrupted(cerr)))
-	}
-	// The Pool can close a file of the Store for another store after the
-	// check above, while the Store syncs.
-	if cerr := s.closeFailed.Load(); cerr != nil {
-		err = s.failCloseLocked(err, *cerr)
-	}
-	for _, st := range s.all() {
-		for _, seg := range st.segments {
-			if seg.w != nil {
-				if cerr := seg.w.Close(); cerr != nil {
-					err = errors.Join(err, fmt.Errorf("close segment %s: %w", seg.file.path, diskerr.WriteFailed(cerr)))
-				}
-				seg.w = nil
-			}
-		}
-	}
-	return err
 }
 
 // formatNumber returns the name of n: 20 decimal digits.

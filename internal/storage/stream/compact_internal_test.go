@@ -85,9 +85,9 @@ func compactable(t *testing.T, fsys vfs.FS) *Store {
 
 // TestACompactionHoldsNoLockDuringItsReadsAndWrites compacts a segment, and
 // checks in each read, write, and sync of the records of the compaction that
-// the lock of the Store is free, so the Appends and the reads go on, and in
-// each open, create, and rename that the lock is held, so the directory of
-// the stream does not move.
+// both mu and syncing are free, so Appends, reads, and Syncs go on, and in
+// each open, create, and rename that syncing is held while mu is free, so the
+// directory of the stream cannot move and Appends, Len, and Root do not wait.
 func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 	var s *Store
 	checking := false
@@ -97,19 +97,22 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 			return
 		}
 		seen[op] = true
-		free := s.mu.TryLock()
-		if free {
+		muFree := s.mu.TryLock()
+		if muFree {
+			syncingHeld := s.syncing
 			s.mu.Unlock()
-		}
-		switch op {
-		case "read", "write", "sync":
-			if !free {
-				t.Errorf("the compaction holds the lock of the Store in a %s of %s", op, path)
+			switch op {
+			case "read", "write", "sync":
+				if syncingHeld {
+					t.Errorf("the compaction holds syncing in a %s of %s", op, path)
+				}
+			default:
+				if !syncingHeld {
+					t.Errorf("the compaction does not hold syncing in a %s of %s", op, path)
+				}
 			}
-		default:
-			if free {
-				t.Errorf("the compaction does not hold the lock of the Store in a %s of %s", op, path)
-			}
+		} else {
+			t.Errorf("the compaction holds mu in a %s of %s", op, path)
 		}
 	})
 	s = compactable(t, fsys)
@@ -180,10 +183,17 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 		if !reclaiming || done || !strings.Contains(path, "00000000000000000001") {
 			return
 		}
+		if op != "read" && op != "write" && op != "sync" {
+			return
+		}
 		if !s.mu.TryLock() {
 			return
 		}
+		syncingHeld := s.syncing
 		s.mu.Unlock()
+		if syncingHeld {
+			return
+		}
 		done = true
 		if err := s.Delete(1, 5, true, false, nil); err != nil {
 			t.Fatalf("Delete: %v", err)

@@ -28,10 +28,11 @@ import (
 // not dropped stays as it is. Reclaim makes the removals and the new files
 // durable.
 //
-// Reclaim holds the lock of the Store to choose what it does, to change the
-// segments, and to open, create, and rename the files of a compaction; a
-// compaction reads and writes the records without it. One Reclaim runs at a
-// time.
+// Reclaim holds mu to choose what it removes and compacts, to commit metadata
+// changes, and to check that a stream directory has not moved. It runs file
+// removals, directory syncs, and compaction open/create and rename/sync steps
+// under syncing without mu, and copies and syncs the new compaction file
+// without syncing or mu. One Reclaim or Maintain runs at a time.
 func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) (err error) {
 	var reclaimed bool
 	defer func() {
@@ -40,8 +41,8 @@ func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) (err error) {
 			s.live.OnReclaim()
 		}
 	}()
-	s.reclaiming.Lock()
-	defer s.reclaiming.Unlock()
+	s.lockReclaiming()
+	defer s.unlockReclaiming()
 	_, reclaimed, err = s.reclaim(durableLSN, minOpenViewLSN)
 	return err
 }
@@ -64,48 +65,106 @@ type compaction struct {
 	erased     bool
 }
 
-// remove seals due tail segments, removes what is ready to go, makes the
-// removals durable, and returns the compactions that are ready.
+// remove seals due tail segments, removes what is ready to go under syncing
+// without mu, makes the removals durable, and returns the compactions that are
+// ready.
 func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (jobs []compaction, sealed, removed bool, err error) {
+	s.lockSyncing()
 	var stamps []SegStamp
+	defer func() {
+		s.unlockSyncing()
+		s.drainStamps(stamps)
+	}()
+
+	var plan removePlan
 	s.mu.Lock()
 	if err := s.check(); err != nil {
 		s.mu.Unlock()
 		return nil, false, false, err
 	}
-	sealed, err = s.sealDueTailsLocked(uptimeNow)
-	if err != nil {
+	sealed, plan.closeTails = s.sealDueTailsLocked(uptimeNow)
+	effectiveReady := effectiveReadyLocked(s, ready)
+	if !effectiveReady(s.nextReclaim) {
 		s.mu.Unlock()
-		return nil, false, false, err
-	}
-	if held := s.holds.minLSN(); held != noReclaim {
-		readyNow := ready
-		ready = func(lsn logentry.LSN) bool { return lsn < held && readyNow(lsn) }
-	}
-	if !ready(s.nextReclaim) {
-		s.mu.Unlock()
+		if err := closeTailWriters(s, plan.closeTails); err != nil {
+			return nil, sealed, false, err
+		}
 		return nil, sealed, false, nil
 	}
 	s.nextReclaim = noReclaim
-	dropped := s.dropped[:0]
+	plan.fillLocked(s, effectiveReady)
+	if !plan.hasRemovals() {
+		jobs = planCompactionsLocked(s, effectiveReady, uptimeNow)
+		s.mu.Unlock()
+		if err := closeTailWriters(s, plan.closeTails); err != nil {
+			return nil, sealed, false, err
+		}
+		return jobs, sealed, false, nil
+	}
+	s.mu.Unlock()
+
+	if err := plan.exec(s); err != nil {
+		return nil, sealed, false, err
+	}
+
+	s.mu.Lock()
+	if err := s.check(); err != nil {
+		s.mu.Unlock()
+		return nil, sealed, false, err
+	}
+	removed = plan.commitLocked(s, &stamps)
+	if removed {
+		s.refreshMaxSegmentBytesLocked()
+	}
+	effectiveReady = effectiveReadyLocked(s, ready)
+	jobs = planCompactionsLocked(s, effectiveReady, uptimeNow)
+	s.stamps.enqueue(stamps)
+	s.mu.Unlock()
+
+	if removed {
+		if err := syncStore(s); err != nil {
+			return nil, sealed, false, err
+		}
+	}
+	return jobs, sealed, removed, nil
+}
+
+func effectiveReadyLocked(s *Store, ready func(logentry.LSN) bool) func(logentry.LSN) bool {
+	if held := s.holds.minLSN(); held != noReclaim {
+		return func(lsn logentry.LSN) bool { return lsn < held && ready(lsn) }
+	}
+	return ready
+}
+
+// fillLocked records ready dropped streams, retired segments, and
+// previous-generation files in p while keeping them in s.dropped and
+// st.segments until their removals finish under s.syncing. Writers of dropped
+// streams and retired segments are detached so they close outside s.mu.
+func (p *removePlan) fillLocked(s *Store, ready func(logentry.LSN) bool) {
 	for _, st := range s.dropped {
 		if !ready(st.dropLSN) || s.holds.hasStream(st) {
 			s.mayReclaim(st.dropLSN)
-			dropped = append(dropped, st)
 			continue
 		}
-		if err := s.removeStream(st); err != nil {
-			s.mu.Unlock()
-			return nil, sealed, false, s.failLockedErr(fmt.Errorf("remove the dropped stream %d: %w", st.id, diskerr.WriteFailed(err)))
+		op := dropStreamOp{
+			st:        st,
+			dir:       st.dir,
+			dirExists: st.dirExists,
 		}
-		s.clearStreamStampsLocked(st, &stamps)
-		removed = true
+		for _, seg := range st.segments {
+			if seg.w != nil {
+				op.writers = append(op.writers, detachedWriter{streamID: st.id, path: seg.file.path, w: seg.w})
+				seg.w = nil
+				seg.dirty = false
+			}
+		}
+		if op.dirExists {
+			op.paths = streamPaths(st)
+		}
+		p.dropStreams = append(p.dropStreams, op)
 	}
-	clear(s.dropped[len(dropped):])
-	s.dropped = dropped
 	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
 		st := s.streams[id]
-		kept := st.segments[:0]
 		for i, seg := range st.segments {
 			last := i == len(st.segments)-1
 			canReclaim := !last || seg.sealed
@@ -113,28 +172,120 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 				if !ready(seg.retired) || s.holds.hasSeg(seg) {
 					s.mayReclaim(seg.retired)
 				} else {
-					if err := s.removeSegment(st, seg); err != nil {
-						s.mu.Unlock()
-						return nil, sealed, false, s.failLockedErr(fmt.Errorf("remove the retired segment %s of stream %d: %w", seg.file.path, id, diskerr.WriteFailed(err)))
+					op := removeSegOp{st: st, seg: seg, dir: st.dir, filePath: seg.file.path}
+					if seg.w != nil {
+						op.writer = opt.Some(detachedWriter{streamID: st.id, path: seg.file.path, w: seg.w})
+						seg.w = nil
+						seg.dirty = false
 					}
-					s.clearSegmentStampsLocked(st, seg, &stamps)
-					removed = true
+					for _, f := range []*segFile{seg.prev, seg.file} {
+						if f != nil {
+							op.paths = append(op.paths, f.path)
+						}
+					}
+					p.dropSegs = append(p.dropSegs, op)
 					continue
 				}
 			}
-			kept = append(kept, seg)
 			if seg.prev != nil {
 				if !ready(seg.file.compacted) || s.holds.hasFile(seg.prev) {
 					s.mayReclaim(seg.file.compacted)
 					continue
 				}
-				if err := s.evictRemove(seg.prev.path); err != nil {
-					s.mu.Unlock()
-					return nil, sealed, false, s.failLockedErr(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", seg.prev.path, id, diskerr.WriteFailed(err)))
-				}
-				seg.prev = nil
-				st.dirDirty, removed = true, true
+				p.dropPrevs = append(p.dropPrevs, removePrevOp{st: st, seg: seg, dir: st.dir, path: seg.prev.path})
 			}
+		}
+	}
+}
+
+// commitLocked removes completed entries of p from s.dropped, st.segments, and
+// seg.prev, advancing directory generations and recording cleared erasure
+// stamps. Entries skipped after a concurrent move stay listed and reschedule
+// nextReclaim. The caller holds s.syncing and s.mu.
+func (p *removePlan) commitLocked(s *Store, stamps *[]SegStamp) bool {
+	removed := false
+	if len(p.dropStreams) > 0 {
+		gone := make(map[*stream]bool, len(p.dropStreams))
+		for _, op := range p.dropStreams {
+			if op.skipped {
+				s.mayReclaim(op.st.dropLSN)
+				continue
+			}
+			gone[op.st] = true
+			if op.dirExists {
+				s.rootGen++
+			}
+			s.clearStreamStampsLocked(op.st, stamps)
+			removed = true
+		}
+		if len(gone) > 0 {
+			kept := s.dropped[:0]
+			for _, st := range s.dropped {
+				if gone[st] {
+					continue
+				}
+				kept = append(kept, st)
+			}
+			clear(s.dropped[len(kept):])
+			s.dropped = kept
+		}
+	}
+	if len(p.dropSegs) > 0 {
+		goneByStream := map[*stream]map[*segment]bool{}
+		var affected []*stream
+		for _, op := range p.dropSegs {
+			if op.skipped {
+				s.mayReclaim(op.seg.retired)
+				continue
+			}
+			m := goneByStream[op.st]
+			if m == nil {
+				m = map[*segment]bool{}
+				goneByStream[op.st] = m
+				affected = append(affected, op.st)
+			}
+			m[op.seg] = true
+			op.st.dirGen++
+			s.clearSegmentStampsLocked(op.st, op.seg, stamps)
+			removed = true
+		}
+		for _, st := range affected {
+			gone := goneByStream[st]
+			kept := st.segments[:0]
+			for _, seg := range st.segments {
+				if gone[seg] {
+					continue
+				}
+				kept = append(kept, seg)
+			}
+			clear(st.segments[len(kept):])
+			st.segments = kept
+		}
+	}
+	for _, op := range p.dropPrevs {
+		if op.skipped {
+			s.mayReclaim(op.seg.file.compacted)
+			continue
+		}
+		op.seg.prev = nil
+		op.st.dirGen++
+		removed = true
+	}
+	return removed
+}
+
+// planCompactionsLocked selects segments eligible for compaction or erasure
+// rewrite and records nextReclaim for skipped ones. The caller holds s.mu.
+func planCompactionsLocked(s *Store, ready func(logentry.LSN) bool, uptimeNow time.Duration) []compaction {
+	var jobs []compaction
+	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
+		st := s.streams[id]
+		for i, seg := range st.segments {
+			if seg.prev != nil {
+				continue
+			}
+			last := i == len(st.segments)-1
+			canReclaim := !last || seg.sealed
 			if !canReclaim || seg.live == 0 || seg.live >= seg.file.records {
 				if seg.deletedAt.IsSome() && seg.live < seg.file.records {
 					s.mayReclaim(seg.eraseLSN)
@@ -168,21 +319,8 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 				readyLSN: readyLSN, compact50: compact50, erased: erased,
 			})
 		}
-		clear(st.segments[len(kept):])
-		st.segments = kept
 	}
-	if removed {
-		s.refreshMaxSegmentBytesLocked()
-		if err := s.sync(); err != nil {
-			err = s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
-			s.mu.Unlock()
-			return nil, sealed, false, err
-		}
-	}
-	s.stamps.enqueue(stamps)
-	s.mu.Unlock()
-	s.drainStamps(stamps)
-	return jobs, sealed, removed, nil
+	return jobs
 }
 
 func (s *Store) failLockedErr(err error) error {
@@ -191,72 +329,10 @@ func (s *Store) failLockedErr(err error) error {
 	return s.failLocked(err)
 }
 
-// removeSegment closes the files of seg, a segment of st, and removes them.
-func (s *Store) removeSegment(st *stream, seg *segment) error {
-	if seg.w != nil {
-		if err := seg.w.Close(); err != nil {
-			return err
-		}
-		seg.w = nil
-	}
-	for _, f := range []*segFile{seg.prev, seg.file} {
-		if f == nil {
-			continue
-		}
-		if err := s.evictRemove(f.path); err != nil {
-			return err
-		}
-	}
-	st.dirDirty = true
-	return nil
-}
-
-// removeStream closes the files of st, and removes its directory.
-func (s *Store) removeStream(st *stream) error {
-	for _, seg := range st.segments {
-		if seg.w != nil {
-			if err := seg.w.Close(); err != nil {
-				return err
-			}
-			seg.w = nil
-		}
-	}
-	if !st.dirExists {
-		return nil
-	}
-	if err := s.evictStream(st); err != nil {
-		return err
-	}
-	if err := s.gate.Run(func() error { return vfs.RemoveAll(s.fs, st.dir) }); err != nil {
-		return err
-	}
-	s.rootDirty = true
-	return nil
-}
-
-// evictRemove evicts the segment file at path from the files of the Store,
-// so that it closes when the reads that use it end, and removes it.
-func (s *Store) evictRemove(path string) error {
-	if err := s.files.Evict(path); err != nil {
-		return err
-	}
-	return s.gate.Run(func() error { return s.fs.Remove(path) })
-}
-
 // evictStream evicts the segment files of st from the files of the Store,
-// before its directory moves or goes.
+// before its directory moves. The caller holds s.mu (from moveDropped).
 func (s *Store) evictStream(st *stream) error {
-	for _, seg := range st.segments {
-		for _, f := range []*segFile{seg.prev, seg.file} {
-			if f == nil {
-				continue
-			}
-			if err := s.files.Evict(f.path); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return evictPaths(s, streamPaths(st))
 }
 
 // compact writes the next generation of the file of job without its deleted
@@ -264,13 +340,15 @@ func (s *Store) evictStream(st *stream) error {
 // a stream belongs to the stream that has the directory now: an Append to
 // the ID of a dropped stream moves the directory of the dropped stream, and
 // a new stream gets its name. So compact opens the file of job and creates
-// the new file, with the suffix tmpSuffix, under the lock, and only while
-// the directory of the stream is job.dir. Then it copies the records and
-// syncs the new file through the open files, without the lock. Then install
-// renames the new file to its name under the lock, again only while the
-// directory is job.dir. When the directory moved, the compaction stops: the
-// compaction of a dropped stream does not matter, and what it wrote stays in
-// the moved directory, which Reclaim removes, or Cut removes or takes back.
+// the new file, with the suffix tmpSuffix, under syncing without mu, after
+// checking under mu that job.st.dir is still job.dir. Then it releases syncing
+// so Sync and moveDropped do not wait for the copy, copies the records, and
+// syncs the new file. Then install acquires syncing, checks under mu that
+// job.st.dir is still job.dir, renames the new file and syncs the directory
+// without mu, and commits the new segFile under mu. When the directory moved,
+// the compaction stops: the compaction of a dropped stream does not matter,
+// and what it wrote stays in the moved directory, which Reclaim removes, or
+// Cut removes or takes back.
 func (s *Store) compact(job compaction) (skipped bool, err error) {
 	if s.live != nil && s.live.Gate != nil {
 		s.live.Gate.lock()
@@ -304,21 +382,29 @@ func (s *Store) compact(job compaction) (skipped bool, err error) {
 }
 
 // openCompaction opens the file of job for reading and creates the file of
-// next with the suffix tmpSuffix, under the lock. It returns no files when
-// the directory of the stream is no longer job.dir. A failure breaks the
-// Store.
+// next with the suffix tmpSuffix under s.syncing without holding s.mu during
+// VFS calls. It returns no files when the directory of the stream is no longer
+// job.dir. A failure breaks the Store.
 func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle[vfs.File], w vfs.File, err error) {
+	s.lockSyncing()
+	defer s.unlockSyncing()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
+		s.mu.Unlock()
 		return r, nil, err
 	}
 	if job.st.dir != job.dir {
+		s.mu.Unlock()
 		return r, nil, nil
 	}
 	next.path = filepath.Join(job.dir, segmentName(job.first, next.gen))
+	s.mu.Unlock()
+
 	if r, err = s.files.Open(job.file.path); err != nil {
-		return r, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
+		if streamDirMoved(s, job.st, job.dir, err) {
+			return r, nil, nil
+		}
+		return r, nil, s.failLockedErr(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
 	}
 	tmp := next.path + tmpSuffix
 	stepStarts(tmp, "compact")
@@ -327,7 +413,11 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle
 		w, cerr = s.fs.Create(tmp)
 		return cerr
 	}); err != nil {
-		return r, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(&r))))
+		cerr := closeRead(&r)
+		if streamDirMoved(s, job.st, job.dir, err) && cerr == nil {
+			return filepool.Handle[vfs.File]{}, nil, nil
+		}
+		return r, nil, s.failLockedErr(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), cerr)))
 	}
 	return r, w, nil
 }
@@ -372,12 +462,18 @@ func (s *Store) copyLive(job compaction, r, w vfs.File, next *segFile) error {
 
 // install renames next, the file that the compaction job wrote, to its name,
 // makes the name durable, and makes next the file of its segment, which
-// keeps the file before it for the reads before the compacted LSN. It does
-// this under the lock, and only while the directory of the stream is
-// job.dir. A failure of the compaction err, of the rename, or of the sync
-// breaks the Store.
+// keeps the file before it for the reads before the compacted LSN. It runs the
+// rename and directory sync under s.syncing without s.mu, and checks and
+// commits segment metadata under s.mu. A failure of the compaction err, of the
+// rename, or of the sync breaks the Store.
 func (s *Store) install(job compaction, next *segFile, err error) error {
 	var stamps []SegStamp
+	s.lockSyncing()
+	defer func() {
+		s.unlockSyncing()
+		s.drainStamps(stamps)
+	}()
+
 	s.mu.Lock()
 	if cerr := s.check(); cerr != nil {
 		s.mu.Unlock()
@@ -387,6 +483,8 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		s.mu.Unlock()
 		return nil
 	}
+	s.mu.Unlock()
+
 	if err == nil {
 		err = diskerr.WriteFailed(s.gate.Run(func() error { return s.fs.Rename(next.path+tmpSuffix, next.path) }))
 	}
@@ -394,9 +492,20 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		err = diskerr.WriteFailed(s.gate.Run(func() error { return syncDir(s.fs, job.dir) }))
 	}
 	if err != nil {
-		err = s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
+		if streamDirMoved(s, job.st, job.dir, err) {
+			return nil
+		}
+		return s.failLockedErr(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
+	}
+
+	s.mu.Lock()
+	if cerr := s.check(); cerr != nil {
 		s.mu.Unlock()
-		return err
+		return cerr
+	}
+	if job.st.dir != job.dir {
+		s.mu.Unlock()
+		return nil
 	}
 	if job.compact50 {
 		testport.Scene(sceneSegmentCompacted)
@@ -419,6 +528,5 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 	}
 	s.stamps.enqueue(stamps)
 	s.mu.Unlock()
-	s.drainStamps(stamps)
 	return nil
 }

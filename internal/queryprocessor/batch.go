@@ -1005,6 +1005,8 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 			scan = func(lower, upper []byte, fn func(key, value []byte) error) error {
 				return tx.Scan(nil, lower, upper, fn)
 			}
+		} else {
+			scan = tx.LookupRange
 		}
 		cp, err = plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	}

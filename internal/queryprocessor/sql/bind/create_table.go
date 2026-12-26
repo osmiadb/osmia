@@ -116,8 +116,8 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 			return nil, err
 		}
 	}
-	if !b.s.cfg.allowOnDeleteDDL && len(s.OnDeleteEmits) > 0 {
-		return nil, notBuilt(dberr.Sprintf("this server does not build ON DELETE EMIT INTO delete hooks"))
+	if len(s.OnDeleteEmits) > 0 && hasDeclaredTTL(s) {
+		return nil, notBuilt(dberr.Sprintf("this server does not build a table with both TTL and ON DELETE EMIT INTO delete hooks"))
 	}
 	t.Shared = s.Scope == syntax.ScopeShared
 	if err := b.declaredColumns(&t.ColumnSchema, s.Columns, full); err != nil {
@@ -232,6 +232,10 @@ func checkTenantKeyColumnDef(cols []*syntax.ColumnDef, key *syntax.Ident, full s
 	return nil
 }
 
+func hasDeclaredTTL(s *syntax.CreateTable) bool {
+	return len(s.InTupleTTLs) > 0 || slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil })
+}
+
 // checkUnbuilt fails with UNIMPLEMENTED when the statement s declares what
 // this server does not build: the TTL of the table or of its columns.
 func checkUnbuilt(s *syntax.CreateTable) error {
@@ -268,11 +272,9 @@ func (b ddlBinder) tableSteps() []tableStep {
 			return bindCreateTableTTL(b, t, s, full)
 		})
 	}
-	if b.s.cfg.allowOnDeleteDDL {
-		steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
-			return bindCreateTableOnDeleteEmits(b, t, s, full)
-		})
-	}
+	steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
+		return bindCreateTableOnDeleteEmits(b, t, s, full)
+	})
 	return steps
 }
 

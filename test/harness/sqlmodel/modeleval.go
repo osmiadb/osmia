@@ -130,6 +130,7 @@ type Result struct {
 	Fails        Failures
 	Outcomes     *RowOutcomes
 	Writes       []Write
+	Emits        []TTLEmittedEvent
 }
 
 // IsDeferred reports whether column colIdx of Columns is populated at commit
@@ -542,41 +543,7 @@ func (tx *Tx) written(qr *queryRun, t *catalog.Table, where syntax.Expr, all []R
 
 // delete runs the DELETE s.
 func (tx *Tx) delete(qr *queryRun, s *syntax.Delete) (*Result, error) {
-	w := qr.b.write
-	t := w.def
-	all, err := tx.view(t, tx.tenant)
-	if err != nil {
-		return nil, err
-	}
-	rows, fails, failed, err := tx.written(qr, t, s.Where, all)
-	if err != nil {
-		return nil, err
-	}
-	if failed {
-		return nil, &FailError{Fails: fails, What: "the DELETE of the table " + w.name}
-	}
-	tx.fails |= fails
-	deleted := make([][]Value, len(rows))
-	changes := make([]rowChange, len(rows))
-	for k, r := range rows {
-		tx.put(rowRef{table: t.ID, key: r.Key}, write{def: t, row: r.Values, deleted: true})
-		deleted[k] = r.Values
-		changes[k] = rowChange{old: r.Values}
-	}
-	f, err := tx.applyRules(qr.b, w.rules, changes)
-	if err != nil {
-		return nil, err
-	}
-	if f != 0 {
-		return nil, &FailError{Fails: f | tx.fails, What: "the DELETE of the table " + w.name}
-	}
-	res, err := tx.returning(qr, deleted)
-	if err != nil {
-		return nil, err
-	}
-	res.MatchedCount = opt.Some(uint64(len(rows)))
-	res.ChangedCount = opt.Some(uint64(len(rows)))
-	return res, nil
+	return tx.deleteWithHooks(qr, s)
 }
 
 // insertRow is a row that an INSERT writes: the text of its key, its
@@ -803,6 +770,13 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 		r.fails, err = r.fails|f, cerr
 		if ruleFailed {
 			failed |= f | FailCheck
+		}
+		if err == nil && !ruleFailed {
+			hf, hfailed, herr := tx.validateDeleteHooks(b, t, r.row)
+			r.fails, err = r.fails|hf, herr
+			if hfailed {
+				failed |= hf
+			}
 		}
 	}
 	if err == nil && failed != 0 {
@@ -1034,6 +1008,13 @@ func (tx *Tx) doUpdate(qr *queryRun, w *writeBind, oc *syntax.OnConflict, oldKey
 	}
 	if fails |= f; ruleFailed {
 		return nil, false, false, fails | FailCheck, true, "", nil
+	}
+	hf, hfailed, err := tx.validateDeleteHooks(qr.b, t, next)
+	if err != nil {
+		return nil, false, false, 0, false, "", err
+	}
+	if fails |= hf; hfailed {
+		return nil, false, false, fails, true, "", nil
 	}
 	return next, true, filledWO, fails, false, "", nil
 }

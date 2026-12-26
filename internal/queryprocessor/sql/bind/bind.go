@@ -213,6 +213,10 @@ type Table struct {
 	// Checks are the CHECK constraints of the table when the statement
 	// writes its rows, and nil otherwise.
 	Checks []Check
+	// DeleteHooks holds the bound ON DELETE EMIT INTO hooks of the table for
+	// DML validation (StagePublic and StageWriteOnly) or DELETE emission
+	// (StagePublic only), and nil otherwise.
+	DeleteHooks []DeleteHook
 	// Reads holds the columns of the table that the statement reads, once
 	// the binder has bound the whole statement. It is nil for a table whose
 	// columns the binder does not count, which a statement reads whole.
@@ -534,9 +538,6 @@ type bindConfig struct {
 	// allowTTLDDL enables internal binding of row and column TTL DDL while
 	// public Bind keeps TTL DDL fail-closed with UNIMPLEMENTED.
 	allowTTLDDL bool
-	// allowOnDeleteDDL enables internal binding of ON DELETE EMIT INTO DDL
-	// while public Bind keeps it fail-closed with UNIMPLEMENTED.
-	allowOnDeleteDDL bool
 }
 
 // stmtOutput holds only outputs that belong to the bound statement. It only

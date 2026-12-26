@@ -388,6 +388,9 @@ type schemaUseTracker struct {
 	// ddlChecks holds end-of-DDL-transaction checks registered by DDL
 	// statements, run before commit against the transaction's catalog.
 	ddlChecks []ddlCheck
+	// deletedTables records the earliest delete step and snapshot delete hook
+	// set for each table from which a row was deleted.
+	deletedTables map[catalog.ObjectID]deletedTable
 }
 
 // wrote records that a mutation m was added, so that statements read the

@@ -19,13 +19,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// bindWithOnDelete binds p with allowOnDeleteDDL enabled for internal testing.
-// Public Bind leaves allowOnDeleteDDL false so public ON DELETE DDL stays
-// fail-closed with UNIMPLEMENTED.
+// bindWithOnDelete binds p using public Bind now that immediate ON DELETE
+// DDL is publicly enabled.
 func bindWithOnDelete(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
-	cfg := configOf(c, req)
-	cfg.allowOnDeleteDDL = true
-	return bindParsed(p, cfg, req.Paginated)
+	return Bind(p, c, req)
 }
 
 type hookCatalog struct {
@@ -263,27 +260,111 @@ func wantBindErr(t *testing.T, sql string, err error, want reasons.Error, wantOb
 	}
 }
 
-func TestPublicOnDeleteDDLRemainsUnimplemented(t *testing.T) {
+func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	c := newHookCatalog()
 	c.addQueue(t, "CREATE QUEUE cleanup (id INT64)")
-	c.createTable(t, "CREATE TABLE items (id INT64, PRIMARY KEY (id))")
+	c.createTable(t, "CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))")
 
-	for _, tc := range []struct {
-		sql      string
-		wantEmit bool
-	}{
-		{"CREATE TABLE t2 (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))", true},
-		{"CREATE TABLE t3 (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO no_such_schema.cleanup (id) VALUES (id))", false},
-		{"ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", true},
-		{"START JOB ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", true},
-		{"ALTER TABLE items DROP ON DELETE h", false},
-		{"START JOB ALTER TABLE items DROP ON DELETE h", false},
-	} {
-		b, err := c.bindPublic(t, tc.sql)
-		wantBindErr(t, tc.sql, err, reasons.Unimplemented, "", "")
-		if got := hasEventPriv(b.Privileges, authz.PrivEmit, "public", "cleanup", true); got != tc.wantEmit {
-			t.Errorf("%s: recorded EMIT privilege = %t, want %t (privs=%+v)", tc.sql, got, tc.wantEmit, b.Privileges)
+	// Immediate CREATE TABLE ... ON DELETE EMIT INTO succeeds publicly and records EMIT privilege.
+	b, err := c.bindPublic(t, "CREATE TABLE t2 (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))")
+	if err != nil {
+		t.Fatalf("CREATE TABLE ON DELETE: %v", err)
+	}
+	if !hasEventPriv(b.Privileges, authz.PrivEmit, "public", "cleanup", true) {
+		t.Errorf("CREATE TABLE ON DELETE missing EMIT privilege: %+v", b.Privileges)
+	}
+	// Missing target schema still records no privilege and returns OBJECT_NOT_FOUND.
+	_, err = c.bindPublic(t, "CREATE TABLE t3 (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO no_such_schema.cleanup (id) VALUES (id))")
+	wantBindErr(t, "missing target schema", err, reasons.ObjectNotFound, "", "")
+
+	// Existing-table immediate ADD ON DELETE returns INVALID_REQUEST (records EMIT privilege).
+	b, err = c.bindPublic(t, "ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)")
+	wantBindErr(t, "existing ADD ON DELETE without START JOB", err, reasons.InvalidRequest, "", "")
+	if !hasEventPriv(b.Privileges, authz.PrivEmit, "public", "cleanup", true) {
+		t.Errorf("existing ADD ON DELETE missing EMIT privilege: %+v", b.Privileges)
+	}
+
+	// START JOB ADD ON DELETE stays UNIMPLEMENTED (records EMIT privilege).
+	b, err = c.bindPublic(t, "START JOB ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)")
+	wantBindErr(t, "START JOB ADD ON DELETE", err, reasons.Unimplemented, "", "")
+	if !hasEventPriv(b.Privileges, authz.PrivEmit, "public", "cleanup", true) {
+		t.Errorf("START JOB ADD ON DELETE missing EMIT privilege: %+v", b.Privileges)
+	}
+
+	// Same-tx ADD ON DELETE succeeds publicly.
+	b, err = c.bindOnDelete(t, "ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog(), Request{})
+	if err != nil {
+		t.Fatalf("same-tx ADD ON DELETE: %v", err)
+	}
+	if !hasEventPriv(b.Privileges, authz.PrivEmit, "public", "cleanup", true) {
+		t.Errorf("same-tx ADD ON DELETE missing EMIT privilege: %+v", b.Privileges)
+	}
+
+	// Public DROP ON DELETE succeeds; START JOB DROP ON DELETE returns INVALID_REQUEST.
+	itemsTbl := c.objs[c.names[catalog.PublicID]["items"].ID].(*catalog.Table)
+	_, _ = catalog.AddOnDeleteEmit(itemsTbl, catalog.OnDeleteEmit{Name: "h", Target: catalog.QueueTarget{ID: c.names[catalog.PublicID]["cleanup"].ID}, Stage: catalog.StagePublic})
+	if _, err := c.bindPublic(t, "ALTER TABLE items DROP ON DELETE h"); err != nil {
+		t.Fatalf("DROP ON DELETE: %v", err)
+	}
+	_, err = c.bindPublic(t, "START JOB ALTER TABLE items DROP ON DELETE h")
+	wantBindErr(t, "START JOB DROP ON DELETE", err, reasons.InvalidRequest, "", "")
+
+	// TTL + ON DELETE combinations remain UNIMPLEMENTED both publicly and with allowTTLDDL enabled.
+	bindTTL := func(sql string, snap catalog.Reader) error {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
 		}
+		cfg := configOf(c.catalog(snap), Request{})
+		cfg.allowTTLDDL = true
+		_, err := bindParsed(p, cfg, false)
+		return err
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		snap catalog.Reader
+	}{
+		{"CREATE row TTL + ON DELETE", "CREATE TABLE tr (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO cleanup (id) VALUES (id))", c},
+		{"CREATE col TTL + ON DELETE", "CREATE TABLE tc (id INT64, at TIMESTAMP, note Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))", c},
+		{"ALTER SET TTL on hooked table", "ALTER TABLE items SET TTL (NOW())", c},
+		{"ALTER col SET TTL on hooked table", "ALTER TABLE items ALTER COLUMN id SET TTL (NOW()) SET 0", c},
+		{"ALTER ADD COLUMN TTL on hooked table", "ALTER TABLE items ADD COLUMN memo Nullable(STRING) TTL (NOW()) SET NULL", c},
+	} {
+		_, err := c.bindPublic(t, tc.sql)
+		wantBindErr(t, "public "+tc.name, err, reasons.Unimplemented, "", "")
+		wantBindErr(t, "allowTTLDDL "+tc.name, bindTTL(tc.sql, tc.snap), reasons.Unimplemented, "", "")
+	}
+	if err := func() error {
+		p, _ := syntax.Parse("CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))")
+		cfg := configOf(c.catalog(c), Request{})
+		cfg.allowTTLDDL = true
+		b, err := bindParsed(p, cfg, false)
+		if err != nil {
+			return err
+		}
+		ct := b.Statement.(*CreateTable)
+		id := c.nextID
+		c.nextID++
+		ct.Def.SetID(id)
+		c.names[ct.Namespace][ct.Name] = catalog.NameTarget{Kind: catalog.KindTable, ID: id}
+		c.objs[id] = ct.Def
+		return nil
+	}(); err != nil {
+		t.Fatalf("create ttl_only: %v", err)
+	}
+	_, err = c.bindOnDelete(t, "ALTER TABLE ttl_only ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog(), Request{})
+	wantBindErr(t, "same-tx ADD ON DELETE on TTL table", err, reasons.Unimplemented, "", "")
+	wantBindErr(t, "allowTTLDDL same-tx ADD ON DELETE on TTL table", bindTTL("ALTER TABLE ttl_only ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog()), reasons.Unimplemented, "", "")
+
+	// DML jobs on hooked tables remain UNIMPLEMENTED.
+	for _, sql := range []string{
+		"START JOB DELETE FROM items WHERE id > 0",
+		"START JOB UPDATE items SET v = v WHERE id > 0",
+		"START JOB INSERT INTO items (id, v) SELECT id, v FROM items",
+	} {
+		_, err := c.bindPublic(t, sql)
+		wantBindErr(t, sql, err, reasons.Unimplemented, "", "")
 	}
 }
 

@@ -205,7 +205,7 @@ func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun, all
 		b.prebound = make([]preboundStep, len(b.steps))
 		for i := range b.steps {
 			req := bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: b.readOnly, Paginated: b.page(i).Size > 0}
-			cp, berr := b.plans.LookupPlan(tx, b.parsed[i], req, nil)
+			cp, berr := b.plans.LookupPlanWithScan(tx, tx.LookupRange, b.parsed[i], req, nil)
 			b.prebound[i] = preboundStep{cp: cp, err: berr}
 		}
 		b.preboundVersion = ver

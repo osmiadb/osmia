@@ -38,6 +38,9 @@ func bindAlterAddOnDelete(b alterBinder, act *syntax.SchemaAlteration, a *altera
 	if err != nil {
 		return err
 	}
+	if tableHasTTL(t) {
+		return notBuilt(dberr.Sprintf("this server does not build ON DELETE EMIT INTO delete hooks on a table with TTL"))
+	}
 	return bindOneOnDeleteEmit(ddlBinder(b), t, a.full, act.OnDelete)
 }
 

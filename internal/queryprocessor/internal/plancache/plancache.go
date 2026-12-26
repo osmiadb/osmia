@@ -182,10 +182,9 @@ func cacheable(parsed *syntax.Parsed) bool {
 // change definitions read the catalog through tx; cacheable statements bind
 // without recording transaction reads so hits and misses read the same keys.
 func bindCatalog(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed) bind.Catalog {
-	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog()}
+	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog(), Scan: scan}
 	if !cacheable(parsed) {
 		c.Reads = catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
-		c.Scan = scan
 	}
 	return c
 }

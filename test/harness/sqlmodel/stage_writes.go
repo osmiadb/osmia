@@ -168,6 +168,13 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 			}
 			fails, rowFailed = fails|f, ruleFailed
 		}
+		if !rowFailed {
+			hf, hfailed, err := tx.validateDeleteHooks(qr.b, t, row)
+			if err != nil {
+				return nil, err
+			}
+			fails, rowFailed = fails|hf, hfailed
+		}
 		failed = failed || rowFailed
 		next = append(next, row)
 		filledWOs = append(filledWOs, filledWO)

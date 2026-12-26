@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -33,6 +34,9 @@ import (
 type tableDML struct {
 	tx      TableDMLContext
 	uses    SchemaUseRecorder
+	events  StreamStager
+	precond access.PreconditionRecorder
+	lead    Leader
 	tenant  tenant.Key
 	acct    *account.Statement
 	tables  *tableCache
@@ -45,6 +49,9 @@ func newTableDML(tx Txn, r *run) *tableDML {
 	return &tableDML{
 		tx:      tx,
 		uses:    tx,
+		events:  tx,
+		precond: tx,
+		lead:    r.lead,
 		tenant:  tx.Tenant(),
 		acct:    r.acct,
 		tables:  r.tables,
@@ -84,6 +91,7 @@ func newTableDML(tx Txn, r *run) *tableDML {
 func (d *tableDML) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Table.TableRef)
 	d.uses.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
+	recordDeleteHookUses(d.uses, p.Table.DeleteHooks)
 	fill, err := fillTenant(d.tenant, &p.Table.Def.ColumnSchema, p.Table.NameIdent, p.FillsTenant)
 	if err != nil {
 		return Result{}, err
@@ -252,7 +260,13 @@ func (d *tableDML) insertRow(p *plan.Insert, fill opt.Val[types.Value], values [
 	if err != nil {
 		return codec.Row{}, err
 	}
-	return next, checkRow(p.Table, next.Values, env)
+	if err := checkRow(p.Table, next.Values, env); err != nil {
+		return codec.Row{}, err
+	}
+	if err := d.validateDeleteHooks(p.Table, t, next, env); err != nil {
+		return codec.Row{}, err
+	}
+	return next, nil
 }
 
 // fillDefaults returns the values of the row that an INSERT writes for the
@@ -456,6 +470,7 @@ func hasMissingWriteOnlyGen(def *catalog.Table, old codec.Row) bool {
 // as they are.
 func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	recordDeleteHookUses(d.uses, p.Scan.Table.DeleteHooks)
 	set := usedAssignments(p.Optional, env)
 	if len(set) == 0 {
 		return d.matched(p, env)
@@ -481,6 +496,9 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 				return err
 			}
 			if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
+				return err
+			}
+			if err := d.validateDeleteHooks(p.Scan.Table, t, next, env); err != nil {
 				return err
 			}
 			matched++
@@ -623,6 +641,7 @@ func assign(row, src []types.Value, targets []int, values []bind.EvalExpr, set [
 // removes until it writes them, and counts it in its working memory.
 func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	recordDeleteHookUses(d.uses, p.Scan.Table.DeleteHooks)
 	var removed []rowwrite.Change
 	err := d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
 		if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
@@ -634,8 +653,23 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
-		return Result{}, err
+	if len(p.Scan.Table.DeleteHooks) > 0 && len(removed) > 0 {
+		sp, err := d.tx.Savepoint()
+		if err != nil {
+			return Result{}, err
+		}
+		defer sp.Rollback()
+		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
+			return Result{}, err
+		}
+		if err := d.emitDeleteHooks(p.Scan.Table, t, removed, env); err != nil {
+			return Result{}, err
+		}
+		sp.Commit()
+	} else {
+		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
+			return Result{}, err
+		}
 	}
 	d.paths.forget()
 	if len(removed) > 0 {

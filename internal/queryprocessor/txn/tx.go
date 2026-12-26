@@ -1082,6 +1082,7 @@ func (t *Tx) DeleteRow(key []byte, rows Rows) error {
 	if err := t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key), step: rowWriteStep(t)}); err != nil {
 		return err
 	}
+	recordDeletedTable(t, rows.Def())
 	t.schema.wrote(logentry.TableDelete{Key: key})
 	return nil
 }

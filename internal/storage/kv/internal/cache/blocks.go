@@ -121,9 +121,12 @@ type Cache struct {
 
 	// onDrop, when set, is called with the write lock held for each block
 	// that the cache drops. onWait, when set, is called when a reader starts
-	// to wait for the read of another reader. Only tests set them.
+	// to wait for the read of another reader. onMiss, when set, is called with
+	// no lock held after Get found no block under the read lock, and before it
+	// takes the write lock. Only tests set them.
 	onDrop func(Key)
 	onWait func(Key)
+	onMiss func(Key)
 }
 
 // New returns an empty Cache with the budget in bytes. A budget of 0 keeps
@@ -183,6 +186,9 @@ func (c *Cache) Get(key Key, read func() ([]byte, error)) ([]byte, error) {
 		}
 	}
 	c.mu.RUnlock()
+	if c.onMiss != nil {
+		c.onMiss(key)
+	}
 
 	c.mu.Lock()
 	if s, ok := c.slots[key]; ok {

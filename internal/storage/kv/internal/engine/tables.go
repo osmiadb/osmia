@@ -34,6 +34,11 @@ type tables struct {
 	mu sync.RWMutex
 	m  map[base.FileName]*table
 	v  map[base.FileName]*valueTable
+
+	// onMiss, when set, is called with no lock held after reader or
+	// valueReader found no table under RLock, and before it takes the write
+	// lock. Only tests set it.
+	onMiss func()
 }
 
 func newTables(fs *disk.FS, files *filepool.Group[*disk.Reader], blocks *cache.Cache, storeID uint32) tables {
@@ -70,6 +75,9 @@ func (ts *tables) reader(f manifest.DataFile) (*datafile.Reader, error) {
 	t := ts.m[f.Name]
 	ts.mu.RUnlock()
 	if t == nil {
+		if ts.onMiss != nil {
+			ts.onMiss()
+		}
 		ts.mu.Lock()
 		t = ts.m[f.Name]
 		if t == nil {
@@ -94,6 +102,9 @@ func (ts *tables) valueReader(f manifest.ValueFile) (*valuefile.Reader, error) {
 	t := ts.v[f.Name]
 	ts.mu.RUnlock()
 	if t == nil {
+		if ts.onMiss != nil {
+			ts.onMiss()
+		}
 		ts.mu.Lock()
 		t = ts.v[f.Name]
 		if t == nil {

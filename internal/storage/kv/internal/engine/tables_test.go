@@ -69,6 +69,13 @@ func TestTablesMissCoalescesOpenAndForgetDropsEntries(t *testing.T) {
 	e, df, vf := openTablesFixture(t)
 	dataReaders := make([]*datafile.Reader, workers)
 	valReaders := make([]*valuefile.Reader, workers)
+	// The fixture may leave tables of the files, which would make each call
+	// below a hit.
+	e.tables.forget(df.Name)
+	e.tables.forget(vf.Name)
+	if len(e.tables.m) != 0 || len(e.tables.v) != 0 {
+		t.Fatalf("tables hold %d data and %d value entries before the misses, want none", len(e.tables.m), len(e.tables.v))
+	}
 	err := testworkers.Start(workers, func(i int) error {
 		var err error
 		dataReaders[i], err = e.tables.reader(df)
@@ -106,4 +113,46 @@ func TestTablesMissCoalescesOpenAndForgetDropsEntries(t *testing.T) {
 	if afterData == dataReaders[0] || afterVal == valReaders[0] {
 		t.Fatal("reader after forget returned forgotten instance")
 	}
+}
+
+// missTwice calls open, and calls it again between the miss of the first call
+// under RLock and its write lock, so that both calls miss. It returns the
+// result of each call.
+func missTwice[R any](t *testing.T, ts *tables, open func() (R, error)) (first, second R) {
+	t.Helper()
+	misses := 0
+	var secondErr error
+	ts.onMiss = func() {
+		misses++
+		if misses == 1 {
+			second, secondErr = open()
+		}
+	}
+	first, err := open()
+	ts.onMiss = nil
+	if err != nil || secondErr != nil {
+		t.Fatalf("the two calls return %v and %v", err, secondErr)
+	}
+	if misses != 2 {
+		t.Fatalf("%d calls miss under RLock, want 2", misses)
+	}
+	return first, second
+}
+
+func TestTablesCallsThatBothMissShareOneReader(t *testing.T) {
+	e, df, vf := openTablesFixture(t)
+	// The tables of the test are empty, and only the test reads them.
+	ts := newTables(e.tables.fs, e.tables.files, e.tables.blocks, e.tables.storeID)
+	t.Run("data file", func(t *testing.T) {
+		first, second := missTwice(t, &ts, func() (*datafile.Reader, error) { return ts.reader(df) })
+		if first != second {
+			t.Fatalf("two calls that miss get the readers %p and %p, want one", first, second)
+		}
+	})
+	t.Run("value file", func(t *testing.T) {
+		first, second := missTwice(t, &ts, func() (*valuefile.Reader, error) { return ts.valueReader(vf) })
+		if first != second {
+			t.Fatalf("two calls that miss get the readers %p and %p, want one", first, second)
+		}
+	})
 }

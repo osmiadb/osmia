@@ -299,6 +299,68 @@ func TestDropsFollowTheQueues(t *testing.T) {
 	}
 }
 
+// A block that another reader inserts after the miss of a Get under the read
+// lock is a hit of that Get: it does not read the block, and inserts it once.
+func TestABlockInsertedAfterAMissIsNotReadAgain(t *testing.T) {
+	c := New(2000)
+	key := testKey(1)
+	reads := 0
+	var insertErr error
+	c.onMiss = func(Key) {
+		c.onMiss = nil
+		_, insertErr = get(c, key, blockLen, &reads)
+	}
+	got, err := c.Get(key, unexpectedRead)
+	if insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if err != nil || !bytes.Equal(got, blockBytes(key, blockLen)) {
+		t.Fatalf("Get after the insert = (%q, %v), want the block and no error", got, err)
+	}
+	if hits, misses, _ := c.Counts(); reads != 1 || hits != 1 || misses != 1 {
+		t.Fatalf("%d reads, %d hits, and %d misses, want 1 of each", reads, hits, misses)
+	}
+	if err := checkCache(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While the first queue is under a tenth of the budget, the cache drops from
+// the main queue.
+func TestASmallFirstQueueDropsFromTheMainQueue(t *testing.T) {
+	// The budget holds 10 blocks of blockLen; the first queue reaches its
+	// size with one. A block of no bytes is under that size.
+	c := New(2000)
+	var drops []int
+	c.onDrop = func(k Key) { drops = append(drops, keyNumber(k)) }
+	read := func(n, size int) {
+		t.Helper()
+		if _, err := get(c, testKey(n), size, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const x, y, z, w = 200, 300, 400, 401
+	// Two rounds hit each block of x, and y moves them to the main queue and
+	// drops the oldest of them.
+	for range 2 {
+		for n := range 10 {
+			read(x+n, blockLen)
+		}
+	}
+	read(y, blockLen)
+	read(z, 0)
+	if c.smallBytes <= 0 || c.smallBytes >= c.smallTarget || c.main.n == 0 {
+		t.Fatalf("the first queue holds %d bytes of %d, and the main queue %d blocks, want some bytes under the size, and a block", c.smallBytes, c.smallTarget, c.main.n)
+	}
+	read(w, 0)
+	if want := []int{x, y, x + 1}; !slices.Equal(drops, want) {
+		t.Fatalf("drops %v, want %v", drops, want)
+	}
+	if err := checkCache(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // keyNumber returns the number i of testKey(i).
 func keyNumber(k Key) int {
 	for f, name := range fileNames {

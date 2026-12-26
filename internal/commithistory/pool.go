@@ -88,5 +88,5 @@ func (p *Pool) Trim() {
 
 func (p *Pool) step(context.Context) (background.Next, error) {
 	p.Trim()
-	return background.Next{After: SegmentSpan}, nil
+	return background.Next{At: p.clk.Now().Add(SegmentSpan)}, nil
 }

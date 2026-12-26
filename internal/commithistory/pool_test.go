@@ -5,6 +5,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
@@ -38,6 +39,45 @@ func TestPoolSchedulesFirstTrimAfterSegmentSpanAndTrimsInOrder(t *testing.T) {
 		ex.RunUntilQuiet()
 		if h1.Size() != 0 || h2.Size() != 0 {
 			t.Fatalf("sizes after 390 s = (%d, %d), want (0, 0)", h1.Size(), h2.Size())
+		}
+	})
+}
+
+// The trim deadline is on the clock of the executor. A test that advances a
+// virtual clock thus runs the next trim at once, and does not wait for
+// SegmentSpan to pass on the monotonic clock.
+func TestPoolNextTrimFollowsTheClockOfTheExecutor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		// The free mode, in which a duration and a deadline differ.
+		ex := background.New(background.Options{Clock: v})
+		pool := NewPool(v, func(err error) { t.Errorf("pool task failed: %v", err) })
+		pool.Start(ex)
+		t.Cleanup(func() {
+			if err := pool.Close(); err != nil {
+				t.Errorf("pool.Close: %v", err)
+			}
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+
+		start := clock.Monotonic()
+		for range 2 {
+			if _, err := v.Advance(time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if ran := ex.RunUntilQuiet(); ran[trimTaskName] != 1 {
+				t.Fatalf("RunUntilQuiet() = %v, want one trim", ran)
+			}
+			want := v.Now().Add(SegmentSpan)
+			if quiet, next := ex.Quiet(); !quiet || !next.Equal(want) {
+				t.Fatalf("Quiet() = (%t, %v), want (true, %v)", quiet, next, want)
+			}
+		}
+		if waited := clock.Monotonic().Sub(start); waited != 0 {
+			t.Errorf("the trims waited %s on the monotonic clock, want 0", waited)
 		}
 	})
 }

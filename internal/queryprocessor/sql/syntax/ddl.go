@@ -54,6 +54,8 @@ func (p *parser) tableElements(c *SchemaElements) {
 			c.Links = append(c.Links, p.linkDef())
 		case isWord(t, "TTL") && p.peekAt(1).kind == tLParen:
 			parseTableTTL(p, c)
+		case isKeyword(t, "ON") && isWord(p.peekAt(1), "DELETE"):
+			parseTableOnDeleteEmit(p, c)
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}

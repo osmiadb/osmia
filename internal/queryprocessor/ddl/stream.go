@@ -3,6 +3,7 @@ package ddl
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -158,8 +159,15 @@ func RenameEvents(tx Txn, ns catalog.ObjectID, from, to, full string, def catalo
 // tenants, and the removal of the definition removes them there: no key of
 // the catalog holds an event.
 func DropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID, cascade bool) error {
+	return dropStream(tx, ns, name, full, id, cascade, nil, "DROP STREAM")
+}
+
+func dropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID, cascade bool, droppedTables func(catalog.ObjectID) bool, what dberr.ConstMsg) error {
 	st, err := streamDef(tx, id)
 	if err != nil {
+		return err
+	}
+	if err := checkDropEventDeleteHooks(tx, st, full, droppedTables, what); err != nil {
 		return err
 	}
 	if len(st.Consumers) > 0 {

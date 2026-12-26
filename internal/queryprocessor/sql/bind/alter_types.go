@@ -285,10 +285,11 @@ func (b alterBinder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnI
 
 // checkDependents binds each expression that the object of a keeps again
 // with the definition after the change: each DEFAULT, each generated
-// column, each CHECK constraint, and each row or column TTL expression
+// column, each CHECK constraint, each row or column TTL expression
 // (including cross-table TTLs referencing changedCol, which report
-// objectType = "TABLE"). The first that does not bind fails the
-// statement, which changes the column column, with DEPENDENTS_EXIST.
+// objectType = "TABLE"), and each ON DELETE EMIT INTO delete hook (on a source
+// table or targeting a Stream or Queue). The first that does not bind fails
+// the statement, which changes the column column, with DEPENDENTS_EXIST.
 func (b alterBinder) checkDependents(a *alteration, changedCol catalog.Column) error {
 	column := dberr.IdentOf(changedCol)
 	t := a.def.columns()
@@ -320,7 +321,13 @@ func (b alterBinder) checkDependents(a *alteration, changedCol catalog.Column) e
 			return dependent(err, objConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
 		}
 	}
-	return checkTTLAfterColumnChange(b, a, changedCol)
+	if err := checkTTLAfterColumnChange(b, a, changedCol); err != nil {
+		return err
+	}
+	if _, isTable := a.def.table(); isTable {
+		return checkDeleteHooksAfterColumnChange(b, a, changedCol)
+	}
+	return checkTargetDeleteHooksAfterChange(b, a, changedCol.ID, dberr.Sprintf("altering the column %s of the %s %s", column, objectKindWord(a.kind), fullID))
 }
 
 // keptAgain binds the text of the expression x that the definition d keeps
@@ -354,7 +361,7 @@ func dependent(cause error, objectType bindObjectType, name dberr.Ident, what db
 // column becomes a column that a statement writes, with no DEFAULT. The
 // stored values stay. A column that is not generated fails with
 // INVALID_REQUEST.
-func dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a, dberr.Sprintf("DROP EXPRESSION on column %s", dberr.IdentOf(s.Column)))
 	if err != nil {
 		return err
@@ -364,6 +371,9 @@ func dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is not a generated column; DROP EXPRESSION turns a generated column into a column that a statement writes", dberr.IdentOf(*col), qualifiedIdent(a.full)))
 	}
 	col.Generated = nil
+	if _, isTable := a.def.table(); !isTable {
+		return checkTargetDeleteHooksAfterChange(b, a, col.ID, dberr.Sprintf("DROP EXPRESSION on column %s of the %s %s", dberr.IdentOf(*col), objectKindWord(a.kind), qualifiedIdent(a.full)))
+	}
 	return nil
 }
 
@@ -397,6 +407,9 @@ func (b alterBinder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration
 			return err
 		}
 		if err := renameFieldInTTLs(b, a, *col, path, s.NewName.Name); err != nil {
+			return err
+		}
+		if err := renameFieldInDeleteHooks(b, a, *col, path, s.NewName.Name); err != nil {
 			return err
 		}
 		col.Type = to

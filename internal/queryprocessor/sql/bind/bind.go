@@ -534,6 +534,9 @@ type bindConfig struct {
 	// allowTTLDDL enables internal binding of row and column TTL DDL while
 	// public Bind keeps TTL DDL fail-closed with UNIMPLEMENTED.
 	allowTTLDDL bool
+	// allowOnDeleteDDL enables internal binding of ON DELETE EMIT INTO DDL
+	// while public Bind keeps it fail-closed with UNIMPLEMENTED.
+	allowOnDeleteDDL bool
 }
 
 // stmtOutput holds only outputs that belong to the bound statement. It only

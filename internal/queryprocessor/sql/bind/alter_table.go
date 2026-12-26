@@ -112,6 +112,14 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	def := t.Clone()
 	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, object: def}
 	act := &s.SchemaAlteration
+	if s.Action == syntax.AlterAddOnDelete {
+		if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, act.OnDelete); err != nil {
+			return nil, err
+		}
+	}
+	if (s.Action == syntax.AlterAddOnDelete || s.Action == syntax.AlterDropOnDelete) && !b.s.cfg.allowOnDeleteDDL {
+		return nil, unbuiltAction(act)
+	}
 	if class, fixed := actionClass(act); fixed {
 		if err := b.checkAlterClass(act, a, class); err != nil {
 			return nil, err
@@ -153,7 +161,7 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return plan, nil
 		}
 	case syntax.AlterDropExpression:
-		err = dropExpression(act, a)
+		err = b.dropExpression(act, a)
 	case syntax.AlterAddField:
 		err = b.addField(act, a)
 	case syntax.AlterRenameField:
@@ -188,6 +196,10 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return bindStartJobAddLink(b, act, a)
 		}
 		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
+	case syntax.AlterAddOnDelete:
+		err = bindAlterAddOnDelete(b, act, a)
+	case syntax.AlterDropOnDelete:
+		err = bindAlterDropOnDelete(act, a)
 	}
 	if err != nil {
 		return nil, err
@@ -196,7 +208,8 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 }
 
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
-// this server does not run: the TTL of the table and of its columns.
+// this server does not run, such as table or column TTL actions and
+// ON DELETE EMIT INTO delete hook actions.
 func unbuiltAction(s *syntax.SchemaAlteration) error {
 	return notBuilt(dberr.Sprintf("this server does not run ALTER TABLE ... %s", alterActionMsg(s.Action)))
 }

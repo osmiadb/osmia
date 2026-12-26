@@ -839,6 +839,8 @@ type SchemaElements struct {
 	Links       []*LinkDef
 	// InTupleTTLs holds the TTL (<expression>) elements, in their order.
 	InTupleTTLs []TTLClause
+	// OnDeleteEmits holds the ON DELETE EMIT INTO elements, in declaration order.
+	OnDeleteEmits []*OnDeleteEmitDef
 }
 
 // ObjectScope is the scope clause that follows the elements of CREATE

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -465,9 +466,97 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 	})
 }
 
-// readOnDeleteEmits returns no rows: no statement declares a delete hook.
-func readOnDeleteEmits(*Context, func(row systemviews.OnDeleteEmitsRow[types.Value]) error) error {
-	return nil
+// readOnDeleteEmits returns one row per public ON DELETE EMIT INTO hook,
+// ordered by (schema_name, table_name, ordinal_position), resolving target
+// schema, target name, and target column names dynamically from the catalog.
+func readOnDeleteEmits(c *Context, yield func(row systemviews.OnDeleteEmitsRow[types.Value]) error) error {
+	type targetName struct {
+		schema, name string
+		kind         catalog.ObjectKind
+		cols         []catalog.Column
+	}
+	var targets map[catalog.ObjectID]targetName
+	loadTargets := func() error {
+		if targets != nil {
+			return nil
+		}
+		targets = map[catalog.ObjectID]targetName{}
+		return eachNamespace(c, func(schema string, ns catalog.ObjectID) error {
+			return c.names().Names(ns, func(name string, nt catalog.NameTarget) error {
+				if nt.Kind != catalog.KindStream && nt.Kind != catalog.KindQueue {
+					return nil
+				}
+				d, found, err := c.Catalog.Descriptor(nt.ID)
+				if err != nil {
+					return err
+				}
+				if !found || d.Object().Kind != nt.Kind {
+					return fmt.Errorf("the name of the %s %d names no definition of a %s", nt.Kind, nt.ID, nt.Kind)
+				}
+				ev, ok := catalog.EventsOf(d)
+				if !ok {
+					return fmt.Errorf("the definition of the %s %d has no event schema", nt.Kind, nt.ID)
+				}
+				targets[nt.ID] = targetName{schema: schema, name: name, kind: nt.Kind, cols: ev.Columns}
+				return nil
+			})
+		})
+	}
+	nullableExpr := func(v opt.Val[catalog.Expression]) types.Value {
+		if x, ok := v.Get(); ok {
+			return types.StringValue(x.SQL)
+		}
+		return types.Null()
+	}
+	return eachTable(c, func(schema, name string, t *catalog.Table) error {
+		var ordinal uint64
+		for _, h := range t.OnDeleteEmits {
+			if h.Stage != catalog.StagePublic {
+				continue
+			}
+			ordinal++
+			if err := loadTargets(); err != nil {
+				return err
+			}
+			wantKind, targetID, ok := catalog.OnDeleteEmitTargetID(h.Target)
+			if !ok {
+				return fmt.Errorf("the delete hook %q of the table %s.%s has unsupported target %T", h.Name, schema, name, h.Target)
+			}
+			tgt, found := targets[targetID]
+			if !found || tgt.kind != wantKind {
+				return fmt.Errorf("the delete hook %q of the table %s.%s targets missing %s %d", h.Name, schema, name, wantKind, targetID)
+			}
+			targetCols := make([]types.Value, len(h.TargetColumnIDs))
+			valueExprs := make([]types.Value, len(h.Values))
+			for i, cid := range h.TargetColumnIDs {
+				colName, err := columnName(targetID, tgt.cols, cid)
+				if err != nil {
+					return err
+				}
+				targetCols[i] = types.StringValue(colName)
+			}
+			for i, expr := range h.Values {
+				valueExprs[i] = types.StringValue(expr.SQL)
+			}
+			if err := yield(systemviews.OnDeleteEmitsRow[types.Value]{
+				SchemaName:      types.StringValue(schema),
+				TableName:       types.StringValue(name),
+				HookName:        types.StringValue(h.Name),
+				OrdinalPosition: types.Uint64Value(ordinal),
+				TargetType:      types.StringValue(wantKind.ObjectType()),
+				TargetSchema:    types.StringValue(tgt.schema),
+				TargetName:      types.StringValue(tgt.name),
+				TargetColumns:   types.ArrayValue(targetCols),
+				ValueExprs:      types.ArrayValue(valueExprs),
+				OrderingKeyExpr: nullableExpr(h.OrderingKey),
+				HeadersExpr:     nullableExpr(h.Headers),
+				WhereExpr:       nullableExpr(h.Where),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // columnList returns the names of the columns ids of o, in their order.

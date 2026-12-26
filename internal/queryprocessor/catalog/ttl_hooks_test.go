@@ -30,6 +30,7 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		ReferencedColumnIDs: []ColumnID{1, 2},
 		LinkedRefs:          nil,
 	})
+	tbl.MaxDeleteHookID = 2
 	tbl.OnDeleteEmits = []OnDeleteEmit{
 		{
 			ID:                  1,
@@ -187,6 +188,7 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 			name: "delete hook unspecified target kind",
 			build: func(t *testing.T) *internalv1.TableDescriptor {
 				m := baseTableMsg(t)
+				m.MaxDeleteHookId = 1
 				m.OnDeleteEmits = []*internalv1.OnDeleteEmitDescriptor{{
 					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED,
 					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
@@ -202,6 +204,7 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 			name: "delete hook unknown target kind",
 			build: func(t *testing.T) *internalv1.TableDescriptor {
 				m := baseTableMsg(t)
+				m.MaxDeleteHookId = 1
 				m.OnDeleteEmits = []*internalv1.OnDeleteEmitDescriptor{{
 					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind(99),
 					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,

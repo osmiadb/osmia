@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 func parseExprForWalkTest(t *testing.T, sql string) Expr {
@@ -483,6 +485,10 @@ func (p *walkPopulator) fillValue(typ reflect.Type, path string, isRoot bool) re
 		ptr.Elem().Set(p.fillValue(elem, path, isRoot))
 		return ptr
 	case reflect.Struct:
+		if typ == reflect.TypeFor[opt.Val[ExprText]]() {
+			et := p.fillValue(reflect.TypeFor[ExprText](), path, false).Interface().(ExprText)
+			return reflect.ValueOf(opt.Some(et))
+		}
 		p.inStack[typ] = true
 		defer delete(p.inStack, typ)
 		v := reflect.New(typ).Elem()

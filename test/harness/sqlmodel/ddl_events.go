@@ -420,6 +420,8 @@ func (e *EventBatch) Alter(
 		syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex,
 		syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+	case syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
+		return "", "", false, fmt.Errorf("events do not support %s", s.Alter.Action)
 	}
 	next := a.Shape.Clone()
 	if err := next.Alter(s.Alter, AlterOrigin, resolveType, resolveTable); err != nil {

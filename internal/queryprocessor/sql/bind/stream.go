@@ -714,18 +714,34 @@ func (b eventBinder) asyncTarget(name *syntax.ObjectName, notFoundType string, k
 	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, SchemaIdent: schemaIdent(name.Schema), ObjectIdent: dberr.IdentOf(name.Name), As: name.Name.Name, AsIdent: dberr.IdentOf(name.Name), Reads: newColumnSet(len(events.Columns))}, nil
 }
 
+// canOmitColumn reports whether a column of s can be left out by an EMIT or
+// delete hook that does not name it: it is generated, has a DEFAULT, allows
+// NULL, or is the TENANT KEY column.
+func canOmitColumn(s *catalog.ColumnSchema, c catalog.Column) bool {
+	return c.Generated != nil || c.Default != nil || c.Type.Nullable() || (s.HasTenant() && c.ID == s.TenantColumn)
+}
+
+// firstRequiredColumn returns the first column of s that cannot be left out by
+// an EMIT or delete hook without a column list, if any.
+func firstRequiredColumn(s *catalog.ColumnSchema) (catalog.Column, bool) {
+	for _, c := range s.Columns {
+		if !canOmitColumn(s, c) {
+			return c, true
+		}
+	}
+	return catalog.Column{}, false
+}
+
 // checkOmittable fails with INVALID_REQUEST when the events of the target
 // s have a column that an EMIT without (<column>, ...) cannot leave out: a
 // column that is not generated, is not the column of TENANT KEY, does not
 // allow NULL, and has no DEFAULT.
 func checkOmittable(s Stream) error {
-	for _, c := range s.Events.Columns {
-		if c.Generated != nil || c.Default != nil || c.Type.Nullable() || (s.Events.HasTenant() && c.ID == s.Events.TenantColumn) {
-			continue
-		}
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", dberr.IdentOf(c), objectKindWord(s.Kind), qualifiedIdent(s.Name)))
+	c, blocked := firstRequiredColumn(&s.Events.ColumnSchema)
+	if !blocked {
+		return nil
 	}
-	return nil
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", dberr.IdentOf(c), objectKindWord(s.Kind), qualifiedIdent(s.Name)))
 }
 
 // emitParts returns the expressions of the parts of the events of the EMIT

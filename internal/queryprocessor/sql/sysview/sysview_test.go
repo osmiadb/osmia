@@ -937,3 +937,84 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 func (*state) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
+
+func TestOnDeleteEmitsViewDynamicRenameAndVisibility(t *testing.T) {
+	s := newState()
+	const auditID catalog.ObjectID = 2
+	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
+	s.object(t, catalog.NoNamespace, "audit", &catalog.Namespace{ID: auditID})
+
+	st := catalog.NewStream(20)
+	stColID, _ := st.Schema.AddColumn("orig_col", types.Of(types.Int64))
+	s.object(t, auditID, "orig_stream", st)
+
+	q := &catalog.Queue{
+		ID: 21,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight:      opt.Some[uint64](16),
+			AckWait:          30_000_000,
+			MaxDeliver:       20,
+			MaxDefer:         100,
+			RetryDelayMin:    1_000_000,
+			RetryDelayMax:    300_000_000,
+			CompletedMaxAge:  opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros),
+			CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+		},
+	}
+	s.object(t, catalog.PublicID, "orig_queue", q)
+
+	tbl := catalog.NewTable(30)
+	idCol, _ := tbl.AddColumn("id", types.Of(types.Int64))
+	_ = tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{idCol})
+	_, _ = catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
+		Name:                "h_full",
+		Target:              catalog.StreamTarget{ID: st.ID},
+		TargetColumnIDs:     []catalog.ColumnID{stColID},
+		Values:              []catalog.Expression{{SQL: "id"}},
+		OrderingKey:         opt.Some(catalog.Expression{SQL: "CAST(id AS STRING)"}),
+		Headers:             opt.Some(catalog.Expression{SQL: "MAP['k' => 'v']"}),
+		Where:               opt.Some(catalog.Expression{SQL: "id > 0"}),
+		ReferencedColumnIDs: []catalog.ColumnID{idCol},
+		Stage:               catalog.StagePublic,
+	})
+	_, _ = catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
+		Name:   "h_staged",
+		Target: catalog.QueueTarget{ID: q.ID},
+		Stage:  catalog.StageWriteOnly,
+	})
+	_, _ = catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
+		Name:        "_orig_queue_emit",
+		SystemNamed: true,
+		Target:      catalog.QueueTarget{ID: q.ID},
+		Stage:       catalog.StagePublic,
+	})
+	s.object(t, catalog.PublicID, "items", tbl)
+
+	c := s.context(t, "")
+	wantBefore := []string{
+		"'public' | 'items' | 'h_full' | 1 | 'STREAM' | 'audit' | 'orig_stream' | ['orig_col'] | ['id'] | 'CAST(id AS STRING)' | 'MAP[''k'' => ''v'']' | 'id > 0'",
+		"'public' | 'items' | '_orig_queue_emit' | 2 | 'QUEUE' | 'public' | 'orig_queue' | [] | [] | NULL | NULL | NULL",
+	}
+	if got := read(t, systemviews.OnDeleteEmits, c); !slices.Equal(got, wantBefore) {
+		t.Fatalf("before rename =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantBefore, "\n"))
+	}
+
+	// Rename target Stream, target column, target Queue, and source Table without modifying hook IDs.
+	delete(s.keys, string(catalog.NameKey(auditID, "orig_stream")))
+	delete(s.keys, string(catalog.NameKey(catalog.PublicID, "orig_queue")))
+	delete(s.keys, string(catalog.NameKey(catalog.PublicID, "items")))
+	st2 := st.Clone()
+	st2.Schema.Columns[0].Name = "renamed_col"
+	s.object(t, auditID, "renamed_stream", st2)
+	s.object(t, catalog.PublicID, "renamed_queue", q)
+	s.object(t, catalog.PublicID, "renamed_items", tbl)
+
+	c = s.context(t, "")
+	wantAfter := []string{
+		"'public' | 'renamed_items' | 'h_full' | 1 | 'STREAM' | 'audit' | 'renamed_stream' | ['renamed_col'] | ['id'] | 'CAST(id AS STRING)' | 'MAP[''k'' => ''v'']' | 'id > 0'",
+		"'public' | 'renamed_items' | '_orig_queue_emit' | 2 | 'QUEUE' | 'public' | 'renamed_queue' | [] | [] | NULL | NULL | NULL",
+	}
+	if got := read(t, systemviews.OnDeleteEmits, c); !slices.Equal(got, wantAfter) {
+		t.Fatalf("after rename =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantAfter, "\n"))
+	}
+}

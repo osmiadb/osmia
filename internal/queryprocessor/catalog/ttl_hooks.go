@@ -3,12 +3,18 @@ package catalog
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 )
+
+// MaxOnDeleteEmits is the maximum number of ON DELETE EMIT INTO hooks
+// permitted on one table.
+const MaxOnDeleteEmits = 64
 
 // LinkedTableColumnRef records one link hop and optional target column ID
 // referenced by a row or column TTL expression. TargetColumn is absent for an
@@ -199,6 +205,144 @@ func compareIncomingDeleteHooks(a, b IncomingDeleteHook) int {
 	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Hook, b.Hook))
 }
 
+// AddOnDeleteEmit assigns the next non-zero DeleteHookID on t, advancing
+// t.MaxDeleteHookID monotonically so dropped hook IDs are never reused,
+// appends h to t.OnDeleteEmits, and returns the assigned ID. It fails when t
+// has already given the highest representable DeleteHookID.
+func AddOnDeleteEmit(t *Table, h OnDeleteEmit) (ids.DeleteHookID, error) {
+	if t.MaxDeleteHookID == math.MaxUint32 {
+		return 0, fmt.Errorf("add the delete hook %q to the table %d: the table has given every delete hook ID up to %d", h.Name, t.ID, t.MaxDeleteHookID)
+	}
+	t.MaxDeleteHookID++
+	h.ID = t.MaxDeleteHookID
+	t.OnDeleteEmits = append(t.OnDeleteEmits, h)
+	return h.ID, nil
+}
+
+// HasOnDeleteEmit reports whether t declares a delete hook with the given name.
+func HasOnDeleteEmit(t *Table, name string) bool {
+	return slices.ContainsFunc(t.OnDeleteEmits, func(h OnDeleteEmit) bool { return h.Name == name })
+}
+
+// GiveDeleteHookName returns the DB-assigned name for an unnamed ON DELETE EMIT
+// INTO hook on a table in tableSchema targeting targetName in targetSchema:
+// "_<target>_emit" within the same namespace, or
+// "_<target_schema>_<target>_emit" across namespaces, with the smallest free
+// numeric suffix starting at 1 when the base name is already taken.
+func GiveDeleteHookName(tableSchema, targetSchema, targetName string, taken func(string) bool) string {
+	base := "_" + targetName + "_emit"
+	if tableSchema != targetSchema {
+		base = "_" + targetSchema + "_" + targetName + "_emit"
+	}
+	if !taken(base) {
+		return base
+	}
+	for n := 1; ; n++ {
+		if next := base + strconv.Itoa(n); !taken(next) {
+			return next
+		}
+	}
+}
+
+// OnDeleteEmitTargetID returns the kind and object ID of target when target is
+// a StreamTarget or QueueTarget.
+func OnDeleteEmitTargetID(target EmitTarget) (ObjectKind, ObjectID, bool) {
+	switch tg := target.(type) {
+	case StreamTarget:
+		return KindStream, tg.ID, true
+	case QueueTarget:
+		return KindQueue, tg.ID, true
+	case nil:
+		return 0, 0, false
+	default:
+		return 0, 0, false
+	}
+}
+
+// IncomingDeleteHooksOf returns the IncomingDeleteHooks slice of a *Stream or
+// *Queue descriptor.
+func IncomingDeleteHooksOf(d Descriptor) ([]IncomingDeleteHook, bool) {
+	switch d := d.(type) {
+	case *Stream:
+		return d.IncomingDeleteHooks, true
+	case *Queue:
+		return d.IncomingDeleteHooks, true
+	default:
+		return nil, false
+	}
+}
+
+// AddIncomingDeleteHook returns a cloned *Stream or *Queue descriptor with h
+// inserted in (Table, Hook) order. It returns changed=false when an entry with
+// the same (Table, Hook) already exists.
+func AddIncomingDeleteHook(d Descriptor, h IncomingDeleteHook) (Descriptor, bool, error) {
+	insert := func(hooks []IncomingDeleteHook) ([]IncomingDeleteHook, bool) {
+		idx, found := slices.BinarySearchFunc(hooks, h, compareIncomingDeleteHooks)
+		if found {
+			return hooks, false
+		}
+		return slices.Insert(slices.Clone(hooks), idx, h), true
+	}
+	switch d := d.(type) {
+	case *Stream:
+		next, changed := insert(d.IncomingDeleteHooks)
+		if !changed {
+			return d, false, nil
+		}
+		cp := d.Clone()
+		cp.IncomingDeleteHooks = next
+		return cp, true, nil
+	case *Queue:
+		next, changed := insert(d.IncomingDeleteHooks)
+		if !changed {
+			return d, false, nil
+		}
+		cp := d.Clone()
+		cp.IncomingDeleteHooks = next
+		return cp, true, nil
+	default:
+		return nil, false, fmt.Errorf("object %d of kind %s cannot carry incoming delete hooks", d.Object().ID, d.Object().Kind)
+	}
+}
+
+// RemoveIncomingDeleteHook returns a cloned *Stream or *Queue descriptor with
+// (tableID, hookID) removed when present, or (d, false) otherwise.
+func RemoveIncomingDeleteHook(d Descriptor, tableID ObjectID, hookID ids.DeleteHookID) (Descriptor, bool) {
+	return removeIncomingDeleteHooksMatching(d, func(h IncomingDeleteHook) bool {
+		return h.Table == tableID && h.Hook == hookID
+	})
+}
+
+// RemoveIncomingDeleteHooksByTable returns a cloned *Stream or *Queue
+// descriptor with every incoming delete hook belonging to tableID removed when
+// present, or (d, false) otherwise.
+func RemoveIncomingDeleteHooksByTable(d Descriptor, tableID ObjectID) (Descriptor, bool) {
+	return removeIncomingDeleteHooksMatching(d, func(h IncomingDeleteHook) bool {
+		return h.Table == tableID
+	})
+}
+
+func removeIncomingDeleteHooksMatching(d Descriptor, pred func(IncomingDeleteHook) bool) (Descriptor, bool) {
+	switch d := d.(type) {
+	case *Stream:
+		if !slices.ContainsFunc(d.IncomingDeleteHooks, pred) {
+			return d, false
+		}
+		cp := d.Clone()
+		cp.IncomingDeleteHooks = slices.DeleteFunc(cp.IncomingDeleteHooks, pred)
+		return cp, true
+	case *Queue:
+		if !slices.ContainsFunc(d.IncomingDeleteHooks, pred) {
+			return d, false
+		}
+		cp := d.Clone()
+		cp.IncomingDeleteHooks = slices.DeleteFunc(cp.IncomingDeleteHooks, pred)
+		return cp, true
+	default:
+		return d, false
+	}
+}
+
 func (t *Table) validateTTLAndHooks() error {
 	if spec, ok := t.RowTTL.Get(); ok {
 		if err := t.validateTTLExpr("row TTL", spec.Expr, spec.ReferencedColumnIDs, spec.LinkedRefs); err != nil {
@@ -219,8 +363,8 @@ func (t *Table) validateTTLAndHooks() error {
 	for i, h := range t.OnDeleteEmits {
 		what := fmt.Sprintf("the delete hook %q of the table %d", h.Name, t.ID)
 		switch {
-		case h.ID == 0:
-			return fmt.Errorf("the table %d has a delete hook with ID 0", t.ID)
+		case h.ID == 0 || h.ID > t.MaxDeleteHookID:
+			return fmt.Errorf("the table %d has a delete hook with ID %d, which is not from 1 to the highest delete hook ID %d", t.ID, h.ID, t.MaxDeleteHookID)
 		case h.Name == "":
 			return fmt.Errorf("the delete hook %d of the table %d has no name", h.ID, t.ID)
 		case len(h.TargetColumnIDs) != len(h.Values):

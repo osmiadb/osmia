@@ -7,14 +7,17 @@
 // statement, which records the reads that decide its conflicts. A statement
 // reads the definitions that it changes with no source, so the reads have no
 // name in EXPLAIN. Every definition that a statement writes goes through
-// putDefinition, which checks the limits of the catalog.
+// putDefinition (or putNamed / putWithLazyName), which checks the limits of
+// the catalog.
 //
 // The definitions of the tables keep the links that point to them, also
 // from the events of the Streams and the Queues, and the definitions of the
 // nominal types keep the columns of tables, Streams, and Queues that use
 // them, so a statement that changes one object also writes the definitions
 // of the objects on the other side (links.go, stream.go). A Stream lists its
-// Consumers in the same way (consumer.go).
+// Consumers in the same way (consumer.go). Each Stream or Queue lists in
+// IncomingDeleteHooks the ON DELETE EMIT INTO delete hooks of tables that
+// emit into it (on_delete.go).
 //
 // An online DDL job changes a table in steps, each in its own transaction.
 // This package alone writes what a step changes: the table, its peers, and
@@ -161,6 +164,9 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 	if err := linkTargets(tx, catalog.KindTable, t.ID, t.Links, full); err != nil {
 		return err
 	}
+	if err := linkDeleteHookTargets(tx, t.ID, t.OnDeleteEmits); err != nil {
+		return err
+	}
 	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: t.ID, full: full, cols: t.Columns})
 }
 
@@ -179,12 +185,12 @@ func checkColumnTypes(t *catalog.Table) error {
 
 // putDefinition writes d, the definition of the object name, which a
 // statement creates or changes. Every statement writes a definition through
-// it, so each one checks the limits of the catalog on the definition and on
-// the catalog after it applies: the columns of a table and the size of the
-// definition, which catalog.CheckDefinition checks, and the size of the
-// catalog, which grows by the change of the size of the definition, as
-// catalog.CheckGrowth checks. putDefinition writes nothing when a limit
-// fails.
+// putDefinition, putNamed, or putWithLazyName, so each one checks the limits
+// of the catalog on the definition and on the catalog after it applies: the
+// columns of a table and the size of the definition, which
+// catalog.CheckDefinition checks, and the size of the catalog, which grows by
+// the change of the size of the definition, as catalog.CheckGrowth checks.
+// Nothing is written when a limit fails.
 //
 // A Schedule with an anchor at the commit goes through PutOnCommit: the
 // commit writes the definition with its commit time in that anchor. The time is a fixed-size field, so the definition has the
@@ -195,11 +201,25 @@ func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 
 // putNamed is putDefinition with the name as an identifier.
 func putNamed(tx Txn, d catalog.Descriptor, name dberr.Ident) error {
+	return putWithLazyName(tx, d, func() (dberr.Ident, error) { return name, nil })
+}
+
+// putWithLazyName writes d as putNamed does, calling resolveName only when
+// catalog.CheckDefinition fails so callers that do not already hold the name
+// avoid scanning catalog names on the common path.
+func putWithLazyName(tx Txn, d catalog.Descriptor, resolveName func() (dberr.Ident, error)) error {
 	descriptor, err := catalog.EncodeDescriptor(d)
 	if err != nil {
 		return err
 	}
-	if err := catalog.CheckDefinition(d, name, descriptor); err != nil {
+	if err := catalog.CheckDefinition(d, dberr.Ident{}, descriptor); err != nil {
+		name, rerr := resolveName()
+		if rerr != nil {
+			return rerr
+		}
+		if name != (dberr.Ident{}) {
+			return catalog.CheckDefinition(d, name, descriptor)
+		}
 		return err
 	}
 	before, err := tx.CatalogBytes()
@@ -240,7 +260,7 @@ func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.Object
 	if err != nil {
 		return nil, err
 	}
-	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, cascade, "DROP TABLE")
+	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, nil, cascade, "DROP TABLE")
 }
 
 // nameIdent returns a validated dberr.Ident for one catalog object name, or

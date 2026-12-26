@@ -538,6 +538,27 @@ func (w *walker) schemaElements(se SchemaElements) {
 	for _, ttl := range se.InTupleTTLs {
 		w.expr(ttl.Expr)
 	}
+	for _, h := range se.OnDeleteEmits {
+		w.onDeleteEmit(h)
+	}
+}
+
+func (w *walker) onDeleteEmit(d *OnDeleteEmitDef) {
+	if d == nil || w.stopped {
+		return
+	}
+	for _, v := range d.Values {
+		w.expr(v.Expr)
+	}
+	if v, ok := d.OrderingKey.Get(); ok {
+		w.expr(v.Expr)
+	}
+	if v, ok := d.Headers.Get(); ok {
+		w.expr(v.Expr)
+	}
+	if v, ok := d.Where.Get(); ok {
+		w.expr(v.Expr)
+	}
 }
 
 func (w *walker) columnDef(c *ColumnDef) {
@@ -563,6 +584,7 @@ func (w *walker) schemaAlteration(a *SchemaAlteration) {
 	w.expr(a.Default)
 	w.expr(a.TTL)
 	w.expr(a.TTLSet)
+	w.onDeleteEmit(a.OnDelete)
 }
 
 func (w *walker) eventDef(d EventDef) {

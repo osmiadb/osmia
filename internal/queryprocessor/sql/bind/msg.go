@@ -229,6 +229,10 @@ func alterActionMsg(a syntax.AlterAction) dberr.Msg {
 		return dberr.Sprintf("ADD LINK")
 	case syntax.AlterDropLink:
 		return dberr.Sprintf("DROP LINK")
+	case syntax.AlterAddOnDelete:
+		return dberr.Sprintf("ADD ON DELETE")
+	case syntax.AlterDropOnDelete:
+		return dberr.Sprintf("DROP ON DELETE")
 	}
 	panic(fmt.Sprintf("bind: unknown syntax.AlterAction %d", a)) // unreachable: exhaustive switch covers all syntax.AlterAction values
 }

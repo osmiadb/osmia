@@ -114,7 +114,8 @@ func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
 		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterDropIndex, syntax.AlterDropConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink,
+		syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
 		return false
 	}
 	return false

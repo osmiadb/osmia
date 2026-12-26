@@ -487,7 +487,8 @@ func alterHasTTL(a *syntax.SchemaAlteration) bool {
 		syntax.AlterDropField, syntax.AlterDropColumnTTL, syntax.AlterAddIndex,
 		syntax.AlterDropIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint,
 		syntax.AlterDropConstraint, syntax.AlterRebuildConstraint, syntax.AlterDropTTL,
-		syntax.AlterAddLink, syntax.AlterDropLink:
+		syntax.AlterAddLink, syntax.AlterDropLink,
+		syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
 		return false
 	}
 	return false

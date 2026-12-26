@@ -85,9 +85,9 @@ func compactable(t *testing.T, fsys vfs.FS) *Store {
 
 // TestACompactionHoldsNoLockDuringItsReadsAndWrites compacts a segment, and
 // checks in each read, write, and sync of the records of the compaction that
-// the lock of the Store is free, so the Appends and the reads go on, and in
-// each open, create, and rename that the lock is held, so the directory of
-// the stream does not move.
+// both mu and syncing are free, so Appends, reads, and Syncs go on, and in
+// each open, create, and rename that syncing is held while mu is free, so the
+// directory of the stream cannot move and Appends, Len, and Root do not wait.
 func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 	var s *Store
 	checking := false
@@ -97,19 +97,22 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 			return
 		}
 		seen[op] = true
-		free := s.mu.TryLock()
-		if free {
-			s.mu.Unlock()
-		}
-		switch op {
-		case "read", "write", "sync":
-			if !free {
-				t.Errorf("the compaction holds the lock of the Store in a %s of %s", op, path)
+		muFree := s.locks.mu.TryLock()
+		if muFree {
+			syncingHeld := s.locks.syncing
+			s.locks.mu.Unlock()
+			switch op {
+			case "read", "write", "sync":
+				if syncingHeld {
+					t.Errorf("the compaction holds syncing in a %s of %s", op, path)
+				}
+			default:
+				if !syncingHeld {
+					t.Errorf("the compaction does not hold syncing in a %s of %s", op, path)
+				}
 			}
-		default:
-			if free {
-				t.Errorf("the compaction does not hold the lock of the Store in a %s of %s", op, path)
-			}
+		} else {
+			t.Errorf("the compaction holds mu in a %s of %s", op, path)
 		}
 	})
 	s = compactable(t, fsys)
@@ -123,7 +126,7 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 			t.Errorf("the compaction made no %s", op)
 		}
 	}
-	if s.streams[1].segments[0].file.gen != 1 {
+	if s.meta.streams[1].segments[0].file.gen != 1 {
 		t.Error("Reclaim did not compact the segment")
 	}
 	if err := s.Close(); err != nil {
@@ -148,7 +151,7 @@ func TestAReadOfAFileThatReclaimRemovesReadsItsBytes(t *testing.T) {
 				t.Errorf("Reclaim: %v", err)
 			}
 		}
-		if _, err := s.fs.Stat(path); err == nil {
+		if _, err := s.disk.fs.Stat(path); err == nil {
 			t.Errorf("Reclaim did not remove %s", path)
 		}
 	})
@@ -180,10 +183,17 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 		if !reclaiming || done || !strings.Contains(path, "00000000000000000001") {
 			return
 		}
-		if !s.mu.TryLock() {
+		if op != "read" && op != "write" && op != "sync" {
 			return
 		}
-		s.mu.Unlock()
+		if !s.locks.mu.TryLock() {
+			return
+		}
+		syncingHeld := s.locks.syncing
+		s.locks.mu.Unlock()
+		if syncingHeld {
+			return
+		}
 		done = true
 		if err := s.Delete(1, 5, true, false, nil); err != nil {
 			t.Fatalf("Delete: %v", err)
@@ -296,8 +306,8 @@ func TestHoldDoesNotBlockOnCompactionAndKeepsPinnedSegments(t *testing.T) {
 				if mode == "erase_due" {
 					now = EraseRewriteAge
 				}
-				origSegPath := s.streams[1].segments[0].file.path
-				origSize := s.streams[1].segments[0].file.size
+				origSegPath := s.meta.streams[1].segments[0].file.path
+				origSize := s.meta.streams[1].segments[0].file.size
 				origBytes := make([]byte, origSize)
 				origF, err := mem.Open(origSegPath)
 				if err != nil {
@@ -355,8 +365,8 @@ func TestHoldDoesNotBlockOnCompactionAndKeepsPinnedSegments(t *testing.T) {
 				}
 				// Compaction finished and moved gen 0 to seg.prev; gen 0 must stay
 				// on disk and readable through h until Release.
-				if s.streams[1].segments[0].file.gen != 1 {
-					t.Fatalf("segment gen = %d, want 1", s.streams[1].segments[0].file.gen)
+				if s.meta.streams[1].segments[0].file.gen != 1 {
+					t.Fatalf("segment gen = %d, want 1", s.meta.streams[1].segments[0].file.gen)
 				}
 				if _, err := mem.Stat(origSegPath); err != nil {
 					t.Fatalf("held segment %s disappeared while held: %v", origSegPath, err)

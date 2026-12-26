@@ -57,7 +57,7 @@ func TestAckHolesNeverTrigger12hOr20hErasure(t *testing.T) {
 	if res.DidWork || res.NextAfter.IsSome() || len(stamps) != 0 {
 		t.Fatalf("ACK holes triggered erasure: res=%+v stamps=%+v", res, stamps)
 	}
-	if s.streams[1].segments[1].sealed {
+	if s.meta.streams[1].segments[1].sealed {
 		t.Fatal("ACK hole sealed tail segment")
 	}
 	if got := testport.SceneCount(sceneSegmentErased) - before; got != 0 {
@@ -107,21 +107,21 @@ func TestTail12hRotationMixed20hRewriteAndDefect(t *testing.T) {
 		if res, err := s.Maintain(2, 3); err != nil || res.DidWork {
 			t.Fatalf("before 12h Maintain = (%+v, %v), want no work", res, err)
 		}
-		if s.streams[1].segments[0].sealed {
+		if s.meta.streams[1].segments[0].sealed {
 			t.Fatal("tail sealed before 12h")
 		}
 		now.Store(int64(TailRotateAge))
 		if res, err := s.Maintain(2, 3); err != nil || !res.DidWork {
 			t.Fatalf("at 12h Maintain = (%+v, %v), want work", res, err)
 		}
-		if !s.streams[1].segments[0].sealed {
+		if !s.meta.streams[1].segments[0].sealed {
 			t.Fatal("tail did not seal at 12h")
 		}
 		if err := s.Append(1, 5, [][]byte{keep}); err != nil {
 			t.Fatal(err)
 		}
-		if len(s.streams[1].segments) != 2 {
-			t.Fatalf("segments after append past sealed tail = %d, want 2", len(s.streams[1].segments))
+		if len(s.meta.streams[1].segments) != 2 {
+			t.Fatalf("segments after append past sealed tail = %d, want 2", len(s.meta.streams[1].segments))
 		}
 		now.Store(int64(EraseRewriteAge - time.Second))
 		if res, err := s.Maintain(2, 3); err != nil || res.DidWork {
@@ -135,7 +135,7 @@ func TestTail12hRotationMixed20hRewriteAndDefect(t *testing.T) {
 		if got := testport.SceneCount(sceneSegmentErased) - erasedBefore; got != 1 {
 			t.Fatalf("stream_segment_erased = %d, want 1", got)
 		}
-		seg0 := s.streams[1].segments[0]
+		seg0 := s.meta.streams[1].segments[0]
 		if seg0.file.gen != 1 || seg0.prev != nil {
 			t.Fatalf("after 20h Maintain seg0 gen=%d prev=%v, want gen=1 prev=nil", seg0.file.gen, seg0.prev)
 		}
@@ -182,15 +182,15 @@ func TestAllDeletedTailUnlinksAt12hAndDefectBlocks(t *testing.T) {
 	if res, err := s.Maintain(2, 3); err != nil || res.DidWork {
 		t.Fatalf("with defect on, Maintain = (%+v, %v), want no work", res, err)
 	}
-	if len(s.streams[1].segments) != 1 {
+	if len(s.meta.streams[1].segments) != 1 {
 		t.Fatal("with defect on, tail segment was removed")
 	}
 	testport.SetDefect(testport.StreamKeepsPurgedTail, false)
 	if res, err := s.Maintain(2, 3); err != nil || !res.DidWork {
 		t.Fatalf("with defect off, Maintain = (%+v, %v), want work", res, err)
 	}
-	if len(s.streams[1].segments) != 0 {
-		t.Fatalf("remaining segments = %d, want 0", len(s.streams[1].segments))
+	if len(s.meta.streams[1].segments) != 0 {
+		t.Fatalf("remaining segments = %d, want 0", len(s.meta.streams[1].segments))
 	}
 }
 

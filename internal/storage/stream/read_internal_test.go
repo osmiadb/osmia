@@ -32,11 +32,11 @@ func TestReadPositionHoldsNoLockDuringTheRead(t *testing.T) {
 	reads := 0
 	fsys := hookFS(vfs.NewMem(), func() {
 		reads++
-		if !s.mu.TryLock() {
+		if !s.locks.mu.TryLock() {
 			t.Error("ReadPosition holds the lock of the Store while it reads the disk")
 			return
 		}
-		s.mu.Unlock()
+		s.locks.mu.Unlock()
 	})
 	var err error
 	if s, err = Open(fsys, "streams", nil, Options{SegmentSize: 40}); err != nil {

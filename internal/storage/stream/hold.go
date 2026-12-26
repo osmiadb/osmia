@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
@@ -107,37 +108,50 @@ func (t *holdTable) hasStream(st *stream) bool {
 // the LSN of the owner now. The caller releases the hold.
 func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 	defer func() { s.reportIfBroken(err) }()
-	// Hold does not acquire s.reclaiming and never waits for compaction
-	// segment rewrites or .seg.tmp fsyncs. It acquires only s.mu, which
+	// Hold does not acquire reclaiming and never waits for compaction
+	// segment rewrites or .seg.tmp fsyncs. It acquires only mu, which
 	// Append and brief compaction install/remove manifest updates share.
-	// Each held *segFile is pinned in s.holds, so a concurrent compaction
+	// Each held *segFile is pinned in meta.holds, so a concurrent compaction
 	// that finishes keeps the previous file in seg.prev until Release.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return nil, nil, err
-	}
-	keep := lsn
-	var files []HeldFile
-	var pinned []*segFile
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		for _, seg := range s.streams[id].segments {
-			if seg.compactable() {
-				keep = min(keep, seg.compactLSN)
-			}
-			if seg.live == 0 {
-				continue
-			}
-			rel, err := filepath.Rel(s.dir, seg.file.path)
-			if err != nil {
-				return nil, nil, fmt.Errorf("hold the files of the stream store in %s: %w", s.dir, err)
-			}
-			files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
-			pinned = append(pinned, seg.file)
+	var (
+		h        *Hold
+		files    []HeldFile
+		checkErr error
+		toFail   opt.Val[breakage]
+	)
+	s.locks.withMu(func() {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
+			return
 		}
+		keep := lsn
+		var pinned []*segFile
+		for _, id := range slices.Sorted(maps.Keys(s.meta.streams)) {
+			for _, seg := range s.meta.streams[id].segments {
+				if seg.compactable() {
+					keep = min(keep, seg.compactLSN)
+				}
+				if seg.live == 0 {
+					continue
+				}
+				rel, rerr := filepath.Rel(s.disk.dir, seg.file.path)
+				if rerr != nil {
+					checkErr = fmt.Errorf("hold the files of the stream store in %s: %w", s.disk.dir, rerr)
+					return
+				}
+				files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
+				pinned = append(pinned, seg.file)
+			}
+		}
+		h = &Hold{s: s, files: pinned}
+		s.meta.holds.add(h, keep, pinned)
+	})
+	if checkErr != nil {
+		return nil, nil, checkErr
 	}
-	h := &Hold{s: s, files: pinned}
-	s.holds.add(h, keep, pinned)
+	if b, ok := toFail.Get(); ok {
+		return nil, nil, s.drain(b)
+	}
 	return h, files, nil
 }
 
@@ -145,9 +159,9 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 // only the hold kept. A second Release, and a Release after Close, does
 // nothing.
 func (h *Hold) Release() {
-	h.s.mu.Lock()
-	defer h.s.mu.Unlock()
-	h.s.holds.release(h)
+	h.s.locks.withMu(func() {
+		h.s.meta.holds.release(h)
+	})
 }
 
 // ReadAt reads the bytes of the held file f at off, as io.ReaderAt does. It
@@ -157,7 +171,10 @@ func (h *Hold) Release() {
 func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
 	s := h.s
 	defer func() { s.reportIfBroken(err) }()
-	file, err := h.open(f)
+	file, failErr, err := h.open(f)
+	if b, ok := failErr.Get(); ok {
+		return 0, s.drain(b)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -166,25 +183,27 @@ func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
 		if errors.Is(err, io.EOF) {
 			err = nil
 		}
-		s.mu.Lock()
-		err = s.failCloseLocked(err, cerr)
-		s.mu.Unlock()
+		err = s.failClose(err, cerr)
 	}
 	return n, err
 }
 
-// open opens the held file f under the lock, so that a move of its
-// directory does not run between the choice of its path and the open.
-func (h *Hold) open(f HeldFile) (filepool.Handle[vfs.File], error) {
+// open opens the held file f under mu, so that a move of its directory does
+// not run between the choice of its path and the open. Any error that must
+// break the Store is latched and returned as failErr, which ReadAt gives to
+// drain outside mu.
+func (h *Hold) open(f HeldFile) (file filepool.Handle[vfs.File], failErr opt.Val[breakage], err error) {
 	s := h.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return filepool.Handle[vfs.File]{}, err
-	}
-	file, err := s.files.Open(f.file.path)
-	if err != nil {
-		return filepool.Handle[vfs.File]{}, s.failLocked(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(err)))
-	}
-	return file, nil
+	s.locks.withMu(func() {
+		failErr, err = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if err != nil || failErr.IsSome() {
+			return
+		}
+		var oerr error
+		file, oerr = s.disk.files.Open(f.file.path)
+		if oerr != nil {
+			failErr = opt.Some(s.meta.latch(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(oerr))))
+		}
+	})
+	return file, failErr, err
 }

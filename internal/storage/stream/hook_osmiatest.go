@@ -69,3 +69,41 @@ func stampBeforeDrain(stamps []SegStamp) {
 		(*fn)(stamps)
 	}
 }
+
+var appendGapHook atomic.Pointer[func()]
+
+// SetAppendGapHook installs a test-only hook that Append runs between its
+// check of the metadata and the write, while it holds neither mu nor an IO
+// permit. A nil fn removes it. Only the test-only build has it.
+func SetAppendGapHook(fn func()) {
+	if fn == nil {
+		appendGapHook.Store(nil)
+		return
+	}
+	appendGapHook.Store(&fn)
+}
+
+func appendGapStarts() {
+	if fn := appendGapHook.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
+var drainHook atomic.Pointer[func()]
+
+// SetDrainHook installs a test-only hook that runs after a failure is latched
+// and before the gate drains for it, while the goroutine holds neither mu nor
+// an IO permit. A nil fn removes it. Only the test-only build has it.
+func SetDrainHook(fn func()) {
+	if fn == nil {
+		drainHook.Store(nil)
+		return
+	}
+	drainHook.Store(&fn)
+}
+
+func drainStarts() {
+	if fn := drainHook.Load(); fn != nil {
+		(*fn)()
+	}
+}

@@ -116,7 +116,7 @@ type LiveTimeline struct {
 	// FreeSpace returns available disk bytes for room checks before rewriting a
 	// segment, or None when unavailable or in memory.
 	FreeSpace func() (opt.Val[uint64], error)
-	// OnReclaim runs after Reclaim or Maintain releases s.reclaiming when at
+	// OnReclaim runs after Reclaim or Maintain releases the reclaiming lock when at
 	// least one file was removed or rewritten.
 	OnReclaim func()
 }
@@ -149,13 +149,13 @@ type MaintenanceResult struct {
 // MaxSegmentBytes returns the largest workspace size that a segment rewrite
 // may write: the maximum of the configured segment size and the size of every
 // live, previous-generation, or pending-removal segment file.
-func (s *Store) MaxSegmentBytes() int64 { return s.maxSegmentBytes.Load() }
+func (s *Store) MaxSegmentBytes() int64 { return s.meta.maxSegmentBytes.Load() }
 
-// refreshMaxSegmentBytesLocked recomputes maxSegmentBytes from segmentSize and
-// all segment files currently tracked by s. The caller holds s.mu.
-func (s *Store) refreshMaxSegmentBytesLocked() {
-	most := s.segmentSize
-	for _, st := range s.all() {
+// refreshMaxSegmentBytes recomputes maxSegmentBytes from segmentSize and all
+// segment files currently tracked by m. The caller holds mu.
+func (m *storeMeta) refreshMaxSegmentBytes(segmentSize int64) {
+	most := segmentSize
+	for _, st := range m.all() {
 		for _, seg := range st.segments {
 			most = max(most, seg.file.size)
 			if seg.prev != nil {
@@ -163,7 +163,7 @@ func (s *Store) refreshMaxSegmentBytesLocked() {
 			}
 		}
 	}
-	s.maxSegmentBytes.Store(most)
+	m.maxSegmentBytes.Store(most)
 }
 
 func timelineOf(mode TimelineMode) (*LiveTimeline, error) {
@@ -199,15 +199,15 @@ func (s *Store) drainStamps(stamps []SegStamp) {
 	s.stamps.drain()
 }
 
-func (s *Store) initErasureLocked() []SegStamp {
-	if s.live == nil {
+func (m *storeMeta) initErasure(live *LiveTimeline) []SegStamp {
+	if live == nil {
 		return nil
 	}
-	now := s.live.Now()
+	now := live.Now()
 	var stamps []SegStamp
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		st := s.streams[id]
-		initStream := s.live.InitialDeleted[id]
+	for _, id := range slices.Sorted(maps.Keys(m.streams)) {
+		st := m.streams[id]
+		initStream := live.InitialDeleted[id]
 		for _, seg := range st.segments {
 			if seg.live < seg.file.records {
 				if stamp, ok := initStream[seg.first]; ok {
@@ -216,7 +216,7 @@ func (s *Store) initErasureLocked() []SegStamp {
 					seg.deletedAt = opt.Some(now)
 					stamps = append(stamps, SegStamp{Stream: id, First: seg.first, DeletedAt: opt.Some(now)})
 				}
-				s.mayReclaim(0)
+				m.mayReclaim(0)
 			} else if initStream != nil {
 				if _, ok := initStream[seg.first]; ok {
 					stamps = append(stamps, SegStamp{Stream: id, First: seg.first})
@@ -224,9 +224,9 @@ func (s *Store) initErasureLocked() []SegStamp {
 			}
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(s.live.InitialDeleted)) {
-		initStream := s.live.InitialDeleted[id]
-		st := s.streams[id]
+	for _, id := range slices.Sorted(maps.Keys(live.InitialDeleted)) {
+		initStream := live.InitialDeleted[id]
+		st := m.streams[id]
 		for _, first := range slices.Sorted(maps.Keys(initStream)) {
 			if st == nil || !hasSegFirst(st, first) {
 				stamps = append(stamps, SegStamp{Stream: id, First: first})
@@ -245,13 +245,14 @@ func hasSegFirst(st *stream, first ids.StreamPos) bool {
 	return false
 }
 
-func (s *Store) sealDueTailsLocked(now time.Duration) (bool, error) {
-	if s.live == nil || (testport.Enabled && testport.Defect(defectStreamKeepsPurgedTail)) {
+func (m *storeMeta) sealDueTails(live *LiveTimeline, now time.Duration) (bool, []detachedWriter) {
+	if live == nil || (testport.Enabled && testport.Defect(defectStreamKeepsPurgedTail)) {
 		return false, nil
 	}
 	sealed := false
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		st := s.streams[id]
+	var toClose []detachedWriter
+	for _, id := range slices.Sorted(maps.Keys(m.streams)) {
+		st := m.streams[id]
 		last := st.lastSegment()
 		if last == nil || !last.tailRotateDue(now) {
 			continue
@@ -259,21 +260,19 @@ func (s *Store) sealDueTailsLocked(now time.Duration) (bool, error) {
 		last.sealed = true
 		sealed = true
 		if last.w != nil && !last.dirty {
-			if err := last.w.Close(); err != nil {
-				return false, s.failLocked(fmt.Errorf("close sealed tail segment %s of stream %d: %w", last.file.path, id, diskerr.WriteFailed(err)))
-			}
+			toClose = append(toClose, detachedWriter{streamID: id, path: last.file.path, w: last.w})
 			last.w = nil
 		}
 		switch {
 		case last.live == 0:
-			s.mayReclaim(last.retired)
+			m.mayReclaim(last.retired)
 		case last.compactable():
-			s.mayReclaim(last.compactLSN)
+			m.mayReclaim(last.compactLSN)
 		default:
-			s.mayReclaim(last.eraseLSN)
+			m.mayReclaim(last.eraseLSN)
 		}
 	}
-	return sealed, nil
+	return sealed, toClose
 }
 
 // Maintain seals any tail segments past TailRotateAge, removes ready retired
@@ -288,8 +287,8 @@ func (s *Store) Maintain(durableLSN, minOpenViewLSN logentry.LSN) (res Maintenan
 			s.live.OnReclaim()
 		}
 	}()
-	s.reclaiming.Lock()
-	defer s.reclaiming.Unlock()
+	s.locks.lockReclaiming()
+	defer s.locks.unlockReclaiming()
 	res, reclaimed, err = s.reclaim(durableLSN, minOpenViewLSN)
 	return res, err
 }
@@ -328,11 +327,22 @@ func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceRes
 		}
 	}
 	if s.live != nil {
-		s.mu.Lock()
-		if err := s.check(); err == nil {
-			res.NextAfter, res.NeedsCheckpoint = s.eraseScheduleLocked(durableLSN, s.live.Now())
+		var (
+			checkErr error
+			toFail   opt.Val[breakage]
+		)
+		s.locks.withMu(func() {
+			toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+			if checkErr == nil && !toFail.IsSome() {
+				res.NextAfter, res.NeedsCheckpoint = s.meta.eraseSchedule(durableLSN, s.live.Now())
+			}
+		})
+		if checkErr != nil {
+			return MaintenanceResult{}, false, checkErr
 		}
-		s.mu.Unlock()
+		if b, ok := toFail.Get(); ok {
+			return MaintenanceResult{}, false, s.drain(b)
+		}
 	}
 	if res.RoomBlocked {
 		res.NextAfter = opt.Some(storagefixed.RoomRetryInterval)
@@ -343,20 +353,20 @@ func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceRes
 // DeletedStamps returns all segments currently carrying an erasure uptime
 // stamp, sorted by (Stream, First).
 func (s *Store) DeletedStamps() []SegStamp {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var out []SegStamp
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		for _, seg := range s.streams[id].segments {
-			if seg.deletedAt.IsSome() {
-				out = append(out, SegStamp{Stream: id, First: seg.first, DeletedAt: seg.deletedAt})
+	s.locks.withMu(func() {
+		for _, id := range slices.Sorted(maps.Keys(s.meta.streams)) {
+			for _, seg := range s.meta.streams[id].segments {
+				if seg.deletedAt.IsSome() {
+					out = append(out, SegStamp{Stream: id, First: seg.first, DeletedAt: seg.deletedAt})
+				}
 			}
 		}
-	}
+	})
 	return out
 }
 
-func (s *Store) eraseScheduleLocked(durableLSN logentry.LSN, now time.Duration) (opt.Val[time.Duration], bool) {
+func (m *storeMeta) eraseSchedule(durableLSN logentry.LSN, now time.Duration) (opt.Val[time.Duration], bool) {
 	var best opt.Val[time.Duration]
 	needsCP := false
 	setMin := func(d time.Duration) {
@@ -368,8 +378,8 @@ func (s *Store) eraseScheduleLocked(durableLSN logentry.LSN, now time.Duration) 
 		}
 	}
 	keepTail := testport.Enabled && testport.Defect(defectStreamKeepsPurgedTail)
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		st := s.streams[id]
+	for _, id := range slices.Sorted(maps.Keys(m.streams)) {
+		st := m.streams[id]
 		for i, seg := range st.segments {
 			del, hasDel := seg.deletedAt.Get()
 			if !hasDel || seg.live >= seg.file.records {
@@ -425,22 +435,22 @@ func (s *Store) checkRewriteRoom(job compaction) error {
 		return diskerr.Corrupted(fmt.Errorf("read the free space for rewriting segment %s of stream %d: %w", job.file.path, job.st.id, err))
 	}
 	if free, ok := avail.Get(); ok && job.file.size > 0 && free < uint64(job.file.size) {
-		s.mu.Lock()
-		s.mayReclaim(job.readyLSN)
-		s.mu.Unlock()
+		s.locks.withMu(func() {
+			s.meta.mayReclaim(job.readyLSN)
+		})
 		return errNoRoom
 	}
 	return nil
 }
 
-func (s *Store) clearSegmentStampsLocked(st *stream, seg *segment, dst *[]SegStamp) {
+func (m *storeMeta) clearSegmentStamps(st *stream, seg *segment, dst *[]SegStamp) {
 	if seg.deletedAt.IsSome() {
 		*dst = append(*dst, SegStamp{Stream: st.id, First: seg.first})
 	}
 }
 
-func (s *Store) clearStreamStampsLocked(st *stream, dst *[]SegStamp) {
+func (m *storeMeta) clearStreamStamps(st *stream, dst *[]SegStamp) {
 	for _, seg := range st.segments {
-		s.clearSegmentStampsLocked(st, seg, dst)
+		m.clearSegmentStamps(st, seg, dst)
 	}
 }

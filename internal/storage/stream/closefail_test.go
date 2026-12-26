@@ -315,3 +315,58 @@ func TestCloseReportsAFailedCloseForAnotherStoreWhileItSyncs(t *testing.T) {
 	}
 	wantBrokenByClose(t, "Close", err, broken)
 }
+
+// TestCloseReportsAFailedCloseForAnotherStoreAfterSyncCheck puts two Stores on
+// a pool of one open file. During Close of the first Store, after syncStore
+// finishes its final checkState and closes a detached non-last segment writer,
+// a read of the second Store closes the cached read handle of the first and
+// that close fails. Close still catches closeFailed and breaks the Store.
+func TestCloseReportsAFailedCloseForAnotherStoreAfterSyncCheck(t *testing.T) {
+	pool := filepool.New(1)
+	failing := newCloseFailFS()
+	var onWriterClose func(name string)
+	failing.OnCreate = func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Create(name)
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+			if onWriterClose != nil {
+				onWriterClose(name)
+			}
+			return base.Close()
+		}}, nil
+	}
+	var broken []error
+	optsA := small
+	optsA.Files = pool
+	optsA.OnBroken = func(err error) { broken = append(broken, err) }
+	a := open(t, failing, optsA, nil)
+	optsB := small
+	optsB.Files = pool
+	b := open(t, vfs.NewMem(), optsB, nil)
+	// Three events roll over small into two segments so seg 0 is non-last and
+	// detached for closing at the end of syncStore inside Close.
+	mustAppend(t, a, 1, 0, "a0", "a1", "a2")
+	mustAppend(t, b, 1, 0, "b0")
+	if _, err := a.ReadPosition(1, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	triggered := false
+	onWriterClose = func(name string) {
+		if triggered {
+			return
+		}
+		triggered = true
+		failing.fail = true
+		if got, err := b.ReadPosition(1, now, 0); err != nil || string(got) != "b0" {
+			t.Errorf("ReadPosition of the second Store = %q, %v, want b0", got, err)
+		}
+		failing.fail = false
+	}
+	err := a.Close()
+	if !triggered {
+		t.Fatal("Close did not close a detached writer during syncStore")
+	}
+	wantBrokenByClose(t, "Close", err, broken)
+}

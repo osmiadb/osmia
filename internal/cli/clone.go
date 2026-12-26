@@ -7,10 +7,12 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
@@ -172,6 +174,9 @@ func runClone(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		Target:  target,
 	})
 	if err != nil {
+		if isRemote {
+			err = formatJoinedRPCError(err)
+		}
 		return fail(sys, cloneName, err)
 	}
 	if _, err := fmt.Fprintf(sys.Stdout, "cloned database %s at %s (%d shards)\n",
@@ -245,4 +250,47 @@ func writeCloneHelp(w io.Writer) error {
 	writeCommonOptions(&b, clidefs.CommandClone)
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+type multiUnwrapper interface {
+	error
+	Unwrap() []error
+}
+
+// formatJoinedRPCError formats each RPC error branch inside err with rpcError
+// while keeping all other joined errors (such as failed staging cleanup) in
+// order after the formatted RPC errors. Errors without a *connect.Error are
+// returned unchanged.
+func formatJoinedRPCError(err error) error {
+	if _, ok := errors.AsType[*connect.Error](err); !ok {
+		return err
+	}
+	var rpcParts, otherParts []error
+	var visit func(error)
+	visit = func(e error) {
+		if e == nil {
+			return
+		}
+		if _, ok := errors.AsType[*connect.Error](e); !ok {
+			otherParts = append(otherParts, e)
+			return
+		}
+		if u, ok := errors.AsType[multiUnwrapper](e); ok {
+			children := u.Unwrap()
+			// Only split when a child carries a *connect.Error, so a
+			// *connect.Error whose Cause joins plain errors stays intact.
+			if slices.ContainsFunc(children, func(c error) bool {
+				_, has := errors.AsType[*connect.Error](c)
+				return has
+			}) {
+				for _, child := range children {
+					visit(child)
+				}
+				return
+			}
+		}
+		rpcParts = append(rpcParts, rpcError("", e))
+	}
+	visit(err)
+	return errors.Join(append(rpcParts, otherParts...)...)
 }

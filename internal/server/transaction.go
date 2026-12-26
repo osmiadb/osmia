@@ -93,17 +93,20 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return cause
 	}
 	var matchedTenants []boundary.TenantFilter
-	var end queryprocessor.End
+	end := queryprocessor.Rollback
 	var wm string
 	b.SetWatermark = func(w string) { wm = w }
-	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
+	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
 		if err := s.sendTx(ctx, ts, stream, begun); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		end, err = s.runSteps(ctx, ts, stream, tx)
-		if err == nil && end == queryprocessor.Commit && !b.ReadOnly && s.boundary != nil && s.boundary.HasActive() {
+		stepEnd, err := s.runSteps(ctx, ts, stream, tx)
+		if err != nil {
+			return queryprocessor.Rollback, err
+		}
+		if stepEnd == queryprocessor.Commit && !b.ReadOnly && s.boundary != nil && s.boundary.HasActive() {
 			matchedTenants, err = s.resolveMatchedRuleTenants(ctx, l, b.Tenant)
 			if err != nil {
 				return queryprocessor.Rollback, err
@@ -112,7 +115,8 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 				return queryprocessor.Rollback, ierr
 			}
 		}
-		return end, err
+		end = stepEnd
+		return end, nil
 	})
 	if err != nil {
 		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {

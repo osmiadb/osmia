@@ -1,20 +1,29 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
@@ -22,11 +31,16 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 type handlerRoundTripper struct {
@@ -261,37 +275,47 @@ func TestResolveMatchedRuleTenants(t *testing.T) {
 		}
 	})
 
-	t.Run("dberr lookup error counts as non-matching", func(t *testing.T) {
-		tbl := boundary.New()
-		for _, f := range []boundary.TenantFilter{missingFilter, matchFilter} {
-			if _, err := tbl.Add(boundary.RuleSpec{
-				Tenant: opt.Some(f),
-				Count:  boundary.UnlimitedCount{},
-				Effect: boundary.TxConflictEffect{Target: boundary.TxAny},
-			}); err != nil {
-				t.Fatalf("tbl.Add: %v", err)
-			}
-		}
-		svc := &databaseService{boundary: tbl}
-		got, err := svc.resolveMatchedRuleTenants(t.Context(), stubTenantResolver(func(_ context.Context, typ, _ string, _ dberr.Msg) (tenant.Key, error) {
-			if typ == "public.missing" {
-				return tenant.Key{}, dberr.New(reasons.ObjectNotFound, "tenant type does not exist")
-			}
-			return wantKey, nil
-		}), wantKey)
-		if err != nil {
-			t.Fatalf("resolveMatchedRuleTenants error = %v, want nil", err)
-		}
-		if len(got) != 1 || got[0] != matchFilter {
-			t.Fatalf("resolveMatchedRuleTenants = %+v, want [%+v]", got, matchFilter)
+	t.Run("lookup miss reasons count as non-matching", func(t *testing.T) {
+		for _, miss := range []reasons.Error{
+			reasons.ObjectNotFound,
+			reasons.InvalidRequest,
+			reasons.InvalidValue,
+		} {
+			t.Run(miss.Reason(), func(t *testing.T) {
+				tbl := boundary.New()
+				for _, f := range []boundary.TenantFilter{missingFilter, matchFilter} {
+					if _, err := tbl.Add(boundary.RuleSpec{
+						Tenant: opt.Some(f),
+						Count:  boundary.UnlimitedCount{},
+						Effect: boundary.TxConflictEffect{Target: boundary.TxAny},
+					}); err != nil {
+						t.Fatalf("tbl.Add: %v", err)
+					}
+				}
+				svc := &databaseService{boundary: tbl}
+				got, err := svc.resolveMatchedRuleTenants(t.Context(), stubTenantResolver(func(_ context.Context, typ, _ string, _ dberr.Msg) (tenant.Key, error) {
+					if typ == "public.missing" {
+						return tenant.Key{}, dberr.New(miss, "tenant lookup miss")
+					}
+					return wantKey, nil
+				}), wantKey)
+				if err != nil {
+					t.Fatalf("resolveMatchedRuleTenants error = %v, want nil", err)
+				}
+				if len(got) != 1 || got[0] != matchFilter {
+					t.Fatalf("resolveMatchedRuleTenants = %+v, want [%+v]", got, matchFilter)
+				}
+			})
 		}
 	})
 
 	errIO := errors.New("synthetic catalog read failure")
+	errLeader := dberr.New(reasons.LeaderUnavailable, "meta shard unavailable")
 	for _, tc := range []struct {
 		name string
 		ret  error
 	}{
+		{name: "leader unavailable", ret: errLeader},
 		{name: "context canceled", ret: context.Canceled},
 		{name: "synthetic io error", ret: errIO},
 	} {
@@ -313,4 +337,340 @@ func TestResolveMatchedRuleTenants(t *testing.T) {
 			}
 		})
 	}
+}
+
+type boundaryTestView struct {
+	emptyTenantView
+}
+
+func (boundaryTestView) LSN() queryprocessor.LSN { return 0 }
+
+type boundaryTestStorage struct {
+	emptyTenantStorage
+}
+
+func (boundaryTestStorage) View() (queryprocessor.View, error) { return boundaryTestView{}, nil }
+
+type hookJournal struct {
+	mu   sync.Mutex
+	hook func(context.Context) (queryprocessor.LSN, error)
+}
+
+func (j *hookJournal) arm(fn func(context.Context) (queryprocessor.LSN, error)) {
+	j.mu.Lock()
+	j.hook = fn
+	j.mu.Unlock()
+}
+
+func (j *hookJournal) ReadLSN(ctx context.Context) (queryprocessor.LSN, error) {
+	j.mu.Lock()
+	fn := j.hook
+	j.hook = nil
+	j.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return 0, nil
+}
+
+type stubDeliveryShards struct {
+	delivery.ShardAccess
+	catchUpErr error
+}
+
+func (stubDeliveryShards) AuthEnabled() bool { return false }
+func (stubDeliveryShards) Ready() bool       { return true }
+func (s stubDeliveryShards) CatchUpCatalog(context.Context, queryprocessor.LSN, ...ids.ShardID) error {
+	return s.catchUpErr
+}
+
+func TestTransactionPreCommitResolveErrorKeepsRollbackEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		txTok, txEnt := makeTestToken(t, 1, "tx_admin", authz.RoleAdmin(), opt.None[time.Time]())
+		h, haltBuf, codes := testHalter()
+		clk := clock.NewVirtual(clock.Real{})
+		sessions := session.New(clk)
+		initialSnap := stubAuthSnap{
+			enabled: true,
+			tokens:  map[ids.ObjectID]authz.TokenEntry{1: txEnt},
+		}
+		revokedSnap := stubAuthSnap{enabled: true}
+		sessions.SeedSnapshot(initialSnap)
+		backend := &stubAuthBackend{snap: initialSnap}
+		var logBuf bytes.Buffer
+		d := Deps{
+			Config:   config.Config{Listen: "127.0.0.1:0", InMemory: true, Auth: true},
+			Logger:   logging.New(&logBuf, slog.LevelInfo),
+			Clock:    clk,
+			Halt:     h,
+			Sessions: sessions,
+		}
+		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := &hookJournal{}
+		lead, err := queryprocessor.Start(t.Context(), queryprocessor.Config{
+			Storage:       boundaryTestStorage{},
+			Journal:       journal,
+			Adjudicator:   stubLeaderAdj{clk: clk},
+			Clock:         clk,
+			SkipBootstrap: true,
+			PendingAudits: queryprocessor.NewPendingAudits(),
+		})
+		if err != nil {
+			t.Fatalf("queryprocessor.Start: %v", err)
+		}
+		deliv := delivery.New(delivery.Config{
+			Shards:   stubDeliveryShards{},
+			Executor: backgroundtest.New(t, clk),
+		})
+		ln := pipelistener.New()
+		srv := New(d, reg)
+		srv.Attach(lead, deliv, nil, backend, nil)
+		srv.Start(ln)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Serve(ctx, nil, func() []context.Context { return nil })
+		}()
+		<-srv.Started()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{
+			Protocols: &h2,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.Dial(ctx)
+			},
+		}
+		defer func() {
+			tr.CloseIdleConnections()
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		}()
+
+		cc := connect.NewClient(connecthttp.NewTransport(
+			&http.Client{Transport: bearerRoundTripper{base: tr, token: txTok}},
+			"http://pipe",
+			connecthttp.WithGRPC(),
+		))
+		if _, err := osmiav1connect.NewTestServiceClient(cc).AddBoundaryRule(t.Context(), &osmiav1.AddBoundaryRuleRequest{
+			Spec: &osmiav1.BoundaryRuleSpec{
+				Tenant: &osmiav1.TenantKey{Type: "ws", Id: "acme"},
+				Count:  &osmiav1.BoundaryRuleSpec_Unlimited{Unlimited: true},
+				Effect: &osmiav1.BoundaryRuleSpec_TxConflict{TxConflict: &osmiav1.TxConflictInjection{Target: osmiav1.TxTarget_TX_TARGET_INTERACTIVE}},
+			},
+		}); err != nil {
+			t.Fatalf("AddBoundaryRule: %v", err)
+		}
+
+		st, err := osmiav1connect.NewDatabaseServiceClient(cc).Transaction(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Send(&osmiav1.TransactionRequest{
+			Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		begun, err := st.Receive()
+		if err != nil || begun.GetBegun() == nil {
+			t.Fatalf("Receive(begun) = (%v, %v), want begun; codes=%v halt=%s log=%s", begun, err, *codes, haltBuf.String(), logBuf.String())
+		}
+
+		var hooked atomic.Bool
+		var hookCtxErr atomic.Value
+		journal.arm(func(rctx context.Context) (queryprocessor.LSN, error) {
+			hooked.Store(true)
+			backend.snap = revokedSnap
+			sessions.OnCatalogApplied(revokedSnap, 2, clk.Now())
+			hookCtxErr.Store(rctx.Err())
+			return 0, context.Canceled
+		})
+
+		if err := st.Send(&osmiav1.TransactionRequest{
+			Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, rerr := st.Receive()
+		_ = st.Close()
+		if !hooked.Load() {
+			t.Fatal("pre-commit boundary tenant resolver hook did not run")
+		}
+		if got, _ := hookCtxErr.Load().(error); !errors.Is(got, context.Canceled) {
+			t.Fatalf("hook context err = %v, want context.Canceled", got)
+		}
+		if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+			t.Fatalf("Transaction evicted during pre-commit tenant resolve = %v (code %s), want UNAUTHENTICATED", rerr, connect.CodeOf(rerr))
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "1" {
+			t.Fatalf("token_unknown = %s, want 1", got)
+		}
+	})
+}
+
+func TestBoundaryResolveErrorPropagatesThroughHandlers(t *testing.T) {
+	errDeliveryReached := errors.New("delivery Extend reached")
+	setup := func(t *testing.T, serve bool) (*databaseService, Deps, *metrics.Registry, *conns.Conns, *consumegate.Gate, *lifecycle.PhaseGate, *session.Registry, *hookJournal) {
+		t.Helper()
+		h, _, _ := testHalter()
+		clk := clock.NewVirtual(clock.Real{})
+		d := Deps{
+			Config: config.Config{Listen: "127.0.0.1:0", InMemory: true},
+			Logger: logging.New(io.Discard, slog.LevelInfo),
+			Clock:  clk,
+			Halt:   h,
+		}
+		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := &hookJournal{}
+		lead, err := queryprocessor.Start(t.Context(), queryprocessor.Config{
+			Storage:       boundaryTestStorage{},
+			Journal:       journal,
+			Adjudicator:   stubLeaderAdj{clk: clk},
+			Clock:         clk,
+			SkipBootstrap: true,
+			PendingAudits: queryprocessor.NewPendingAudits(),
+		})
+		if err != nil {
+			t.Fatalf("queryprocessor.Start: %v", err)
+		}
+		deliv := delivery.New(delivery.Config{
+			Shards:   stubDeliveryShards{catchUpErr: errDeliveryReached},
+			Executor: backgroundtest.New(t, clk),
+		})
+		cs := conns.New(clock.Monotonic)
+		cg := consumegate.New(d.MaxConsumeStreams)
+		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+			Config: d.Config,
+			Logger: d.Logger,
+			Halt:   h,
+			Conns:  cs,
+		})
+		sessions := session.New(clk)
+		svc := newDatabaseService(d, reg, gate, cs, cg, sessions)
+		svc.boundary = boundary.New()
+		matchFilter, err := boundary.ParseTenantFilter("ws", "acme")
+		if err != nil {
+			t.Fatalf("ParseTenantFilter: %v", err)
+		}
+		if _, err := svc.boundary.Add(boundary.RuleSpec{
+			Tenant: opt.Some(matchFilter),
+			Count:  boundary.UnlimitedCount{},
+			Effect: boundary.TxConflictEffect{Target: boundary.TxAny},
+		}); err != nil {
+			t.Fatalf("boundary.Add: %v", err)
+		}
+		gate.Attach(lead, deliv, nil, nil, nil)
+		if serve {
+			gate.Serving(t.Context(), "127.0.0.1:0")
+		}
+		return svc, d, reg, cs, cg, gate, sessions, journal
+	}
+
+	armFailOnce := func(journal *hookJournal) *atomic.Bool {
+		var hooked atomic.Bool
+		journal.arm(func(context.Context) (queryprocessor.LSN, error) {
+			hooked.Store(true)
+			return 0, errors.New("synthetic meta quorum loss")
+		})
+		return &hooked
+	}
+
+	t.Run("ExecuteTx", func(t *testing.T) {
+		svc, _, _, _, _, _, _, journal := setup(t, true)
+		hooked := armFailOnce(journal)
+		_, err := svc.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+			Steps: []*osmiav1.SqlStep{{Sql: "SELECT 1"}},
+		})
+		if !hooked.Load() {
+			t.Fatal("ExecuteTx did not invoke boundary tenant resolver")
+		}
+		wantServerReason(t, err, reasons.LeaderUnavailable, "")
+	})
+
+	t.Run("Extend", func(t *testing.T) {
+		svc, _, _, _, _, _, _, journal := setup(t, true)
+		hooked := armFailOnce(journal)
+		_, err := svc.Extend(t.Context(), &osmiav1.ExtendRequest{
+			Receipt: "r",
+			Target:  &osmiav1.ExtendRequest_Delivery{Delivery: "jobs"},
+		})
+		if !hooked.Load() {
+			t.Fatal("Extend did not invoke boundary tenant resolver")
+		}
+		if errors.Is(err, errDeliveryReached) {
+			t.Fatalf("Extend ignored boundary tenant resolver error and reached delivery.Extend: %v", err)
+		}
+		wantServerReason(t, err, reasons.LeaderUnavailable, "")
+	})
+
+	t.Run("Transaction", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, d, reg, cs, cg, gate, sessions, journal := setup(t, false)
+			hs := newHTTPServer(d, reg, cs, cg, gate, svc, newTestService(d, gate, sessions))
+			lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
+			ln := pipelistener.New()
+			lc.Start(ln)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				done <- lc.Serve(ctx, nil, func() []context.Context { return nil })
+			}()
+			var h2 http.Protocols
+			h2.SetUnencryptedHTTP2(true)
+			tr := &http.Transport{
+				Protocols: &h2,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return ln.Dial(ctx)
+				},
+			}
+			defer func() {
+				tr.CloseIdleConnections()
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("Serve: %v", err)
+				}
+			}()
+
+			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: tr},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+			st, err := cl.Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			begun, err := st.Receive()
+			if err != nil || begun.GetBegun() == nil {
+				t.Fatalf("Receive(begun) = (%v, %v), want begun", begun, err)
+			}
+			hooked := armFailOnce(journal)
+			if err := st.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, rerr := st.Receive()
+			_ = st.Close()
+			if !hooked.Load() {
+				t.Fatal("Transaction did not invoke boundary tenant resolver")
+			}
+			if connect.CodeOf(rerr) != connect.CodeUnavailable {
+				t.Fatalf("Transaction err = %v (code %s), want UNAVAILABLE", rerr, connect.CodeOf(rerr))
+			}
+		})
+	})
 }

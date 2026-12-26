@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -215,7 +214,7 @@ func (s *databaseService) resolveTenantWithScope(ctx context.Context, l *querypr
 	if err != nil {
 		if hasLP {
 			if _, isBound := lp.Principal().Scope().Tenant(); isBound {
-				if de, ok := errors.AsType[*dberr.Error](err); ok && slices.Contains([]reasons.Error{reasons.ObjectNotFound, reasons.InvalidRequest, reasons.InvalidValue}, de.Reason()) {
+				if isTenantLookupMiss(err) {
 					return tenant.Key{}, opt.None[auth.LivePrincipal](), dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is not authorized for the requested tenant"))
 				}
 			}

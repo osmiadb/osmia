@@ -212,8 +212,10 @@ type tenantResolver interface {
 
 // resolveMatchedRuleTenants resolves active boundary rule tenant filters once
 // before commit so AFTER_COMMIT evaluation performs zero catalog lookups.
-// Domain lookup errors (*dberr.Error, such as a rule registered before CREATE
-// TENANT TYPE) count as non-matching; all other errors are returned.
+// Lookup misses (ObjectNotFound, InvalidRequest, InvalidValue, such as a rule
+// registered before CREATE TENANT TYPE) count as non-matching; operational
+// *dberr.Error failures such as LeaderUnavailable and all non-*dberr.Error
+// errors are returned.
 func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l tenantResolver, tn tenant.Key) ([]boundary.TenantFilter, error) {
 	filters := s.boundary.ActiveTenantFilters()
 	if len(filters) == 0 {
@@ -227,7 +229,7 @@ func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l tenan
 		}
 		wantKey, err := l.ResolveTenant(ctx, rawType, f.ID, dberr.Sprintf("the tenant filter of a boundary rule"))
 		if err != nil {
-			if _, ok := errors.AsType[*dberr.Error](err); ok {
+			if isTenantLookupMiss(err) {
 				continue
 			}
 			return nil, err
@@ -237,6 +239,18 @@ func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l tenan
 		}
 	}
 	return matched, nil
+}
+
+// isTenantLookupMiss reports whether err is a tenant-lookup miss from
+// ResolveTenant. Operational *dberr.Error failures such as LeaderUnavailable
+// and all non-*dberr.Error errors return false.
+func isTenantLookupMiss(err error) bool {
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return false
+	}
+	r := de.Reason()
+	return r == reasons.ObjectNotFound || r == reasons.InvalidRequest || r == reasons.InvalidValue
 }
 
 // txCommitMode identifies the execution and commit mode of a batch or catalog

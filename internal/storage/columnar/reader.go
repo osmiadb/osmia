@@ -33,8 +33,8 @@ type part struct {
 	info  PartInfo
 	table ids.ObjectID
 
-	// Guarded by Store.mu. pins counts the Snapshots and the rewrites that
-	// read the file, and builds the builds that returned it and that
+	// Guarded by Store.mu. pins counts the unreleased fileSets and the rewrites
+	// that hold the file, and builds the builds that returned it and that
 	// Install or Discard did not end yet. A Discard drops only a pin of a
 	// build, so that it never ends the pin of a reader.
 	pins   int

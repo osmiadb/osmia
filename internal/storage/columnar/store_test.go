@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
@@ -1593,6 +1595,366 @@ func TestSnapshotCloseFatalRemoveBreaksStore(t *testing.T) {
 	}
 	if _, err := s.BuildRewrite(10, cols, nil, nil, nil); !errors.Is(err, errRemove) || !errors.Is(err, diskerr.ErrWriteFailed) {
 		t.Fatalf("BuildRewrite after fatal unpin = %v, want %v (%v)", err, errRemove, diskerr.ErrWriteFailed)
+	}
+}
+
+func TestSnapshotDoesNotAcquireStoreMu(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(11, 1)), genOptions{tenants: 1, perTenant: 25})
+	var h halts
+	s := openStore(t, vfs.NewMem(), nil, h.options())
+	infos := seal(t, s, 10, allColumns, rows)
+
+	s.mu.Lock()
+	snap := s.Snapshot()
+	parts := snap.TableProjection(10).Parts()
+	if len(parts) != 1 || parts[0].Hash() != infos[0].Hash {
+		s.mu.Unlock()
+		snap.Close()
+		t.Fatalf("Snapshot under Store.mu returned %d parts, want hash %x", len(parts), infos[0].Hash)
+	}
+	// Closing a snapshot whose fileSet is still current also skips Store.mu.
+	snap.Close()
+	s.mu.Unlock()
+	// A second Close keeps the reference that the Store holds. It runs without
+	// Store.mu, so a lost reference fails here and does not block.
+	snap.Close()
+	if got := s.current.Load().refs.Load(); got != 1 {
+		t.Fatalf("refs of the current fileSet after a second Close = %d, want 1", got)
+	}
+	s.Snapshot().Close()
+	if c, f := h.counts(); c != 0 || f != 0 {
+		t.Errorf("OnCorrupt ran %d times and OnFatalIO %d times", c, f)
+	}
+}
+
+func TestSnapshotAfterCloseReturnsEmpty(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(11, 2)), genOptions{tenants: 1, perTenant: 25})
+	disk := vfs.NewMem()
+	var h halts
+	s, err := Open(disk, testDir, nil, h.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos := seal(t, s, 10, allColumns, rows)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	snap := s.Snapshot()
+	if parts := snap.TableProjection(10).Parts(); len(parts) != 0 {
+		s.mu.Unlock()
+		snap.Close()
+		t.Fatalf("Snapshot after Close returned %d parts, want 0", len(parts))
+	}
+	snap.Close()
+	s.mu.Unlock()
+	if _, err := disk.Stat(filepath.Join(testDir, fileName(infos[0].Hash))); err != nil {
+		t.Fatalf("file removed after Close: %v", err)
+	}
+	if c, f := h.counts(); c != 0 || f != 0 {
+		t.Errorf("OnCorrupt ran %d times and OnFatalIO %d times", c, f)
+	}
+}
+
+func TestFileSetAcquireRejectsZero(t *testing.T) {
+	var h halts
+	s := openStore(t, vfs.NewMem(), nil, h.options())
+	fsZero := &fileSet{s: s}
+	if fsZero.acquire() {
+		t.Fatal("acquire succeeded on a fileSet with reference count 0")
+	}
+	if got := fsZero.refs.Load(); got != 0 {
+		t.Fatalf("refs after rejected acquire = %d, want 0", got)
+	}
+}
+
+func projHashes(proj colpart.TableProjection) [][sha256.Size]byte {
+	parts := proj.Parts()
+	out := make([][sha256.Size]byte, len(parts))
+	for i, p := range parts {
+		out[i] = p.Hash()
+	}
+	return out
+}
+
+func TestFileSetOutOfOrderRelease(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 3))
+	rowsA := genRows(r, genOptions{tenants: 1, perTenant: 30})
+	for i := range rowsA {
+		rowsA[i].EncTenant = []byte("tenant-a")
+	}
+	rowsB := genRows(r, genOptions{tenants: 1, perTenant: 30})
+	for i := range rowsB {
+		rowsB[i].EncTenant = []byte("tenant-b")
+	}
+	disk := vfs.NewMem()
+	var h halts
+	s := openStore(t, disk, nil, h.options())
+	infoA := seal(t, s, 10, allColumns, rowsA)
+	infoB := seal(t, s, 10, allColumns, rowsB)
+	pathA := filepath.Join(testDir, fileName(infoA[0].Hash))
+	pathB := filepath.Join(testDir, fileName(infoB[0].Hash))
+
+	// s1 pins {A, B}.
+	s1 := s.Snapshot()
+	// Compact B -> C so Store publishes {A, C} and drops its ref on {A, B}.
+	infoC, err := s.BuildRewrite(10, allColumns, hashesOf(infoB), func(row *colpart.Row, _ []bool) (bool, error) {
+		row.Values[1] = colpart.Value{Int64: 999}
+		return true, nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Install(10, hashesOf(infoC), hashesOf(infoB)); err != nil {
+		t.Fatal(err)
+	}
+	pathC := filepath.Join(testDir, fileName(infoC[0].Hash))
+
+	s2 := s.Snapshot()
+	if got, want := projHashes(s1.TableProjection(10)), [][sha256.Size]byte{infoA[0].Hash, infoB[0].Hash}; !slices.Equal(got, want) {
+		t.Fatalf("s1 hashes = %x, want %x", got, want)
+	}
+	if got, want := projHashes(s2.TableProjection(10)), [][sha256.Size]byte{infoA[0].Hash, infoC[0].Hash}; !slices.Equal(got, want) {
+		t.Fatalf("s2 hashes = %x, want %x", got, want)
+	}
+
+	// Close s2 before s1: B stays on disk until s1 closes, and A and C stay alive.
+	s2.Close()
+	for name, p := range map[string]string{"A": pathA, "B": pathB, "C": pathC} {
+		if _, err := disk.Stat(p); err != nil {
+			t.Fatalf("file %s missing before s1 closed: %v", name, err)
+		}
+	}
+	if st := s.Stats(); st.Parts != 2 || st.PinnedBytes != int64(infoB[0].SizeBytes) {
+		t.Fatalf("Stats before s1.Close = %+v, want 2 parts and B pinned (%d)", st, infoB[0].SizeBytes)
+	}
+	wantAB := append(slices.Clone(rowsA), rowsB...)
+	checkRows(t, wantAB, readTable(t, s1, 10, columnIDs(allColumns)))
+
+	// Closing s1 drops {A, B} to zero: B is unlinked, A and C remain.
+	s1.Close()
+	if _, err := disk.Stat(pathB); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("file B still exists after s1 closed: %v", err)
+	}
+	for name, p := range map[string]string{"A": pathA, "C": pathC} {
+		if _, err := disk.Stat(p); err != nil {
+			t.Fatalf("file %s missing after s1 closed: %v", name, err)
+		}
+	}
+	if st := s.Stats(); st.Parts != 2 || st.PinnedBytes != 0 {
+		t.Fatalf("Stats after s1.Close = %+v, want 2 parts and 0 pinned", st)
+	}
+
+	// Retire A while s3 holds {A, C} and s4 holds {C}; close s4 before s3.
+	s3 := s.Snapshot()
+	if err := s.Install(10, nil, hashesOf(infoA)); err != nil {
+		t.Fatal(err)
+	}
+	s4 := s.Snapshot()
+	s4.Close()
+	if _, err := disk.Stat(pathA); err != nil {
+		t.Fatalf("file A missing before s3 closed: %v", err)
+	}
+	s3.Close()
+	if _, err := disk.Stat(pathA); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("file A still exists after s3 closed: %v", err)
+	}
+	if _, err := disk.Stat(pathC); err != nil {
+		t.Fatalf("file C missing after s3 closed: %v", err)
+	}
+	if c, f := h.counts(); c != 0 || f != 0 {
+		t.Errorf("OnCorrupt ran %d times and OnFatalIO %d times", c, f)
+	}
+}
+
+func TestSnapshotConcurrentStress(t *testing.T) {
+	disk := vfs.NewMem()
+	var h halts
+	s, err := Open(disk, testDir, nil, h.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTenantRows := func(seed uint64, tenant string) []colpart.Row {
+		rows := genRows(rand.New(rand.NewPCG(seed, 42)), genOptions{tenants: 1, perTenant: 20})
+		for i := range rows {
+			rows[i].EncTenant = []byte(tenant)
+		}
+		return rows
+	}
+
+	live := make([]PartInfo, 0, 4)
+	nextTenant := 0
+	for range 2 {
+		infos := seal(t, s, 10, allColumns, makeTenantRows(uint64(nextTenant+1), fmt.Sprintf("tenant-%05d", nextTenant)))
+		nextTenant++
+		live = append(live, infos...)
+	}
+
+	const readers = 4
+	var stop1 atomic.Bool
+	phase1 := testworkers.Start(readers+1, func(id int) error {
+		if id < readers {
+			var held colpart.Snapshot
+			defer func() {
+				if held != nil {
+					held.Close()
+				}
+			}()
+			iter := 0
+			for !stop1.Load() || iter < 8 {
+				snap := s.Snapshot()
+				if err := readAllErr(snap, 10, columnIDs(allColumns)); err != nil {
+					snap.Close()
+					return err
+				}
+				if iter%3 == 0 {
+					if held != nil {
+						// Close the newer snapshot before the older held one.
+						snap.Close()
+						snap.Close()
+						held.Close()
+						held = nil
+					} else {
+						held = snap
+					}
+				} else {
+					snap.Close()
+				}
+				iter++
+			}
+			return nil
+		}
+		defer stop1.Store(true)
+		for round := range 16 {
+			switch round % 4 {
+			case 0:
+				// Seal a new file.
+				infos, err := s.BuildSeal(10, allColumns, rowsOf(makeTenantRows(uint64(nextTenant+1), fmt.Sprintf("tenant-%05d", nextTenant))))
+				if err != nil {
+					return err
+				}
+				nextTenant++
+				if err := s.Install(10, hashesOf(infos), nil); err != nil {
+					return err
+				}
+				live = append(live, infos...)
+			case 1:
+				// Compact/rewrite the oldest live file into a new hash.
+				if len(live) == 0 {
+					continue
+				}
+				target := live[0]
+				tag := int64(round + 1000)
+				infos, err := s.BuildRewrite(10, allColumns, hashesOf([]PartInfo{target}), func(row *colpart.Row, _ []bool) (bool, error) {
+					row.Values[1] = colpart.Value{Int64: tag}
+					return true, nil
+				}, nil)
+				if err != nil {
+					return err
+				}
+				if err := s.Install(10, hashesOf(infos), hashesOf([]PartInfo{target})); err != nil {
+					return err
+				}
+				live = append(slices.Delete(live, 0, 1), infos...)
+			case 2:
+				// Drop/retire one live file.
+				if len(live) == 0 {
+					continue
+				}
+				target := live[0]
+				if err := s.Install(10, nil, hashesOf([]PartInfo{target})); err != nil {
+					return err
+				}
+				live = slices.Delete(live, 0, 1)
+			case 3:
+				// Build and discard without installing.
+				infos, err := s.BuildSeal(10, allColumns, rowsOf(makeTenantRows(uint64(nextTenant+1), fmt.Sprintf("tenant-%05d", nextTenant))))
+				if err != nil {
+					return err
+				}
+				nextTenant++
+				if err := s.Discard(hashesOf(infos)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err := phase1.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	// After Phase 1 snapshots close, disk must match live with zero pinned bytes.
+	wantNames := make([]string, len(live))
+	for i, p := range live {
+		wantNames[i] = fileName(p.Hash)
+	}
+	slices.Sort(wantNames)
+	gotNames, err := disk.List(testDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("after Phase 1 disk holds %v, want %v", gotNames, wantNames)
+	}
+	if st := s.Stats(); st.Parts != len(live) || st.PinnedBytes != 0 {
+		t.Fatalf("Stats after Phase 1 = %+v, want %d parts and 0 pinned", st, len(live))
+	}
+
+	// Ensure at least two files exist so Phase 2 retires one while closing Store.
+	for len(live) < 2 {
+		infos := seal(t, s, 10, allColumns, makeTenantRows(uint64(nextTenant+1), fmt.Sprintf("tenant-%05d", nextTenant)))
+		nextTenant++
+		live = append(live, infos...)
+	}
+	retireOne := live[0]
+	keepLive := live[1:]
+
+	// Phase 2: open/hold/close snapshots concurrently with Install retire and Close.
+	var stop2 atomic.Bool
+	phase2 := testworkers.Start(readers+1, func(id int) error {
+		if id < readers {
+			var held colpart.Snapshot
+			defer func() {
+				if held != nil {
+					held.Close()
+				}
+			}()
+			for !stop2.Load() {
+				snap := s.Snapshot()
+				_ = snap.TableProjection(10).Parts()
+				if held != nil {
+					held.Close()
+				}
+				held = snap
+			}
+			return nil
+		}
+		defer stop2.Store(true)
+		if err := s.Install(10, nil, hashesOf([]PartInfo{retireOne})); err != nil {
+			return err
+		}
+		return s.Close()
+	})
+	if err := phase2.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	for _, p := range keepLive {
+		if _, err := disk.Stat(filepath.Join(testDir, fileName(p.Hash))); err != nil {
+			t.Fatalf("live file %s missing after Close: %v", fileName(p.Hash), err)
+		}
+	}
+	snap := s.Snapshot()
+	if got := len(snap.TableProjection(10).Parts()); got != 0 {
+		snap.Close()
+		t.Fatalf("Snapshot after Close returned %d parts, want 0", got)
+	}
+	snap.Close()
+	if c, f := h.counts(); c != 0 || f != 0 {
+		t.Errorf("OnCorrupt ran %d times and OnFatalIO %d times", c, f)
 	}
 }
 

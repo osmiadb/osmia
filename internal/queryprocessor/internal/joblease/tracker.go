@@ -238,6 +238,9 @@ func NewTracker(shardID ids.ShardID, isGlobal bool, meta MetaClient, openView fu
 	}
 }
 
+// ShardID returns the shard ID tracked by t.
+func (t *Tracker) ShardID() ids.ShardID { return t.shardID }
+
 // Reset discards in-memory slot state, cancels every open Registration's
 // term-bound context synchronously with ErrTrackerReset, and marks the Tracker
 // unreconciled so the next registration reconciles from 0x2a before acquiring

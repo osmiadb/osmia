@@ -249,14 +249,6 @@ type FenceReader interface {
 	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error)
 }
 
-// JobStopBarrier drains in-flight local job chunks on a shard after FENCE
-// TENANT, UNFENCE TENANT FORCE, or PURGE TENANT commits without performing a
-// cross-shard catalog sync.
-type JobStopBarrier interface {
-	CancelAndWaitTenant(ctx context.Context, tn keyspace.Tenant) error
-	CancelAndWaitJob(ctx context.Context, jobID ids.JobID, stopSeq uint64) error
-}
-
 // Adjudicator composes the narrow leader roles backed by the Adjudicator.
 // Internal subsystems accept only the narrow role interfaces they call.
 type Adjudicator interface {
@@ -341,10 +333,6 @@ type Config struct {
 	// Seats shares the node-wide FIFO heavy-statement seat pool across shards.
 	// When nil, Start allocates a private pool with max(1, GOMAXPROCS/2) seats.
 	Seats *seats.Pool
-	// JobStopBarrier drains in-flight local job chunks after tenant fence or
-	// purge commits. Nil disables local chunk draining when no chunk executor
-	// is attached.
-	JobStopBarrier JobStopBarrier
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -368,7 +356,6 @@ type Processor struct {
 	logger        *logging.Logger
 	pendingAudits *PendingAudits
 	leases        *joblease.Tracker
-	jobBarrier    JobStopBarrier
 	diskFull      func() bool
 	stats         StatsRecorder
 }
@@ -453,7 +440,6 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		seats:         seatPool,
 		logger:        c.Logger,
 		pendingAudits: c.PendingAudits,
-		jobBarrier:    c.JobStopBarrier,
 		diskFull: func() bool {
 			if defectOn(defectDiskFullAllowsWrites) {
 				return false

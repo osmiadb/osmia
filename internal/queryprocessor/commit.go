@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -25,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -277,6 +280,15 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			return commitResult{}, abort(tx, err)
 		}
 	}
+	if failure == nil {
+		pausedEvents, perr := tenantPausedJobEvents(req, tx.PostStepSnapshot().Get)
+		if perr != nil {
+			return commitResult{}, abort(tx, perr)
+		}
+		if len(pausedEvents) > 0 {
+			jobEvents = append(slices.Clone(jobEvents), pausedEvents...)
+		}
+	}
 	if err := tx.Close(); err != nil {
 		return commitResult{}, err
 	}
@@ -393,10 +405,10 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if appliedErr != nil {
 			return commitResult{}, appliedErr
 		}
-		if err := afterTenantCommit(ctx, p, req, purged); err != nil {
+		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
+		if err := afterTenantCommit(appliedWaitCtx, p, req, purged); err != nil {
 			return commitResult{}, err
 		}
-		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
 		ver := logentry.LSN(req.BaseCatalogVersion)
 		if req.CatalogChange.IsSome() {
 			ver = ans.LSN
@@ -425,42 +437,114 @@ func commitUnknownErr(err error) error {
 	return dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")
 }
 
-// afterTenantCommit runs local chunk-drain barriers and eager Meta job lease
-// reconciliation after a tenant fence, UNFENCE FORCE, or PURGE TENANT commit
-// has been durably applied on this shard.
+// purgeLeaseSyncTimeout bounds eager Meta job lease reconciliation after a
+// committed PURGE TENANT so a stalled or unavailable Meta Shard cannot hold
+// the purge open for the full request deadline. Meta lazily reconciles stale
+// 0x29 leases on the next DROP TABLE or cross-tenant DML slot check.
+const purgeLeaseSyncTimeout = 2 * time.Second
+
+func tenantPausedJobEvents(req commitrequest.Request, get func([]byte) ([]byte, bool, error)) ([]jobEvent, error) {
+	if req.FenceTransition.Fence != commitrequest.FenceReplace &&
+		req.FenceTransition.Fence != commitrequest.FenceForce &&
+		req.FenceTransition.Unfence != commitrequest.UnfenceForce {
+		return nil, nil
+	}
+	var evs []jobEvent
+	for _, m := range req.Mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.ActiveDmlJob.Tag()) {
+			continue
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err != nil {
+			return nil, dberr.Internal(err)
+		}
+		if rec.State() != jobfmt.JobStatePaused {
+			continue
+		}
+		rawOld, found, err := get(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		oldRec, err := jobfmt.DecodeJobRecord(rawOld)
+		if err != nil {
+			return nil, dberr.Internal(err)
+		}
+		if oldRec.State() != jobfmt.JobStateRunning {
+			continue
+		}
+		evs = append(evs, jobStateChangedEvent{id: rec.ID, kind: rec.Spec.Kind(), state: jobfmt.JobStatePaused})
+	}
+	return evs, nil
+}
+
+func shardMsg(id ids.ShardID) dberr.Msg {
+	if sn, ok := shardmap.ShardNameOf(id); ok {
+		return dberr.Sprintf("%q", dberr.IdentOf(sn))
+	}
+	return dberr.Sprintf("unknown")
+}
+
+func leaseSyncErrMsg(err error) dberr.Msg {
+	if de, ok := errors.AsType[*dberr.Error](err); ok {
+		return de.Msg()
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return dberr.Const("context deadline exceeded")
+	case errors.Is(err, context.Canceled):
+		return dberr.Const("context canceled")
+	case errors.Is(err, joblease.ErrTrackerReset):
+		return dberr.Const("table job lease tracker reset")
+	default:
+		return dberr.Const("reconcile failed")
+	}
+}
+
+// afterTenantCommit runs local chunk-drain barriers and bounded eager Meta job
+// lease reconciliation after a tenant fence, UNFENCE FORCE, or PURGE TENANT
+// commit has been durably applied on this shard.
 func afterTenantCommit(ctx context.Context, p *Processor, req commitrequest.Request, purged bool) error {
-	if p.jobBarrier != nil {
-		switch {
-		case req.FenceTransition.Fence != commitrequest.NoFenceStep || purged:
-			if err := p.jobBarrier.CancelAndWaitTenant(ctx, req.Tenant); err != nil {
-				return err
+	var barrierErr error
+	switch {
+	case req.FenceTransition.Fence != commitrequest.NoFenceStep || purged:
+		barrierErr = p.router.AwaitJobStopBarrier(ctx, StopTenantJobs{Tenant: req.Tenant}, 0)
+	case req.FenceTransition.Unfence == commitrequest.UnfenceForce:
+		for _, m := range req.Mutations {
+			put, ok := m.(logentry.TablePut)
+			if !ok || !bytes.HasPrefix(put.Key, keys.ActiveDmlJob.Tag()) {
+				continue
 			}
-		case req.FenceTransition.Unfence == commitrequest.UnfenceForce:
-			for _, m := range req.Mutations {
-				put, ok := m.(logentry.TablePut)
-				if !ok || !bytes.HasPrefix(put.Key, keys.ActiveDmlJob.Tag()) {
-					continue
-				}
-				rec, err := jobfmt.DecodeJobRecord(put.Value)
-				if err != nil {
-					return dberr.Internal(err)
-				}
-				if rec.State() == jobfmt.JobStatePaused {
-					if err := p.jobBarrier.CancelAndWaitJob(ctx, rec.ID, rec.StopSeq); err != nil {
-						return err
-					}
+			rec, err := jobfmt.DecodeJobRecord(put.Value)
+			if err != nil {
+				return dberr.Internal(err)
+			}
+			if rec.State() == jobfmt.JobStatePaused {
+				if err := p.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: rec.ID, StopSeq: rec.StopSeq}, 0); err != nil {
+					return err
 				}
 			}
 		}
 	}
 	if purged && p.leases != nil {
-		// PURGE TENANT is already durable and applied on this shard. A failed
-		// eager Meta lease sync must not fail the committed purge; Meta lazily
+		// PURGE TENANT is already durable and applied on this shard. A bounded
+		// failed eager Meta lease sync must not fail the committed purge, and
+		// runs even when the local chunk barrier returned an error; Meta lazily
 		// reconciles stale 0x29 leases on the next DROP TABLE or cross-tenant
 		// DML slot check.
-		_, _ = p.leases.Reconcile(ctx)
+		leaseCtx, cancelLease := context.WithTimeout(ctx, purgeLeaseSyncTimeout)
+		_, lerr := p.leases.Reconcile(leaseCtx)
+		cancelLease()
+		if lerr != nil && p.logger != nil {
+			p.logger.Debug(ctx, "table job lease sync failed after purge",
+				slog.Any("shard_id", shardMsg(p.leases.ShardID())),
+				slog.Any("error", leaseSyncErrMsg(lerr)))
+		}
 	}
-	return nil
+	return barrierErr
 }
 
 // buildAgain returns req, the request of tx, with the writes of tx built

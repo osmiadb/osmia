@@ -10,8 +10,10 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
@@ -24,9 +26,9 @@ func TestAwaitStopBarrierCancelsStaleChunksSyncsAndRequestsSweep(t *testing.T) {
 
 		jid := testJobID(1)
 		otherJob := testJobID(2)
-		staleCtx, doneStale := r.chunks.begin(t.Context(), jid, 0)
-		freshCtx, doneFresh := r.chunks.begin(t.Context(), jid, 2)
-		otherCtx, doneOther := r.chunks.begin(t.Context(), otherJob, 0)
+		staleCtx, doneStale := r.chunks.begin(t.Context(), jid, opt.None[keyspace.Tenant](), 0)
+		freshCtx, doneFresh := r.chunks.begin(t.Context(), jid, opt.None[keyspace.Tenant](), 2)
+		otherCtx, doneOther := r.chunks.begin(t.Context(), otherJob, opt.None[keyspace.Tenant](), 0)
 		defer doneFresh()
 		defer doneOther()
 
@@ -90,7 +92,7 @@ func TestAwaitStopBarrierCancelsStaleChunksSyncsAndRequestsSweep(t *testing.T) {
 			t.Fatalf("AwaitStopBarrier sync error = %v, want %v", err, wantErr)
 		}
 		// Context cancellation while waiting for a stale chunk exits promptly.
-		_, doneCancel := r.chunks.begin(t.Context(), jid, 0)
+		_, doneCancel := r.chunks.begin(t.Context(), jid, opt.None[keyspace.Tenant](), 0)
 		defer doneCancel()
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -110,8 +112,8 @@ func TestAwaitStopBarrierAllJobsCancelsEveryJobSyncsAndRequestsSweep(t *testing.
 			wkr.sweepNeeded.Store(false)
 		}
 
-		ctx1, done1 := r.chunks.begin(t.Context(), testJobID(1), 0)
-		ctx2, done2 := r.chunks.begin(t.Context(), testJobID(2), 7)
+		ctx1, done1 := r.chunks.begin(t.Context(), testJobID(1), opt.None[keyspace.Tenant](), 0)
+		ctx2, done2 := r.chunks.begin(t.Context(), testJobID(2), opt.None[keyspace.Tenant](), 7)
 		defer done1()
 		defer done2()
 
@@ -155,7 +157,7 @@ func TestAwaitStopBarrierOneJobWithoutIDFailsClosed(t *testing.T) {
 		for _, wkr := range r.workers {
 			wkr.sweepNeeded.Store(false)
 		}
-		chunkCtx, done := r.chunks.begin(t.Context(), testJobID(1), 0)
+		chunkCtx, done := r.chunks.begin(t.Context(), testJobID(1), opt.None[keyspace.Tenant](), 0)
 		defer done()
 
 		barrierErr := make(chan error, 1)
@@ -165,6 +167,108 @@ func TestAwaitStopBarrierOneJobWithoutIDFailsClosed(t *testing.T) {
 		synctest.Wait()
 		if chunkCtx.Err() != nil {
 			t.Error("a barrier without a job ID canceled a running chunk")
+		}
+		done()
+		synctest.Wait()
+		err := <-barrierErr
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.Internal {
+			t.Fatalf("AwaitStopBarrier = %v, want the reason %v", err, reasons.Internal)
+		}
+		if len(f.syncCalls) != 0 {
+			t.Fatalf("syncCalls = %v, want none", f.syncCalls)
+		}
+		for _, wkr := range r.workers {
+			if wkr.sweepNeeded.Load() {
+				t.Fatalf("shard %s sweepNeeded = true, want false", wkr.shardID)
+			}
+		}
+	})
+}
+
+func TestAwaitStopBarrierTenantJobsCancelsMatchingChunksOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		r.cfg.Store(&cfg)
+		for _, wkr := range r.workers {
+			wkr.sweepNeeded.Store(false)
+		}
+
+		tnA := keyspace.ForTenant(1, "a")
+		tnB := keyspace.ForTenant(1, "b")
+		ctxA1, doneA1 := r.chunks.begin(t.Context(), testJobID(1), opt.Some(tnA), 0)
+		ctxA2, doneA2 := r.chunks.begin(t.Context(), testJobID(2), opt.Some(tnA), 5)
+		ctxB, doneB := r.chunks.begin(t.Context(), testJobID(3), opt.Some(tnB), 0)
+		ctxNone, doneNone := r.chunks.begin(t.Context(), testJobID(4), opt.None[keyspace.Tenant](), 0)
+		defer doneB()
+		defer doneNone()
+
+		barrierErr := make(chan error, 1)
+		go func() {
+			barrierErr <- r.AwaitStopBarrier(t.Context(), queryprocessor.StopTenantJobs{Tenant: tnA}, 0)
+		}()
+		synctest.Wait()
+		if ctxA1.Err() == nil || ctxA2.Err() == nil {
+			t.Fatalf("tenant A chunk contexts = (%v, %v), want both canceled", ctxA1.Err(), ctxA2.Err())
+		}
+		if ctxB.Err() != nil {
+			t.Fatalf("tenant B chunk canceled: %v", ctxB.Err())
+		}
+		if ctxNone.Err() != nil {
+			t.Fatalf("tenantless chunk canceled: %v", ctxNone.Err())
+		}
+		doneA1()
+		synctest.Wait()
+		select {
+		case err := <-barrierErr:
+			t.Fatalf("barrier returned before second tenant A chunk exited: %v", err)
+		default:
+		}
+		doneA2()
+		synctest.Wait()
+		if err := <-barrierErr; err != nil {
+			t.Fatalf("AwaitStopBarrier = %v, want nil", err)
+		}
+		if len(f.syncCalls) != 0 {
+			t.Fatalf("syncCalls = %v, want none when commitLSN == 0", f.syncCalls)
+		}
+		for _, wkr := range r.workers {
+			if wkr.sweepNeeded.Load() {
+				t.Fatalf("shard %s sweepNeeded = true, want false", wkr.shardID)
+			}
+		}
+
+		// Context cancellation while waiting for a tenant chunk exits promptly.
+		_, doneWait := r.chunks.begin(t.Context(), testJobID(5), opt.Some(tnA), 0)
+		defer doneWait()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := r.AwaitStopBarrier(ctx, queryprocessor.StopTenantJobs{Tenant: tnA}, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("AwaitStopBarrier canceled = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestAwaitStopBarrierTenantJobsWithoutTenantFailsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		r.cfg.Store(&cfg)
+		for _, wkr := range r.workers {
+			wkr.sweepNeeded.Store(false)
+		}
+		chunkCtx, done := r.chunks.begin(t.Context(), testJobID(1), opt.Some(keyspace.ForTenant(1, "a")), 0)
+		defer done()
+
+		barrierErr := make(chan error, 1)
+		go func() {
+			barrierErr <- r.AwaitStopBarrier(t.Context(), queryprocessor.StopTenantJobs{}, 42)
+		}()
+		synctest.Wait()
+		if chunkCtx.Err() != nil {
+			t.Error("a barrier without a tenant canceled a running chunk")
 		}
 		done()
 		synctest.Wait()

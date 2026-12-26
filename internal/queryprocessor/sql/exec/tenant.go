@@ -2,7 +2,6 @@ package exec
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math"
 
@@ -90,12 +89,9 @@ func (ta tenantAdmin) keyspaceTenant(stmt string) (keyspace.Tenant, error) {
 }
 
 func decodeTenantActiveDMLJob(ktn keyspace.Tenant, key, value []byte) (jobfmt.JobRecord, jobfmt.DMLJobSpec, jobfmt.DMLSingleTenant, error) {
-	gotTn, jid, err := keyspace.DecodeActiveDmlJobKey(key)
+	_, jid, err := keyspace.DecodeActiveDmlJobKey(key)
 	if err != nil {
 		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(err)
-	}
-	if gotTn != ktn {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(errors.New("active_dml_job key tenant does not match scan scope"))
 	}
 	rec, err := jobfmt.DecodeJobRecord(value)
 	if err != nil {
@@ -204,16 +200,10 @@ func (ta tenantAdmin) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, e
 		if lerr != nil {
 			return Result{}, lerr
 		}
-		if step == commitrequest.FenceReplace && !fenced {
-			return Result{}, nil
-		}
 		if fenced {
 			cur, derr := keyspace.DecodeTenantFence(rawFence)
 			if derr != nil {
 				return Result{}, dberr.Internal(derr)
-			}
-			if step == commitrequest.FenceReplace && cur.FenceID != replace {
-				return Result{}, nil
 			}
 			pre, _ := ta.tx.FencePrecondition()
 			if cur.TokenDigest != pre.Token.Sum() {

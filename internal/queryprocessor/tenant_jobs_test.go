@@ -3,8 +3,14 @@ package queryprocessor
 import (
 	"bytes"
 	"context"
+	"errors"
+	"log/slog"
+	"math"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -17,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
@@ -24,31 +31,57 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-type recordedBarrier struct {
-	mu      sync.Mutex
-	tenants []keyspace.Tenant
-	jobs    []StopOneJob
+type tenantBarrierCall struct {
+	target    StopBarrierTarget
+	commitLSN logentry.LSN
+	ctxCause  error
 }
 
-func (b *recordedBarrier) CancelAndWaitTenant(_ context.Context, tn keyspace.Tenant) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.tenants = append(b.tenants, tn)
-	return nil
+type recordingBarrierRouter struct {
+	ShardRouter
+	mu    sync.Mutex
+	calls []tenantBarrierCall
+	err   error
 }
 
-func (b *recordedBarrier) CancelAndWaitJob(_ context.Context, jobID ids.JobID, stopSeq uint64) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.jobs = append(b.jobs, StopOneJob{JobID: jobID, StopSeq: stopSeq})
-	return nil
+func (r *recordingBarrierRouter) AwaitJobStopBarrier(ctx context.Context, target StopBarrierTarget, commitLSN logentry.LSN) error {
+	r.mu.Lock()
+	r.calls = append(r.calls, tenantBarrierCall{
+		target:    target,
+		commitLSN: commitLSN,
+		ctxCause:  context.Cause(ctx),
+	})
+	err := r.err
+	r.mu.Unlock()
+	return err
 }
 
-func (b *recordedBarrier) take() (tenants []keyspace.Tenant, jobs []StopOneJob) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	tenants, jobs = b.tenants, b.jobs
-	b.tenants, b.jobs = nil, nil
+func (r *recordingBarrierRouter) take() []tenantBarrierCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.calls
+	r.calls = nil
+	return out
+}
+
+func (r *recordingBarrierRouter) takeSplit(t *testing.T) (tenants []keyspace.Tenant, jobs []StopOneJob) {
+	t.Helper()
+	for _, c := range r.take() {
+		if c.commitLSN != 0 {
+			t.Fatalf("tenant barrier commitLSN = %d, want 0 (local drain only)", c.commitLSN)
+		}
+		if c.ctxCause != nil {
+			t.Fatalf("tenant barrier ctx canceled with %v", c.ctxCause)
+		}
+		switch tgt := c.target.(type) {
+		case StopTenantJobs:
+			tenants = append(tenants, tgt.Tenant)
+		case StopOneJob:
+			jobs = append(jobs, tgt)
+		default:
+			t.Fatalf("unexpected stop barrier target %T", c.target)
+		}
+	}
 	return tenants, jobs
 }
 
@@ -207,9 +240,9 @@ func hasSpanRead(reqs []commitrequest.Request, want keyspace.Span) bool {
 
 func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	f := newFenceTest(t)
-	barrier := &recordedBarrier{}
+	barrier := &recordingBarrierRouter{ShardRouter: f.l.router}
 	recAdj := &recordingAdj{Adjudicator: f.l.adj}
-	f.l.jobBarrier = barrier
+	f.l.router = barrier
 	f.l.adj = recAdj
 
 	tblID := tableIDOf(t, f.l, "r")
@@ -243,7 +276,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if !hasSpanRead(recAdj.takeReqs(), activeSpanA) {
 		t.Fatal("initial FENCE TENANT did not record ActiveDmlJobSpan OCC read")
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 1 || tenants[0] != ktnA || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktnA || len(jobs) != 0 {
 		t.Fatalf("initial FENCE barrier = (%v, %v), want tenant A only", tenants, jobs)
 	}
 	rec, sc := readActiveDMLJob(t, f.l, kUnbound)
@@ -276,7 +309,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 
 	// Wrong fence_id on REPLACE rejects without mutating 0x2a or invoking barrier.
 	f.wantFenced("REPLACE with wrong fence_id", f.run(tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.Max()))), firstID)
-	if tenants, jobs := barrier.take(); len(tenants) != 0 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 0 || len(jobs) != 0 {
 		t.Fatalf("rejected REPLACE invoked barrier: (%v, %v)", tenants, jobs)
 	}
 	rec, sc = readActiveDMLJob(t, f.l, kRunA)
@@ -291,7 +324,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if len(f.fences()) != 1 {
 		t.Fatalf("rejected UNFENCE removed fence: %v", f.fences())
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 0 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 0 || len(jobs) != 0 {
 		t.Fatalf("rejected UNFENCE invoked barrier: (%v, %v)", tenants, jobs)
 	}
 
@@ -305,7 +338,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("dry-run REPLACE: %v", err)
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 0 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 0 || len(jobs) != 0 {
 		t.Fatalf("dry-run REPLACE invoked barrier: (%v, %v)", tenants, jobs)
 	}
 	rec, sc = readActiveDMLJob(t, f.l, kRunA)
@@ -318,7 +351,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if !hasSpanRead(recAdj.takeReqs(), activeSpanA) {
 		t.Fatal("FENCE TENANT REPLACE did not record ActiveDmlJobSpan OCC read")
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 1 || tenants[0] != ktnA || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktnA || len(jobs) != 0 {
 		t.Fatalf("REPLACE barrier = (%v, %v), want tenant A only", tenants, jobs)
 	}
 	rec, sc = readActiveDMLJob(t, f.l, kRunA)
@@ -354,7 +387,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 
 	// FENCE TENANT FORCE (tb -> tc) clears jobs bound to superseded tb (jOtherDigest).
 	f.ok("FENCE TENANT FORCE tb->tc", tc, step("FENCE TENANT FORCE"))
-	if tenants, jobs := barrier.take(); len(tenants) != 1 || tenants[0] != ktnA || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktnA || len(jobs) != 0 {
 		t.Fatalf("FENCE FORCE barrier = (%v, %v), want tenant A only", tenants, jobs)
 	}
 	rec, sc = readActiveDMLJob(t, f.l, kOtherDigest)
@@ -373,7 +406,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if len(f.fences()) != 0 {
 		t.Fatalf("fences after UNFENCE = %v, want empty", f.fences())
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 0 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 0 || len(jobs) != 0 {
 		t.Fatalf("plain UNFENCE invoked barrier unexpectedly: (%v, %v)", tenants, jobs)
 	}
 
@@ -400,7 +433,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("dry-run UNFENCE FORCE: %v", err)
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 0 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 0 || len(jobs) != 0 {
 		t.Fatalf("dry-run UNFENCE FORCE invoked barrier: (%v, %v)", tenants, jobs)
 	}
 	rec, sc = readActiveDMLJob(t, f.l, kR)
@@ -427,9 +460,9 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != 11 {
 		t.Fatalf("jR after UNFENCE FORCE = (%s, %d), want (PAUSED, 11)", rec.State(), rec.StopSeq)
 	}
-	tenants, jobs := barrier.take()
+	tenants, jobs := barrier.takeSplit(t)
 	if len(tenants) != 0 {
-		t.Fatalf("UNFENCE FORCE unexpectedly called CancelAndWaitTenant: %v", tenants)
+		t.Fatalf("UNFENCE FORCE unexpectedly called StopTenantJobs: %v", tenants)
 	}
 	wantJobs := []StopOneJob{{JobID: jP, StopSeq: 5}, {JobID: jR, StopSeq: 11}}
 	if len(jobs) != len(wantJobs) || jobs[0] != wantJobs[0] || jobs[1] != wantJobs[1] {
@@ -454,7 +487,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != 9 {
 		t.Fatalf("jCombo after REPLACE+UNFENCE = (%s, %d), want (PAUSED, 9)", rec.State(), rec.StopSeq)
 	}
-	if tenants, _ := barrier.take(); len(tenants) != 1 || tenants[0] != ktnA {
+	if tenants, _ := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktnA {
 		t.Fatalf("REPLACE+UNFENCE barrier tenants = %v, want [%v]", tenants, ktnA)
 	}
 
@@ -474,7 +507,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != 3 {
 		t.Fatalf("jInt after interactive REPLACE = (%s, %d), want (PAUSED, 3)", rec.State(), rec.StopSeq)
 	}
-	if tenants, _ := barrier.take(); len(tenants) != 1 || tenants[0] != ktnA {
+	if tenants, _ := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktnA {
 		t.Fatalf("interactive REPLACE barrier tenants = %v, want [%v]", tenants, ktnA)
 	}
 	jInt2 := testJobID(t, 0x76)
@@ -487,7 +520,7 @@ func TestFenceUnfenceTenantActiveDMLJobTransitions(t *testing.T) {
 	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != 5 {
 		t.Fatalf("jInt2 after interactive UNFENCE FORCE = (%s, %d), want (PAUSED, 5)", rec.State(), rec.StopSeq)
 	}
-	if _, jobs := barrier.take(); len(jobs) != 1 || jobs[0] != (StopOneJob{JobID: jInt2, StopSeq: 5}) {
+	if _, jobs := barrier.takeSplit(t); len(jobs) != 1 || jobs[0] != (StopOneJob{JobID: jInt2, StopSeq: 5}) {
 		t.Fatalf("interactive UNFENCE FORCE barrier jobs = %v, want [{%s 5}]", jobs, jInt2)
 	}
 
@@ -545,9 +578,9 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 	metaProc.router = router
 	defer func() { metaProc.router = e.router }()
 
-	barrier := &recordedBarrier{}
+	barrier := &recordingBarrierRouter{ShardRouter: router}
 	recAdj := &recordingAdj{Adjudicator: tenantProc.adj}
-	tenantProc.jobBarrier = barrier
+	tenantProc.router = barrier
 	tenantProc.adj = recAdj
 	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, openLeaseView(tenantProc))
 
@@ -683,7 +716,7 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 		Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
 	})
 	wantReason(t, "undrained PURGE TENANT", err, reasons.TenantNotDrained)
-	if tenants, jobs := barrier.take(); len(tenants) != 0 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 0 || len(jobs) != 0 {
 		t.Fatalf("failed PURGE invoked barrier: (%v, %v)", tenants, jobs)
 	}
 	if got := readStoredLease(t, metaProc, onlyTbl, shardID); got != epOnly {
@@ -745,7 +778,7 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 			t.Fatalf("PURGE TENANT FORCE mutated 0x27 job_progress key: %T %x", m, key)
 		}
 	}
-	if tenants, jobs := barrier.take(); len(tenants) != 1 || tenants[0] != ktn1 || len(jobs) != 0 {
+	if tenants, jobs := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktn1 || len(jobs) != 0 {
 		t.Fatalf("PURGE barrier = (%v, %v), want [%v]", tenants, jobs, ktn1)
 	}
 	if got := readStoredLease(t, metaProc, onlyTbl, shardID); got != 0 {
@@ -782,7 +815,7 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("interactive PURGE TENANT FORCE with failing Meta sync: %v", err)
 	}
-	if tenants, _ := barrier.take(); len(tenants) != 1 || tenants[0] != ktn2 {
+	if tenants, _ := barrier.takeSplit(t); len(tenants) != 1 || tenants[0] != ktn2 {
 		t.Fatalf("interactive PURGE barrier tenants = %v, want [%v]", tenants, ktn2)
 	}
 	v, err = tenantProc.storage.View()
@@ -805,5 +838,683 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 	}
 	if got := readStoredLease(t, metaProc, sharedTbl, shardID); got != 0 {
 		t.Fatalf("shared_t lease survived interactive 1->0 PURGE: epoch=%d", got)
+	}
+}
+
+type hookAdjTenant struct {
+	Adjudicator
+	commitFn func(ctx context.Context, req commitrequest.Request, next func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error)
+}
+
+func (a *hookAdjTenant) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if a.commitFn != nil {
+		return a.commitFn(ctx, req, a.Adjudicator.Commit)
+	}
+	return a.Adjudicator.Commit(ctx, req)
+}
+
+type ctxCapturingMetaClient struct {
+	mu          sync.Mutex
+	readCalls   int
+	syncs       int
+	readCtxErr  error
+	block       bool
+	sawDeadline bool
+	bound       ids.LeaseEpoch
+}
+
+func (m *ctxCapturingMetaClient) Acquire(context.Context, ids.ObjectID, ids.ShardID) (ids.LeaseEpoch, error) {
+	return 1, nil
+}
+
+func (m *ctxCapturingMetaClient) Release(context.Context, ids.ObjectID, ids.ShardID, ids.LeaseEpoch) error {
+	return nil
+}
+
+func (m *ctxCapturingMetaClient) ReadBound(ctx context.Context) (ids.LeaseEpoch, error) {
+	_, hasDeadline := ctx.Deadline()
+	m.mu.Lock()
+	m.readCalls++
+	m.readCtxErr = ctx.Err()
+	m.sawDeadline = hasDeadline
+	block := m.block
+	bound := m.bound
+	m.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	if bound == 0 {
+		return 1, nil
+	}
+	return bound, nil
+}
+
+func (m *ctxCapturingMetaClient) Sync(context.Context, ids.ShardID, ids.LeaseEpoch, map[ids.ObjectID]ids.LeaseEpoch, []ids.ObjectID) error {
+	m.mu.Lock()
+	m.syncs++
+	m.mu.Unlock()
+	return nil
+}
+
+type recordingCommitMetrics struct {
+	noMetrics
+	mu   sync.Mutex
+	took []time.Duration
+}
+
+func (m *recordingCommitMetrics) TxCommitTook(d time.Duration) {
+	m.mu.Lock()
+	m.took = append(m.took, d)
+	m.mu.Unlock()
+}
+
+type neverApplyStorage struct {
+	Storage
+	holdFrom logentry.LSN
+	onWait   func(logentry.LSN)
+}
+
+func (s neverApplyStorage) Wait(lsn logentry.LSN) <-chan struct{} {
+	if lsn >= s.holdFrom {
+		if s.onWait != nil {
+			s.onWait(lsn)
+		}
+		return make(chan struct{})
+	}
+	return s.Storage.Wait(lsn)
+}
+
+// A KILL QUERY that loses to Commit must not cancel post-commit drain or
+// eager PURGE lease sync, and must not return context canceled to the client.
+func TestKillDuringCommitDoesNotCancelTenantBarrierOrPurge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stmt      string
+		token     fencetoken.Digest
+		wantFence bool
+		purge     bool
+	}{
+		{name: "FENCE TENANT", stmt: "FENCE TENANT", token: testFenceToken(t, 1), wantFence: true},
+		{name: "PURGE TENANT FORCE", stmt: "PURGE TENANT FORCE", purge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFenceTest(t)
+				barrier := &recordingBarrierRouter{ShardRouter: f.l.router}
+				f.l.router = barrier
+				meta := &ctxCapturingMetaClient{bound: 1}
+				f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+				var seededKey []byte
+				if tc.purge {
+					seededKey = seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x01), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
+				}
+
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var once sync.Once
+				f.l.adj = &hookAdjTenant{
+					Adjudicator: f.l.adj,
+					commitFn: func(ctx context.Context, req commitrequest.Request, next func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+						return next(ctx, req)
+					},
+				}
+
+				var (
+					execErr error
+					killWon bool
+					killErr error
+				)
+				execDone := make(chan struct{})
+				go func() {
+					defer close(execDone)
+					execErr = f.run(tc.token, step(tc.stmt))
+				}()
+				<-entered
+				snap := f.l.inFlight.List()
+				if len(snap) != 1 {
+					t.Fatalf("in-flight entries = %d, want 1", len(snap))
+				}
+				killDone := make(chan struct{})
+				go func() {
+					defer close(killDone)
+					killWon, killErr = f.l.inFlight.Kill(t.Context(), snap[0].ID, nil)
+				}()
+				synctest.Wait()
+				close(release)
+				<-execDone
+				<-killDone
+
+				if execErr != nil {
+					t.Fatalf("%s returned err = %v, want nil after losing KILL QUERY", tc.name, execErr)
+				}
+				if killErr != nil || killWon {
+					t.Fatalf("Kill = (%t, %v), want (false, nil)", killWon, killErr)
+				}
+				calls := barrier.take()
+				if len(calls) != 1 {
+					t.Fatalf("barrier calls = %d, want 1", len(calls))
+				}
+				if calls[0].ctxCause != nil {
+					t.Fatalf("barrier ctx canceled by %v, want nil", calls[0].ctxCause)
+				}
+				if tc.wantFence && len(f.fences()) != 1 {
+					t.Fatalf("fences = %v, want 1 fence", f.fences())
+				}
+				if tc.purge {
+					meta.mu.Lock()
+					readCalls, readCtxErr, syncs := meta.readCalls, meta.readCtxErr, meta.syncs
+					meta.mu.Unlock()
+					if readCalls != 1 || readCtxErr != nil || syncs != 1 {
+						t.Fatalf("purge meta sync = (readCalls=%d, readCtxErr=%v, syncs=%d), want (1, nil, 1)", readCalls, readCtxErr, syncs)
+					}
+					v, err := f.l.storage.View()
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, found, gerr := v.Get(seededKey)
+					_ = v.Close()
+					if gerr != nil || found {
+						t.Fatalf("purged key still exists: found=%t err=%v", found, gerr)
+					}
+				}
+			})
+		})
+	}
+}
+
+// RUNNING -> PAUSED transitions made by FENCE REPLACE, FENCE FORCE, and
+// UNFENCE FORCE emit job_state_changed(PAUSED) across batch, interactive, and
+// unknown-then-applied paths, and emit nothing when rejected, aborted, or
+// deleted in the same transaction by PURGE TENANT FORCE.
+func TestTenantPauseEmitsJobStateChangedEvents(t *testing.T) {
+	f := newFenceTest(t)
+	var logBuf bytes.Buffer
+	f.l.logger = logging.New(&logBuf, slog.LevelDebug)
+	barrier := &recordingBarrierRouter{ShardRouter: f.l.router}
+	f.l.router = barrier
+	tblID := tableIDOf(t, f.l, "r")
+	ta, tb, tc := testFenceToken(t, 1), testFenceToken(t, 2), testFenceToken(t, 3)
+	var none fencetoken.Digest
+	boundA := jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}
+	boundB := jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tb.Sum()}
+	boundC := jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tc.Sum()}
+	failure := jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"}
+
+	f.ok("initial FENCE", ta, step("FENCE TENANT"))
+	firstID := f.fences()[0]
+	jRun := testJobID(t, 0x11)
+	jPaused := testJobID(t, 0x12)
+	jFailed := testJobID(t, 0x13)
+	jUnbound := testJobID(t, 0x14)
+	seedActiveDMLJob(t, f.l, f.tn, jRun, tblID, 1, boundA, jobfmt.StatusRunning{}, 1)
+	seedActiveDMLJob(t, f.l, f.tn, jPaused, tblID, 1, boundA, jobfmt.StatusPaused{}, 2)
+	seedActiveDMLJob(t, f.l, f.tn, jFailed, tblID, 1, boundA, jobfmt.StatusFailed{FinishedAt: opt.None[ids.EpochMicros](), Failure: failure, FailedTenant: opt.None[jobfmt.JobTenantRef]()}, 3)
+	seedActiveDMLJob(t, f.l, f.tn, jUnbound, tblID, 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 4)
+
+	// Rejected FENCE REPLACE emits 0 job_state_changed events.
+	logBuf.Reset()
+	f.wantFenced("rejected REPLACE", f.run(tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.Max()))), firstID)
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 0 {
+		t.Fatalf("rejected REPLACE emitted %d job_state_changed events: %s", got, logBuf.String())
+	}
+
+	// Aborted commit (interactive transaction does not retry) emits 0 job_state_changed events.
+	realAdj := f.l.adj
+	f.l.adj = &hookAdjTenant{
+		Adjudicator: realAdj,
+		commitFn: func(_ context.Context, _ commitrequest.Request, _ func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.HistoryLimit}, nil
+		},
+	}
+	logBuf.Reset()
+	if err := f.execInteractive(internalcap.MintLoopbackDataTx(), tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.MustParse(firstID)))); !errors.Is(err, errConflict) {
+		wantReason(t, "aborted interactive REPLACE", err, reasons.TxConflict)
+	}
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 0 {
+		t.Fatalf("aborted REPLACE emitted %d job_state_changed events: %s", got, logBuf.String())
+	}
+	f.l.adj = realAdj
+
+	// FENCE REPLACE emits exactly 1 job_state_changed for jRun only (not already-PAUSED, FAILED, or unbound).
+	logBuf.Reset()
+	f.ok("FENCE REPLACE ta->tb", tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.MustParse(firstID))))
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 1 ||
+		!strings.Contains(logBuf.String(), `"job_id":"`+jRun.String()+`"`) ||
+		!strings.Contains(logBuf.String(), `"kind":"DML"`) ||
+		!strings.Contains(logBuf.String(), `"state":"PAUSED"`) {
+		t.Fatalf("FENCE REPLACE logs = %s, want 1 job_state_changed(DML, PAUSED) for %s", logBuf.String(), jRun)
+	}
+
+	// FENCE FORCE emits 1 job_state_changed for the bound RUNNING job.
+	jForce := testJobID(t, 0x21)
+	seedActiveDMLJob(t, f.l, f.tn, jForce, tblID, 1, boundB, jobfmt.StatusRunning{}, 1)
+	logBuf.Reset()
+	f.ok("FENCE FORCE tb->tc", tc, step("FENCE TENANT FORCE"))
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 1 || !strings.Contains(logBuf.String(), `"job_id":"`+jForce.String()+`"`) {
+		t.Fatalf("FENCE FORCE logs = %s, want 1 job_state_changed for %s", logBuf.String(), jForce)
+	}
+
+	// UNFENCE FORCE emits 1 job_state_changed for the bound RUNNING job only (not already-PAUSED).
+	jUFRun := testJobID(t, 0x31)
+	jUFPaused := testJobID(t, 0x32)
+	seedActiveDMLJob(t, f.l, f.tn, jUFRun, tblID, 1, boundC, jobfmt.StatusRunning{}, 1)
+	seedActiveDMLJob(t, f.l, f.tn, jUFPaused, tblID, 1, boundC, jobfmt.StatusPaused{}, 2)
+	logBuf.Reset()
+	f.ok("UNFENCE FORCE", none, step("UNFENCE TENANT FORCE"))
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 1 || !strings.Contains(logBuf.String(), `"job_id":"`+jUFRun.String()+`"`) {
+		t.Fatalf("UNFENCE FORCE logs = %s, want 1 job_state_changed for %s", logBuf.String(), jUFRun)
+	}
+
+	// Interactive UNFENCE FORCE emits 1 job_state_changed for the bound RUNNING job.
+	f.ok("re-fence with ta", ta, step("FENCE TENANT"))
+	jInt := testJobID(t, 0x41)
+	seedActiveDMLJob(t, f.l, f.tn, jInt, tblID, 1, boundA, jobfmt.StatusRunning{}, 1)
+	logBuf.Reset()
+	if err := f.execInteractive(internalcap.MintLoopbackDataTx(), none, step("UNFENCE TENANT FORCE")); err != nil {
+		t.Fatalf("interactive UNFENCE FORCE: %v", err)
+	}
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 1 || !strings.Contains(logBuf.String(), `"job_id":"`+jInt.String()+`"`) {
+		t.Fatalf("interactive UNFENCE FORCE logs = %s, want 1 job_state_changed for %s", logBuf.String(), jInt)
+	}
+
+	// FENCE REPLACE + PURGE TENANT FORCE in one tx deletes 0x2a and emits 0 job_state_changed events.
+	f.ok("re-fence for combo purge", ta, step("FENCE TENANT"))
+	comboID := f.fences()[0]
+	jCombo := testJobID(t, 0x51)
+	seedActiveDMLJob(t, f.l, f.tn, jCombo, tblID, 1, boundA, jobfmt.StatusRunning{}, 1)
+	logBuf.Reset()
+	f.ok("FENCE REPLACE + PURGE FORCE", tb,
+		step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.MustParse(comboID))),
+		step("PURGE TENANT FORCE"),
+	)
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 0 {
+		t.Fatalf("FENCE REPLACE + PURGE emitted %d job_state_changed events: %s", got, logBuf.String())
+	}
+
+	// Unknown commit buffers job_state_changed in pendingAudits and emits only on apply (not on drop).
+	f.ok("re-fence for unknown", tb, step("FENCE TENANT"))
+	jUnk := testJobID(t, 0x61)
+	seedActiveDMLJob(t, f.l, f.tn, jUnk, tblID, 1, boundB, jobfmt.StatusRunning{}, 1)
+	ticketApply := logentry.NewTicket(1, 901)
+	f.l.adj = &hookAdjTenant{
+		Adjudicator: realAdj,
+		commitFn: func(_ context.Context, _ commitrequest.Request, _ func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Unknown, Ticket: ticketApply, Err: context.Canceled}, nil
+		},
+	}
+	logBuf.Reset()
+	if err := f.run(tc, step("FENCE TENANT FORCE")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unknown FENCE FORCE err = %v, want context.Canceled", err)
+	}
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 0 {
+		t.Fatalf("unknown FENCE FORCE emitted %d events before Flush: %s", got, logBuf.String())
+	}
+	f.l.pendingAudits.Flush(ticketApply.LSN())
+	f.l.pendingAudits.Flush(ticketApply.LSN())
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 1 || !strings.Contains(logBuf.String(), `"job_id":"`+jUnk.String()+`"`) || !strings.Contains(logBuf.String(), `"state":"PAUSED"`) {
+		t.Fatalf("unknown FENCE FORCE after Flush logs = %s, want 1 job_state_changed(PAUSED) for %s", logBuf.String(), jUnk)
+	}
+
+	// Unknown commit discarded before apply emits 0 job_state_changed events.
+	ticketDrop := logentry.NewTicket(1, 902)
+	f.l.adj = &hookAdjTenant{
+		Adjudicator: realAdj,
+		commitFn: func(_ context.Context, _ commitrequest.Request, _ func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Unknown, Ticket: ticketDrop, Err: context.Canceled}, nil
+		},
+	}
+	logBuf.Reset()
+	if err := f.run(tc, step("FENCE TENANT FORCE")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unknown dropped FENCE FORCE err = %v, want context.Canceled", err)
+	}
+	f.l.pendingAudits.Discard()
+	f.l.pendingAudits.Flush(ticketDrop.LSN())
+	f.l.adj = realAdj
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 0 {
+		t.Fatalf("discarded unknown FENCE FORCE emitted %d job_state_changed events: %s", got, logBuf.String())
+	}
+}
+
+// PURGE TENANT bounds eager Meta lease sync to purgeLeaseSyncTimeout and
+// observes TxCommitTook before the eager sync starts.
+func TestPurgeTenantBoundsMetaLeaseSyncAndExcludesItFromCommitMetric(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFenceTest(t)
+		f.l.wall = clock.Real{}
+		var logBuf bytes.Buffer
+		f.l.logger = logging.New(&logBuf, slog.LevelDebug)
+		recMetrics := &recordingCommitMetrics{}
+		f.l.metrics = recMetrics
+		meta := &ctxCapturingMetaClient{block: true}
+		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		start := f.l.wall.Now()
+		_, _, err := f.l.ExecuteBatch(ctx, Batch{
+			Tenant: f.tn,
+			Steps:  []Step{step("PURGE TENANT FORCE")},
+			Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		elapsed := f.l.wall.Now().Sub(start)
+		if err != nil {
+			t.Fatalf("PURGE TENANT FORCE with stalled Meta returned %v, want nil", err)
+		}
+		if elapsed != purgeLeaseSyncTimeout {
+			t.Fatalf("PURGE TENANT FORCE elapsed = %v, want bounded %v", elapsed, purgeLeaseSyncTimeout)
+		}
+		meta.mu.Lock()
+		sawDeadline, readCalls := meta.sawDeadline, meta.readCalls
+		meta.mu.Unlock()
+		if readCalls != 1 || !sawDeadline {
+			t.Fatalf("meta ReadBound = (calls=%d, sawDeadline=%t), want (1, true)", readCalls, sawDeadline)
+		}
+		recMetrics.mu.Lock()
+		took := recMetrics.took
+		recMetrics.mu.Unlock()
+		if len(took) != 1 || took[0] >= purgeLeaseSyncTimeout {
+			t.Fatalf("TxCommitTook = %v, want 1 observation < %v", took, purgeLeaseSyncTimeout)
+		}
+		if !strings.Contains(logBuf.String(), "table job lease sync failed after purge") || !strings.Contains(logBuf.String(), "context deadline exceeded") {
+			t.Fatalf("missing lease sync timeout log: %s", logBuf.String())
+		}
+	})
+}
+
+// On PURGE TENANT, lease sync still runs when the local chunk barrier
+// fails (and the barrier error is returned), and a failed lease sync emits a
+// structured debug log while PURGE succeeds.
+func TestPurgeTenantBarrierErrorStillSyncsLeasesAndLogsSyncError(t *testing.T) {
+	t.Run("barrier error still syncs leases", func(t *testing.T) {
+		f := newFenceTest(t)
+		wantErr := errors.New("tenant drain failed")
+		f.l.router = &recordingBarrierRouter{ShardRouter: f.l.router, err: wantErr}
+		meta := &ctxCapturingMetaClient{bound: 1}
+		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+		key := seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x01), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
+
+		err := f.run(fencetoken.Digest{}, step("PURGE TENANT FORCE"))
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("PURGE TENANT FORCE err = %v, want %v", err, wantErr)
+		}
+		meta.mu.Lock()
+		syncs := meta.syncs
+		meta.mu.Unlock()
+		if syncs != 1 {
+			t.Fatalf("meta Sync calls after barrier error = %d, want 1", syncs)
+		}
+		v, verr := f.l.storage.View()
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		_, found, gerr := v.Get(key)
+		_ = v.Close()
+		if gerr != nil || found {
+			t.Fatalf("purged key still exists: found=%t err=%v", found, gerr)
+		}
+	})
+
+	t.Run("failed lease sync logs error while purge succeeds", func(t *testing.T) {
+		f := newFenceTest(t)
+		var logBuf bytes.Buffer
+		f.l.logger = logging.New(&logBuf, slog.LevelDebug)
+		f.l.router = &recordingBarrierRouter{ShardRouter: f.l.router}
+		f.l.leases = joblease.NewTracker("shard_1", false, failingMetaClient{err: dberr.New(reasons.LeaderUnavailable, "meta down")}, openLeaseView(f.l))
+		key := seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x02), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
+
+		if err := f.run(fencetoken.Digest{}, step("PURGE TENANT FORCE")); err != nil {
+			t.Fatalf("PURGE TENANT FORCE with failing lease sync = %v, want nil", err)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "table job lease sync failed after purge") ||
+			!strings.Contains(logs, `"shard_id":"\"shard_1\""`) ||
+			!strings.Contains(logs, `"error":"meta down"`) {
+			t.Fatalf("logs = %s, want lease sync failure with shard_id and meta down", logs)
+		}
+		v, verr := f.l.storage.View()
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		_, found, gerr := v.Get(key)
+		_ = v.Close()
+		if gerr != nil || found {
+			t.Fatalf("purged key still exists: found=%t err=%v", found, gerr)
+		}
+	})
+}
+
+// Guard rejections for mismatched record ID, mismatched scope tenant
+// (type ID and tenant ID), and terminal status in 0x2a.
+func TestTenantActiveDMLJobGuardRejections(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(t *testing.T, f *fenceTest, ktn keyspace.Tenant, tblID ids.ObjectID, ta fencetoken.Digest) ([]byte, []byte)
+	}{
+		{
+			name: "record ID mismatches key job ID",
+			build: func(t *testing.T, f *fenceTest, ktn keyspace.Tenant, tblID ids.ObjectID, ta fencetoken.Digest) ([]byte, []byte) {
+				key, err := keyspace.ActiveDmlJobKey(ktn, testJobID(t, 0x01))
+				if err != nil {
+					t.Fatal(err)
+				}
+				val, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+					ID:            testJobID(t, 0x02),
+					Statement:     "",
+					Status:        jobfmt.StatusRunning{},
+					ProcessedRows: 0,
+					StartedAt:     10,
+					StopSeq:       0,
+					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+					Spec: jobfmt.DMLJobSpec{
+						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
+						Statement:     jobfmt.DMLUpdate{},
+						TargetTableID: tblID,
+						FrozenNow:     10,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return key, val
+			},
+		},
+		{
+			name: "scope tenant type mismatches key tenant type",
+			build: func(t *testing.T, f *fenceTest, ktn keyspace.Tenant, tblID ids.ObjectID, ta fencetoken.Digest) ([]byte, []byte) {
+				jid := testJobID(t, 0x03)
+				key, err := keyspace.ActiveDmlJobKey(ktn, jid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				val, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+					ID:            jid,
+					Statement:     "",
+					Status:        jobfmt.StatusRunning{},
+					ProcessedRows: 0,
+					StartedAt:     10,
+					StopSeq:       0,
+					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+					Spec: jobfmt.DMLJobSpec{
+						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID() + 1, ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
+						Statement:     jobfmt.DMLUpdate{},
+						TargetTableID: tblID,
+						FrozenNow:     10,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return key, val
+			},
+		},
+		{
+			name: "scope tenant ID mismatches key tenant ID",
+			build: func(t *testing.T, f *fenceTest, ktn keyspace.Tenant, tblID ids.ObjectID, ta fencetoken.Digest) ([]byte, []byte) {
+				jid := testJobID(t, 0x04)
+				key, err := keyspace.ActiveDmlJobKey(ktn, jid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				val, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+					ID:            jid,
+					Statement:     "",
+					Status:        jobfmt.StatusRunning{},
+					ProcessedRows: 0,
+					StartedAt:     10,
+					StopSeq:       0,
+					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+					Spec: jobfmt.DMLJobSpec{
+						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "b"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
+						Statement:     jobfmt.DMLUpdate{},
+						TargetTableID: tblID,
+						FrozenNow:     10,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return key, val
+			},
+		},
+		{
+			name: "terminal status in 0x2a",
+			build: func(t *testing.T, f *fenceTest, ktn keyspace.Tenant, tblID ids.ObjectID, ta fencetoken.Digest) ([]byte, []byte) {
+				jid := testJobID(t, 0x05)
+				key, err := keyspace.ActiveDmlJobKey(ktn, jid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				val, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+					ID:            jid,
+					Statement:     "",
+					Status:        jobfmt.StatusSucceeded{FinishedAt: 1},
+					ProcessedRows: 0,
+					StartedAt:     10,
+					StopSeq:       0,
+					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+					Spec: jobfmt.DMLJobSpec{
+						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
+						Statement:     jobfmt.DMLUpdate{},
+						TargetTableID: tblID,
+						FrozenNow:     10,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return key, val
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFenceTest(t)
+			ta := testFenceToken(t, 1)
+			var none fencetoken.Digest
+			f.ok("FENCE TENANT", ta, step("FENCE TENANT"))
+			ktn := keyspace.ForTenant(f.tn.TypeID(), "a")
+			key, val := tc.build(t, f, ktn, tableIDOf(t, f.l, "r"), ta)
+			commitDirectKV(t, f.l, logentry.TablePut{Key: key, Value: val})
+			wantReason(t, "FENCE", f.run(ta, step("FENCE TENANT")), reasons.Internal)
+			wantReason(t, "UNFENCE", f.run(ta, step("UNFENCE TENANT")), reasons.Internal)
+			wantReason(t, "UNFENCE FORCE", f.run(none, step("UNFENCE TENANT FORCE")), reasons.Internal)
+		})
+	}
+}
+
+// StopSeq == math.MaxUint64 saturates instead of wrapping to 0.
+func TestTenantStopSeqAtMaxUint64DoesNotWrap(t *testing.T) {
+	f := newFenceTest(t)
+	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
+	tblID := tableIDOf(t, f.l, "r")
+	f.ok("FENCE", ta, step("FENCE TENANT"))
+	k1 := seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x11), tblID, 1, jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, jobfmt.StatusRunning{}, math.MaxUint64)
+	f.ok("FENCE FORCE", tb, step("FENCE TENANT FORCE"))
+	rec, _ := readActiveDMLJob(t, f.l, k1)
+	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != math.MaxUint64 {
+		t.Fatalf("after FENCE FORCE = (%s, %d), want (PAUSED, MaxUint64)", rec.State(), rec.StopSeq)
+	}
+	k2 := seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x12), tblID, 1, jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tb.Sum()}, jobfmt.StatusRunning{}, math.MaxUint64)
+	f.ok("UNFENCE FORCE", fencetoken.Digest{}, step("UNFENCE TENANT FORCE"))
+	rec, _ = readActiveDMLJob(t, f.l, k2)
+	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != math.MaxUint64 {
+		t.Fatalf("after UNFENCE FORCE = (%s, %d), want (PAUSED, MaxUint64)", rec.State(), rec.StopSeq)
+	}
+}
+
+// Errors from both tenant and per-job stop barriers propagate.
+func TestTenantBarrierErrorsPropagate(t *testing.T) {
+	wantErr := errors.New("barrier failed")
+	t.Run("FENCE tenant barrier error", func(t *testing.T) {
+		f := newFenceTest(t)
+		f.l.router = &recordingBarrierRouter{ShardRouter: f.l.router, err: wantErr}
+		if err := f.run(testFenceToken(t, 1), step("FENCE TENANT")); !errors.Is(err, wantErr) {
+			t.Fatalf("FENCE TENANT err = %v, want %v", err, wantErr)
+		}
+	})
+	t.Run("UNFENCE FORCE job barrier error", func(t *testing.T) {
+		f := newFenceTest(t)
+		ta := testFenceToken(t, 1)
+		f.ok("FENCE", ta, step("FENCE TENANT"))
+		seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x15), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, jobfmt.StatusRunning{}, 1)
+		f.l.router = &recordingBarrierRouter{ShardRouter: f.l.router, err: wantErr}
+		if err := f.run(fencetoken.Digest{}, step("UNFENCE TENANT FORCE")); !errors.Is(err, wantErr) {
+			t.Fatalf("UNFENCE TENANT FORCE err = %v, want %v", err, wantErr)
+		}
+	})
+}
+
+// Post-commit barrier and lease sync must not run when waiting for apply fails.
+func TestTenantBarrierNotCalledWhenApplyFails(t *testing.T) {
+	for _, tc := range []struct {
+		stmt  string
+		token fencetoken.Digest
+	}{
+		{stmt: "FENCE TENANT", token: testFenceToken(t, 1)},
+		{stmt: "PURGE TENANT FORCE"},
+	} {
+		t.Run(tc.stmt, func(t *testing.T) {
+			f := newFenceTest(t)
+			barrier := &recordingBarrierRouter{ShardRouter: f.l.router}
+			f.l.router = barrier
+			meta := &ctxCapturingMetaClient{bound: 1}
+			f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+			applied, err := f.l.storage.Applied()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			origStorage := f.l.storage
+			f.l.storage = neverApplyStorage{
+				Storage:  origStorage,
+				holdFrom: applied + 1,
+				onWait:   func(logentry.LSN) { cancel() },
+			}
+			_, _, err = f.l.ExecuteBatch(ctx, Batch{
+				Tenant: f.tn,
+				Steps:  []Step{step(tc.stmt)},
+				Fence:  tc.token,
+				Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			f.l.storage = origStorage
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s err = %v, want context.Canceled", tc.stmt, err)
+			}
+			if calls := barrier.take(); len(calls) != 0 {
+				t.Fatalf("%s called barrier %d times when apply failed", tc.stmt, len(calls))
+			}
+			meta.mu.Lock()
+			readCalls := meta.readCalls
+			meta.mu.Unlock()
+			if readCalls != 0 {
+				t.Fatalf("%s called lease Reconcile %d times when apply failed", tc.stmt, readCalls)
+			}
+		})
 	}
 }

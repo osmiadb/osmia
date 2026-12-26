@@ -3,17 +3,21 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -265,4 +269,127 @@ func systemJobState(t *testing.T, p *queryprocessor.Processor, jid ids.JobID) st
 		t.Fatalf("system.jobs rows of %s = %+v, want 1", jid, rows.rows)
 	}
 	return rows.rows[0][0].AsString()
+}
+
+// TestTenantFenceUnfencePurgeInvokeRealStopBarrier verifies that FENCE TENANT,
+// UNFENCE TENANT FORCE, and PURGE TENANT FORCE invoke the production-wired
+// nodeRouter.AwaitJobStopBarrier -> jobrunner.Runner.AwaitStopBarrier path.
+func TestTenantFenceUnfencePurgeInvokeRealStopBarrier(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	n, p := openRefNode(t, dir, 0)
+	defer func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	mustRun(t, p, tenant.Key{},
+		"CREATE TENANT TYPE tk_s AS STRING",
+		"CREATE TABLE td (tn tk_s, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+	)
+	tn := tkTenant(t, p, "a")
+	tid, _ := tn.Get()
+	ktn := keyspace.ForTenant(tn.TypeID(), tid)
+	sh, err := n.router.ShardForTenant(tn.TypeID(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tProc, ok := sh.Processor()
+	if !ok {
+		t.Fatal("tenant shard processor unavailable")
+	}
+	raw, err := fencetoken.GenerateFenceToken(bytes.NewReader(bytes.Repeat([]byte{1}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := fencetoken.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := testport.SceneCount(testport.JobStopBarrierAcked)
+	if _, _, err := tProc.ExecuteBatch(t.Context(), queryprocessor.Batch{
+		Tenant: tn,
+		Steps:  []queryprocessor.Step{{SQL: "FENCE TENANT"}},
+		Fence:  tok,
+		Auth:   queryprocessor.DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("FENCE TENANT: %v", err)
+	}
+	if got := testport.SceneCount(testport.JobStopBarrierAcked) - before; got != 1 {
+		t.Fatalf("FENCE TENANT barrier acks = %d, want 1", got)
+	}
+
+	// Seed a bound RUNNING 0x2a job so UNFENCE TENANT FORCE invokes StopOneJob on the real barrier.
+	v, err := sh.Storage().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, found, err := catalog.Get(v.Get).Name(catalog.PublicID, "td")
+	snapLSN := v.LSN()
+	catVer := v.CatalogVersion()
+	_ = v.Close()
+	if err != nil || !found {
+		t.Fatalf("Name public.td: found=%t err=%v", found, err)
+	}
+	jid, err := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobKey, err := keyspace.ActiveDmlJobKey(ktn, jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobVal, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+		ID:            jid,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     10,
+		StopSeq:       1,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLSingleTenant{
+				Tenant:       jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid},
+				Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tok.Sum()},
+				LeaseEpoch:   1,
+			},
+			Statement:     jobfmt.DMLUpdate{},
+			TargetTableID: target.ID,
+			FrozenNow:     10,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shUnit := n.byID[sh.ID()]
+	commitOn(t, shUnit, commitrequest.Request{
+		Snapshot:           snapLSN,
+		Writes:             []commitrequest.Range{commitrequest.Point(jobKey)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: jobKey, Value: jobVal}},
+		BaseCatalogVersion: ids.CatalogVersion(catVer),
+	})
+
+	before = testport.SceneCount(testport.JobStopBarrierAcked)
+	if _, _, err := tProc.ExecuteBatch(t.Context(), queryprocessor.Batch{
+		Tenant: tn,
+		Steps:  []queryprocessor.Step{{SQL: "UNFENCE TENANT FORCE"}},
+		Auth:   queryprocessor.DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("UNFENCE TENANT FORCE: %v", err)
+	}
+	if got := testport.SceneCount(testport.JobStopBarrierAcked) - before; got != 1 {
+		t.Fatalf("UNFENCE TENANT FORCE barrier acks = %d, want 1", got)
+	}
+
+	before = testport.SceneCount(testport.JobStopBarrierAcked)
+	if _, _, err := tProc.ExecuteBatch(t.Context(), queryprocessor.Batch{
+		Tenant: tn,
+		Steps:  []queryprocessor.Step{{SQL: "PURGE TENANT FORCE"}},
+		Auth:   queryprocessor.DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("PURGE TENANT FORCE: %v", err)
+	}
+	if got := testport.SceneCount(testport.JobStopBarrierAcked) - before; got != 1 {
+		t.Fatalf("PURGE TENANT FORCE barrier acks = %d, want 1", got)
+	}
 }

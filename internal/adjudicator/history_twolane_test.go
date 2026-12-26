@@ -62,6 +62,7 @@ func TestAdjudicatorCommitForcesApplyBeforeRecordPendingAndSharedHistory(t *test
 		if pos, ok := ans.CommitPos.Get(); !ok || pos.LSN != 1 {
 			t.Fatalf("CommitPos = (%+v, %v), want Some(LSN=1)", pos, ok)
 		}
+		// Shared history survived and StopWaiting must not close histMem.
 		reservedBefore := b.Reserved()
 		if reservedBefore == 0 {
 			t.Fatal("expected non-zero shared history reservation")
@@ -90,11 +91,13 @@ func TestAnswerCommitPosPopulatedOnlyOnEntryCommit(t *testing.T) {
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 7 },
 	})
 
+	// 1. NoWrite Committed -> CommitPos None.
 	noWrite := commit(t, a, Request{Snapshot: 0, Reads: points("\x01a")})
 	if noWrite.Kind != Committed || noWrite.CommitPos.IsSome() {
 		t.Fatalf("NoWrite answer = %+v, want Committed with CommitPos=None", noWrite)
 	}
 
+	// 2. Real entry commit -> CommitPos Some with LSN, CatalogVersion, ShardMapEpoch, RefLSN.
 	ref := logentry.LSN(42)
 	withEntry := commit(t, a, Request{
 		Snapshot:       0,
@@ -107,6 +110,7 @@ func TestAnswerCommitPosPopulatedOnlyOnEntryCommit(t *testing.T) {
 		t.Fatalf("real commit CommitPos = (%+v, %v), want LSN=%d Epoch=7 RefLSN=42", pos, ok, withEntry.LSN)
 	}
 
+	// 3. No-op transitionOnly commit -> CommitPos None.
 	set := newTestSet()
 	set.backgroundPaused = true
 	e := newConsumerEnv(set)
@@ -118,6 +122,7 @@ func TestAnswerCommitPosPopulatedOnlyOnEntryCommit(t *testing.T) {
 		t.Fatalf("transitionOnly no-entry answer = %+v, want Committed with CommitPos=None", noopTrans)
 	}
 
+	// 4. Held OutboxDeliver -> CommitPos None.
 	held := commit(t, e.a, Request{
 		Snapshot: e.j.last,
 		StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{

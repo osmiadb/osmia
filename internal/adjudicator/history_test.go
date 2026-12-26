@@ -161,6 +161,7 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 		t.Fatalf("default history max=%d, want %d", a.hist.MaxBytes(), commithistory.MaxHistoryBytes)
 	}
 
+	// Each commit writes 256 point keys of 4 KiB each = 1 MiB.
 	const keySize = 4096
 	const keysPerCommit = 256
 	const commitBytes = keySize * keysPerCommit // 1 MiB

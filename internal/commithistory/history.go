@@ -33,6 +33,16 @@
 //     or ResetWatchFloor when a term ends or a snapshot is installed) so
 //     pending lanes drain into the applied lanes instead of accumulating for
 //     the term.
+//   - Each lane pairs a bounded FIFO eviction queue with two maxLSN-augmented
+//     Interval B-Trees (one for single-key writes and one for general ranges)
+//     that deduplicate identical ranges by storing the highest live LSN, prune
+//     subtrees by maxLSN and interval bounds in O(1), and validate request
+//     reads in index order with zero heap allocations. In applied lanes (and
+//     direct Add/AddBackfill), a write of a range that a tree already holds
+//     supersedes the older write: the history counts each range once, in the
+//     last entry that wrote it, so a hot key does not fill the budget, and the
+//     queue drops entries whose ranges are all superseded without moving the
+//     limit of the history.
 //   - SetSizeObserver registers a leaf callback invoked with Size() whenever
 //     a mutation changes the combined live byte count across lanes.
 //   - The package performs no map iteration, wall-clock read, or randomness, so

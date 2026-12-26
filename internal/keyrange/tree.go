@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	treeOrder    = 32
-	treeMaxItems = treeOrder - 1
-	treeMinItems = treeOrder/2 - 1
+	treeOrder = 32
+	// TreeMaxNodeItems is the maximum number of items held in one Tree node.
+	TreeMaxNodeItems = treeOrder - 1
+	treeMinItems     = treeOrder/2 - 1
 )
 
 // Item is one non-empty write interval and the highest live LSN that wrote it.
@@ -154,41 +155,47 @@ func (t *Tree) CheckInvariants() error {
 	}
 	leafDepth := -1
 	var total int
-	var checkNode func(n *node, depth int, isRoot bool, minBound, maxBound *Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN, err error)
-	checkNode = func(n *node, depth int, isRoot bool, minBound, maxBound *Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN, err error) {
-		if len(n.items) == 0 {
-			return nil, nil, nil, false, 0, fmt.Errorf("node at depth %d has 0 items", depth)
+	var checkNode func(n *node, depth, childIdx int, isRoot bool, minBound, maxBound *Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN, err error)
+	checkNode = func(n *node, depth, childIdx int, isRoot bool, minBound, maxBound *Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN, err error) {
+		nodePos := func() string {
+			if isRoot {
+				return fmt.Sprintf("root node at depth %d", depth)
+			}
+			return fmt.Sprintf("node at depth %d child %d", depth, childIdx)
 		}
-		if len(n.items) > treeMaxItems {
-			return nil, nil, nil, false, 0, fmt.Errorf("node at depth %d has %d items, want <= %d", depth, len(n.items), treeMaxItems)
+		if len(n.items) == 0 {
+			return nil, nil, nil, false, 0, fmt.Errorf("%s has 0 items", nodePos())
+		}
+		if len(n.items) > TreeMaxNodeItems {
+			return nil, nil, nil, false, 0, fmt.Errorf("%s has %d items, want <= %d", nodePos(), len(n.items), TreeMaxNodeItems)
 		}
 		if !isRoot && len(n.items) < treeMinItems {
-			return nil, nil, nil, false, 0, fmt.Errorf("non-root node at depth %d has %d items, want >= %d", depth, len(n.items), treeMinItems)
+			return nil, nil, nil, false, 0, fmt.Errorf("%s has %d items, want >= %d", nodePos(), len(n.items), treeMinItems)
 		}
 		isLeaf := len(n.children) == 0
 		if isLeaf {
 			if leafDepth == -1 {
 				leafDepth = depth
 			} else if depth != leafDepth {
-				return nil, nil, nil, false, 0, fmt.Errorf("leaf at depth %d, want uniform depth %d", depth, leafDepth)
+				return nil, nil, nil, false, 0, fmt.Errorf("%s is a leaf, want uniform depth %d", nodePos(), leafDepth)
 			}
 		} else if len(n.children) != len(n.items)+1 {
-			return nil, nil, nil, false, 0, fmt.Errorf("internal node has %d children for %d items", len(n.children), len(n.items))
+			return nil, nil, nil, false, 0, fmt.Errorf("%s has %d children for %d items", nodePos(), len(n.children), len(n.items))
 		}
 
 		total += len(n.items)
 		for i, it := range n.items {
 			if it.Range.Empty() {
-				return nil, nil, nil, false, 0, fmt.Errorf("tree holds empty range %+v", it.Range)
+				return nil, nil, nil, false, 0, fmt.Errorf("%s item %d holds empty range", nodePos(), i)
 			}
 			if i > 0 && Compare(n.items[i-1].Range, it.Range) >= 0 {
-				return nil, nil, nil, false, 0, fmt.Errorf("node items not strictly ordered at %d: %+v >= %+v", i, n.items[i-1].Range, it.Range)
+				return nil, nil, nil, false, 0, fmt.Errorf("%s items %d and %d are not strictly ordered", nodePos(), i-1, i)
 			}
 			if minBound != nil && Compare(it.Range, *minBound) <= 0 {
-				return nil, nil, nil, false, 0, fmt.Errorf("item %+v violates lower bound %+v", it.Range, *minBound)
+				return nil, nil, nil, false, 0, fmt.Errorf("%s item %d violates lower bound", nodePos(), i)
 			}
 			if maxBound != nil && Compare(it.Range, *maxBound) >= 0 {
-				return nil, nil, nil, false, 0, fmt.Errorf("item %+v violates upper bound %+v", it.Range, *maxBound)
+				return nil, nil, nil, false, 0, fmt.Errorf("%s item %d violates upper bound", nodePos(), i)
 			}
 			maxLSN = max(maxLSN, it.LSN)
 			if it.Range.Upper == nil {
@@ -211,7 +218,7 @@ func (t *Tree) CheckInvariants() error {
 				if i < len(n.items) {
 					hi = &n.items[i].Range
 				}
-				cMinL, cMaxL, cMaxE, cHasInf, cMaxLSN, cerr := checkNode(ch, depth+1, false, lo, hi)
+				cMinL, cMaxL, cMaxE, cHasInf, cMaxLSN, cerr := checkNode(ch, depth+1, i, false, lo, hi)
 				if cerr != nil {
 					return nil, nil, nil, false, 0, cerr
 				}
@@ -232,23 +239,23 @@ func (t *Tree) CheckInvariants() error {
 		}
 
 		if !bytes.Equal(n.minLower, minL) {
-			return nil, nil, nil, false, 0, fmt.Errorf("node minLower=%q, want %q", n.minLower, minL)
+			return nil, nil, nil, false, 0, fmt.Errorf("%s minLower summary mismatch", nodePos())
 		}
 		if !bytes.Equal(n.maxLower, maxL) {
-			return nil, nil, nil, false, 0, fmt.Errorf("node maxLower=%q, want %q", n.maxLower, maxL)
+			return nil, nil, nil, false, 0, fmt.Errorf("%s maxLower summary mismatch", nodePos())
 		}
 		if n.hasInf != hasInf {
-			return nil, nil, nil, false, 0, fmt.Errorf("node hasInf=%t, want %t", n.hasInf, hasInf)
+			return nil, nil, nil, false, 0, fmt.Errorf("%s hasInf=%t, want %t", nodePos(), n.hasInf, hasInf)
 		}
 		if !hasInf && !bytes.Equal(n.maxEnd, maxE) {
-			return nil, nil, nil, false, 0, fmt.Errorf("node maxEnd=%q, want %q", n.maxEnd, maxE)
+			return nil, nil, nil, false, 0, fmt.Errorf("%s maxEnd summary mismatch", nodePos())
 		}
 		if n.maxLSN != maxLSN {
-			return nil, nil, nil, false, 0, fmt.Errorf("node maxLSN=%d, want %d", n.maxLSN, maxLSN)
+			return nil, nil, nil, false, 0, fmt.Errorf("%s maxLSN=%d, want %d", nodePos(), n.maxLSN, maxLSN)
 		}
 		return minL, maxL, maxE, hasInf, maxLSN, nil
 	}
-	if _, _, _, _, _, err := checkNode(t.root, 0, true, nil, nil); err != nil {
+	if _, _, _, _, _, err := checkNode(t.root, 0, 0, true, nil, nil); err != nil {
 		return err
 	}
 	if total != t.count {
@@ -322,7 +329,7 @@ func (n *node) upsert(r Range, lsn logentry.LSN) (Item, *node, logentry.LSN, boo
 	}
 	if len(n.children) == 0 {
 		n.insertItemAt(idx, Item{Range: r, LSN: lsn})
-		if len(n.items) > treeMaxItems {
+		if len(n.items) > TreeMaxNodeItems {
 			promoted, right := n.split()
 			return promoted, right, 0, true
 		}
@@ -337,7 +344,7 @@ func (n *node) upsert(r Range, lsn logentry.LSN) (Item, *node, logentry.LSN, boo
 	if right != nil {
 		n.insertItemAt(idx, promoted)
 		n.insertChildAt(idx+1, right)
-		if len(n.items) > treeMaxItems {
+		if len(n.items) > TreeMaxNodeItems {
 			up, sib := n.split()
 			return up, sib, 0, true
 		}

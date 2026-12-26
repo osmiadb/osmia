@@ -53,6 +53,7 @@ func overlap(a, b Range) bool {
 	return (b.Upper == nil || bytes.Compare(a.Lower, b.Upper) < 0) && (a.Upper == nil || bytes.Compare(b.Lower, a.Upper) < 0)
 }
 
+// holdsKey reports whether the range r holds key.
 func holdsKey(r Range, key []byte) bool {
 	return bytes.Compare(key, r.Lower) >= 0 && (r.Upper == nil || bytes.Compare(key, r.Upper) < 0)
 }
@@ -140,6 +141,7 @@ func (m *budgetModel) evictToBudget() {
 	}
 }
 
+// liveEntries returns the number of the entries that count a range.
 func (m *budgetModel) liveEntries() int {
 	n := 0
 	for _, e := range m.entries {
@@ -151,8 +153,8 @@ func (m *budgetModel) liveEntries() int {
 }
 
 // TestHistoryPendingCountAndHotKeyQueueCompaction checks the pending-lane
-// queue count across eviction and queue compaction across 100,000 updates of a
-// single key.
+// queue count across eviction and verifies that 100,000 updates of one key keep
+// a bounded queue and bounded memory.
 func TestHistoryPendingCountAndHotKeyQueueCompaction(t *testing.T) {
 	h := NewCommitHistoryWithBudget(0, 10)
 	h.RecordPending(logentry.NewTicket(1, 1), points("\x01a", "\x01b"))
@@ -342,6 +344,9 @@ func TestHistoryPruningScalesSublinearlyWith10xEntries(t *testing.T) {
 	hSmall := buildHistory(smallN)
 	hLarge := buildHistory(largeN)
 
+	// Scenario 1: Old snapshot (LSN 1) with all N point writes after snapshot,
+	// reading keys at the middle and right edge that were never overwritten.
+	// Interval pruning + points/spans separation keep visits O(log N).
 	midSmallKey := Point(fmt.Appendf(nil, "t1/k%07d", smallN-1))
 	midLargeKey := Point(fmt.Appendf(nil, "t1/k%07d", largeN-1))
 	gotSmall, visitsSmall := hSmall.overlapsAfterWithVisits(midSmallKey, 1)
@@ -363,6 +368,9 @@ func TestHistoryPruningScalesSublinearlyWith10xEntries(t *testing.T) {
 		t.Fatalf("interval pruning (right) scaled too fast: 10k visits=%d, 100k visits=%d", visitsRSmall, visitsRLarge)
 	}
 
+	// Scenario 2: Wide read over all N old keys in t1/ with snapshot = N+1
+	// (only t2/ writes are after snapshot). maxLSN pruning avoids descending
+	// into the N old entries in t1/.
 	wideT1 := Range{Lower: []byte("t1/"), Upper: []byte("t1/\xff")}
 	gotSmall, maxLSNSmall := hSmall.overlapsAfterWithVisits(wideT1, logentry.LSN(smallN+1))
 	gotLarge, maxLSNLarge := hLarge.overlapsAfterWithVisits(wideT1, logentry.LSN(largeN+1))
@@ -373,6 +381,9 @@ func TestHistoryPruningScalesSublinearlyWith10xEntries(t *testing.T) {
 		t.Fatalf("maxLSN pruning scaled too fast: 10k visits=%d, 100k visits=%d", maxLSNSmall, maxLSNLarge)
 	}
 
+	// Scenario 3: Wide read covering all N live keys after snapshot = 1 returns
+	// true via O(1) guaranteed-overlap early return without descending into the
+	// full subtree.
 	gotSmall, earlySmall := hSmall.overlapsAfterWithVisits(wideT1, 1)
 	gotLarge, earlyLarge := hLarge.overlapsAfterWithVisits(wideT1, 1)
 	if !gotSmall || !gotLarge {
@@ -441,6 +452,9 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 		pool = append(pool, rng.Uint64()>>rng.IntN(64))
 	}
 	pick := func() uint64 { return pool[rng.IntN(len(pool))] }
+	// near returns bytes at or next to the reverse key of rowID: the key,
+	// the key cut short, the key with a byte after it, or the key whose last
+	// byte grew.
 	near := func(prefix []byte, rowID uint64) []byte {
 		k := reverseKey(prefix, rowID)
 		switch rng.IntN(5) {
@@ -461,6 +475,7 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 		prefix := prefixes[rng.IntN(len(prefixes))]
 		switch rng.IntN(20) {
 		case 0:
+			// The forward keys of the index, before its reverse keys.
 			return Point(append(bytes.Clone(prefix[:len(prefix)-1]), 0x00, byte(rng.IntN(4))))
 		case 1:
 			s, err := tablekey.BitmapReverseSpan(8, 2, acme)
@@ -611,6 +626,8 @@ func TestCommitHistoryTwoLanePendingIsolationAndWatchOnly(t *testing.T) {
 	desc := Point([]byte("\x08desc"))
 	name := Point([]byte("\x09name"))
 
+	// Unapplied leader append enters pending only: visible to CheckConflict,
+	// invisible to CheckWatch.
 	t1 := logentry.NewTicket(2, 1)
 	h.RecordPending(t1, []Range{row})
 	if r, idx, ok := h.CheckConflict(0, 0, []Range{row}); !ok || r != Conflict || idx != 0 {
@@ -620,6 +637,8 @@ func TestCommitHistoryTwoLanePendingIsolationAndWatchOnly(t *testing.T) {
 		t.Fatalf("CheckWatch leaked unapplied pending row: got %v, want WatchHistoryClean", got)
 	}
 
+	// Applying t1 moves row into conflict and puts extra watchWrites (0x08, 0x09)
+	// into watchOnly only.
 	h.AddApplied(t1, []Range{row, desc, name})
 	if got, want := h.Size(), int64(len(row.Lower)+len(desc.Lower)+len(name.Lower)); got != want {
 		t.Fatalf("Size after AddApplied = %d, want %d (no double count)", got, want)
@@ -644,6 +663,7 @@ func TestCommitHistoryApplyBeforeRecordPendingAndTermMismatch(t *testing.T) {
 	h := NewCommitHistory(0)
 	row := Point([]byte("\x01r1"))
 	desc := Point([]byte("\x08d1"))
+	// Matching Ticket (term, lsn): apply runs before RecordPending.
 	t10 := logentry.NewTicket(2, 10)
 	h.AddApplied(t10, []Range{row, desc})
 	if r, _, ok := h.CheckConflict(0, 0, []Range{row}); ok {
@@ -665,12 +685,14 @@ func TestCommitHistoryApplyBeforeRecordPendingAndTermMismatch(t *testing.T) {
 	if got := h.CheckWatch(0, []Range{desc}); got != WatchHistoryChanged {
 		t.Fatalf("CheckWatch(desc) = %v, want WatchHistoryChanged", got)
 	}
+	// Duplicate late RecordPending for the same already-consumed ticket is ignored.
 	extra := Point([]byte("\x01extra"))
 	h.RecordPending(t10, []Range{extra})
 	if _, _, ok := h.CheckConflict(0, 0, []Range{extra}); ok {
 		t.Fatal("duplicate RecordPending for consumed ticket entered conflict lane")
 	}
 
+	// Apply-first with empty watchWrites still matches appliedTail for the exact Ticket.
 	t11 := logentry.NewTicket(2, 11)
 	untracked := Point([]byte("synthetic-untracked"))
 	h.AddApplied(t11, nil)
@@ -679,6 +701,7 @@ func TestCommitHistoryApplyBeforeRecordPendingAndTermMismatch(t *testing.T) {
 		t.Fatalf("apply-first with empty watchWrites missed conflict: (%v, %v)", r, ok)
 	}
 
+	// Apply-first with a different term at the same LSN drops stale RecordPending.
 	h2 := NewCommitHistory(0)
 	stale := Point([]byte("\x01stale"))
 	winner := Point([]byte("\x08winner"))
@@ -694,6 +717,7 @@ func TestCommitHistoryApplyBeforeRecordPendingAndTermMismatch(t *testing.T) {
 		t.Fatalf("different-term apply-first dropped winner write from watch: %v", got)
 	}
 
+	// Pending-first followed by a different-term AddApplied at the same LSN drops pending.
 	h3 := NewCommitHistory(0)
 	h3.RecordPending(logentry.NewTicket(2, 7), []Range{stale})
 	h3.AddApplied(logentry.NewTicket(3, 7), []Range{winner})
@@ -721,6 +745,7 @@ func TestCommitHistoryDropTermPendingAndResetWatchFloor(t *testing.T) {
 	h.RecordPending(logentry.NewTicket(2, 2), []Range{pend2})
 	h.RecordPending(logentry.NewTicket(3, 3), []Range{pend3})
 
+	// DropTermPending(2) drops pend2 while keeping applied, desc, and pend3.
 	h.DropTermPending(2)
 	if r, _, ok := h.CheckConflict(0, 0, []Range{pend2}); ok {
 		t.Fatalf("DropTermPending(2) kept pend2: %v", r)
@@ -735,12 +760,15 @@ func TestCommitHistoryDropTermPendingAndResetWatchFloor(t *testing.T) {
 		t.Fatalf("DropTermPending(2) dropped term 3 pending write: (%v, %v)", r, ok)
 	}
 
+	// Late RecordPending for ended term 2 is ignored.
 	late := Point([]byte("\x01late"))
 	h.RecordPending(logentry.NewTicket(2, 4), []Range{late})
 	if r, _, ok := h.CheckConflict(0, 0, []Range{late}); ok {
 		t.Fatalf("late RecordPending after DropTermPending(2) entered pending: %v", r)
 	}
 
+	// ResetWatchFloor clears applied lanes, drops stale pending <= lsn, and
+	// keeps watchFloor at lsn.
 	h.ResetWatchFloor(5)
 	if got := h.WatchFloor(); got != 5 {
 		t.Fatalf("WatchFloor = %d, want 5", got)
@@ -769,7 +797,10 @@ func TestCommitHistoryPendingSupersedePreservesAppliedConflict(t *testing.T) {
 	if got, want := h.Size(), int64(2*len(k.Lower)); got != want {
 		t.Fatalf("Size with two pending writes to k = %d, want %d (retained bytes counted honestly)", got, want)
 	}
+	// Applying t1 must move t1's conflict write into conflict even though t2
+	// wrote the same range while pending.
 	h.AddApplied(t1, []Range{k})
+	// Failover replaces t2 with a different-term entry writing other.
 	h.AddApplied(t2Failover, []Range{other})
 	if r, idx, ok := h.CheckConflict(0, 0, []Range{k}); !ok || r != Conflict || idx != 0 {
 		t.Fatalf("CheckConflict(occFloor=0, snap=0, [k]) = (%v, %d, %v), want (Conflict, 0, true)", r, idx, ok)
@@ -783,9 +814,12 @@ func TestCommitHistoryAppliedTailOverflowFailsClosed(t *testing.T) {
 	other := Point([]byte("\x01other"))
 	t1 := logentry.NewTicket(2, 1)
 	h.AddApplied(t1, []Range{row})
+	// Apply appliedTailCap more entries so t1 is evicted from appliedTail.
 	for i := range appliedTailCap {
 		h.AddApplied(logentry.NewTicket(2, logentry.LSN(i+2)), nil)
 	}
+	// First RecordPending for in-ring t2 consumes t2; a duplicate RecordPending
+	// for the same consumed ticket is ignored without bumping limited.
 	t2 := logentry.NewTicket(2, 2)
 	h.RecordPending(t2, []Range{row})
 	h.RecordPending(t2, []Range{dup})
@@ -795,6 +829,7 @@ func TestCommitHistoryAppliedTailOverflowFailsClosed(t *testing.T) {
 	if r, _, ok := h.CheckConflict(0, 0, []Range{other}); ok {
 		t.Fatalf("in-ring consumed ticket bumped conflict.limited: (%v, %v)", r, ok)
 	}
+	// Late RecordPending for t1 (older than the full ring's oldest LSN) fails closed.
 	h.RecordPending(t1, []Range{row})
 	if r, _, ok := h.CheckConflict(0, 0, []Range{other}); !ok || r != HistoryLimit {
 		t.Fatalf("CheckConflict after appliedTail overflow = (%v, %v), want (HistoryLimit, true)", r, ok)
@@ -804,14 +839,17 @@ func TestCommitHistoryAppliedTailOverflowFailsClosed(t *testing.T) {
 func TestCommitHistoryResetWatchFloorChecksConflictFloorAndPreservesPendingLimited(t *testing.T) {
 	h := NewCommitHistory(0)
 	row := Point([]byte("\x01r"))
+	// 1. CheckConflict enforces conflict.floor raised by ResetWatchFloor even
+	// when the caller supplies a lower occFloor.
 	h.ResetWatchFloor(5)
 	if r, _, ok := h.CheckConflict(0, 4, []Range{row}); !ok || r != BeforeFloor {
 		t.Fatalf("CheckConflict(occFloor=0, snap=4) after ResetWatchFloor(5) = (%v, %v), want (BeforeFloor, true)", r, ok)
 	}
 
+	// 2. Pending eviction with conflict.limited > lsn survives ResetWatchFloor(lsn).
 	hp := NewCommitHistoryWithBudget(0, 10)
-	hp.RecordPending(logentry.NewTicket(2, 5), []Range{Point([]byte("\x0112345"))})
-	hp.RecordPending(logentry.NewTicket(2, 8), []Range{Point([]byte("\x01abcde"))})
+	hp.RecordPending(logentry.NewTicket(2, 5), []Range{Point([]byte("\x0112345"))}) // 6B
+	hp.RecordPending(logentry.NewTicket(2, 8), []Range{Point([]byte("\x01abcde"))}) // 6B -> evicts LSN 5, limited=5
 	hp.ResetWatchFloor(3)
 	if r, _, ok := hp.CheckConflict(3, 4, []Range{row}); !ok || r != HistoryLimit {
 		t.Fatalf("CheckConflict(3, 4) with pending limited=5 after ResetWatchFloor(3) = (%v, %v), want (HistoryLimit, true)", r, ok)
@@ -820,6 +858,7 @@ func TestCommitHistoryResetWatchFloorChecksConflictFloorAndPreservesPendingLimit
 		t.Fatalf("CheckConflict(0, 2) after ResetWatchFloor(3) = (%v, %v), want (BeforeFloor, true)", r, ok)
 	}
 
+	// 3. conflict.limited <= lsn is cleared by ResetWatchFloor(lsn).
 	hp.ResetWatchFloor(5)
 	if r, _, ok := hp.CheckConflict(5, 5, []Range{row}); ok {
 		t.Fatalf("CheckConflict(5, 5) after ResetWatchFloor(5) = (%v, %v), want clean", r, ok)
@@ -827,11 +866,14 @@ func TestCommitHistoryResetWatchFloorChecksConflictFloorAndPreservesPendingLimit
 }
 
 func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
+	// 1. Evicting watchOnly bumps watchOnly.limited without causing false
+	// HistoryLimit in CheckConflict.
 	h := NewCommitHistoryWithBudget(0, 10)
-	h.AddApplied(logentry.NewTicket(1, 1), []Range{Point([]byte("\x0812345"))})
+	h.AddApplied(logentry.NewTicket(1, 1), []Range{Point([]byte("\x0812345"))}) // 6B watchOnly
 	t2 := logentry.NewTicket(1, 2)
-	h.RecordPending(t2, []Range{Point([]byte("\x01abc"))})
-	h.AddApplied(t2, []Range{Point([]byte("\x01abc"))})
+	h.RecordPending(t2, []Range{Point([]byte("\x01abc"))}) // 4B pending -> 10B total
+	h.AddApplied(t2, []Range{Point([]byte("\x01abc"))})    // 4B conflict + 6B watchOnly = 10B
+	// Total 12B > 10B: evicts oldest (LSN 1, watchOnly 6B) -> 6B left.
 	h.AddApplied(logentry.NewTicket(1, 3), []Range{Point([]byte("\x08x"))})
 	if got := h.Size(); got != 6 {
 		t.Fatalf("Size after watchOnly eviction = %d, want 6", got)
@@ -843,11 +885,12 @@ func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
 		t.Fatalf("watchOnly eviction caused false CheckConflict abort: %v", r)
 	}
 
+	// 2. Evicting conflict bumps both conflict.limited and watchOnly.limited.
 	hc := NewCommitHistoryWithBudget(0, 10)
 	tc1 := logentry.NewTicket(1, 1)
-	hc.RecordPending(tc1, []Range{Point([]byte("\x0112345"))})
+	hc.RecordPending(tc1, []Range{Point([]byte("\x0112345"))}) // 6B conflict
 	hc.AddApplied(tc1, []Range{Point([]byte("\x0112345"))})
-	hc.AddApplied(logentry.NewTicket(1, 2), []Range{Point([]byte("\x08abcde"))})
+	hc.AddApplied(logentry.NewTicket(1, 2), []Range{Point([]byte("\x08abcde"))}) // 6B watchOnly -> evicts LSN 1
 	if got := hc.Size(); got != 6 {
 		t.Fatalf("Size after conflict eviction = %d, want 6", got)
 	}
@@ -858,9 +901,10 @@ func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
 		t.Fatalf("CheckWatch(0) after conflict eviction = %v, want WatchHistoryTrimmed", got)
 	}
 
+	// 3. Evicting pending bumps conflict.limited without trimming watchOnly.
 	hp := NewCommitHistoryWithBudget(0, 10)
-	hp.RecordPending(logentry.NewTicket(1, 1), []Range{Point([]byte("\x0112345"))})
-	hp.RecordPending(logentry.NewTicket(1, 2), []Range{Point([]byte("\x01abcde"))})
+	hp.RecordPending(logentry.NewTicket(1, 1), []Range{Point([]byte("\x0112345"))}) // 6B pending
+	hp.RecordPending(logentry.NewTicket(1, 2), []Range{Point([]byte("\x01abcde"))}) // 6B pending -> evicts LSN 1
 	if got := hp.Size(); got != 6 {
 		t.Fatalf("Size after pending eviction = %d, want 6", got)
 	}
@@ -871,6 +915,9 @@ func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
 		t.Fatalf("pending eviction trimmed CheckWatch: got %v, want WatchHistoryClean", got)
 	}
 
+	// 4. Two pending writes to the same range retain both pending entries'
+	// bytes in the combined budget until applied into conflict, where
+	// supersede collapses the applied size to one range.
 	hs := NewCommitHistory(0)
 	hot := Point([]byte("\x01hot"))
 	s1 := logentry.NewTicket(2, 1)
@@ -918,31 +965,37 @@ func TestCommitHistorySizeObserverTracksEveryMutation(t *testing.T) {
 	h.SetSizeObserver(func(n int64) { seen = append(seen, n) })
 	checkLast("initial", 0)
 
-	row := Point([]byte("\x01row"))
-	desc := Point([]byte("\x08dsc"))
-	watch := Point([]byte("\x09name"))
-	pend2 := Point([]byte("\x01p2"))
-	pend3 := Point([]byte("\x01p34"))
-	direct := Point([]byte("\x01dir"))
+	row := Point([]byte("\x01row"))    // 4B
+	desc := Point([]byte("\x08dsc"))   // 4B
+	watch := Point([]byte("\x09name")) // 5B
+	pend2 := Point([]byte("\x01p2"))   // 3B
+	pend3 := Point([]byte("\x01p34"))  // 4B
+	direct := Point([]byte("\x01dir")) // 4B
 
+	// RecordPending -> AddApplied with matching pending plus watchOnly.
 	t1 := logentry.NewTicket(2, 1)
 	h.RecordPending(t1, []Range{row})
 	checkLast("RecordPending(t1)", 4)
 	h.AddApplied(t1, []Range{row, desc})
 	checkLast("AddApplied(t1+watchOnly)", 8)
 
+	// AddApplied with watchOnly-only foreign entry (no matching pending entry).
 	h.AddApplied(logentry.NewTicket(2, 2), []Range{watch})
 	checkLast("AddApplied(watchOnly-only)", 13)
 
+	// Duplicate pending write for an existing conflict key doubles size, then
+	// AddApplied collapses conflict back to one copy.
 	t3 := logentry.NewTicket(2, 3)
 	h.RecordPending(t3, []Range{row})
 	checkLast("RecordPending(dup row)", 17)
 	h.AddApplied(t3, []Range{row})
 	checkLast("AddApplied(dup row supersede)", 13)
 
+	// Direct Add updates observer.
 	h.Add(4, []Range{direct})
 	checkLast("Add(direct)", 17)
 
+	// DropTermPending drops only term 2 pending entries.
 	h.RecordPending(logentry.NewTicket(2, 5), []Range{pend2})
 	checkLast("RecordPending(term2 pend2)", 20)
 	h.RecordPending(logentry.NewTicket(3, 6), []Range{pend3})
@@ -950,12 +1003,15 @@ func TestCommitHistorySizeObserverTracksEveryMutation(t *testing.T) {
 	h.DropTermPending(2)
 	checkLast("DropTermPending(2)", 21)
 
+	// ResetWatchFloor clears applied lanes while preserving pending above lsn.
 	h.ResetWatchFloor(5)
 	checkLast("ResetWatchFloor(5)", 4)
 
+	// ResetFloor clears all remaining lanes.
 	h.ResetFloor(6)
 	checkLast("ResetFloor(6)", 0)
 
+	// Clearing observer stops notifications.
 	beforeClear := len(seen)
 	h.SetSizeObserver(nil)
 	h.Add(7, []Range{direct})
@@ -975,6 +1031,7 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 	h.Add(4, []Range{k2})
 	h.AddBackfill(5, []Range{bf})
 
+	// 1. Reads conflict wins over RebuildReads and RowOriginWrites.
 	ans, ok := h.DecideConflict(0, 5, 3, Request{
 		Snapshot:        1,
 		Reads:           []Range{k3, k1},
@@ -985,6 +1042,7 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 		t.Fatalf("Reads precedence = (%+v, %v), want Aborted Conflict Read=1 LSN=5", ans, ok)
 	}
 
+	// 2. RebuildReads conflict after L1 returns len(Reads)+j (preserving emptyRange placeholders).
 	empty := Range{Lower: []byte{}, Upper: []byte{}}
 	ans, ok = h.DecideConflict(0, 5, 3, Request{
 		Snapshot:        1,
@@ -996,6 +1054,7 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 		t.Fatalf("RebuildReads conflict = (%+v, %v), want Aborted Conflict Read=3 LSN=5", ans, ok)
 	}
 
+	// 3. RebuildReads checked at L1: write at LSN 4 is invisible when L1 == 4.
 	ans, ok = h.DecideConflict(0, 5, 3, Request{
 		Snapshot:     1,
 		Reads:        []Range{k3},
@@ -1005,6 +1064,7 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 		t.Fatalf("RebuildReads at L1=4 conflicted with LSN 4 write: %+v", ans)
 	}
 
+	// 4. RebuildReads before occFloor fails with BeforeFloor.
 	ans, ok = h.DecideConflict(3, 5, 3, Request{
 		Snapshot:     4,
 		Reads:        []Range{k3},
@@ -1014,6 +1074,7 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 		t.Fatalf("RebuildReads before occFloor = (%+v, %v), want BeforeFloor Read=0", ans, ok)
 	}
 
+	// 5. Ordinary Reads and RebuildReads and Watch never conflict with BackfillWrites.
 	if ans, ok := h.DecideConflict(0, 5, 3, Request{
 		Snapshot:     1,
 		Reads:        []Range{bf},
@@ -1025,6 +1086,8 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 		t.Fatalf("CheckWatch saw backfill lane write: %v", got)
 	}
 
+	// 6. RowOriginWrites overlapping BackfillWrites after max(S0, L1) returns BuildAgain
+	// with Catalog >= max(catalogLSN, appendedLSN).
 	ans, ok = h.DecideConflict(0, 5, 3, Request{
 		Snapshot:        1,
 		Reads:           []Range{bf},
@@ -1035,6 +1098,7 @@ func TestDecideConflictOrderAndRebuildReadIndex(t *testing.T) {
 		t.Fatalf("RowOriginWrites overlap = (%+v, %v), want BuildAgain Catalog=5", ans, ok)
 	}
 
+	// 7. Once L1 advances to >= backfill LSN, RowOriginWrites no longer triggers BuildAgain.
 	if ans, ok := h.DecideConflict(0, 5, 3, Request{
 		Snapshot:        1,
 		Reads:           []Range{bf},
@@ -1050,6 +1114,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 	other := Point([]byte("\x01other"))
 	watch := Point([]byte("\x08watch"))
 
+	// Unapplied pending backfill triggers BuildAgain without affecting Reads or Watch.
 	h := NewCommitHistory(0)
 	t1 := logentry.NewTicket(2, 1)
 	h.RecordPendingWithBackfill(t1, nil, []Range{bf})
@@ -1066,6 +1131,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("RowOriginWrites vs pendingBackfill = (%+v, %v), want BuildAgain Catalog=1", ans, ok)
 	}
 
+	// Exact Ticket match on AddApplied moves pendingBackfill into backfill without superseding watchOnly.
 	h.AddApplied(t1, []Range{bf, watch})
 	if got, want := h.Size(), int64(2*len(bf.Lower)+len(watch.Lower)); got != want {
 		t.Fatalf("Size after AddApplied(bf+watch) = %d, want %d", got, want)
@@ -1077,6 +1143,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("RowOriginWrites vs applied backfill = (%+v, %v), want BuildAgain", ans, ok)
 	}
 
+	// Mismatched term AddApplied drops stale pendingBackfill.
 	h2 := NewCommitHistory(0)
 	h2.RecordPendingWithBackfill(logentry.NewTicket(2, 5), nil, []Range{bf})
 	h2.AddApplied(logentry.NewTicket(3, 5), []Range{other})
@@ -1084,6 +1151,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("different-term AddApplied kept stale pendingBackfill: %+v", ans)
 	}
 
+	// Apply-before-RecordPendingWithBackfill moves directly into backfill when ticket matches.
 	h3 := NewCommitHistory(0)
 	t10 := logentry.NewTicket(4, 10)
 	h3.AddApplied(t10, []Range{bf})
@@ -1095,6 +1163,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("apply-first RecordPendingWithBackfill clobbered watchOnly: %v", got)
 	}
 
+	// Apply-before-RecordPendingWithBackfill overflow past appliedTailCap fails closed on backfill.limited.
 	h4 := NewCommitHistory(0)
 	h4.AddApplied(logentry.NewTicket(4, 1), []Range{bf})
 	for i := range appliedTailCap + 2 {
@@ -1105,6 +1174,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("overflow RecordPendingWithBackfill = (%+v, %v), want fail-closed BuildAgain Catalog=100", ans, ok)
 	}
 
+	// DropTermPending clears only ended term's pendingBackfill while preserving applied backfill and newer terms.
 	h5 := NewCommitHistory(0)
 	var observed int64
 	h5.SetSizeObserver(func(n int64) { observed = n })
@@ -1125,6 +1195,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("DropTermPending(2) dropped term-3 pendingBackfill: (%+v, %v)", ans, ok)
 	}
 
+	// ResetWatchFloor clears backfill and pendingBackfill <= lsn while preserving pendingBackfill > lsn.
 	h5.ResetWatchFloor(2)
 	if ans, ok := h5.DecideConflict(0, 3, 0, Request{Snapshot: 2, RowOriginWrites: []Range{Point([]byte("\x01keep"))}}); !ok || ans.Kind != BuildAgain {
 		t.Fatalf("ResetWatchFloor(2) dropped pendingBackfill at 3: (%+v, %v)", ans, ok)
@@ -1134,6 +1205,7 @@ func TestCommitHistoryBackfillPendingLifecycleAndFailClosedEviction(t *testing.T
 		t.Fatalf("ResetFloor(4) left size=%d observed=%d, want 0", h5.Size(), observed)
 	}
 
+	// Budget eviction of backfill raises backfill.limited (NOT conflict.limited).
 	hb := NewCommitHistoryWithBudget(0, int64(len(bf.Lower)))
 	hb.AddBackfill(5, []Range{bf})
 	hb.AddBackfill(6, []Range{other})
@@ -1152,12 +1224,14 @@ func TestDecideConflictChecksOccFloorAndBackfillFloor(t *testing.T) {
 	origin := []Range{Point([]byte("\x01row1"))}
 	req := Request{Snapshot: 2, RowOriginWrites: origin}
 
+	// occFloor > anchor forces BuildAgain with Catalog >= occFloor.
 	hOcc := NewCommitHistory(0)
 	ans, ok := hOcc.DecideConflict(6, 3, 1, req)
 	if !ok || ans.Kind != BuildAgain || ans.Catalog != 6 {
 		t.Fatalf("occFloor=6 anchor=2 = (%+v, %v), want BuildAgain Catalog=6", ans, ok)
 	}
 
+	// ResetWatchFloor(6) advances backfill.floor and clears backfill.limited.
 	hWatch := NewCommitHistoryWithBudget(0, 1)
 	hWatch.AddBackfill(4, origin)
 	hWatch.ResetWatchFloor(6)
@@ -1166,6 +1240,7 @@ func TestDecideConflictChecksOccFloorAndBackfillFloor(t *testing.T) {
 		t.Fatalf("ResetWatchFloor(6) anchor=2 = (%+v, %v), want BuildAgain Catalog=6", ans, ok)
 	}
 
+	// ResetFloor(6) advances backfill.floor and zeroes backfill.limited.
 	hFloor := NewCommitHistory(0)
 	hFloor.ResetFloor(6)
 	ans, ok = hFloor.DecideConflict(0, 3, 1, req)
@@ -1173,6 +1248,7 @@ func TestDecideConflictChecksOccFloorAndBackfillFloor(t *testing.T) {
 		t.Fatalf("ResetFloor(6) anchor=2 = (%+v, %v), want BuildAgain Catalog=6", ans, ok)
 	}
 
+	// Anchor at or above floor does not trigger BuildAgain.
 	if ans, ok := hFloor.DecideConflict(0, 3, 1, Request{Snapshot: 6, RowOriginWrites: origin}); ok {
 		t.Fatalf("ResetFloor(6) anchor=6 unexpectedly returned (%+v, %v)", ans, ok)
 	}
@@ -1184,6 +1260,7 @@ func TestCommitHistoryBoundsEvictionAndResetFloor(t *testing.T) {
 		t.Fatalf("Floor = %d, want 5", got)
 	}
 
+	// Snapshot before floor aborts with BeforeFloor.
 	if reason, _, aborted := h.Check(4, points("\x01a")); !aborted || reason != commitrequest.BeforeFloor {
 		t.Fatalf("Check(4) = (%v, %v), want BeforeFloor", reason, aborted)
 	}
@@ -1191,11 +1268,13 @@ func TestCommitHistoryBoundsEvictionAndResetFloor(t *testing.T) {
 		t.Fatalf("Check(5) unexpectedly aborted before any writes")
 	}
 
+	// Writes at or below floor are ignored.
 	h.Add(5, points("\x01a"))
 	if _, _, aborted := h.Check(5, points("\x01a")); aborted {
 		t.Fatalf("Check(5) aborted on write at floor")
 	}
 
+	// Add entries up to budget (4 + 6 = 10 bytes).
 	h.Add(6, points("\x01a", "\x01b"))
 	h.Add(7, points("\x01cdefg"))
 	if got := h.Size(); got != 10 {
@@ -1208,6 +1287,7 @@ func TestCommitHistoryBoundsEvictionAndResetFloor(t *testing.T) {
 		t.Fatalf("Check(6, [b]) unexpectedly aborted at write LSN")
 	}
 
+	// Adding 2 more bytes evicts LSN 6 (limited=6).
 	h.Add(8, points("\x01g"))
 	if reason, _, aborted := h.Check(5, points("\x01z")); !aborted || reason != commitrequest.HistoryLimit {
 		t.Fatalf("Check(5, [z]) after eviction = (%v, %v), want HistoryLimit", reason, aborted)
@@ -1216,11 +1296,13 @@ func TestCommitHistoryBoundsEvictionAndResetFloor(t *testing.T) {
 		t.Fatalf("Check(6, [z]) at evicted LSN unexpectedly aborted")
 	}
 
+	// Wide range write (TRUNCATE) conflicts with point read inside it.
 	h.Add(9, []commitrequest.Range{{Lower: []byte("\x01m"), Upper: []byte("\x01p")}})
 	if reason, idx, aborted := h.Check(8, points("\x01n")); !aborted || reason != commitrequest.Conflict || idx != 0 {
 		t.Fatalf("Check(8, [n]) against wide range = (%v, %d, %v), want (Conflict, 0, true)", reason, idx, aborted)
 	}
 
+	// ResetFloor clears history and raises floor.
 	h.ResetFloor(20)
 	if got := h.Floor(); got != 20 {
 		t.Fatalf("Floor after ResetFloor = %d, want 20", got)
@@ -1263,6 +1345,7 @@ func TestCommitHistoryConcurrentAccess(t *testing.T) {
 // DeleteRange spans, unbounded upper ranges, exact adjacent boundaries, empty
 // ranges, and FIFO eviction cycles.
 func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
+	// Build a deterministic key pool with adjacent prefixes and hot keys.
 	const numKeys = 180
 	keyPool := make([][]byte, numKeys)
 	keyPool[0] = nil
@@ -1274,19 +1357,25 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 	genRange := func(r *rand.Rand) Range {
 		switch r.IntN(10) {
 		case 0, 1:
+			// Hot point key to force overwrites across LSNs.
 			return Point(hotKeys[r.IntN(len(hotKeys))])
 		case 2, 3, 4:
+			// General point key across wide key space.
 			return Point(keyPool[r.IntN(len(keyPool))])
 		case 5, 6:
+			// Bounded span (including adjacent and wide DeleteRange-like spans).
 			lo := keyPool[r.IntN(len(keyPool))]
 			hi := keyPool[r.IntN(len(keyPool))]
 			return Range{Lower: lo, Upper: hi}
 		case 7:
+			// Adjacent boundary span [k_i, k_{i+1}) or [k_i, k_i\x00\x00).
 			i := r.IntN(len(keyPool) - 1)
 			return Range{Lower: keyPool[i], Upper: keyPool[i+1]}
 		case 8:
+			// Unbounded upper range (Upper == nil).
 			return Range{Lower: keyPool[r.IntN(len(keyPool))]}
 		default:
+			// Hot DeleteRange span overwritten across LSNs.
 			return Range{Lower: []byte("k040"), Upper: []byte("k060")}
 		}
 	}
@@ -1316,6 +1405,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 		lsn := floor
 
 		for step := range cfg.steps {
+			// Commit a new entry with 0..6 write ranges (sometimes with duplicates).
 			nw := r.IntN(7)
 			writes := make([]Range, nw)
 			for i := range nw {
@@ -1339,6 +1429,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 			maxPoints = max(maxPoints, h.conflict.points.Count())
 			maxSpans = max(maxSpans, h.conflict.spans.Count())
 
+			// Check 4 random validation queries against the ground-truth slice model.
 			for range 4 {
 				low := max(int(floor)-1, 0)
 				snap := logentry.LSN(low + r.IntN(int(lsn)-low+2))
@@ -1413,10 +1504,9 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 		t.Fatalf("missing outcome coverage: clean=%d floor=%d limit=%d conflict0=%d conflictLater=%d",
 			seenClean, seenFloor, seenLimit, seenConflictFirst, seenConflictLater)
 	}
-	const singleNodeCap = 31
-	if maxPoints <= singleNodeCap || maxSpans <= singleNodeCap {
-		t.Fatalf("trees did not exceed single node: maxPoints=%d maxSpans=%d (singleNodeCap=%d)",
-			maxPoints, maxSpans, singleNodeCap)
+	if maxPoints <= keyrange.TreeMaxNodeItems || maxSpans <= keyrange.TreeMaxNodeItems {
+		t.Fatalf("trees did not exceed single node: maxPoints=%d maxSpans=%d (TreeMaxNodeItems=%d)",
+			maxPoints, maxSpans, keyrange.TreeMaxNodeItems)
 	}
 	t.Logf("max tree sizes: points=%d spans=%d; outcomes: clean=%d floor=%d limit=%d conflict0=%d conflictLater=%d",
 		maxPoints, maxSpans, seenClean, seenFloor, seenLimit, seenConflictFirst, seenConflictLater)

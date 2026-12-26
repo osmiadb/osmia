@@ -52,7 +52,7 @@ func TestASetOfRangesHoldsTheKeysOfEachRange(t *testing.T) {
 		"\x02":      true,
 	} {
 		one := NewSet([]commitrequest.Range{commitrequest.Point([]byte(key))})
-		if got := set.Overlaps(one); got != want {
+		if got := set.overlaps(one); got != want {
 			t.Errorf("the set overlaps the point %q: %t, want %t", key, got, want)
 		}
 		// More points than ranges search the points for each range.
@@ -66,12 +66,12 @@ func TestASetOfRangesHoldsTheKeysOfEachRange(t *testing.T) {
 				wantMany = wantMany || overlap(p, r)
 			}
 		}
-		if got := set.Overlaps(NewSet(many)); got != wantMany || (want && !got) {
+		if got := set.overlaps(NewSet(many)); got != wantMany || (want && !got) {
 			t.Errorf("the set overlaps the points after %q: %t, want %t", key, got, wantMany)
 		}
 	}
 	span := NewSet([]commitrequest.Range{{Lower: []byte("\x01b"), Upper: []byte("\x01c")}})
-	if !set.Overlaps(NewSet([]commitrequest.Range{{Lower: []byte("\x01b"), Upper: []byte("\x01d")}})) || set.Overlaps(span) {
+	if !set.overlaps(NewSet([]commitrequest.Range{{Lower: []byte("\x01b"), Upper: []byte("\x01d")}})) || set.overlaps(span) {
 		t.Error("a range that holds the start of a range of the set must overlap it, and a range between two ranges of the set must not")
 	}
 }

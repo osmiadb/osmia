@@ -29,15 +29,7 @@
 // LEADER_UNAVAILABLE. An entry whose fate the Journal cannot tell answers
 // Unknown with COMMIT_RESULT_UNKNOWN.
 //
-// The history pairs a bounded FIFO eviction queue with two maxLSN-augmented
-// Interval B-Trees: one for single-key writes and one for general ranges. Each
-// tree deduplicates identical ranges by storing the highest live LSN, prunes
-// subtrees by maxLSN and interval bounds in O(1), and validates request reads
-// in index order with zero heap allocations. A write of a range that a tree
-// holds supersedes the older write: the history counts each range once, in
-// the last entry that wrote it, so a hot key does not fill the budget, and
-// the queue drops the entries whose ranges are all superseded without moving
-// the limit of the history.
+// The Adjudicator keeps its commit history in internal/commithistory.
 //
 // The history holds its memory in the budget of the node as a reservation:
 // it raises the pressure on the pools of the node, and the memory of the

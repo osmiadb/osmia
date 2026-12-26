@@ -107,8 +107,8 @@ func (s *Set) Size() int64 {
 	return s.size
 }
 
-// Overlaps reports whether s and o share any key.
-func (s *Set) Overlaps(o *Set) bool {
+// overlaps reports whether s and o share any key.
+func (s *Set) overlaps(o *Set) bool {
 	small, large := s, o
 	if len(small.ranges) > len(large.ranges) {
 		small, large = large, small

@@ -108,7 +108,7 @@ func TestEmitTableKeyKindsAddsMethodForSyntheticTableKeyKind(t *testing.T) {
 		t.Fatalf("Kinds interface lacks RowCell() T after adding synthetic tablekey kind:\n%s", iface)
 	}
 	for _, want := range []string{
-		"{Kind: keys.RowCell, Value: k.RowCell()},",
+		"\t\tk.RowCell(),\n",
 		"case keys.RowCell:\n\t\treturn k.RowCell(), true",
 	} {
 		if !strings.Contains(src, want) {

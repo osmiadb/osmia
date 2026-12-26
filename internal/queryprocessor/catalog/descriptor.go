@@ -23,8 +23,8 @@ type Descriptor interface {
 }
 
 // DescriptorCases holds one function for each type of Descriptor. exhaustruct
-// fails on a literal of it that leaves out a type, so a new type of
-// definition does not compile until each MatchDescriptor gives its case.
+// in golangci-lint (not the Go compiler) fails on a literal of it that leaves
+// out a type.
 //
 //exhaustruct:enforce
 type DescriptorCases[R any] struct {

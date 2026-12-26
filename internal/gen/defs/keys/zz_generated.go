@@ -151,7 +151,7 @@ func (k Kind) IdentName() string { return kindTable[k.i].name }
 
 // Cases holds one value of V for each kind of the list. exhaustruct in
 // golangci-lint (not the Go compiler) fails on a literal of it that does
-// not set every field until each literal gives its value.
+// not set every field.
 //
 //exhaustruct:enforce
 type Cases[V any] struct {

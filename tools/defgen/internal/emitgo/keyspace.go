@@ -495,19 +495,13 @@ type Kinds[T any] interface {
 	}
 	b.WriteString(`}
 
-// KindValue pairs one tablekey kind with its value from Kinds[T].
-type KindValue[T any] struct {
-	Kind  keys.Kind
-	Value T
-}
-
-// KindValues returns every tablekey kind paired with its value from k, in the
-// order of defs/keys.txtpb.
-func KindValues[T any](k Kinds[T]) []KindValue[T] {
-	return []KindValue[T]{
+// KindValues returns the value from k of every tablekey kind, in the order of
+// defs/keys.txtpb.
+func KindValues[T any](k Kinds[T]) []T {
+	return []T{
 `)
 	for _, kk := range table {
-		fmt.Fprintf(b, "\t\t{Kind: keys.%s, Value: k.%s()},\n", kk.Ident(), kk.Ident())
+		fmt.Fprintf(b, "\t\tk.%s(),\n", kk.Ident())
 	}
 	b.WriteString(`	}
 }

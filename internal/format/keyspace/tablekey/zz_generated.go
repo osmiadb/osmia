@@ -592,25 +592,19 @@ type Kinds[T any] interface {
 	ColumnarMark() T
 }
 
-// KindValue pairs one tablekey kind with its value from Kinds[T].
-type KindValue[T any] struct {
-	Kind  keys.Kind
-	Value T
-}
-
-// KindValues returns every tablekey kind paired with its value from k, in the
-// order of defs/keys.txtpb.
-func KindValues[T any](k Kinds[T]) []KindValue[T] {
-	return []KindValue[T]{
-		{Kind: keys.TableRow, Value: k.TableRow()},
-		{Kind: keys.IndexEntry, Value: k.IndexEntry()},
-		{Kind: keys.UniqueEntry, Value: k.UniqueEntry()},
-		{Kind: keys.AutoIncrement, Value: k.AutoIncrement()},
-		{Kind: keys.ColumnarPart, Value: k.ColumnarPart()},
-		{Kind: keys.ColumnarWatermark, Value: k.ColumnarWatermark()},
-		{Kind: keys.RowIdCounter, Value: k.RowIdCounter()},
-		{Kind: keys.RowIdMap, Value: k.RowIdMap()},
-		{Kind: keys.ColumnarMark, Value: k.ColumnarMark()},
+// KindValues returns the value from k of every tablekey kind, in the order of
+// defs/keys.txtpb.
+func KindValues[T any](k Kinds[T]) []T {
+	return []T{
+		k.TableRow(),
+		k.IndexEntry(),
+		k.UniqueEntry(),
+		k.AutoIncrement(),
+		k.ColumnarPart(),
+		k.ColumnarWatermark(),
+		k.RowIdCounter(),
+		k.RowIdMap(),
+		k.ColumnarMark(),
 	}
 }
 

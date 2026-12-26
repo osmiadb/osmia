@@ -188,3 +188,67 @@ func TestCatalogTableKindsAgreeWithKeyrouteAndExactSpans(t *testing.T) {
 		}
 	}
 }
+
+// A change that takes away every index, unique constraint, and AUTO_INCREMENT
+// column of a SHARED table takes their spans and the row ID map, in key-list
+// order, and keeps the rows and the row ID counter.
+func TestDroppedSpansOrderAndBytes(t *testing.T) {
+	const tblID = catalog.ObjectID(42)
+	old := catalog.NewTable(tblID)
+	old.Shared = true
+	var cols []catalog.ColumnID
+	for _, name := range []string{"id", "a", "b", "email"} {
+		c, err := old.AddColumn(name, types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, c)
+	}
+	old.Columns[0].AutoIncrement = true
+	if err := old.SetPrimaryKey("pk", cols[:1]); err != nil {
+		t.Fatal(err)
+	}
+	ix1, err := old.AddIndex(cols[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ix2, err := old.AddIndex(cols[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	uID, err := old.AddUnique("uq_email", cols[3:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := catalog.NewTable(tblID)
+	def.Shared = true
+	def.Columns = slices.Clone(old.Columns)
+	def.Columns[0].AutoIncrement = false
+
+	got, err := catalog.DroppedSpans(old, def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []keyspace.Span
+	for _, part := range []func() (keyspace.Span, error){
+		func() (keyspace.Span, error) { return tablekey.IndexEntrySpan(tblID, ix1, keyspace.AllTenants()) },
+		func() (keyspace.Span, error) { return tablekey.IndexEntrySpan(tblID, ix2, keyspace.AllTenants()) },
+		func() (keyspace.Span, error) { return tablekey.UniqueEntrySpan(tblID, uID, keyspace.AllTenants()) },
+		func() (keyspace.Span, error) {
+			return tablekey.AutoIncrementSpan(tblID, cols[0], keyspace.AllTenants())
+		},
+		func() (keyspace.Span, error) { return tablekey.RowIdMapGroupSpan(tblID), nil },
+	} {
+		sp, err := part()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, sp)
+	}
+	assertSpansEqual(t, "DroppedSpans", got, want)
+
+	same, err := catalog.DroppedSpans(old, old)
+	if err != nil || len(same) != 0 {
+		t.Fatalf("DroppedSpans of no change = (%x, %v), want none", same, err)
+	}
+}

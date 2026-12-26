@@ -477,7 +477,7 @@ func (o Operator) IdentName() string { return operatorTable[o.i].name }
 
 // Cases holds one value of V for each operator of the list. exhaustruct in
 // golangci-lint (not the Go compiler) fails on a literal of it that does
-// not set every field until each literal gives its value.
+// not set every field.
 //
 //exhaustruct:enforce
 type Cases[V any] struct {

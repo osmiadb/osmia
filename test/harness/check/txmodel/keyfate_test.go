@@ -14,16 +14,20 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-func TestKeyFateClassifiesEveryTableKeyKind(t *testing.T) {
-	entries := tablekey.KindValues(tableKeyFates{})
-	if len(entries) == 0 {
-		t.Fatal("tablekey.KindValues returned no entries")
+// The projection of the SHARED tables holds the kinds that TRUNCATE TABLE
+// removes.
+func TestKeyFateProjectsTheKindsThatTruncateRemoves(t *testing.T) {
+	var truncated []keys.Kind
+	for _, sp := range truncateTableSpans(1) {
+		kind, ok := keys.KindOf(sp.Start)
+		if !ok {
+			t.Fatalf("span start %x has no key kind", sp.Start)
+		}
+		truncated = append(truncated, kind)
 	}
-	for _, entry := range entries {
-		switch entry.Value.(type) {
-		case rowDataFate, counterFate, shardOnlyFate:
-		default:
-			t.Errorf("kind %s has unexpected keyFate %T", entry.Kind.Name(), entry.Value)
+	for _, kind := range keys.Kinds() {
+		if got, want := InProjection(kind), slices.Contains(truncated, kind); got != want {
+			t.Errorf("kind %s: InProjection = %t, want %t", kind.Name(), got, want)
 		}
 	}
 }

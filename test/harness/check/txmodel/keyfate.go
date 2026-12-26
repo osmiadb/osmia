@@ -4,13 +4,31 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
-// keyFate classifies the expected removal behavior of one key kind mapped to
-// package tablekey.
+// keyFate is the expected removal behavior of one key kind mapped to package
+// tablekey. Each method is the answer of the kind to one question, so a kind
+// does not compile until it answers every question.
 type keyFate interface {
 	sealedKeyFate()
+
+	// truncateSpans returns the spans that TRUNCATE TABLE and DROP TABLE
+	// remove from the table id.
+	truncateSpans(id catalog.ObjectID) []keyspace.Span
+	// dropOnlySpans returns the spans that DROP TABLE removes from the table
+	// id and TRUNCATE TABLE keeps.
+	dropOnlySpans(id catalog.ObjectID) []keyspace.Span
+	// tenantRowSpans returns the spans that TRUNCATE TABLE and PURGE TENANT
+	// remove from t in scope.
+	tenantRowSpans(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error)
+	// tenantCounterSpans returns the spans that PURGE TENANT removes from t in
+	// scope and TRUNCATE TABLE keeps.
+	tenantCounterSpans(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error)
+	// projected reports whether the projection of the SHARED tables holds the
+	// keys of the kind for a SHARED table.
+	projected() bool
 }
 
 type rowDataFate struct {
@@ -20,6 +38,22 @@ type rowDataFate struct {
 
 func (rowDataFate) sealedKeyFate() {}
 
+func (f rowDataFate) truncateSpans(id catalog.ObjectID) []keyspace.Span {
+	return []keyspace.Span{f.groupSpan(id)}
+}
+
+func (rowDataFate) dropOnlySpans(catalog.ObjectID) []keyspace.Span { return nil }
+
+func (f rowDataFate) tenantRowSpans(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error) {
+	return f.tenantSpan(t, scope)
+}
+
+func (rowDataFate) tenantCounterSpans(*catalog.Table, keyspace.Scope) ([]keyspace.Span, error) {
+	return nil, nil
+}
+
+func (rowDataFate) projected() bool { return true }
+
 type counterFate struct {
 	groupSpan  func(ids.ObjectID) keyspace.Span
 	tenantSpan func(*catalog.Table, keyspace.Scope) ([]keyspace.Span, error)
@@ -27,9 +61,39 @@ type counterFate struct {
 
 func (counterFate) sealedKeyFate() {}
 
+func (counterFate) truncateSpans(catalog.ObjectID) []keyspace.Span { return nil }
+
+func (f counterFate) dropOnlySpans(id catalog.ObjectID) []keyspace.Span {
+	return []keyspace.Span{f.groupSpan(id)}
+}
+
+func (counterFate) tenantRowSpans(*catalog.Table, keyspace.Scope) ([]keyspace.Span, error) {
+	return nil, nil
+}
+
+func (f counterFate) tenantCounterSpans(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error) {
+	return f.tenantSpan(t, scope)
+}
+
+func (counterFate) projected() bool { return false }
+
 type shardOnlyFate struct{}
 
 func (shardOnlyFate) sealedKeyFate() {}
+
+func (shardOnlyFate) truncateSpans(catalog.ObjectID) []keyspace.Span { return nil }
+
+func (shardOnlyFate) dropOnlySpans(catalog.ObjectID) []keyspace.Span { return nil }
+
+func (shardOnlyFate) tenantRowSpans(*catalog.Table, keyspace.Scope) ([]keyspace.Span, error) {
+	return nil, nil
+}
+
+func (shardOnlyFate) tenantCounterSpans(*catalog.Table, keyspace.Scope) ([]keyspace.Span, error) {
+	return nil, nil
+}
+
+func (shardOnlyFate) projected() bool { return false }
 
 type tableKeyFates struct{}
 
@@ -134,58 +198,49 @@ func (tableKeyFates) RowIdMap() keyFate {
 
 func (tableKeyFates) ColumnarMark() keyFate { return shardOnlyFate{} }
 
+// InProjection reports whether the projection of the SHARED tables holds the
+// keys of kind k of a SHARED table.
+func InProjection(k keys.Kind) bool {
+	fate, ok := tablekey.MatchKind(k, tableKeyFates{})
+	return ok && fate.projected()
+}
+
 func truncateTableSpans(id catalog.ObjectID) []keyspace.Span {
 	var spans []keyspace.Span
-	for _, entry := range tablekey.KindValues(tableKeyFates{}) {
-		switch f := entry.Value.(type) {
-		case rowDataFate:
-			spans = append(spans, f.groupSpan(id))
-		case counterFate, shardOnlyFate:
-		}
+	for _, fate := range tablekey.KindValues(tableKeyFates{}) {
+		spans = append(spans, fate.truncateSpans(id)...)
 	}
 	return spans
 }
 
 func dropTableSpans(id catalog.ObjectID) []keyspace.Span {
 	spans := truncateTableSpans(id)
-	for _, entry := range tablekey.KindValues(tableKeyFates{}) {
-		switch f := entry.Value.(type) {
-		case counterFate:
-			spans = append(spans, f.groupSpan(id))
-		case rowDataFate, shardOnlyFate:
-		}
+	for _, fate := range tablekey.KindValues(tableKeyFates{}) {
+		spans = append(spans, fate.dropOnlySpans(id)...)
 	}
 	return spans
 }
 
 func tenantRowSpans(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error) {
 	var spans []keyspace.Span
-	for _, entry := range tablekey.KindValues(tableKeyFates{}) {
-		switch f := entry.Value.(type) {
-		case rowDataFate:
-			part, err := f.tenantSpan(t, scope)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, part...)
-		case counterFate, shardOnlyFate:
+	for _, fate := range tablekey.KindValues(tableKeyFates{}) {
+		part, err := fate.tenantRowSpans(t, scope)
+		if err != nil {
+			return nil, err
 		}
+		spans = append(spans, part...)
 	}
 	return spans, nil
 }
 
 func tenantCounterSpans(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error) {
 	var spans []keyspace.Span
-	for _, entry := range tablekey.KindValues(tableKeyFates{}) {
-		switch f := entry.Value.(type) {
-		case counterFate:
-			part, err := f.tenantSpan(t, scope)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, part...)
-		case rowDataFate, shardOnlyFate:
+	for _, fate := range tablekey.KindValues(tableKeyFates{}) {
+		part, err := fate.tenantCounterSpans(t, scope)
+		if err != nil {
+			return nil, err
 		}
+		spans = append(spans, part...)
 	}
 	return spans, nil
 }

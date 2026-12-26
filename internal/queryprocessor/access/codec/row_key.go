@@ -187,13 +187,6 @@ func TenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	if err != nil {
 		return nil, err
 	}
-	return TenantKeySpans(t, kt)
-}
-
-// TenantKeySpans returns the spans of the rows of t with the tenant part
-// kt, and of their index entries, unique entries, and row_id_map entries, in
-// that order. It preserves row_id_counter and auto_increment counters.
-func TenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, error) {
 	return catalog.TenantRowSpans(t, kt.Scope())
 }
 

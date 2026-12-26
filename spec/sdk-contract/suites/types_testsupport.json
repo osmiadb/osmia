@@ -1,6 +1,5603 @@
 {
   "schema_version": 1,
   "suite_id": "types_testsupport",
-  "description": "Type normalization, unknown-field compatibility, and TestService helper contract scenarios.",
-  "scenarios": []
+  "description": "Type normalization, collection empty-versus-null separation, nominal type metadata preservation, Consume column matching and unknown-field compatibility, and TestService helper contract scenarios.",
+  "scenarios": [
+    {
+      "id": "tt_uuid_wire_normalization_surrogate",
+      "description": "Uppercase hyphenated UUID input is normalized to lowercase hyphenated canonical UUID in QueryRequest.params.uuid_value and decoded cleanly from the response.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_uuid_norm",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM sc_tt_uuid.items WHERE id = $id",
+                    "params": {
+                      "id": {
+                        "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                      }
+                    }
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "UUID"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-uuid-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_uuid",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM sc_tt_uuid.items WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "UUID"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-uuid-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tt_uuid.items WHERE id = $id",
+              "params": {
+                "id": {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                }
+              }
+            }
+          ],
+          "raw_param_inputs": {
+            "id": "550E8400-E29B-41D4-A716-446655440000"
+          }
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_watermark": "wm-tt-uuid-1"
+        }
+      }
+    },
+    {
+      "id": "tt_uuid_wire_normalization_real",
+      "description": "Real in-memory server accepts uppercase hyphenated UUID input on insert and query and returns lowercase hyphenated canonical UUID in QueryResponse.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_uuid_r"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_uuid_r.items (id UUID, label STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_uuid_r.items (id, label) VALUES ($id, 'canonical')",
+                  "params": {
+                    "id": {
+                      "uuid_value": "550E8400-E29B-41D4-A716-446655440000"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_uuid_upper",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, label FROM sc_tt_uuid_r.items WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "550E8400-E29B-41D4-A716-446655440000"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "UUID"
+                    },
+                    {
+                      "name": "label",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                        },
+                        {
+                          "string_value": "canonical"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "q_uuid_lower",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, label FROM sc_tt_uuid_r.items WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "UUID"
+                    },
+                    {
+                      "name": "label",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                        },
+                        {
+                          "string_value": "canonical"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_uuid_r"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, label FROM sc_tt_uuid_r.items WHERE id = $id",
+              "params": {
+                "id": {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                }
+              }
+            }
+          ],
+          "raw_param_inputs": {
+            "id": "550E8400-E29B-41D4-A716-446655440000"
+          }
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                },
+                {
+                  "string_value": "canonical"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_tenant_key_uuid_surrogate",
+      "description": "TenantKey canonicalization preserves qualified tenant type sc_tt_tk.org_uuid (UUID) and encodes the canonical tenant ID string on wire.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_tk_uuid",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "tenant": {
+                    "type": "sc_tt_tk.org_uuid",
+                    "id": "550e8400-e29b-41d4-a716-446655440000"
+                  },
+                  "check_tenant": true,
+                  "query": {
+                    "sql": "SELECT tid FROM sc_tt_tk.items_uuid ORDER BY tid"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "tid",
+                          "type": "sc_tt_tk.org_uuid"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-tku-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_tk_uuid",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid FROM sc_tt_tk.items_uuid ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tk.org_uuid",
+                  "id": "550e8400-e29b-41d4-a716-446655440000"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tk.org_uuid"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-tku-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "tenant": {
+            "type": "sc_tt_tk.org_uuid",
+            "id": "550e8400-e29b-41d4-a716-446655440000"
+          },
+          "steps": [
+            {
+              "sql": "SELECT tid FROM sc_tt_tk.items_uuid ORDER BY tid"
+            }
+          ],
+          "raw_param_inputs": {
+            "tenant_id": "550E8400-E29B-41D4-A716-446655440000"
+          }
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_column_types": [
+            "sc_tt_tk.org_uuid"
+          ],
+          "expected_watermark": "wm-tt-tku-1"
+        }
+      }
+    },
+    {
+      "id": "tt_tenant_key_int64_surrogate",
+      "description": "TenantKey canonicalization preserves qualified tenant type sc_tt_tk.org_int (INT64) and encodes the canonical tenant ID string on wire.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_tk_int64",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "tenant": {
+                    "type": "sc_tt_tk.org_int",
+                    "id": "-42"
+                  },
+                  "check_tenant": true,
+                  "query": {
+                    "sql": "SELECT tid FROM sc_tt_tk.items_int64 ORDER BY tid"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "tid",
+                          "type": "sc_tt_tk.org_int"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "-42"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-tki-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_tk_int64",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid FROM sc_tt_tk.items_int64 ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tk.org_int",
+                  "id": "-42"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tk.org_int"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "-42"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-tki-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "tenant": {
+            "type": "sc_tt_tk.org_int",
+            "id": "-42"
+          },
+          "steps": [
+            {
+              "sql": "SELECT tid FROM sc_tt_tk.items_int64 ORDER BY tid"
+            }
+          ],
+          "raw_param_inputs": {
+            "tenant_id": "-42"
+          }
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "-42"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_column_types": [
+            "sc_tt_tk.org_int"
+          ],
+          "expected_watermark": "wm-tt-tki-1"
+        }
+      }
+    },
+    {
+      "id": "tt_tenant_key_uint64_surrogate",
+      "description": "TenantKey canonicalization preserves qualified tenant type sc_tt_tk.org_uint (UINT64) and encodes the canonical tenant ID string on wire.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_tk_uint64",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "tenant": {
+                    "type": "sc_tt_tk.org_uint",
+                    "id": "18446744073709551615"
+                  },
+                  "check_tenant": true,
+                  "query": {
+                    "sql": "SELECT tid FROM sc_tt_tk.items_uint64 ORDER BY tid"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "tid",
+                          "type": "sc_tt_tk.org_uint"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "uint64_value": "18446744073709551615"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-tkq-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_tk_uint64",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid FROM sc_tt_tk.items_uint64 ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tk.org_uint",
+                  "id": "18446744073709551615"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tk.org_uint"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uint64_value": "18446744073709551615"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-tkq-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "tenant": {
+            "type": "sc_tt_tk.org_uint",
+            "id": "18446744073709551615"
+          },
+          "steps": [
+            {
+              "sql": "SELECT tid FROM sc_tt_tk.items_uint64 ORDER BY tid"
+            }
+          ],
+          "raw_param_inputs": {
+            "tenant_id": "18446744073709551615"
+          }
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uint64_value": "18446744073709551615"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_column_types": [
+            "sc_tt_tk.org_uint"
+          ],
+          "expected_watermark": "wm-tt-tkq-1"
+        }
+      }
+    },
+    {
+      "id": "tt_tenant_key_string_surrogate",
+      "description": "TenantKey canonicalization preserves qualified tenant type sc_tt_tk.org_str (STRING) and encodes the canonical tenant ID string on wire.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_tk_string",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "tenant": {
+                    "type": "sc_tt_tk.org_str",
+                    "id": "acct-01:main"
+                  },
+                  "check_tenant": true,
+                  "query": {
+                    "sql": "SELECT tid FROM sc_tt_tk.items_string ORDER BY tid"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "tid",
+                          "type": "sc_tt_tk.org_str"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "string_value": "acct-01:main"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-tks-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_tk_string",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid FROM sc_tt_tk.items_string ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tk.org_str",
+                  "id": "acct-01:main"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tk.org_str"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "acct-01:main"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-tks-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "tenant": {
+            "type": "sc_tt_tk.org_str",
+            "id": "acct-01:main"
+          },
+          "steps": [
+            {
+              "sql": "SELECT tid FROM sc_tt_tk.items_string ORDER BY tid"
+            }
+          ],
+          "raw_param_inputs": {
+            "tenant_id": "acct-01:main"
+          }
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "string_value": "acct-01:main"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_column_types": [
+            "sc_tt_tk.org_str"
+          ],
+          "expected_watermark": "wm-tt-tks-1"
+        }
+      }
+    },
+    {
+      "id": "tt_tenant_key_canonicalization_real",
+      "description": "Real in-memory server enforces CREATE TENANT TYPE for UUID, INT64, UINT64, and STRING, preserves qualified <schema>.<type> column metadata, and canonicalizes uppercase UUID tenant IDs.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_tkr"
+            },
+            {
+              "sql": "CREATE TENANT TYPE sc_tt_tkr.tk_uuid AS UUID"
+            },
+            {
+              "sql": "CREATE TENANT TYPE sc_tt_tkr.tk_int AS INT64"
+            },
+            {
+              "sql": "CREATE TENANT TYPE sc_tt_tkr.tk_uint AS UINT64"
+            },
+            {
+              "sql": "CREATE TENANT TYPE sc_tt_tkr.tk_str AS STRING"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_tkr.t_uuid (tid sc_tt_tkr.tk_uuid, v STRING, PRIMARY KEY (tid)) TENANT KEY (tid)"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_tkr.t_int (tid sc_tt_tkr.tk_int, v STRING, PRIMARY KEY (tid)) TENANT KEY (tid)"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_tkr.t_uint (tid sc_tt_tkr.tk_uint, v STRING, PRIMARY KEY (tid)) TENANT KEY (tid)"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_tkr.t_str (tid sc_tt_tkr.tk_str, v STRING, PRIMARY KEY (tid)) TENANT KEY (tid)"
+            }
+          ],
+          "seed_batches": [
+            {
+              "tenant": {
+                "type": "sc_tt_tkr.tk_uuid",
+                "id": "550E8400-E29B-41D4-A716-446655440000"
+              },
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_tkr.t_uuid (tid, v) VALUES ($tid, 'u')",
+                  "params": {
+                    "tid": {
+                      "uuid_value": "550E8400-E29B-41D4-A716-446655440000"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "tenant": {
+                "type": "sc_tt_tkr.tk_int",
+                "id": "-42"
+              },
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_tkr.t_int (tid, v) VALUES ($tid, 'i')",
+                  "params": {
+                    "tid": {
+                      "int64_value": "-42"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "tenant": {
+                "type": "sc_tt_tkr.tk_uint",
+                "id": "18446744073709551615"
+              },
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_tkr.t_uint (tid, v) VALUES ($tid, 'q')",
+                  "params": {
+                    "tid": {
+                      "uint64_value": "18446744073709551615"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "tenant": {
+                "type": "sc_tt_tkr.tk_str",
+                "id": "acct-01:main"
+              },
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_tkr.t_str (tid, v) VALUES ($tid, 's')",
+                  "params": {
+                    "tid": {
+                      "string_value": "acct-01:main"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_real_tk_uuid",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_uuid ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tkr.tk_uuid",
+                  "id": "550E8400-E29B-41D4-A716-446655440000"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tkr.tk_uuid"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                        },
+                        {
+                          "string_value": "u"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_tkr_uuid"
+            }
+          }
+        },
+        {
+          "step_id": "q_real_tk_int",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_int ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tkr.tk_int",
+                  "id": "-42"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tkr.tk_int"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "-42"
+                        },
+                        {
+                          "string_value": "i"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_tkr_int"
+            }
+          }
+        },
+        {
+          "step_id": "q_real_tk_uint",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_uint ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tkr.tk_uint",
+                  "id": "18446744073709551615"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tkr.tk_uint"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uint64_value": "18446744073709551615"
+                        },
+                        {
+                          "string_value": "q"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_tkr_uint"
+            }
+          }
+        },
+        {
+          "step_id": "q_real_tk_str",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_str ORDER BY tid",
+                "tenant": {
+                  "type": "sc_tt_tkr.tk_str",
+                  "id": "acct-01:main"
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tid",
+                      "type": "sc_tt_tkr.tk_str"
+                    },
+                    {
+                      "name": "v",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "acct-01:main"
+                        },
+                        {
+                          "string_value": "s"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_tkr_str"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "QueryPage",
+            "tenant": {
+              "type": "sc_tt_tkr.tk_uuid",
+              "id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+            "steps": [
+              {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_uuid ORDER BY tid"
+              }
+            ],
+            "raw_param_inputs": {
+              "tenant_id": "550E8400-E29B-41D4-A716-446655440000"
+            },
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "uuid_value": "550e8400-e29b-41d4-a716-446655440000"
+                    },
+                    {
+                      "string_value": "u"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expected_column_types": [
+                "sc_tt_tkr.tk_uuid",
+                "STRING"
+              ],
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "tenant": {
+              "type": "sc_tt_tkr.tk_int",
+              "id": "-42"
+            },
+            "steps": [
+              {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_int ORDER BY tid"
+              }
+            ],
+            "raw_param_inputs": {
+              "tenant_id": "-42"
+            },
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "-42"
+                    },
+                    {
+                      "string_value": "i"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expected_column_types": [
+                "sc_tt_tkr.tk_int",
+                "STRING"
+              ],
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "tenant": {
+              "type": "sc_tt_tkr.tk_uint",
+              "id": "18446744073709551615"
+            },
+            "steps": [
+              {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_uint ORDER BY tid"
+              }
+            ],
+            "raw_param_inputs": {
+              "tenant_id": "18446744073709551615"
+            },
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "uint64_value": "18446744073709551615"
+                    },
+                    {
+                      "string_value": "q"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expected_column_types": [
+                "sc_tt_tkr.tk_uint",
+                "STRING"
+              ],
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "tenant": {
+              "type": "sc_tt_tkr.tk_str",
+              "id": "acct-01:main"
+            },
+            "steps": [
+              {
+                "sql": "SELECT tid, v FROM sc_tt_tkr.t_str ORDER BY tid"
+              }
+            ],
+            "raw_param_inputs": {
+              "tenant_id": "acct-01:main"
+            },
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "string_value": "acct-01:main"
+                    },
+                    {
+                      "string_value": "s"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expected_column_types": [
+                "sc_tt_tkr.tk_str",
+                "STRING"
+              ],
+              "expect_non_empty_watermark": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tt_scalar_and_composite_roundtrip_real",
+      "description": "Real in-memory server round-trips high-precision negative DECIMAL with trailing scale, UTC TIMESTAMP (truncating sub-microsecond nanoseconds to microseconds), DATE, positive and negative INTERVAL, and composite Struct values without loss.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_scal"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_scal.values_rt (id INT64, d DECIMAL(38, 6), ts TIMESTAMP, dt DATE, iv INTERVAL, st Struct(amt DECIMAL(10, 2), d DATE, dur INTERVAL), PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_scal.values_rt (id, d, ts, dt, iv, st) VALUES (1, $d, $ts, $dt, $iv, $st)",
+                  "params": {
+                    "d": {
+                      "decimal_value": "-12345678901234567890123456789012.345000"
+                    },
+                    "ts": {
+                      "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                    },
+                    "dt": {
+                      "date_value": {
+                        "year": 2026,
+                        "month": 2,
+                        "day": 28
+                      }
+                    },
+                    "iv": {
+                      "interval_value": "93630.500123s"
+                    },
+                    "st": {
+                      "struct_value": {
+                        "fields": [
+                          {
+                            "decimal_value": "12.30"
+                          },
+                          {
+                            "date_value": {
+                              "year": 2026,
+                              "month": 1,
+                              "day": 15
+                            }
+                          },
+                          {
+                            "interval_value": "90.250000s"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "sql": "INSERT INTO sc_tt_scal.values_rt (id, d, ts, dt, iv, st) VALUES (2, $d, $ts, $dt, $iv, $st)",
+                  "params": {
+                    "d": {
+                      "decimal_value": "0.000000"
+                    },
+                    "ts": {
+                      "timestamp_value": "2026-07-15T12:34:56.123456789Z"
+                    },
+                    "dt": {
+                      "date_value": {
+                        "year": 2025,
+                        "month": 12,
+                        "day": 31
+                      }
+                    },
+                    "iv": {
+                      "interval_value": "-5400s"
+                    },
+                    "st": {
+                      "struct_value": {
+                        "fields": [
+                          {
+                            "decimal_value": "-0.50"
+                          },
+                          {
+                            "date_value": {
+                              "year": 2025,
+                              "month": 12,
+                              "day": 31
+                            }
+                          },
+                          {
+                            "interval_value": "-60s"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_scalars",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, d, ts, dt, iv, st FROM sc_tt_scal.values_rt ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "d",
+                      "type": "DECIMAL(38, 6)"
+                    },
+                    {
+                      "name": "ts",
+                      "type": "TIMESTAMP"
+                    },
+                    {
+                      "name": "dt",
+                      "type": "DATE"
+                    },
+                    {
+                      "name": "iv",
+                      "type": "INTERVAL"
+                    },
+                    {
+                      "name": "st",
+                      "type": "Struct(amt DECIMAL(10, 2), d DATE, dur INTERVAL)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "decimal_value": "-12345678901234567890123456789012.345000"
+                        },
+                        {
+                          "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                        },
+                        {
+                          "date_value": {
+                            "year": 2026,
+                            "month": 2,
+                            "day": 28
+                          }
+                        },
+                        {
+                          "interval_value": "93630.500123s"
+                        },
+                        {
+                          "struct_value": {
+                            "fields": [
+                              {
+                                "decimal_value": "12.30"
+                              },
+                              {
+                                "date_value": {
+                                  "year": 2026,
+                                  "month": 1,
+                                  "day": 15
+                                }
+                              },
+                              {
+                                "interval_value": "90.250000s"
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "decimal_value": "0.000000"
+                        },
+                        {
+                          "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                        },
+                        {
+                          "date_value": {
+                            "year": 2025,
+                            "month": 12,
+                            "day": 31
+                          }
+                        },
+                        {
+                          "interval_value": "-5400s"
+                        },
+                        {
+                          "struct_value": {
+                            "fields": [
+                              {
+                                "decimal_value": "-0.50"
+                              },
+                              {
+                                "date_value": {
+                                  "year": 2025,
+                                  "month": 12,
+                                  "day": 31
+                                }
+                              },
+                              {
+                                "interval_value": "-60s"
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_scal"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryAll",
+          "steps": [
+            {
+              "sql": "SELECT id, d, ts, dt, iv, st FROM sc_tt_scal.values_rt ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "decimal_value": "-12345678901234567890123456789012.345000"
+                },
+                {
+                  "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                },
+                {
+                  "date_value": {
+                    "year": 2026,
+                    "month": 2,
+                    "day": 28
+                  }
+                },
+                {
+                  "interval_value": "93630.500123s"
+                },
+                {
+                  "struct_value": {
+                    "fields": [
+                      {
+                        "decimal_value": "12.30"
+                      },
+                      {
+                        "date_value": {
+                          "year": 2026,
+                          "month": 1,
+                          "day": 15
+                        }
+                      },
+                      {
+                        "interval_value": "90.250000s"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "decimal_value": "0.000000"
+                },
+                {
+                  "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                },
+                {
+                  "date_value": {
+                    "year": 2025,
+                    "month": 12,
+                    "day": 31
+                  }
+                },
+                {
+                  "interval_value": "-5400s"
+                },
+                {
+                  "struct_value": {
+                    "fields": [
+                      {
+                        "decimal_value": "-0.50"
+                      },
+                      {
+                        "date_value": {
+                          "year": 2025,
+                          "month": 12,
+                          "day": 31
+                        }
+                      },
+                      {
+                        "interval_value": "-60s"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_empty_collections_non_null_surrogate",
+      "description": "Uninitialized or empty non-Nullable Array and Map inputs serialize as empty array_value and map_value (never null_value) and decode as non-nil empty collections.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "exec_empty_coll",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "k_empty"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO sc_tt_ec.docs (id, tags, labels) VALUES (1, $tags, $labels) RETURNING id, tags, labels",
+                        "params": {
+                          "tags": {
+                            "array_value": {}
+                          },
+                          "labels": {
+                            "map_value": {}
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "watermark": "wm-tt-empty-1",
+                      "results": [
+                        {
+                          "changed_count": "1",
+                          "returned_row_indices": [
+                            0
+                          ],
+                          "rows": {
+                            "columns": [
+                              {
+                                "name": "id",
+                                "type": "INT64"
+                              },
+                              {
+                                "name": "tags",
+                                "type": "Array(STRING)"
+                              },
+                              {
+                                "name": "labels",
+                                "type": "Map(STRING, INT64)"
+                              }
+                            ],
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "1"
+                                  },
+                                  {
+                                    "array_value": {}
+                                  },
+                                  {
+                                    "map_value": {}
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "insert_empty_coll",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_ec.docs (id, tags, labels) VALUES (1, $tags, $labels) RETURNING id, tags, labels",
+                    "params": {
+                      "tags": {
+                        "array_value": {}
+                      },
+                      "labels": {
+                        "map_value": {}
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1",
+                      "returned_row_indices": [
+                        0
+                      ],
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          },
+                          {
+                            "name": "tags",
+                            "type": "Array(STRING)"
+                          },
+                          {
+                            "name": "labels",
+                            "type": "Map(STRING, INT64)"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              },
+                              {
+                                "array_value": {}
+                              },
+                              {
+                                "map_value": {}
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_empty"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tt_ec.docs (id, tags, labels) VALUES (1, $tags, $labels) RETURNING id, tags, labels",
+              "params": {
+                "tags": {
+                  "array_value": {}
+                },
+                "labels": {
+                  "map_value": {}
+                }
+              }
+            }
+          ],
+          "raw_param_inputs": {
+            "tags": "nil_empty_slice",
+            "labels": "nil_empty_map"
+          }
+        },
+        "outcome": {
+          "expected_changed_count": "1",
+          "check_counts": true,
+          "expected_returned_row_indices": [
+            0
+          ],
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "array_value": {}
+                },
+                {
+                  "map_value": {}
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_nil_empty_collections": true,
+          "expected_watermark": "wm-tt-empty-1"
+        }
+      }
+    },
+    {
+      "id": "tt_empty_collections_non_null_real",
+      "description": "Real in-memory server stores and returns empty non-Nullable Array(STRING) and Map(STRING, INT64) values as empty array_value and map_value rather than null.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_coll"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_coll.docs (id INT64, tags Array(STRING), labels Map(STRING, INT64), PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_coll.docs (id, tags, labels) VALUES (1, $tags, $labels)",
+                  "params": {
+                    "tags": {
+                      "array_value": {}
+                    },
+                    "labels": {
+                      "map_value": {}
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_empty_coll",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, tags, labels FROM sc_tt_coll.docs ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "tags",
+                      "type": "Array(STRING)"
+                    },
+                    {
+                      "name": "labels",
+                      "type": "Map(STRING, INT64)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "array_value": {}
+                        },
+                        {
+                          "map_value": {}
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_coll"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, tags, labels FROM sc_tt_coll.docs ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "array_value": {}
+                },
+                {
+                  "map_value": {}
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_nil_empty_collections": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_nullable_collections_null_vs_empty_surrogate",
+      "description": "Nullable(Array(STRING)) and Nullable(Map(STRING, INT64)) strictly distinguish Value.null from empty array_value and map_value in both query parameters and results.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_null_vs_empty",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT CAST($na AS Nullable(Array(STRING))) AS na, CAST($ea AS Nullable(Array(STRING))) AS ea, CAST($nm AS Nullable(Map(STRING, INT64))) AS nm, CAST($em AS Nullable(Map(STRING, INT64))) AS em",
+                    "params": {
+                      "na": {
+                        "null": "NULL_VALUE"
+                      },
+                      "ea": {
+                        "array_value": {}
+                      },
+                      "nm": {
+                        "null": "NULL_VALUE"
+                      },
+                      "em": {
+                        "map_value": {}
+                      }
+                    }
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "na",
+                          "type": "Nullable(Array(STRING))"
+                        },
+                        {
+                          "name": "ea",
+                          "type": "Nullable(Array(STRING))"
+                        },
+                        {
+                          "name": "nm",
+                          "type": "Nullable(Map(STRING, INT64))"
+                        },
+                        {
+                          "name": "em",
+                          "type": "Nullable(Map(STRING, INT64))"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "null": "NULL_VALUE"
+                            },
+                            {
+                              "array_value": {}
+                            },
+                            {
+                              "null": "NULL_VALUE"
+                            },
+                            {
+                              "map_value": {}
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-nullcoll-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_null_vs_empty",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT CAST($na AS Nullable(Array(STRING))) AS na, CAST($ea AS Nullable(Array(STRING))) AS ea, CAST($nm AS Nullable(Map(STRING, INT64))) AS nm, CAST($em AS Nullable(Map(STRING, INT64))) AS em",
+                "params": {
+                  "na": {
+                    "null": "NULL_VALUE"
+                  },
+                  "ea": {
+                    "array_value": {}
+                  },
+                  "nm": {
+                    "null": "NULL_VALUE"
+                  },
+                  "em": {
+                    "map_value": {}
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "na",
+                      "type": "Nullable(Array(STRING))"
+                    },
+                    {
+                      "name": "ea",
+                      "type": "Nullable(Array(STRING))"
+                    },
+                    {
+                      "name": "nm",
+                      "type": "Nullable(Map(STRING, INT64))"
+                    },
+                    {
+                      "name": "em",
+                      "type": "Nullable(Map(STRING, INT64))"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "null": "NULL_VALUE"
+                        },
+                        {
+                          "array_value": {}
+                        },
+                        {
+                          "null": "NULL_VALUE"
+                        },
+                        {
+                          "map_value": {}
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-nullcoll-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT CAST($na AS Nullable(Array(STRING))) AS na, CAST($ea AS Nullable(Array(STRING))) AS ea, CAST($nm AS Nullable(Map(STRING, INT64))) AS nm, CAST($em AS Nullable(Map(STRING, INT64))) AS em",
+              "params": {
+                "na": {
+                  "null": "NULL_VALUE"
+                },
+                "ea": {
+                  "array_value": {}
+                },
+                "nm": {
+                  "null": "NULL_VALUE"
+                },
+                "em": {
+                  "map_value": {}
+                }
+              }
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "null": "NULL_VALUE"
+                },
+                {
+                  "array_value": {}
+                },
+                {
+                  "null": "NULL_VALUE"
+                },
+                {
+                  "map_value": {}
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_nil_empty_collections": true,
+          "expected_watermark": "wm-tt-nullcoll-1"
+        }
+      }
+    },
+    {
+      "id": "tt_nullable_collections_null_vs_empty_real",
+      "description": "Real in-memory server preserves the distinction between Value.null and empty array_value or map_value for Nullable(Array(STRING)) and Nullable(Map(STRING, INT64)) expressions and parameters.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_ncoll"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_ncoll.docs (id INT64, tags Array(STRING), labels Map(STRING, INT64), PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_null_vs_empty_real",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT CAST($na AS Nullable(Array(STRING))) AS na, CAST($ea AS Nullable(Array(STRING))) AS ea, CAST($nm AS Nullable(Map(STRING, INT64))) AS nm, CAST($em AS Nullable(Map(STRING, INT64))) AS em",
+                "params": {
+                  "na": {
+                    "null": "NULL_VALUE"
+                  },
+                  "ea": {
+                    "array_value": {}
+                  },
+                  "nm": {
+                    "null": "NULL_VALUE"
+                  },
+                  "em": {
+                    "map_value": {}
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "na",
+                      "type": "Nullable(Array(STRING))"
+                    },
+                    {
+                      "name": "ea",
+                      "type": "Nullable(Array(STRING))"
+                    },
+                    {
+                      "name": "nm",
+                      "type": "Nullable(Map(STRING, INT64))"
+                    },
+                    {
+                      "name": "em",
+                      "type": "Nullable(Map(STRING, INT64))"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "null": "NULL_VALUE"
+                        },
+                        {
+                          "array_value": {}
+                        },
+                        {
+                          "null": "NULL_VALUE"
+                        },
+                        {
+                          "map_value": {}
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_ncoll"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT CAST($na AS Nullable(Array(STRING))) AS na, CAST($ea AS Nullable(Array(STRING))) AS ea, CAST($nm AS Nullable(Map(STRING, INT64))) AS nm, CAST($em AS Nullable(Map(STRING, INT64))) AS em",
+              "params": {
+                "na": {
+                  "null": "NULL_VALUE"
+                },
+                "ea": {
+                  "array_value": {}
+                },
+                "nm": {
+                  "null": "NULL_VALUE"
+                },
+                "em": {
+                  "map_value": {}
+                }
+              }
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "null": "NULL_VALUE"
+                },
+                {
+                  "array_value": {}
+                },
+                {
+                  "null": "NULL_VALUE"
+                },
+                {
+                  "map_value": {}
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_nil_empty_collections": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_nominal_type_query_real",
+      "description": "Real in-memory Query preserves nominal Column.type (<schema>.<type>) for scalar and array nominal columns while encoding Value using the base scalar field.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_nom"
+            },
+            {
+              "sql": "CREATE TYPE sc_tt_nom.order_id AS UUID"
+            },
+            {
+              "sql": "CREATE TYPE sc_tt_nom.tag_id AS STRING"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_nom.orders (id sc_tt_nom.order_id, tags Array(sc_tt_nom.tag_id), amount INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tt_nom.orders (id, tags, amount) VALUES ($id, $tags, 150)",
+                  "params": {
+                    "id": {
+                      "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                    },
+                    "tags": {
+                      "array_value": {
+                        "values": [
+                          {
+                            "string_value": "vip"
+                          },
+                          {
+                            "string_value": "eu"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_nominal",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, tags, amount FROM sc_tt_nom.orders ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "sc_tt_nom.order_id"
+                    },
+                    {
+                      "name": "tags",
+                      "type": "Array(sc_tt_nom.tag_id)"
+                    },
+                    {
+                      "name": "amount",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                        },
+                        {
+                          "array_value": {
+                            "values": [
+                              {
+                                "string_value": "vip"
+                              },
+                              {
+                                "string_value": "eu"
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "int64_value": "150"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_nom"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id, tags, amount FROM sc_tt_nom.orders ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_column_types": [
+            "sc_tt_nom.order_id",
+            "Array(sc_tt_nom.tag_id)",
+            "INT64"
+          ],
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                },
+                {
+                  "array_value": {
+                    "values": [
+                      {
+                        "string_value": "vip"
+                      },
+                      {
+                        "string_value": "eu"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "int64_value": "150"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_nominal_type_consume_surrogate",
+      "description": "Consume preserves nominal Column.type (<schema>.<type>) inside DeliveredMessage.columns while decoding Value payloads using base scalar encodings.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "nom_s_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "sc_tt_nom_s.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "sc_tt_nom_s.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-nom-1",
+                          "event_id": "01950000-0000-7000-8000-000000000201",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "30s",
+                          "columns": [
+                            {
+                              "name": "order_id",
+                              "type": "sc_tt_nom_s.order_id"
+                            },
+                            {
+                              "name": "tag_ids",
+                              "type": "Array(sc_tt_nom_s.tag_id)"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                            },
+                            {
+                              "array_value": {
+                                "values": [
+                                  {
+                                    "string_value": "alpha"
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "nom_s_settle",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ack_nom_s"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON sc_tt_nom_s.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-nom-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_nom_s.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_nom_s.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "receipt": "rcpt-nom-1",
+                    "event_id": "01950000-0000-7000-8000-000000000201",
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "order_id",
+                        "type": "sc_tt_nom_s.order_id"
+                      },
+                      {
+                        "name": "tag_ids",
+                        "type": "Array(sc_tt_nom_s.tag_id)"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                      },
+                      {
+                        "array_value": {
+                          "values": [
+                            {
+                              "string_value": "alpha"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "settle_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_nom_s",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_tt_nom_s.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "replenish_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_nom_s.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "return_ok"
+        },
+        "outcome": {
+          "expected_column_types": [
+            "sc_tt_nom_s.order_id",
+            "Array(sc_tt_nom_s.tag_id)"
+          ],
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                },
+                {
+                  "array_value": {
+                    "values": [
+                      {
+                        "string_value": "alpha"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_nominal_type_consume_real",
+      "description": "Real in-memory Consume preserves nominal Column.type (<schema>.<type>) inside DeliveredMessage.columns while carrying base scalar Values.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_nomc"
+            },
+            {
+              "sql": "CREATE TYPE sc_tt_nomc.order_id AS UUID"
+            },
+            {
+              "sql": "CREATE STREAM sc_tt_nomc.events (id sc_tt_nomc.order_id, qty INT64)"
+            },
+            {
+              "sql": "CREATE CONSUMER sc_tt_nomc.w ON sc_tt_nomc.events WITH (ack_wait = '30 seconds', max_deliver = 5)"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "EMIT INTO sc_tt_nomc.events (id, qty) VALUES ($id, 7)",
+                  "params": {
+                    "id": {
+                      "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_nomc.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_nomc.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "id",
+                        "type": "sc_tt_nomc.order_id"
+                      },
+                      {
+                        "name": "qty",
+                        "type": "INT64"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                      },
+                      {
+                        "int64_value": "7"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "ack_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_nomc",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_tt_nomc.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_nomc.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "return_ok"
+        },
+        "outcome": {
+          "expected_column_types": [
+            "sc_tt_nomc.order_id",
+            "INT64"
+          ],
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "uuid_value": "550e8400-e29b-41d4-a716-446655440001"
+                },
+                {
+                  "int64_value": "7"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_consume_reordered_columns_surrogate",
+      "description": "Consume decodes DeliveredMessage fields by Column.name instead of positional index and delivers the decoded record (order_id, amount) in receiver field order.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "reord_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "sc_tt_reord.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "sc_tt_reord.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-reord-1",
+                          "event_id": "01950000-0000-7000-8000-000000000202",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "30s",
+                          "columns": [
+                            {
+                              "name": "amount",
+                              "type": "INT64"
+                            },
+                            {
+                              "name": "order_id",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "int64_value": "42"
+                            },
+                            {
+                              "string_value": "ord-reordered"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "reord_settle",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ack_reord"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON sc_tt_reord.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-reord-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_reord.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_reord.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "receipt": "rcpt-reord-1",
+                    "event_id": "01950000-0000-7000-8000-000000000202",
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "amount",
+                        "type": "INT64"
+                      },
+                      {
+                        "name": "order_id",
+                        "type": "STRING"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "int64_value": "42"
+                      },
+                      {
+                        "string_value": "ord-reordered"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "settle_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_reord",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_tt_reord.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "replenish_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_reord.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "decode_order_amount_ack"
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "string_value": "ord-reordered"
+                },
+                {
+                  "int64_value": "42"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_consume_unknown_added_column_surrogate",
+      "description": "Consume skips an unknown column added to DeliveredMessage.columns without error, decodes known columns (order_id, amount) by name, and sends ACK.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "unkcol_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "sc_tt_unkcol.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "sc_tt_unkcol.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-unkcol-1",
+                          "event_id": "01950000-0000-7000-8000-000000000203",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "30s",
+                          "columns": [
+                            {
+                              "name": "order_id",
+                              "type": "STRING"
+                            },
+                            {
+                              "name": "extra_v2",
+                              "type": "STRING"
+                            },
+                            {
+                              "name": "amount",
+                              "type": "INT64"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "string_value": "ord-fwd"
+                            },
+                            {
+                              "string_value": "ignored-value"
+                            },
+                            {
+                              "int64_value": "88"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "unkcol_settle",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ack_unkcol"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON sc_tt_unkcol.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-unkcol-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_unkcol.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_unkcol.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "receipt": "rcpt-unkcol-1",
+                    "event_id": "01950000-0000-7000-8000-000000000203",
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "order_id",
+                        "type": "STRING"
+                      },
+                      {
+                        "name": "extra_v2",
+                        "type": "STRING"
+                      },
+                      {
+                        "name": "amount",
+                        "type": "INT64"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "string_value": "ord-fwd"
+                      },
+                      {
+                        "string_value": "ignored-value"
+                      },
+                      {
+                        "int64_value": "88"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "settle_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_unkcol",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_tt_unkcol.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "replenish_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_unkcol.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "decode_order_amount_ack"
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "string_value": "ord-fwd"
+                },
+                {
+                  "int64_value": "88"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_consume_unknown_added_column_real",
+      "description": "Real in-memory online ALTER STREAM ADD COLUMN delivers the new column alongside existing columns; an older receiver expecting (order_id, amount) skips the unknown added column and sends ACK.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_addcol"
+            },
+            {
+              "sql": "CREATE STREAM sc_tt_addcol.ev (order_id STRING, amount INT64)"
+            },
+            {
+              "sql": "CREATE CONSUMER sc_tt_addcol.w ON sc_tt_addcol.ev WITH (ack_wait = '30 seconds', max_deliver = 5)"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "alter_add_col",
+          "client_id": "admin",
+          "capture_catalog_version_slot": "cv_addcol",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "ddl_addcol",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "ALTER STREAM sc_tt_addcol.ev ADD COLUMN extra_note STRING DEFAULT 'v2'"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "emit_after_alter",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv_addcol"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "emit_addcol",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "EMIT INTO sc_tt_addcol.ev (order_id, amount, extra_note) VALUES ('ord-2', 99, 'added')"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv_addcol"
+          },
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_addcol.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_addcol.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "order_id",
+                        "type": "STRING"
+                      },
+                      {
+                        "name": "amount",
+                        "type": "INT64"
+                      },
+                      {
+                        "name": "extra_note",
+                        "type": "STRING"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "string_value": "ord-2"
+                      },
+                      {
+                        "int64_value": "99"
+                      },
+                      {
+                        "string_value": "added"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "ack_delivery",
+          "client_id": "worker_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv_addcol"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_addcol",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_tt_addcol.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteCatalogTx",
+            "client_id": "admin",
+            "steps": [
+              {
+                "sql": "ALTER STREAM sc_tt_addcol.ev ADD COLUMN extra_note STRING DEFAULT 'v2'"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "EMIT INTO sc_tt_addcol.ev (order_id, amount, extra_note) VALUES ('ord-2', 99, 'added')"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "Consume",
+            "client_id": "worker_1",
+            "consumer_target": "sc_tt_addcol.w",
+            "consumer_concurrency": 1,
+            "consumer_handler_mode": "decode_order_amount_ack",
+            "expect": {
+              "expected_column_types": [
+                "STRING",
+                "INT64",
+                "STRING"
+              ],
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "string_value": "ord-2"
+                    },
+                    {
+                      "int64_value": "99"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expected_callback_runs": 1,
+              "check_callback_runs": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tt_consume_missing_required_column_nak_surrogate",
+      "description": "When a required column is missing from DeliveredMessage.columns, Consume fails decoding without zero-filling or invoking the handler and sends NAK with REASON and no DELAY.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "miss_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "sc_tt_miss.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "sc_tt_miss.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-miss-1",
+                          "event_id": "01950000-0000-7000-8000-000000000204",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "30s",
+                          "columns": [
+                            {
+                              "name": "order_id",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "string_value": "ord-missing-col"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "miss_settle",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "nak_miss"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "NAK ON sc_tt_miss.w $receipt REASON $reason"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_miss.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_miss.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "receipt": "rcpt-miss-1",
+                    "event_id": "01950000-0000-7000-8000-000000000204",
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "order_id",
+                        "type": "STRING"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "string_value": "ord-missing-col"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "settle_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "nak_miss",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "NAK ON sc_tt_miss.w $receipt REASON $reason",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      },
+                      "reason": {
+                        "string_value": "missing required column amount"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "replenish_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_miss.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "decode_order_amount_ack"
+        },
+        "outcome": {
+          "expected_callback_runs": 0,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_consume_column_type_mismatch_nak_surrogate",
+      "description": "When a DeliveredMessage column type does not match the expected receiver field type, Consume fails decoding without invoking the handler and sends NAK with REASON and no DELAY.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "mism_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "sc_tt_mism.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "sc_tt_mism.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-mism-1",
+                          "event_id": "01950000-0000-7000-8000-000000000205",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "30s",
+                          "columns": [
+                            {
+                              "name": "order_id",
+                              "type": "STRING"
+                            },
+                            {
+                              "name": "amount",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "string_value": "ord-bad-type"
+                            },
+                            {
+                              "string_value": "not-an-int"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "mism_settle",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "nak_mism"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "NAK ON sc_tt_mism.w $receipt REASON $reason"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_mism.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_mism.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "receipt": "rcpt-mism-1",
+                    "event_id": "01950000-0000-7000-8000-000000000205",
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "order_id",
+                        "type": "STRING"
+                      },
+                      {
+                        "name": "amount",
+                        "type": "STRING"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "string_value": "ord-bad-type"
+                      },
+                      {
+                        "string_value": "not-an-int"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "settle_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "nak_mism",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "NAK ON sc_tt_mism.w $receipt REASON $reason",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      },
+                      "reason": {
+                        "string_value": "column amount type mismatch: got STRING, want INT64"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "replenish_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_mism.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "decode_order_amount_ack"
+        },
+        "outcome": {
+          "expected_callback_runs": 0,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_unknown_proto_fields_get_server_info_surrogate",
+      "description": "GetServerInfo skips unknown protobuf wire fields of all four wire types (varint, fixed64, length_delimited, fixed32) and returns version and feature_level cleanly.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "info_with_unknown_fields",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "unknown_fields": [
+                      {
+                        "field_number": 901,
+                        "varint": "42"
+                      },
+                      {
+                        "field_number": 902,
+                        "fixed64": "9007199254740993"
+                      },
+                      {
+                        "field_number": 903,
+                        "length_delimited": "ZnV0dXJlLWZpZWxk"
+                      },
+                      {
+                        "field_number": 904,
+                        "fixed32": 305419896
+                      }
+                    ],
+                    "get_server_info": {
+                      "version": "1.3.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "get_info_unk",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.3.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "GetServerInfo"
+        },
+        "outcome": {
+          "expected_server_version": "1.3.0",
+          "expected_feature_level": 1,
+          "check_feature_level": true
+        }
+      }
+    },
+    {
+      "id": "tt_unknown_proto_fields_query_surrogate",
+      "description": "Query skips unknown protobuf wire fields of all four wire types (varint, fixed64, length_delimited, fixed32) on QueryResponse frames and returns decoded rows and watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "query_with_unknown_fields",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM sc_tt_unk.items ORDER BY id"
+                  }
+                },
+                "frames": [
+                  {
+                    "unknown_fields": [
+                      {
+                        "field_number": 901,
+                        "varint": "42"
+                      },
+                      {
+                        "field_number": 902,
+                        "fixed64": "9007199254740993"
+                      },
+                      {
+                        "field_number": 903,
+                        "length_delimited": "ZnV0dXJlLWZpZWxk"
+                      },
+                      {
+                        "field_number": 904,
+                        "fixed32": 305419896
+                      }
+                    ],
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "7"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-tt-unk-q1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "q_unk",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM sc_tt_unk.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "7"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-tt-unk-q1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tt_unk.items ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "7"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_watermark": "wm-tt-unk-q1"
+        }
+      }
+    },
+    {
+      "id": "tt_unknown_proto_fields_consume_surrogate",
+      "description": "Consume skips unknown protobuf wire fields of all four wire types (varint, fixed64, length_delimited, fixed32) on SubscribeResult and DeliveredMessage responses and sends ACK.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "unk_c_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "sc_tt_unk.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "sc_tt_unk.w",
+                          "max_deliver": "5"
+                        }
+                      },
+                      "unknown_fields": [
+                        {
+                          "field_number": 901,
+                          "varint": "42"
+                        },
+                        {
+                          "field_number": 902,
+                          "fixed64": "9007199254740993"
+                        },
+                        {
+                          "field_number": 903,
+                          "length_delimited": "ZnV0dXJlLWZpZWxk"
+                        },
+                        {
+                          "field_number": 904,
+                          "fixed32": 305419896
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-unk-1",
+                          "event_id": "01950000-0000-7000-8000-000000000206",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "30s",
+                          "columns": [
+                            {
+                              "name": "order_id",
+                              "type": "STRING"
+                            },
+                            {
+                              "name": "amount",
+                              "type": "INT64"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "string_value": "ord-unk"
+                            },
+                            {
+                              "int64_value": "15"
+                            }
+                          ]
+                        }
+                      },
+                      "unknown_fields": [
+                        {
+                          "field_number": 901,
+                          "varint": "42"
+                        },
+                        {
+                          "field_number": 902,
+                          "fixed64": "9007199254740993"
+                        },
+                        {
+                          "field_number": 903,
+                          "length_delimited": "ZnV0dXJlLWZpZWxk"
+                        },
+                        {
+                          "field_number": 904,
+                          "fixed32": 305419896
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "unk_c_settle",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ack_unk_c"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON sc_tt_unk.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-unk-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_tt_unk.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_sub",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_tt_unk.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_msg",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "receipt": "rcpt-unk-1",
+                    "event_id": "01950000-0000-7000-8000-000000000206",
+                    "seq": "1",
+                    "deliver_count": "1",
+                    "max_deliver": "5",
+                    "columns": [
+                      {
+                        "name": "order_id",
+                        "type": "STRING"
+                      },
+                      {
+                        "name": "amount",
+                        "type": "INT64"
+                      }
+                    ],
+                    "values": [
+                      {
+                        "string_value": "ord-unk"
+                      },
+                      {
+                        "int64_value": "15"
+                      }
+                    ]
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "settle_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_unk_c",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_tt_unk.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "replenish_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "sc_tt_unk.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "decode_order_amount_ack"
+        },
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "string_value": "ord-unk"
+                },
+                {
+                  "int64_value": "15"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_callback_runs": 1,
+          "check_callback_runs": true
+        }
+      }
+    },
+    {
+      "id": "tt_testservice_clock_freeze_get_advance_real",
+      "description": "Isolated real in-memory server with freeze_clock_at_start verifies FreezeClock stops SQL NOW() progression (0s delta), GetClock reads the frozen clock, and AdvanceClock(10s) moves SQL NOW() by exactly 10s.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true,
+          "freeze_clock_at_start": true,
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_clk"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_clk.marks (id INT64, at TIMESTAMP, PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "get_frozen_1",
+          "client_id": "admin",
+          "test_service_call": {
+            "get_clock": {}
+          }
+        },
+        {
+          "step_id": "mark_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_clk.marks (id, at) VALUES (1, NOW())"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_clk_1"
+          }
+        },
+        {
+          "step_id": "mark_2",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_clk.marks (id, at) VALUES (2, NOW())"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_clk_2"
+          }
+        },
+        {
+          "step_id": "advance_10s",
+          "client_id": "admin",
+          "test_service_call": {
+            "advance_clock": {
+              "delta": "10s"
+            }
+          }
+        },
+        {
+          "step_id": "get_after_advance",
+          "client_id": "admin",
+          "test_service_call": {
+            "get_clock": {}
+          }
+        },
+        {
+          "step_id": "mark_3",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_clk.marks (id, at) VALUES (3, NOW())"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_clk_3"
+          }
+        },
+        {
+          "step_id": "q_clock_diffs",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT (SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS frozen_diff, (SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS advanced_diff"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "frozen_diff",
+                      "type": "Nullable(INTERVAL)"
+                    },
+                    {
+                      "name": "advanced_diff",
+                      "type": "Nullable(INTERVAL)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "interval_value": "0s"
+                        },
+                        {
+                          "interval_value": "10s"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_clk"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "GetClock",
+            "client_id": "admin"
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tt_clk.marks (id, at) VALUES (1, NOW())"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tt_clk.marks (id, at) VALUES (2, NOW())"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "AdvanceClock",
+            "client_id": "admin",
+            "clock_advance": "10s"
+          },
+          {
+            "kind": "GetClock",
+            "client_id": "admin"
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tt_clk.marks (id, at) VALUES (3, NOW())"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "SELECT (SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS frozen_diff, (SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS advanced_diff"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "interval_value": "0s"
+                },
+                {
+                  "interval_value": "10s"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_testservice_advance_clock_to_target_real",
+      "description": "Isolated real in-memory server verifies the advance-to-target helper: reads the frozen clock via GetClock, computes delta = target - frozen_now for target = frozen_now + 45s, invokes AdvanceClock(delta), and confirms SQL NOW() advances by exactly 45s.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true,
+          "freeze_clock_at_start": true,
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_clkto"
+            },
+            {
+              "sql": "CREATE TABLE sc_tt_clkto.marks (id INT64, at TIMESTAMP, PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "get_start",
+          "client_id": "admin",
+          "test_service_call": {
+            "get_clock": {}
+          }
+        },
+        {
+          "step_id": "mark_before",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_clkto.marks (id, at) VALUES (1, NOW())"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_clkto_1"
+          }
+        },
+        {
+          "step_id": "advance_to_target",
+          "client_id": "admin",
+          "test_service_call": {
+            "advance_clock": {
+              "delta": "45s"
+            }
+          }
+        },
+        {
+          "step_id": "get_target",
+          "client_id": "admin",
+          "test_service_call": {
+            "get_clock": {}
+          }
+        },
+        {
+          "step_id": "mark_after",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_clkto.marks (id, at) VALUES (2, NOW())"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_clkto_2"
+          }
+        },
+        {
+          "step_id": "q_target_diff",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT (SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1) AS diff"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "diff",
+                      "type": "Nullable(INTERVAL)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "interval_value": "45s"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_clkto"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "GetClock",
+            "client_id": "admin"
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tt_clkto.marks (id, at) VALUES (1, NOW())"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "AdvanceClockTo",
+            "client_id": "admin",
+            "clock_advance": "45s"
+          },
+          {
+            "kind": "GetClock",
+            "client_id": "admin"
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tt_clkto.marks (id, at) VALUES (2, NOW())"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "client_id": "client_1",
+            "steps": [
+              {
+                "sql": "SELECT (SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1) AS diff"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "interval_value": "45s"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tt_testservice_inspect_emitted_events_real",
+      "description": "Real in-memory server verifies emitted-event inspection via Query: emits events into a Stream and a Queue in one ExecuteTx, inspects Stream events with FROM <stream>, and inspects Queue events with FROM unsettled_events(<queue>).",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tt_emit"
+            },
+            {
+              "sql": "CREATE STREAM sc_tt_emit.orders (order_id STRING, total DECIMAL(10, 2))"
+            },
+            {
+              "sql": "CREATE QUEUE sc_tt_emit.jobs (job_key STRING, priority INT64)"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "emit_both",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "EMIT INTO sc_tt_emit.orders (order_id, total) VALUES ('o-1', 19.99), ('o-2', 42.50)"
+                  },
+                  {
+                    "sql": "EMIT INTO sc_tt_emit.jobs (job_key, priority) VALUES ('j-1', 3)"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "2"
+                    },
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_emit_1"
+          }
+        },
+        {
+          "step_id": "inspect_stream",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT order_id, total FROM sc_tt_emit.orders ORDER BY _seq"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "order_id",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "total",
+                      "type": "DECIMAL(10, 2)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "o-1"
+                        },
+                        {
+                          "decimal_value": "19.99"
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "string_value": "o-2"
+                        },
+                        {
+                          "decimal_value": "42.50"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_emit_s"
+            }
+          }
+        },
+        {
+          "step_id": "inspect_queue",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT job_key, priority FROM unsettled_events(sc_tt_emit.jobs) ORDER BY _seq"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "job_key",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "priority",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "j-1"
+                        },
+                        {
+                          "int64_value": "3"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "wm_emit_q"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "EMIT INTO sc_tt_emit.orders (order_id, total) VALUES ('o-1', 19.99), ('o-2', 42.50)"
+              },
+              {
+                "sql": "EMIT INTO sc_tt_emit.jobs (job_key, priority) VALUES ('j-1', 3)"
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT order_id, total FROM sc_tt_emit.orders ORDER BY _seq"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "string_value": "o-1"
+                    },
+                    {
+                      "decimal_value": "19.99"
+                    }
+                  ]
+                },
+                {
+                  "values": [
+                    {
+                      "string_value": "o-2"
+                    },
+                    {
+                      "decimal_value": "42.50"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT job_key, priority FROM unsettled_events(sc_tt_emit.jobs) ORDER BY _seq"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "string_value": "j-1"
+                },
+                {
+                  "int64_value": "3"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    }
+  ]
 }

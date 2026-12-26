@@ -7,7 +7,8 @@
 //   - Registered suite_files and companion_files form an exact, sorted,
 //     disjoint bijection with every regular file under the root directory
 //     other than manifest.json.
-//   - Scenario IDs and suite IDs are globally unique across all suites.
+//   - Scenario IDs and suite IDs are globally unique across all suites, and
+//     every registered suite contains at least one scenario.
 //   - Within each scenario, every slot, bidi stream, and handler gate
 //     reference is defined before use with a compatible kind and state.
 //   - Surrogate bidi stream scripts are non-empty, accept no step after
@@ -489,6 +490,9 @@ func checkSuiteFile(root string, sf relPath, seenSuites map[suiteID]relPath, see
 	}
 	if strings.TrimSpace(suite.GetDescription()) == "" {
 		add("description must not be empty")
+	}
+	if len(suite.GetScenarios()) == 0 {
+		add("suite must contain at least one scenario")
 	}
 
 	for i, sc := range suite.GetScenarios() {

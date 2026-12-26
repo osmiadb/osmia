@@ -49,20 +49,13 @@ func TestCheckDirValidMinimalAndCompanions(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	writeFile(t, dir, "manifest.json", minimalManifest(
-		`["suites/a.json", "suites/empty.json"]`,
+		`["suites/a.json"]`,
 		`[
 			{"path": "companions/queries.toml", "kind": "COMPANION_FILE_KIND_QUERY_MANIFEST_TOML"},
 			{"path": "companions/query_ir.json", "kind": "COMPANION_FILE_KIND_CANONICAL_QUERY_IR_JSON"},
 			{"path": "companions/schema.sql", "kind": "COMPANION_FILE_KIND_SQL_SCHEMA"}
 		]`,
 	))
-	writeFile(t, dir, "suites/empty.json", `{
-  "schema_version": 1,
-  "suite_id": "empty",
-  "description": "Empty stub suite.",
-  "scenarios": []
-}
-`)
 	writeFile(t, dir, "suites/a.json", `{
   "schema_version": 1,
   "suite_id": "suite_a",
@@ -1882,4 +1875,25 @@ func TestCheckDirSurrogateHandshakeRule(t *testing.T) {
 			assertHasProblem(t, problems, tc.want)
 		})
 	}
+}
+
+func TestCheckDirRejectsEmptySuite(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFile(t, dir, "manifest.json", minimalManifest(`["suites/empty.json"]`, ""))
+	writeFile(t, dir, "suites/empty.json", `{
+  "schema_version": 1,
+  "suite_id": "empty",
+  "description": "Empty suite with no scenarios.",
+  "scenarios": []
+}
+`)
+	problems, _, _, err := checkDirStructure(dir)
+	if err != nil {
+		t.Fatalf("checkDir: %v", err)
+	}
+	if len(problems) != 1 {
+		t.Fatalf("got %d problems (%+v), want exactly 1", len(problems), problems)
+	}
+	assertHasProblem(t, problems, "suites/empty.json: suite must contain at least one scenario")
 }

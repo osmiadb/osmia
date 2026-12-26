@@ -86,6 +86,7 @@ func (h *surrogateHandler) handleServerStream(
 		}
 	}
 
+	sentFrames := false
 	for _, fr := range ex.GetFrames() {
 		msg, err := unwrapResponseMessage(proc, fr)
 		if err != nil {
@@ -94,8 +95,9 @@ func (h *surrogateHandler) handleServerStream(
 		if err := send(msg); err != nil {
 			return err
 		}
+		sentFrames = true
 	}
-	return finishStreamTerminal(ctx, term)
+	return finishStreamTerminal(ctx, term, sentFrames)
 }
 
 func (h *surrogateHandler) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
@@ -159,6 +161,7 @@ func (h *surrogateHandler) handleBidiStream(
 		}
 	}
 
+	sentFrames := false
 	for i, step := range ex.GetSteps() {
 		if d := step.GetDelay().AsDuration(); d > 0 {
 			if err := waitDelay(ctx, d); err != nil {
@@ -213,8 +216,9 @@ func (h *surrogateHandler) handleBidiStream(
 			if err := send(msg); err != nil {
 				return err
 			}
+			sentFrames = true
 		case *contractv1.BidiStreamStep_Terminate:
-			return finishStreamTerminal(ctx, st.Terminate)
+			return finishStreamTerminal(ctx, st.Terminate, sentFrames)
 		default:
 			return connect.NewError(connect.CodeInternal, "unsupported bidi stream step")
 		}
@@ -275,7 +279,7 @@ func (h *surrogateHandler) checkBidiClientFrame(run *scriptRun, proc contractv1.
 	return "unsupported bidi procedure"
 }
 
-func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal) error {
+func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal, sentFrames bool) error {
 	if d := term.GetDelay().AsDuration(); d > 0 {
 		if err := waitDelay(ctx, d); err != nil {
 			return connect.NewError(connect.CodeCanceled, "stream canceled during terminal delay")
@@ -287,7 +291,7 @@ func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTermina
 	case *contractv1.SurrogateTerminal_RpcError:
 		return rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return executeDisconnect(ctx, res.Disconnect.GetMode())
+		return executeDisconnect(ctx, res.Disconnect.GetMode(), sentFrames)
 	default:
 		return connect.NewError(connect.CodeInternal, "unsupported stream terminal")
 	}

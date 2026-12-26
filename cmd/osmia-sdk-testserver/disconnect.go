@@ -23,6 +23,7 @@ const (
 
 type trackedListener struct {
 	*net.TCPListener
+	onBeforeWrite func([]byte)
 }
 
 func (l trackedListener) Accept() (net.Conn, error) {
@@ -30,7 +31,9 @@ func (l trackedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newTrackedConn(c), nil
+	tc := newTrackedConn(c)
+	tc.onBeforeWrite = l.onBeforeWrite
+	return tc, nil
 }
 
 type h2ScanState uint8
@@ -63,11 +66,11 @@ func (s *h2FrameScanner) advance(buf []byte) {
 	_, _ = s.feed(buf, false)
 }
 
-func (s *h2FrameScanner) scan(buf []byte) (chunks [][]byte, hitInternalRST bool) {
+func (s *h2FrameScanner) scan(buf []byte) (chunks [][]byte, sawInternalRST bool) {
 	return s.feed(buf, true)
 }
 
-func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitInternalRST bool) {
+func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, sawInternalRST bool) {
 	for len(buf) > 0 {
 		switch s.state {
 		case h2ScanHeader:
@@ -83,7 +86,7 @@ func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitIntern
 			s.hdrLen += take
 			buf = buf[take:]
 			if s.hdrLen < h2FrameHeaderLen {
-				return chunks, false
+				return chunks, sawInternalRST
 			}
 			length := h2FrameLength(s.hdr)
 			ftype := s.hdr[3]
@@ -109,16 +112,14 @@ func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitIntern
 			s.rstLen += take
 			buf = buf[take:]
 			if s.rstLen < h2RSTStreamPayloadLen {
-				return chunks, false
+				return chunks, sawInternalRST
 			}
 			errCode := binary.BigEndian.Uint32(s.rst[:])
 			s.rstLen = 0
 			s.state = h2ScanHeader
-			if !hold {
-				continue
-			}
 			if errCode == h2ErrCodeInternal {
-				return chunks, true
+				sawInternalRST = true
+				continue
 			}
 			var frame [h2FrameHeaderLen + h2RSTStreamPayloadLen]byte
 			copy(frame[:], s.hdr[:])
@@ -136,7 +137,7 @@ func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitIntern
 			}
 		}
 	}
-	return chunks, false
+	return chunks, sawInternalRST
 }
 
 // trackedConn wraps a TCP connection for ordered HTTP/2 TCP_CLOSE handling.
@@ -144,7 +145,7 @@ func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitIntern
 // Lock discipline:
 //   - mu guards only in-memory preface and frame-scanner state and is never
 //     held across socket I/O (Read, Write, CloseWrite, SetReadDeadline, or
-//     Close).
+//     Close) or onBeforeWrite.
 //   - Close sets closed and writeShut and closes the raw socket without taking
 //     mu so a blocked Read or Write unblocks immediately.
 //
@@ -152,26 +153,35 @@ func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitIntern
 //   - Every stream Send returns from net/http's HTTP/2 writeDataFromHandler
 //     only after all DATA frames for that send have been written into the
 //     connection's single FIFO bufio.Writer (or already flushed to conn).
-//   - For DISCONNECT_MODE_TCP_CLOSE on HTTP/2, the handler calls armTCPClose
-//     and immediately panics with http.ErrAbortHandler.
-//   - net/http's HTTP/2 server recovers http.ErrAbortHandler and enqueues
-//     handlerPanicRST, a non-DATA frame that is never blocked by any sibling
-//     stream's HTTP/2 flow-control window, writing a 13-byte
-//     RST_STREAM(ErrCodeInternal) frame strictly after this stream's DATA
-//     frames in the single FIFO writer.
-//   - Write scans frame boundaries once tcpCloseArmed is true, flushes all
-//     preceding bytes to conn before calling CloseWrite, drops the
-//     RST_STREAM(ErrCodeInternal) frame and any trailing bytes, sets a bounded
-//     read deadline so an uncooperative peer cannot pin the serve loop, and
-//     returns (len(p), nil) so subsequent frames are swallowed while the HTTP/2
-//     serve loop drains until peer EOF instead of sending TCP RST.
+//   - net/http's serverConn.writeFrame drops handlerPanicRST when the stream
+//     is already closed (for example, after a client RST_STREAM(CANCEL)); only
+//     StreamError bypasses stateClosed.
+//   - For DISCONNECT_MODE_TCP_CLOSE on HTTP/2:
+//   - When no stream frame was sent (including unary RPCs) or ctx is already
+//     canceled, the handler calls shutdownWriteOnce directly (sending FIN
+//     and setting a bounded read deadline without setting tcpCloseArmed) and
+//     panics with http.ErrAbortHandler.
+//   - When at least one stream frame was sent and ctx is not canceled, the
+//     handler calls armTCPClose (setting tcpCloseArmed and setting a bounded
+//     read deadline immediately so the connection still closes even if a
+//     client cancel arrives before handlerPanicRST) and panics with
+//     http.ErrAbortHandler.
+//   - While tcpCloseArmed is true, Write scans the entire slice p, drops every
+//     RST_STREAM(ErrCodeInternal) frame, keeps all other frames (including
+//     DATA frames of this stream that follow a sibling's
+//     RST_STREAM(ErrCodeInternal) in the same Write), writes all kept bytes
+//     without holding mu, and if any RST_STREAM(ErrCodeInternal) was seen
+//     calls shutdownWriteOnce to send FIN and return (len(p), nil). Subsequent
+//     writes are swallowed while the HTTP/2 serve loop drains until peer EOF
+//     instead of sending TCP RST.
 //   - Non-internal RST_STREAM frames (such as ErrCodeNo from a sibling stream
 //     completing normally) pass through untouched.
 //   - For DISCONNECT_MODE_HTTP2_RST_STREAM, tcpCloseArmed stays false so
 //     RST_STREAM(ErrCodeInternal) goes directly onto the wire.
 type trackedConn struct {
-	conn      *net.TCPConn
-	peerGrace time.Duration
+	conn          *net.TCPConn
+	peerGrace     time.Duration
+	onBeforeWrite func([]byte)
 
 	tcpCloseArmed atomic.Bool
 	writeShut     atomic.Bool
@@ -191,8 +201,9 @@ func newTrackedConn(c *net.TCPConn) *trackedConn {
 	}
 }
 
-func (tc *trackedConn) armTCPClose() {
+func (tc *trackedConn) armTCPClose() error {
 	tc.tcpCloseArmed.Store(true)
+	return tc.setReadDeadlineGrace()
 }
 
 func (tc *trackedConn) isHTTP2Connection() bool {
@@ -234,6 +245,9 @@ func (tc *trackedConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return tc.conn.Write(p)
 	}
+	if tc.onBeforeWrite != nil {
+		tc.onBeforeWrite(p)
+	}
 	if !tc.tcpCloseArmed.Load() || !tc.isHTTP2Connection() {
 		n, err := tc.conn.Write(p)
 		if n > 0 {
@@ -247,7 +261,7 @@ func (tc *trackedConn) Write(p []byte) (int, error) {
 	}
 
 	tc.mu.Lock()
-	chunks, hitInternalRST := tc.scanner.scan(p)
+	chunks, sawInternalRST := tc.scanner.scan(p)
 	tc.mu.Unlock()
 	if len(chunks) > 0 {
 		bufs := net.Buffers(chunks)
@@ -255,15 +269,23 @@ func (tc *trackedConn) Write(p []byte) (int, error) {
 			return int(min(n, int64(len(p)))), err
 		}
 	}
-	if hitInternalRST {
-		if err := tc.shutdownWriteAndSetReadDeadline(); err != nil {
+	if sawInternalRST {
+		if err := tc.shutdownWriteOnce(); err != nil {
 			return 0, err
 		}
 	}
 	return len(p), nil
 }
 
-func (tc *trackedConn) shutdownWriteAndSetReadDeadline() error {
+func (tc *trackedConn) setReadDeadlineGrace() error {
+	grace := cmp.Or(tc.peerGrace, tcpClosePeerGrace)
+	if err := tc.conn.SetReadDeadline(clock.Real{}.Now().Add(grace)); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+func (tc *trackedConn) shutdownWriteOnce() error {
 	if tc.writeShut.Swap(true) {
 		if tc.closed.Load() {
 			return net.ErrClosed
@@ -273,25 +295,7 @@ func (tc *trackedConn) shutdownWriteAndSetReadDeadline() error {
 	if err := tc.conn.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
 		return err
 	}
-	grace := cmp.Or(tc.peerGrace, tcpClosePeerGrace)
-	if err := tc.conn.SetReadDeadline(clock.Real{}.Now().Add(grace)); err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
-	}
-	return nil
-}
-
-func (tc *trackedConn) closeHTTP1TCP() error {
-	alreadyShut := tc.writeShut.Swap(true)
-	var closeWriteErr error
-	if !alreadyShut {
-		if err := tc.conn.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
-			closeWriteErr = err
-		}
-	}
-	if err := tc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return errors.Join(closeWriteErr, err)
-	}
-	return closeWriteErr
+	return tc.setReadDeadlineGrace()
 }
 
 func (tc *trackedConn) Close() error {

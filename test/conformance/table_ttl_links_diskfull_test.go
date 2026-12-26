@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -402,5 +403,53 @@ func TestTableTTLOverdueStartsWhilePaused(t *testing.T) {
 	setTTLClock(control, base.Add(24*time.Hour))
 	if !procrunner.Until(consumePatience, func() bool { return ttlOldestOverdue(t, s, "pz") > 0 }) {
 		t.Fatal("oldest_overdue_seconds = 0 although row is 24h overdue while paused")
+	}
+}
+
+func TestTableTTLGaugeOfDeletedRowWhilePaused(t *testing.T) {
+	parallel(t)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s, _, control, cl := startTTLControlled(t, base)
+	cl.execDDL(t, sqlStep("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + INTERVAL '1 hour') SET NULL, PRIMARY KEY (id), TTL (expires))"))
+	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO ses (id, at, expires, raw) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', 'a')", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
+	setTTLClock(control, base.Add(15*time.Second))
+	if !procrunner.Until(consumePatience, func() bool { return ttlMetricSum(t, s, "osmia_table_ttl_deleted_rows_total", "ses") >= 1 }) {
+		t.Fatal("setup: the row was not deleted")
+	}
+	controlled(t, cl, "PAUSE BACKGROUND", true)
+	setTTLClock(control, base.Add(24*time.Hour))
+	if n := len(queryOK(t, cl, "SELECT id FROM ses").GetRows()); n != 0 {
+		t.Fatalf("setup: %d rows", n)
+	}
+	if v := ttlOldestOverdue(t, s, "ses"); v != 0 {
+		t.Fatalf("oldest_overdue_seconds = %v on an empty table, want 0", v)
+	}
+}
+
+func TestTableTTLLinkedRowsExpire(t *testing.T) {
+	parallel(t)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for _, n := range []int{5000, 45000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			_, _, control, cl := startTTLControlled(t, base)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE tgt (id STRING, exp TIMESTAMP, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE src (id STRING, tid STRING, PRIMARY KEY (id), LINK p (tid) TO tgt, TTL (p.exp))"))
+			exp := base.Add(24 * time.Hour).Format(time.RFC3339)
+			for from := 0; from < n; from += 1000 {
+				var a, b []string
+				for i := from; i < min(n, from+1000); i++ {
+					id := fmt.Sprintf("00000001-0000-4000-8000-%012x", i)
+					a = append(a, fmt.Sprintf("('%s', TIMESTAMP '%s')", id, exp))
+					b = append(b, fmt.Sprintf("('%s', '%s')", id, id))
+				}
+				cl.batch(t, sqlStep("INSERT INTO tgt (id, exp) VALUES "+strings.Join(a, ", ")))
+				cl.batch(t, sqlStep("INSERT INTO src (id, tid) VALUES "+strings.Join(b, ", ")))
+			}
+			setTTLClock(control, base.Add(48*time.Hour))
+			if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM src LIMIT 1").GetRows()) == 0 }) {
+				t.Fatalf("n=%d: src still has rows 24 h after every deadline", n)
+			}
+		})
 	}
 }

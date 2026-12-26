@@ -17,10 +17,12 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/tablettl"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -119,6 +121,21 @@ func TestWakeTableTTLForApply(t *testing.T) {
 			t.Fatalf("update TTLOrigin on Global woke %d shards, want %d", got, wantShards)
 		}
 
+		// Update TTLOrigin (TablePut) on a non-Global data shard wakes that shard.
+		if len(n.dataShards) < 2 || n.dataShards[1].id == shardmap.GlobalID {
+			t.Fatalf("expected non-Global data shard at index 1, got %v", n.dataShards[1].id)
+		}
+		_, chunkCalls = installSpyTableTTL(t, n)
+		baseChunk = chunkCalls.Load()
+		wakeTableTTLForApply(n, n.dataShards[1], logentry.Entry{
+			TTLOrigin: true,
+			Mutations: []logentry.Mutation{logentry.TablePut{Key: tableRowKeyTagOnly()}},
+		}, false)
+		n.o.Executor.RunUntilQuiet()
+		if got := chunkCalls.Load() - baseChunk; got != 1 {
+			t.Fatalf("update TTLOrigin on %s woke %d shards, want 1", n.dataShards[1].id, got)
+		}
+
 		// Tenant fence mutation wakes the shard.
 		_, chunkCalls = installSpyTableTTL(t, n)
 		baseChunk = chunkCalls.Load()
@@ -158,59 +175,135 @@ func tenantFenceKeyTagOnly(t *testing.T) []byte {
 }
 
 func TestSnapshotInstallWakesTableTTLAfterPublish(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
+	openPair := func(t *testing.T, clk clock.Clock) (src *Node, pSrc *queryprocessor.Processor, dst *Node) {
+		t.Helper()
 		h1, _, codes1 := testHalter()
-		src, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "src", Clock: clk, Stop: h1.Stop}))
+		var err error
+		src, err = Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "src", Clock: clk, Stop: h1.Stop}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
+		t.Cleanup(func() {
 			if cerr := src.Close(t.Context(), false); cerr != nil {
 				t.Errorf("src Close: %v", cerr)
 			}
 			if len(*codes1) != 0 {
 				t.Errorf("src halt codes: %v", *codes1)
 			}
-		}()
-		pSrc, err := src.Lead(t.Context())
+		})
+		pSrc, err = src.Lead(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		mustRun(t, pSrc, tenant.Key{},
-			"CREATE TABLE sh (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) SHARED",
-			"INSERT INTO sh (id, exp) VALUES (1, TIMESTAMP '2026-06-01T12:00:00Z')",
-		)
-		snap, err := (shardApplier{n: src, sh: src.global}).TakeSnapshot()
-		if err != nil {
-			t.Fatal(err)
-		}
-
 		h2, _, codes2 := testHalter()
-		dst, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "dst", Clock: clk, Stop: h2.Stop}))
+		dst, err = Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "dst", Clock: clk, Stop: h2.Stop}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
+		t.Cleanup(func() {
 			if cerr := dst.Close(t.Context(), false); cerr != nil {
 				t.Errorf("dst Close: %v", cerr)
 			}
 			if len(*codes2) != 0 {
 				t.Errorf("dst halt codes: %v", *codes2)
 			}
-		}()
+		})
 		if _, err := dst.Lead(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		listCalls, _ := installSpyTableTTL(t, dst)
-		before := listCalls.Load()
-		if err := (shardApplier{n: dst, sh: dst.global}).InstallSnapshot(snap); err != nil {
-			t.Fatal(err)
-		}
-		dst.o.Executor.RunUntilQuiet()
-		if got := listCalls.Load() - before; got != int32(len(dst.dataShards)) {
-			t.Fatalf("Global snapshot install woke %d data shards, want %d", got, len(dst.dataShards))
-		}
+		return src, pSrc, dst
+	}
+
+	t.Run("global", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			src, pSrc, dst := openPair(t, clk)
+			mustRun(t, pSrc, tenant.Key{},
+				"CREATE TABLE sh (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) SHARED",
+				"INSERT INTO sh (id, exp) VALUES (1, TIMESTAMP '2026-06-01T12:00:00Z')",
+			)
+			snap, err := (shardApplier{n: src, sh: src.global}).TakeSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			listCalls, _ := installSpyTableTTL(t, dst)
+			before := listCalls.Load()
+			if err := (shardApplier{n: dst, sh: dst.global}).InstallSnapshot(snap); err != nil {
+				t.Fatal(err)
+			}
+			dst.o.Executor.RunUntilQuiet()
+			if got := listCalls.Load() - before; got != int32(len(dst.dataShards)) {
+				t.Fatalf("Global snapshot install woke %d data shards, want %d", got, len(dst.dataShards))
+			}
+		})
+	})
+
+	t.Run("meta", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			src, pSrc, dst := openPair(t, clk)
+			if _, err := pSrc.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pSrc.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+				t.Fatal(err)
+			}
+			metaSnap, err := (shardApplier{n: src, sh: src.meta}).TakeSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, chunkCalls := installSpyTableTTL(t, dst)
+			dst.endTerm(dst.meta)
+			for _, sh := range dst.dataShards {
+				dst.endTerm(sh)
+			}
+			before := chunkCalls.Load()
+			if err := (shardApplier{n: dst, sh: dst.meta}).InstallSnapshot(metaSnap); err != nil {
+				t.Fatal(err)
+			}
+			dst.o.Executor.RunUntilQuiet()
+			if got := chunkCalls.Load() - before; got != int32(len(dst.dataShards)) {
+				t.Fatalf("Meta snapshot install woke %d data shards, want %d", got, len(dst.dataShards))
+			}
+		})
+	})
+
+	t.Run("data_shard", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			src, pSrc, dst := openPair(t, clk)
+			if len(src.dataShards) < 2 || src.dataShards[1].id == shardmap.GlobalID {
+				t.Fatalf("expected non-Global data shard at index 1, got %v", src.dataShards[1].id)
+			}
+			mustRun(t, pSrc, tenant.Key{},
+				"CREATE TENANT TYPE tk AS STRING",
+				"CREATE TABLE ds (tn tk, id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) TENANT KEY (tn)",
+			)
+			for i := 0; i < 64 && src.dataShards[1].machine.AppliedLSN() <= dst.dataShards[1].machine.AppliedLSN(); i++ {
+				id := fmt.Sprintf("t%d", i)
+				tn, err := tenant.Parse(1, id, "test tenant")
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustRun(t, pSrc, tn, fmt.Sprintf("INSERT INTO ds (tn, id, exp) VALUES ('%s', 1, TIMESTAMP '2026-06-01T12:00:00Z')", id))
+			}
+			if src.dataShards[1].machine.AppliedLSN() <= dst.dataShards[1].machine.AppliedLSN() {
+				t.Fatalf("could not advance %s LSN past dst", src.dataShards[1].id)
+			}
+			dataSnap, err := (shardApplier{n: src, sh: src.dataShards[1]}).TakeSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			listCalls, _ := installSpyTableTTL(t, dst)
+			before := listCalls.Load()
+			if err := (shardApplier{n: dst, sh: dst.dataShards[1]}).InstallSnapshot(dataSnap); err != nil {
+				t.Fatal(err)
+			}
+			dst.o.Executor.RunUntilQuiet()
+			if got := listCalls.Load() - before; got != 1 {
+				t.Fatalf("%s snapshot install woke %d catalog scans, want 1", dst.dataShards[1].id, got)
+			}
+		})
 	})
 }
 

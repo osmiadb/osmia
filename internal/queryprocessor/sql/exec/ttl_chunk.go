@@ -29,6 +29,12 @@ const (
 	TTLChunkDefaultReadBytes int64 = 4 << 20
 	// TTLChunkDefaultWriteBytes targets at most 64 MiB written per TTL chunk.
 	TTLChunkDefaultWriteBytes int64 = 64 << 20
+	// ttlPhase1ReadRecordReserve reserves read-record headroom for phase 2
+	// checks and writes so phase 1 stops before hitting account.ReadRecordMax.
+	ttlPhase1ReadRecordReserve int64 = account.ReadRecordMax / 4
+	// ttlPhase2ReadRecordReserve stops phase 2 before additional index or link
+	// checks cross account.ReadRecordMax.
+	ttlPhase2ReadRecordReserve int64 = 64 << 10
 )
 
 // TTLColumnTarget describes one public column TTL evaluated by ExecuteTTLChunk.
@@ -47,8 +53,8 @@ type TTLChunkOptions struct {
 	LeaderNow            time.Time
 	MaxReadBytes         int64
 	MaxWriteBytes        int64
+	MaxScanRows          opt.Val[int]
 	AfterPK              opt.Val[[]byte]
-	SkipPKs              map[string]bool
 	OnlyPKs              map[string]bool
 	ExpireBeforeDeadline bool
 }
@@ -79,6 +85,8 @@ type TTLChunkResult struct {
 	LastPK             opt.Val[[]byte]
 	ReachedEnd         bool
 	UsedIndex          bool
+	VisitedRows        int
+	FailedPK           opt.Val[[]byte]
 }
 
 // IsTTLChunkSplitErr reports whether err is a TX_TOO_LARGE or
@@ -239,6 +247,7 @@ type ttlCandidate struct {
 	rowExpired    bool
 	expiredCols   []int
 	oldestExpired opt.Val[time.Time]
+	nextFuture    opt.Val[time.Time]
 	skipReason    opt.Val[metrics.TableTTLSkipReason]
 }
 
@@ -310,24 +319,48 @@ func ExecuteTTLChunk(
 		estWriteBytes  int64
 		heldBytes      int64
 		lastPKBytes    []byte
+		failedPK       opt.Val[[]byte]
 		visitedRows    int
 		reachedEnd     = true
 		usedIndex      bool
 		nextFuture     opt.Val[time.Time]
 		oldestOverdue  opt.Val[time.Time]
 		afterPK, hasAF = opts.AfterPK.Get()
+		maxScan, hasMS = opts.MaxScanRows.Get()
 	)
-	evalCandidate := func(old codec.KVRow, pkBytes []byte, size int) (stop bool, err error) {
-		if opts.SkipPKs != nil && opts.SkipPKs[string(pkBytes)] {
-			return false, nil
+	phase1BudgetReached := func(nextRowBytes int64) bool {
+		if visitedRows == 0 {
+			return false
 		}
+		if hasMS && visitedRows >= maxScan {
+			return true
+		}
+		if readBytes+nextRowBytes > opts.MaxReadBytes || estWriteBytes >= opts.MaxWriteBytes {
+			return true
+		}
+		if heldBytes >= account.MemoryMax/2 || acct.Available() <= account.MemoryMax/2 {
+			return true
+		}
+		return src.RemainingReadRecord() <= ttlPhase1ReadRecordReserve
+	}
+	scanErrResult := func(err error) (TTLChunkResult, error) {
+		if IsTTLChunkSplitErr(err) {
+			return TTLChunkResult{
+				VisitedRows: visitedRows,
+				FailedPK:    failedPK,
+			}, err
+		}
+		return TTLChunkResult{}, err
+	}
+	evalCandidate := func(old codec.KVRow, pkBytes []byte, size int) (stop bool, err error) {
 		if opts.OnlyPKs == nil && hasAF && bytes.Compare(pkBytes, afterPK) <= 0 {
 			return false, nil
 		}
-		if visitedRows > 0 && (readBytes+int64(size) > opts.MaxReadBytes || estWriteBytes >= opts.MaxWriteBytes || heldBytes >= account.MemoryMax/2) {
+		if phase1BudgetReached(int64(size)) {
 			reachedEnd = false
 			return true, nil
 		}
+		failedPK = opt.Some(bytes.Clone(pkBytes))
 
 		cand := ttlCandidate{
 			pk:   bytes.Clone(pkBytes),
@@ -350,7 +383,7 @@ func ExecuteTTLChunk(
 			}
 			d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
 			if d.After(leaderNow) {
-				nextFuture = minTimeOpt(nextFuture, d)
+				cand.nextFuture = minTimeOpt(cand.nextFuture, d)
 				if !opts.ExpireBeforeDeadline {
 					return nil
 				}
@@ -388,16 +421,26 @@ func ExecuteTTLChunk(
 				return true, nil
 			}
 		}
-		visitedRows++
-		readBytes += int64(size)
-		lastPKBytes = bytes.Clone(pkBytes)
 		if !cand.skipReason.IsSome() && !cand.rowExpired && len(cand.expiredCols) == 0 {
+			visitedRows++
+			readBytes += int64(size)
+			lastPKBytes = bytes.Clone(pkBytes)
+			failedPK = opt.None[[]byte]()
+			nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
 			return false, nil
 		}
 		rowMem := account.RowMemorySize(size, oldVals)
+		if visitedRows > 0 && (int64(rowMem) > acct.Available() || heldBytes+int64(rowMem) > account.MemoryMax/2) {
+			reachedEnd = false
+			return true, nil
+		}
 		if err := acct.Hold(rowMem); err != nil {
 			return false, err
 		}
+		visitedRows++
+		readBytes += int64(size)
+		lastPKBytes = bytes.Clone(pkBytes)
+		failedPK = opt.None[[]byte]()
 		heldBytes += int64(rowMem)
 		if cand.rowExpired {
 			cand.old = old.WithoutRaw()
@@ -422,24 +465,30 @@ func ExecuteTTLChunk(
 		slices.Sort(pks)
 		for _, pkStr := range pks {
 			pkBytes := []byte(pkStr)
+			if phase1BudgetReached(0) {
+				reachedEnd = false
+				break
+			}
+			failedPK = opt.Some(bytes.Clone(pkBytes))
 			rowKey, rerr := codec.TableRowKeyFromPK(t.Def.ID, kt, pkBytes)
 			if rerr != nil {
 				return TTLChunkResult{}, rerr
 			}
 			val, found, gerr := tx.Get(nil, rowKey)
 			if gerr != nil {
-				return TTLChunkResult{}, gerr
+				return scanErrResult(gerr)
 			}
 			if !found {
+				failedPK = opt.None[[]byte]()
 				continue
 			}
 			old, derr := access.DecodeKVRow(src, acct, t, rowKey, val, need)
 			if derr != nil {
-				return TTLChunkResult{}, derr
+				return scanErrResult(derr)
 			}
 			stop, eerr := evalCandidate(old, pkBytes, len(rowKey)+len(val))
 			if eerr != nil {
-				return TTLChunkResult{}, eerr
+				return scanErrResult(eerr)
 			}
 			if stop {
 				break
@@ -459,7 +508,7 @@ func ExecuteTTLChunk(
 			return !stop && eerr == nil, eerr
 		})
 		if err != nil {
-			return TTLChunkResult{}, err
+			return scanErrResult(err)
 		}
 	default:
 		if scanNode.Fold != nil && len(scanNode.Fold.Filter) > 0 && !opts.ExpireBeforeDeadline {
@@ -549,19 +598,28 @@ func ExecuteTTLChunk(
 				}
 				stopScan := false
 				for _, ref := range batch {
+					if phase1BudgetReached(int64(ref.size)) {
+						reachedEnd = false
+						stopScan = true
+						break
+					}
+					if _, _, pkPrefix, perr := tablekey.DecodeTableRowPrefix(ref.key, t.Def.TenantTypeID()); perr == nil {
+						failedPK = opt.Some(bytes.Clone(pkPrefix))
+					}
 					if err := acct.Pass(ref.size); err != nil {
-						return TTLChunkResult{}, err
+						return scanErrResult(err)
 					}
 					curVal, exists, gerr := tx.Get(nil, ref.key)
 					if gerr != nil {
-						return TTLChunkResult{}, gerr
+						return scanErrResult(gerr)
 					}
 					if !exists {
+						failedPK = opt.None[[]byte]()
 						continue
 					}
 					old, derr := access.DecodeKVRow(src, acct, t, ref.key, curVal, need)
 					if derr != nil {
-						return TTLChunkResult{}, derr
+						return scanErrResult(derr)
 					}
 					row := old.Row()
 					_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
@@ -570,7 +628,7 @@ func ExecuteTTLChunk(
 					}
 					stop, eerr := evalCandidate(old, pkBytes, len(ref.key)+len(curVal))
 					if eerr != nil {
-						return TTLChunkResult{}, eerr
+						return scanErrResult(eerr)
 					}
 					if stop {
 						stopScan = true
@@ -592,12 +650,27 @@ func ExecuteTTLChunk(
 		skipped          []TTLSkippedRow
 		wroteTable       bool
 		phase2WriteBytes int64
+		lastHandledPK    []byte
 	)
+	stopPhase2 := func() {
+		reachedEnd = false
+		if lastHandledPK != nil {
+			lastPKBytes = bytes.Clone(lastHandledPK)
+		} else {
+			lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+		}
+	}
 	for _, cand := range cands {
 		if sr, isSkip := cand.skipReason.Get(); isSkip {
 			skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 			oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
+			nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+			lastHandledPK = cand.pk
 			continue
+		}
+		if len(applied) > 0 && src.RemainingReadRecord() <= ttlPhase2ReadRecordReserve {
+			stopPhase2()
+			break
 		}
 		sp, serr := tx.Savepoint()
 		if serr != nil {
@@ -609,8 +682,7 @@ func ExecuteTTLChunk(
 			if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
 				rowAcct.Release()
 				sp.Rollback()
-				reachedEnd = false
-				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				stopPhase2()
 				break
 			}
 			aerr := rowwrite.Apply(tx, rowAcct, &t, "the row that table TTL deletes", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), N: 0})
@@ -618,13 +690,14 @@ func ExecuteTTLChunk(
 			if aerr != nil {
 				sp.Rollback()
 				if IsTTLChunkSplitErr(aerr) && len(applied) > 0 {
-					reachedEnd = false
-					lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+					stopPhase2()
 					break
 				}
 				if sr, ok := TTLSkipReasonOf(aerr); ok {
 					skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 					oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
+					nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+					lastHandledPK = cand.pk
 					continue
 				}
 				return TTLChunkResult{}, aerr
@@ -638,6 +711,7 @@ func ExecuteTTLChunk(
 				Deleted:  true,
 				Deadline: cand.oldestExpired,
 			})
+			lastHandledPK = cand.pk
 			continue
 		}
 
@@ -661,13 +735,14 @@ func ExecuteTTLChunk(
 			rowAcct.Release()
 			sp.Rollback()
 			if IsTTLChunkSplitErr(eerr) && len(applied) > 0 {
-				reachedEnd = false
-				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				stopPhase2()
 				break
 			}
 			if sr, ok := TTLSkipReasonOf(eerr); ok {
 				skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 				oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
+				nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+				lastHandledPK = cand.pk
 				continue
 			}
 			return TTLChunkResult{}, eerr
@@ -677,19 +752,22 @@ func ExecuteTTLChunk(
 			// Idempotent no-rewrite: replacement values and generated columns already agree.
 			rowAcct.Release()
 			sp.Rollback()
+			nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+			lastHandledPK = cand.pk
 			continue
 		}
 		if cerr := checkRow(upd.Scan.Table, nextRow.Values, env); cerr != nil {
 			rowAcct.Release()
 			sp.Rollback()
 			if IsTTLChunkSplitErr(cerr) && len(applied) > 0 {
-				reachedEnd = false
-				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				stopPhase2()
 				break
 			}
 			if sr, ok := TTLSkipReasonOf(cerr); ok {
 				skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 				oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
+				nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+				lastHandledPK = cand.pk
 				continue
 			}
 			return TTLChunkResult{}, cerr
@@ -698,8 +776,7 @@ func ExecuteTTLChunk(
 		if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
 			rowAcct.Release()
 			sp.Rollback()
-			reachedEnd = false
-			lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+			stopPhase2()
 			break
 		}
 		nextCopy := nextRow
@@ -707,13 +784,14 @@ func ExecuteTTLChunk(
 			rowAcct.Release()
 			sp.Rollback()
 			if IsTTLChunkSplitErr(aerr) && len(applied) > 0 {
-				reachedEnd = false
-				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				stopPhase2()
 				break
 			}
 			if sr, ok := TTLSkipReasonOf(aerr); ok {
 				skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 				oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
+				nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+				lastHandledPK = cand.pk
 				continue
 			}
 			return TTLChunkResult{}, aerr
@@ -737,6 +815,8 @@ func ExecuteTTLChunk(
 			ClearedCols: cleared,
 			Deadline:    cand.oldestExpired,
 		})
+		nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
+		lastHandledPK = cand.pk
 	}
 	if wroteTable {
 		rowwrite.Wrote(tx, t)

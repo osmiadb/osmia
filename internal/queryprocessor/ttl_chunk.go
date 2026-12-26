@@ -57,14 +57,14 @@ type TTLTableTarget struct {
 	IsShared     bool
 }
 
-// TTLChunkRequest supplies chunk parameters and pass-local resume/skip state
+// TTLChunkRequest supplies chunk parameters and pass-local resume/retry state
 // for ExecuteTTLChunk.
 type TTLChunkRequest struct {
-	TableID ids.ObjectID
-	Tenant  opt.Val[keyspace.Tenant]
-	AfterPK opt.Val[[]byte]
-	SkipPKs [][]byte
-	OnlyPKs [][]byte
+	TableID     ids.ObjectID
+	Tenant      opt.Val[keyspace.Tenant]
+	AfterPK     opt.Val[[]byte]
+	OnlyPKs     [][]byte
+	MaxScanRows opt.Val[int]
 	// BlockedTargets holds pass-local (target, tenant) buffer_full blocks.
 	BlockedTargets []TTLBlockedTarget
 }
@@ -127,7 +127,8 @@ type TTLChunkSharedDataSize struct {
 
 // TTLChunkTooLarge reports that building or committing the chunk hit
 // TX_TOO_LARGE or statement_memory and must be retried with a smaller chunk
-// down to a single row.
+// down to a single row. When Applied is empty and ScannedRows is 0, LastPK
+// identifies the single row whose scan or evaluation failed when known.
 type TTLChunkTooLarge struct {
 	Applied            []exec.TTLAppliedRow
 	Skipped            []exec.TTLSkippedRow
@@ -135,6 +136,7 @@ type TTLChunkTooLarge struct {
 	NextFutureDeadline opt.Val[time.Time]
 	LastPK             opt.Val[[]byte]
 	ReachedEnd         bool
+	ScannedRows        int
 }
 
 // TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
@@ -424,7 +426,14 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	chunkRes, err := exec.ExecuteTTLChunk(tx, acct, selPlan, nil, updPlan, p.lead, opts)
 	if err != nil {
 		if exec.IsTTLChunkSplitErr(err) {
-			return TTLChunkTooLarge{}, nil
+			var failedPK opt.Val[[]byte]
+			if chunkRes.VisitedRows == 0 {
+				failedPK = chunkRes.FailedPK
+			}
+			return TTLChunkTooLarge{
+				LastPK:      failedPK,
+				ScannedRows: chunkRes.VisitedRows,
+			}, nil
 		}
 		return classifyTTLChunkErr(err)
 	}
@@ -439,13 +448,10 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	}
 
 	deletedRows := uint64(0)
-	hasColumnUpdates := false
 	clearedCounts := map[string]uint64{}
 	for _, a := range chunkRes.Applied {
 		if a.Deleted {
 			deletedRows++
-		} else {
-			hasColumnUpdates = true
 		}
 		for _, cn := range a.ClearedCols {
 			clearedCounts[cn]++
@@ -476,51 +482,9 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 
 	commitReq, failure, err := tx.Request()
 	if err != nil {
-		if exec.IsTTLChunkSplitErr(err) {
-			nf := nextFuture
-			if chunkRes.UsedIndex && chunkRes.ReachedEnd {
-				var perr TTLChunkOutcome
-				nf, perr, err = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
-				if err != nil {
-					return nil, err
-				}
-				if perr != nil {
-					return perr, nil
-				}
-			}
-			return TTLChunkTooLarge{
-				Applied:            chunkRes.Applied,
-				Skipped:            chunkRes.Skipped,
-				OldestOverdue:      chunkRes.OldestOverdue,
-				NextFutureDeadline: nf,
-				LastPK:             chunkRes.LastPK,
-				ReachedEnd:         chunkRes.ReachedEnd,
-			}, nil
-		}
 		return classifyTTLChunkErr(err)
 	}
 	if failure != nil {
-		if exec.IsTTLChunkSplitErr(failure) {
-			nf := nextFuture
-			if chunkRes.UsedIndex && chunkRes.ReachedEnd {
-				var perr TTLChunkOutcome
-				nf, perr, err = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
-				if err != nil {
-					return nil, err
-				}
-				if perr != nil {
-					return perr, nil
-				}
-			}
-			return TTLChunkTooLarge{
-				Applied:            chunkRes.Applied,
-				Skipped:            chunkRes.Skipped,
-				OldestOverdue:      chunkRes.OldestOverdue,
-				NextFutureDeadline: nf,
-				LastPK:             chunkRes.LastPK,
-				ReachedEnd:         chunkRes.ReachedEnd,
-			}, nil
-		}
 		return classifyTTLChunkErr(failure)
 	}
 	if len(commitReq.Mutations) == 0 && len(commitReq.BitmapEdits) == 0 {
@@ -605,15 +569,10 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return nil, err
 		}
-		if chunkRes.ReachedEnd && (chunkRes.UsedIndex || hasColumnUpdates) {
-			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline)
-			if perr != nil {
-				return nil, perr
+		if chunkRes.ReachedEnd && chunkRes.UsedIndex {
+			if nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline); perr == nil && failOut == nil {
+				committedOut.NextFutureDeadline = nf
 			}
-			if failOut != nil {
-				return failOut, nil
-			}
-			committedOut.NextFutureDeadline = nf
 		}
 		return committedOut, nil
 	default:
@@ -715,13 +674,6 @@ func buildTTLPlans(
 		}
 	}
 
-	var skipPKs map[string]bool
-	if len(req.SkipPKs) > 0 {
-		skipPKs = make(map[string]bool, len(req.SkipPKs))
-		for _, pk := range req.SkipPKs {
-			skipPKs[string(pk)] = true
-		}
-	}
 	var onlyPKs map[string]bool
 	if len(req.OnlyPKs) > 0 {
 		onlyPKs = make(map[string]bool, len(req.OnlyPKs))
@@ -736,8 +688,8 @@ func buildTTLPlans(
 		LeaderNow:            leaderNow,
 		MaxReadBytes:         exec.TTLChunkDefaultReadBytes,
 		MaxWriteBytes:        exec.TTLChunkDefaultWriteBytes,
+		MaxScanRows:          req.MaxScanRows,
 		AfterPK:              req.AfterPK,
-		SkipPKs:              skipPKs,
 		OnlyPKs:              onlyPKs,
 		ExpireBeforeDeadline: testport.Enabled && testport.Defect(testport.DefectTableTTLExpireBeforeDeadline),
 	}

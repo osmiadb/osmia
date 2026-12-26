@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -314,5 +315,49 @@ func TestAGroupCountsTheValuesThatPercentileKeeps(t *testing.T) {
 		if r.acct.Memory() != int64(others) {
 			t.Errorf("after percentile of %d rows, the statement holds %d bytes, want %d", len(c.vs), r.acct.Memory(), int64(others))
 		}
+	}
+}
+
+func TestGroupPercentileResultAbortsWhenSnapshotExpires(t *testing.T) {
+	const count = 50_000
+	rows := make([][]types.Value, count)
+	for i := range rows {
+		v := int64((i * 7919) % count)
+		rows[i] = row(int64(i+1), "", &v)
+	}
+	expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	var end error
+	checks := 0
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		return end
+	}).Statement()
+	r := newIsolatedRun(Transactional(newPageTestTxn(oneTable{})), acct, &pageTestLeader{}, nil, nil, newTableCache(tenant.Key{}), false)
+	g := groupOf(t, "SELECT percentile(v, 0.5) AS p FROM t")
+	src := &probe{rows: func([]types.Value) [][]types.Value { return rows }, width: 4, size: 10}
+	g.Input = src
+	// Override runRows so we expire right after the final input row is delivered.
+	origRunRows := r.groups.runRows
+	r.groups.runRows = func(n plan.Node, env *bind.Env, left []types.Value, out emit) error {
+		if n != src {
+			return origRunRows(n, env, left, out)
+		}
+		seen := 0
+		return origRunRows(n, env, left, func(row []types.Value, size int) (bool, error) {
+			more, err := out(row, size)
+			seen++
+			if seen == count {
+				end = expired
+			}
+			return more, err
+		})
+	}
+	var got int
+	err := r.rows(g, &bind.Env{Work: acct, Queries: testQueriesOf(r)}, nil, func([]types.Value, int) (bool, error) {
+		got++
+		return true, nil
+	})
+	if !errors.Is(err, expired) || got != 0 || checks == 0 {
+		t.Errorf("group percentile after expiry = (err=%v, got=%d, checks=%d), want (SNAPSHOT_EXPIRED, 0, >0)", err, got, checks)
 	}
 }

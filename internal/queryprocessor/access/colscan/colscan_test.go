@@ -3,14 +3,17 @@ package colscan
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -341,4 +344,100 @@ func TestReadPKsSkipsDirtyPK(t *testing.T) {
 	if !slices.Equal(got, []ids.RowID{2}) {
 		t.Fatalf("ReadPKs got row IDs %v, want [2] (dirty row 1 must be skipped)", got)
 	}
+}
+
+type batchCountingPart struct {
+	rows  int
+	reads int
+}
+
+func (p *batchCountingPart) Hash() [sha256.Size]byte { return [sha256.Size]byte{} }
+func (p *batchCountingPart) RowGroups() int          { return 1 }
+func (p *batchCountingPart) ZoneMap(int, ids.ColumnID) (colpart.ZoneMap, bool) {
+	return colpart.ZoneMap{}, false
+}
+func (p *batchCountingPart) Tenants(int) []colpart.TenantSpan {
+	return []colpart.TenantSpan{{StartRow: 0, RowCount: uint32(p.rows), MinRowID: 1, MaxRowID: ids.RowID(p.rows)}}
+}
+func (p *batchCountingPart) RowGroup(int) (colpart.RowGroupReader, error) { return p, nil }
+func (p *batchCountingPart) Rows() int                                    { return p.rows }
+func (p *batchCountingPart) Read(dst *colpart.ColBatch, start, n int, _ []ids.ColumnID, sys colpart.Sys) error {
+	p.reads++
+	dst.Reset()
+	dst.Len = n
+	for i := range n {
+		if sys&colpart.SysRowIDs != 0 {
+			dst.RowIDs = append(dst.RowIDs, ids.RowID(start+i+1))
+		}
+		if sys&colpart.SysPKs != 0 {
+			dst.PKs.Append([]byte{byte(i)})
+		}
+		if sys&colpart.SysKVBytes != 0 {
+			dst.KVBytes = append(dst.KVBytes, 16)
+		}
+	}
+	return nil
+}
+
+func TestPartsCountsBatchRowsOnEmptyBatches(t *testing.T) {
+	const (
+		batches   = 10
+		totalRows = batches * colpart.MaxBatchRows
+	)
+	tbl := unitTable(t)
+	kt := keyspace.NoTenant()
+	part := &batchCountingPart{rows: totalRows}
+	src := &fakeScanSource{kv: map[string][]byte{}, written: map[string]bool{}}
+	// Mark every sealed row ID changed so b.Sel is empty on every batch.
+	col := fakeColumnarSource{
+		fakeScanSource: src,
+		reader:         &fakeColumnarReader{proj: fakeProjection{parts: []colpart.PartView{part}}, sealed: totalRows},
+	}
+	marks := bitmap.NewRoaring()
+	marks.AddRange(1, totalRows+1)
+	markedReader := &markedColumnarReader{fakeColumnarReader: col.reader.(*fakeColumnarReader), marks: marks}
+	col.reader = markedReader
+
+	checks := 0
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		return nil
+	}).Statement()
+	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.tenant(kt, func(codec.Row, int) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("tenant: %v", err)
+	}
+	if part.reads != batches || checks < batches {
+		t.Errorf("tenant read %d batches with %d checks, want %d batches and >= %d checks", part.reads, checks, batches, batches)
+	}
+
+	expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	part.reads = 0
+	expChecks := 0
+	expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		expChecks++
+		return expired
+	}).Statement()
+	sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sExp.tenant(kt, func(codec.Row, int) (bool, error) { return true, nil }); !errors.Is(err, expired) {
+		t.Fatalf("tenant after expiry = %v, want %v", err, expired)
+	}
+	if part.reads != 0 || expChecks != 1 {
+		t.Errorf("tenant after expiry: reads=%d checks=%d, want reads=0 checks=1", part.reads, expChecks)
+	}
+}
+
+type markedColumnarReader struct {
+	*fakeColumnarReader
+	marks *bitmap.RoaringBitmap
+}
+
+func (r *markedColumnarReader) ColumnarMarks(ids.ObjectID, keyspace.Tenant) (*bitmap.RoaringBitmap, error) {
+	return r.marks, nil
 }

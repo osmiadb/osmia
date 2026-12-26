@@ -3,7 +3,6 @@ package bind
 import (
 	"fmt"
 	"math"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
@@ -99,8 +98,8 @@ type accumulator interface {
 	// add takes the value v of one row of the group.
 	add(v types.Value, env *Env) error
 	// result returns the value of the function over the values that add
-	// took, of the type of the call.
-	result() (types.Value, error)
+	// took, of the type of the call, counting its work in env.
+	result(env *Env) (types.Value, error)
 	// kept reports whether the state keeps values of its argument and their
 	// byte size.
 	kept() keptReport
@@ -226,11 +225,11 @@ func (s *State) KeptBytes() int {
 
 // Result returns the value of the call over the values that Add took, or
 // the value of the function for no rows when Add took none.
-func (s *State) Result() (types.Value, error) {
+func (s *State) Result(env *Env) (types.Value, error) {
 	if !s.took {
 		return s.empty, nil
 	}
-	return s.acc.result()
+	return s.acc.result(env)
 }
 
 // compileAggregate checks the call e of an aggregate function, whose form is
@@ -398,8 +397,10 @@ func (s *percentile) add(v types.Value, _ *Env) error {
 // The values of FLOAT64 have a total order: no NaN, and no -0.0. So the
 // order of the values, and the result, do not depend on the order of the
 // rows.
-func (s *percentile) result() (types.Value, error) {
-	slices.Sort(s.values)
+func (s *percentile) result(env *Env) (types.Value, error) {
+	if err := sortFloats(s.values, env); err != nil {
+		return types.Value{}, err
+	}
 	rn := s.p * float64(len(s.values)-1)
 	lo, hi := math.Floor(rn), math.Ceil(rn)
 	a, b := s.values[int(lo)], s.values[int(hi)]
@@ -408,6 +409,44 @@ func (s *percentile) result() (types.Value, error) {
 	}
 	f := rn - lo
 	return types.Float64Value((1-f)*a + f*b), nil
+}
+
+// sortFloats sorts vs in ascending order in place without allocating extra
+// memory, passing each sift step to env.Work.Pass so cancellation stops the
+// sort promptly instead of running slices.Sort unchecked.
+func sortFloats(vs []float64, env *Env) error {
+	n := len(vs)
+	for i := n/2 - 1; i >= 0; i-- {
+		if err := env.Work.Pass(0); err != nil {
+			return err
+		}
+		siftDown(vs, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		if err := env.Work.Pass(0); err != nil {
+			return err
+		}
+		vs[0], vs[end] = vs[end], vs[0]
+		siftDown(vs, 0, end)
+	}
+	return nil
+}
+
+func siftDown(vs []float64, root, n int) {
+	for {
+		child := 2*root + 1
+		if child >= n {
+			return
+		}
+		if child+1 < n && vs[child] < vs[child+1] {
+			child++
+		}
+		if vs[root] >= vs[child] {
+			return
+		}
+		vs[root], vs[child] = vs[child], vs[root]
+		root = child
+	}
 }
 
 // kept reports 8 bytes for each value that the state keeps.
@@ -428,10 +467,10 @@ func counting(*call) (accumulatorSpec, error) {
 
 type counter struct{ n int64 }
 
-func (s *counter) add(types.Value, *Env) error  { s.n++; return nil }
-func (s *counter) result() (types.Value, error) { return types.Int64Value(s.n), nil }
-func (*counter) kept() keptReport               { return noKeptValues{} }
-func (s *counter) merge(o *counter) error       { s.n += o.n; return nil }
+func (s *counter) add(types.Value, *Env) error      { s.n++; return nil }
+func (s *counter) result(*Env) (types.Value, error) { return types.Int64Value(s.n), nil }
+func (*counter) kept() keptReport                   { return noKeptValues{} }
+func (s *counter) merge(o *counter) error           { s.n += o.n; return nil }
 
 // exactKernel returns the kernel of sum or avg of INT64, UINT64, or DECIMAL.
 // Its state is the exact sum of the values and their number, so the result
@@ -484,7 +523,7 @@ func (s *exactSum) merge(o *exactSum) error {
 	return nil
 }
 
-func (s *exactSum) result() (types.Value, error) {
+func (s *exactSum) result(*Env) (types.Value, error) {
 	v, ok := s.out(s.call, s)
 	if !ok {
 		return types.Value{}, opkernel.Site{What: dberr.Sprintf("the function %s", dberr.IdentOf(s.call.fn)), At: s.call.at, Typ: s.call.typ}.Err(opkernel.Outside)
@@ -531,7 +570,7 @@ func (s *floatSum) add(v types.Value, _ *Env) error {
 
 func (*floatSum) kept() keptReport { return noKeptValues{} }
 
-func (s *floatSum) result() (types.Value, error) {
+func (s *floatSum) result(*Env) (types.Value, error) {
 	if s.avg {
 		return types.Float64Value(s.sum / s.n), nil
 	}
@@ -574,7 +613,7 @@ func (s *extreme) add(v types.Value, env *Env) error {
 	return nil
 }
 
-func (s *extreme) result() (types.Value, error) { return s.v, nil }
+func (s *extreme) result(*Env) (types.Value, error) { return s.v, nil }
 
 func (s *extreme) kept() keptReport { return keptByteCount(account.ValueMemorySize(s.v)) }
 

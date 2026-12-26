@@ -84,7 +84,7 @@ func (ge *groupExecutor) colFeed(n *plan.Group, env *bind.Env, left []types.Valu
 	fd := newColFeeder(ge, n, env, all, s)
 	var eval colpart.Bitset
 	hook.batch = func(b *colscan.ColBatch) (bool, error) {
-		if err := ge.acct.Pass(0); err != nil {
+		if err := ge.acct.PassRows(len(b.Sel), colBatchBytes(b)); err != nil {
 			return false, err
 		}
 		switch {

@@ -17,12 +17,13 @@ package bind
 // of LIKE, the comparisons of the objects and the arrays of json_contains,
 // and the comparisons in a lookup of has_any and has_all. A step of a fixed
 // time counts nothing, and neither does a loop over the operands of an
-// expression: the statement bounds their number. A step of values smaller
-// than smallStep counts nothing too.
+// expression: the statement bounds their number. A step smaller than
+// smallStep accumulates its size plus smallStepBase on Env and flushes to
+// Env.Work.Pass once the accumulated total reaches smallStep.
 //
 // So the work of an evaluation between two checks is the fixed amount of
-// work of the account, and the work that counts nothing: the small steps,
-// the steps of a fixed time, and the loops over the operands, which the
+// work of the account, the accumulated small steps before a flush, the
+// steps of a fixed time, and the loops over the operands, which the
 // statement bounds, and the walks of the nested parts of the values, which
 // the sizes of the values bound.
 
@@ -39,18 +40,27 @@ type Work interface {
 	RecordComputedValue(size int)
 }
 
-// smallStep is the size of the values under which a step counts nothing. A
-// call of the account takes a few times as long as a comparison of two short
-// strings, so a count of every step would add to the time of each row. A
-// step of smaller values takes microseconds at most, as the equality of two
-// JSON values of this size does.
-const smallStep = 1 << 10
+// smallStep is the size under which steps accumulate on Env before calling
+// env.Work.Pass. Each small step adds smallStepBase bytes of fixed overhead
+// on top of its value size so repeated tiny steps flush within a bounded
+// number of evaluations.
+const (
+	smallStep     = 1 << 10
+	smallStepBase = 64
+)
 
 // Step counts in env.Work a step of an evaluation whose time grows with n,
-// the size of its values, unless n is under smallStep.
+// the size of its values. Steps under smallStep accumulate n + smallStepBase
+// on env and flush to env.Work.Pass once the accumulated total reaches
+// smallStep. Non-positive n counts as 0.
 func (env *Env) Step(n int) error {
 	if n < smallStep {
-		return nil
+		env.smallWork += max(n, 0) + smallStepBase
+		if env.smallWork < smallStep {
+			return nil
+		}
+		n = env.smallWork
+		env.smallWork = 0
 	}
 	return env.Work.Pass(n)
 }

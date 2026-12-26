@@ -252,6 +252,42 @@ func TestPassChecksAfterAFixedAmountOfWork(t *testing.T) {
 	}
 }
 
+func TestPassRowsCountsBatchRowsAndBytes(t *testing.T) {
+	expired := dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
+	var end error
+	checks := 0
+	tx := NewRequest(t.Context(), tenant.Key{}, User).Transaction(func() error {
+		checks++
+		return end
+	})
+	st := tx.Statement()
+	if err := st.PassRows(500, 0); err != nil || checks != 0 {
+		t.Fatalf("PassRows(500, 0) = %v after %d checks, want nil and 0", err, checks)
+	}
+	if err := st.PassRows(-50, -4096); err != nil || checks != 0 {
+		t.Fatalf("PassRows(-50, -4096) = %v after %d checks, want nil and 0", err, checks)
+	}
+	if err := st.PassRows(passWork-501, 0); err != nil || checks != 0 {
+		t.Fatalf("PassRows(%d, 0) = %v after %d checks, want nil and 0", passWork-501, err, checks)
+	}
+	if err := st.PassRows(1, 0); err != nil || checks != 1 {
+		t.Fatalf("PassRows(1, 0) at threshold = %v after %d checks, want nil and 1", err, checks)
+	}
+	if err := st.PassRows(2048, 0); err != nil || checks != 2 {
+		t.Fatalf("PassRows(2048, 0) = %v after %d checks, want nil and 2", err, checks)
+	}
+	if err := st.PassRows(0, passWork*passUnitBytes); err != nil || checks != 3 {
+		t.Fatalf("PassRows(0, %d) = %v after %d checks, want nil and 3", passWork*passUnitBytes, err, checks)
+	}
+	end = expired
+	if err := st.PassRows(2048, 0); !errors.Is(err, expired) || checks != 4 {
+		t.Fatalf("PassRows after expiry = %v after %d checks, want expired and 4", err, checks)
+	}
+	if err := st.PassRows(2048, 0); !errors.Is(err, expired) || checks != 4 {
+		t.Fatalf("second PassRows after expiry = %v after %d checks, want cached expired and 4", err, checks)
+	}
+}
+
 // Check reports the cancellation of the request before the end of the
 // snapshot, and keeps reporting it.
 func TestCheckReportsTheCancellationOfTheRequest(t *testing.T) {

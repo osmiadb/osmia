@@ -132,7 +132,7 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 	if res.err != nil {
 		return res
 	}
-	res.err = r.groups.passGroups(n, &all, func(row []types.Value, _ int) (bool, error) {
+	res.err = r.groups.passGroups(n, &all, env, func(row []types.Value, _ int) (bool, error) {
 		res.rows = append(res.rows, row)
 		return true, nil
 	})

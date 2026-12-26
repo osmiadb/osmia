@@ -19,7 +19,8 @@ import (
 // The row and the Env are two arguments of an evaluation: the row changes at
 // each row, and the Env stays for the run. So the executor builds no value
 // for each row, and an evaluation inside another, with another row, does not
-// change the Env of the outer one.
+// change the Env of the outer one. An Env holds a small-step work accumulator
+// and is not safe for concurrent use.
 type Env struct {
 	// Params holds the values of the parameters, in their order.
 	Params []types.Value
@@ -35,6 +36,9 @@ type Env struct {
 	// Work counts the work of the evaluations in the account of the
 	// statement, which stops them when the statement must end.
 	Work Work
+	// smallWork accumulates expression steps smaller than smallStep until
+	// they reach smallStep and flush to Work.Pass.
+	smallWork int
 	// Outer is the frame of the query level that encloses the query of the
 	// run: the row for which the subquery runs. It is nil in a run of the
 	// query of the statement itself.

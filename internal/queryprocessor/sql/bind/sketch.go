@@ -48,7 +48,7 @@ func (s *distinctSketch) add(v types.Value, env *Env) error {
 	return nil
 }
 
-func (s *distinctSketch) result() (types.Value, error) {
+func (s *distinctSketch) result(*Env) (types.Value, error) {
 	return types.Int64Value(s.h.Estimate()), nil
 }
 
@@ -91,7 +91,7 @@ func (s *percentileSketch) add(v types.Value, _ *Env) error {
 	return nil
 }
 
-func (s *percentileSketch) result() (types.Value, error) {
+func (s *percentileSketch) result(*Env) (types.Value, error) {
 	return types.Float64Value(s.h.Quantile(s.p)), nil
 }
 

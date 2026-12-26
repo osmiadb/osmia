@@ -1,16 +1,21 @@
 package exec
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -328,5 +333,96 @@ func TestGroupShardsAndTopShardsMergeStatementCounters(t *testing.T) {
 	}
 	if errTAcct.ScannedBytes() == 0 || errTAcct.MaxValueBytes() == 0 {
 		t.Errorf("topShards error path counters = (scanned=%d, maxVal=%d), want both > 0", errTAcct.ScannedBytes(), errTAcct.MaxValueBytes())
+	}
+}
+
+type expiringAfterReadSnap struct {
+	testSnap
+	remaining *atomic.Int64
+	expired   *atomic.Bool
+}
+
+func (s expiringAfterReadSnap) wrapRange(fn func(key, value []byte) error) func(key, value []byte) error {
+	return func(key, value []byte) error {
+		if err := fn(key, value); err != nil {
+			return err
+		}
+		if k, _ := keys.KindOf(key); k == keys.TableRow && s.remaining.Add(-1) == 0 {
+			s.expired.Store(true)
+		}
+		return nil
+	}
+}
+
+func (s expiringAfterReadSnap) SnapshotLookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.tx.LookupRange(lower, upper, s.wrapRange(fn))
+}
+
+func (s expiringAfterReadSnap) SnapshotCursor() (txn.ReadCursor, error) {
+	c, err := s.tx.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return expiringReadCursor{ReadCursor: c, s: s}, nil
+}
+
+type expiringReadCursor struct {
+	txn.ReadCursor
+	s expiringAfterReadSnap
+}
+
+func (c expiringReadCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.ReadCursor.LookupRange(lower, upper, c.s.wrapRange(fn))
+}
+
+func TestGroupShardsMergeAbortsWhenSnapshotExpires(t *testing.T) {
+	const (
+		shards         = 2
+		groupsPerShard = 1500
+		totalRows      = shards * groupsPerShard
+	)
+	rows := make([][]types.Value, totalRows)
+	for i := range rows {
+		rows[i] = []types.Value{
+			types.StringValue(fmt.Sprintf("t%d", i/groupsPerShard)),
+			types.Int64Value(int64(i + 1)),
+			types.Int64Value(int64(i)),
+			types.StringValue("v"),
+		}
+	}
+	all, parts := tenantedShardTable(t, rows, func(i int) int { return i / groupsPerShard })
+	g := groupNode(t, all, "CROSS TENANT SELECT k, count(*) AS c FROM t GROUP BY k")
+
+	var remaining atomic.Int64
+	remaining.Store(totalRows)
+	var expiredFlag atomic.Bool
+	expiredErr := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	checks := 0
+	views := make([]ShardView, len(parts))
+	for i, p := range parts {
+		views[i] = ShardView{
+			Txn:     expiringAfterReadSnap{testSnap: testSnap{tx: p}, remaining: &remaining, expired: &expiredFlag},
+			Account: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
+		}
+	}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		if expiredFlag.Load() {
+			return expiredErr
+		}
+		return nil
+	}).Statement()
+	r := newIsolatedRun(ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: views}), acct, &pageTestLeader{}, nil, nil, newTableCache(all.Tenant()), false)
+	env := &bind.Env{Work: acct, Queries: testQueriesOf(r)}
+	var emitted int
+	err := r.groups.group(g, env, nil, func([]types.Value, int) (bool, error) {
+		emitted++
+		return true, nil
+	})
+	if remaining.Load() != 0 {
+		t.Fatalf("expected all %d shard rows to be read before expiry, remaining=%d", totalRows, remaining.Load())
+	}
+	if !errors.Is(err, expiredErr) || emitted != 0 || checks == 0 {
+		t.Errorf("groupShards after expiry = (err=%v, emitted=%d, checks=%d), want (SNAPSHOT_EXPIRED, 0, >0)", err, emitted, checks)
 	}
 }

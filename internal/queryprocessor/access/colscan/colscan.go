@@ -481,6 +481,9 @@ func (c *Scan) readGroupRows(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, 
 	end := int(g.Span.StartRow + g.Span.RowCount)
 	for start := int(g.Span.StartRow); start < end; start += colpart.MaxBatchRows {
 		n := min(colpart.MaxBatchRows, end-start)
+		if err := c.acct.PassRows(n, 0); err != nil {
+			return err
+		}
 		if err := reader.Read(&c.batch, start, n, cols, sys); err != nil {
 			return err
 		}
@@ -775,6 +778,9 @@ func (c *Scan) parts(ct *Tenant, fn func(b *colpart.ColBatch) (bool, error)) err
 		end := int(g.Span.StartRow + g.Span.RowCount)
 		for start := int(g.Span.StartRow); start < end; start += colpart.MaxBatchRows {
 			n := min(colpart.MaxBatchRows, end-start)
+			if err := c.acct.PassRows(n, 0); err != nil {
+				return err
+			}
 			if err := reader.Read(&c.batch, start, n, c.cols, colpart.SysAll); err != nil {
 				return err
 			}

@@ -316,6 +316,9 @@ func (sc *tableScanner) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, l
 	hook := &colHook{unordered: true, zones: zones}
 	var eval colpart.Bitset
 	hook.batch = func(b *colscan.ColBatch) (bool, error) {
+		if err := sc.acct.PassRows(len(b.Sel), colBatchBytes(b)); err != nil {
+			return false, err
+		}
 		if f != nil {
 			f.Apply(batchCols{b}, &b.Sel, &eval)
 		} else {
@@ -323,9 +326,6 @@ func (sc *tableScanner) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, l
 			for _, i := range b.Sel {
 				eval.Set(int(i))
 			}
-		}
-		if err := sc.acct.Pass(0); err != nil {
-			return false, err
 		}
 		for _, i := range b.Sel {
 			row, size, err := b.Row(int(i))
@@ -359,6 +359,15 @@ func (sc *tableScanner) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, l
 		sc.markLate(s, row)
 		return out(row.Values, size)
 	})
+}
+
+// colBatchBytes returns the total KV byte size of the selected rows in b.
+func colBatchBytes(b *colscan.ColBatch) int {
+	var total int
+	for _, i := range b.Sel {
+		total += int(b.KVBytes[i])
+	}
+	return total
 }
 
 // markLate records that the scan s gave a row without the value of a late

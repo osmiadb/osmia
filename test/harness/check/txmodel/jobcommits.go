@@ -338,8 +338,6 @@ func (m *Model) applyJobRowCursorMutations(shard opt.Val[ids.ShardID], muts []lo
 				continue
 			}
 			delete(m.jobRowCursors, shardProgressKey{shard: shard, key: string(mm.Key)})
-		case logentry.TableDeleteRange:
-			m.deleteJobRowCursorsInRange(shard, mm)
 		}
 	}
 	return nil

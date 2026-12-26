@@ -195,14 +195,8 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		doneAfter := isShardFinishedAfter(entries, owned, w.bucket, w.throughBucket)
 		reportProcessed := totalProcessedAfter(entries, w.bucket, w.bucketProcessed)
 		return commitCrossProgressOnly(c, ctx, p, workSnap, task, w.progKey, w.bucketProcessed, reportProcessed, jobfmt.CursorBucketDone{ThroughBucket: w.throughBucket}, func(tx *txn.Tx) error {
-			found, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd)
-			if rerr != nil {
-				return rerr
-			}
-			if found {
-				return conflictError{}
-			}
-			return nil
+			_, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd)
+			return rerr
 		}, doneAfter, hooks.BeforeBarrier)
 	case bucketWorkResumeTenant:
 		kt := keyspace.ForTenant(task.TenantTypeID, w.tenantID)

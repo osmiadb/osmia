@@ -443,10 +443,8 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
 			return classifyChunkError(gerr, maxRows)
 		}
-		if found, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd); rerr != nil {
+		if _, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd); rerr != nil {
 			return classifyChunkError(rerr, maxRows)
-		} else if found {
-			return ChunkConflict{}, nil
 		}
 		entries, eerr := scanJobProgressOnView(s.Scan, tt, task.JobID)
 		if eerr != nil {
@@ -528,10 +526,8 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 			if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
 				return classifyChunkError(gerr, maxRows)
 			}
-			if found, rerr := checkEmptySpanInTx(tx, tw.gapStart, tw.gapEnd); rerr != nil {
+			if _, rerr := checkEmptySpanInTx(tx, tw.gapStart, tw.gapEnd); rerr != nil {
 				return classifyChunkError(rerr, maxRows)
-			} else if found {
-				return ChunkConflict{}, nil
 			}
 			tSpan, serr := codec.TableRowSpan(task.TableID, kt.Scope())
 			if serr != nil {

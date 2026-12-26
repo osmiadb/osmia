@@ -347,8 +347,12 @@ func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, folded crossTen
 	for i := range list {
 		if list[i].jobID == jobID {
 			list[i].processed = folded.processed
-			list[i].stopSeq = folded.stopSeq
-			list[i].pausedByBatch = list[i].pausedByBatch || folded.pausedByBatch
+			if list[i].stopSeq == folded.stopSeq {
+				list[i].pausedByBatch = list[i].pausedByBatch || folded.pausedByBatch
+			} else {
+				list[i].stopSeq = folded.stopSeq
+				list[i].pausedByBatch = folded.pausedByBatch
+			}
 			return list
 		}
 	}

@@ -378,7 +378,9 @@ type crossTenantFoldResult struct {
 // DMLReservation Paused=true with StopSeq++), waits for AwaitJobStopBarrier
 // across all Data Shards without waking orphan sweep, and returns the exact
 // summed 0x27 ProcessedRows across all Data Shards along with the paused
-// StopSeq.
+// StopSeq. Once the pause is committed, it returns the paused result
+// (found=true, stopSeq, pausedByBatch) even if the stop barrier or progress sum
+// subsequently fails.
 func pauseAndFoldCrossTenantDML(c *JobCoordinator, ctx context.Context, jobID ids.JobID) (crossTenantFoldResult, error) {
 	ctx = inflight.WithoutHandle(ctx)
 	var seen logentry.LSN
@@ -394,19 +396,20 @@ func pauseAndFoldCrossTenantDML(c *JobCoordinator, ctx context.Context, jobID id
 		if !found {
 			return crossTenantFoldResult{}, nil
 		}
-		if err := c.meta.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: barrierStopSeq}, barrierLSN); err != nil {
-			return crossTenantFoldResult{}, err
-		}
-		sum, err := sumCrossTenantProgress(c, ctx, tt, jobID)
-		if err != nil {
-			return crossTenantFoldResult{}, err
-		}
-		return crossTenantFoldResult{
-			processed:     sum,
+		paused := crossTenantFoldResult{
 			stopSeq:       recStopSeq,
 			pausedByBatch: pausedFromRunning,
 			found:         true,
-		}, nil
+		}
+		if err := c.meta.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: barrierStopSeq}, barrierLSN); err != nil {
+			return paused, err
+		}
+		sum, err := sumCrossTenantProgress(c, ctx, tt, jobID)
+		if err != nil {
+			return paused, err
+		}
+		paused.processed = sum
+		return paused, nil
 	}
 }
 

@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -92,12 +93,16 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 			coord := NewJobCoordinator(p)
 			for _, jid := range stopErr.jobIDs {
 				folded, ferr := pauseAndFoldCrossTenantDML(coord, ctx, jid)
-				if ferr != nil {
-					rerr := resumePausedCrossJobsOnBatchFail(p, coord, ctx, b.stoppedCrossJobs, ferr)
-					return nil, errors.Join(ferr, rerr)
-				}
 				if folded.found {
 					b.stoppedCrossJobs = setStoppedCrossJob(b.stoppedCrossJobs, jid, folded)
+				}
+				if ferr != nil {
+					var metaErr error
+					if !folded.found {
+						metaErr = ferr
+					}
+					rerr := resumePausedCrossJobsOnBatchFail(p, coord, ctx, b.stoppedCrossJobs, metaErr)
+					return nil, errors.Join(ferr, rerr)
 				}
 			}
 			b.runs = 0
@@ -108,9 +113,21 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 		}
 		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
 		if !retry {
-			if resolved != nil && len(b.stoppedCrossJobs) > 0 {
-				rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, b.stoppedCrossJobs, resolved)
-				return nil, errors.Join(resolved, rerr)
+			if len(b.stoppedCrossJobs) > 0 {
+				if resolved != nil {
+					rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, b.stoppedCrossJobs, resolved)
+					return nil, errors.Join(resolved, rerr)
+				}
+				var unkilled []stoppedCrossJob
+				for _, s := range b.stoppedCrossJobs {
+					if !slices.ContainsFunc(b.killedJobs, func(k killedJobEntry) bool { return k.id == s.jobID }) {
+						unkilled = append(unkilled, s)
+					}
+				}
+				if len(unkilled) > 0 {
+					rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, unkilled, nil)
+					return results, rerr
+				}
 			}
 			return results, resolved
 		}
@@ -121,11 +138,19 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 	}
 }
 
-func resumePausedCrossJobsOnBatchFail(p *Processor, coord *JobCoordinator, ctx context.Context, stopped []stoppedCrossJob, batchErr error) error {
-	if isLeaderLost(batchErr) || diskfull.IsFull(p.diskFull) {
+// resumePausedCrossJobsOnBatchFail resumes cross-tenant DML jobs paused by a
+// batch that failed or committed without killing them. metaErr is the failure
+// from Meta when known, or nil when the failure came from a data shard barrier
+// or progress sum while Meta may still lead.
+func resumePausedCrossJobsOnBatchFail(p *Processor, coord *JobCoordinator, ctx context.Context, stopped []stoppedCrossJob, metaErr error) error {
+	// Skip resume when Meta lost leadership or disk is full: a node without
+	// Meta leadership cannot commit, and a full disk rejects client writes.
+	if isLeaderLost(metaErr) || diskfull.IsFull(p.diskFull) {
 		return nil
 	}
-	if de, ok := errors.AsType[*dberr.Error](batchErr); ok && de.Reason() == reasons.CommitResultUnknown {
+	// Skip resume when the batch commit outcome is unknown: the batch may have
+	// committed and killed the job, so leave its state untouched.
+	if de, ok := errors.AsType[*dberr.Error](metaErr); ok && de.Reason() == reasons.CommitResultUnknown {
 		return nil
 	}
 	var errs []error

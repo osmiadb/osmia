@@ -2576,7 +2576,7 @@ type TranscriptEvent struct {
 	state                     protoimpl.MessageState `protogen:"open.v1"`
 	StepId                    string                 `protobuf:"bytes,1,opt,name=step_id,json=stepId,proto3" json:"step_id,omitempty"`
 	ClientId                  string                 `protobuf:"bytes,2,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`                                                                                             // Logical client/worker handle (e.g. "worker_1", "worker_2").
-	BearerTokenSlot           string                 `protobuf:"bytes,3,opt,name=bearer_token_slot,json=bearerTokenSlot,proto3" json:"bearer_token_slot,omitempty"`                                                                      // Optional token slot or literal bearer token.
+	BearerTokenSlot           string                 `protobuf:"bytes,3,opt,name=bearer_token_slot,json=bearerTokenSlot,proto3" json:"bearer_token_slot,omitempty"`                                                                      // Optional "$slot:<name>" token slot or literal bearer token.
 	RequestHeaders            map[string]string      `protobuf:"bytes,4,rep,name=request_headers,json=requestHeaders,proto3" json:"request_headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // Literal or "$slot:<name>" interpolated headers.
 	CaptureCatalogVersionSlot string                 `protobuf:"bytes,5,opt,name=capture_catalog_version_slot,json=captureCatalogVersionSlot,proto3" json:"capture_catalog_version_slot,omitempty"`
 	// Types that are valid to be assigned to Action:

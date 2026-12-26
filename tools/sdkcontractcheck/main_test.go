@@ -469,7 +469,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
 		assertHasProblem(t, problems, `advance_clock requires real_in_memory.isolated_process = true`)
 		assertHasProblem(t, problems, `capture_catalog_version_slot is only valid on unary_call, server_stream_call, open_bidi, or recv_bidi`)
 		assertHasProblem(t, problems, `slot "rid" has kind rule_id`)
-		assertHasProblem(t, problems, `gate "g_missing" is used before await_handler_gate`)
+		assertHasProblem(t, problems, `release_handler_gate: gate "g_missing" is used before await_handler_gate`)
 		assertHasProblem(t, problems, `assert_handler_ctx_cancelled: gate "g_missing" is used before await_handler_gate`)
 	})
 
@@ -835,7 +835,7 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
 				`{"interaction_id":"i0","procedure":"RPC_PROCEDURE_EXECUTE_CATALOG_TX","headers":{"matches_slot":"cv"},"unary":{"request":{"execute_catalog_tx":{}},"response_headers":{"x-osmia-catalog-version":"7"},"outcome":{"ok_unary":{"execute_catalog_tx":{}}}}}`,
 			) + `,"client_transcript":[` + ddlCall("s0", "cv") + `]}`),
-			want: `headers.matches_slot "cv" must be captured by a prior interaction`,
+			want: `headers.matches_slot "cv" must be captured at a client_transcript step strictly before this interaction starts`,
 		},
 		{
 			name: "matches_slot_future_interaction_invalid",
@@ -843,7 +843,144 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 				`{"interaction_id":"i0","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`+
 					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`),
 			) + `,"client_transcript":[` + infoCall + `,` + ddlCall("s1", "cv") + `]}`),
-			want: `headers.matches_slot "cv" must be captured by a prior interaction`,
+			want: `headers.matches_slot "cv" must be captured at a client_transcript step strictly before this interaction starts`,
+		},
+		{
+			name: "matches_slot_bidi_recv_after_unary_strict_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				`{"interaction_id":"b0","procedure":"RPC_PROCEDURE_TRANSACTION","bidi_stream":{"response_headers":{"x-osmia-catalog-version":"7"},"steps":[{"expect_client":{"transaction":{"begin":{}}}},{"send_server":{"transaction":{"begun":{}}}},`+termEOF+`]}}`+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[
+				{"step_id":"o","open_bidi":{"stream_id":"t1","procedure":"RPC_PROCEDURE_TRANSACTION"}},
+				{"step_id":"b","send_bidi":{"stream_id":"t1","transaction":{"begin":{}}}},
+				` + infoCall + `,
+				{"step_id":"r","capture_catalog_version_slot":"cv","recv_bidi":{"stream_id":"t1","expect":{"ok_message":{"transaction":{"begun":{}}}}}}
+			]}`),
+			want: `headers.matches_slot "cv" must be captured at a client_transcript step strictly before this interaction starts`,
+		},
+		{
+			name: "matches_slot_bidi_recv_after_unary_fifo_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surFIFO(
+				`{"interaction_id":"b0","procedure":"RPC_PROCEDURE_TRANSACTION","bidi_stream":{"response_headers":{"x-osmia-catalog-version":"7"},"steps":[{"expect_client":{"transaction":{"begin":{}}}},{"send_server":{"transaction":{"begun":{}}}},`+termEOF+`]}}`+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[
+				{"step_id":"o","open_bidi":{"stream_id":"t1","procedure":"RPC_PROCEDURE_TRANSACTION"}},
+				{"step_id":"b","send_bidi":{"stream_id":"t1","transaction":{"begin":{}}}},
+				` + infoCall + `,
+				{"step_id":"r","capture_catalog_version_slot":"cv","recv_bidi":{"stream_id":"t1","expect":{"ok_message":{"transaction":{"begun":{}}}}}}
+			]}`),
+			want: `headers.matches_slot "cv" must be captured at a client_transcript step strictly before this interaction starts`,
+		},
+		{
+			name:  "matches_slot_empty_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(`{"interaction_id":"i0","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":""},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`) + `}`),
+			want:  "headers.matches_slot must not be empty",
+		},
+		{
+			name: "matches_slot_unplayed_optional_strict_prior_valid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "cv") + `]}`),
+		},
+		{
+			name: "matches_slot_unplayed_required_strict_prior_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "cv") + `]}`),
+			want: `headers.matches_slot "cv" cannot verify prior capture because interaction is not matched by client_transcript`,
+		},
+		{
+			name: "matches_slot_unplayed_optional_strict_future_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				`{"interaction_id":"i0","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`+
+					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`),
+			) + `,"client_transcript":[` + ddlCall("s0", "cv") + `]}`),
+			want: `headers.matches_slot "cv" cannot verify prior capture because interaction is not matched by client_transcript`,
+		},
+		{
+			name: "matches_slot_unplayed_optional_fifo_prior_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surFIFO(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "cv") + `]}`),
+			want: `headers.matches_slot "cv" cannot verify prior capture because interaction is not matched by client_transcript`,
+		},
+		{
+			name: "matches_slot_strict_blocked_by_required_interaction",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				`{"interaction_id":"blocker","procedure":"RPC_PROCEDURE_CONTROL","unary":{"request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"outcome":{"ok_unary":{"control":{}}}}}`+
+					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i2","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","headers":{"matches_slot":"cv"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "cv") + `,` + infoCall + `]}`),
+			want: "does not emit x-osmia-catalog-version response header",
+		},
+		{
+			name:  "gate_empty_release",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"sdk_expectations":{"driver_steps":[{"release_handler_gate":""}]}}`),
+			want:  "release_handler_gate must not be empty",
+		},
+		{
+			name:  "gate_empty_assert_cancelled",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"sdk_expectations":{"driver_steps":[{"assert_handler_ctx_cancelled":""}]}}`),
+			want:  "assert_handler_ctx_cancelled must not be empty",
+		},
+		{
+			name: "execute_tx_watermark_non_ok_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"tx","unary_call":{"procedure":"RPC_PROCEDURE_EXECUTE_TX","request":{"execute_tx":{"steps":[{"sql":"SELECT 1"}]}},"expect":{"rpc_error":{"code":"UNAVAILABLE"},"capture_watermark_slot":"wm"}}}
+			]}`),
+			want: "capture_watermark_slot requires ok_message",
+		},
+		{
+			name: "transaction_watermark_without_committed_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"o","open_bidi":{"stream_id":"t1","procedure":"RPC_PROCEDURE_TRANSACTION"}},
+				{"step_id":"r","recv_bidi":{"stream_id":"t1","expect":{"ok_message":{"transaction":{"begun":{}}},"capture_watermark_slot":"wm"}}}
+			]}`),
+			want: "capture_watermark_slot on TRANSACTION requires ok_message carrying transaction.committed",
+		},
+		{
+			name: "transaction_watermark_non_ok_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"o","open_bidi":{"stream_id":"t1","procedure":"RPC_PROCEDURE_TRANSACTION"}},
+				{"step_id":"r","recv_bidi":{"stream_id":"t1","expect":{"rpc_error":{"code":"UNAVAILABLE"},"capture_watermark_slot":"wm"}}}
+			]}`),
+			want: "capture_watermark_slot on TRANSACTION requires ok_message carrying transaction.committed",
+		},
+		{
+			name: "surrogate_duplicate_capture_auto_slot",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				`{"interaction_id":"i0","procedure":"RPC_PROCEDURE_EXECUTE_TX","unary":{"request":{"idempotency_key":{"capture_auto_slot":"k1"},"execute_tx":{}},"outcome":{"ok_unary":{"execute_tx":{}}}}}`+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_EXECUTE_TX","unary":{"request":{"idempotency_key":{"capture_auto_slot":"k1"},"execute_tx":{}},"outcome":{"ok_unary":{"execute_tx":{}}}}}`,
+			) + `}`),
+			want: `capture_auto_slot: duplicate slot "k1"`,
+		},
+		{
+			name: "transcript_differs_from_slot_undefined",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"a","unary_call":{"procedure":"RPC_PROCEDURE_EXECUTE_TX","request":{"idempotency_key":{"differs_from_slot":"k_undef"},"execute_tx":{}},"expect":{"ok_message":{"execute_tx":{}}}}}
+			]}`),
+			want: `differs_from_slot: slot "k_undef" is used before it is defined`,
+		},
+		{
+			name: "close_bidi_already_closed",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"o","open_bidi":{"stream_id":"s1","procedure":"RPC_PROCEDURE_CONSUME"}},
+				{"step_id":"c1","close_bidi":{"stream_id":"s1"}},
+				{"step_id":"c2","close_bidi":{"stream_id":"s1"}}
+			]}`),
+			want: `stream "s1" is already closed`,
+		},
+		{
+			name: "close_bidi_already_half_closed",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + realNoAuth + `,"client_transcript":[
+				{"step_id":"o","open_bidi":{"stream_id":"s1","procedure":"RPC_PROCEDURE_CONSUME"}},
+				{"step_id":"c1","close_bidi":{"stream_id":"s1","half_close_only":true}},
+				{"step_id":"c2","close_bidi":{"stream_id":"s1","half_close_only":true}}
+			]}`),
+			want: `stream "s1" is already half-closed`,
 		},
 		{
 			name: "matches_slot_missing_response_header_invalid",

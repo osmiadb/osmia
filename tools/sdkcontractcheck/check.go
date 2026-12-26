@@ -17,8 +17,13 @@
 //   - capture_catalog_version_slot appears only on client_transcript actions
 //     that receive DatabaseService response headers (unary_call,
 //     server_stream_call, open_bidi, recv_bidi). In surrogate scenarios,
-//     headers.matches_slot must reference a slot captured by an earlier
-//     interaction whose response_headers declare x-osmia-catalog-version.
+//     headers.matches_slot must reference a slot whose capture occurs at a
+//     strictly earlier client_transcript position than the matched
+//     interaction starts, and whose surrogate interaction declares
+//     x-osmia-catalog-version in response_headers. An interaction that
+//     client_transcript does not match is accepted only when match_mode is
+//     STRICT_ORDER, the interaction is optional, and the capturing
+//     interaction precedes it in script order.
 //   - Every protobuf enum value in manifest and suite messages is defined,
 //     and presence-bearing boolean oneof flags must be true when set.
 //   - Every RpcProcedure matches its exchange, request payload, response
@@ -55,14 +60,16 @@ const (
 var strictUnmarshal = protojson.UnmarshalOptions{DiscardUnknown: false}
 
 type (
-	relPath       string
-	slotName      string
-	streamID      string
-	gateName      string
-	scenarioID    string
-	suiteID       string
-	stepID        string
-	interactionID string
+	relPath        string
+	slotName       string
+	streamID       string
+	gateName       string
+	scenarioID     string
+	suiteID        string
+	stepID         string
+	interactionID  string
+	eventPos       int
+	interactionIdx int
 )
 
 type problem struct {

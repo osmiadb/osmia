@@ -8,6 +8,7 @@ import (
 
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"google.golang.org/genproto/googleapis/rpc/code"
 )
 
@@ -302,82 +303,80 @@ func (c *scenarioChecker) checkSurrogateBidiSteps(where string, proc contractv1.
 	}
 }
 
+type catalogCapture struct {
+	pos         eventPos
+	interaction opt.Val[interactionIdx]
+}
+
 func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateScript, events []*contractv1.TranscriptEvent) {
 	interactions := script.GetInteractions()
 	consumed := make([]bool, len(interactions))
-	nextStrict := 0
-	matchNext := func(proc contractv1.RpcProcedure) (int, bool) {
+	var nextStrict interactionIdx
+	matchNext := func(proc contractv1.RpcProcedure) opt.Val[interactionIdx] {
 		switch script.GetMatchMode() {
 		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER:
-			for idx := nextStrict; idx < len(interactions); idx++ {
+			for idx := nextStrict; int(idx) < len(interactions); idx++ {
 				if interactions[idx].GetProcedure() == proc {
 					consumed[idx] = true
 					nextStrict = idx + 1
-					return idx, true
+					return opt.Some(idx)
 				}
 				if !interactions[idx].GetOptional() {
-					return 0, false
+					return opt.None[interactionIdx]()
 				}
 			}
-			return 0, false
+			return opt.None[interactionIdx]()
 		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO:
-			for idx, it := range interactions {
+			for i, it := range interactions {
+				idx := interactionIdx(i)
 				if !consumed[idx] && it.GetProcedure() == proc {
 					consumed[idx] = true
-					return idx, true
+					return opt.Some(idx)
 				}
 			}
-			return 0, false
+			return opt.None[interactionIdx]()
 		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_UNSPECIFIED:
-			return 0, false
+			return opt.None[interactionIdx]()
 		}
-		return 0, false
+		return opt.None[interactionIdx]()
 	}
 
-	captureRPCSeq := map[slotName]int{}
-	captureInteraction := map[slotName]int{}
-	interactionRPCSeq := map[int]int{}
-	streamRPC := map[streamID]int{}
-	streamInteraction := map[streamID]int{}
-	rpcSeq := 0
+	captures := map[slotName]catalogCapture{}
+	interactionStartPos := map[interactionIdx]eventPos{}
+	streamInteraction := map[streamID]opt.Val[interactionIdx]{}
 
-	for _, ev := range events {
-		var curRPC int
-		var hasRPC bool
-		var curIdx int
-		var hasIdx bool
-		startsRPC := false
+	for i, ev := range events {
+		pos := eventPos(i)
+		var curIdx opt.Val[interactionIdx]
 
 		switch act := ev.GetAction().(type) {
 		case *contractv1.TranscriptEvent_UnaryCall:
-			curRPC, hasRPC, startsRPC = rpcSeq, true, true
-			rpcSeq++
-			curIdx, hasIdx = matchNext(act.UnaryCall.GetProcedure())
+			curIdx = matchNext(act.UnaryCall.GetProcedure())
+			if matched, ok := curIdx.Get(); ok {
+				interactionStartPos[matched] = pos
+			}
 		case *contractv1.TranscriptEvent_ServerStreamCall:
-			curRPC, hasRPC, startsRPC = rpcSeq, true, true
-			rpcSeq++
-			curIdx, hasIdx = matchNext(act.ServerStreamCall.GetProcedure())
+			curIdx = matchNext(act.ServerStreamCall.GetProcedure())
+			if matched, ok := curIdx.Get(); ok {
+				interactionStartPos[matched] = pos
+			}
 		case *contractv1.TranscriptEvent_OpenBidi:
-			curRPC, hasRPC, startsRPC = rpcSeq, true, true
-			rpcSeq++
-			curIdx, hasIdx = matchNext(act.OpenBidi.GetProcedure())
+			curIdx = matchNext(act.OpenBidi.GetProcedure())
+			if matched, ok := curIdx.Get(); ok {
+				interactionStartPos[matched] = pos
+			}
 			if id := streamID(act.OpenBidi.GetStreamId()); id != "" {
-				streamRPC[id] = curRPC
-				if hasIdx {
-					streamInteraction[id] = curIdx
-				} else {
-					delete(streamInteraction, id)
-				}
+				streamInteraction[id] = curIdx
 			}
 		case *contractv1.TranscriptEvent_RecvBidi:
-			id := streamID(act.RecvBidi.GetStreamId())
-			curRPC, hasRPC = streamRPC[id]
-			curIdx, hasIdx = streamInteraction[id]
+			matched, ok := streamInteraction[streamID(act.RecvBidi.GetStreamId())]
+			if !ok {
+				continue
+			}
+			curIdx = matched
 		case *contractv1.TranscriptEvent_CloseBidi:
 			if !act.CloseBidi.GetHalfCloseOnly() {
-				id := streamID(act.CloseBidi.GetStreamId())
-				delete(streamRPC, id)
-				delete(streamInteraction, id)
+				delete(streamInteraction, streamID(act.CloseBidi.GetStreamId()))
 			}
 			continue
 		case *contractv1.TranscriptEvent_SendBidi,
@@ -387,25 +386,20 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 			continue
 		}
 
-		if startsRPC && hasIdx {
-			interactionRPCSeq[curIdx] = curRPC
-		}
-		if name := slotName(ev.GetCaptureCatalogVersionSlot()); name != "" && name != builtinAdminTokenSlot && hasRPC {
-			if _, exists := captureRPCSeq[name]; !exists {
-				captureRPCSeq[name] = curRPC
-				if hasIdx {
-					captureInteraction[name] = curIdx
-				}
+		if name := slotName(ev.GetCaptureCatalogVersionSlot()); name != "" && name != builtinAdminTokenSlot {
+			if _, exists := captures[name]; !exists {
+				captures[name] = catalogCapture{pos: pos, interaction: curIdx}
 			}
 		}
 	}
 
 	for i, it := range interactions {
+		idx := interactionIdx(i)
 		ms, ok := it.GetHeaders().GetMinCatalogVersion().(*contractv1.HeaderExpectation_MatchesSlot)
 		if !ok {
 			continue
 		}
-		where := fmt.Sprintf("surrogate.interactions[%d]", i)
+		where := fmt.Sprintf("surrogate.interactions[%d]", idx)
 		if iid := interactionID(it.GetInteractionId()); iid != "" {
 			where = fmt.Sprintf("surrogate interaction %q", iid)
 		}
@@ -414,26 +408,26 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 			c.addf("%s.headers.matches_slot must not be empty", where)
 			continue
 		}
-		capRPC, captured := captureRPCSeq[name]
+		capEntry, captured := captures[name]
 		if !captured {
 			c.addf("%s.headers.matches_slot %q is not captured by any valid client_transcript capture_catalog_version_slot", where, name)
 			continue
 		}
-		capIdx, hasCapIdx := captureInteraction[name]
+		capIdx, hasCapIdx := capEntry.interaction.Get()
 		if !hasCapIdx || !interactionHasCatalogVersionHeader(interactions[capIdx]) {
 			c.addf("%s.headers.matches_slot %q references a capture whose surrogate interaction does not emit %s response header", where, name, catalogVersionHeader)
 			continue
 		}
-		if myRPC, matched := interactionRPCSeq[i]; matched {
-			if capRPC >= myRPC {
-				c.addf("%s.headers.matches_slot %q must be captured by a prior interaction", where, name)
+		if startPos, matched := interactionStartPos[idx]; matched {
+			if capEntry.pos >= startPos {
+				c.addf("%s.headers.matches_slot %q must be captured at a client_transcript step strictly before this interaction starts", where, name)
 			}
 			continue
 		}
-		if script.GetMatchMode() == contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER && capIdx < i {
+		if script.GetMatchMode() == contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER && it.GetOptional() && capIdx < idx {
 			continue
 		}
-		c.addf("%s.headers.matches_slot %q must be captured by a prior interaction", where, name)
+		c.addf("%s.headers.matches_slot %q cannot verify prior capture because interaction is not matched by client_transcript", where, name)
 	}
 }
 

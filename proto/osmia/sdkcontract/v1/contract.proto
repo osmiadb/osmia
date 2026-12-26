@@ -265,7 +265,7 @@ message BidiStreamExchange {
 message TranscriptEvent {
   string step_id = 1;
   string client_id = 2;                       // Logical client/worker handle (e.g. "worker_1", "worker_2").
-  string bearer_token_slot = 3;               // Optional token slot or literal bearer token.
+  string bearer_token_slot = 3;               // Optional "$slot:<name>" token slot or literal bearer token.
   map<string, string> request_headers = 4;    // Literal or "$slot:<name>" interpolated headers.
   string capture_catalog_version_slot = 5;
   oneof action {

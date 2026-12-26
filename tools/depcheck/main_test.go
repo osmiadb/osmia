@@ -109,6 +109,30 @@ func TestRunReturnsErrorOnListFailure(t *testing.T) {
 	}
 }
 
+func TestTestserverTargetRejectsServerModules(t *testing.T) {
+	idx := slices.IndexFunc(targets, func(target Target) bool {
+		return target.Name == "cmd/osmia-sdk-testserver"
+	})
+	if idx < 0 {
+		t.Fatal("cmd/osmia-sdk-testserver target is missing from targets")
+	}
+	target := targets[idx]
+	pkgs := []Package{
+		{ImportPath: "connectrpc.com/connect/v2", Module: &Module{Path: "connectrpc.com/connect/v2"}},
+		{ImportPath: "google.golang.org/protobuf/proto", Module: &Module{Path: "google.golang.org/protobuf"}},
+		{ImportPath: "golang.org/x/sys/unix", Module: &Module{Path: "golang.org/x/sys"}},
+		{ImportPath: "github.com/prometheus/client_golang/prometheus", Module: &Module{Path: "github.com/prometheus/client_golang"}},
+	}
+	got := check(target, pkgs)
+	want := []string{
+		"cmd/osmia-sdk-testserver: unapproved module github.com/prometheus/client_golang",
+		"cmd/osmia-sdk-testserver: unapproved module golang.org/x/sys",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
 func TestRealRepositoryPasses(t *testing.T) {
 	var out bytes.Buffer
 	code, err := run("../..", targets, list, &out)

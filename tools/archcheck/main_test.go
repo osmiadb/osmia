@@ -384,6 +384,11 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 			TestImports: []string{prefix + "testkit/testworkers"},
 		},
 		{
+			ImportPath:  module + "/cmd/osmia-sdk-testserver",
+			Imports:     []string{prefix + "environment/clock", prefix + "opt", prefix + "gen/osmia/v1", prefix + "server", prefix + "cli", prefix + "dberr", prefix + "node"},
+			TestImports: []string{prefix + "testkit/leakcheck", prefix + "server"},
+		},
+		{
 			ImportPath:   module + "/cmd/other",
 			Imports:      []string{prefix + "cli", prefix + "node"},
 			XTestImports: []string{prefix + "testkit/leakcheck", prefix + "storage/kv"},
@@ -410,6 +415,24 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 			},
 		},
 		{
+			ImportPath: module + "/test/sdkcontract",
+			Imports: []string{
+				prefix + "environment/clock",
+				prefix + "opt",
+				prefix + "testkit/leakcheck",
+				prefix + "testkit/procrunner",
+				prefix + "gen/osmia/sdkcontract/v1",
+				prefix + "gen/osmia/v1",
+				prefix + "server",
+				prefix + "testkit/testworkers",
+				module + "/test/conformance",
+			},
+			TestImports: []string{
+				prefix + "node",
+				module + "/test/querygen",
+			},
+		},
+		{
 			ImportPath: module + "/test/boundary",
 			XTestImports: []string{
 				prefix + "journal",
@@ -426,6 +449,11 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 	want := []string{
 		"cmd/osmia imports internal/testkit/testworkers; " + cmdPolicy,
 		"cmd/osmia imports internal/journal/journaltest; " + cmdPolicy,
+		"cmd/osmia-sdk-testserver imports internal/server; " + testserverPolicy,
+		"cmd/osmia-sdk-testserver imports internal/cli; " + testserverPolicy,
+		"cmd/osmia-sdk-testserver imports internal/dberr; " + testserverPolicy,
+		"cmd/osmia-sdk-testserver imports internal/node; " + testserverPolicy,
+		"cmd/osmia-sdk-testserver imports internal/server; " + testserverTestPolicy,
 		"cmd/other imports internal/node; " + cmdPolicy,
 		"cmd/other imports internal/storage/kv; " + cmdTestPolicy,
 		"test/conformance imports internal/gen/internalv1; " + conformancePolicy,
@@ -433,6 +461,11 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 		"test/conformance imports internal/storage/statemachine; " + conformancePolicy,
 		"test/conformance imports internal/node; " + conformancePolicy,
 		"test/conformance imports internal/queryprocessor/access; " + conformancePolicy,
+		"test/sdkcontract imports internal/server; " + sdkcontractPolicy,
+		"test/sdkcontract imports internal/testkit/testworkers; " + sdkcontractPolicy,
+		"test/sdkcontract imports internal/node; " + sdkcontractPolicy,
+		"test/sdkcontract imports test/conformance; " + sdkcontractModulePolicy,
+		"test/sdkcontract imports test/querygen; " + sdkcontractModulePolicy,
 		"test/boundary imports internal/storage/statemachine; " + boundaryPolicy,
 		"test/boundary imports internal/format/keyspace; " + boundaryPolicy,
 	}
@@ -916,9 +949,20 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 	suites := []suiteSpec{
 		{
 			name:     "cmd",
-			matchPkg: func(ip string) bool { return isUnder(ip, "cmd") },
+			matchPkg: func(ip string) bool { return isUnder(ip, "cmd") && !isUnder(ip, "cmd/osmia-sdk-testserver") },
 			mapImp:   imported,
 			allow:    cmdAllowlist,
+		},
+		{
+			name:     "testserver",
+			matchPkg: func(ip string) bool { return isUnder(ip, "cmd/osmia-sdk-testserver") },
+			prodOnly: true,
+			allow:    testserverAllowlist,
+		},
+		{
+			name:     "sdkcontract",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/sdkcontract") },
+			allow:    sdkcontractInternal,
 		},
 		{
 			name:     "generator",

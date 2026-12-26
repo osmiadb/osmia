@@ -9,8 +9,12 @@ import (
 const (
 	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/dberr, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
+	testserverPolicy        = "cmd/osmia-sdk-testserver may import only internal/environment/clock, internal/opt, and internal/gen/..."
+	testserverTestPolicy    = testserverPolicy + ", and in its tests the test-only helpers of internal/testkit/"
 	conformancePolicy       = "test/conformance may import only internal/testkit/jwkstest, internal/testkit/leakcheck, internal/testkit/s3fake, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen"
+	sdkcontractPolicy       = "test/sdkcontract may import only internal/environment/clock, internal/opt, internal/testkit/leakcheck, internal/testkit/procrunner, and internal/gen/..."
+	sdkcontractModulePolicy = "test/sdkcontract may import no package of the module outside internal/"
 	generatorPolicy         = "the code of test/querygen, which test/conformance runs, may import only internal/gen/defs/sqltypes"
 	generatorModulePolicy   = "the code of test/querygen, which test/conformance runs, may import no package of the module outside internal/"
 	rangegenPolicy          = "the code of test/rangegen may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, internal/testkit/testport, internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, and internal/queryprocessor/types"
@@ -238,6 +242,25 @@ func cmdTestAllowedInternal(to string) bool {
 	return cmdAllowedInternal(imported(to)) || isTestOnly(to) && strings.HasPrefix(to, "testkit/")
 }
 
+var testserverAllowlist = internalAllowlist{
+	exact:    []string{"environment/clock", "opt"},
+	subtrees: []string{"gen"},
+}
+
+// testserverAllowedInternal reports whether cmd/osmia-sdk-testserver may
+// import internal/<to>. The surrogate server stays independent of the real
+// server, CLI, error formatter, and engine packages.
+func testserverAllowedInternal(to string) bool {
+	return testserverAllowlist.allows(to)
+}
+
+// testserverTestAllowedInternal reports whether the test files of
+// cmd/osmia-sdk-testserver may import internal/<to>: what the command may
+// import plus the test-only helpers under internal/testkit/.
+func testserverTestAllowedInternal(to string) bool {
+	return testserverAllowedInternal(imported(to)) || isTestOnly(to) && strings.HasPrefix(to, "testkit/")
+}
+
 var conformanceInternal = internalAllowlist{
 	exact:    []string{"environment/clock", "testkit/jwkstest", "testkit/leakcheck", "testkit/procrunner", "testkit/s3fake", "testkit/testworkers"},
 	subtrees: []string{"gen/defs", "gen/osmia/v1"},
@@ -256,6 +279,22 @@ func conformanceAllowedInternal(to string) bool {
 func conformanceAllowedModule(_, to string) bool {
 	return under(to, []string{"test/querygen"})
 }
+
+var sdkcontractInternal = internalAllowlist{
+	exact:    []string{"environment/clock", "opt", "testkit/leakcheck", "testkit/procrunner"},
+	subtrees: []string{"gen"},
+}
+
+// sdkcontractAllowedInternal reports whether test/sdkcontract may import
+// internal/<to>. The wire-transcript player stays strictly black-box and
+// imports no engine, server, or SDK runtime helpers.
+func sdkcontractAllowedInternal(to string) bool {
+	return sdkcontractInternal.allows(to)
+}
+
+// sdkcontractAllowedModule reports whether test/sdkcontract may import the
+// package <to> of the module outside internal/: none.
+func sdkcontractAllowedModule(string, string) bool { return false }
 
 // generatorInternal are the packages of internal/ that the code of the
 // generator test/querygen may import. Black-box conformance tests run

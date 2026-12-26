@@ -347,12 +347,8 @@ func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, folded crossTen
 	for i := range list {
 		if list[i].jobID == jobID {
 			list[i].processed = folded.processed
-			if list[i].stopSeq == folded.stopSeq {
-				list[i].pausedByBatch = list[i].pausedByBatch || folded.pausedByBatch
-			} else {
-				list[i].stopSeq = folded.stopSeq
-				list[i].pausedByBatch = folded.pausedByBatch
-			}
+			list[i].stopSeq = folded.stopSeq
+			list[i].pausedByBatch = folded.pausedByBatch
 			return list
 		}
 	}
@@ -433,6 +429,7 @@ type batchRun struct {
 	killedJobs           []killedJobEntry
 	stoppedCrossJobs     []stoppedCrossJob
 	pendingStopCrossJobs []ids.JobID
+	committed            bool
 	tenant               tenantTxAccum
 }
 
@@ -618,6 +615,10 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			b.pendingStopCrossJobs = nil
 			return nil, abort(tx, &crossTenantDropStopError{jobIDs: jobIDs})
 		}
+		commitEvents, err := prepareBatchCommitEvents(tx, b)
+		if err != nil {
+			return nil, abort(tx, err)
+		}
 		p.batchHold.Wait()
 		if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok && !tx.WroteNothing() {
 			if err := p.catchUpCatalog(ctx, shardID); err != nil {
@@ -632,7 +633,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, stampKilledJobs(p.adj.Commit, b.killedJobs), batchDiskFullPolicy(b), ca, killedJobEvents(b.killedJobs)...)
+		cr, err := p.commitCatalog(ctx, tx, stampKilledJobs(p.adj.Commit, b.killedJobs), batchDiskFullPolicy(b), ca, commitEvents...)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -643,6 +644,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			return nil, err
 		}
 		if cr.committed {
+			b.committed = true
 			b.catalogVersion = cr.catalogVersion
 			if err := finishDropCascade(ctx, p, b, cr.catalogVersion); err != nil {
 				return nil, err
@@ -688,7 +690,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		// every other commit while it lasts.
 		confirmed, err := p.readLSN(ctx)
 		if err != nil {
-			return nil, err
+			return nil, wrapMetaCommitErr(b.hasDDL, err)
 		}
 		var shared *snapshots.Handle
 		if isTenant {
@@ -707,7 +709,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		}
 		alone, err := p.adj.Alone(ctx)
 		if err != nil {
-			return nil, errors.Join(err, snapshots.CloseIfOpen(shared))
+			return nil, wrapMetaCommitErr(b.hasDDL, errors.Join(err, snapshots.CloseIfOpen(shared)))
 		}
 		// The run alone begins once the shard applied its LSN, so the
 		// snapshot does not wait while the run stops every other commit.
@@ -792,6 +794,10 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			b.pendingStopCrossJobs = nil
 			return nil, abort(tx, &crossTenantDropStopError{jobIDs: jobIDs})
 		}
+		commitEvents, err := prepareBatchCommitEvents(tx, b)
+		if err != nil {
+			return nil, abort(tx, err)
+		}
 		// The commit of the run ends the run. When it answers BuildAgain,
 		// the request built again goes to the Adjudicator as a commit that
 		// does not run alone: it checks the reads again, and a conflict
@@ -812,7 +818,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, killedJobEvents(b.killedJobs)...)
+		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEvents...)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -823,6 +829,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			return nil, err
 		}
 		if cr.committed {
+			b.committed = true
 			b.catalogVersion = cr.catalogVersion
 			if err := finishDropCascade(ctx, p, b, cr.catalogVersion); err != nil {
 				return nil, err

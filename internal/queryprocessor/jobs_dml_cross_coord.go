@@ -401,6 +401,9 @@ func pauseAndFoldCrossTenantDML(c *JobCoordinator, ctx context.Context, jobID id
 			pausedByBatch: pausedFromRunning,
 			found:         true,
 		}
+		if err := ctx.Err(); err != nil {
+			return paused, err
+		}
 		if err := c.meta.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: barrierStopSeq}, barrierLSN); err != nil {
 			return paused, err
 		}
@@ -491,7 +494,7 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 		return 0, 0, 0, 0, false, false, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAdmitClient, nil, evs...)
+	cr, err := c.meta.commitCatalog(context.WithoutCancel(ctx), tx, c.meta.adj.Commit, commitrequest.DiskFullAdmitClient, nil, evs...)
 	if err != nil {
 		return 0, 0, 0, 0, false, false, err
 	}
@@ -523,6 +526,62 @@ func resumeCrossTenantDMLIfAtStopSeq(c *JobCoordinator, ctx context.Context, job
 	}
 }
 
+func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobEvent, bool, error) {
+	rec, exists, err := readMetaJobInTx(tx, jobID)
+	if err != nil || !exists {
+		return nil, false, err
+	}
+	dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec)
+	if !isDML {
+		return nil, false, nil
+	}
+	if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
+		return nil, false, nil
+	}
+	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != stopSeq {
+		return nil, false, nil
+	}
+	newSeq := rec.StopSeq
+	if newSeq < math.MaxUint64 {
+		newSeq++
+	}
+	if _, err := setCrossTenantDMLReservation(tx, dmlSpec.TargetTableID, jobID, false, newSeq); err != nil {
+		return nil, false, err
+	}
+	rec.StopSeq = newSeq
+	rec.Status = jobfmt.StatusRunning{}
+	encoded, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
+		return nil, false, err
+	}
+	return jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateRunning}, true, nil
+}
+
+// prepareBatchCommitEvents collects job state-change events for the final
+// transaction of a batch and writes the resume of any unkilled cross-tenant DML
+// job paused by this batch directly into tx so the resume commits atomically
+// with the batch. Killed jobs already carry StatusKilled in tx's buffered
+// writes, so resumeCrossTenantDMLInTx skips them automatically.
+func prepareBatchCommitEvents(tx *txn.Tx, b *batchRun) ([]jobEvent, error) {
+	evs := killedJobEvents(b.killedJobs)
+	for _, s := range b.stoppedCrossJobs {
+		if !s.pausedByBatch {
+			continue
+		}
+		ev, ok, err := resumeCrossTenantDMLInTx(tx, s.jobID, s.stopSeq)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			evs = append(evs, ev)
+		}
+	}
+	return evs, nil
+}
+
 func resumeCrossTenantDMLIfAtStopSeqOnce(c *JobCoordinator, ctx context.Context, jobID ids.JobID, stopSeq uint64, seen logentry.LSN) (catVer logentry.LSN, committed bool, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
@@ -535,38 +594,12 @@ func resumeCrossTenantDMLIfAtStopSeqOnce(c *JobCoordinator, ctx context.Context,
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	rec, exists, err := readMetaJobInTx(tx, jobID)
-	if err != nil || !exists {
-		return 0, false, err
-	}
-	dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec)
-	if !isDML {
-		return 0, false, nil
-	}
-	if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
-		return 0, false, nil
-	}
-	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != stopSeq {
-		return 0, false, nil
-	}
-	newSeq := rec.StopSeq
-	if newSeq < math.MaxUint64 {
-		newSeq++
-	}
-	if _, err := setCrossTenantDMLReservation(tx, dmlSpec.TargetTableID, jobID, false, newSeq); err != nil {
-		return 0, false, err
-	}
-	rec.StopSeq = newSeq
-	rec.Status = jobfmt.StatusRunning{}
-	encoded, err := jobfmt.EncodeJobRecord(rec)
-	if err != nil {
-		return 0, false, err
-	}
-	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
+	ev, ok, err := resumeCrossTenantDMLInTx(tx, jobID, stopSeq)
+	if err != nil || !ok {
 		return 0, false, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateRunning})
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, ev)
 	if err != nil {
 		return 0, false, err
 	}

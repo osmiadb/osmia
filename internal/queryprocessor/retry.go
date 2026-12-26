@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -112,22 +111,15 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 			continue
 		}
 		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
+		var metaErr error
+		if me, ok := errors.AsType[*metaCommitError](resolved); ok {
+			metaErr = me.err
+			resolved = me.err
+		}
 		if !retry {
-			if len(b.stoppedCrossJobs) > 0 {
-				if resolved != nil {
-					rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, b.stoppedCrossJobs, resolved)
-					return nil, errors.Join(resolved, rerr)
-				}
-				var unkilled []stoppedCrossJob
-				for _, s := range b.stoppedCrossJobs {
-					if !slices.ContainsFunc(b.killedJobs, func(k killedJobEntry) bool { return k.id == s.jobID }) {
-						unkilled = append(unkilled, s)
-					}
-				}
-				if len(unkilled) > 0 {
-					rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, unkilled, nil)
-					return results, rerr
-				}
+			if len(b.stoppedCrossJobs) > 0 && resolved != nil && !b.committed {
+				rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, b.stoppedCrossJobs, metaErr)
+				return nil, errors.Join(resolved, rerr)
 			}
 			return results, resolved
 		}
@@ -139,9 +131,9 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 }
 
 // resumePausedCrossJobsOnBatchFail resumes cross-tenant DML jobs paused by a
-// batch that failed or committed without killing them. metaErr is the failure
-// from Meta when known, or nil when the failure came from a data shard barrier
-// or progress sum while Meta may still lead.
+// batch that failed before committing. metaErr is the failure from Meta when
+// known, or nil when the failure did not originate from Meta commit or pause
+// handling so Meta may still lead.
 func resumePausedCrossJobsOnBatchFail(p *Processor, coord *JobCoordinator, ctx context.Context, stopped []stoppedCrossJob, metaErr error) error {
 	// Skip resume when Meta lost leadership or disk is full: a node without
 	// Meta leadership cannot commit, and a full disk rejects client writes.

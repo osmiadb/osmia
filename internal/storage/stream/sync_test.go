@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -129,9 +127,9 @@ func TestSyncDoesNotBlockAppendLenRootAndKeepsGrownSegmentDirty(t *testing.T) {
 			if syncErr != nil {
 				t.Fatalf("first Sync: %v", syncErr)
 			}
-			seg0 := s.streams[1].segments[0]
-			seg1 := s.streams[1].segments[1]
-			seg2 := s.streams[2].segments[0]
+			seg0 := s.meta.streams[1].segments[0]
+			seg1 := s.meta.streams[1].segments[1]
+			seg2 := s.meta.streams[2].segments[0]
 			if !seg0.dirty {
 				t.Fatal("seg0 cleared dirty even though Append grew it during Sync")
 			}
@@ -141,9 +139,9 @@ func TestSyncDoesNotBlockAppendLenRootAndKeepsGrownSegmentDirty(t *testing.T) {
 			if !seg1.dirty || !seg2.dirty {
 				t.Fatalf("new segments marked clean before next Sync: seg1.dirty=%t seg2.dirty=%t", seg1.dirty, seg2.dirty)
 			}
-			if !s.streams[1].dirDirty() || !s.streams[2].dirDirty() || !s.rootDirty() {
+			if !s.meta.streams[1].dirDirty() || !s.meta.streams[2].dirDirty() || !s.meta.rootDirty() {
 				t.Fatalf("dir dirty flags cleared early: s1=%t s2=%t root=%t",
-					s.streams[1].dirDirty(), s.streams[2].dirDirty(), s.rootDirty())
+					s.meta.streams[1].dirDirty(), s.meta.streams[2].dirDirty(), s.meta.rootDirty())
 			}
 
 			if err := s.Sync(); err != nil {
@@ -156,9 +154,9 @@ func TestSyncDoesNotBlockAppendLenRootAndKeepsGrownSegmentDirty(t *testing.T) {
 			if seg0.w != nil {
 				t.Fatal("non-last clean seg0 writer stayed open after second Sync")
 			}
-			if s.streams[1].dirDirty() || s.streams[2].dirDirty() || s.rootDirty() {
+			if s.meta.streams[1].dirDirty() || s.meta.streams[2].dirDirty() || s.meta.rootDirty() {
 				t.Fatalf("dir dirty flags stayed set after second Sync: s1=%t s2=%t root=%t",
-					s.streams[1].dirDirty(), s.streams[2].dirDirty(), s.rootDirty())
+					s.meta.streams[1].dirDirty(), s.meta.streams[2].dirDirty(), s.meta.rootDirty())
 			}
 			if err := s.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
@@ -274,7 +272,7 @@ func TestRemoveDoesNotBlockAppendLenRootAndCloseWaits(t *testing.T) {
 				if err := s.Sync(); err != nil {
 					t.Fatalf("Sync: %v", err)
 				}
-				retiredPath := s.streams[1].segments[0].file.path
+				retiredPath := s.meta.streams[1].segments[0].file.path
 
 				blockRemove.Store(true)
 				metaDone := make(chan struct{})
@@ -529,7 +527,7 @@ func TestSyncDoesNotWaitForCompactionCopy(t *testing.T) {
 			_ = w.Wait()
 			t.Fatalf("Sync during compaction copy: %v", syncErr)
 		}
-		if s.streams[2].segments[0].dirty {
+		if s.meta.streams[2].segments[0].dirty {
 			relOnce()
 			_ = w.Wait()
 			t.Fatal("stream 2 remained dirty after Sync completed")
@@ -541,133 +539,8 @@ func TestSyncDoesNotWaitForCompactionCopy(t *testing.T) {
 		if reclaimErr != nil {
 			t.Fatalf("Reclaim: %v", reclaimErr)
 		}
-		if s.streams[1].segments[0].file.gen != 1 {
+		if s.meta.streams[1].segments[0].file.gen != 1 {
 			t.Fatalf("compaction did not advance gen to 1")
-		}
-		if err := s.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	})
-}
-
-func TestMissingDirAfterConcurrentMoveIsSkipped(t *testing.T) {
-	t.Run("remove_retired_segment", func(t *testing.T) {
-		var s *Store
-		moved := false
-		fsys := &vfstest.HookFS{
-			Base: vfs.NewMem(),
-			OnRemove: func(base vfs.FS, name string) error {
-				if !moved && strings.HasSuffix(name, segmentName(0, 0)) {
-					moved = true
-					s.mu.Lock()
-					s.streams[1].dir += ".00000000000000000005"
-					s.mu.Unlock()
-					return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrNotExist}
-				}
-				return base.Remove(name)
-			},
-		}
-		s = mustOpenMem(t, fsys, Options{SegmentSize: 32 + 2*18})
-		if err := s.Append(1, 0, [][]byte{[]byte("a0"), []byte("a1"), []byte("a2")}); err != nil {
-			t.Fatalf("Append: %v", err)
-		}
-		if err := s.Delete(1, 4, false, false, []logentry.StreamPosRange{{Start: 0, End: 2}}); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if err := s.Sync(); err != nil {
-			t.Fatalf("Sync: %v", err)
-		}
-		if err := s.Reclaim(4, 1<<62); err != nil {
-			t.Fatalf("Reclaim with moved dir = %v, want nil", err)
-		}
-		if !moved {
-			t.Fatal("OnRemove hook did not fire")
-		}
-		if len(s.streams[1].segments) != 2 {
-			t.Fatalf("segments = %d, want 2 (skipped segment kept)", len(s.streams[1].segments))
-		}
-		if s.nextReclaim > 4 {
-			t.Fatalf("nextReclaim = %d, want <= 4", s.nextReclaim)
-		}
-		if err := s.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	})
-
-	t.Run("remove_unmoved_missing_file_still_breaks", func(t *testing.T) {
-		fsys := &vfstest.HookFS{
-			Base: vfs.NewMem(),
-			OnRemove: func(_ vfs.FS, name string) error {
-				return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrNotExist}
-			},
-		}
-		s := mustOpenMem(t, fsys, Options{SegmentSize: 32 + 2*18})
-		if err := s.Append(1, 0, [][]byte{[]byte("a0"), []byte("a1"), []byte("a2")}); err != nil {
-			t.Fatalf("Append: %v", err)
-		}
-		if err := s.Delete(1, 4, false, false, []logentry.StreamPosRange{{Start: 0, End: 2}}); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if err := s.Sync(); err != nil {
-			t.Fatalf("Sync: %v", err)
-		}
-		if err := s.Reclaim(4, 1<<62); !errors.Is(err, diskerr.ErrWriteFailed) {
-			t.Fatalf("Reclaim with unmoved missing file = %v, want ErrWriteFailed", err)
-		}
-	})
-
-	t.Run("open_compaction_and_install", func(t *testing.T) {
-		var s *Store
-		mode := "create"
-		fsys := &vfstest.HookFS{
-			Base: vfs.NewMem(),
-			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
-				if mode == "create" && strings.HasSuffix(name, tmpSuffix) {
-					s.mu.Lock()
-					s.streams[1].dir += ".moved"
-					s.mu.Unlock()
-					return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
-				}
-				return base.Create(name)
-			},
-			OnRename: func(base vfs.FS, oldname, newname string) error {
-				if mode == "rename" && strings.HasSuffix(oldname, tmpSuffix) {
-					s.mu.Lock()
-					s.streams[1].dir += ".moved"
-					s.mu.Unlock()
-					return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: fs.ErrNotExist}
-				}
-				return base.Rename(oldname, newname)
-			},
-		}
-		s = mustOpenMem(t, fsys, Options{SegmentSize: 32 + 10*18})
-		var evs [][]byte
-		for i := range 12 {
-			evs = append(evs, fmt.Appendf(nil, "%02d", i))
-		}
-		if err := s.Append(1, 0, evs); err != nil {
-			t.Fatalf("Append: %v", err)
-		}
-		if err := s.Delete(1, 4, false, false, []logentry.StreamPosRange{{Start: 0, End: 7}}); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if err := s.Sync(); err != nil {
-			t.Fatalf("Sync: %v", err)
-		}
-		if err := s.Reclaim(4, 1<<62); err != nil {
-			t.Fatalf("Reclaim create moved = %v, want nil", err)
-		}
-		mode = "rename"
-		st := s.streams[1]
-		seg := st.segments[0]
-		origDir := filepath.Join("streams", formatNumber(1))
-		st.dir = origDir
-		s.mayReclaim(4)
-		if err := s.Reclaim(4, 1<<62); err != nil {
-			t.Fatalf("Reclaim rename moved = %v, want nil", err)
-		}
-		if seg.file.gen != 0 {
-			t.Fatalf("seg.file.gen = %d, want 0 after skipped install", seg.file.gen)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatalf("Close: %v", err)

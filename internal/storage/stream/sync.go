@@ -3,16 +3,326 @@ package stream
 import (
 	"errors"
 	"fmt"
-	"io/fs"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
+	"github.com/osmiadb/osmia/internal/storage/internal/iogate"
 )
 
+// storeLocks owns Store's metadata mutex and logical lock flags. Waiters
+// block on waitCond so they are durably blocked inside testing/synctest
+// bubbles without per-Store channel allocations.
+//
+// Lock order: reclaiming -> RewriteGate -> syncing -> mu.
+// Every mu critical section runs via withMu (or lockFlag/unlockFlag), so a
+// panic under mu always releases mu before any deferred unlockReclaiming or
+// unlockSyncing runs.
+type storeLocks struct {
+	mu         sync.Mutex
+	waitCond   sync.Cond
+	reclaiming bool
+	syncing    bool
+}
+
+func (l *storeLocks) init() {
+	l.waitCond.L = &l.mu
+}
+
+func (l *storeLocks) withMu(fn func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fn()
+}
+
+func (l *storeLocks) lockFlag(flag *bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for *flag {
+		l.waitCond.Wait()
+	}
+	*flag = true
+}
+
+func (l *storeLocks) unlockFlag(flag *bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*flag = false
+	l.waitCond.Broadcast()
+}
+
+func (l *storeLocks) lockReclaiming()   { l.lockFlag(&l.reclaiming) }
+func (l *storeLocks) unlockReclaiming() { l.unlockFlag(&l.reclaiming) }
+func (l *storeLocks) lockSyncing()      { l.lockFlag(&l.syncing) }
+func (l *storeLocks) unlockSyncing()    { l.unlockFlag(&l.syncing) }
+
+// ioPermit proves that the caller registered an in-flight disk mutation with
+// storeDisk.beginIO and has not called endIO yet.
+type ioPermit struct{}
+
+// storeDisk owns the Store's filesystem handle, root directory, I/O gate, open
+// read-file pool group, and asynchronous pool-close error. It holds no
+// reference to storeLocks, enforcing at compile time that disk I/O helpers
+// never acquire or hold mu.
+type storeDisk struct {
+	fs   vfs.FS
+	dir  string
+	gate *iogate.Gate
+	// files opens the segment files for reading, by their paths. The Store
+	// evicts a file from it before it removes the file or moves its
+	// directory.
+	files *filepool.Group[vfs.File]
+	// closeFailed holds the first error of a close of a segment file that
+	// the Pool of files closed for another store. The next method breaks
+	// the Store with it outside mu.
+	closeFailed atomic.Pointer[error]
+}
+
+func (d *storeDisk) streamDir(id logentry.StreamID) string {
+	return filepath.Join(d.dir, formatNumber(uint64(id)))
+}
+
+func (d *storeDisk) beginIO() (ioPermit, error) {
+	if err := d.gate.Begin(); err != nil {
+		return ioPermit{}, err
+	}
+	return ioPermit{}, nil
+}
+
+func (d *storeDisk) endIO(ioPermit) {
+	d.gate.End()
+}
+
+func (d *storeDisk) openRead(path string) (filepool.Handle[vfs.File], error) {
+	return d.files.Open(path)
+}
+
+func (d *storeDisk) closeFiles() error {
+	return d.files.Close()
+}
+
+func (d *storeDisk) syncDir(dir string) error {
+	return syncDir(d.fs, dir)
+}
+
+// fail breaks the Store's gate with err unless it broke before, and returns
+// the winning error. The mark of diskerr goes outside err so that it covers
+// surrounding context such as file paths. iogate.Gate has its own mutex, so
+// callers invoke fail strictly outside mu.
+func (d *storeDisk) fail(err error) error {
+	return d.gate.Fail(diskerr.Outside(err))
+}
+
+// failClose breaks the gate with cerr when non-nil and returns err combined
+// with the winning error that broke the Store. Callers invoke failClose
+// strictly outside mu.
+func (d *storeDisk) failClose(err, cerr error) error {
+	if cerr == nil {
+		return err
+	}
+	first := d.fail(cerr)
+	switch {
+	case err == nil:
+		return first
+	case errors.Is(err, first):
+		return err
+	}
+	return errors.Join(err, first)
+}
+
+// evictPaths evicts each file path in paths from the Store's file pool group.
+func (d *storeDisk) evictPaths(paths []string) error {
+	for _, path := range paths {
+		if err := d.files.Evict(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// closeWriter closes one detached writer and wraps any error with its path and
+// stream ID.
+func (d *storeDisk) closeWriter(tw detachedWriter) error {
+	if err := tw.w.Close(); err != nil {
+		return fmt.Errorf("close segment %s of stream %d: %w", tw.path, tw.streamID, diskerr.WriteFailed(err))
+	}
+	return nil
+}
+
+// closeDetached closes every writer in writers and returns the joined errors.
+func (d *storeDisk) closeDetached(writers []detachedWriter) error {
+	var errs []error
+	for _, tw := range writers {
+		if err := d.closeWriter(tw); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// runSyncPlan executes the VFS sync calls captured in p: files first, then
+// stream directories, then the store directory, so each name becomes durable
+// only after what it names. The caller holds syncing and must not hold mu.
+func (d *storeDisk) runSyncPlan(p syncPlan) error {
+	for _, df := range p.files {
+		if err := d.gate.Run(df.w.Sync); err != nil {
+			return err
+		}
+	}
+	for _, dd := range p.dirs {
+		if err := d.gate.Run(func() error { return syncDir(d.fs, dd.dir) }); err != nil {
+			return err
+		}
+	}
+	if _, ok := p.rootGen.Get(); ok {
+		if err := d.gate.Run(func() error { return syncDir(d.fs, d.dir) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// closeRemaining closes all still-unclosed writers owned by p so a failure
+// partway through execRemove releases them and joins any close errors with the
+// cause.
+func (d *storeDisk) closeRemaining(p *removePlan, tailIdx, streamIdx, segIdx int) error {
+	var errs []error
+	if tailIdx < len(p.closeTails) {
+		errs = append(errs, d.closeDetached(p.closeTails[tailIdx:]))
+	}
+	for i := streamIdx; i < len(p.dropStreams); i++ {
+		errs = append(errs, d.closeDetached(p.dropStreams[i].writers))
+	}
+	for i := segIdx; i < len(p.dropSegs); i++ {
+		if tw, ok := p.dropSegs[i].writer.Get(); ok {
+			errs = append(errs, d.closeWriter(tw))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// execRemove runs the file closes, evictions, and removals in p without
+// holding mu. The caller holds syncing and must not hold mu.
+func (d *storeDisk) execRemove(p *removePlan) error {
+	for i, tw := range p.closeTails {
+		if err := d.closeWriter(tw); err != nil {
+			return errors.Join(err, d.closeRemaining(p, i+1, 0, 0))
+		}
+	}
+	for i := range p.dropStreams {
+		op := &p.dropStreams[i]
+		for j, tw := range op.writers {
+			if err := d.closeWriter(tw); err != nil {
+				primary := fmt.Errorf("remove the dropped stream %d: %w", op.st.id, err)
+				return errors.Join(primary, d.closeDetached(op.writers[j+1:]), d.closeRemaining(p, len(p.closeTails), i+1, 0))
+			}
+		}
+		if !op.dirExists {
+			continue
+		}
+		if err := d.evictPaths(op.paths); err != nil {
+			primary := fmt.Errorf("remove the dropped stream %d: %w", op.st.id, diskerr.WriteFailed(err))
+			return errors.Join(primary, d.closeRemaining(p, len(p.closeTails), i+1, 0))
+		}
+		if err := d.gate.Run(func() error { return vfs.RemoveAll(d.fs, op.dir) }); err != nil {
+			primary := fmt.Errorf("remove the dropped stream %d: %w", op.st.id, diskerr.WriteFailed(err))
+			return errors.Join(primary, d.closeRemaining(p, len(p.closeTails), i+1, 0))
+		}
+	}
+	for i := range p.dropSegs {
+		op := &p.dropSegs[i]
+		if tw, ok := op.writer.Get(); ok {
+			if err := d.closeWriter(tw); err != nil {
+				primary := fmt.Errorf("remove the retired segment %s of stream %d: %w", op.filePath, op.st.id, err)
+				return errors.Join(primary, d.closeRemaining(p, len(p.closeTails), len(p.dropStreams), i+1))
+			}
+		}
+		for _, path := range op.paths {
+			if err := d.files.Evict(path); err != nil {
+				primary := fmt.Errorf("remove the retired segment %s of stream %d: %w", op.filePath, op.st.id, diskerr.WriteFailed(err))
+				return errors.Join(primary, d.closeRemaining(p, len(p.closeTails), len(p.dropStreams), i+1))
+			}
+			if err := d.gate.Run(func() error { return d.fs.Remove(path) }); err != nil {
+				primary := fmt.Errorf("remove the retired segment %s of stream %d: %w", op.filePath, op.st.id, diskerr.WriteFailed(err))
+				return errors.Join(primary, d.closeRemaining(p, len(p.closeTails), len(p.dropStreams), i+1))
+			}
+		}
+	}
+	for i := range p.dropPrevs {
+		op := &p.dropPrevs[i]
+		if err := d.files.Evict(op.path); err != nil {
+			return fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", op.path, op.st.id, diskerr.WriteFailed(err))
+		}
+		if err := d.gate.Run(func() error { return d.fs.Remove(op.path) }); err != nil {
+			return fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", op.path, op.st.id, diskerr.WriteFailed(err))
+		}
+	}
+	return nil
+}
+
+// droppedEntry is one entry in storeMeta.dropped: either a dropped stream
+// still readable by snapshots before its dropLSN, or a dropped stream whose
+// directory Reclaim is currently removing (invisible to locate, still blocking
+// ID reuse in Append).
+type droppedEntry interface {
+	isDroppedEntry()
+	droppedDir() string
+	hasDir() bool
+}
+
+type retainedDrop struct {
+	st *stream
+}
+
+func (retainedDrop) isDroppedEntry()      {}
+func (d retainedDrop) droppedDir() string { return d.st.dir }
+func (d retainedDrop) hasDir() bool       { return d.st.dirExists }
+
+type removingDrop struct {
+	dir       string
+	dirExists bool
+}
+
+func (removingDrop) isDroppedEntry()      {}
+func (d removingDrop) droppedDir() string { return d.dir }
+func (d removingDrop) hasDir() bool       { return d.dirExists }
+
+// storeMeta owns all in-memory stream metadata protected by storeLocks.mu
+// (plus atomic maxSegmentBytes). It holds no reference to storeLocks or
+// storeDisk.
+type storeMeta struct {
+	// streams holds the streams that have a position and that Delete did
+	// not drop.
+	streams map[logentry.StreamID]*stream
+	// dropped holds the streams that Delete dropped and that Reclaim did
+	// not finish removing yet, in the order of their drops.
+	dropped []droppedEntry
+	// rootGen advances whenever a stream directory is created or removed;
+	// rootSynced is the highest generation made durable by a store-directory
+	// Sync.
+	rootGen    uint64
+	rootSynced uint64
+	// nextReclaim is the lowest LSN at which Reclaim can remove or compact
+	// something, or noReclaim when there is nothing. So Reclaim returns at
+	// once while it is not ready.
+	nextReclaim logentry.LSN
+	// holds tracks active Hold LSNs and per-file pin counts under mu.
+	holds           holdTable
+	maxSegmentBytes atomic.Int64
+	// closing refuses new operations once Close starts its final sync pass,
+	// without causing that internal sync pass to fail.
+	closing  bool
+	closed   bool
+	reported bool
+}
+
 // syncPlan captures the dirty files, dirty stream directories, and root
-// directory generation snapshotted under Store.mu for one Sync pass.
+// directory generation snapshotted under mu for one Sync pass.
 type syncPlan struct {
 	files   []dirtyFile
 	dirs    []dirtyDir
@@ -23,47 +333,8 @@ func (p syncPlan) empty() bool {
 	return len(p.files) == 0 && len(p.dirs) == 0 && !p.rootGen.IsSome()
 }
 
-// lockReclaiming acquires the logical reclaiming lock. Waiters block on
-// s.waitCond so they are durably blocked inside testing/synctest bubbles.
-// The caller must not hold s.mu.
-func (s *Store) lockReclaiming() {
-	s.mu.Lock()
-	for s.reclaiming {
-		s.waitCond.Wait()
-	}
-	s.reclaiming = true
-	s.mu.Unlock()
-}
-
-func (s *Store) unlockReclaiming() {
-	s.mu.Lock()
-	s.reclaiming = false
-	s.waitCond.Broadcast()
-	s.mu.Unlock()
-}
-
-// lockSyncing acquires the logical syncing lock. Waiters block on s.waitCond
-// so they are durably blocked inside testing/synctest bubbles. The caller must
-// not hold s.mu.
-func (s *Store) lockSyncing() {
-	s.mu.Lock()
-	for s.syncing {
-		s.waitCond.Wait()
-	}
-	s.syncing = true
-	s.mu.Unlock()
-}
-
-func (s *Store) unlockSyncing() {
-	s.mu.Lock()
-	s.syncing = false
-	s.waitCond.Broadcast()
-	s.mu.Unlock()
-}
-
 type dirtyFile struct {
 	seg  *segment
-	file *segFile
 	w    vfs.File
 	size int64
 }
@@ -74,200 +345,16 @@ type dirtyDir struct {
 	gen uint64
 }
 
-// detachedWriter holds a writable segment handle detached under Store.mu so
-// Close runs outside Store.mu.
+// detachedWriter holds a writable segment handle detached under mu so Close
+// runs outside mu.
 type detachedWriter struct {
 	streamID logentry.StreamID
 	path     string
 	w        vfs.File
 }
 
-// hasDroppedDirLocked reports whether s.dropped holds a stream whose directory
-// currently exists at dir. The caller holds s.mu.
-func hasDroppedDirLocked(s *Store, dir string) bool {
-	for _, d := range s.dropped {
-		if d.dir == dir && d.dirExists {
-			return true
-		}
-	}
-	return false
-}
-
-// streamDirMoved reports whether err is fs.ErrNotExist and st's directory no
-// longer equals dir. The caller must not hold s.mu.
-func streamDirMoved(s *Store, st *stream, dir string, err error) bool {
-	if !errors.Is(err, fs.ErrNotExist) {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return st.dir != dir
-}
-
-// newSyncPlanLocked snapshots all dirty segment handles with their current
-// sizes and all dirty directory generations. The caller holds s.syncing and
-// s.mu.
-func newSyncPlanLocked(s *Store, all []*stream) syncPlan {
-	var plan syncPlan
-	for _, st := range all {
-		for _, seg := range st.segments {
-			if seg.dirty {
-				plan.files = append(plan.files, dirtyFile{
-					seg:  seg,
-					file: seg.file,
-					w:    seg.w,
-					size: seg.file.size,
-				})
-			}
-		}
-		if st.dirDirty() {
-			plan.dirs = append(plan.dirs, dirtyDir{
-				st:  st,
-				dir: st.dir,
-				gen: st.dirGen,
-			})
-		}
-	}
-	if s.rootDirty() {
-		plan.rootGen = opt.Some(s.rootGen)
-	}
-	return plan
-}
-
-// run executes the VFS sync calls captured in p: files first, then stream
-// directories, then the store directory, so each name becomes durable only
-// after what it names. The caller holds s.syncing and must not hold s.mu.
-func (p syncPlan) run(s *Store) error {
-	for _, df := range p.files {
-		if err := s.gate.Run(df.w.Sync); err != nil {
-			return err
-		}
-	}
-	for _, dd := range p.dirs {
-		if err := s.gate.Run(func() error { return syncDir(s.fs, dd.dir) }); err != nil {
-			return err
-		}
-	}
-	if _, ok := p.rootGen.Get(); ok {
-		if err := s.gate.Run(func() error { return syncDir(s.fs, s.dir) }); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// detachCleanWritersLocked detaches clean writable handles of non-last or
-// sealed segments so they close outside s.mu. The caller holds s.syncing and
-// s.mu.
-func detachCleanWritersLocked(all []*stream) []detachedWriter {
-	var toClose []detachedWriter
-	for _, st := range all {
-		for i, seg := range st.segments {
-			if (i < len(st.segments)-1 || seg.sealed) && !seg.dirty && seg.w != nil {
-				toClose = append(toClose, detachedWriter{
-					streamID: st.id,
-					path:     seg.file.path,
-					w:        seg.w,
-				})
-				seg.w = nil
-			}
-		}
-	}
-	return toClose
-}
-
-// finishLocked marks snapshotted segments clean only when their file, handle,
-// and written length did not change while s.mu was unlocked, advances
-// directory synced generations to the snapshotted values, and detaches clean
-// writable handles of non-last or sealed segments to close outside s.mu. The
-// caller holds s.syncing and s.mu.
-func (p syncPlan) finishLocked(s *Store) []detachedWriter {
-	for _, df := range p.files {
-		if df.seg.file == df.file && df.seg.w == df.w && df.seg.file.size == df.size {
-			df.seg.dirty = false
-		}
-	}
-	for _, dd := range p.dirs {
-		if dd.gen > dd.st.dirSynced {
-			dd.st.dirSynced = dd.gen
-		}
-	}
-	if gen, ok := p.rootGen.Get(); ok && gen > s.rootSynced {
-		s.rootSynced = gen
-	}
-	return detachCleanWritersLocked(s.all())
-}
-
-// syncStore syncs dirty segment files, dirty stream directories, and the store
-// directory without holding s.mu during VFS calls. The caller holds s.syncing
-// and must not hold s.mu.
-func syncStore(s *Store) error {
-	s.mu.Lock()
-	if err := s.check(); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	all := s.all()
-	plan := newSyncPlanLocked(s, all)
-	var toClose []detachedWriter
-	if plan.empty() {
-		toClose = detachCleanWritersLocked(all)
-		s.mu.Unlock()
-	} else {
-		s.mu.Unlock()
-
-		if err := plan.run(s); err != nil {
-			return s.failLockedErr(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
-		}
-
-		s.mu.Lock()
-		if err := s.check(); err != nil {
-			s.mu.Unlock()
-			return err
-		}
-		toClose = plan.finishLocked(s)
-		s.mu.Unlock()
-	}
-
-	var closeErr error
-	for _, tw := range toClose {
-		closeErr = errors.Join(closeErr, tw.w.Close())
-	}
-	if closeErr != nil {
-		return s.failLockedErr(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(closeErr)))
-	}
-	return nil
-}
-
-// closeTailWriters closes writable handles detached by sealDueTailsLocked,
-// joining all close errors and breaking the Store if any failed. The caller
-// holds s.syncing and must not hold s.mu.
-func closeTailWriters(s *Store, writers []detachedWriter) error {
-	var errs []error
-	for _, tw := range writers {
-		if err := tw.w.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close sealed tail segment %s of stream %d: %w", tw.path, tw.streamID, diskerr.WriteFailed(err)))
-		}
-	}
-	if len(errs) > 0 {
-		return s.failLockedErr(errors.Join(errs...))
-	}
-	return nil
-}
-
-// closeDetached closes every writer in writers and returns the joined errors.
-func closeDetached(writers []detachedWriter) error {
-	var errs []error
-	for _, tw := range writers {
-		if err := tw.w.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close segment %s: %w", tw.path, diskerr.WriteFailed(err)))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// removePlan holds the removals selected under s.mu to execute under s.syncing
-// while s.mu is unlocked.
+// removePlan holds the removals selected under mu to execute under syncing
+// while mu is unlocked.
 type removePlan struct {
 	closeTails  []detachedWriter
 	dropStreams []dropStreamOp
@@ -285,7 +372,6 @@ type dropStreamOp struct {
 	dirExists bool
 	paths     []string
 	writers   []detachedWriter
-	skipped   bool
 }
 
 type removeSegOp struct {
@@ -295,111 +381,203 @@ type removeSegOp struct {
 	filePath string
 	paths    []string
 	writer   opt.Val[detachedWriter]
-	skipped  bool
 }
 
 type removePrevOp struct {
-	st      *stream
-	seg     *segment
-	dir     string
-	path    string
-	skipped bool
+	st   *stream
+	seg  *segment
+	dir  string
+	path string
 }
 
-// closeRemaining closes all still-unclosed writers owned by p so a failure
-// partway through exec releases them and joins any close errors with the cause.
-func (p *removePlan) closeRemaining(tailIdx, streamIdx, segIdx int) error {
-	var errs []error
-	if tailIdx < len(p.closeTails) {
-		errs = append(errs, closeDetached(p.closeTails[tailIdx:]))
+// mayReclaim notes that Reclaim can remove or compact something at lsn.
+func (m *storeMeta) mayReclaim(lsn logentry.LSN) { m.nextReclaim = min(m.nextReclaim, lsn) }
+
+func (m *storeMeta) rootDirty() bool { return m.rootGen != m.rootSynced }
+
+// checkState returns ErrClosed (when closed, or when closing and allowClosing
+// is false) or gateErr, or returns a non-nil toFail error from closeFailed so
+// the caller can call storeDisk.fail after releasing mu.
+func (m *storeMeta) checkState(gateErr error, closeFailed *error, allowClosing bool) (err, toFail error) {
+	if m.closed || (!allowClosing && m.closing) {
+		return ErrClosed, nil
 	}
-	for i := streamIdx; i < len(p.dropStreams); i++ {
-		errs = append(errs, closeDetached(p.dropStreams[i].writers))
+	if gateErr != nil {
+		return gateErr, nil
 	}
-	for i := segIdx; i < len(p.dropSegs); i++ {
-		if tw, ok := p.dropSegs[i].writer.Get(); ok {
-			if err := tw.w.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("close segment %s: %w", tw.path, diskerr.WriteFailed(err)))
-			}
-		}
+	if closeFailed != nil {
+		return nil, *closeFailed
 	}
-	return errors.Join(errs...)
+	return nil, nil
 }
 
-// exec runs the file closes, evictions, and removals in p without holding
-// s.mu. The caller holds s.syncing and must not hold s.mu.
-func (p *removePlan) exec(s *Store) error {
-	for i, tw := range p.closeTails {
-		if err := tw.w.Close(); err != nil {
-			primary := fmt.Errorf("close sealed tail segment %s of stream %d: %w", tw.path, tw.streamID, diskerr.WriteFailed(err))
-			return s.failLockedErr(errors.Join(primary, p.closeRemaining(i+1, 0, 0)))
+// hasDroppedDir reports whether m.dropped holds an entry (retained or being
+// removed) whose directory exists at dir.
+func (m *storeMeta) hasDroppedDir(dir string) bool {
+	for _, d := range m.dropped {
+		if d.hasDir() && d.droppedDir() == dir {
+			return true
 		}
 	}
-	for i := range p.dropStreams {
-		op := &p.dropStreams[i]
-		for j, tw := range op.writers {
-			if err := tw.w.Close(); err != nil {
-				primary := fmt.Errorf("remove the dropped stream %d: %w", op.st.id, diskerr.WriteFailed(err))
-				return s.failLockedErr(errors.Join(primary, closeDetached(op.writers[j+1:]), p.closeRemaining(len(p.closeTails), i+1, 0)))
+	return false
+}
+
+// droppedForRead returns the first retained dropped stream with id dropped
+// after lsn, skipping entries that Reclaim is currently removing.
+func (m *storeMeta) droppedForRead(id logentry.StreamID, lsn logentry.LSN) (*stream, bool) {
+	for _, entry := range m.dropped {
+		switch d := entry.(type) {
+		case retainedDrop:
+			if d.st.id == id && d.st.dropLSN > lsn {
+				return d.st, true
 			}
-		}
-		if !op.dirExists {
-			continue
-		}
-		if err := evictPaths(s, op.paths); err != nil {
-			primary := fmt.Errorf("remove the dropped stream %d: %w", op.st.id, diskerr.WriteFailed(err))
-			return s.failLockedErr(errors.Join(primary, p.closeRemaining(len(p.closeTails), i+1, 0)))
-		}
-		if err := s.gate.Run(func() error { return vfs.RemoveAll(s.fs, op.dir) }); err != nil {
-			if streamDirMoved(s, op.st, op.dir, err) {
-				op.skipped = true
-				continue
-			}
-			primary := fmt.Errorf("remove the dropped stream %d: %w", op.st.id, diskerr.WriteFailed(err))
-			return s.failLockedErr(errors.Join(primary, p.closeRemaining(len(p.closeTails), i+1, 0)))
+		case removingDrop:
 		}
 	}
-	for i := range p.dropSegs {
-		op := &p.dropSegs[i]
-		if tw, ok := op.writer.Get(); ok {
-			if err := tw.w.Close(); err != nil {
-				primary := fmt.Errorf("remove the retired segment %s of stream %d: %w", op.filePath, op.st.id, diskerr.WriteFailed(err))
-				return s.failLockedErr(errors.Join(primary, p.closeRemaining(len(p.closeTails), len(p.dropStreams), i+1)))
+	return nil, false
+}
+
+// newSyncPlan snapshots all dirty segment handles with their current sizes and
+// all dirty directory generations. The caller holds syncing and mu.
+func (m *storeMeta) newSyncPlan() syncPlan {
+	var plan syncPlan
+	for _, st := range m.all() {
+		for _, seg := range st.segments {
+			if seg.dirty {
+				plan.files = append(plan.files, dirtyFile{
+					seg:  seg,
+					w:    seg.w,
+					size: seg.file.size,
+				})
 			}
 		}
-		for _, path := range op.paths {
-			if err := s.files.Evict(path); err != nil {
-				primary := fmt.Errorf("remove the retired segment %s of stream %d: %w", op.filePath, op.st.id, diskerr.WriteFailed(err))
-				return s.failLockedErr(errors.Join(primary, p.closeRemaining(len(p.closeTails), len(p.dropStreams), i+1)))
-			}
-			if err := s.gate.Run(func() error { return s.fs.Remove(path) }); err != nil {
-				if streamDirMoved(s, op.st, op.dir, err) {
-					op.skipped = true
-					break
-				}
-				primary := fmt.Errorf("remove the retired segment %s of stream %d: %w", op.filePath, op.st.id, diskerr.WriteFailed(err))
-				return s.failLockedErr(errors.Join(primary, p.closeRemaining(len(p.closeTails), len(p.dropStreams), i+1)))
+		if st.dirDirty() {
+			plan.dirs = append(plan.dirs, dirtyDir{
+				st:  st,
+				dir: st.dir,
+				gen: st.dirGen,
+			})
+		}
+	}
+	if m.rootDirty() {
+		plan.rootGen = opt.Some(m.rootGen)
+	}
+	return plan
+}
+
+// detachCleanWriters detaches clean writable handles of non-last or sealed
+// segments so they close outside mu. The caller holds syncing and mu.
+func (m *storeMeta) detachCleanWriters() []detachedWriter {
+	var toClose []detachedWriter
+	for _, st := range m.all() {
+		for i, seg := range st.segments {
+			if (i < len(st.segments)-1 || seg.sealed) && !seg.dirty && seg.w != nil {
+				toClose = append(toClose, detachedWriter{
+					streamID: st.id,
+					path:     seg.file.path,
+					w:        seg.w,
+				})
+				seg.w = nil
 			}
 		}
 	}
-	for i := range p.dropPrevs {
-		op := &p.dropPrevs[i]
-		if err := s.files.Evict(op.path); err != nil {
-			return s.failLockedErr(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", op.path, op.st.id, diskerr.WriteFailed(err)))
-		}
-		if err := s.gate.Run(func() error { return s.fs.Remove(op.path) }); err != nil {
-			if streamDirMoved(s, op.st, op.dir, err) {
-				op.skipped = true
-				continue
+	return toClose
+}
+
+// detachAllWriters detaches every open segment writer across all streams so
+// Close can close them outside mu. The caller holds syncing and mu.
+func (m *storeMeta) detachAllWriters() []detachedWriter {
+	var toClose []detachedWriter
+	for _, st := range m.all() {
+		for _, seg := range st.segments {
+			if seg.w != nil {
+				toClose = append(toClose, detachedWriter{
+					streamID: st.id,
+					path:     seg.file.path,
+					w:        seg.w,
+				})
+				seg.w = nil
 			}
-			return s.failLockedErr(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", op.path, op.st.id, diskerr.WriteFailed(err)))
 		}
+	}
+	return toClose
+}
+
+// finishSyncPlan marks snapshotted segments clean only when their written
+// length did not change while mu was unlocked (holding syncing guarantees
+// seg.file and seg.w cannot change), advances directory synced generations to
+// the snapshotted values, and detaches clean writable handles of non-last or
+// sealed segments. The caller holds syncing and mu.
+func (m *storeMeta) finishSyncPlan(p syncPlan) []detachedWriter {
+	for _, df := range p.files {
+		if df.seg.file.size == df.size {
+			df.seg.dirty = false
+		}
+	}
+	for _, dd := range p.dirs {
+		if dd.gen > dd.st.dirSynced {
+			dd.st.dirSynced = dd.gen
+		}
+	}
+	if gen, ok := p.rootGen.Get(); ok && gen > m.rootSynced {
+		m.rootSynced = gen
+	}
+	return m.detachCleanWriters()
+}
+
+// syncStore syncs dirty segment files, dirty stream directories, and the store
+// directory without holding mu during VFS calls or gate.Fail. When
+// allowClosing is true, Close's internal final sync pass runs despite
+// meta.closing being set. The caller holds syncing and must not hold mu.
+func (s *Store) syncStore(allowClosing bool) error {
+	var (
+		plan     syncPlan
+		toClose  []detachedWriter
+		checkErr error
+		toFail   error
+	)
+	s.locks.withMu(func() {
+		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), allowClosing)
+		if checkErr != nil || toFail != nil {
+			return
+		}
+		plan = s.meta.newSyncPlan()
+		if plan.empty() {
+			toClose = s.meta.detachCleanWriters()
+		}
+	})
+	if checkErr != nil {
+		return checkErr
+	}
+	if toFail != nil {
+		return s.disk.fail(toFail)
+	}
+	if !plan.empty() {
+		if err := s.disk.runSyncPlan(plan); err != nil {
+			return s.disk.fail(fmt.Errorf("sync the stream store in %s: %w", s.disk.dir, diskerr.WriteFailed(err)))
+		}
+		s.locks.withMu(func() {
+			checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), allowClosing)
+			if checkErr != nil || toFail != nil {
+				return
+			}
+			toClose = s.meta.finishSyncPlan(plan)
+		})
+		if checkErr != nil {
+			return checkErr
+		}
+		if toFail != nil {
+			return s.disk.fail(toFail)
+		}
+	}
+	if err := s.disk.closeDetached(toClose); err != nil {
+		return s.disk.fail(fmt.Errorf("sync the stream store in %s: %w", s.disk.dir, err))
 	}
 	return nil
 }
 
 // streamPaths collects the paths of every segment file currently tracked by st.
-// The caller holds s.mu.
+// The caller holds mu.
 func streamPaths(st *stream) []string {
 	var paths []string
 	for _, seg := range st.segments {
@@ -412,65 +590,59 @@ func streamPaths(st *stream) []string {
 	return paths
 }
 
-// evictPaths evicts each file path in paths from the Store's file pool group.
-func evictPaths(s *Store, paths []string) error {
-	for _, path := range paths {
-		if err := s.files.Evict(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Close syncs the Store, and closes its files, after any running Reclaim,
-// Maintain, or Sync. After Close, every method that returns an error returns
-// ErrClosed. When the Store is broken, Close closes the files, and returns the
-// error that broke it.
+// Maintain, or Sync. New operations are refused with ErrClosed before the
+// final sync starts. When the Store is broken, Close closes the files and
+// returns the error that broke it.
 func (s *Store) Close() (err error) {
 	defer func() { s.reportIfBroken(err) }()
-	s.lockReclaiming()
-	defer s.unlockReclaiming()
-	s.lockSyncing()
-	defer s.unlockSyncing()
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	s.locks.lockReclaiming()
+	defer s.locks.unlockReclaiming()
+	s.locks.lockSyncing()
+	defer s.locks.unlockSyncing()
+	var (
+		alreadyClosed bool
+		checkErr      error
+		toFail        error
+	)
+	s.locks.withMu(func() {
+		if s.meta.closed {
+			alreadyClosed = true
+			return
+		}
+		// checkState checks for a close failure from another store before
+		// closing begins; closing is set before the final sync so no Append
+		// or Delete can slip in and be lost on crash.
+		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), true)
+		s.meta.closing = true
+	})
+	if alreadyClosed {
 		return ErrClosed
 	}
-	// check breaks the Store with a close that failed for another store.
-	err = s.check()
-	s.mu.Unlock()
-	if err == nil {
-		err = syncStore(s)
-	}
-	s.mu.Lock()
-	s.closed = true
-	if cerr := s.files.Close(); cerr != nil {
-		err = s.failCloseLocked(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.dir, diskerr.Corrupted(cerr)))
-	}
-	// The Pool can close a file of the Store for another store after the
-	// check above, while the Store syncs.
-	if cerr := s.closeFailed.Load(); cerr != nil {
-		err = s.failCloseLocked(err, *cerr)
+	switch {
+	case toFail != nil:
+		err = s.disk.fail(toFail)
+	case checkErr != nil:
+		err = checkErr
+	default:
+		err = s.syncStore(true)
 	}
 	var toClose []detachedWriter
-	for _, st := range s.all() {
-		for _, seg := range st.segments {
-			if seg.w != nil {
-				toClose = append(toClose, detachedWriter{
-					streamID: st.id,
-					path:     seg.file.path,
-					w:        seg.w,
-				})
-				seg.w = nil
-			}
-		}
+	s.locks.withMu(func() {
+		s.meta.closed = true
+		s.meta.closing = false
+		toClose = s.meta.detachAllWriters()
+	})
+	if cerr := s.disk.closeFiles(); cerr != nil {
+		err = s.disk.failClose(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.disk.dir, diskerr.Corrupted(cerr)))
 	}
-	s.mu.Unlock()
-	for _, tw := range toClose {
-		if cerr := tw.w.Close(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("close segment %s: %w", tw.path, diskerr.WriteFailed(cerr)))
-		}
+	// The Pool can close a file of the Store for another store after the
+	// check inside syncStore finishes, such as while detached writers close.
+	if cerr := s.disk.closeFailed.Load(); cerr != nil {
+		err = s.disk.failClose(err, *cerr)
+	}
+	if cerr := s.disk.closeDetached(toClose); cerr != nil {
+		err = errors.Join(err, cerr)
 	}
 	return err
 }

@@ -107,37 +107,50 @@ func (t *holdTable) hasStream(st *stream) bool {
 // the LSN of the owner now. The caller releases the hold.
 func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 	defer func() { s.reportIfBroken(err) }()
-	// Hold does not acquire s.reclaiming and never waits for compaction
-	// segment rewrites or .seg.tmp fsyncs. It acquires only s.mu, which
+	// Hold does not acquire reclaiming and never waits for compaction
+	// segment rewrites or .seg.tmp fsyncs. It acquires only mu, which
 	// Append and brief compaction install/remove manifest updates share.
-	// Each held *segFile is pinned in s.holds, so a concurrent compaction
+	// Each held *segFile is pinned in meta.holds, so a concurrent compaction
 	// that finishes keeps the previous file in seg.prev until Release.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return nil, nil, err
-	}
-	keep := lsn
-	var files []HeldFile
-	var pinned []*segFile
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		for _, seg := range s.streams[id].segments {
-			if seg.compactable() {
-				keep = min(keep, seg.compactLSN)
-			}
-			if seg.live == 0 {
-				continue
-			}
-			rel, err := filepath.Rel(s.dir, seg.file.path)
-			if err != nil {
-				return nil, nil, fmt.Errorf("hold the files of the stream store in %s: %w", s.dir, err)
-			}
-			files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
-			pinned = append(pinned, seg.file)
+	var (
+		h        *Hold
+		files    []HeldFile
+		checkErr error
+		toFail   error
+	)
+	s.locks.withMu(func() {
+		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail != nil {
+			return
 		}
+		keep := lsn
+		var pinned []*segFile
+		for _, id := range slices.Sorted(maps.Keys(s.meta.streams)) {
+			for _, seg := range s.meta.streams[id].segments {
+				if seg.compactable() {
+					keep = min(keep, seg.compactLSN)
+				}
+				if seg.live == 0 {
+					continue
+				}
+				rel, rerr := filepath.Rel(s.disk.dir, seg.file.path)
+				if rerr != nil {
+					checkErr = fmt.Errorf("hold the files of the stream store in %s: %w", s.disk.dir, rerr)
+					return
+				}
+				files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
+				pinned = append(pinned, seg.file)
+			}
+		}
+		h = &Hold{s: s, files: pinned}
+		s.meta.holds.add(h, keep, pinned)
+	})
+	if checkErr != nil {
+		return nil, nil, checkErr
 	}
-	h := &Hold{s: s, files: pinned}
-	s.holds.add(h, keep, pinned)
+	if toFail != nil {
+		return nil, nil, s.disk.fail(toFail)
+	}
 	return h, files, nil
 }
 
@@ -145,9 +158,9 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 // only the hold kept. A second Release, and a Release after Close, does
 // nothing.
 func (h *Hold) Release() {
-	h.s.mu.Lock()
-	defer h.s.mu.Unlock()
-	h.s.holds.release(h)
+	h.s.locks.withMu(func() {
+		h.s.meta.holds.release(h)
+	})
 }
 
 // ReadAt reads the bytes of the held file f at off, as io.ReaderAt does. It
@@ -157,7 +170,10 @@ func (h *Hold) Release() {
 func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
 	s := h.s
 	defer func() { s.reportIfBroken(err) }()
-	file, err := h.open(f)
+	file, err, failErr := h.open(f)
+	if failErr != nil {
+		return 0, s.disk.fail(failErr)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -166,25 +182,27 @@ func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
 		if errors.Is(err, io.EOF) {
 			err = nil
 		}
-		s.mu.Lock()
-		err = s.failCloseLocked(err, cerr)
-		s.mu.Unlock()
+		err = s.disk.failClose(err, cerr)
 	}
 	return n, err
 }
 
-// open opens the held file f under the lock, so that a move of its
-// directory does not run between the choice of its path and the open.
-func (h *Hold) open(f HeldFile) (filepool.Handle[vfs.File], error) {
+// open opens the held file f under mu, so that a move of its directory does
+// not run between the choice of its path and the open. Any error that must
+// break the Store is returned as failErr so ReadAt calls storeDisk.fail
+// outside mu.
+func (h *Hold) open(f HeldFile) (file filepool.Handle[vfs.File], err, failErr error) {
 	s := h.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return filepool.Handle[vfs.File]{}, err
-	}
-	file, err := s.files.Open(f.file.path)
-	if err != nil {
-		return filepool.Handle[vfs.File]{}, s.failLocked(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(err)))
-	}
-	return file, nil
+	s.locks.withMu(func() {
+		err, failErr = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+		if err != nil || failErr != nil {
+			return
+		}
+		var oerr error
+		file, oerr = s.disk.openRead(f.file.path)
+		if oerr != nil {
+			failErr = fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(oerr))
+		}
+	})
+	return file, err, failErr
 }

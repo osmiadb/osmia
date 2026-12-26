@@ -39,7 +39,10 @@ const defectStreamReadSkipsChecksums = "stream_read_skips_checksums"
 // position that is not deleted is in no segment.
 func (s *Store) ReadPosition(id logentry.StreamID, lsn logentry.LSN, pos logentry.StreamPos) (_ []byte, err error) {
 	defer func() { s.reportIfBroken(err) }()
-	r, err := s.locate(id, lsn, pos)
+	r, err, failErr := s.locate(id, lsn, pos)
+	if failErr != nil {
+		return nil, s.disk.fail(failErr)
+	}
 	if err != nil {
 		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrClosed) {
 			return nil, fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, err)
@@ -53,13 +56,11 @@ func (s *Store) ReadPosition(id logentry.StreamID, lsn logentry.LSN, pos logentr
 	}
 	if err != nil {
 		err = fmt.Errorf("read the event at position %d of stream %d in segment %s: %w", pos, id, r.path, err)
+		if !errors.Is(err, ErrNotFound) {
+			err = s.disk.fail(err)
+		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		err = s.failLocked(err)
-	}
-	return nil, s.failCloseLocked(err, cerr)
+	return nil, s.disk.failClose(err, cerr)
 }
 
 // located is where ReadPosition reads a record: the open file h at path of
@@ -77,50 +78,56 @@ type located struct {
 }
 
 // locate finds the record of the position pos of the stream id, as a
-// snapshot at lsn reads it, and opens its file.
-func (s *Store) locate(id logentry.StreamID, lsn logentry.LSN, pos logentry.StreamPos) (located, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return located{}, err
-	}
-	st, ok := s.streams[id]
-	for _, d := range s.dropped {
-		// The first drop after lsn is of the stream that the snapshot reads.
-		if d.id == id && d.dropLSN > lsn {
+// snapshot at lsn reads it, and opens its file. Any error that must break the
+// Store is returned as failErr so ReadPosition calls storeDisk.fail outside
+// mu.
+func (s *Store) locate(id logentry.StreamID, lsn logentry.LSN, pos logentry.StreamPos) (loc located, err, failErr error) {
+	s.locks.withMu(func() {
+		err, failErr = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+		if err != nil || failErr != nil {
+			return
+		}
+		st, ok := s.meta.streams[id]
+		if d, found := s.meta.droppedForRead(id, lsn); found {
 			st, ok = d, true
-			break
 		}
-	}
-	if !ok || pos >= st.end {
-		return located{}, ErrNotFound
-	}
-	i := st.segmentOf(pos)
-	if i < 0 {
-		if st.deleted.Contains(uint64(pos)) {
-			return located{}, ErrNotFound
+		if !ok || pos >= st.end {
+			err = ErrNotFound
+			return
 		}
-		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("no segment holds the position, and it is not deleted"))))
-	}
-	seg := st.segments[i]
-	file := seg.file
-	if seg.prev != nil && lsn < file.compacted {
-		file = seg.prev
-	}
-	delta := uint64(pos - seg.first)
-	j := sort.Search(len(file.marks), func(j int) bool { return uint64(file.marks[j].delta) > delta }) - 1
-	if j < 0 {
-		// The first record of a compacted file is after pos.
-		if st.deleted.Contains(uint64(pos)) {
-			return located{}, ErrNotFound
+		i := st.segmentOf(pos)
+		if i < 0 {
+			if st.deleted.Contains(uint64(pos)) {
+				err = ErrNotFound
+				return
+			}
+			failErr = fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("no segment holds the position, and it is not deleted")))
+			return
 		}
-		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("the file %s of the segment does not hold the position, and it is not deleted", file.path))))
-	}
-	h, err := s.files.Open(file.path)
-	if err != nil {
-		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(err)))
-	}
-	return located{h: h, path: file.path, size: file.size, m: file.marks[j], first: seg.first, pos: pos, dense: file.gen == 0}, nil
+		seg := st.segments[i]
+		file := seg.file
+		if seg.prev != nil && lsn < file.compacted {
+			file = seg.prev
+		}
+		delta := uint64(pos - seg.first)
+		j := sort.Search(len(file.marks), func(j int) bool { return uint64(file.marks[j].delta) > delta }) - 1
+		if j < 0 {
+			// The first record of a compacted file is after pos.
+			if st.deleted.Contains(uint64(pos)) {
+				err = ErrNotFound
+				return
+			}
+			failErr = fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("the file %s of the segment does not hold the position, and it is not deleted", file.path)))
+			return
+		}
+		h, oerr := s.disk.openRead(file.path)
+		if oerr != nil {
+			failErr = fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(oerr))
+			return
+		}
+		loc = located{h: h, path: file.path, size: file.size, m: file.marks[j], first: seg.first, pos: pos, dense: file.gen == 0}
+	})
+	return loc, err, failErr
 }
 
 // read reads the record of r. It fails with ErrNotFound when a file that is

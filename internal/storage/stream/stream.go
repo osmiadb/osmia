@@ -84,9 +84,10 @@
 //
 // A Store acquires its locks in this strict order:
 //
-//	reclaiming -> RewriteGate -> syncing -> mu -> (gate.mu, stampEmitter.qMu)
+//	reclaiming -> RewriteGate -> syncing -> gate(IO permit) -> mu -> stampEmitter.qMu
 //
 // stampEmitter.drainMu -> stampEmitter.qMu is never acquired under mu.
+// gate.Err takes gate.mu briefly without waiting and never acquires mu.
 //
 // reclaiming serializes Reclaim and Maintain calls and makes Close wait for
 // any running compaction. RewriteGate serializes segment rewrites across Stores
@@ -94,18 +95,19 @@
 // steps of Reclaim and Maintain, and the open/create and rename/sync steps of
 // compaction; syncing is never held while a compaction copies records or waits
 // for RewriteGate. mu guards in-memory metadata only and is never held across
-// a disk Sync, Remove, RemoveAll, or Rename, with one exception: an Append to
-// the ID of a dropped stream that the Store still keeps releases mu, acquires
-// syncing and then mu, and re-checks before moveDropped renames the dropped
-// stream's directory and syncs the store directory under both locks. A dropped
-// stream stays in Store.dropped until RemoveAll of its directory ends, so no
-// unlocked RemoveAll races moveDropped.
+// gate.Begin, gate.Fail, or a disk Sync, Remove, RemoveAll, or Rename, with
+// one exception: an Append to the ID of a dropped stream that the Store still
+// keeps releases mu, acquires syncing, begins an IO permit, and re-acquires mu
+// before moveDropped renames the dropped stream's directory and syncs the
+// store directory. A dropped stream stays in dropped (first as retainedDrop,
+// then as removingDrop during RemoveAll) until RemoveAll of its directory
+// ends, so no unlocked RemoveAll races moveDropped.
 //
 // Sync snapshots dirty segment handles with their written sizes and dirty
 // directory generations under mu, runs the VFS syncs under syncing without mu,
-// and re-locks mu to clear a segment's dirty flag only if its file, handle,
-// and written size did not change in between, and to advance directory synced
-// generations only to the snapshotted values.
+// and re-locks mu to clear a segment's dirty flag only if its written size did
+// not change in between, and to advance directory synced generations only to
+// the snapshotted values.
 //
 // # Durability and the root
 //
@@ -137,8 +139,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -217,73 +217,27 @@ const readBufferSize = 64 << 10
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Store is the Stream layer in one directory. Its methods are safe for
-// concurrent use: mu guards in-memory metadata, syncing serializes Sync,
-// Close, removals, and compaction create/rename steps without holding mu
-// across disk Sync, Remove, RemoveAll, or Rename (except moveDropped when an
-// Append reuses the ID of a dropped stream that the Store still keeps), and
-// ReadPosition reads and compaction record copies run without either lock.
+// concurrent use: locks owns mu and the logical reclaiming/syncing locks,
+// disk owns VFS/pool/gate state with no access to mu, and meta owns in-memory
+// metadata guarded by mu. ReadPosition reads and compaction record copies run
+// without either lock, and gate.Fail always runs outside mu.
 //
 // When a write, a sync, a removal, a compaction, or a read fails with a disk
 // error or corrupted data, the Store breaks and calls OnBroken once. Every
 // later method returns the error that broke it.
 type Store struct {
-	fs          vfs.FS
-	dir         string
 	segmentSize int64
 	onBroken    func(error)
 	live        *LiveTimeline
 	stamps      stampEmitter
 
-	// files opens the segment files for reading, by their paths. The Store
-	// evicts a file from it before it removes the file or moves its
-	// directory.
-	files *filepool.Group[vfs.File]
-	// closeFailed holds the first error of a close of a segment file that
-	// the Pool of files closed for another store. The next method breaks
-	// the Store with it.
-	closeFailed atomic.Pointer[error]
-
-	// gate drains in-flight disk mutations before a break fires breakRuns and
-	// prevents any disk-changing VFS call from reaching disk after a break.
-	// Lock hierarchy: Store.mu -> gate.mu (never the reverse).
-	gate *iogate.Gate
-
-	// mu guards the fields below.
-	mu sync.Mutex
-	// waitCond wakes waiters of reclaiming and syncing, which are logical
-	// locks backed by booleans under mu so waiters are durably blocked in
-	// testing/synctest bubbles without per-Store channel allocations.
-	// Lock order: reclaiming -> RewriteGate -> syncing -> mu.
-	waitCond   sync.Cond
-	reclaiming bool
-	syncing    bool
-	// streams holds the streams that have a position and that Delete did
-	// not drop.
-	streams map[logentry.StreamID]*stream
-	// dropped holds the streams that Delete dropped and that Reclaim did
-	// not finish removing yet, in the order of their drops.
-	dropped []*stream
-	// rootGen advances whenever a stream directory is created or removed;
-	// rootSynced is the highest generation made durable by a store-directory
-	// Sync.
-	rootGen    uint64
-	rootSynced uint64
-	// nextReclaim is the lowest LSN at which Reclaim can remove or compact
-	// something, or noReclaim when there is nothing. So Reclaim returns at
-	// once while it is not ready.
-	nextReclaim logentry.LSN
-	// holds tracks active Hold LSNs and per-file pin counts under mu.
-	holds           holdTable
-	maxSegmentBytes atomic.Int64
-	closed          bool
-	reported        bool
+	locks storeLocks
+	disk  storeDisk
+	meta  storeMeta
 }
 
 // noReclaim is the nextReclaim of a Store with nothing to remove.
 const noReclaim = logentry.LSN(math.MaxUint64)
-
-// mayReclaim notes that Reclaim can remove or compact something at lsn.
-func (s *Store) mayReclaim(lsn logentry.LSN) { s.nextReclaim = min(s.nextReclaim, lsn) }
 
 // stream is one stream of a Store.
 type stream struct {
@@ -309,7 +263,6 @@ type stream struct {
 }
 
 func (st *stream) dirDirty() bool { return st.dirGen != st.dirSynced }
-func (s *Store) rootDirty() bool  { return s.rootGen != s.rootSynced }
 
 // segment is one segment of a stream: the positions from first up to end.
 type segment struct {
@@ -413,8 +366,21 @@ func Open(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, opts 
 	if err != nil {
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 	}
-	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, onBroken: opts.OnBroken, live: live, gate: iogate.New(breakRuns), streams: map[logentry.StreamID]*stream{}, nextReclaim: noReclaim}
-	s.waitCond.L = &s.mu
+	s := &Store{
+		segmentSize: opts.SegmentSize,
+		onBroken:    opts.OnBroken,
+		live:        live,
+		disk: storeDisk{
+			fs:   fsys,
+			dir:  dir,
+			gate: iogate.New(breakRuns),
+		},
+		meta: storeMeta{
+			streams:     map[logentry.StreamID]*stream{},
+			nextReclaim: noReclaim,
+		},
+	}
+	s.locks.init()
 	if live != nil {
 		s.stamps.emit = live.OnSegmentDeleted
 	}
@@ -428,22 +394,22 @@ func Open(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, opts 
 	if pool == nil {
 		pool = filepool.New(int(storagefixed.OpenFilesMax))
 	}
-	s.files = filepool.Attach(pool, fsys.Open, func(err error) {
+	s.disk.files = filepool.Attach(pool, fsys.Open, func(err error) {
 		err = diskerr.Corrupted(fmt.Errorf("close a segment file of the stream store in %s: %w", dir, err))
-		s.closeFailed.CompareAndSwap(nil, &err)
+		s.disk.closeFailed.CompareAndSwap(nil, &err)
 	})
 	st, err := s.open(roots)
 	if err != nil {
 		// The mark of diskerr goes outside, so that it holds the name of
 		// the file.
-		return nil, diskerr.Outside(errors.Join(err, s.files.Close()))
+		return nil, diskerr.Outside(errors.Join(err, s.disk.closeFiles()))
 	}
 	return st, nil
 }
 
 // open reads the directory of s for Open.
 func (s *Store) open(roots map[logentry.StreamID]StreamRoot) (*Store, error) {
-	fsys, dir := s.fs, s.dir
+	fsys, dir := s.disk.fs, s.disk.dir
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 	}
@@ -465,29 +431,29 @@ func (s *Store) open(roots map[logentry.StreamID]StreamRoot) (*Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 		}
-		s.streams[id] = st
+		s.meta.streams[id] = st
 		for i, seg := range st.segments {
 			switch {
 			case i == len(st.segments)-1:
 			case seg.live == 0:
-				s.mayReclaim(seg.retired)
+				s.meta.mayReclaim(seg.retired)
 			case seg.compactable():
-				s.mayReclaim(seg.compactLSN)
+				s.meta.mayReclaim(seg.compactLSN)
 			}
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(roots)) {
 		root := roots[id]
-		if _, ok := s.streams[id]; ok || root.End == 0 {
+		if _, ok := s.meta.streams[id]; ok || root.End == 0 {
 			continue
 		}
 		if err := checkGap(id, &root, 0, root.End); err != nil {
 			return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 		}
-		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(uint64(id))), end: root.End, deleted: *root.Deleted.Clone()}
+		s.meta.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(uint64(id))), end: root.End, deleted: *root.Deleted.Clone()}
 	}
-	stamps := s.initErasureLocked()
-	s.refreshMaxSegmentBytesLocked()
+	stamps := s.meta.initErasure(s.live)
+	s.meta.refreshMaxSegmentBytes(s.segmentSize)
 	s.stamps.enqueue(stamps)
 	s.drainStamps(stamps)
 	return s, nil
@@ -498,7 +464,7 @@ func (s *Store) open(roots map[logentry.StreamID]StreamRoot) (*Store, error) {
 // positions are in the root.
 func (s *Store) load(id logentry.StreamID, path string, root StreamRoot) (*stream, error) {
 	st := &stream{id: id, dir: path, dirExists: true, end: root.End, deleted: *root.Deleted.Clone()}
-	names, err := s.fs.List(path)
+	names, err := s.disk.fs.List(path)
 	if err != nil {
 		return nil, diskerr.Corrupted(err)
 	}
@@ -550,13 +516,13 @@ func (s *Store) load(id logentry.StreamID, path string, root StreamRoot) (*strea
 // of the stream id whose first position is first, and which ends at limit or
 // before it.
 func (s *Store) loadSegment(id logentry.StreamID, path string, first logentry.StreamPos, gen uint32, limit logentry.StreamPos, root *StreamRoot) (*segment, error) {
-	info, err := s.fs.Stat(path)
+	info, err := s.disk.fs.Stat(path)
 	if err != nil {
 		return nil, diskerr.Corrupted(err)
 	}
 	file := &segFile{path: path, gen: gen, size: info.Size()}
 	seg := &segment{first: first, end: limit, file: file}
-	handle, err := s.files.Open(path)
+	handle, err := s.disk.openRead(path)
 	if err != nil {
 		return nil, diskerr.Corrupted(err)
 	}
@@ -606,14 +572,14 @@ func checkGap(id logentry.StreamID, root *StreamRoot, lo, hi logentry.StreamPos)
 // Streams returns the IDs of the streams that have at least one position
 // and that Delete did not drop, in increasing order.
 func (s *Store) Streams() []logentry.StreamID {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var ids []logentry.StreamID
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		if s.streams[id].end > 0 {
-			ids = append(ids, id)
+	s.locks.withMu(func() {
+		for _, id := range slices.Sorted(maps.Keys(s.meta.streams)) {
+			if s.meta.streams[id].end > 0 {
+				ids = append(ids, id)
+			}
 		}
-	}
+	})
 	return ids
 }
 
@@ -621,12 +587,13 @@ func (s *Store) Streams() []logentry.StreamID {
 // got, the deleted ones too. A stream that never got an event, and a stream
 // that Delete dropped, have 0.
 func (s *Store) Len(id logentry.StreamID) logentry.StreamPos {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if st, ok := s.streams[id]; ok {
-		return st.end
-	}
-	return 0
+	var end logentry.StreamPos
+	s.locks.withMu(func() {
+		if st, ok := s.meta.streams[id]; ok {
+			end = st.end
+		}
+	})
+	return end
 }
 
 // Root returns the end and a copy of the deleted positions of the stream id,
@@ -634,52 +601,15 @@ func (s *Store) Len(id logentry.StreamID) logentry.StreamPos {
 // position, and for a stream that Delete dropped. The copy costs one step
 // for each entry of the bitmap of the deleted positions.
 func (s *Store) Root(id logentry.StreamID) (root StreamRoot, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st, found := s.streams[id]
-	if !found || st.end == 0 {
-		return StreamRoot{}, false
-	}
-	return StreamRoot{End: st.end, Deleted: *st.deleted.Clone()}, true
-}
-
-// check returns the error that every method returns now, or nil. It breaks
-// the Store with the failed close that closeFailed holds. The caller holds
-// mu.
-func (s *Store) check() error {
-	if s.closed {
-		return ErrClosed
-	}
-	berr := s.gate.Err()
-	if err := s.closeFailed.Load(); err != nil && berr == nil {
-		return s.failLocked(*err)
-	}
-	return berr
-}
-
-// failLocked breaks the store with err, unless it broke before, and returns
-// the error that broke it. The mark of diskerr in err goes outside it, so
-// that the mark holds the text around it, such as the name of the file. The
-// caller holds mu.
-func (s *Store) failLocked(err error) error {
-	return s.gate.Fail(diskerr.Outside(err))
-}
-
-// failCloseLocked breaks the Store with cerr, the error of a close of a
-// segment file, when it is not nil, and returns err with the error that
-// broke the Store. The caller holds mu.
-func (s *Store) failCloseLocked(err, cerr error) error {
-	if cerr == nil {
-		return err
-	}
-	first := s.failLocked(cerr)
-	switch {
-	case err == nil:
-		return first
-	case errors.Is(err, first):
-		return err
-	}
-	return errors.Join(err, first)
+	s.locks.withMu(func() {
+		st, found := s.meta.streams[id]
+		if !found || st.end == 0 {
+			return
+		}
+		root = StreamRoot{End: st.end, Deleted: *st.deleted.Clone()}
+		ok = true
+	})
+	return root, ok
 }
 
 // reportIfBroken calls OnBroken with the error that broke the Store, once,
@@ -688,13 +618,14 @@ func (s *Store) reportIfBroken(err error) {
 	if err == nil {
 		return
 	}
-	s.mu.Lock()
-	berr := s.gate.Err()
-	call := berr != nil && !s.reported && s.onBroken != nil
-	if call {
-		s.reported = true
-	}
-	s.mu.Unlock()
+	berr := s.disk.gate.Err()
+	call := false
+	s.locks.withMu(func() {
+		call = berr != nil && !s.meta.reported && s.onBroken != nil
+		if call {
+			s.meta.reported = true
+		}
+	})
 	if call {
 		s.onBroken(berr)
 	}
@@ -707,111 +638,205 @@ func (s *Store) reportIfBroken(err error) {
 // of more than 4 GiB.
 func (s *Store) Append(id logentry.StreamID, position logentry.StreamPos, events [][]byte) (err error) {
 	defer func() { s.reportIfBroken(err) }()
-	s.mu.Lock()
-	if err := s.check(); err != nil {
-		s.mu.Unlock()
-		return err
+	syncing := false
+	defer func() {
+		if syncing {
+			s.locks.unlockSyncing()
+		}
+	}()
+	for {
+		var (
+			needSyncing bool
+			checkErr    error
+			toFail      error
+		)
+		s.locks.withMu(func() {
+			checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+			if checkErr != nil || toFail != nil {
+				return
+			}
+			for i, ev := range events {
+				if int64(len(ev)) > maxEventSize {
+					checkErr = fmt.Errorf("append %d events to stream %d at position %d: event %d has %d bytes, more than the %d bytes of a record", len(events), id, position, i, len(ev), int64(maxEventSize))
+					return
+				}
+			}
+			st, ok := s.meta.streams[id]
+			if !ok {
+				if position != 0 {
+					checkErr = fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position 0", len(events), id, position)
+					return
+				}
+				// Reusing the ID of a dropped stream still in meta.dropped must
+				// serialize moveDropped against any unlocked RemoveAll via
+				// syncing -> gate -> mu.
+				if !syncing && s.meta.hasDroppedDir(s.disk.streamDir(id)) {
+					needSyncing = true
+				}
+				return
+			}
+			if position != st.end {
+				checkErr = fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position %d", len(events), id, position, st.end)
+				return
+			}
+			if uint64(len(events)) > math.MaxUint64-uint64(st.end) {
+				checkErr = fmt.Errorf("append %d events to stream %d at position %d: the positions would pass the highest position", len(events), id, position)
+			}
+		})
+		if checkErr != nil {
+			return checkErr
+		}
+		if toFail != nil {
+			return s.disk.fail(toFail)
+		}
+		if needSyncing {
+			s.locks.lockSyncing()
+			syncing = true
+			continue
+		}
+		// Acquire the IO permit strictly outside mu so waiting on gate.Fail's
+		// drain never holds mu (and Len/Root stay unblocked).
+		permit, berr := s.disk.beginIO()
+		if berr != nil {
+			s.locks.withMu(func() {
+				if s.meta.closed || s.meta.closing {
+					checkErr = ErrClosed
+				}
+			})
+			if checkErr != nil {
+				return checkErr
+			}
+			return berr
+		}
+		var (
+			ended        bool
+			retrySyncing bool
+			failErr      error
+		)
+		func() {
+			defer func() {
+				if !ended {
+					s.disk.endIO(permit)
+				}
+			}()
+			s.locks.withMu(func() {
+				checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+				if checkErr != nil || toFail != nil {
+					return
+				}
+				st, ok := s.meta.streams[id]
+				if !ok {
+					if position != 0 {
+						checkErr = fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position 0", len(events), id, position)
+						return
+					}
+					if !syncing && s.meta.hasDroppedDir(s.disk.streamDir(id)) {
+						retrySyncing = true
+						return
+					}
+					st = &stream{id: id, dir: s.disk.streamDir(id)}
+					if merr := s.moveDropped(permit, st.dir); merr != nil {
+						failErr = fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, position, diskerr.WriteFailed(merr))
+						return
+					}
+					s.meta.streams[id] = st
+				}
+				if position != st.end {
+					checkErr = fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position %d", len(events), id, position, st.end)
+					return
+				}
+				if uint64(len(events)) > math.MaxUint64-uint64(st.end) {
+					checkErr = fmt.Errorf("append %d events to stream %d at position %d: the positions would pass the highest position", len(events), id, position)
+					return
+				}
+				rem := events
+				for len(rem) > 0 {
+					seg, aerr := s.appendable(permit, st, recordSize(rem[0]))
+					if aerr != nil {
+						failErr = fmt.Errorf("append %d events to stream %d at position %d: %w", len(rem), id, st.end, diskerr.WriteFailed(aerr))
+						return
+					}
+					n, size := 0, seg.file.size
+					for n < len(rem) && (n == 0 || size+recordSize(rem[n]) <= s.segmentSize) {
+						size += recordSize(rem[n])
+						n++
+					}
+					buf := make([]byte, 0, size-seg.file.size)
+					for i, ev := range rem[:n] {
+						buf = appendRecord(buf, st.end+logentry.StreamPos(i), ev)
+					}
+					if _, werr := seg.w.WriteAt(buf, seg.file.size); werr != nil {
+						failErr = fmt.Errorf("append %d events to stream %d at position %d: %w", len(rem), id, st.end, diskerr.WriteFailed(werr))
+						return
+					}
+					off := seg.file.size
+					for i, ev := range rem[:n] {
+						seg.file.addRecord(seg.file.records+uint64(i), off)
+						off += recordSize(ev)
+					}
+					seg.file.size = size
+					if size > s.meta.maxSegmentBytes.Load() {
+						s.meta.maxSegmentBytes.Store(size)
+					}
+					seg.file.records += uint64(n)
+					seg.end += logentry.StreamPos(n)
+					seg.live += uint64(n)
+					seg.dirty = true
+					st.end += logentry.StreamPos(n)
+					rem = rem[n:]
+				}
+			})
+			ended = true
+			s.disk.endIO(permit)
+		}()
+		if retrySyncing {
+			s.locks.lockSyncing()
+			syncing = true
+			continue
+		}
+		if checkErr != nil {
+			return checkErr
+		}
+		if toFail != nil {
+			return s.disk.fail(toFail)
+		}
+		if failErr != nil {
+			return s.disk.fail(failErr)
+		}
+		return nil
 	}
-	for i, ev := range events {
-		if int64(len(ev)) > maxEventSize {
-			s.mu.Unlock()
-			return fmt.Errorf("append %d events to stream %d at position %d: event %d has %d bytes, more than the %d bytes of a record", len(events), id, position, i, len(ev), int64(maxEventSize))
-		}
-	}
-	// Reusing the ID of a dropped stream still in s.dropped must serialize
-	// moveDropped against any unlocked RemoveAll via syncing -> mu.
-	if _, ok := s.streams[id]; !ok && position == 0 && hasDroppedDirLocked(s, filepath.Join(s.dir, formatNumber(uint64(id)))) {
-		s.mu.Unlock()
-		s.lockSyncing()
-		defer s.unlockSyncing()
-		s.mu.Lock()
-		if err := s.check(); err != nil {
-			s.mu.Unlock()
-			return err
-		}
-	}
-	defer s.mu.Unlock()
-	st, ok := s.streams[id]
-	if !ok {
-		if position != 0 {
-			return fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position 0", len(events), id, position)
-		}
-		st = &stream{id: id, dir: filepath.Join(s.dir, formatNumber(uint64(id)))}
-		if err := s.moveDropped(st.dir); err != nil {
-			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, position, diskerr.WriteFailed(err)))
-		}
-		s.streams[id] = st
-	}
-	if position != st.end {
-		return fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position %d", len(events), id, position, st.end)
-	}
-	if uint64(len(events)) > math.MaxUint64-uint64(st.end) {
-		return fmt.Errorf("append %d events to stream %d at position %d: the positions would pass the highest position", len(events), id, position)
-	}
-	for len(events) > 0 {
-		seg, err := s.appendable(st, recordSize(events[0]))
-		if err != nil {
-			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
-		}
-		n, size := 0, seg.file.size
-		for n < len(events) && (n == 0 || size+recordSize(events[n]) <= s.segmentSize) {
-			size += recordSize(events[n])
-			n++
-		}
-		buf := make([]byte, 0, size-seg.file.size)
-		for i, ev := range events[:n] {
-			buf = appendRecord(buf, st.end+logentry.StreamPos(i), ev)
-		}
-		if err := s.gate.Run(func() error {
-			_, werr := seg.w.WriteAt(buf, seg.file.size)
-			return werr
-		}); err != nil {
-			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
-		}
-		off := seg.file.size
-		for i, ev := range events[:n] {
-			seg.file.addRecord(seg.file.records+uint64(i), off)
-			off += recordSize(ev)
-		}
-		seg.file.size = size
-		if size > s.maxSegmentBytes.Load() {
-			s.maxSegmentBytes.Store(size)
-		}
-		seg.file.records += uint64(n)
-		seg.end += logentry.StreamPos(n)
-		seg.live += uint64(n)
-		seg.dirty = true
-		st.end += logentry.StreamPos(n)
-		events = events[n:]
-	}
-	return nil
 }
 
 // moveDropped moves the directory of the dropped stream that has the
 // directory dir, when the Store keeps one, to the name of a dropped stream,
 // and syncs the directory of the store, so that a new stream can have dir.
-func (s *Store) moveDropped(dir string) error {
-	for _, d := range s.dropped {
-		if d.dir != dir || !d.dirExists {
-			continue
-		}
-		moved := dir + "." + formatNumber(uint64(d.dropLSN))
-		// The files of the new stream take the paths of these files.
-		if err := s.evictStream(d); err != nil {
-			return err
-		}
-		if err := s.gate.Run(func() error { return s.fs.Rename(dir, moved) }); err != nil {
-			return err
-		}
-		d.dir = moved
-		for _, seg := range d.segments {
-			for _, f := range []*segFile{seg.file, seg.prev} {
-				if f != nil {
-					f.path = filepath.Join(moved, filepath.Base(f.path))
+// The caller holds syncing, an IO permit, and mu.
+func (s *Store) moveDropped(_ ioPermit, dir string) error {
+	for _, entry := range s.meta.dropped {
+		switch d := entry.(type) {
+		case retainedDrop:
+			if d.st.dir != dir || !d.st.dirExists {
+				continue
+			}
+			moved := dir + "." + formatNumber(uint64(d.st.dropLSN))
+			// The files of the new stream take the paths of these files.
+			if err := s.disk.evictPaths(streamPaths(d.st)); err != nil {
+				return err
+			}
+			if err := s.disk.fs.Rename(dir, moved); err != nil {
+				return err
+			}
+			d.st.dir = moved
+			for _, seg := range d.st.segments {
+				for _, f := range []*segFile{seg.file, seg.prev} {
+					if f != nil {
+						f.path = filepath.Join(moved, filepath.Base(f.path))
+					}
 				}
 			}
+			return s.disk.syncDir(s.disk.dir)
+		case removingDrop:
 		}
-		return s.gate.Run(func() error { return syncDir(s.fs, s.dir) })
 	}
 	return nil
 }
@@ -820,12 +845,12 @@ func (s *Store) moveDropped(dir string) error {
 // bytes, and opens it for writing. It starts a new segment when the last
 // segment does not end at the end of st, when its file is a compaction, or
 // when the record does not fit in the last segment and that segment has an
-// event.
-func (s *Store) appendable(st *stream, next int64) (*segment, error) {
+// event. The caller holds an IO permit and mu.
+func (s *Store) appendable(_ ioPermit, st *stream, next int64) (*segment, error) {
 	if last := st.lastSegment(); last != nil && last.end == st.end && !last.sealed && last.file.gen == 0 {
 		if last.file.records == 0 || last.file.size+next <= s.segmentSize {
 			if last.w == nil {
-				f, err := s.fs.OpenReadWrite(last.file.path)
+				f, err := s.disk.fs.OpenReadWrite(last.file.path)
 				if err != nil {
 					return nil, err
 				}
@@ -847,39 +872,32 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 	if last := st.lastSegment(); last != nil {
 		switch {
 		case last.live == 0:
-			s.mayReclaim(last.retired)
+			s.meta.mayReclaim(last.retired)
 		case last.compactable():
-			s.mayReclaim(last.compactLSN)
+			s.meta.mayReclaim(last.compactLSN)
 		}
 	}
 	if !st.dirExists {
-		if err := s.gate.Run(func() error { return s.fs.Mkdir(st.dir) }); err != nil {
+		if err := s.disk.fs.Mkdir(st.dir); err != nil {
 			return nil, err
 		}
 		st.dirExists = true
-		s.rootGen++
+		s.meta.rootGen++
 	}
 	seg := &segment{first: st.end, end: st.end, file: &segFile{path: filepath.Join(st.dir, segmentName(st.end, 0))}}
-	var f vfs.File
-	if err := s.gate.Run(func() error {
-		var cerr error
-		f, cerr = s.fs.Create(seg.file.path)
-		return cerr
-	}); err != nil {
+	f, err := s.disk.fs.Create(seg.file.path)
+	if err != nil {
 		return nil, err
 	}
 	seg.w = f
 	st.segments = append(st.segments, seg)
 	st.dirGen++
-	if err := s.gate.Run(func() error {
-		_, werr := f.WriteAt(appendSegmentHeader(nil, segmentHeader{}), 0)
-		return werr
-	}); err != nil {
+	if _, err := f.WriteAt(appendSegmentHeader(nil, segmentHeader{}), 0); err != nil {
 		return nil, err
 	}
 	seg.file.size = segmentHeaderSize
-	if seg.file.size > s.maxSegmentBytes.Load() {
-		s.maxSegmentBytes.Store(seg.file.size)
+	if seg.file.size > s.meta.maxSegmentBytes.Load() {
+		s.meta.maxSegmentBytes.Store(seg.file.size)
 	}
 	seg.dirty = true
 	return seg, nil
@@ -897,44 +915,54 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 // when it deletes positions of a stream with no position.
 func (s *Store) Delete(id logentry.StreamID, lsn logentry.LSN, drop, erase bool, ranges []logentry.StreamPosRange) (err error) {
 	defer func() { s.reportIfBroken(err) }()
-	s.mu.Lock()
-	if err := s.check(); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	st, ok := s.streams[id]
-	if !ok {
-		s.mu.Unlock()
-		if drop && len(ranges) == 0 {
-			return nil
+	var (
+		checkErr error
+		toFail   error
+		stamps   []SegStamp
+	)
+	s.locks.withMu(func() {
+		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail != nil {
+			return
 		}
-		return fmt.Errorf("delete %d ranges of the positions of stream %d: the stream has no position", len(ranges), id)
-	}
-	for j, r := range ranges {
-		switch {
-		case r.Start >= r.End:
-			s.mu.Unlock()
-			return fmt.Errorf("delete %d ranges of the positions of stream %d: range %d starts at %d, which is not before its end %d", len(ranges), id, j, r.Start, r.End)
-		case j > 0 && r.Start < ranges[j-1].End:
-			s.mu.Unlock()
-			return fmt.Errorf("delete %d ranges of the positions of stream %d: range %d starts at %d, before the end %d of the range before it", len(ranges), id, j, r.Start, ranges[j-1].End)
-		case r.End > st.end:
-			s.mu.Unlock()
-			return fmt.Errorf("delete %d ranges of the positions of stream %d: range %d ends at %d, after the end %d of the stream", len(ranges), id, j, r.End, st.end)
+		st, ok := s.meta.streams[id]
+		if !ok {
+			if drop && len(ranges) == 0 {
+				return
+			}
+			checkErr = fmt.Errorf("delete %d ranges of the positions of stream %d: the stream has no position", len(ranges), id)
+			return
 		}
+		for j, r := range ranges {
+			switch {
+			case r.Start >= r.End:
+				checkErr = fmt.Errorf("delete %d ranges of the positions of stream %d: range %d starts at %d, which is not before its end %d", len(ranges), id, j, r.Start, r.End)
+				return
+			case j > 0 && r.Start < ranges[j-1].End:
+				checkErr = fmt.Errorf("delete %d ranges of the positions of stream %d: range %d starts at %d, before the end %d of the range before it", len(ranges), id, j, r.Start, ranges[j-1].End)
+				return
+			case r.End > st.end:
+				checkErr = fmt.Errorf("delete %d ranges of the positions of stream %d: range %d ends at %d, after the end %d of the stream", len(ranges), id, j, r.End, st.end)
+				return
+			}
+		}
+		for _, r := range ranges {
+			s.deleteRange(st, r, lsn, erase, &stamps)
+		}
+		if drop {
+			st.dropLSN = lsn
+			delete(s.meta.streams, id)
+			s.meta.dropped = append(s.meta.dropped, retainedDrop{st: st})
+			s.meta.mayReclaim(lsn)
+		}
+		s.stamps.enqueue(stamps)
+	})
+	if checkErr != nil {
+		return checkErr
 	}
-	var stamps []SegStamp
-	for _, r := range ranges {
-		s.deleteRange(st, r, lsn, erase, &stamps)
+	if toFail != nil {
+		return s.disk.fail(toFail)
 	}
-	if drop {
-		st.dropLSN = lsn
-		delete(s.streams, id)
-		s.dropped = append(s.dropped, st)
-		s.mayReclaim(lsn)
-	}
-	s.stamps.enqueue(stamps)
-	s.mu.Unlock()
 	s.drainStamps(stamps)
 	return nil
 }
@@ -970,15 +998,15 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 		case seg.live == 0:
 			seg.retired = lsn
 			if canReclaim || stamped {
-				s.mayReclaim(lsn)
+				s.meta.mayReclaim(lsn)
 			}
 		case !was && seg.compactable():
 			seg.compactLSN = lsn
 			if canReclaim || stamped {
-				s.mayReclaim(lsn)
+				s.meta.mayReclaim(lsn)
 			}
 		case stamped:
-			s.mayReclaim(lsn)
+			s.meta.mayReclaim(lsn)
 		}
 	}
 	st.deleted.AddRange(uint64(r.Start), uint64(r.End))
@@ -991,62 +1019,94 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 // what the Store wrote to it. A dropped stream has no event.
 func (s *Store) Scan(id logentry.StreamID, fn func(pos logentry.StreamPos, event []byte) error) (err error) {
 	defer func() { s.reportIfBroken(err) }()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return err
-	}
-	st, ok := s.streams[id]
-	if !ok {
-		return nil
-	}
-	for _, seg := range st.segments {
-		if seg.live == 0 {
-			continue
+	var (
+		checkErr error
+		toFail   error
+		readErr  error
+		failErr  error
+		closeErr error
+	)
+	s.locks.withMu(func() {
+		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail != nil {
+			return
 		}
-		h, err := s.files.Open(seg.file.path)
-		if err != nil {
-			return s.failLocked(diskerr.Corrupted(err))
+		st, ok := s.meta.streams[id]
+		if !ok {
+			return
 		}
-		fromFn := false
-		err = read(seg.first, seg.end, seg.file, h.File(), false, func(pos logentry.StreamPos, event []byte) error {
-			if st.deleted.Contains(uint64(pos)) {
+		for _, seg := range st.segments {
+			if seg.live == 0 {
+				continue
+			}
+			h, oerr := s.disk.openRead(seg.file.path)
+			if oerr != nil {
+				failErr = diskerr.Corrupted(oerr)
+				return
+			}
+			fromFn := false
+			rerr := read(seg.first, seg.end, seg.file, h.File(), false, func(pos logentry.StreamPos, event []byte) error {
+				if st.deleted.Contains(uint64(pos)) {
+					return nil
+				}
+				if e := fn(pos, event); e != nil {
+					fromFn = true
+					return e
+				}
 				return nil
+			})
+			cerr := closeRead(&h)
+			if rerr != nil {
+				if fromFn {
+					readErr = rerr
+				} else {
+					failErr = rerr
+				}
 			}
-			if e := fn(pos, event); e != nil {
-				fromFn = true
-				return e
+			if cerr != nil {
+				closeErr = cerr
 			}
-			return nil
-		})
-		cerr := closeRead(&h)
-		if err != nil && !fromFn {
-			err = s.failLocked(err)
+			if rerr != nil || cerr != nil {
+				return
+			}
 		}
-		if err = s.failCloseLocked(err, cerr); err != nil {
-			return err
-		}
+	})
+	if checkErr != nil {
+		return checkErr
 	}
-	return nil
+	if toFail != nil {
+		return s.disk.fail(toFail)
+	}
+	if failErr != nil {
+		readErr = s.disk.fail(failErr)
+	}
+	return s.disk.failClose(readErr, closeErr)
 }
 
 // Sync makes every write before it durable: the events, the new segments and
 // streams, and the removed ones.
 func (s *Store) Sync() (err error) {
 	defer func() { s.reportIfBroken(err) }()
-	s.lockSyncing()
-	defer s.unlockSyncing()
-	return syncStore(s)
+	s.locks.lockSyncing()
+	defer s.locks.unlockSyncing()
+	return s.syncStore(false)
 }
 
-// all returns the streams of the Store, and then the dropped streams that it
-// keeps, in a fixed order.
-func (s *Store) all() []*stream {
-	out := make([]*stream, 0, len(s.streams)+len(s.dropped))
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		out = append(out, s.streams[id])
+// all returns the streams of the Store, and then the retained dropped streams
+// that it keeps, in a fixed order.
+func (m *storeMeta) all() []*stream {
+	out := make([]*stream, 0, len(m.streams)+len(m.dropped))
+	for _, id := range slices.Sorted(maps.Keys(m.streams)) {
+		out = append(out, m.streams[id])
 	}
-	return append(out, s.dropped...)
+	for _, entry := range m.dropped {
+		switch d := entry.(type) {
+		case retainedDrop:
+			out = append(out, d.st)
+		case removingDrop:
+		}
+	}
+	return out
 }
 
 // formatNumber returns the name of n: 20 decimal digits.

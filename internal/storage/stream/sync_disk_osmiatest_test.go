@@ -3,6 +3,7 @@
 package stream
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -139,7 +140,7 @@ func TestCrashWithAppendInterleavedDuringSync(t *testing.T) {
 				if syncErr != nil {
 					t.Fatalf("interleaved Sync: %v", syncErr)
 				}
-				if !s.streams[1].segments[0].dirty {
+				if !s.meta.streams[1].segments[0].dirty {
 					t.Fatal("seg0 cleared dirty despite interleaved Append during Sync")
 				}
 				appended[1] = append(appended[1], "e3", "e4")
@@ -221,4 +222,159 @@ func TestCrashWithAppendInterleavedDuringSync(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestCloseRefusesAppendBeforeFinalSync proves that Append called while Close
+// is blocked in its final segment Sync returns ErrClosed immediately and no
+// acknowledged event is lost after a crash (F1).
+func TestCloseRefusesAppendBeforeFinalSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := vfs.NewRecording(vfs.NewMem())
+		var blockSync atomic.Bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		enterOnce := sync.OnceFunc(func() { close(entered) })
+		relOnce := sync.OnceFunc(func() { close(release) })
+		defer relOnce()
+
+		fsys := &vfstest.HookFS{
+			Base: rec,
+			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Create(name)
+				if err != nil {
+					return nil, err
+				}
+				return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+					if blockSync.CompareAndSwap(true, false) {
+						enterOnce()
+						<-release
+					}
+					return base.Sync()
+				}}, nil
+			},
+		}
+		s := mustOpenMem(t, fsys, Options{SegmentSize: 1024})
+		if err := s.Append(1, 0, [][]byte{[]byte("e0")}); err != nil {
+			t.Fatal(err)
+		}
+		blockSync.Store(true)
+		appendDone := make(chan struct{})
+		var closeErr, appendErr error
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				closeErr = s.Close()
+				return nil
+			}
+			<-entered
+			appendErr = s.Append(1, 1, [][]byte{[]byte("e1")})
+			close(appendDone)
+			return nil
+		})
+		<-entered
+		synctest.Wait()
+		select {
+		case <-appendDone:
+		default:
+			relOnce()
+			_ = w.Wait()
+			t.Fatal("Append blocked while Close was in final Sync")
+		}
+		relOnce()
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+		if !errors.Is(appendErr, ErrClosed) {
+			t.Fatalf("Append during Close final Sync = %v, want ErrClosed", appendErr)
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := map[logentry.StreamID]StreamRoot{1: {End: 1}}
+		if err := Cut(disk, "streams", roots, 1); err != nil {
+			t.Fatalf("Cut after crash: %v", err)
+		}
+		after, err := Open(disk, "streams", roots, Options{SegmentSize: 1024})
+		if err != nil {
+			t.Fatalf("Open after crash: %v", err)
+		}
+		if got := scanAll(t, after, 1); !slices.Equal(got, []string{"e0"}) {
+			t.Fatalf("after crash stream 1 = %q, want [e0]", got)
+		}
+		if err := after.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestRemovalAdvancesDirGenerationsDurably crashes with LoseUnsynced right
+// after Reclaim removes a dropped stream directory (M21) or a previous
+// compaction file (M23) and confirms Open sees the removal durably.
+func TestRemovalAdvancesDirGenerationsDurably(t *testing.T) {
+	t.Run("dropped_stream_removal_syncs_root_dir", func(t *testing.T) {
+		rec := vfs.NewRecording(vfs.NewMem())
+		s := mustOpenMem(t, rec, Options{SegmentSize: 1024})
+		if err := errors.Join(
+			s.Append(1, 0, [][]byte{[]byte("e0")}),
+			s.Sync(),
+			s.Delete(1, 2, true, false, nil),
+			s.Reclaim(2, 1<<62),
+		); err != nil {
+			t.Fatal(err)
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := Open(disk, "streams", nil, Options{SegmentSize: 1024})
+		if err != nil {
+			t.Fatalf("Open after crash saw unsynced dropped stream directory: %v", err)
+		}
+		if err := after.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("prev_removal_syncs_stream_dir", func(t *testing.T) {
+		rec := vfs.NewRecording(vfs.NewMem())
+		opts := Options{SegmentSize: 32 + 10*18}
+		s := mustOpenMem(t, rec, opts)
+		var evs [][]byte
+		for i := range 12 {
+			evs = append(evs, fmt.Appendf(nil, "%02d", i))
+		}
+		if err := errors.Join(
+			s.Append(1, 0, evs),
+			s.Delete(1, 4, false, false, []logentry.StreamPosRange{{Start: 0, End: 7}}),
+			s.Sync(),
+			s.Reclaim(4, 5),
+			s.Reclaim(4, 1<<62),
+		); err != nil {
+			t.Fatal(err)
+		}
+		root, ok := s.Root(1)
+		if !ok {
+			t.Fatal("missing root for stream 1")
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := Open(disk, "streams", map[logentry.StreamID]StreamRoot{1: root}, opts)
+		if err != nil {
+			t.Fatalf("Open after crash saw unsynced prev file: %v", err)
+		}
+		if err := after.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

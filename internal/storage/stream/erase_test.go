@@ -31,7 +31,7 @@ func TestMaxSegmentBytesTracksOpenAppendCompactAndRemove(t *testing.T) {
 	if err := s.Append(1, 0, [][]byte{big}); err != nil {
 		t.Fatal(err)
 	}
-	bigSegSize := s.streams[1].segments[0].file.size
+	bigSegSize := s.meta.streams[1].segments[0].file.size
 	if bigSegSize <= segSize {
 		t.Fatalf("oversized segment size = %d, want > %d", bigSegSize, segSize)
 	}
@@ -96,7 +96,7 @@ func TestMaxSegmentBytesTracksOpenAppendCompactAndRemove(t *testing.T) {
 	if !ok {
 		t.Fatal("missing root for stream 2")
 	}
-	origSize := s2.streams[2].segments[0].file.size
+	origSize := s2.meta.streams[2].segments[0].file.size
 	if origSize <= segSize {
 		t.Fatalf("stream 2 seg 0 size = %d, want > %d", origSize, segSize)
 	}
@@ -137,7 +137,7 @@ func TestMaxSegmentBytesTracksOpenAppendCompactAndRemove(t *testing.T) {
 	if err := s2.Reclaim(5, 6); err != nil {
 		t.Fatal(err)
 	}
-	if s2.streams[2].segments[0].prev == nil {
+	if s2.meta.streams[2].segments[0].prev == nil {
 		t.Fatal("expected prev segment file after compaction")
 	}
 	if got := s2.MaxSegmentBytes(); got != origSize {
@@ -229,7 +229,7 @@ func TestRewriteGateRoomCheckAndMissingStampFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = reopened.Close() })
-		if got := reopened.streams[1].segments[0].deletedAt; got != opt.Some(5*time.Hour) {
+		if got := reopened.meta.streams[1].segments[0].deletedAt; got != opt.Some(5*time.Hour) {
 			t.Fatalf("fallback deletedAt = %v, want 5h", got)
 		}
 		wantEmitted := []SegStamp{
@@ -259,7 +259,7 @@ func TestRewriteGateRoomCheckAndMissingStampFallback(t *testing.T) {
 		if res, err := s.Maintain(2, 3); err != nil || res != (MaintenanceResult{}) {
 			t.Fatalf("InspectMode Maintain = (%+v, %v), want zero result", res, err)
 		}
-		if s.streams[1].segments[0].deletedAt.IsSome() {
+		if s.meta.streams[1].segments[0].deletedAt.IsSome() {
 			t.Fatal("InspectMode stamped segment")
 		}
 	})

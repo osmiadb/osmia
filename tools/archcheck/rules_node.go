@@ -33,6 +33,7 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/catalog",
 			"queryprocessor/sql/sysview",
 			"adjudicator",
+			"commithistory",
 			"journal",
 			"journal/commitlog",
 			"journal/mem",
@@ -152,7 +153,7 @@ var nodeComponents = map[string]Component{
 	},
 	"node/internal/refkv": {
 		MayUse: []string{
-			"adjudicator",
+			"commithistory",
 			"commitrequest",
 			"format/colpart",
 			"format/keyspace",

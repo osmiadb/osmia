@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/closeonce"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
@@ -96,7 +97,7 @@ type Journal interface {
 // the last read of a query, or to the commit of a transaction. A transaction
 // or a query that holds its snapshot longer fails with SNAPSHOT_EXPIRED. The
 // limit keeps bounded the old versions that a snapshot keeps on the disk.
-const HoldMax = 5 * time.Minute
+const HoldMax = commitrequest.HoldMax
 
 // defectStaleSnapshot gives a transaction that does not run alone, or a query,
 // the view of the state that the leader took for the snapshot before it.

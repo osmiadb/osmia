@@ -1,6 +1,24 @@
 package main
 
 var adjudicatorServerComponents = map[string]Component{
+	"keyrange": {
+		MayUse: []string{
+			"commitrequest",
+			"format/logentry",
+		},
+	},
+	"commithistory": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace/tablekey",
+			"format/logentry",
+			"keyrange",
+		},
+		MayTestUse: []string{
+			"format/keyspace",
+			"format/keyspace/bitmap",
+		},
+	},
 	"adjudicator": {
 		MayUse: []string{
 			"adjudicator/internal/dropfence",
@@ -9,6 +27,7 @@ var adjudicatorServerComponents = map[string]Component{
 			"adjudicator/internal/kvcache",
 			"adjudicator/internal/kvstage",
 			"adjudicator/internal/outboxstage",
+			"commithistory",
 			"commitrequest",
 			"format/keyspace",
 			"format/keyspace/bitmap",
@@ -16,6 +35,7 @@ var adjudicatorServerComponents = map[string]Component{
 			"format/keyspace/streamkey",
 			"format/keyspace/tablekey",
 			"format/logentry",
+			"keyrange",
 		},
 		MayTestUse: []string{
 			"format/keyspace/outboxkey",

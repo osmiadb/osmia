@@ -31,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -66,7 +66,7 @@ var errStop = errors.New("stop the scan")
 // Store is the projection of the Global Shard's catalog and SHARED tables.
 type Store struct {
 	store   *kv.EngineStore
-	history *adjudicator.CommitHistory
+	history *commithistory.CommitHistory
 	mem     *memlimit.Account
 
 	// shared holds the IDs of SHARED tables at the projection's catalog.
@@ -147,14 +147,14 @@ func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *mem
 	if ok && root.Published == global.LSN() && root.Catalog == global.CatalogVersion() {
 		r.root = root
 		r.leaderTime = global.LeaderTime()
-		r.history = adjudicator.NewCommitHistory(root.Published)
+		r.history = commithistory.NewCommitHistory(root.Published)
 		r.history.Reserve(mem)
 		if err := r.loadShared(); err != nil {
 			return nil, errors.Join(err, r.Close())
 		}
 		return r, nil
 	}
-	r.history = adjudicator.NewCommitHistory(global.LSN())
+	r.history = commithistory.NewCommitHistory(global.LSN())
 	r.history.Reserve(mem)
 	if err := r.Rebuild(global, false); err != nil {
 		return nil, errors.Join(err, r.Close())
@@ -765,7 +765,7 @@ func (s Source) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commi
 
 // CheckWatch checks watched SHARED-table reads taken at snapshot against the
 // projection's continuous-apply history and eviction floor.
-func (s *Store) CheckWatch(snapshot logentry.LSN, reads []commitrequest.Range) adjudicator.WatchHistoryResult {
+func (s *Store) CheckWatch(snapshot logentry.LSN, reads []commitrequest.Range) commithistory.WatchHistoryResult {
 	return s.history.CheckWatch(snapshot, reads)
 }
 

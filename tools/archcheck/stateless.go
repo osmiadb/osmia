@@ -48,10 +48,10 @@ type hubKey struct {
 // metric decreases, and remove entries for retired hubs or tags.
 var hubCeilings = map[hubKey]hubMetrics{
 	{rel: "internal/adjudicator", tag: ""}: {
-		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
+		SyncFields: 7, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
 	},
 	{rel: "internal/adjudicator", tag: "osmiatest"}: {
-		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
+		SyncFields: 7, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
 	},
 	{rel: "internal/node", tag: ""}: {
 		SyncFields: 5, AtomicFields: 2, ChanFields: 4, MapFields: 4, UnexpIfaceFlds: 1, MutablePkgVars: 2, LocalChan: 5,

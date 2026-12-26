@@ -1,24 +1,62 @@
-package adjudicator
+// Package commithistory implements the thread-safe, bounded write history
+// shared by leader OCC validation, post-apply Watch invalidation, and
+// non-conflicting backfill overlap detection.
+//
+// Invariants:
+//   - conflict holds applied writes declared for OCC conflict checks; both
+//     CheckConflict and CheckWatch inspect it.
+//   - watchOnly holds applied writes absent from the leader's declared conflict
+//     write set (for example, external catalog sync updates and replica
+//     entries); only CheckWatch inspects it.
+//   - pending holds unapplied leader-term conflict writes matched to applied
+//     entries by exact logentry.Ticket (term, lsn); only CheckConflict inspects
+//     it, and uncommitted entries never leak to CheckWatch.
+//   - backfill holds applied non-conflicting backfill writes; only the
+//     RowOriginWrites BuildAgain check inspects it (never CheckConflict for
+//     Reads/RebuildReads and never CheckWatch).
+//   - pendingBackfill holds unapplied leader-term backfill writes matched to
+//     applied entries by exact logentry.Ticket (term, lsn); only the
+//     RowOriginWrites BuildAgain check inspects it.
+//   - The sum of live bytes across all five lanes never exceeds max.
+//   - Evicting from conflict raises both conflict.limited and watchOnly.limited;
+//     evicting from watchOnly raises only watchOnly.limited; evicting from
+//     pending raises only conflict.limited; evicting from backfill or
+//     pendingBackfill raises only backfill.limited.
+//   - Pending entries are never superseded inside pending or pendingBackfill:
+//     each keeps its writes slice and retained byte count in the combined
+//     budget until dropThrough, dropTerm, or eviction, while the interval trees
+//     still index the highest live LSN per range. AddApplied therefore always
+//     moves a matching entry's writes into conflict or backfill even when a
+//     later pending entry wrote the same range and is later replaced on
+//     failover.
+//   - Every owner of a CommitHistory must feed AddApplied (and DropTermPending
+//     or ResetWatchFloor when a term ends or a snapshot is installed) so
+//     pending lanes drain into the applied lanes instead of accumulating for
+//     the term.
+//   - SetSizeObserver registers a leaf callback invoked with Size() whenever
+//     a mutation changes the combined live byte count across lanes.
+//   - The package performs no map iteration, wall-clock read, or randomness, so
+//     all behavior is deterministic.
+package commithistory
 
 import (
-	"bytes"
-	"slices"
+	"fmt"
 	"sort"
 	"sync"
 	"unsafe"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/entrywrites"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/keyrange"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// maxHistoryBytes is the combined budget of the history for one shard across
-// conflict, watch-only, pending, backfill, and pending-backfill lanes, counted
-// as rangeSize counts ranges.
-const maxHistoryBytes = 128 << 20
+// MaxHistoryBytes is the default combined budget of the history for one shard
+// across conflict, watch-only, pending, backfill, and pending-backfill lanes,
+// counted as keyrange.Range.Size counts ranges.
+const MaxHistoryBytes = 128 << 20
 
 // appliedTailCap bounds the ring buffer of recently applied Tickets used to
 // match an apply-before-RecordPending interleaving under the same term.
@@ -38,12 +76,6 @@ const (
 	// watch floor or an entry evicted from either applied lane.
 	WatchHistoryTrimmed
 )
-
-// DeriveEntryWrites deterministically derives the tracked write ranges of
-// mutations for CommitHistory.
-func DeriveEntryWrites(mutations []logentry.Mutation) []commitrequest.Range {
-	return entrywrites.Derive(mutations)
-}
 
 // history is a FIFO eviction queue of entries ordered by LSN paired with two
 // maxLSN-augmented Interval B-Trees. Separating single-key point writes
@@ -69,9 +101,9 @@ type history struct {
 	count   int
 	dead    int
 	// points indexes live single-key writes ([k, k\x00)).
-	points intervalTree
+	points keyrange.Tree
 	// spans indexes live non-point write ranges.
-	spans intervalTree
+	spans keyrange.Tree
 	// floor is the continuous-apply lower bound LSN of this lane.
 	floor logentry.LSN
 	// limited is the LSN of the last entry dropped for budget enforcement that
@@ -91,7 +123,7 @@ type fifoEntry struct {
 	// term is the leader term of a pending entry, or 0 for applied lanes.
 	term logentry.Term
 	// writes are the ranges that the entry wrote, or nil when dead.
-	writes []keyRange
+	writes []keyrange.Range
 	// size is the bytes of the entry's non-superseded ranges, and live their
 	// count.
 	size int64
@@ -104,11 +136,11 @@ type fifoEntry struct {
 // one. When allowSupersede is false, older entries keep their writes and byte
 // count until dropped or evicted while the interval trees still index the max
 // live LSN per range.
-func (h *history) addNoEvict(term logentry.Term, lsn logentry.LSN, writes []commitrequest.Range, allowSupersede bool, onAdd func(keyRange)) {
+func (h *history) addNoEvict(term logentry.Term, lsn logentry.LSN, writes []commitrequest.Range, allowSupersede bool, onAdd func(keyrange.Range)) {
 	var e fifoEntry
 	for _, w := range writes {
-		r := keyRangeOf(w)
-		if empty(r) {
+		r := keyrange.Of(w)
+		if r.Empty() {
 			continue
 		}
 		if onAdd != nil {
@@ -119,10 +151,10 @@ func (h *history) addNoEvict(term logentry.Term, lsn logentry.LSN, writes []comm
 	h.insertEntry(term, lsn, e)
 }
 
-func (h *history) addRangesNoEvict(term logentry.Term, lsn logentry.LSN, writes []keyRange, allowSupersede bool, onAdd func(keyRange)) {
+func (h *history) addRangesNoEvict(term logentry.Term, lsn logentry.LSN, writes []keyrange.Range, allowSupersede bool, onAdd func(keyrange.Range)) {
 	var e fifoEntry
 	for _, r := range writes {
-		if empty(r) {
+		if r.Empty() {
 			continue
 		}
 		if onAdd != nil {
@@ -133,19 +165,19 @@ func (h *history) addRangesNoEvict(term logentry.Term, lsn logentry.LSN, writes 
 	h.insertEntry(term, lsn, e)
 }
 
-func (h *history) recordRange(e *fifoEntry, lsn logentry.LSN, r keyRange, capHint int, allowSupersede bool) {
+func (h *history) recordRange(e *fifoEntry, lsn logentry.LSN, r keyrange.Range, capHint int, allowSupersede bool) {
 	t := &h.spans
-	if point(r) {
+	if r.IsPoint() {
 		t = &h.points
 	}
-	prev, found := t.upsert(r, lsn)
+	prev, found := t.Upsert(r, lsn)
 	if found && prev >= lsn {
 		return
 	}
 	if e.writes == nil {
-		e.writes = make([]keyRange, 0, capHint)
+		e.writes = make([]keyrange.Range, 0, capHint)
 	}
-	n := rangeSize(r)
+	n := r.Size()
 	e.writes = append(e.writes, r)
 	e.size += n
 	e.live++
@@ -197,40 +229,40 @@ func (h *history) evictOneLive() logentry.LSN {
 	return 0
 }
 
-func (h *history) deleteTreeEntries(ws []keyRange, lsn logentry.LSN) {
+func (h *history) deleteTreeEntries(ws []keyrange.Range, lsn logentry.LSN) {
 	for _, r := range ws {
-		if point(r) {
-			h.points.deleteIfLSN(r, lsn)
+		if r.IsPoint() {
+			h.points.DeleteIfLSN(r, lsn)
 		} else {
-			h.spans.deleteIfLSN(r, lsn)
+			h.spans.DeleteIfLSN(r, lsn)
 		}
 	}
 }
 
-func (h *history) hasExactAtLeast(r keyRange, lsn logentry.LSN) bool {
-	if empty(r) {
+func (h *history) hasExactAtLeast(r keyrange.Range, lsn logentry.LSN) bool {
+	if r.Empty() {
 		return true
 	}
 	t := &h.spans
-	if point(r) {
+	if r.IsPoint() {
 		t = &h.points
 	}
-	got, ok := t.lookupLSN(r)
+	got, ok := t.LookupLSN(r)
 	return ok && got >= lsn
 }
 
 // supersedeRangeIfAtMost removes r from h when its stored live LSN is <= maxLSN.
-func (h *history) supersedeRangeIfAtMost(r keyRange, maxLSN logentry.LSN) {
+func (h *history) supersedeRangeIfAtMost(r keyrange.Range, maxLSN logentry.LSN) {
 	t := &h.spans
-	if point(r) {
+	if r.IsPoint() {
 		t = &h.points
 	}
-	prev, ok := t.lookupLSN(r)
+	prev, ok := t.LookupLSN(r)
 	if !ok || prev > maxLSN {
 		return
 	}
-	if t.deleteIfLSN(r, prev) {
-		h.supersede(prev, rangeSize(r))
+	if t.DeleteIfLSN(r, prev) {
+		h.supersede(prev, r.Size())
 	}
 }
 
@@ -324,9 +356,9 @@ func (h *history) at(i int) *fifoEntry {
 }
 
 // release takes the ranges ws out of retained and ranges.
-func (h *history) release(ws []keyRange) {
+func (h *history) release(ws []keyrange.Range) {
 	for _, r := range ws {
-		h.retained -= rangeSize(r)
+		h.retained -= r.Size()
 	}
 	h.ranges -= int64(len(ws))
 }
@@ -345,11 +377,11 @@ func (h *history) compact() {
 }
 
 // Bytes of memory held apart from key bytes: a queue entry, a retained range,
-// and a tree item (whose nodes are at least half full).
+// a tree item (whose nodes are at least half full), and an applied tail entry.
 const (
 	entryBytes    = int64(unsafe.Sizeof(fifoEntry{}))
-	keyRangeBytes = int64(unsafe.Sizeof(keyRange{}))
-	treeItemBytes = 2 * int64(unsafe.Sizeof(intervalItem{}))
+	keyRangeBytes = int64(unsafe.Sizeof(keyrange.Range{}))
+	treeItemBytes = 2 * int64(unsafe.Sizeof(keyrange.Item{}))
 	ticketBytes   = int64(unsafe.Sizeof(appliedEntry{}))
 )
 
@@ -359,7 +391,7 @@ type appliedEntry struct {
 }
 
 func (h *history) memory() int64 {
-	items := int64(h.points.count + h.spans.count)
+	items := int64(h.points.Count() + h.spans.Count())
 	return h.retained + int64(len(h.entries))*entryBytes + h.ranges*keyRangeBytes + items*treeItemBytes
 }
 
@@ -368,8 +400,8 @@ func (h *history) clear() {
 	h.head = 0
 	h.count = 0
 	h.dead = 0
-	h.points = intervalTree{}
-	h.spans = intervalTree{}
+	h.points = keyrange.Tree{}
+	h.spans = keyrange.Tree{}
 	h.size = 0
 	h.retained, h.ranges = 0, 0
 }
@@ -431,11 +463,11 @@ func (h *history) overlapsAfterVisits(r commitrequest.Range, snapshot logentry.L
 	if r.ReverseRows != nil {
 		return h.reverseOverlapsAfter(r, snapshot, visits)
 	}
-	k := keyRangeOf(r)
-	if empty(k) {
+	k := keyrange.Of(r)
+	if k.Empty() {
 		return false
 	}
-	return h.points.overlapsAfterVisits(k, snapshot, visits) || h.spans.overlapsAfterVisits(k, snapshot, visits)
+	return h.points.OverlapsAfterVisits(k, snapshot, visits) || h.spans.OverlapsAfterVisits(k, snapshot, visits)
 }
 
 func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.LSN, visits *int) bool {
@@ -444,10 +476,10 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 		rowID, ok := tablekey.DecodeBitmapReverseSuffix(key[len(prefix):])
 		return ok && rows.Contains(uint64(rowID))
 	}
-	if h.points.anyPointInRangeAfter(r.Lower, r.Upper, snapshot, pt, visits) {
+	if h.points.AnyPointInRangeAfter(r.Lower, r.Upper, snapshot, pt, visits) {
 		return true
 	}
-	return h.spans.anyOverlapAfter(keyRangeOf(r), snapshot, func(w keyRange) bool {
+	return h.spans.AnyOverlapAfter(keyrange.Of(r), snapshot, func(w keyrange.Range) bool {
 		lo, hi, ok := tablekey.BitmapReverseRowRange(prefix, w.Lower, w.Upper)
 		return ok && rows.HasAnyInRange(uint64(lo), uint64(hi))
 	}, visits)
@@ -456,40 +488,6 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 // CommitHistory is a thread-safe, bounded write history shared by leader OCC
 // validation, post-apply Watch invalidation, and non-conflicting backfill
 // overlap detection.
-//
-// Invariants:
-//   - conflict holds applied writes declared for OCC conflict checks; both
-//     CheckConflict and CheckWatch inspect it.
-//   - watchOnly holds applied writes absent from the leader's declared conflict
-//     write set (for example, external catalog sync updates and replica
-//     entries); only CheckWatch inspects it.
-//   - pending holds unapplied leader-term conflict writes matched to applied
-//     entries by exact logentry.Ticket (term, lsn); only CheckConflict inspects
-//     it, and uncommitted entries never leak to CheckWatch.
-//   - backfill holds applied non-conflicting backfill writes; only the
-//     RowOriginWrites BuildAgain check inspects it (never CheckConflict for
-//     Reads/RebuildReads and never CheckWatch).
-//   - pendingBackfill holds unapplied leader-term backfill writes matched to
-//     applied entries by exact logentry.Ticket (term, lsn); only the
-//     RowOriginWrites BuildAgain check inspects it.
-//   - The sum of live bytes across all five lanes never exceeds max.
-//   - Evicting from conflict raises both conflict.limited and watchOnly.limited;
-//     evicting from watchOnly raises only watchOnly.limited; evicting from
-//     pending raises only conflict.limited; evicting from backfill or
-//     pendingBackfill raises only backfill.limited.
-//   - Pending entries are never superseded inside pending or pendingBackfill:
-//     each keeps its writes slice and retained byte count in the combined
-//     budget until dropThrough, dropTerm, or eviction, while the interval trees
-//     still index the highest live LSN per range. AddApplied therefore always
-//     moves a matching entry's writes into conflict or backfill even when a
-//     later pending entry wrote the same range and is later replaced on
-//     failover.
-//   - Every owner of a CommitHistory must feed AddApplied (and DropTermPending
-//     or ResetWatchFloor when a term ends or a snapshot is installed) so
-//     pending lanes drain into the applied lanes instead of accumulating for
-//     the term.
-//   - SetSizeObserver registers a leaf callback invoked with Size() whenever
-//     a mutation changes the combined live byte count across lanes.
 type CommitHistory struct {
 	mu              sync.RWMutex
 	conflict        history
@@ -509,14 +507,14 @@ type CommitHistory struct {
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
 // is floor, bounded at the 128 MiB per-shard history budget.
 func NewCommitHistory(floor logentry.LSN) *CommitHistory {
-	return NewCommitHistoryWithBudget(floor, testport.WatchHistoryBudget(maxHistoryBytes))
+	return NewCommitHistoryWithBudget(floor, testport.WatchHistoryBudget(MaxHistoryBytes))
 }
 
 // NewCommitHistoryWithBudget returns an empty CommitHistory with floor and
-// combined byte budget maxBytes (defaulting to maxHistoryBytes when <= 0).
+// combined byte budget maxBytes (defaulting to MaxHistoryBytes when <= 0).
 func NewCommitHistoryWithBudget(floor logentry.LSN, maxBytes int64) *CommitHistory {
 	if maxBytes <= 0 {
-		maxBytes = maxHistoryBytes
+		maxBytes = MaxHistoryBytes
 	}
 	return &CommitHistory{
 		conflict:        history{floor: floor},
@@ -550,17 +548,6 @@ func (c *CommitHistory) finishMutationLocked(prev int64) {
 			c.onSize(sz)
 		}
 	}
-}
-
-func (c *CommitHistory) setMax(maxBytes int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	defer c.finishMutationLocked(c.totalSizeLocked())
-	if maxBytes <= 0 {
-		maxBytes = maxHistoryBytes
-	}
-	c.max = maxBytes
-	c.evictToBudgetLocked()
 }
 
 func (c *CommitHistory) evictToBudgetLocked() {
@@ -636,7 +623,7 @@ func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []c
 // into backfill (leaving watchOnly intact). If a different entry won that LSN,
 // or if ticket belongs to an already-ended term, the writes are dropped.
 //
-// While the active term holds the Adjudicator's serial token across Append and
+// While the active term holds the owner's serial token across Append and
 // RecordPendingWithBackfill, no later entry of that term can be appended (or
 // applied) until this call returns; more than appliedTailCap later applies
 // before it is therefore unreachable for the active term, and an ended term
@@ -669,7 +656,7 @@ func (c *CommitHistory) RecordPendingWithBackfill(ticket logentry.Ticket, confli
 			return
 		}
 		if len(conflictWrites) > 0 {
-			c.conflict.addNoEvict(0, lsn, conflictWrites, true, func(r keyRange) {
+			c.conflict.addNoEvict(0, lsn, conflictWrites, true, func(r keyrange.Range) {
 				c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 			})
 		}
@@ -711,7 +698,7 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 	c.recordAppliedTicketLocked(ticket)
 
 	if ev, found := c.pending.dropThrough(lsn); found && ev.term == ticket.Term() {
-		c.conflict.addRangesNoEvict(0, lsn, ev.writes, true, func(r keyRange) {
+		c.conflict.addRangesNoEvict(0, lsn, ev.writes, true, func(r keyrange.Range) {
 			c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 		})
 	}
@@ -721,8 +708,8 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 	if len(watchWrites) > 0 {
 		var watchOnly []commitrequest.Range
 		for _, w := range watchWrites {
-			r := keyRangeOf(w)
-			if empty(r) || c.conflict.hasExactAtLeast(r, lsn) {
+			r := keyrange.Of(w)
+			if r.Empty() || c.conflict.hasExactAtLeast(r, lsn) {
 				continue
 			}
 			watchOnly = append(watchOnly, w)
@@ -767,7 +754,7 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 	if lsn > c.appliedLSN {
 		c.appliedLSN = lsn
 	}
-	c.conflict.addNoEvict(0, lsn, writes, true, func(r keyRange) {
+	c.conflict.addNoEvict(0, lsn, writes, true, func(r keyrange.Range) {
 		c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 	})
 	c.evictToBudgetLocked()
@@ -867,6 +854,52 @@ func (c *CommitHistory) SetSizeObserver(fn func(int64)) {
 	}
 }
 
+// DecideConflict evaluates OCC read conflicts (Reads after Snapshot, then
+// RebuildReads after RebuildReads.Snapshot) and non-conflicting backfill
+// overlaps (RowOriginWrites against backfill and pendingBackfill after
+// max(Snapshot, RebuildReads.Snapshot)).
+//
+// Reads and RebuildReads never inspect backfill or pendingBackfill. Eviction
+// of a backfill entry above max(Snapshot, RebuildReads.Snapshot) fails closed
+// with BuildAgain so writers rebuild and observe the committed backfill state.
+func (c *CommitHistory) DecideConflict(occFloor, appendedLSN, catalogLSN logentry.LSN, req commitrequest.Request) (commitrequest.Answer, bool) {
+	if len(req.Reads) == 0 && req.RebuildReads.Empty() && len(req.RowOriginWrites) == 0 {
+		return commitrequest.Answer{}, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if r, idx, ok := c.checkConflictLocked(occFloor, req.Snapshot, req.Reads); ok {
+		if r != commitrequest.Conflict {
+			idx = 0
+		}
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r, LSN: appendedLSN, Read: idx}, true
+	}
+	if r, j, ok := c.checkConflictLocked(occFloor, req.RebuildReads.Snapshot, req.RebuildReads.Ranges); ok {
+		if r != commitrequest.Conflict {
+			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r, LSN: appendedLSN}, true
+		}
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r, LSN: appendedLSN, Read: len(req.Reads) + j}, true
+	}
+	if len(req.RowOriginWrites) > 0 {
+		anchor := max(req.Snapshot, req.RebuildReads.Snapshot)
+		if anchor < occFloor || anchor < c.backfill.floor || anchor < c.backfill.limited {
+			return commitrequest.Answer{
+				Kind:    commitrequest.BuildAgain,
+				Catalog: max(catalogLSN, appendedLSN, occFloor, c.backfill.floor),
+			}, true
+		}
+		for _, r := range req.RowOriginWrites {
+			if c.backfill.overlapsAfter(r, anchor) || c.pendingBackfill.overlapsAfter(r, anchor) {
+				return commitrequest.Answer{
+					Kind:    commitrequest.BuildAgain,
+					Catalog: max(catalogLSN, appendedLSN),
+				}, true
+			}
+		}
+	}
+	return commitrequest.Answer{}, false
+}
+
 // CheckConflict checks reads taken at snapshot against occFloor, conflict
 // floor, conflict lane evictions, and writes in conflict and pending after
 // snapshot.
@@ -932,6 +965,21 @@ func (c *CommitHistory) Size() int64 {
 	return c.totalSizeLocked()
 }
 
+// MaxBytes returns the combined byte budget configured for c.
+func (c *CommitHistory) MaxBytes() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.max
+}
+
+// Memory returns the estimated memory in bytes held by c across all lanes and
+// the applied ticket ring, matching the value charged to Reserve.
+func (c *CommitHistory) Memory() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.memoryLocked()
+}
+
 // Floor returns the current continuous-apply conflict floor LSN of c.
 func (c *CommitHistory) Floor() logentry.LSN {
 	c.mu.RLock()
@@ -953,75 +1001,28 @@ func (c *CommitHistory) AppliedLSN() logentry.LSN {
 	return c.appliedLSN
 }
 
-// keyRangeOf returns the two ends of r.
-func keyRangeOf(r commitrequest.Range) keyRange { return keyRange{Lower: r.Lower, Upper: r.Upper} }
-
-// point reports whether r is the range of the key Lower alone.
-func point(r keyRange) bool {
-	n := len(r.Lower)
-	return len(r.Upper) == n+1 && r.Upper[n] == 0 && bytes.Equal(r.Upper[:n], r.Lower)
-}
-
-// empty reports whether r holds no key.
-func empty(r keyRange) bool {
-	return r.Upper != nil && bytes.Compare(r.Lower, r.Upper) >= 0
-}
-
-// rangeSize returns the bytes counted for r in the history.
-func rangeSize(r keyRange) int64 {
-	if point(r) {
-		return int64(len(r.Lower))
+// CheckInvariants verifies B-Tree ordering, occupancy, uniform leaf depth, and
+// summary metadata invariants across all five lanes of c.
+func (c *CommitHistory) CheckInvariants() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	lanes := [5]struct {
+		name string
+		h    *history
+	}{
+		{"conflict", &c.conflict},
+		{"watchOnly", &c.watchOnly},
+		{"pending", &c.pending},
+		{"backfill", &c.backfill},
+		{"pendingBackfill", &c.pendingBackfill},
 	}
-	return int64(len(r.Lower) + len(r.Upper))
-}
-
-// rangeSet holds ranges ordered by their Lower keys for binary search.
-type rangeSet struct {
-	ranges []commitrequest.Range
-	reach  [][]byte
-	size   int64
-}
-
-func newRangeSet(ranges []commitrequest.Range) *rangeSet {
-	sorted := make([]commitrequest.Range, 0, len(ranges))
-	var size int64
-	for _, r := range ranges {
-		if k := keyRangeOf(r); !empty(k) {
-			sorted = append(sorted, r)
-			size += rangeSize(k)
+	for _, lane := range lanes {
+		if err := lane.h.points.CheckInvariants(); err != nil {
+			return fmt.Errorf("%s points: %w", lane.name, err)
+		}
+		if err := lane.h.spans.CheckInvariants(); err != nil {
+			return fmt.Errorf("%s spans: %w", lane.name, err)
 		}
 	}
-	slices.SortFunc(sorted, func(a, b commitrequest.Range) int { return bytes.Compare(a.Lower, b.Lower) })
-	reach := make([][]byte, len(sorted))
-	var last []byte
-	for i, r := range sorted {
-		if i == 0 || (last != nil && (r.Upper == nil || bytes.Compare(r.Upper, last) > 0)) {
-			last = r.Upper
-		}
-		reach[i] = last
-	}
-	return &rangeSet{ranges: sorted, reach: reach, size: size}
-}
-
-func (s *rangeSet) overlaps(o *rangeSet) bool {
-	small, large := s, o
-	if len(small.ranges) > len(large.ranges) {
-		small, large = large, small
-	}
-	if len(small.ranges) == 0 {
-		return false
-	}
-	return slices.ContainsFunc(small.ranges, large.holds)
-}
-
-func (s *rangeSet) holds(r commitrequest.Range) bool {
-	i := len(s.ranges)
-	if r.Upper != nil {
-		i = sort.Search(len(s.ranges), func(i int) bool { return bytes.Compare(s.ranges[i].Lower, r.Upper) >= 0 })
-	}
-	if i == 0 {
-		return false
-	}
-	reach := s.reach[i-1]
-	return reach == nil || bytes.Compare(reach, r.Lower) > 0
+	return nil
 }

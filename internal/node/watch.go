@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -70,7 +70,7 @@ func (r nodeWatchRegistry) CheckLocalHistory(shardID ids.ShardID, baseLSN logent
 	if sh == nil || sh.history == nil {
 		return queryprocessor.WatchHistoryTrimmed
 	}
-	return fromAdjWatchHistory(sh.history.CheckWatch(baseLSN, reads))
+	return fromCommitHistoryWatch(sh.history.CheckWatch(baseLSN, reads))
 }
 
 func (r nodeWatchRegistry) CheckRefHistory(baseRefLSN logentry.LSN, reads []commitrequest.Range) queryprocessor.WatchHistoryResult {
@@ -80,7 +80,7 @@ func (r nodeWatchRegistry) CheckRefHistory(baseRefLSN logentry.LSN, reads []comm
 	if r.n.ref == nil {
 		return queryprocessor.WatchHistoryTrimmed
 	}
-	return fromAdjWatchHistory(r.n.ref.CheckWatch(baseRefLSN, reads))
+	return fromCommitHistoryWatch(r.n.ref.CheckWatch(baseRefLSN, reads))
 }
 
 func (r nodeWatchRegistry) RecordEvent(shardID ids.ShardID, outcome queryprocessor.WatchOutcome) {
@@ -220,13 +220,13 @@ func fromWatchregWake(ev watchreg.WakeEvent) queryprocessor.WatchWakeEvent {
 	}
 }
 
-func fromAdjWatchHistory(res adjudicator.WatchHistoryResult) queryprocessor.WatchHistoryResult {
+func fromCommitHistoryWatch(res commithistory.WatchHistoryResult) queryprocessor.WatchHistoryResult {
 	switch res {
-	case adjudicator.WatchHistoryClean:
+	case commithistory.WatchHistoryClean:
 		return queryprocessor.WatchHistoryClean
-	case adjudicator.WatchHistoryChanged:
+	case commithistory.WatchHistoryChanged:
 		return queryprocessor.WatchHistoryChanged
-	case adjudicator.WatchHistoryTrimmed:
+	case commithistory.WatchHistoryTrimmed:
 		return queryprocessor.WatchHistoryTrimmed
 	}
 	return queryprocessor.WatchHistoryTrimmed

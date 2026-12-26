@@ -178,6 +178,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
@@ -323,7 +324,7 @@ type shardUnit struct {
 	run        *journalRun
 	applyMu    sync.Mutex
 	saved      logentry.LSN
-	history    *adjudicator.CommitHistory
+	history    *commithistory.CommitHistory
 	historyMem *memlimit.Account
 	// state holds the term and Adjudicator that the node leads on the shard,
 	// or nil while the node does not lead the shard or is not ready.
@@ -659,7 +660,7 @@ func open(o Options) (*Node, error) {
 		if machines[i] != nil {
 			saved = machines[i].AppliedLSN()
 		}
-		hist := adjudicator.NewCommitHistory(saved)
+		hist := commithistory.NewCommitHistory(saved)
 		histMem := memory.Reservation()
 		hist.Reserve(histMem)
 		shards = append(shards, &shardUnit{

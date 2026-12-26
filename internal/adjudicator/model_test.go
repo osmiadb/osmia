@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/keyrange"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -173,7 +174,7 @@ type modelEntry struct {
 // overlap reports whether the ranges a and b hold a key in common. It does
 // not sort or index: it compares the ends of the two ranges.
 func overlap(a, b Range) bool {
-	if empty(keyRangeOf(a)) || empty(keyRangeOf(b)) {
+	if keyrange.Of(a).Empty() || keyrange.Of(b).Empty() {
 		return false
 	}
 	return (b.Upper == nil || bytes.Compare(a.Lower, b.Upper) < 0) && (a.Upper == nil || bytes.Compare(b.Lower, a.Upper) < 0)
@@ -343,7 +344,7 @@ func (m *budgetModel) add(lsn logentry.LSN, writes []Range) {
 	}
 	var total int64
 	for _, w := range writes {
-		if !empty(keyRangeOf(w)) {
+		if !keyrange.Of(w).Empty() {
 			total += rangeBytes(w)
 		}
 	}
@@ -353,7 +354,7 @@ func (m *budgetModel) add(lsn logentry.LSN, writes []Range) {
 	}
 	e := budgetEntry{lsn: lsn}
 	for _, w := range writes {
-		if empty(keyRangeOf(w)) {
+		if keyrange.Of(w).Empty() {
 			continue
 		}
 		k, n := rangeKey(w), rangeBytes(w)
@@ -404,7 +405,7 @@ func (m *budgetModel) addPendingAndApply(lsn logentry.LSN, writes []Range) {
 	var dedup []Range
 	var pendingSize int64
 	for _, w := range writes {
-		if empty(keyRangeOf(w)) {
+		if keyrange.Of(w).Empty() {
 			continue
 		}
 		k := rangeKey(w)
@@ -433,17 +434,6 @@ func (m *budgetModel) addPendingAndApply(lsn logentry.LSN, writes []Range) {
 		return
 	}
 	m.add(lsn, dedup)
-}
-
-// liveEntries returns the number of the entries that count a range.
-func (m *budgetModel) liveEntries() int {
-	n := 0
-	for _, e := range m.entries {
-		if e.live > 0 {
-			n++
-		}
-	}
-	return n
 }
 
 // rangeBytes returns the bytes that r counts: the key of a point, and both
@@ -540,9 +530,8 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 		r := rand.New(rand.NewPCG(seed, 7))
 		floor := logentry.LSN(r.IntN(3))
 		j := newJournal(floor)
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10})
 		const budget = 6
-		a.hist.setMax(budget)
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10, MaxHistoryBytes: budget})
 		m := &model{floor: floor, appended: floor, kept: budgetModel{max: budget}, highest: 10}
 		for i := range 300 {
 			if r.IntN(5) == 0 {
@@ -596,176 +585,4 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 			t.Errorf("no request got the answer of %s; the answers were %v", key, seen)
 		}
 	}
-}
-
-// TestCommitHistoryMatchesReferenceModelAcrossDeepTrees compares history
-// directly against a simple ground-truth slice model across multi-level
-// B-Trees, mixing point writes, hot-key overwrites across multiple LSNs,
-// DeleteRange spans, unbounded upper ranges, exact adjacent boundaries, empty
-// ranges, and FIFO eviction cycles.
-func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
-	// Build a deterministic key pool with adjacent prefixes and hot keys.
-	const numKeys = 180
-	keyPool := make([][]byte, numKeys)
-	keyPool[0] = nil
-	for i := 1; i < numKeys; i++ {
-		keyPool[i] = fmt.Appendf(nil, "k%03d", i)
-	}
-	hotKeys := [][]byte{[]byte("k010"), []byte("k050"), []byte("k100")}
-
-	genRange := func(r *rand.Rand) Range {
-		switch r.IntN(10) {
-		case 0, 1:
-			// Hot point key to force overwrites across LSNs.
-			return Point(hotKeys[r.IntN(len(hotKeys))])
-		case 2, 3, 4:
-			// General point key across wide key space.
-			return Point(keyPool[r.IntN(len(keyPool))])
-		case 5, 6:
-			// Bounded span (including adjacent and wide DeleteRange-like spans).
-			lo := keyPool[r.IntN(len(keyPool))]
-			hi := keyPool[r.IntN(len(keyPool))]
-			return Range{Lower: lo, Upper: hi}
-		case 7:
-			// Adjacent boundary span [k_i, k_{i+1}) or [k_i, k_i\x00\x00).
-			i := r.IntN(len(keyPool) - 1)
-			return Range{Lower: keyPool[i], Upper: keyPool[i+1]}
-		case 8:
-			// Unbounded upper range (Upper == nil).
-			return Range{Lower: keyPool[r.IntN(len(keyPool))]}
-		default:
-			// Hot DeleteRange span overwritten across LSNs.
-			return Range{Lower: []byte("k040"), Upper: []byte("k060")}
-		}
-	}
-
-	type refEntry struct {
-		lsn    logentry.LSN
-		writes []Range
-	}
-
-	var seenConflictFirst, seenConflictLater, seenClean, seenLimit, seenFloor int
-	var maxPoints, maxSpans int
-
-	for _, cfg := range []struct {
-		seed   uint64
-		budget int64
-		steps  int
-	}{
-		{seed: 1, budget: 80, steps: 600},
-		{seed: 2, budget: 600, steps: 1000},
-		{seed: 3, budget: 2400, steps: 1400},
-	} {
-		r := rand.New(rand.NewPCG(cfg.seed, 761))
-		floor := logentry.LSN(r.IntN(4))
-		h := NewCommitHistoryWithBudget(floor, cfg.budget)
-		var ref []refEntry
-		kept := budgetModel{max: cfg.budget}
-		lsn := floor
-
-		for step := range cfg.steps {
-			// Commit a new entry with 0..6 write ranges (sometimes with duplicates).
-			nw := r.IntN(7)
-			writes := make([]Range, nw)
-			for i := range nw {
-				if i > 0 && r.IntN(5) == 0 {
-					writes[i] = writes[i-1]
-				} else {
-					writes[i] = genRange(r)
-				}
-			}
-			lsn++
-			h.Add(lsn, writes)
-
-			ref = append(ref, refEntry{lsn: lsn, writes: writes})
-			kept.add(lsn, writes)
-			refLimited := kept.limited
-
-			if h.Size() != kept.size || h.conflict.limited != refLimited || h.conflict.count-h.conflict.dead != kept.liveEntries() {
-				t.Fatalf("seed %d step %d: history=(size=%d limited=%d live entries=%d), ref=(%d, %d, %d)",
-					cfg.seed, step, h.Size(), h.conflict.limited, h.conflict.count-h.conflict.dead, kept.size, refLimited, kept.liveEntries())
-			}
-			maxPoints = max(maxPoints, h.conflict.points.count)
-			maxSpans = max(maxSpans, h.conflict.spans.count)
-
-			// Check 4 random validation queries against the ground-truth slice model.
-			for range 4 {
-				low := max(int(floor)-1, 0)
-				snap := logentry.LSN(low + r.IntN(int(lsn)-low+2))
-				nr := r.IntN(6)
-				reads := make([]Range, nr)
-				for i := range nr {
-					reads[i] = genRange(r)
-				}
-
-				gotReason, gotRead, gotAbort := h.CheckConflict(floor, snap, reads)
-				var wantReason commitrequest.Reason
-				var wantRead int
-				var wantAbort bool
-				switch {
-				case nr == 0:
-				case snap < floor:
-					wantReason, wantAbort = BeforeFloor, true
-				case snap < refLimited:
-					wantReason, wantAbort = HistoryLimit, true
-				default:
-					for ri, rd := range reads {
-						if empty(keyRangeOf(rd)) {
-							continue
-						}
-						for _, e := range ref {
-							if e.lsn <= snap {
-								continue
-							}
-							for _, w := range e.writes {
-								if overlap(w, rd) {
-									wantReason, wantRead, wantAbort = Conflict, ri, true
-									break
-								}
-							}
-							if wantAbort {
-								break
-							}
-						}
-						if wantAbort {
-							break
-						}
-					}
-				}
-
-				if gotAbort != wantAbort || gotReason != wantReason || gotRead != wantRead {
-					t.Fatalf("seed %d step %d snap %d reads %+v: got (%d, %d, %t), want (%d, %d, %t)",
-						cfg.seed, step, snap, reads, gotReason, gotRead, gotAbort, wantReason, wantRead, wantAbort)
-				}
-				switch {
-				case !gotAbort:
-					seenClean++
-				case gotReason == BeforeFloor:
-					seenFloor++
-				case gotReason == HistoryLimit:
-					seenLimit++
-				case gotReason == Conflict && gotRead == 0:
-					seenConflictFirst++
-				case gotReason == Conflict && gotRead > 0:
-					seenConflictLater++
-				}
-			}
-
-			if step%100 == 0 || step == cfg.steps-1 {
-				verifyTreeInvariants(t, &h.conflict.points)
-				verifyTreeInvariants(t, &h.conflict.spans)
-			}
-		}
-	}
-
-	if seenClean == 0 || seenFloor == 0 || seenLimit == 0 || seenConflictFirst == 0 || seenConflictLater == 0 {
-		t.Fatalf("missing outcome coverage: clean=%d floor=%d limit=%d conflict0=%d conflictLater=%d",
-			seenClean, seenFloor, seenLimit, seenConflictFirst, seenConflictLater)
-	}
-	if maxPoints <= treeMaxItems || maxSpans <= treeMaxItems {
-		t.Fatalf("trees did not exceed single node: maxPoints=%d maxSpans=%d (treeMaxItems=%d)",
-			maxPoints, maxSpans, treeMaxItems)
-	}
-	t.Logf("max tree sizes: points=%d spans=%d; outcomes: clean=%d floor=%d limit=%d conflict0=%d conflictLater=%d",
-		maxPoints, maxSpans, seenClean, seenFloor, seenLimit, seenConflictFirst, seenConflictLater)
 }

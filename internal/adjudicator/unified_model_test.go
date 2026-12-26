@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/adjtest"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -168,7 +169,7 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 		consumers: map[uint64]*uConsumer{},
 	}
 	if m.histKept.max == 0 {
-		m.histKept.max = maxHistoryBytes
+		m.histKept.max = commithistory.MaxHistoryBytes
 	}
 	cfg.Journal = j
 	cfg.Clock = clk
@@ -340,20 +341,19 @@ func (m *unifiedAdjModel) routeVisibleToConsumers(st *uStream, ve *uVisibleEvent
 func (m *unifiedAdjModel) verifyC1() {
 	m.t.Helper()
 	a := m.a
-	if sz := a.hist.Size(); sz < 0 || sz > a.hist.max {
-		m.t.Fatalf("C-1 violation: history.size=%d > max=%d", sz, a.hist.max)
+	if sz := a.hist.Size(); sz < 0 || sz > a.hist.MaxBytes() {
+		m.t.Fatalf("C-1 violation: history.size=%d > max=%d", sz, a.hist.MaxBytes())
 	}
-	verifyTreeInvariants(m.t, &a.hist.conflict.points)
-	verifyTreeInvariants(m.t, &a.hist.conflict.spans)
-	verifyTreeInvariants(m.t, &a.hist.watchOnly.points)
-	verifyTreeInvariants(m.t, &a.hist.watchOnly.spans)
-	verifyTreeInvariants(m.t, &a.hist.pending.points)
-	verifyTreeInvariants(m.t, &a.hist.pending.spans)
+	if err := a.hist.CheckInvariants(); err != nil {
+		m.t.Fatalf("C-1 violation: history %v", err)
+	}
 
 	if a.bitmaps.bytes < 0 || a.bitmaps.bytes > a.bitmaps.maxBytes {
 		m.t.Fatalf("C-1 violation: bitmaps.bytes=%d > maxBytes=%d", a.bitmaps.bytes, a.bitmaps.maxBytes)
 	}
-	verifyTreeInvariants(m.t, &a.bitmaps.cuts)
+	if err := a.bitmaps.cuts.CheckInvariants(); err != nil {
+		m.t.Fatalf("C-1 violation: bitmaps cuts %v", err)
+	}
 
 	if len(a.counters.held) > a.counters.max {
 		m.t.Fatalf("C-1 violation: len(counters.held)=%d > max=%d", len(a.counters.held), a.counters.max)

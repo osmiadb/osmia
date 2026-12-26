@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/keyrange"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -90,7 +91,7 @@ const (
 const saveAhead = 32
 
 // maxDeleteBytes is the budget of the deletes that the Adjudicator keeps:
-// the bytes of their ranges, counted as rangeSize counts them. The entries
+// the bytes of their ranges, counted as keyrange.Range.Size counts them. The entries
 // that delete ranges are those of TRUNCATE TABLE, PURGE TENANT, and DROP
 // TABLE, so the budget keeps the deletes of thousands of them.
 const maxDeleteBytes = 1 << 20
@@ -128,7 +129,7 @@ type counters struct {
 // counters that it deleted alone.
 type entryDeletes struct {
 	lsn  logentry.LSN
-	keys *rangeSet
+	keys *keyrange.Set
 }
 
 // counter is one counter that the Adjudicator holds.
@@ -309,7 +310,7 @@ func (cs *counters) deletedAfter(key []byte, snapshot logentry.LSN) logentry.LSN
 	}
 	var last logentry.LSN
 	for k := len(cs.deletes) - 1; k >= 0 && cs.deletes[k].lsn > snapshot; k-- {
-		if cs.deletes[k].keys.holds(commitrequest.Point(key)) {
+		if cs.deletes[k].keys.Holds(commitrequest.Point(key)) {
 			last = max(last, cs.deletes[k].lsn)
 		}
 	}
@@ -696,7 +697,7 @@ func (cs *counters) preloadDeleted(ctx context.Context, marks []commitrequest.Ma
 	}
 	var out map[string]loadedChunk
 	for _, m := range marks {
-		if m.Value != commitrequest.Counter || !deleted.holds(commitrequest.Point(m.Key)) {
+		if m.Value != commitrequest.Counter || !deleted.Holds(commitrequest.Point(m.Key)) {
 			continue
 		}
 		k := string(m.Key)
@@ -772,7 +773,7 @@ func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logen
 	defer cs.mu.Unlock()
 	var out map[string]deletedCounter
 	for _, m := range marks {
-		if m.Value != commitrequest.Counter || !deleted.holds(commitrequest.Point(m.Key)) {
+		if m.Value != commitrequest.Counter || !deleted.Holds(commitrequest.Point(m.Key)) {
 			continue
 		}
 		k := string(m.Key)
@@ -830,15 +831,15 @@ func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations 
 	}
 	ranges, keys := d.ranges, d.keys
 	if len(ranges) > 0 {
-		deleted := newRangeSet(ranges)
+		deleted := keyrange.NewSet(ranges)
 		for _, k := range slices.Sorted(maps.Keys(cs.held)) {
-			if deleted.holds(commitrequest.Point([]byte(k))) {
+			if deleted.Holds(commitrequest.Point([]byte(k))) {
 				delete(cs.held, k)
 			}
 		}
 	}
 	if all := append(ranges, keys...); len(all) > 0 {
-		cs.keepDeletes(entryDeletes{lsn: lsn, keys: newRangeSet(all)})
+		cs.keepDeletes(entryDeletes{lsn: lsn, keys: keyrange.NewSet(all)})
 	}
 	if len(cs.held) > cs.max {
 		cs.evictClean(raised, cs.max)
@@ -881,10 +882,10 @@ func (*counterDeletes) VisitStreamDelete(logentry.StreamDelete) {}
 // budget. The caller holds mu.
 func (cs *counters) keepDeletes(d entryDeletes) {
 	cs.deletes = append(cs.deletes, d)
-	cs.deleteBytes += d.keys.size
+	cs.deleteBytes += d.keys.Size()
 	n := 0
 	for cs.deleteBytes > cs.deleteBudget && n < len(cs.deletes) {
-		cs.deleteBytes -= cs.deletes[n].keys.size
+		cs.deleteBytes -= cs.deletes[n].keys.Size()
 		cs.deletesFrom = cs.deletes[n].lsn
 		n++
 	}

@@ -419,7 +419,7 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 		Router:        router,
 		Catalogs:      catalogs,
 		ShardID:       shardmap.MetaID,
-		Ref:           testRef{global: func() *Processor { return global.proc }, history: adjudicator.NewCommitHistory(0)},
+		Ref:           testRef{global: func() *Processor { return global.proc }},
 		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {

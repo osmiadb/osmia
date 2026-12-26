@@ -454,6 +454,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -571,7 +572,7 @@ type Adjudicator struct {
 	// term-local CommitHistory; only the holder of serial records pending
 	// writes against it, while concurrent callers may read or apply entries.
 	term logentry.Term
-	hist *CommitHistory
+	hist *commithistory.CommitHistory
 	// ids gives the object IDs.
 	ids objectIDs
 	// counters holds the counters of the AUTO_INCREMENT columns and internal
@@ -615,7 +616,6 @@ func Start(c Config) *Adjudicator {
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
 	}
-	histMax := cmp.Or(c.MaxHistoryBytes, int64(maxHistoryBytes))
 	delBudget := cmp.Or(c.MaxCounterDeleteBytes, int64(maxDeleteBytes))
 	heldMax := cmp.Or(c.MaxHeldCounters, int(testport.Threshold(maxHeldCounters, smallHeldCounters)))
 	flushMax := cmp.Or(c.FlushCounters, int(testport.Threshold(flushCounters, smallFlushCounters)))
@@ -624,7 +624,7 @@ func Start(c Config) *Adjudicator {
 	ownHistory := c.History == nil
 	hist := c.History
 	if ownHistory {
-		hist = NewCommitHistoryWithBudget(c.Floor, histMax)
+		hist = commithistory.NewCommitHistoryWithBudget(c.Floor, c.MaxHistoryBytes)
 	}
 	a := &Adjudicator{
 		journal:         c.Journal,
@@ -1192,7 +1192,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 // conflict, history limit, floor violation, or backfill overlap on
 // RowOriginWrites. The caller holds the token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	return a.hist.decideConflict(a.floor, a.appended, a.CatalogLSN(), req)
+	return a.hist.DecideConflict(a.floor, a.appended, a.CatalogLSN(), req)
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/keyrange"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
@@ -25,7 +26,7 @@ const (
 
 var (
 	sizeOfBitmapCacheEntry = int64(unsafe.Sizeof(bitmapCacheEntry{}))
-	sizeOfBitmapCut        = int64(unsafe.Sizeof(bitmapCut{}) + unsafe.Sizeof(intervalItem{}))
+	sizeOfBitmapCut        = int64(unsafe.Sizeof(bitmapCut{}) + unsafe.Sizeof(keyrange.Item{}))
 )
 
 // bitmapCache is a deterministic, LSN-tagged LRU cache of canonical 4,096-bit
@@ -66,7 +67,7 @@ type bitmapCache struct {
 	puts uint64
 	// cuts holds the range of each cut with the highest LSN of the cuts of
 	// that range, and cutOrder holds the cuts in the order of their puts.
-	cuts     intervalTree
+	cuts     keyrange.Tree
 	cutOrder []bitmapCut
 	// mem holds bytes in the pool of the caches of the node, which
 	// evictLocked keeps too, or is nil. applied reports whether the State
@@ -89,7 +90,7 @@ type bitmapCacheEntry struct {
 // bitmapCut is the range of a range delete at lsn, after the put with the
 // number put.
 type bitmapCut struct {
-	rng  keyRange
+	rng  keyrange.Range
 	lsn  logentry.LSN
 	put  uint64
 	size int64
@@ -167,7 +168,7 @@ func (c *bitmapCache) evictLocked() {
 			cut := c.cutOrder[0]
 			c.cutOrder[0] = bitmapCut{}
 			c.cutOrder = c.cutOrder[1:]
-			c.cuts.deleteIfLSN(cut.rng, cut.lsn)
+			c.cuts.DeleteIfLSN(cut.rng, cut.lsn)
 			c.bytes -= cut.size
 		}
 		c.mem.Set(c.bytes)
@@ -200,7 +201,7 @@ func (c *bitmapCache) liveLocked(key []byte) *bitmapCacheEntry {
 		return nil
 	case len(c.cutOrder) == 0 || e.put > c.cutOrder[len(c.cutOrder)-1].put:
 		return e
-	case c.cuts.overlapsAfter(keyRangeOf(commitrequest.Point(key)), e.lsn):
+	case c.cuts.OverlapsAfter(keyrange.Of(commitrequest.Point(key)), e.lsn):
 		return nil
 	}
 	return e
@@ -209,12 +210,12 @@ func (c *bitmapCache) liveLocked(key []byte) *bitmapCacheEntry {
 // cutLocked records the range delete of rng at lsn. The cut holds a copy of
 // rng, so that it holds the bytes that it counts.
 func (c *bitmapCache) cutLocked(rng commitrequest.Range, lsn logentry.LSN) {
-	if empty(keyRangeOf(rng)) || c.tail == nil {
+	if keyrange.Of(rng).Empty() || c.tail == nil {
 		return
 	}
-	k := keyRange{Lower: bytes.Clone(rng.Lower), Upper: bytes.Clone(rng.Upper)}
+	k := keyrange.Range{Lower: bytes.Clone(rng.Lower), Upper: bytes.Clone(rng.Upper)}
 	cut := bitmapCut{rng: k, lsn: lsn, put: c.puts, size: sizeOfBitmapCut + int64(len(k.Lower)+len(k.Upper))}
-	c.cuts.upsert(k, lsn)
+	c.cuts.Upsert(k, lsn)
 	c.cutOrder = append(c.cutOrder, cut)
 	c.bytes += cut.size
 }
@@ -275,7 +276,7 @@ func checkBitmapEdits(edits []commitrequest.BitmapEdit, read commitrequest.ReadC
 // deletedInBatch returns the set of ranges/keys deleted by mutations in the
 // same commit request. Any bitmap chunk covered by it starts empty before the
 // request's BitmapEdits apply.
-func deletedInBatch(mutations []logentry.Mutation) *rangeSet {
+func deletedInBatch(mutations []logentry.Mutation) *keyrange.Set {
 	d := &tableDeletes{}
 	for _, m := range mutations {
 		m.AcceptMutation(d)
@@ -283,7 +284,7 @@ func deletedInBatch(mutations []logentry.Mutation) *rangeSet {
 	if len(d.ranges) == 0 {
 		return nil
 	}
-	return newRangeSet(d.ranges)
+	return keyrange.NewSet(d.ranges)
 }
 
 // tableDeletes collects the keys and the ranges that the mutations that it
@@ -320,7 +321,7 @@ func (c *bitmapCache) preload(ctx context.Context, edits []commitrequest.BitmapE
 			continue
 		}
 		seen[k] = struct{}{}
-		if deleted != nil && deleted.holds(commitrequest.Point(e.Key)) {
+		if deleted != nil && deleted.Holds(commitrequest.Point(e.Key)) {
 			continue
 		}
 		for {
@@ -409,7 +410,7 @@ func (c *bitmapCache) prepare(edits []commitrequest.BitmapEdit, mutations []loge
 	bases := make([][]byte, len(order))
 	c.mu.Lock()
 	for i, g := range order {
-		if deleted != nil && deleted.holds(commitrequest.Point(g.key)) {
+		if deleted != nil && deleted.Holds(commitrequest.Point(g.key)) {
 			bases[i] = nil
 			continue
 		}

@@ -73,9 +73,10 @@ linters:
             - "!**/internal/format/keyspace/bitmap/roaring.go"
             - "!**/internal/adjudicator/bitmaps.go"
             - "!**/internal/adjudicator/consumer_sched.go"
-            - "!**/internal/adjudicator/history.go"
             - "!**/internal/adjudicator/internal/kvcache/kvcache.go"
             - "!**/internal/adjudicator/internal/ring/ring.go"
+            - "!**/internal/commithistory/*.go"
+            - "!**/internal/keyrange/*.go"
           deny:
             - pkg: unsafe
               desc: unsafe is restricted to generated protobuf packages and explicit layout-accounting files

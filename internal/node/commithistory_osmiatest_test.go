@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -138,12 +138,12 @@ func TestDataShardDDLSyncPreservesBuildAgainAndNotifiesWatch(t *testing.T) {
 				t.Fatalf("waitShardCatalogApplied: %v", err)
 			}
 			descSpan := []commitrequest.Range{{Lower: keys.Descriptor.Tag(), Upper: keys.Descriptor.End()}}
-			if got := sh.history.CheckWatch(snapBefore, descSpan); got != adjudicator.WatchHistoryChanged {
+			if got := sh.history.CheckWatch(snapBefore, descSpan); got != commithistory.WatchHistoryChanged {
 				t.Fatalf("CheckWatch(0x08) after %s = %v, want WatchHistoryChanged", tc.name, got)
 			}
 			if tc.checkName {
 				nameSpan := []commitrequest.Range{{Lower: keys.Name.Tag(), Upper: keys.Name.End()}}
-				if got := sh.history.CheckWatch(snapBefore, nameSpan); got != adjudicator.WatchHistoryChanged {
+				if got := sh.history.CheckWatch(snapBefore, nameSpan); got != commithistory.WatchHistoryChanged {
 					t.Fatalf("CheckWatch(0x09) after %s = %v, want WatchHistoryChanged", tc.name, got)
 				}
 			}
@@ -211,7 +211,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 		snapBeforePromote := sh.history.AppliedLSN()
 		advance(t, clk, 600*time.Millisecond)
 		ex.RunUntilQuiet()
-		if got := sh.history.CheckWatch(snapBeforePromote, streamSpan); got != adjudicator.WatchHistoryChanged {
+		if got := sh.history.CheckWatch(snapBeforePromote, streamSpan); got != commithistory.WatchHistoryChanged {
 			t.Fatalf("CheckWatch after VISIBLE AT promotion = %v, want WatchHistoryChanged", got)
 		}
 
@@ -222,7 +222,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 		snapBeforeMaxAge := sh.history.AppliedLSN()
 		advance(t, clk, 1100*time.Millisecond)
 		ex.RunUntilQuiet()
-		if got := sh.history.CheckWatch(snapBeforeMaxAge, streamSpan); got != adjudicator.WatchHistoryChanged {
+		if got := sh.history.CheckWatch(snapBeforeMaxAge, streamSpan); got != commithistory.WatchHistoryChanged {
 			t.Fatalf("CheckWatch after Stream max_age expiry = %v, want WatchHistoryChanged", got)
 		}
 
@@ -230,7 +230,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 		snapBeforeDLQAge := sh.history.AppliedLSN()
 		advance(t, clk, 600*time.Millisecond)
 		stepUntil(t, ex, func() bool { return deadLettersOn(t, sh, cid) == 0 })
-		if got := sh.history.CheckWatch(snapBeforeDLQAge, dlqSpan); got != adjudicator.WatchHistoryChanged {
+		if got := sh.history.CheckWatch(snapBeforeDLQAge, dlqSpan); got != commithistory.WatchHistoryChanged {
 			t.Fatalf("CheckWatch after DLQ dead_letter_max_age expiry = %v, want WatchHistoryChanged", got)
 		}
 
@@ -247,7 +247,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		})
 		ex.RunUntilQuiet()
-		if got := sh.history.CheckWatch(snapBeforeTruncate, streamSpan); got != adjudicator.WatchHistoryChanged {
+		if got := sh.history.CheckWatch(snapBeforeTruncate, streamSpan); got != commithistory.WatchHistoryChanged {
 			t.Fatalf("CheckWatch after TRUNCATE STREAM = %v, want WatchHistoryChanged", got)
 		}
 
@@ -264,7 +264,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		})
 		ex.RunUntilQuiet()
-		if got := sh.history.CheckWatch(snapBeforePurge, streamSpan); got != adjudicator.WatchHistoryChanged {
+		if got := sh.history.CheckWatch(snapBeforePurge, streamSpan); got != commithistory.WatchHistoryChanged {
 			t.Fatalf("CheckWatch after PURGE TENANT = %v, want WatchHistoryChanged", got)
 		}
 	})
@@ -297,7 +297,7 @@ func TestRaftFailoverDropsUnappliedPendingAndPreservesWatchHistory(t *testing.T)
 			t.Fatalf("isolated leader committed LSN %d", lost)
 		}
 		// Unapplied pending append must never leak to CheckWatch.
-		if got := sh1.history.CheckWatch(snapBeforeLost, rowSpan); got != adjudicator.WatchHistoryClean {
+		if got := sh1.history.CheckWatch(snapBeforeLost, rowSpan); got != commithistory.WatchHistoryClean {
 			t.Fatalf("CheckWatch leaked unapplied pending entry: got %v, want WatchHistoryClean", got)
 		}
 
@@ -316,7 +316,7 @@ func TestRaftFailoverDropsUnappliedPendingAndPreservesWatchHistory(t *testing.T)
 		if got := c.mustInts(p1, ta, "SELECT id FROM kv ORDER BY id"); !slices.Equal(got, []int64{1, 3}) {
 			t.Fatalf("recovered leader rows = %v, want [1 3]", got)
 		}
-		if got := sh1.history.CheckWatch(snapBeforeLost, rowSpan); got != adjudicator.WatchHistoryChanged {
+		if got := sh1.history.CheckWatch(snapBeforeLost, rowSpan); got != commithistory.WatchHistoryChanged {
 			t.Fatalf("CheckWatch after failover replacement = %v, want WatchHistoryChanged", got)
 		}
 	})
@@ -395,7 +395,7 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 	if got := sh.history.AppliedLSN(); got != shApplied {
 		t.Fatalf("AppliedLSN advanced on failed Apply: got %d, want %d", got, shApplied)
 	}
-	if got := sh.history.CheckWatch(shApplied, []commitrequest.Range{commitrequest.Point(errKey)}); got != adjudicator.WatchHistoryClean {
+	if got := sh.history.CheckWatch(shApplied, []commitrequest.Range{commitrequest.Point(errKey)}); got != commithistory.WatchHistoryClean {
 		t.Fatalf("failed Apply leaked write into Watch history: got %v, want WatchHistoryClean", got)
 	}
 
@@ -419,7 +419,7 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 	if got := sh.history.WatchFloor(); got != vLSN {
 		t.Fatalf("WatchFloor after snapshot install = %d, want %d", got, vLSN)
 	}
-	if got := sh.history.CheckWatch(oldSnap, rowSpan); got != adjudicator.WatchHistoryTrimmed {
+	if got := sh.history.CheckWatch(oldSnap, rowSpan); got != commithistory.WatchHistoryTrimmed {
 		t.Fatalf("CheckWatch(%d) after snapshot install at %d = %v, want WatchHistoryTrimmed", oldSnap, vLSN, got)
 	}
 

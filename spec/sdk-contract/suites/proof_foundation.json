@@ -5,10 +5,10 @@
   "scenarios": [
     {
       "id": "consume_zero_credit_handshake",
-      "description": "Consume sends SubscribeInit with zero credit, waits for SubscribeResult, and sends PullCredit before receiving DeliveredMessage.",
+      "description": "Consume sends SubscribeInit with zero credit, waits for SubscribeResult, sends PullCredit before receiving DeliveredMessage, then settles with ExecuteTx ACK and refills PullCredit.",
       "server_script": {
         "surrogate": {
-          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
           "interactions": [
             {
               "interaction_id": "consume_handshake",
@@ -69,6 +69,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "expect_client_half_close": true
                   },
                   {
@@ -77,6 +86,38 @@
                     }
                   }
                 ]
+              }
+            },
+            {
+              "interaction_id": "ack_delivery_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ack_key_1"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -152,6 +193,49 @@
           }
         },
         {
+          "step_id": "ack_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_key_1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "refill_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
           "step_id": "half_close_consume",
           "client_id": "worker_1",
           "close_bidi": {
@@ -197,29 +281,22 @@
         "real_in_memory": {
           "catalog_setup": [
             {
-              "sql": "CREATE TABLE public.orders (id INT64 PRIMARY KEY, state STRING)"
+              "sql": "CREATE TABLE public.orders (id INT64, state STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "times": 1,
+              "commit_unknown": {
+                "target": "TX_TARGET_INTERACTIVE",
+                "stage": "COMMIT_BOUNDARY_STAGE_AFTER_COMMIT",
+                "tag": "place_order"
+              }
             }
           ]
         }
       },
       "client_transcript": [
-        {
-          "step_id": "install_after_commit_rule",
-          "client_id": "admin",
-          "test_service_call": {
-            "add_boundary_rule": {
-              "spec": {
-                "times": 1,
-                "commit_unknown": {
-                  "target": "TX_TARGET_INTERACTIVE",
-                  "stage": "COMMIT_BOUNDARY_STAGE_AFTER_COMMIT",
-                  "tag": "place_order"
-                }
-              }
-            },
-            "capture_rule_id_slot": "rule_unknown"
-          }
-        },
         {
           "step_id": "open_tx_1",
           "client_id": "client_1",
@@ -356,25 +433,6 @@
           "client_id": "client_1",
           "close_bidi": {
             "stream_id": "tx2"
-          }
-        },
-        {
-          "step_id": "assert_rule_fired",
-          "client_id": "admin",
-          "test_service_call": {
-            "assert_boundary_rule": {
-              "rule_id_slot": "rule_unknown",
-              "matched_count": "1",
-              "exhausted": true
-            }
-          }
-        },
-        {
-          "step_id": "remove_rule",
-          "client_id": "admin",
-          "test_service_call": {
-            "remove_boundary_rule": {},
-            "rule_id_slot": "rule_unknown"
           }
         }
       ],
@@ -702,6 +760,9 @@
             "await_handler_gate": "worker_1_delivery"
           },
           {
+            "advance_sdk_clock": "11s"
+          },
+          {
             "assert_handler_ctx_cancelled": "worker_1_delivery"
           },
           {
@@ -715,7 +776,10 @@
               ]
             }
           }
-        ]
+        ],
+        "outcome": {
+          "expected_callback_runs": 1
+        }
       }
     },
     {

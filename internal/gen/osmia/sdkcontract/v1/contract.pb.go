@@ -2803,10 +2803,16 @@ type ExpectedWireOutcome struct {
 	//	*ExpectedWireOutcome_RpcError
 	//	*ExpectedWireOutcome_TransportError
 	//	*ExpectedWireOutcome_StreamEof
-	Expected             isExpectedWireOutcome_Expected `protobuf_oneof:"expected"`
-	CaptureReceiptSlot   string                         `protobuf:"bytes,4,opt,name=capture_receipt_slot,json=captureReceiptSlot,proto3" json:"capture_receipt_slot,omitempty"`
-	CaptureJobIdSlot     string                         `protobuf:"bytes,5,opt,name=capture_job_id_slot,json=captureJobIdSlot,proto3" json:"capture_job_id_slot,omitempty"`
-	CaptureWatermarkSlot string                         `protobuf:"bytes,6,opt,name=capture_watermark_slot,json=captureWatermarkSlot,proto3" json:"capture_watermark_slot,omitempty"`
+	Expected           isExpectedWireOutcome_Expected `protobuf_oneof:"expected"`
+	CaptureReceiptSlot string                         `protobuf:"bytes,4,opt,name=capture_receipt_slot,json=captureReceiptSlot,proto3" json:"capture_receipt_slot,omitempty"`
+	CaptureJobIdSlot   string                         `protobuf:"bytes,5,opt,name=capture_job_id_slot,json=captureJobIdSlot,proto3" json:"capture_job_id_slot,omitempty"`
+	// Captures the opaque watermark into a transcript slot:
+	//   - EXECUTE_TX: ExecuteTxResponse.watermark.
+	//   - TRANSACTION: CommitTxResult.watermark on transaction.committed.
+	//   - QUERY: last non-empty QueryResponse.watermark from expect_frames.
+	//   - WATCH: last non-empty WatchResponse.watermark from expect_frames
+	//     (WATCH_STATE_HEARTBEAT carries an empty watermark).
+	CaptureWatermarkSlot string `protobuf:"bytes,6,opt,name=capture_watermark_slot,json=captureWatermarkSlot,proto3" json:"capture_watermark_slot,omitempty"`
 	// Paths of fields that must hold their default value, such as "control_job.changed".
 	DefaultFields []string `protobuf:"bytes,8,rep,name=default_fields,json=defaultFields,proto3" json:"default_fields,omitempty"`
 	unknownFields protoimpl.UnknownFields

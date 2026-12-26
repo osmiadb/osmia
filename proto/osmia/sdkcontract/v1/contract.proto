@@ -294,6 +294,12 @@ message ExpectedWireOutcome {
   }
   string capture_receipt_slot = 4;
   string capture_job_id_slot = 5;
+  // Captures the opaque watermark into a transcript slot:
+  //   - EXECUTE_TX: ExecuteTxResponse.watermark.
+  //   - TRANSACTION: CommitTxResult.watermark on transaction.committed.
+  //   - QUERY: last non-empty QueryResponse.watermark from expect_frames.
+  //   - WATCH: last non-empty WatchResponse.watermark from expect_frames
+  //     (WATCH_STATE_HEARTBEAT carries an empty watermark).
   string capture_watermark_slot = 6;
   // Paths of fields that must hold their default value, such as "control_job.changed".
   repeated string default_fields = 8;

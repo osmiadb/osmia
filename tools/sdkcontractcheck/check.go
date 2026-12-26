@@ -10,6 +10,17 @@
 //   - Scenario IDs and suite IDs are globally unique across all suites.
 //   - Within each scenario, every slot, bidi stream, and handler gate
 //     reference is defined before use with a compatible kind and state.
+//   - Surrogate bidi stream scripts are non-empty, accept no step after
+//     terminate, accept no client frame or duplicate half-close after
+//     expect_client_half_close, and end with terminate.
+//   - SDK handler gates move strictly from unseen to awaited to released.
+//   - capture_catalog_version_slot appears only on client_transcript actions
+//     that receive DatabaseService response headers (unary_call,
+//     server_stream_call, open_bidi, recv_bidi). In surrogate scenarios,
+//     headers.matches_slot must reference a slot captured by an earlier
+//     interaction whose response_headers declare x-osmia-catalog-version.
+//   - Every protobuf enum value in manifest and suite messages is defined,
+//     and presence-bearing boolean oneof flags must be true when set.
 //   - Every RpcProcedure matches its exchange, request payload, response
 //     message, and bidi frame shape.
 package main
@@ -30,6 +41,7 @@ import (
 
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const (
@@ -37,6 +49,7 @@ const (
 	requiredSchemaVersion  = 1
 	slotInterpolationStart = "$slot:"
 	builtinAdminTokenSlot  = slotName("admin_token")
+	catalogVersionHeader   = "x-osmia-catalog-version"
 )
 
 var strictUnmarshal = protojson.UnmarshalOptions{DiscardUnknown: false}
@@ -120,6 +133,47 @@ type streamEntry struct {
 	state streamState
 }
 
+type surrogateBidiState uint8
+
+const (
+	surrogateBidiOpen surrogateBidiState = iota + 1
+	surrogateBidiClientHalfClosed
+	surrogateBidiTerminated
+)
+
+type gateState uint8
+
+const (
+	gateAwaited gateState = iota + 1
+	gateReleased
+)
+
+type serverBackend interface {
+	isServerBackend()
+	allowsTestService() bool
+	allowsClockControl() bool
+}
+
+type noBackend struct{}
+
+func (noBackend) isServerBackend()         {}
+func (noBackend) allowsTestService() bool  { return false }
+func (noBackend) allowsClockControl() bool { return false }
+
+type surrogateBackend struct{}
+
+func (surrogateBackend) isServerBackend()         {}
+func (surrogateBackend) allowsTestService() bool  { return false }
+func (surrogateBackend) allowsClockControl() bool { return false }
+
+type realServerBackend struct {
+	isolated bool
+}
+
+func (realServerBackend) isServerBackend()           {}
+func (realServerBackend) allowsTestService() bool    { return true }
+func (b realServerBackend) allowsClockControl() bool { return b.isolated }
+
 type procKind uint8
 
 const (
@@ -147,6 +201,10 @@ func checkDir(root string) ([]problem, error) {
 	add := func(file relPath, format string, args ...any) {
 		problems = append(problems, problem{file: file, msg: fmt.Sprintf(format, args...)})
 	}
+
+	checkDefinedEnums("", manifest.ProtoReflect(), func(format string, args ...any) {
+		add(manifestFileName, format, args...)
+	})
 
 	if manifest.GetSchemaVersion() != requiredSchemaVersion {
 		add(manifestFileName, "schema_version = %d, want %d", manifest.GetSchemaVersion(), requiredSchemaVersion)
@@ -348,6 +406,8 @@ func checkSuiteFile(root string, sf relPath, seenSuites map[suiteID]relPath, see
 		problems = append(problems, problem{file: sf, msg: fmt.Sprintf(format, args...)})
 	}
 
+	checkDefinedEnums("", suite.ProtoReflect(), add)
+
 	if suite.GetSchemaVersion() != requiredSchemaVersion {
 		add("schema_version = %d, want %d", suite.GetSchemaVersion(), requiredSchemaVersion)
 	}
@@ -368,4 +428,58 @@ func checkSuiteFile(root string, sf relPath, seenSuites map[suiteID]relPath, see
 		problems = append(problems, scProblems...)
 	}
 	return problems, nil
+}
+
+func checkDefinedEnums(where string, msg protoreflect.Message, add func(string, ...any)) {
+	msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		fw := string(fd.Name())
+		if where != "" {
+			fw = where + "." + fw
+		}
+		switch {
+		case fd.IsList():
+			list := v.List()
+			for i := range list.Len() {
+				checkValueDefinedEnum(fmt.Sprintf("%s[%d]", fw, i), fd, list.Get(i), add)
+			}
+		case fd.IsMap():
+			mv := fd.MapValue()
+			v.Map().Range(func(mk protoreflect.MapKey, val protoreflect.Value) bool {
+				checkValueDefinedEnum(fmt.Sprintf("%s[%q]", fw, mk.String()), mv, val, add)
+				return true
+			})
+		default:
+			checkValueDefinedEnum(fw, fd, v, add)
+		}
+		return true
+	})
+}
+
+func checkValueDefinedEnum(where string, fd protoreflect.FieldDescriptor, v protoreflect.Value, add func(string, ...any)) {
+	switch fd.Kind() {
+	case protoreflect.EnumKind:
+		num := v.Enum()
+		if fd.Enum().Values().ByNumber(num) == nil {
+			add("%s: undefined enum value %d for %s", where, num, fd.Enum().FullName())
+		}
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		if m := v.Message(); m.IsValid() {
+			checkDefinedEnums(where, m, add)
+		}
+	case protoreflect.BoolKind,
+		protoreflect.Int32Kind,
+		protoreflect.Sint32Kind,
+		protoreflect.Uint32Kind,
+		protoreflect.Int64Kind,
+		protoreflect.Sint64Kind,
+		protoreflect.Uint64Kind,
+		protoreflect.Sfixed32Kind,
+		protoreflect.Fixed32Kind,
+		protoreflect.FloatKind,
+		protoreflect.Sfixed64Kind,
+		protoreflect.Fixed64Kind,
+		protoreflect.DoubleKind,
+		protoreflect.StringKind,
+		protoreflect.BytesKind:
+	}
 }

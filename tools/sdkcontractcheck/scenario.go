@@ -17,10 +17,8 @@ type scenarioChecker struct {
 	problems         []problem
 	transcriptSlots  map[slotName]slotKind
 	surrogateKeys    map[slotName]bool
-	catalogSlots     map[slotName]bool
 	streams          map[streamID]*streamEntry
-	hasRealServer    bool
-	realIsolated     bool
+	backend          serverBackend
 	seenStepIDs      map[stepID]bool
 	seenInteractions map[interactionID]bool
 }
@@ -43,8 +41,8 @@ func checkScenario(sf relPath, idx int, sc *contractv1.Scenario, seenScenarios m
 		prefix:           prefix,
 		transcriptSlots:  map[slotName]slotKind{},
 		surrogateKeys:    map[slotName]bool{},
-		catalogSlots:     map[slotName]bool{},
 		streams:          map[streamID]*streamEntry{},
+		backend:          noBackend{},
 		seenStepIDs:      map[stepID]bool{},
 		seenInteractions: map[interactionID]bool{},
 	}
@@ -59,33 +57,31 @@ func checkScenario(sf relPath, idx int, sc *contractv1.Scenario, seenScenarios m
 		c.addf("description must not be empty")
 	}
 
-	// Collect catalog version slots produced in client_transcript so surrogate
-	// HeaderExpectation.matches_slot can verify every referenced slot exists.
-	for _, ev := range sc.GetClientTranscript() {
-		if name := slotName(ev.GetCaptureCatalogVersionSlot()); name != "" {
-			c.catalogSlots[name] = true
-		}
-	}
-
+	var surrogate *contractv1.SurrogateScript
 	ss := sc.GetServerScript()
 	if ss == nil || ss.GetBackend() == nil {
 		c.addf("server_script.backend must be set")
 	} else {
 		switch b := ss.GetBackend().(type) {
 		case *contractv1.ServerScript_RealInMemory:
-			c.hasRealServer = true
-			c.realIsolated = b.RealInMemory.GetIsolatedProcess()
+			c.backend = realServerBackend{isolated: b.RealInMemory.GetIsolatedProcess()}
 			if b.RealInMemory.GetStartup().GetAuthEnabled() {
 				c.transcriptSlots[builtinAdminTokenSlot] = slotToken
 			}
 			c.checkRealServerSetup(b.RealInMemory)
 		case *contractv1.ServerScript_Surrogate:
+			c.backend = surrogateBackend{}
+			surrogate = b.Surrogate
 			c.checkSurrogateScript(b.Surrogate)
 		}
 	}
 
 	for i, ev := range sc.GetClientTranscript() {
 		c.checkTranscriptEvent(i, ev)
+	}
+
+	if surrogate != nil {
+		c.checkCatalogSlotMatches(surrogate, sc.GetClientTranscript())
 	}
 
 	if exp := sc.GetSdkExpectations(); exp != nil {
@@ -234,11 +230,8 @@ func (c *scenarioChecker) checkSurrogateScript(script *contractv1.SurrogateScrip
 			c.addf("%s.procedure must not be RPC_PROCEDURE_UNSPECIFIED", where)
 		}
 		if hdr := it.GetHeaders(); hdr != nil {
-			if ms, ok := hdr.GetMinCatalogVersion().(*contractv1.HeaderExpectation_MatchesSlot); ok {
-				name := slotName(ms.MatchesSlot)
-				if name == "" || !c.catalogSlots[name] {
-					c.addf("%s.headers.matches_slot %q is not captured by any client_transcript capture_catalog_version_slot", where, name)
-				}
+			if ra, ok := hdr.GetMinCatalogVersion().(*contractv1.HeaderExpectation_RequireAbsent); ok && !ra.RequireAbsent {
+				c.addf("%s.headers.require_absent must be true when set", where)
 			}
 		}
 		switch ex := it.GetExchange().(type) {
@@ -261,25 +254,207 @@ func (c *scenarioChecker) checkSurrogateScript(script *contractv1.SurrogateScrip
 			if kind != procInvalid && kind != procBidiStream {
 				c.addf("%s: bidi_stream exchange cannot be used with procedure %s", where, proc)
 			}
-			for j, step := range ex.BidiStream.GetSteps() {
-				sw := fmt.Sprintf("%s.bidi_stream.steps[%d]", where, j)
-				switch st := step.GetStep().(type) {
-				case *contractv1.BidiStreamStep_ExpectClient:
-					c.checkSurrogateKeyExpectation(sw+".expect_client.begin_idempotency_key", st.ExpectClient.GetBeginIdempotencyKey())
-					c.checkBidiFrameMatches(sw+".expect_client", proc, st.ExpectClient.GetFrame())
-				case *contractv1.BidiStreamStep_ExpectClientHalfClose:
-				case *contractv1.BidiStreamStep_SendServer:
-					c.checkResponseMessage(sw+".send_server", proc, st.SendServer)
-				case *contractv1.BidiStreamStep_Terminate:
-					c.checkSurrogateTerminal(sw+".terminate", proc, st.Terminate, false)
-				case nil:
-					c.addf("%s.step must be set", sw)
-				}
-			}
+			c.checkSurrogateBidiSteps(where+".bidi_stream", proc, ex.BidiStream.GetSteps())
 		case nil:
 			c.addf("%s.exchange must be set", where)
 		}
 	}
+}
+
+func (c *scenarioChecker) checkSurrogateBidiSteps(where string, proc contractv1.RpcProcedure, steps []*contractv1.BidiStreamStep) {
+	if len(steps) == 0 {
+		c.addf("%s.steps must not be empty", where)
+		return
+	}
+	state := surrogateBidiOpen
+	for j, step := range steps {
+		sw := fmt.Sprintf("%s.steps[%d]", where, j)
+		if state == surrogateBidiTerminated {
+			c.addf("%s: step is not allowed after terminate", sw)
+			continue
+		}
+		switch st := step.GetStep().(type) {
+		case *contractv1.BidiStreamStep_ExpectClient:
+			if state == surrogateBidiClientHalfClosed {
+				c.addf("%s.expect_client is not allowed after expect_client_half_close", sw)
+			}
+			c.checkSurrogateKeyExpectation(sw+".expect_client.begin_idempotency_key", st.ExpectClient.GetBeginIdempotencyKey())
+			c.checkBidiFrameMatches(sw+".expect_client", proc, st.ExpectClient.GetFrame())
+		case *contractv1.BidiStreamStep_ExpectClientHalfClose:
+			if !st.ExpectClientHalfClose {
+				c.addf("%s.expect_client_half_close must be true when set", sw)
+			}
+			if state == surrogateBidiClientHalfClosed {
+				c.addf("%s: duplicate expect_client_half_close", sw)
+			}
+			state = surrogateBidiClientHalfClosed
+		case *contractv1.BidiStreamStep_SendServer:
+			c.checkResponseMessage(sw+".send_server", proc, st.SendServer)
+		case *contractv1.BidiStreamStep_Terminate:
+			c.checkSurrogateTerminal(sw+".terminate", proc, st.Terminate, false)
+			state = surrogateBidiTerminated
+		case nil:
+			c.addf("%s.step must be set", sw)
+		}
+	}
+	if state != surrogateBidiTerminated {
+		c.addf("%s.steps must end with terminate", where)
+	}
+}
+
+func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateScript, events []*contractv1.TranscriptEvent) {
+	interactions := script.GetInteractions()
+	consumed := make([]bool, len(interactions))
+	nextStrict := 0
+	matchNext := func(proc contractv1.RpcProcedure) (int, bool) {
+		switch script.GetMatchMode() {
+		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER:
+			for idx := nextStrict; idx < len(interactions); idx++ {
+				if interactions[idx].GetProcedure() == proc {
+					consumed[idx] = true
+					nextStrict = idx + 1
+					return idx, true
+				}
+				if !interactions[idx].GetOptional() {
+					return 0, false
+				}
+			}
+			return 0, false
+		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO:
+			for idx, it := range interactions {
+				if !consumed[idx] && it.GetProcedure() == proc {
+					consumed[idx] = true
+					return idx, true
+				}
+			}
+			return 0, false
+		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_UNSPECIFIED:
+			return 0, false
+		}
+		return 0, false
+	}
+
+	captureRPCSeq := map[slotName]int{}
+	captureInteraction := map[slotName]int{}
+	interactionRPCSeq := map[int]int{}
+	streamRPC := map[streamID]int{}
+	streamInteraction := map[streamID]int{}
+	rpcSeq := 0
+
+	for _, ev := range events {
+		var curRPC int
+		var hasRPC bool
+		var curIdx int
+		var hasIdx bool
+		startsRPC := false
+
+		switch act := ev.GetAction().(type) {
+		case *contractv1.TranscriptEvent_UnaryCall:
+			curRPC, hasRPC, startsRPC = rpcSeq, true, true
+			rpcSeq++
+			curIdx, hasIdx = matchNext(act.UnaryCall.GetProcedure())
+		case *contractv1.TranscriptEvent_ServerStreamCall:
+			curRPC, hasRPC, startsRPC = rpcSeq, true, true
+			rpcSeq++
+			curIdx, hasIdx = matchNext(act.ServerStreamCall.GetProcedure())
+		case *contractv1.TranscriptEvent_OpenBidi:
+			curRPC, hasRPC, startsRPC = rpcSeq, true, true
+			rpcSeq++
+			curIdx, hasIdx = matchNext(act.OpenBidi.GetProcedure())
+			if id := streamID(act.OpenBidi.GetStreamId()); id != "" {
+				streamRPC[id] = curRPC
+				if hasIdx {
+					streamInteraction[id] = curIdx
+				} else {
+					delete(streamInteraction, id)
+				}
+			}
+		case *contractv1.TranscriptEvent_RecvBidi:
+			id := streamID(act.RecvBidi.GetStreamId())
+			curRPC, hasRPC = streamRPC[id]
+			curIdx, hasIdx = streamInteraction[id]
+		case *contractv1.TranscriptEvent_CloseBidi:
+			if !act.CloseBidi.GetHalfCloseOnly() {
+				id := streamID(act.CloseBidi.GetStreamId())
+				delete(streamRPC, id)
+				delete(streamInteraction, id)
+			}
+			continue
+		case *contractv1.TranscriptEvent_SendBidi,
+			*contractv1.TranscriptEvent_TestServiceCall,
+			*contractv1.TranscriptEvent_AssertQuiescent,
+			nil:
+			continue
+		}
+
+		if startsRPC && hasIdx {
+			interactionRPCSeq[curIdx] = curRPC
+		}
+		if name := slotName(ev.GetCaptureCatalogVersionSlot()); name != "" && name != builtinAdminTokenSlot && hasRPC {
+			if _, exists := captureRPCSeq[name]; !exists {
+				captureRPCSeq[name] = curRPC
+				if hasIdx {
+					captureInteraction[name] = curIdx
+				}
+			}
+		}
+	}
+
+	for i, it := range interactions {
+		ms, ok := it.GetHeaders().GetMinCatalogVersion().(*contractv1.HeaderExpectation_MatchesSlot)
+		if !ok {
+			continue
+		}
+		where := fmt.Sprintf("surrogate.interactions[%d]", i)
+		if iid := interactionID(it.GetInteractionId()); iid != "" {
+			where = fmt.Sprintf("surrogate interaction %q", iid)
+		}
+		name := slotName(ms.MatchesSlot)
+		if name == "" {
+			c.addf("%s.headers.matches_slot must not be empty", where)
+			continue
+		}
+		capRPC, captured := captureRPCSeq[name]
+		if !captured {
+			c.addf("%s.headers.matches_slot %q is not captured by any valid client_transcript capture_catalog_version_slot", where, name)
+			continue
+		}
+		capIdx, hasCapIdx := captureInteraction[name]
+		if !hasCapIdx || !interactionHasCatalogVersionHeader(interactions[capIdx]) {
+			c.addf("%s.headers.matches_slot %q references a capture whose surrogate interaction does not emit %s response header", where, name, catalogVersionHeader)
+			continue
+		}
+		if myRPC, matched := interactionRPCSeq[i]; matched {
+			if capRPC >= myRPC {
+				c.addf("%s.headers.matches_slot %q must be captured by a prior interaction", where, name)
+			}
+			continue
+		}
+		if script.GetMatchMode() == contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER && capIdx < i {
+			continue
+		}
+		c.addf("%s.headers.matches_slot %q must be captured by a prior interaction", where, name)
+	}
+}
+
+func interactionHasCatalogVersionHeader(it *contractv1.SurrogateInteraction) bool {
+	var hdrs map[string]string
+	switch ex := it.GetExchange().(type) {
+	case *contractv1.SurrogateInteraction_Unary:
+		hdrs = ex.Unary.GetResponseHeaders()
+	case *contractv1.SurrogateInteraction_ServerStream:
+		hdrs = ex.ServerStream.GetResponseHeaders()
+	case *contractv1.SurrogateInteraction_BidiStream:
+		hdrs = ex.BidiStream.GetResponseHeaders()
+	case nil:
+		return false
+	}
+	for k, v := range hdrs {
+		if strings.EqualFold(k, catalogVersionHeader) && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *scenarioChecker) checkSurrogateKeyExpectation(where string, ke *contractv1.KeyExpectation) {
@@ -287,7 +462,11 @@ func (c *scenarioChecker) checkSurrogateKeyExpectation(where string, ke *contrac
 		return
 	}
 	switch r := ke.GetRule().(type) {
-	case *contractv1.KeyExpectation_MustBeEmpty, *contractv1.KeyExpectation_ExactKey:
+	case *contractv1.KeyExpectation_MustBeEmpty:
+		if !r.MustBeEmpty {
+			c.addf("%s.must_be_empty must be true when set", where)
+		}
+	case *contractv1.KeyExpectation_ExactKey:
 	case *contractv1.KeyExpectation_CaptureAutoSlot:
 		name := slotName(r.CaptureAutoSlot)
 		if name == "" {
@@ -319,7 +498,11 @@ func (c *scenarioChecker) checkTranscriptKeyExpectation(where string, ke *contra
 		return
 	}
 	switch r := ke.GetRule().(type) {
-	case *contractv1.KeyExpectation_MustBeEmpty, *contractv1.KeyExpectation_ExactKey:
+	case *contractv1.KeyExpectation_MustBeEmpty:
+		if !r.MustBeEmpty {
+			c.addf("%s.must_be_empty must be true when set", where)
+		}
+	case *contractv1.KeyExpectation_ExactKey:
 	case *contractv1.KeyExpectation_CaptureAutoSlot:
 		name := slotName(r.CaptureAutoSlot)
 		if name == "" {
@@ -351,6 +534,9 @@ func (c *scenarioChecker) checkSurrogateTerminal(where string, proc contractv1.R
 	case *contractv1.SurrogateTerminal_StreamEof:
 		if isUnary {
 			c.addf("%s.stream_eof is not valid for unary exchanges", where)
+		}
+		if !r.StreamEof {
+			c.addf("%s.stream_eof must be true when set", where)
 		}
 	case *contractv1.SurrogateTerminal_RpcError:
 		c.checkRpcErrorSpec(where+".rpc_error", r.RpcError)
@@ -392,27 +578,30 @@ func (c *scenarioChecker) checkTranscriptEvent(idx int, ev *contractv1.Transcrip
 	}
 
 	if tok := ev.GetBearerTokenSlot(); tok != "" {
-		name := slotName(tok)
 		if stripped, ok := strings.CutPrefix(tok, slotInterpolationStart); ok {
-			name = slotName(stripped)
+			c.requireTranscriptSlot(where+".bearer_token_slot", slotName(stripped), slotKind.allowsBearerToken, "token or string")
 		}
-		c.requireTranscriptSlot(where+".bearer_token_slot", name, slotKind.allowsBearerToken, "token or string")
 	}
 
 	for _, hdrName := range slices.Sorted(maps.Keys(ev.GetRequestHeaders())) {
 		c.checkHeaderSlotRefs(fmt.Sprintf("%s.request_headers[%q]", where, hdrName), ev.GetRequestHeaders()[hdrName])
 	}
 
+	allowsCatalogCapture := false
 	switch act := ev.GetAction().(type) {
 	case *contractv1.TranscriptEvent_UnaryCall:
+		allowsCatalogCapture = true
 		c.checkTranscriptUnaryCall(where+".unary_call", act.UnaryCall)
 	case *contractv1.TranscriptEvent_ServerStreamCall:
+		allowsCatalogCapture = true
 		c.checkTranscriptServerStreamCall(where+".server_stream_call", act.ServerStreamCall)
 	case *contractv1.TranscriptEvent_OpenBidi:
+		allowsCatalogCapture = true
 		c.checkTranscriptOpenBidi(where+".open_bidi", act.OpenBidi)
 	case *contractv1.TranscriptEvent_SendBidi:
 		c.checkTranscriptSendBidi(where+".send_bidi", act.SendBidi)
 	case *contractv1.TranscriptEvent_RecvBidi:
+		allowsCatalogCapture = true
 		c.checkTranscriptRecvBidi(where+".recv_bidi", act.RecvBidi)
 	case *contractv1.TranscriptEvent_CloseBidi:
 		c.checkTranscriptCloseBidi(where+".close_bidi", act.CloseBidi)
@@ -425,7 +614,11 @@ func (c *scenarioChecker) checkTranscriptEvent(idx int, ev *contractv1.Transcrip
 	}
 
 	if capCat := slotName(ev.GetCaptureCatalogVersionSlot()); capCat != "" {
-		c.defineTranscriptSlot(where+".capture_catalog_version_slot", capCat, slotCatalogVersion, false)
+		if !allowsCatalogCapture {
+			c.addf("%s.capture_catalog_version_slot is only valid on unary_call, server_stream_call, open_bidi, or recv_bidi", where)
+		} else {
+			c.defineTranscriptSlot(where+".capture_catalog_version_slot", capCat, slotCatalogVersion, false)
+		}
 	}
 }
 
@@ -445,7 +638,7 @@ func (c *scenarioChecker) checkTranscriptUnaryCall(where string, call *contractv
 			c.defineTranscriptSlot(where+".idempotency_key_slot", keySlot, slotKey, true)
 		}
 	}
-	c.checkExpectedOutcome(where+".expect", proc, call.GetExpect(), true)
+	c.checkExpectedOutcome(where+".expect", proc, call.GetExpect(), true, nil)
 }
 
 func (c *scenarioChecker) checkTranscriptServerStreamCall(where string, call *contractv1.TranscriptServerStreamCall) {
@@ -460,7 +653,7 @@ func (c *scenarioChecker) checkTranscriptServerStreamCall(where string, call *co
 	for i, fr := range call.GetExpectFrames() {
 		c.checkResponseMessage(fmt.Sprintf("%s.expect_frames[%d]", where, i), proc, fr)
 	}
-	c.checkExpectedOutcome(where+".expect_terminal", proc, call.GetExpectTerminal(), false)
+	c.checkExpectedOutcome(where+".expect_terminal", proc, call.GetExpectTerminal(), false, call.GetExpectFrames())
 }
 
 func (c *scenarioChecker) checkTranscriptOpenBidi(where string, open *contractv1.TranscriptOpenBidi) {
@@ -517,7 +710,7 @@ func (c *scenarioChecker) checkTranscriptRecvBidi(where string, recv *contractv1
 		c.addf("%s: cannot receive on stream %q in state %s", where, id, streamStateName(st.state))
 		return
 	}
-	c.checkExpectedOutcome(where+".expect", st.proc, recv.GetExpect(), true)
+	c.checkExpectedOutcome(where+".expect", st.proc, recv.GetExpect(), true, nil)
 	switch recv.GetExpect().GetExpected().(type) {
 	case *contractv1.ExpectedWireOutcome_RpcError,
 		*contractv1.ExpectedWireOutcome_TransportError,
@@ -580,27 +773,27 @@ func streamStateName(s streamState) string {
 	}
 }
 
+func (c *scenarioChecker) requireClockControl(where string) {
+	if c.backend.allowsTestService() && !c.backend.allowsClockControl() {
+		c.addf("%s requires real_in_memory.isolated_process = true", where)
+	}
+}
+
 func (c *scenarioChecker) checkTranscriptTestServiceCall(where string, ts *contractv1.TranscriptTestServiceCall) {
-	if !c.hasRealServer {
+	if !c.backend.allowsTestService() {
 		c.addf("%s requires server_script.real_in_memory", where)
 	}
 	switch call := ts.GetCall().(type) {
 	case *contractv1.TranscriptTestServiceCall_FreezeClock:
-		if c.hasRealServer && !c.realIsolated {
-			c.addf("%s.freeze_clock requires real_in_memory.isolated_process = true", where)
-		}
+		c.requireClockControl(where + ".freeze_clock")
 		c.rejectRuleSlots(where, ts)
 	case *contractv1.TranscriptTestServiceCall_UnfreezeClock:
-		if c.hasRealServer && !c.realIsolated {
-			c.addf("%s.unfreeze_clock requires real_in_memory.isolated_process = true", where)
-		}
+		c.requireClockControl(where + ".unfreeze_clock")
 		c.rejectRuleSlots(where, ts)
 	case *contractv1.TranscriptTestServiceCall_GetClock:
 		c.rejectRuleSlots(where, ts)
 	case *contractv1.TranscriptTestServiceCall_AdvanceClock:
-		if c.hasRealServer && !c.realIsolated {
-			c.addf("%s.advance_clock requires real_in_memory.isolated_process = true", where)
-		}
+		c.requireClockControl(where + ".advance_clock")
 		if call.AdvanceClock.GetDelta() == nil || call.AdvanceClock.GetDelta().AsDuration() <= 0 {
 			c.addf("%s.advance_clock.delta must be positive", where)
 		}
@@ -649,7 +842,7 @@ func (c *scenarioChecker) rejectRuleSlots(where string, ts *contractv1.Transcrip
 	}
 }
 
-func (c *scenarioChecker) checkExpectedOutcome(where string, proc contractv1.RpcProcedure, exp *contractv1.ExpectedWireOutcome, allowOKMessage bool) {
+func (c *scenarioChecker) checkExpectedOutcome(where string, proc contractv1.RpcProcedure, exp *contractv1.ExpectedWireOutcome, allowOKMessage bool, expectFrames []*contractv1.SurrogateResponseMessage) {
 	if exp == nil || exp.GetExpected() == nil {
 		c.addf("%s.expected must be set", where)
 		return
@@ -694,18 +887,40 @@ func (c *scenarioChecker) checkExpectedOutcome(where string, proc contractv1.Rpc
 		}
 	}
 	if capWM := slotName(exp.GetCaptureWatermarkSlot()); capWM != "" {
-		switch {
-		case !isOK:
-			c.addf("%s.capture_watermark_slot requires ok_message", where)
-		case proc == contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION && exp.GetOkMessage().GetTransaction().GetCommitted() == nil:
-			c.addf("%s.capture_watermark_slot on TRANSACTION requires transaction.committed", where)
-		case proc != contractv1.RpcProcedure_RPC_PROCEDURE_QUERY &&
-			proc != contractv1.RpcProcedure_RPC_PROCEDURE_WATCH &&
-			proc != contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX &&
-			proc != contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION:
+		switch proc {
+		case contractv1.RpcProcedure_RPC_PROCEDURE_QUERY:
+			if !hasWatermarkFrame(proc, expectFrames) {
+				c.addf("%s.capture_watermark_slot on QUERY requires at least one expect_frames entry carrying query", where)
+			} else {
+				c.defineTranscriptSlot(where+".capture_watermark_slot", capWM, slotString, false)
+			}
+		case contractv1.RpcProcedure_RPC_PROCEDURE_WATCH:
+			if !hasWatermarkFrame(proc, expectFrames) {
+				c.addf("%s.capture_watermark_slot on WATCH requires at least one non-heartbeat expect_frames entry carrying watch", where)
+			} else {
+				c.defineTranscriptSlot(where+".capture_watermark_slot", capWM, slotString, false)
+			}
+		case contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX:
+			if !isOK {
+				c.addf("%s.capture_watermark_slot requires ok_message", where)
+			} else {
+				c.defineTranscriptSlot(where+".capture_watermark_slot", capWM, slotString, false)
+			}
+		case contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION:
+			if !isOK || exp.GetOkMessage().GetTransaction().GetCommitted() == nil {
+				c.addf("%s.capture_watermark_slot on TRANSACTION requires ok_message carrying transaction.committed", where)
+			} else {
+				c.defineTranscriptSlot(where+".capture_watermark_slot", capWM, slotString, false)
+			}
+		case contractv1.RpcProcedure_RPC_PROCEDURE_UNSPECIFIED,
+			contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+			contractv1.RpcProcedure_RPC_PROCEDURE_EXTEND,
+			contractv1.RpcProcedure_RPC_PROCEDURE_CONTROL,
+			contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_CATALOG_TX,
+			contractv1.RpcProcedure_RPC_PROCEDURE_START_JOB,
+			contractv1.RpcProcedure_RPC_PROCEDURE_CONTROL_JOB,
+			contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO:
 			c.addf("%s.capture_watermark_slot is not valid for procedure %s", where, proc)
-		default:
-			c.defineTranscriptSlot(where+".capture_watermark_slot", capWM, slotString, false)
 		}
 	}
 	for i, df := range exp.GetDefaultFields() {
@@ -715,8 +930,34 @@ func (c *scenarioChecker) checkExpectedOutcome(where string, proc contractv1.Rpc
 	}
 }
 
+func hasWatermarkFrame(proc contractv1.RpcProcedure, frames []*contractv1.SurrogateResponseMessage) bool {
+	for _, fr := range frames {
+		switch proc {
+		case contractv1.RpcProcedure_RPC_PROCEDURE_QUERY:
+			if fr.GetQuery() != nil {
+				return true
+			}
+		case contractv1.RpcProcedure_RPC_PROCEDURE_WATCH:
+			if w := fr.GetWatch(); w != nil && w.GetState() != osmiav1.WatchState_WATCH_STATE_HEARTBEAT {
+				return true
+			}
+		case contractv1.RpcProcedure_RPC_PROCEDURE_UNSPECIFIED,
+			contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX,
+			contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION,
+			contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+			contractv1.RpcProcedure_RPC_PROCEDURE_EXTEND,
+			contractv1.RpcProcedure_RPC_PROCEDURE_CONTROL,
+			contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_CATALOG_TX,
+			contractv1.RpcProcedure_RPC_PROCEDURE_START_JOB,
+			contractv1.RpcProcedure_RPC_PROCEDURE_CONTROL_JOB,
+			contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO:
+		}
+	}
+	return false
+}
+
 func (c *scenarioChecker) checkSDKExpectations(exp *contractv1.SdkExpectations) {
-	awaitedGates := map[gateName]bool{}
+	gates := map[gateName]gateState{}
 	for i, ds := range exp.GetDriverSteps() {
 		where := fmt.Sprintf("sdk_expectations.driver_steps[%d]", i)
 		switch st := ds.GetStep().(type) {
@@ -734,20 +975,34 @@ func (c *scenarioChecker) checkSDKExpectations(exp *contractv1.SdkExpectations) 
 			g := gateName(st.AwaitHandlerGate)
 			if g == "" {
 				c.addf("%s.await_handler_gate must not be empty", where)
-			} else if awaitedGates[g] {
+			} else if _, exists := gates[g]; exists {
 				c.addf("%s.await_handler_gate: duplicate gate %q", where, g)
 			} else {
-				awaitedGates[g] = true
+				gates[g] = gateAwaited
 			}
 		case *contractv1.SdkDriverStep_ReleaseHandlerGate:
 			g := gateName(st.ReleaseHandlerGate)
-			if g == "" || !awaitedGates[g] {
+			gs, ok := gates[g]
+			switch {
+			case g == "":
+				c.addf("%s.release_handler_gate must not be empty", where)
+			case !ok:
 				c.addf("%s.release_handler_gate: gate %q is used before await_handler_gate", where, g)
+			case gs == gateReleased:
+				c.addf("%s.release_handler_gate: gate %q is already released", where, g)
+			default:
+				gates[g] = gateReleased
 			}
 		case *contractv1.SdkDriverStep_AssertHandlerCtxCancelled:
 			g := gateName(st.AssertHandlerCtxCancelled)
-			if g == "" || !awaitedGates[g] {
+			gs, ok := gates[g]
+			switch {
+			case g == "":
+				c.addf("%s.assert_handler_ctx_cancelled must not be empty", where)
+			case !ok:
 				c.addf("%s.assert_handler_ctx_cancelled: gate %q is used before await_handler_gate", where, g)
+			case gs == gateReleased:
+				c.addf("%s.assert_handler_ctx_cancelled: gate %q is already released", where, g)
 			}
 		case *contractv1.SdkDriverStep_AssertQuiescent:
 			if st.AssertQuiescent.GetAdvanceSdkClock() != nil && st.AssertQuiescent.GetAdvanceSdkClock().AsDuration() < 0 {

@@ -46,6 +46,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func shardFreeSpace(o Options, shardID ids.ShardID) func() (opt.Val[uint64], error) {
@@ -147,7 +148,11 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		initialWALShards: initialWALShards,
 		o:                o,
 	}
-	n.histPool = commithistory.NewPool(o.Clock, n.stopOnFailure, commithistory.WithPoolBudget(memory))
+	poolOpts := []commithistory.PoolOption{commithistory.WithPoolBudget(memory)}
+	if capBytes := testport.HistoryPoolCap(0); capBytes > 0 {
+		poolOpts = append(poolOpts, commithistory.WithPoolLimit(capBytes), commithistory.WithPoolSegmentFloor(1))
+	}
+	n.histPool = commithistory.NewPool(o.Clock, n.stopOnFailure, poolOpts...)
 	for _, sh := range n.shards {
 		n.histPool.Add(sh.history)
 	}

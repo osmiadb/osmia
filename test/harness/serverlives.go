@@ -98,10 +98,57 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	if run.waits {
 		l.plan = l.plan.WithAged()
 	}
+	if run.noStraddles {
+		l.plan = withoutStraddles(l.plan)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, removedWALDir), 0o755); err != nil {
 		return nil, fmt.Errorf("make the directory of the removed WAL segments: %w", err)
 	}
 	return l, nil
+}
+
+// withoutStraddles replaces each BetweenStraddle interactive transaction (and
+// each planned catalog-sync barrier wrapping a DDL op with BetweenPlain) with
+// its unwrapped inner operations recursively, keeping every ALTER, planned
+// TX_CONFLICT expectation, and all concurrent non-straddle batch and
+// interactive transaction operations intact.
+func withoutStraddles(plan workload.TxLoad) workload.TxLoad {
+	var unwrap func(ops []workload.TxOp) []workload.TxOp
+	unwrap = func(ops []workload.TxOp) []workload.TxOp {
+		var out []workload.TxOp
+		for _, op := range ops {
+			if tx, ok := op.Transaction(); ok {
+				if cont, ok := tx.Continuation.Get(); ok {
+					if btw, ok := cont.Between.Get(); ok {
+						unwrapPlain := op.Planned && op.FailsWith == ""
+						if inner := btw.Match(workload.TxBetweenCases[[]workload.TxOp]{
+							FenceRace: func(workload.BetweenFenceRace) []workload.TxOp { return nil },
+							Forced:    func(workload.BetweenForced) []workload.TxOp { return nil },
+							Straddle:  func(b workload.BetweenStraddle) []workload.TxOp { return append([]workload.TxOp{b.First}, b.More...) },
+							Plain: func(b workload.BetweenPlain) []workload.TxOp {
+								if !unwrapPlain {
+									return nil
+								}
+								return append([]workload.TxOp{b.First}, b.More...)
+							},
+						}); len(inner) > 0 {
+							out = append(out, unwrap(inner)...)
+							continue
+						}
+					}
+				}
+			}
+			out = append(out, op)
+		}
+		return out
+	}
+	workers := make([]workload.TxWorker, len(plan.Workers))
+	for i, w := range plan.Workers {
+		w.Ops = unwrap(w.Ops)
+		workers[i] = w
+	}
+	plan.Workers = workers
+	return plan
 }
 
 // runServerRun runs the lives of run in the directory dir, and checks the

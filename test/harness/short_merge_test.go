@@ -359,6 +359,15 @@ func TestShortRunMergeReports(t *testing.T) {
 				}
 			}
 		}
+		if testport.Enabled {
+			for _, sc := range []string{testport.CommitHistoryPoolDropped, testport.CommitHistoryAgeEmptied} {
+				mZero := baseMerged()
+				mZero.faults.Scenes[sc] = 0
+				if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+					t.Errorf("short merge zero history-drop scene %s: probs=%v", sc, probs)
+				}
+			}
+		}
 	})
 }
 

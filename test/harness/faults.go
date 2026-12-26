@@ -234,6 +234,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
 				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, outboxFaultRun(outboxClockSteps)},
 				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), watchClockFaultRun},
+				faultVariant{"age and node-cap CommitHistory drops under held Watch", historyDropScenes(), historyDropFaultRun},
 				faultVariant{"a clock jump under an online DDL job backfill", jobClockScenes(), jobClockFaultRun},
 			)
 		}

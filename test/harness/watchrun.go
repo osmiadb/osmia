@@ -110,6 +110,8 @@ func (r *watchRecorder) snapshot() []history.WatchRecord {
 type watchScenarioCfg struct {
 	defects         []string
 	historyBudget   int64
+	historyWindow   time.Duration
+	historyPoolCap  int64
 	authSeed        opt.Val[uint64]
 	smallThresholds bool
 }
@@ -715,6 +717,8 @@ func runWatchScenario(
 		KeepWAL:            keepWAL,
 		SmallThresholds:    cfg.smallThresholds,
 		WatchHistoryBudget: cfg.historyBudget,
+		HistoryWindow:      cfg.historyWindow,
+		HistoryPoolCap:     cfg.historyPoolCap,
 		Defects:            cfg.defects,
 		AuthBootstrapSeed:  cfg.authSeed,
 	}

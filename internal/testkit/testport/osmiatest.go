@@ -103,6 +103,12 @@ var (
 	smallPageScan bool
 	// watchHistoryBudget overrides CommitHistory's default byte budget when > 0.
 	watchHistoryBudget int64
+	// historyWindow overrides CommitHistory's retention window and sets Pool's
+	// trim period to half the window when > 0.
+	historyWindow time.Duration
+	// historyPoolCap overrides CommitHistory Pool's node-wide byte cap and
+	// disables the member segment floor when > 0.
+	historyPoolCap int64
 	// dmlChunkRows overrides DML and table TTL chunk-row limits when > 0.
 	dmlChunkRows int64
 	// released is true after the control connection ended. Then no stall
@@ -527,6 +533,44 @@ func SetWatchHistoryBudget(bytes int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	watchHistoryBudget = bytes
+}
+
+// HistoryWindow returns the configured CommitHistory retention window override
+// when positive, or defaultWindow otherwise.
+func HistoryWindow(defaultWindow time.Duration) time.Duration {
+	mu.Lock()
+	defer mu.Unlock()
+	if historyWindow > 0 {
+		return historyWindow
+	}
+	return defaultWindow
+}
+
+// SetHistoryWindow sets the CommitHistory retention window override (0 or
+// negative restores the default).
+func SetHistoryWindow(d time.Duration) {
+	mu.Lock()
+	defer mu.Unlock()
+	historyWindow = d
+}
+
+// HistoryPoolCap returns the configured CommitHistory Pool byte-cap override
+// when positive, or defaultBytes otherwise.
+func HistoryPoolCap(defaultBytes int64) int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if historyPoolCap > 0 {
+		return historyPoolCap
+	}
+	return defaultBytes
+}
+
+// SetHistoryPoolCap sets the CommitHistory Pool byte-cap override (0 or
+// negative restores the default).
+func SetHistoryPoolCap(bytes int64) {
+	mu.Lock()
+	defer mu.Unlock()
+	historyPoolCap = bytes
 }
 
 // DMLChunkRows returns the configured override when positive, small when

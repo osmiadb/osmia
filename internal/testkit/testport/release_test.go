@@ -46,6 +46,14 @@ func TestReleaseStubsAreNoOpsWithNonNilCleanups(t *testing.T) {
 	if got := WatchHistoryBudget(1024); got != 1024 {
 		t.Fatalf("WatchHistoryBudget() = %d, want 1024", got)
 	}
+	SetHistoryWindow(500 * time.Millisecond)
+	if got := HistoryWindow(330 * time.Second); got != 330*time.Second {
+		t.Fatalf("HistoryWindow() = %s, want 330s", got)
+	}
+	SetHistoryPoolCap(64 << 10)
+	if got := HistoryPoolCap(16 << 20); got != 16<<20 {
+		t.Fatalf("HistoryPoolCap() = %d, want 16 MiB", got)
+	}
 	if got := PageScanThreshold(2048, 8); got != 2048 {
 		t.Fatalf("PageScanThreshold() = %d, want 2048", got)
 	}

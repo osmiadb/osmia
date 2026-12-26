@@ -78,6 +78,15 @@ type serverRun struct {
 	// serial runs the serial run after the last life.
 	serial   bool
 	authSeed opt.Val[uint64]
+	// historyWindow and historyPoolCap, when positive, override
+	// CommitHistory's retention window and Pool byte cap in each child server
+	// process.
+	historyWindow  time.Duration
+	historyPoolCap int64
+	// noStraddles unwraps BetweenStraddle interactive transactions from the
+	// load workers into their inner requests so short history-drop runs do not
+	// trip OP-1 straddle checks that assume the default retention window.
+	noStraddles bool
 	// waits makes the load wait for the max_age of a Stream, when the seed
 	// gives it such requests (txLoad.withAged).
 	waits bool
@@ -358,6 +367,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	spec := serverSpec{
 		Args: args, KeepWAL: filepath.Join(l.dir, removedWALDir), SmallThresholds: life.small, HoldSteps: life.holdSteps, AuthBootstrapSeed: l.run.authSeed,
 		Defects: l.run.defects, Disk: life.disk, Injected: injected, Trace: tracePath, Scenes: scenes,
+		HistoryWindow: l.run.historyWindow, HistoryPoolCap: l.run.historyPoolCap,
 	}
 	if k := life.kill; k != nil {
 		spec.KillFrameSync, spec.KillCheckpoint = k.FrameSync, k.Checkpoint

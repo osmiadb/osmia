@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"context"
+	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -74,6 +75,14 @@ type serverSpec struct {
 	// WatchHistoryBudget, when positive, overrides CommitHistory's default
 	// byte budget inside the child server process via testport.
 	WatchHistoryBudget int64 `json:"watch_history_budget,omitzero"`
+	// HistoryWindow, when positive, overrides CommitHistory's retention window
+	// and sets Pool's trim period to half the window inside the child server
+	// process via testport.
+	HistoryWindow time.Duration `json:"history_window,omitzero"`
+	// HistoryPoolCap, when positive, overrides CommitHistory Pool's node-wide
+	// byte cap and disables the member segment floor inside the child server
+	// process via testport.
+	HistoryPoolCap int64 `json:"history_pool_cap,omitzero"`
 	// Defects names the defect switches of the test-only build that the
 	// process turns on before the server starts.
 	Defects []string `json:"defects,omitempty"`
@@ -148,7 +157,7 @@ func runServer(path string) serverexitcodes.Item {
 		failChild(fmt.Errorf("read the settings of the server: %w", err))
 	}
 	var spec serverSpec
-	if err := json.Unmarshal(b, &spec, json.RejectUnknownMembers(true)); err != nil {
+	if err := json.Unmarshal(b, &spec, json.RejectUnknownMembers(true), jsonv1.FormatDurationAsNano(true)); err != nil {
 		failChild(fmt.Errorf("decode the settings of the server: %w", err))
 	}
 	for _, name := range spec.Defects {
@@ -194,6 +203,8 @@ func runServer(path string) serverexitcodes.Item {
 	testport.SetSmallThresholds(spec.SmallThresholds)
 	testport.SetSmallPageScan(spec.SmallThresholds)
 	testport.SetWatchHistoryBudget(spec.WatchHistoryBudget)
+	testport.SetHistoryWindow(spec.HistoryWindow)
+	testport.SetHistoryPoolCap(spec.HistoryPoolCap)
 	var hold <-chan struct{}
 	if spec.HoldSteps {
 		if !testport.Enabled {
@@ -496,7 +507,7 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 		return nil, err
 	}
 	specPath := filepath.Join(dir, name)
-	b, err := json.Marshal(spec, jsontext.WithIndent("  "))
+	b, err := json.Marshal(spec, jsontext.WithIndent("  "), jsonv1.FormatDurationAsNano(true))
 	if err != nil {
 		return nil, fmt.Errorf("encode the settings of the server: %w", err)
 	}

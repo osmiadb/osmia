@@ -1106,8 +1106,8 @@ const (
 	// wrote into a range that it read.
 	Conflict Reason = iota + 1
 	// HistoryLimit is the abort of a request whose snapshot is before an
-	// entry that the history dropped at its budget. The Adjudicator no
-	// longer knows what that entry wrote.
+	// entry that the history dropped for its age or at its limit. The
+	// Adjudicator no longer knows what that entry wrote.
 	HistoryLimit
 	// BeforeFloor is the abort of a request whose snapshot is before the
 	// floor of the history: an entry of an earlier term can be after it.

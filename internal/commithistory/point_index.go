@@ -60,10 +60,11 @@ func (a *spanArena) cloneOptional(b []byte) []byte {
 	}
 	if len(a.chunks) == 0 || len(a.chunks[len(a.chunks)-1])+n > cap(a.chunks[len(a.chunks)-1]) {
 		oldHdr := int64(cap(a.chunks)) * sliceHeaderBytes
-		capN := arenaChunkSize
-		if len(a.chunks) == 0 {
-			capN = nextChunk0Cap(n)
+		prevCap := 0
+		if len(a.chunks) > 0 {
+			prevCap = cap(a.chunks[len(a.chunks)-1])
 		}
+		capN := nextSpanChunkCap(prevCap, n)
 		buf := make([]byte, n, capN)
 		copy(buf, b)
 		a.chunks = append(a.chunks, buf)
@@ -79,9 +80,20 @@ func (a *spanArena) cloneOptional(b []byte) []byte {
 	return buf[pos : pos+n]
 }
 
+var spanChunkCaps = [...]int{arenaInitCap, 1024, 4096, 16384, 32768, arenaChunkSize}
+
 func nextChunk0Cap(need int) int {
-	for _, c := range [5]int{arenaInitCap, 1024, 4096, 16384, 32768} {
+	for _, c := range spanChunkCaps {
 		if need <= c {
+			return c
+		}
+	}
+	return arenaChunkSize
+}
+
+func nextSpanChunkCap(prevCap, need int) int {
+	for _, c := range spanChunkCaps {
+		if c > prevCap && c >= need {
 			return c
 		}
 	}

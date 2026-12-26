@@ -15,7 +15,8 @@ type Metrics interface {
 	TxCommitTook(d time.Duration)
 	// TxHistoryLimitConflicted counts one conflict of a transaction of the
 	// kind kind because the history of the committed writes dropped an
-	// entry after its snapshot at its limit. TxConflicted counts it too.
+	// entry after its snapshot for its age or at its limit. TxConflicted
+	// counts it too.
 	TxHistoryLimitConflicted(kind string)
 	// InProgress records the number n of the transactions or the queries of
 	// the kind kind in progress.

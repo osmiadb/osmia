@@ -162,8 +162,8 @@ func (p *Processor) again(s *snapshots.Handle, b *batchRun) error {
 // that it conflicted with. When one does not hold, recheck fails with its
 // error: a schema change, such as a drop of a table that the transaction
 // wrote, is not a conflict. Otherwise recheck counts the conflict, and also
-// counts it as a conflict at the budget of the history when limited is
-// true.
+// counts it as a conflict because the history no longer reaches the snapshot
+// when limited is true.
 func (p *Processor) recheck(s txn.State, kind string, conflicted []txn.Required, limited bool, ta *tenantTxAccum) error {
 	for _, c := range conflicted {
 		if err := c.Check(s); err != nil {
@@ -175,8 +175,8 @@ func (p *Processor) recheck(s txn.State, kind string, conflicted []txn.Required,
 }
 
 // countConflict counts the conflict of a transaction of the kind kind, and
-// also counts it as a conflict at the budget of the history when limited is
-// true.
+// also counts it as a conflict because the history no longer reaches the
+// snapshot when limited is true.
 func (p *Processor) countConflict(kind string, limited bool, ta *tenantTxAccum) {
 	p.metrics.TxConflicted(kind)
 	if limited {

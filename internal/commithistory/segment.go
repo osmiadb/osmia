@@ -23,12 +23,19 @@ const (
 	ticketBytes         = int64(unsafe.Sizeof(appliedEntry{}))
 )
 
+// appliedWriteSet wraps writeSet with the live deduplicated key-byte count
+// maintained for applied segments. Pending segments use writeSet directly and
+// account for retained bytes per live pendingRecord on pendingSegment.
+type appliedWriteSet struct {
+	writeSet
+	keyBytes int64
+}
+
 // writeSet indexes deduplicated point keys in an arena-backed pointIndex and
 // non-point spans in a keyrange.Tree.
 type writeSet struct {
-	points   pointIndex
-	spans    keyrange.Tree
-	keyBytes int64
+	points pointIndex
+	spans  keyrange.Tree
 }
 
 func (ws *writeSet) empty() bool {
@@ -57,14 +64,16 @@ func (ws *writeSet) hasExactAtLeast(a *chunkedArena, r keyrange.Range, lsn logen
 }
 
 // addRange inserts r at lsn into ws, cloning key bytes into pa (points) or sa
-// (spans) only when r is newly inserted. Returns the net increase in
+// (spans) only when r is newly inserted. Returns the net change in
 // ws.keyBytes.
-func (ws *writeSet) addRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, lsn logentry.LSN) int64 {
+func (ws *appliedWriteSet) addRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, lsn logentry.LSN) int64 {
 	if r.Empty() {
 		return 0
 	}
 	if r.IsPoint() {
-		return ws.addPoint(pa, sa, r.Lower, 0, false, r, lsn)
+		delta := ws.addPoint(pa, sa, r.Lower, 0, false, r, lsn)
+		ws.keyBytes += delta
+		return delta
 	}
 	if prev, ok := ws.spans.LookupLSN(r); ok {
 		if prev < lsn {
@@ -84,23 +93,21 @@ func (ws *writeSet) addRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, 
 
 // addOwnedRange inserts r whose key bytes already live in pa (at preOff when
 // prePoint is true) or sa.
-func (ws *writeSet) addOwnedRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, preOff uint32, prePoint bool, lsn logentry.LSN) int64 {
+func (ws *writeSet) addOwnedRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, preOff uint32, prePoint bool, lsn logentry.LSN) {
 	if r.Empty() {
-		return 0
+		return
 	}
 	if r.IsPoint() {
-		return ws.addPoint(pa, sa, r.Lower, preOff, prePoint, r, lsn)
+		ws.addPoint(pa, sa, r.Lower, preOff, prePoint, r, lsn)
+		return
 	}
 	if prev, ok := ws.spans.LookupLSN(r); ok {
 		if prev < lsn {
 			ws.spans.Upsert(r, lsn)
 		}
-		return 0
+		return
 	}
 	ws.spans.Upsert(r, lsn)
-	n := r.Size()
-	ws.keyBytes += n
-	return n
 }
 
 func (ws *writeSet) addPoint(pa *chunkedArena, sa *spanArena, key []byte, preOff uint32, preallocated bool, r keyrange.Range, lsn logentry.LSN) int64 {
@@ -117,24 +124,23 @@ func (ws *writeSet) addPoint(pa *chunkedArena, sa *spanArena, key []byte, preOff
 		if found {
 			return 0
 		}
-		n := int64(len(key))
-		ws.keyBytes += n
-		return n
+		return int64(len(key))
 	}
 	// Spill keys exceeding maxPointKeyLen or LSN deltas exceeding uint32 into spans.
+	var delta int64
 	if prev, ok := ws.points.lookupLSN(pa, key); ok {
 		if prev >= lsn {
 			return 0
 		}
 		if ws.points.deleteIfLSN(pa, key, prev) {
-			ws.keyBytes -= int64(len(key))
+			delta -= int64(len(key))
 		}
 	}
 	if prev, ok := ws.spans.LookupLSN(r); ok {
 		if prev < lsn {
 			ws.spans.Upsert(r, lsn)
 		}
-		return 0
+		return delta
 	}
 	owned := r
 	if !preallocated {
@@ -144,31 +150,25 @@ func (ws *writeSet) addPoint(pa *chunkedArena, sa *spanArena, key []byte, preOff
 		}
 	}
 	ws.spans.Upsert(owned, lsn)
-	n := owned.Size()
-	ws.keyBytes += n
-	return n
+	return delta + owned.Size()
 }
 
 // deleteIfLSN removes r only when its stored LSN equals lsn.
-func (ws *writeSet) deleteIfLSN(a *chunkedArena, r keyrange.Range, lsn logentry.LSN) int64 {
+func (ws *writeSet) deleteIfLSN(a *chunkedArena, r keyrange.Range, lsn logentry.LSN) {
 	if r.Empty() {
-		return 0
+		return
 	}
 	if r.IsPoint() && ws.points.deleteIfLSN(a, r.Lower, lsn) {
-		n := int64(len(r.Lower))
-		ws.keyBytes -= n
-		return -n
+		return
 	}
-	if ws.spans.Count() > 0 && ws.spans.DeleteIfLSN(r, lsn) {
-		n := r.Size()
-		ws.keyBytes -= n
-		return -n
+	if ws.spans.Count() > 0 {
+		ws.spans.DeleteIfLSN(r, lsn)
 	}
-	return 0
 }
 
-// supersedeAtMost removes r when its stored LSN is <= maxLSN.
-func (ws *writeSet) supersedeAtMost(a *chunkedArena, r keyrange.Range, maxLSN logentry.LSN) int64 {
+// supersedeAtMost removes r when its stored LSN is <= maxLSN and returns the
+// net change in ws.keyBytes.
+func (ws *appliedWriteSet) supersedeAtMost(a *chunkedArena, r keyrange.Range, maxLSN logentry.LSN) int64 {
 	if r.Empty() {
 		return 0
 	}
@@ -176,21 +176,18 @@ func (ws *writeSet) supersedeAtMost(a *chunkedArena, r keyrange.Range, maxLSN lo
 	if r.IsPoint() {
 		if prev, ok := ws.points.lookupLSN(a, r.Lower); ok && prev <= maxLSN {
 			if ws.points.deleteIfLSN(a, r.Lower, prev) {
-				n := int64(len(r.Lower))
-				ws.keyBytes -= n
-				delta -= n
+				delta -= int64(len(r.Lower))
 			}
 		}
 	}
 	if ws.spans.Count() > 0 {
 		if prev, ok := ws.spans.LookupLSN(r); ok && prev <= maxLSN {
 			if ws.spans.DeleteIfLSN(r, prev) {
-				n := r.Size()
-				ws.keyBytes -= n
-				delta -= n
+				delta -= r.Size()
 			}
 		}
 	}
+	ws.keyBytes += delta
 	return delta
 }
 
@@ -245,9 +242,9 @@ func (ws *writeSet) checkInvariants(name string, a *chunkedArena) error {
 type segment struct {
 	arena     chunkedArena
 	spanArena spanArena
-	conflict  writeSet
-	watchOnly writeSet
-	backfill  writeSet
+	conflict  appliedWriteSet
+	watchOnly appliedWriteSet
+	backfill  appliedWriteSet
 	minLSN    logentry.LSN
 	maxLSN    logentry.LSN
 	firstAt   time.Time
@@ -326,10 +323,8 @@ type pendingSegment struct {
 	arena          chunkedArena
 	spanArena      spanArena
 	term           logentry.Term
-	minLSN         logentry.LSN
 	maxLSN         logentry.LSN
 	firstAt        time.Time
-	lastAt         time.Time
 	conflict       writeSet
 	backfill       writeSet
 	records        []pendingRecord
@@ -444,6 +439,9 @@ func (ps *pendingSegment) checkInvariants() error {
 	}
 	var sum int64
 	for i := ps.head; i < len(ps.records); i++ {
+		if i > ps.head && ps.records[i].lsn < ps.records[i-1].lsn {
+			return fmt.Errorf("pendingSegment record %d lsn=%d < prev=%d", i, ps.records[i].lsn, ps.records[i-1].lsn)
+		}
 		sum += ps.records[i].keyBytes
 	}
 	if sum != ps.keyBytes {

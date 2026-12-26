@@ -1616,4 +1616,336 @@ func TestCommitHistoryHeapAccuracy(t *testing.T) {
 			}
 		}, tol)
 	})
+	t.Run("small_ranges_7x40B", func(t *testing.T) {
+		rangeAt := func(i int) Range {
+			lo := makeKey(i, 20)
+			hi := bytes.Clone(lo)
+			hi[19] ^= 0xff
+			if bytes.Compare(lo, hi) > 0 {
+				lo, hi = hi, lo
+			}
+			return Range{Lower: lo, Upper: hi}
+		}
+
+		single := NewCommitHistory(0)
+		for i := range 7 {
+			single.Add(logentry.LSN(i+1), []Range{rangeAt(i)})
+		}
+		if err := single.CheckInvariants(); err != nil {
+			t.Fatalf("single CheckInvariants: %v", err)
+		}
+		if got, want := single.Size(), int64(7*40); got != want {
+			t.Fatalf("single keyBytes=%d, want %d", got, want)
+		}
+		if len(single.segments) != 1 {
+			t.Fatalf("single segments=%d, want 1", len(single.segments))
+		}
+		if arena := single.segments[0].spanArena.heapBytes; arena > 2048 {
+			t.Fatalf("single 7x40B spanArena.heapBytes=%d, want <= 2048 (geometric chunk growth)", arena)
+		}
+		if mem := single.Memory(); mem > 4096 {
+			t.Fatalf("single 7x40B Memory()=%d, want <= 4096", mem)
+		}
+
+		runtime.GC()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		now := time.Unix(1000, 0)
+		h := NewCommitHistory(0, WithWindow(24*time.Hour), WithClock(func() time.Time { return now }))
+		const segs = 1000
+		lsn := logentry.LSN(0)
+		for s := range segs {
+			for i := range 7 {
+				lsn++
+				h.Add(lsn, []Range{rangeAt(s*7 + i)})
+			}
+			now = now.Add(SegmentSpan)
+		}
+		if len(h.segments) != segs {
+			t.Fatalf("small segments=%d, want %d", len(h.segments), segs)
+		}
+		if err := h.CheckInvariants(); err != nil {
+			t.Fatalf("small_ranges_7x40B CheckInvariants: %v", err)
+		}
+		counted := h.Memory()
+		runtime.GC()
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		live := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+		if live <= 0 {
+			t.Fatalf("non-positive live heap delta %d", live)
+		}
+		diffPct := math.Abs(float64(counted-live)) * 100 / float64(live)
+		ratio := float64(live) / float64(h.Size())
+		t.Logf("small_ranges_7x40B (%d segs): keys=%.2f KiB counted=%.2f MiB live=%.2f MiB diff=%.2f%% live/keys=%.2fx",
+			segs, float64(h.Size())/1024, float64(counted)/(1<<20), float64(live)/(1<<20), diffPct, ratio)
+		if ratio > 12.0 {
+			t.Errorf("small_ranges_7x40B live/keys=%.2fx exceeds 12.0x", ratio)
+		}
+		if diffPct > tol {
+			t.Errorf("small_ranges_7x40B counted=%d live=%d diff=%.2f%% exceeds %.2f%%", counted, live, diffPct, tol)
+		}
+		runtime.KeepAlive(h)
+	})
+}
+
+func TestCommitHistoryDeepPendingCompactionAndTermMismatch(t *testing.T) {
+	type rec struct {
+		tk     logentry.Ticket
+		c, b   []Range
+		at     time.Time
+		landed bool
+	}
+	var hits, cleans, compactions, termMismatches int
+	for seed := range uint64(12) {
+		r := rand.New(rand.NewPCG(seed+1, 77))
+		now := time.Unix(1000, 0)
+		h := NewCommitHistory(0, WithClock(func() time.Time { return now }))
+		rk := func() []byte {
+			b := make([]byte, 3)
+			b[0] = 1
+			v := uint16(r.IntN(3000))
+			b[1] = byte(v >> 8)
+			b[2] = byte(v)
+			return b
+		}
+		gen := func() []Range {
+			out := make([]Range, r.IntN(4))
+			for i := range out {
+				if r.IntN(3) == 0 {
+					lo := rk()
+					hi := bytes.Clone(lo)
+					hi[2] |= 7
+					out[i] = Range{Lower: lo, Upper: append(hi, 1)}
+				} else {
+					out[i] = Point(rk())
+				}
+			}
+			return out
+		}
+		var recs []rec
+		applied, term := 0, logentry.Term(1)
+		for step := range 5000 {
+			filling := (step/400)%2 == 0
+			now = now.Add(time.Duration(r.IntN(400)) * time.Millisecond)
+			if len(recs) == applied || (filling && r.IntN(10) < 8) || (!filling && r.IntN(10) < 2) {
+				x := rec{tk: logentry.NewTicket(term, logentry.LSN(len(recs)+1)), c: gen(), b: gen()}
+				h.RecordPendingWithBackfill(x.tk, x.c, x.b)
+				recs = append(recs, x)
+			} else {
+				x := &recs[applied]
+				before := 0
+				if len(h.pending) > 0 {
+					before = h.pending[0].head
+				}
+				tk := x.tk
+				if r.IntN(40) == 0 {
+					tk = logentry.NewTicket(term+1, tk.LSN())
+					x.c, x.b = nil, nil
+					termMismatches++
+				}
+				h.AddApplied(tk, x.c)
+				if before > 0 && len(h.pending) > 0 && h.pending[0].head == 0 {
+					compactions++
+				}
+				x.at, x.landed = now, true
+				applied++
+			}
+			if step%7 != 0 {
+				continue
+			}
+			snap := logentry.LSN(max(0, len(recs)-r.IntN(700)))
+			rd := Point(rk())
+			if r.IntN(3) == 0 {
+				lo := rk()
+				rd = Range{Lower: lo, Upper: []byte{lo[0], lo[1] + 1}}
+			}
+			var wc, wb bool
+			for _, x := range recs[snap:] {
+				for _, w := range x.c {
+					wc = wc || overlap(w, rd)
+				}
+				for _, w := range x.b {
+					wb = wb || overlap(w, rd)
+				}
+			}
+			for _, x := range recs {
+				if x.landed && now.Sub(x.at) <= commitrequest.HoldMax && x.tk.LSN() <= h.conflict.limited {
+					t.Fatalf("seed %d step %d: entry %d aged %v is at or below limited %d", seed, step, x.tk.LSN(), now.Sub(x.at), h.conflict.limited)
+				}
+			}
+			if snap < h.conflict.limited {
+				continue
+			}
+			_, _, gc := h.CheckConflict(0, snap, []Range{rd})
+			_, gb := h.DecideConflict(0, 0, 0, Request{Snapshot: snap, RowOriginWrites: []Range{rd}})
+			if gc != wc || gb != wb {
+				t.Fatalf("seed %d step %d snap %d: conflict=%t want %t, backfill=%t want %t", seed, step, snap, gc, wc, gb, wb)
+			}
+			if wc || wb {
+				hits++
+			} else {
+				cleans++
+			}
+			if err := h.CheckInvariants(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if compactions < 10 || termMismatches < 10 || hits == 0 || cleans == 0 {
+		t.Fatalf("insufficient coverage: hits=%d cleans=%d compactions=%d termMismatches=%d", hits, cleans, compactions, termMismatches)
+	}
+	t.Logf("hits=%d cleans=%d compactions=%d termMismatches=%d", hits, cleans, compactions, termMismatches)
+}
+
+func TestCommitHistoryPendingSegmentRangeCap(t *testing.T) {
+	const wantCap = 512
+	now := time.Unix(1000, 0)
+	h := NewCommitHistory(0, WithClock(func() time.Time { return now }))
+	for i := range wantCap {
+		h.RecordPending(logentry.NewTicket(1, logentry.LSN(i+1)), []Range{Point(fmt.Appendf(nil, "\x01k%04d", i))})
+	}
+	if len(h.pending) != 1 || h.pending[0].rangeCount != wantCap {
+		t.Fatalf("at cap: segments=%d rangeCount=%d, want 1 and %d", len(h.pending), h.pending[0].rangeCount, wantCap)
+	}
+	h.RecordPending(logentry.NewTicket(1, wantCap+1), []Range{Point([]byte("\x01extra"))})
+	if len(h.pending) != 2 || h.pending[1].rangeCount != 1 {
+		t.Fatalf("after cap+1: segments=%d second rangeCount=%d, want 2 and 1", len(h.pending), h.pending[len(h.pending)-1].rangeCount)
+	}
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+
+	hMulti := NewCommitHistory(0, WithClock(func() time.Time { return now }))
+	for i := range wantCap - 7 {
+		hMulti.RecordPending(logentry.NewTicket(1, logentry.LSN(i+1)), []Range{Point(fmt.Appendf(nil, "\x01m%04d", i))})
+	}
+	batch := make([]Range, 10)
+	for i := range batch {
+		batch[i] = Point(fmt.Appendf(nil, "\x01b%02d", i))
+	}
+	hMulti.RecordPending(logentry.NewTicket(1, wantCap-6), batch)
+	if len(hMulti.pending) != 2 || hMulti.pending[0].rangeCount != wantCap-7 || hMulti.pending[1].rangeCount != 10 {
+		t.Fatalf("multi-range rollover: segments=%d counts=(%d,%d), want 2 and (%d,10)",
+			len(hMulti.pending), hMulti.pending[0].rangeCount, hMulti.pending[len(hMulti.pending)-1].rangeCount, wantCap-7)
+	}
+	if err := hMulti.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitHistoryTermMismatchRemovesPendingEntries(t *testing.T) {
+	h := NewCommitHistory(0)
+	cp := Point([]byte("\x01cp"))
+	cs := Range{Lower: []byte("\x01cs_a"), Upper: []byte("\x01cs_z")}
+	bp := Point([]byte("\x01bp"))
+	bs := Range{Lower: []byte("\x01bs_a"), Upper: []byte("\x01bs_z")}
+	keep := Point([]byte("\x01keep"))
+	keepBF := Point([]byte("\x01keep_bf"))
+	winner := Point([]byte("\x08winner"))
+
+	h.RecordPendingWithBackfill(logentry.NewTicket(1, 1), []Range{cp, cs}, []Range{bp, bs})
+	h.RecordPendingWithBackfill(logentry.NewTicket(1, 2), []Range{keep}, []Range{keepBF})
+
+	// Different term wins LSN 1 while LSN 2 keeps the pending segment alive.
+	h.AddApplied(logentry.NewTicket(2, 1), []Range{winner})
+	if len(h.pending) != 1 || h.pending[0].liveCount() != 1 {
+		t.Fatalf("pending after draining LSN 1: segments=%d live=%d, want 1 and 1", len(h.pending), h.pending[0].liveCount())
+	}
+	for _, tc := range []struct {
+		label string
+		rng   Range
+	}{
+		{"conflict point", cp},
+		{"conflict span", cs},
+	} {
+		if r, _, ok := h.CheckConflict(0, 0, []Range{tc.rng}); ok {
+			t.Fatalf("term-mismatched %s caused false conflict: %v", tc.label, r)
+		}
+		if got := h.CheckWatch(0, []Range{tc.rng}); got != WatchHistoryClean {
+			t.Fatalf("term-mismatched %s leaked to watch: %v", tc.label, got)
+		}
+	}
+	for _, tc := range []struct {
+		label string
+		rng   Range
+	}{
+		{"backfill point", bp},
+		{"backfill span", bs},
+	} {
+		if ans, ok := h.DecideConflict(0, 1, 0, Request{Snapshot: 0, RowOriginWrites: []Range{tc.rng}}); ok {
+			t.Fatalf("term-mismatched %s caused false BuildAgain: %+v", tc.label, ans)
+		}
+	}
+	if r, _, ok := h.CheckConflict(0, 0, []Range{keep}); !ok || r != Conflict {
+		t.Fatalf("live pending conflict keep = (%v, %t), want (Conflict, true)", r, ok)
+	}
+	if ans, ok := h.DecideConflict(0, 2, 0, Request{Snapshot: 0, RowOriginWrites: []Range{keepBF}}); !ok || ans.Kind != BuildAgain {
+		t.Fatalf("live pending backfill keepBF = (%+v, %t), want BuildAgain", ans, ok)
+	}
+	if got := h.CheckWatch(0, []Range{winner}); got != WatchHistoryChanged {
+		t.Fatalf("winner watch write = %v, want WatchHistoryChanged", got)
+	}
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitHistoryOutOfOrderPendingAndIncrementalHeapInvariant(t *testing.T) {
+	h := NewCommitHistory(0)
+	k5 := Point([]byte("\x01k5"))
+	k6 := Point([]byte("\x01k6"))
+	k10 := Point([]byte("\x01k10"))
+
+	h.RecordPending(logentry.NewTicket(1, 5), []Range{k5})
+	h.RecordPending(logentry.NewTicket(1, 10), []Range{k10})
+	h.RecordPending(logentry.NewTicket(2, 6), []Range{k6})
+	if !h.pendingOverlapping {
+		t.Fatal("expected pendingOverlapping=true for out-of-order pending segment")
+	}
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+	h.pendingOverlapping = false
+	if err := h.CheckInvariants(); err == nil {
+		t.Fatal("CheckInvariants accepted overlapping pending segments with pendingOverlapping=false")
+	}
+	h.pendingOverlapping = true
+
+	// Draining through LSN 6 must not stop at segment 0's remaining LSN 10.
+	h.AddApplied(logentry.NewTicket(1, 5), []Range{k5})
+	h.AddApplied(logentry.NewTicket(2, 6), []Range{k6})
+	if r, _, ok := h.CheckConflict(0, 5, []Range{k6}); !ok || r != Conflict {
+		t.Fatalf("CheckConflict(5, k6) = (%v, %t), want Conflict", r, ok)
+	}
+	if r, _, ok := h.CheckConflict(0, 6, []Range{k10}); !ok || r != Conflict {
+		t.Fatalf("CheckConflict(6, k10) = (%v, %t), want Conflict", r, ok)
+	}
+	if got := h.CheckWatch(5, []Range{k6}); got != WatchHistoryChanged {
+		t.Fatalf("CheckWatch(5, k6) = %v, want WatchHistoryChanged", got)
+	}
+	h.AddApplied(logentry.NewTicket(1, 10), []Range{k10})
+	if len(h.pending) != 0 || h.pendingOverlapping {
+		t.Fatalf("after draining all pending: len=%d overlapping=%t, want 0 and false", len(h.pending), h.pendingOverlapping)
+	}
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental heapBytes drift must fail CheckInvariants for both applied and pending.
+	h.appliedHeapBytes++
+	if err := h.CheckInvariants(); err == nil {
+		t.Fatal("CheckInvariants accepted drifted appliedHeapBytes")
+	}
+	h.appliedHeapBytes--
+	h.RecordPending(logentry.NewTicket(3, 11), []Range{Point([]byte("\x01k11"))})
+	h.pendingHeapBytes++
+	if err := h.CheckInvariants(); err == nil {
+		t.Fatal("CheckInvariants accepted drifted pendingHeapBytes")
+	}
+	h.pendingHeapBytes--
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
 }

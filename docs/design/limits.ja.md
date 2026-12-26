@@ -181,7 +181,7 @@
 * 実行中のトランザクションと `Query` が上限に達している場合は、新しい `ExecuteTx`、`Transaction`、`Query`、`Watch`、`StartJob` を、スナップショットを取る前に断り、`SERVER_BUSY` を返す。`limit` は、`transactions_in_progress` とする（ノードの待機中 `Watch` が上限に達しているときに新しい `Watch` を断る場合の `SERVER_BUSY` では `limit` を `watches_in_progress` とし、ノードの開いている `Consume` ストリーム数が上限に達しているときに新しい `Consume` を断る場合の `SERVER_BUSY` では `limit` を `consume_streams_in_progress` とし、現況はそれぞれ `osmia_watches_active` と `osmia_consume_streams_active` で観測する）。ノード上でオンラインの `Clone` ストリームがすでに実行中のときに新しい `Clone` を受けた場合も、`SERVER_BUSY` で断る（`limit` は `clone_streams_in_progress` とし、現況は `osmia_clone_streams_active` で観測する）。断ったリクエストは、何も読まず、何も書かず、`idempotency_key` も記録していないので、もう一度送ってよい。
 * 空きを待たせずに、すぐに断るのは、待つリクエストが、そのメッセージ（最大でリクエストの上限の大きさ）をメモリに持つためである。待たせると、待つリクエストの数に上限がなくなる。断れば、クライアントが待ち、公式 SDK は、間を空けてやり直す。
 * `LEADER_UNAVAILABLE` を使わないのは、それがリーダーのないことを表すためである。クライアントと運用者が、負荷のために断られたことを見分けられるように、別の `reason` にする。
-* `CommitHistory` が時間や上限のためにエントリを捨てても、それだけではエラーは返さない。捨てたエントリのために起きる競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
+* `CommitHistory` が時間や上限のためにエントリを捨てても、それだけではエラーを返さない。捨てたエントリのために起きる競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
 * 入力の構造や形式の上限を超えた場合（SQL の文とその入れ子、主キー・索引キー、ヘッダ、理由、JSON の入れ子、型の入れ子と `Struct` のフィールドの数、組の式の数、名前の長さと文字、`idempotency_fingerprint` の長さ、`ORDER BY SWITCH` の分岐数とラベル、`ORDER BY` の項目数、テーブル・Stream・Queue の列および `CHECK` 制約とリンクの数、テーブルの索引・一意制約の数、テーブルの削除フックの数、1 つのテーブルを指すリンクの数、テナント型の数、ロールの入れ子）は、`INVALID_VALUE` を返す。
 
 ## 設定値の範囲

@@ -382,9 +382,6 @@ type Node struct {
 	// cluster holds the Journals of the shards, or is nil when the options
 	// give the Journals.
 	cluster clusterLog
-	// walGate is the gate shared by the shards of cluster, or nil when the
-	// options give the Journals.
-	walGate *gate.Gate
 	pool    *kv.Pool
 	// memory is the budget of the memory of the node, which the memtables
 	// of the KV Pool, colCache, and the history and the caches of the
@@ -505,14 +502,10 @@ func open(o Options) (*Node, error) {
 	var cl clusterLog
 	var initialWALShards []ids.ShardID
 	var shardLog func(id ids.ShardID) (journal.Log, error)
-	var g *gate.Gate
-	if o.Journals == nil {
-		g = gate.New(gate.Config{})
-	}
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
-		c := mem.NewCluster(g)
+		c := mem.NewCluster(gate.New(gate.Config{}))
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
@@ -524,7 +517,7 @@ func open(o Options) (*Node, error) {
 			Metrics:            o.Metrics,
 			Executor:           o.Executor,
 			RetainUntilShipped: o.Backup != nil,
-			Gate:               g,
+			Gate:               gate.New(gate.Config{}),
 		})
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
@@ -720,7 +713,6 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n.walGate = g
 	return n, nil
 }
 

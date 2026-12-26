@@ -12,7 +12,9 @@
 //     external lock, invokes a caller callback (Press runs outside State.mu in
 //     commitlog), or blocks on a channel while holding State.mu.
 //   - While failed == nil, unwrittenEntryBytes equals the sum of
-//     gate.EntryBytes across entries queued in pending.
+//     gate.EntryBytes of the entries that Enqueue accepted and RecordCommitted
+//     has not recorded: the groups in pending and the group that NextWrite
+//     handed to the writer.
 //   - Each segment's pendingEntryBytes tracks the committed gate.EntryBytes
 //     stored in that segment: New seeds segments from the first uncheckpointed
 //     segment onward from SegmentInit.EntryBytes, RecordCommitted adds each

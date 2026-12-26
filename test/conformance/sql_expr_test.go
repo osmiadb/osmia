@@ -288,7 +288,7 @@ func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			want := failure{code: connect.CodeUnimplemented}
 			cl.fails(t, want, sqlStep("SELECT id FROM items ORDER BY 1"))
-			cl.startJobFails(t, want, "START JOB UPDATE items SET qty = 1")
+			cl.startJobFails(t, want, "START JOB CROSS TENANT UPDATE items SET qty = 1")
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep(createItems))

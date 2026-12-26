@@ -469,7 +469,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 			StartedAt:     100,
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: stmt, TargetTableID: 10, FrozenNow: 100},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: stmt, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 10, FrozenNow: 100},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -490,7 +490,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 		return b
 	}
 	mustPayload := func(s string) []byte {
-		b, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: s, Params: nil})
+		b, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: s, Params: nil, ReferencedTableIDs: nil})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -501,24 +501,24 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 	commits := []Commit{
 		// j1: tenant t1, keyed "shared-key", 0x2a + 0x2b(0x01,0x03) + 0x05.
 		mustDMLCommit(10,
-			logentry.TablePut{Key: mustKey(keyspace.ActiveDmlJobKey(tn1, j1)), Value: makeDMLRec(j1, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sumA}, LeaseEpoch: 1}, jobfmt.DMLUpdate{}, jobfmt.StatusRunning{})},
+			logentry.TablePut{Key: mustKey(keyspace.ActiveDmlJobKey(tn1, j1)), Value: makeDMLRec(j1, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sumA}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, jobfmt.StatusRunning{})},
 			logentry.TablePut{Key: mustKey(keyspace.JobPayloadKey(tn1, j1)), Value: mustPayload("START JOB UPDATE items SET v = $1")},
 			logentry.TablePut{Key: mustKey(keyspace.JobStatementKey(tn1, j1)), Value: mustStmt("START JOB UPDATE items SET v = $1")},
 			logentry.TablePut{Key: append(mustKey(keyspace.IdempotencyKeyPrefix(tn1)), "shared-key"...), Value: jb1[:]},
 		),
 		// j2: tenant t2, SAME idempotency key "shared-key", terminal 0x28.
 		mustDMLCommit(11,
-			logentry.TablePut{Key: mustKey(keyspace.TenantJobKey(tn2, j2)), Value: makeDMLRec(j2, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t2"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}, jobfmt.DMLInsertSelect{Source: 11}, jobfmt.StatusSucceeded{FinishedAt: 200})},
+			logentry.TablePut{Key: mustKey(keyspace.TenantJobKey(tn2, j2)), Value: makeDMLRec(j2, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t2", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: 11}, jobfmt.StatusSucceeded{FinishedAt: 200})},
 			logentry.TablePut{Key: append(mustKey(keyspace.IdempotencyKeyPrefix(tn2)), "shared-key"...), Value: jb2[:]},
 		),
 		// j3: tenant t1 DELETE bound to sumA (matches call 3).
 		mustDMLCommit(12,
-			logentry.TablePut{Key: mustKey(keyspace.ActiveDmlJobKey(tn1, j3)), Value: makeDMLRec(j3, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sumA}, LeaseEpoch: 1}, jobfmt.DMLDelete{}, jobfmt.StatusRunning{})},
+			logentry.TablePut{Key: mustKey(keyspace.ActiveDmlJobKey(tn1, j3)), Value: makeDMLRec(j3, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sumA}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLDelete{}, jobfmt.StatusRunning{})},
 			logentry.TablePut{Key: mustKey(keyspace.JobStatementKey(tn1, j3)), Value: mustStmt("START JOB DELETE FROM items WHERE v < 0")},
 		),
 		// j4: tenant t1 DELETE with identical SQL but bound to sumB (must NOT match call 3!).
 		mustDMLCommit(13,
-			logentry.TablePut{Key: mustKey(keyspace.ActiveDmlJobKey(tn1, j4)), Value: makeDMLRec(j4, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sumB}, LeaseEpoch: 1}, jobfmt.DMLDelete{}, jobfmt.StatusRunning{})},
+			logentry.TablePut{Key: mustKey(keyspace.ActiveDmlJobKey(tn1, j4)), Value: makeDMLRec(j4, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sumB}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLDelete{}, jobfmt.StatusRunning{})},
 			logentry.TablePut{Key: mustKey(keyspace.JobStatementKey(tn1, j4)), Value: mustStmt("START JOB DELETE FROM items WHERE v < 0")},
 		),
 		// j5: global DML DELETE on 0x06 + 0x2b(0x03).
@@ -590,7 +590,7 @@ func TestRecoverJobHistoryCorruptRecordsOrderAndAmbiguity(t *testing.T) {
 			StartedAt:     1,
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLDelete{}, TargetTableID: 10, FrozenNow: 1},
+			Spec:          jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLDelete{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 10, FrozenNow: 1},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -774,10 +774,11 @@ func TestRecoverJobHistoryCorruptRecordsOrderAndAmbiguity(t *testing.T) {
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 			Spec: jobfmt.DMLJobSpec{
-				Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sum}, LeaseEpoch: 1},
-				Statement:     jobfmt.DMLUpdate{},
-				TargetTableID: 10,
-				FrozenNow:     1,
+				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: sum}, LeaseEpoch: 1, CredentialTenantBound: false},
+				Statement:         jobfmt.DMLUpdate{},
+				TargetNamespaceID: opt.None[ids.ObjectID](),
+				TargetTableID:     10,
+				FrozenNow:         1,
 			},
 		})
 		if err != nil {

@@ -35,7 +35,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		params ParamMap
 		want   reasons.Error
 	}{
-		{"an UPDATE of one tenant", tn, "START JOB UPDATE t SET s = 'x' WHERE id = $p1", id, reasons.Unimplemented},
+		{"an UPDATE of one tenant", tn, "START JOB UPDATE t SET s = 'x' WHERE id = $p1", id, reasons.Error{}},
 		{"a DELETE across the tenants", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
 		{"an ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.Error{}},
 		{"an ALTER TABLE with a tenant ID", tn, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.InvalidRequest},
@@ -124,7 +124,7 @@ func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 		params ParamMap
 		want   reasons.Error
 	}{
-		{"a DELETE of one tenant", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
+		{"a DELETE of one tenant", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", id, reasons.Error{}},
 		{"a DELETE across the tenants", tenant.Key{}, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.Unimplemented},
 		{"CROSS TENANT with a tenant ID", tn, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
 		{"a parameter that the request omits", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", nil, reasons.InvalidRequest},
@@ -132,14 +132,23 @@ func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 		{"a parameter with a name that breaks the rule", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $P1", nil, reasons.InvalidValue},
 	}
 	for _, c := range cases {
-		wantReason(t, "Query of "+c.name, l.Query(t.Context(), c.tn, c.sql, c.params, discardRows{}), c.want)
+		check := func(name string, err error) {
+			if c.want == (reasons.Error{}) {
+				if err != nil {
+					t.Errorf("%s = %v, want nil", name, err)
+				}
+				return
+			}
+			wantReason(t, name, err, c.want)
+		}
+		check("Query of "+c.name, l.Query(t.Context(), c.tn, c.sql, c.params, discardRows{}))
 		_, err := l.ExecuteTx(t.Context(), c.tn, []Step{{SQL: c.sql, Params: c.params}}, nil, nil)
-		wantReason(t, "ExecuteTx of "+c.name, err, c.want)
+		check("ExecuteTx of "+c.name, err)
 		err = l.Transaction(t.Context(), Begin{Tenant: c.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			_, err := it.Execute(Step{SQL: c.sql, Params: c.params})
 			return Rollback, err
 		})
-		wantReason(t, "Transaction of "+c.name, err, c.want)
+		check("Transaction of "+c.name, err)
 	}
 }
 
@@ -166,8 +175,8 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	}{
 		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil, reasons.Error{}},
 		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", nil, reasons.Unimplemented},
-		{"one tenant", tn, "START JOB DELETE FROM jt", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
-		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
+		{"one tenant", tn, "START JOB INSERT INTO jt (id) SELECT id FROM jt", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
+		{"no tenant", tenant.Key{}, "START JOB INSERT INTO g (id) SELECT id FROM g", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
 	} {
 		e.router.catchUpCalls = nil
 		_, _, err := e.query.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, Cap: internalcap.MintLoopbackJob()}, nil)

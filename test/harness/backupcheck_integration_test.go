@@ -578,8 +578,8 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		tblOrphanPartner    = ids.ObjectID(56)
 		tblDropped          = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	tn2 := keyspace.ForTenant(1, "t2")
 	noTn := keyspace.NoTenant()
@@ -635,7 +635,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			StartedAt:     ids.EpochMicros(tBase / 1000),
 			StopSeq:       stopSeq,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: stmt, TargetTableID: target, FrozenNow: ids.EpochMicros(tBase / 1000)},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: stmt, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: target, FrozenNow: ids.EpochMicros(tBase / 1000)},
 		}
 		enc, err := jobfmt.EncodeJobRecord(rec)
 		if err != nil {
@@ -692,22 +692,22 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 	}
 	orphanRes := opt.Some(catalog.DMLSlotReservation{JobID: orphanID, StopSeq: 9, Paused: false})
 	gRunDDL, rawGRunDDL := makeDML("019512ef-0000-7000-8000-000000007101", jobfmt.DMLGlobal{LeaseEpoch: 6}, jobfmt.DMLUpdate{}, tblPendingDDL, jobfmt.StatusRunning{}, 1, 0)
-	t1Run, rawT1Run := makeDML("019512ef-0000-7000-8000-000000007201", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 2, 0)
-	t1FailDual, rawT1FailDual := makeDML("019512ef-0000-7000-8000-000000007202", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
+	t1Run, rawT1Run := makeDML("019512ef-0000-7000-8000-000000007201", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 2, 0)
+	t1FailDual, rawT1FailDual := makeDML("019512ef-0000-7000-8000-000000007202", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
 		FinishedAt:   opt.None[ids.EpochMicros](),
 		Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
 		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 3, 1)
-	t2Paused, rawT2Paused := makeDML("019512ef-0000-7000-8000-000000007203", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLDelete{}, tblLiveA, jobfmt.StatusPaused{}, 4, 2)
-	t2KillDropped, rawT2KillDropped := makeDML("019512ef-0000-7000-8000-000000007204", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblLiveA, jobfmt.StatusRunning{}, 5, 1)
-	t1KillReserved, rawT1KillReserved := makeDML("019512ef-0000-7000-8000-000000007205", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusRunning{}, 6, 4)
-	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeDML("019512ef-0000-7000-8000-000000007206", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 8, 1)
+	t2Paused, rawT2Paused := makeDML("019512ef-0000-7000-8000-000000007203", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLDelete{}, tblLiveA, jobfmt.StatusPaused{}, 4, 2)
+	t2KillDropped, rawT2KillDropped := makeDML("019512ef-0000-7000-8000-000000007204", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblLiveA, jobfmt.StatusRunning{}, 5, 1)
+	t1KillReserved, rawT1KillReserved := makeDML("019512ef-0000-7000-8000-000000007205", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusRunning{}, 6, 4)
+	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeDML("019512ef-0000-7000-8000-000000007206", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 8, 1)
 	// Same tenant as t1FailDual (7202, epoch 7) with a higher job ID so epoch 7 is scanned before epoch 3.
-	t1PausedLowEpoch, rawT1PausedLowEpoch := makeDML("019512ef-0000-7000-8000-000000007207", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 9, 2)
-	t1KillOrphanRes, rawT1KillOrphanRes := makeDML("019512ef-0000-7000-8000-000000007208", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 10, 1)
-	s2Paused, rawS2Paused := makeDML("019512ef-0000-7000-8000-000000007301", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 7, 1)
+	t1PausedLowEpoch, rawT1PausedLowEpoch := makeDML("019512ef-0000-7000-8000-000000007207", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 9, 2)
+	t1KillOrphanRes, rawT1KillOrphanRes := makeDML("019512ef-0000-7000-8000-000000007208", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 10, 1)
+	s2Paused, rawS2Paused := makeDML("019512ef-0000-7000-8000-000000007301", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 7, 1)
 
-	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil})
+	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil, ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatal(err)
 	}

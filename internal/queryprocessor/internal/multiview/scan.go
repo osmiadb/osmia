@@ -452,12 +452,11 @@ func systemJobsTargetShards(router Router, mode catalog.QueryMode, tenantShard S
 	return out, nil
 }
 
-// SystemJobsLookup scans job record keys (0x06) in [lower, upper) across the
-// shards selected by mode, each shard at most once: ModeTenant scans only the
-// single target Tenant Shard, ModeNoTenant scans Meta and Global with zero
-// Tenant Shard access, and ModeCrossTenant scans Meta, Global, and every
-// Tenant Shard.
-func (mv *MultiView) SystemJobsLookup(mode catalog.QueryMode, lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
+// SystemJobsLookup exposes one consistent snapshot scan per shard selected by
+// mode, each shard at most once: ModeTenant exposes only the single target
+// Tenant Shard, ModeNoTenant exposes Meta and Global with zero Tenant Shard
+// access, and ModeCrossTenant exposes Meta, Global, and every Tenant Shard.
+func (mv *MultiView) SystemJobsLookup(mode catalog.QueryMode, fn func(shardID ids.ShardID, scan catalog.Scan) error) error {
 	var tenantShard Shard
 	if mode == catalog.ModeTenant {
 		if len(mv.dataShards) != 1 || mv.dataShards[0] == nil {
@@ -474,9 +473,10 @@ func (mv *MultiView) SystemJobsLookup(mode catalog.QueryMode, lower, upper []byt
 		if !ok || sn == nil {
 			return fmt.Errorf("shard %q snapshot was not opened for system.jobs", sh.ID())
 		}
-		if err := mv.scanSingle(sn, lower, upper, func(key, value []byte) error {
-			return fn(sn.id, key, value)
-		}); err != nil {
+		scan := func(lower, upper []byte, each func(key, value []byte) error) error {
+			return mv.scanSingle(sn, lower, upper, each)
+		}
+		if err := fn(sn.id, scan); err != nil {
 			return err
 		}
 	}
@@ -599,12 +599,29 @@ func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, lo
 	}
 }
 
+func withTempShardScan(ctx context.Context, yield func(), sh Shard, fn func(scan catalog.Scan) error) error {
+	if yield != nil {
+		yield()
+	}
+	sn, err := openTempShardSnapshot(ctx, sh)
+	if err != nil {
+		return err
+	}
+	defer sn.CloseView(errQueryEnded)
+	return fn(func(lower, upper []byte, each func(key, value []byte) error) error {
+		return emitChunks(ctx, nil, sn, lower, upper, func(s *shardSnap) (scanner, error) {
+			return s.view, nil
+		}, each)
+	})
+}
+
 // SystemJobsLookupFunc builds a sysview.JobsLookupFunc for single-shard or
-// tenant-local query execution: ModeTenant reads only localLook on the target
-// Tenant Shard, ModeNoTenant reads Meta and Global with zero Tenant Shard
-// scans, and ModeCrossTenant reads Meta, Global, and all Data Shards, each
-// shard at most once. yield, when non-nil, releases any held heavy-statement
-// seat before waiting on a remote shard's snapshot.
+// tenant-local query execution: ModeTenant exposes only localLook on the
+// target Tenant Shard, ModeNoTenant exposes Meta and Global with zero Tenant
+// Shard scans, and ModeCrossTenant exposes Meta, Global, and all Data Shards.
+// Each remote shard opens at most one temporary snapshot so scans and point
+// reads on that shard share one consistent view. yield, when non-nil, releases
+// any held heavy-statement seat before waiting on a remote shard's snapshot.
 func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.JobsLookupFunc {
 	localShard := router.Global()
 	if id, ok := tn.Get(); ok {
@@ -612,7 +629,7 @@ func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, loc
 			localShard = sh
 		}
 	}
-	return func(mode catalog.QueryMode, lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
+	return func(mode catalog.QueryMode, fn func(shardID ids.ShardID, scan catalog.Scan) error) error {
 		targets, err := systemJobsTargetShards(router, mode, localShard)
 		if err != nil {
 			return err
@@ -620,14 +637,15 @@ func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, loc
 		localID := localShard.ID()
 		for _, sh := range targets {
 			id := sh.ID()
-			each := func(key, value []byte) error { return fn(id, key, value) }
 			if id == localID {
-				if err := localLook(lower, upper, each); err != nil {
+				if err := fn(id, localLook); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := scanTempShard(ctx, nil, yield, sh, lower, upper, each); err != nil {
+			if err := withTempShardScan(ctx, yield, sh, func(scan catalog.Scan) error {
+				return fn(id, scan)
+			}); err != nil {
 				return err
 			}
 		}

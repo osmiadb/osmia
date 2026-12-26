@@ -60,7 +60,7 @@ func TestTagCLIAndRPCValidationAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query with valid tag receive failed: %v", err)
 	}
-	job, err = cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM tag_t", Tag: "app.job"})
+	job, err = cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT DELETE FROM tag_t", Tag: "app.job"})
 	if got := record(t, "StartJob", job, err); got.code != connect.CodeUnimplemented || got.reason != "" {
 		t.Fatalf("StartJob with valid tag = %+v, want UNIMPLEMENTED", got)
 	}

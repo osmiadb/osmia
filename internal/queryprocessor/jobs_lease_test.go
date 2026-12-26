@@ -186,10 +186,11 @@ func TestDropTableReconcilesOrphanLeaseAndReportsSmallestJobID(t *testing.T) {
 		StopSeq:       0,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep},
-			Statement:     jobfmt.DMLUpdate{},
-			TargetTableID: liveTblID,
-			FrozenNow:     1,
+			Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep, CredentialTenantBound: false},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     liveTblID,
+			FrozenNow:         1,
 		},
 	})
 	if err != nil {
@@ -242,10 +243,11 @@ func TestDropTableCascadePointDeletes0x29AndKillsDMLReservation(t *testing.T) {
 		StopSeq:       0,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLCrossTenant{},
-			Statement:     jobfmt.DMLUpdate{},
-			TargetTableID: tblID,
-			FrozenNow:     10,
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     tblID,
+			FrozenNow:         10,
 		},
 	})
 	if err != nil {

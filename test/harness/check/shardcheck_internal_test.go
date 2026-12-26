@@ -801,7 +801,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 	}
 	jid, _ := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77})
 	tn := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "t1")
-	tRef := jobfmt.JobTenantRef{TypeID: ids.TenantTypeID(sqlmodel.TenantType), ID: "t1"}
+	tRef := jobfmt.JobTenantRef{TypeID: ids.TenantTypeID(sqlmodel.TenantType), ID: "t1", TypeName: opt.None[string]()}
 	tenantShard := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "t1")
 
 	encodeRec := func(scope jobfmt.DMLScope, st jobfmt.JobStatus) []byte {
@@ -813,7 +813,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 			StartedAt:     1,
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetTableID: 10, FrozenNow: 1},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 10, FrozenNow: 1},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -841,7 +841,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 	cursorTn, _ := keyspace.JobRowCursorKey(tn, jid)
 	stmtTn, _ := keyspace.JobStatementKey(tn, jid)
 	termTn, _ := keyspace.TenantJobKey(tn, jid)
-	singleScope := jobfmt.DMLSingleTenant{Tenant: tRef, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 2}
+	singleScope := jobfmt.DMLSingleTenant{Tenant: tRef, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 2, CredentialTenantBound: false}
 	if vs := check(tenantShard,
 		logentry.TableDelete{Key: activeTn},
 		logentry.TableDelete{Key: payloadTn},

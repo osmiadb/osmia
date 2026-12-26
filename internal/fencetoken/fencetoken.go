@@ -123,6 +123,9 @@ func (d Digest) Has() bool { return d != Digest{} }
 // Sum returns the SHA-256 digest, the bytes that the DB keeps.
 func (d Digest) Sum() [sha256.Size]byte { return d.sum }
 
+// DigestFromSum wraps a persisted SHA-256 fence-token digest as a Digest.
+func DigestFromSum(sum [sha256.Size]byte) Digest { return Digest{sum: sum} }
+
 // Parse returns the digest of the fence token raw. The empty raw is no
 // token, and gives the zero Digest. Any other raw that is not a fence token
 // in its canonical form fails with INVALID_VALUE.

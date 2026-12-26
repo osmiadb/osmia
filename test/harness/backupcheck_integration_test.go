@@ -575,6 +575,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		tblReserved         = ids.ObjectID(53)
 		tblCrossKillPartner = ids.ObjectID(54)
 		tblCrossSelf        = ids.ObjectID(55)
+		tblOrphanPartner    = ids.ObjectID(56)
 		tblDropped          = ids.ObjectID(999)
 	)
 	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
@@ -683,6 +684,13 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 	crossKill, rawCrossKill := makeDML("019512ef-0000-7000-8000-000000007003", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblCrossKillPartner, jobfmt.StatusRunning{}, 12, 3)
 	crossSelf, rawCrossSelf := makeDML("019512ef-0000-7000-8000-000000007004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf}, tblCrossSelf, jobfmt.StatusRunning{}, 14, 1)
 
+	crossKillOrphanPartner, rawCrossKillOrphanPartner := makeDML("019512ef-0000-7000-8000-000000007006", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblOrphanPartner, jobfmt.StatusRunning{}, 16, 1)
+	// orphanID holds a reservation on a partner of a doomed job, and has no job record.
+	orphanID, err := ids.ParseJobID("019512ef-0000-7000-8000-00000000700f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanRes := opt.Some(catalog.DMLSlotReservation{JobID: orphanID, StopSeq: 9, Paused: false})
 	gRunDDL, rawGRunDDL := makeDML("019512ef-0000-7000-8000-000000007101", jobfmt.DMLGlobal{LeaseEpoch: 6}, jobfmt.DMLUpdate{}, tblPendingDDL, jobfmt.StatusRunning{}, 1, 0)
 	t1Run, rawT1Run := makeDML("019512ef-0000-7000-8000-000000007201", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 2, 0)
 	t1FailDual, rawT1FailDual := makeDML("019512ef-0000-7000-8000-000000007202", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
@@ -696,6 +704,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeDML("019512ef-0000-7000-8000-000000007206", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 8, 1)
 	// Same tenant as t1FailDual (7202, epoch 7) with a higher job ID so epoch 7 is scanned before epoch 3.
 	t1PausedLowEpoch, rawT1PausedLowEpoch := makeDML("019512ef-0000-7000-8000-000000007207", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 9, 2)
+	t1KillOrphanRes, rawT1KillOrphanRes := makeDML("019512ef-0000-7000-8000-000000007208", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 10, 1)
 	s2Paused, rawS2Paused := makeDML("019512ef-0000-7000-8000-000000007301", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 7, 1)
 
 	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil})
@@ -727,6 +736,8 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			logentry.TablePut{Key: keyspace.JobKey(crossFail.ID), Value: rawCrossFail},
 			logentry.TablePut{Key: keyspace.JobKey(crossKill.ID), Value: rawCrossKill},
 			logentry.TablePut{Key: keyspace.JobKey(crossSelf.ID), Value: rawCrossSelf},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblOrphanPartner), Value: makeTable(tblOrphanPartner, nil, nil, orphanRes)},
+			logentry.TablePut{Key: keyspace.JobKey(crossKillOrphanPartner.ID), Value: rawCrossKillOrphanPartner},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobPayloadKey(noTn, crossKill.ID) }), Value: payload},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobStatementKey(noTn, crossKill.ID) }), Value: stmt},
 			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblLiveA, s1), Value: mustLease(1)},
@@ -763,6 +774,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1PausedLowEpoch.ID) }), Value: rawT1PausedLowEpoch},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobPayloadKey(tn1, t1PausedLowEpoch.ID) }), Value: payload},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobStatementKey(tn1, t1PausedLowEpoch.ID) }), Value: stmt},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillOrphanRes.ID) }), Value: rawT1KillOrphanRes},
 		},
 		s2: {
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, s2Paused.ID) }), Value: rawS2Paused},
@@ -851,6 +863,23 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			if got := selfDesc.(*catalog.Table).DMLReservation; got != wantSelfRes {
 				t.Fatalf("tblCrossSelf DMLReservation = %+v, want %+v", got, wantSelfRes)
 			}
+			orphanDesc, found, derr := catalog.Get(mv.Get).Descriptor(tblOrphanPartner)
+			if derr != nil || !found {
+				t.Fatalf("tblOrphanPartner missing: found=%v err=%v", found, derr)
+			}
+			if got := orphanDesc.(*catalog.Table).DMLReservation; got != orphanRes {
+				t.Fatalf("tblOrphanPartner DMLReservation = %+v, want %+v", got, orphanRes)
+			}
+			rawDoomed, found, gerr := mv.Get(keyspace.JobKey(crossKillOrphanPartner.ID))
+			if gerr != nil || !found {
+				t.Fatalf("crossKillOrphanPartner job missing: found=%v err=%v", found, gerr)
+			}
+			if doomed, derr := jobfmt.DecodeJobRecord(rawDoomed); derr != nil || doomed.State() != jobfmt.JobStateKilled {
+				t.Fatalf("crossKillOrphanPartner = (%+v, %v), want KILLED", doomed, derr)
+			}
+			if _, found, gerr := mv.Get(keyspace.TableJobLeaseKey(tblOrphanPartner, s1)); gerr != nil || found {
+				t.Fatalf("lease (%d, %s): found=%v err=%v, want absent", tblOrphanPartner, s1, found, gerr)
+			}
 			if err := mv.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -866,6 +895,16 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			partnerRec, derr := jobfmt.DecodeJobRecord(rawPartner)
 			if derr != nil || partnerRec.State() != jobfmt.JobStatePaused || partnerRec.StopSeq != 2 {
 				t.Fatalf("t1RunCrossKillPartner = (%s, stop_seq=%d, err=%v), want (PAUSED, 2)", partnerRec.State(), partnerRec.StopSeq, derr)
+			}
+			if _, found, gerr := v1.Get(mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillOrphanRes.ID) })); gerr != nil || found {
+				t.Fatalf("t1KillOrphanRes 0x2a: found=%v err=%v, want absent", found, gerr)
+			}
+			rawOrphanSummary, found, gerr := v1.Get(mustBytes(func() ([]byte, error) { return keyspace.TenantJobKey(tn1, t1KillOrphanRes.ID) }))
+			if gerr != nil || !found {
+				t.Fatalf("t1KillOrphanRes summary missing: found=%v err=%v", found, gerr)
+			}
+			if rec, derr := jobfmt.DecodeJobRecord(rawOrphanSummary); derr != nil || rec.State() != jobfmt.JobStateKilled {
+				t.Fatalf("t1KillOrphanRes = (%+v, %v), want KILLED", rec, derr)
 			}
 			if err := v1.Close(); err != nil {
 				t.Fatal(err)

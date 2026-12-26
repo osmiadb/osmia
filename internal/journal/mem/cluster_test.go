@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/gate"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -24,9 +26,7 @@ func shard(t *testing.T, c *mem.Cluster, id ids.ShardID) *mem.Log {
 
 func appendData(t *testing.T, l *mem.Log, data string) {
 	t.Helper()
-	if _, err := l.Append(t.Context(), []byte(data)); err != nil {
-		t.Fatalf("Append(%q): %v", data, err)
-	}
+	journaltest.MustAppend(t, t.Context(), l, []byte(data))
 }
 
 func checkpoint(t *testing.T, l *mem.Log, lsn logentry.LSN) {
@@ -78,7 +78,7 @@ func scanShard(t *testing.T, c *mem.Cluster, id ids.ShardID) ([]scanned, error) 
 // the shards, and ScanShard, which starts at LSN 1, fails only on a shard
 // whose entries from LSN 1 a checkpoint dropped.
 func TestScansAfterACheckpointPassTheEntriesAfterIt(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	meta := shard(t, c, "meta")
 	s0 := shard(t, c, "shard_0")
@@ -123,7 +123,7 @@ func TestScansAfterACheckpointPassTheEntriesAfterIt(t *testing.T) {
 // PendingBytes counts the data of the entries after the last checkpoint of
 // each shard.
 func TestPendingBytesCountsTheEntriesAfterTheCheckpoints(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	s0 := shard(t, c, "meta")
 	s1 := shard(t, c, "shard_0")
@@ -154,7 +154,7 @@ func TestPendingBytesCountsTheEntriesAfterTheCheckpoints(t *testing.T) {
 }
 
 func TestShardOpensEachShardOnce(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	if _, err := c.Shard(""); err == nil {
 		t.Fatal(`Shard("") succeeded, want an error`)
@@ -174,7 +174,7 @@ func TestShardOpensEachShardOnce(t *testing.T) {
 // The Close of the Cluster ends the leadership of each Log and closes it,
 // and a second Close returns ErrClosed.
 func TestCloseOfTheClusterClosesItsShards(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	open := shard(t, c, "meta")
 	closed := shard(t, c, "shard_0")
 	appendData(t, open, "meta-1")
@@ -219,7 +219,7 @@ func TestCloseOfTheClusterClosesItsShards(t *testing.T) {
 
 // A scan stops at the first error of fn or of its context, and returns it.
 func TestScansReturnTheErrorOfTheCallerAndOfTheContext(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	l := shard(t, c, "shard_0")
 	appendData(t, l, "s0-1")
@@ -254,7 +254,7 @@ func scanShardRange(t *testing.T, c *mem.Cluster, id ids.ShardID, afterLSN, upTo
 }
 
 func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 
 	// Setting a clone floor before opening the shard still pins it once opened.
@@ -343,7 +343,7 @@ func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
 }
 
 func TestPendingBytesExcludesCloneRetainedEntries(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(1))); err != nil {
 		t.Fatalf("SetCloneFloor: %v", err)

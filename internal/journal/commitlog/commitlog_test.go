@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -715,9 +716,18 @@ func TestOpenCleansTmpFilesAndConcurrentAppends(t *testing.T) {
 	w := testworkers.Start(len(shards), func(idx int) error {
 		id := shards[idx].shard.ID()
 		for i := 1; i <= perShard; i++ {
-			ticket, err := shards[idx].Append(t.Context(), payload(string(id), i))
+			res, err := shards[idx].Append(t.Context(), payload(string(id), i))
 			if err != nil {
 				return err
+			}
+			var ticket logentry.Ticket
+			switch v := res.(type) {
+			case logentry.Accepted:
+				ticket = v.Ticket
+			case logentry.Full:
+				return errors.New("Append returned Full; expected Accepted")
+			default:
+				return fmt.Errorf("Append returned unexpected result %T", res)
 			}
 			if int(ticket.LSN()) != i {
 				return errors.New("unexpected LSN order")

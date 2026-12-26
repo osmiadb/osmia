@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -180,10 +181,7 @@ func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 	if err != nil {
 		t.Fatalf("encode the entry: %v", err)
 	}
-	ticket, err := n.global.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatalf("append the entry: %v", err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), n.global.log, data)
 	if err := n.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatalf("wait for the commit of LSN %d: %v", ticket.LSN(), err)
 	}

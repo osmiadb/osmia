@@ -130,7 +130,20 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 		return logentry.Ticket{}, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
 	}
 	a.waits.handOver(ctx)
-	ticket, err := a.journal.Append(ctx, data)
+	res, err := a.journal.Append(ctx, data)
+	var ticket logentry.Ticket
+	if err == nil {
+		switch v := res.(type) {
+		case logentry.Accepted:
+			ticket = v.Ticket
+		case logentry.Full:
+			a.waits.handedOver(logentry.Ticket{}, false)
+			return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: the journal gate is full", len(mutations))
+		default:
+			a.waits.handedOver(logentry.Ticket{}, false)
+			return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: unexpected journal append result %T", len(mutations), res)
+		}
+	}
 	a.waits.handedOver(ticket, err == nil)
 	switch {
 	case err == nil:

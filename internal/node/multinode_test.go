@@ -55,7 +55,7 @@ type hookedLog struct {
 	beforeAppend atomic.Pointer[func()]
 }
 
-func (l *hookedLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+func (l *hookedLog) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if fn := l.beforeAppend.Swap(nil); fn != nil {
 		(*fn)()
 	}

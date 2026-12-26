@@ -70,18 +70,26 @@ type recordingLog struct {
 // loses.
 const lostTerm logentry.Term = 99
 
-func (l *recordingLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+func (l *recordingLog) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if l.appendErr != nil {
-		return logentry.Ticket{}, l.appendErr
+		return nil, l.appendErr
 	}
 	if l.lose {
-		return logentry.NewTicket(lostTerm, l.CommittedLSN()+1), nil
+		return logentry.Accepted{Ticket: logentry.NewTicket(lostTerm, l.CommittedLSN()+1)}, nil
 	}
-	ticket, err := l.Log.Append(ctx, data)
+	res, err := l.Log.Append(ctx, data)
 	if err == nil {
-		l.entries = append(l.entries, bytes.Clone(data))
+		switch v := res.(type) {
+		case logentry.Accepted:
+			l.entries = append(l.entries, bytes.Clone(data))
+			_ = v
+		case logentry.Full:
+			panic("recordingLog.Append: unexpected Full")
+		default:
+			panic(fmt.Sprintf("recordingLog.Append: unexpected result %T", res))
+		}
 	}
-	return ticket, err
+	return res, err
 }
 
 func (l *recordingLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
@@ -485,10 +493,7 @@ func TestAScanReadsTheWritesOfTheTransactionInTheOrderOfTheKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := e.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), e.log, data)
 	if err := e.run.WaitApplied(t.Context(), ticket.LSN()); err != nil {
 		t.Fatal(err)
 	}
@@ -619,9 +624,7 @@ func TestStartRefusesAStateBehindTheCommittedEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.log.Append(t.Context(), data); err != nil {
-		t.Fatal(err)
-	}
+	journaltest.MustAppend(t, t.Context(), e.log, data)
 	if _, err := startOn(t.Context(), e.log, e.machine.Views(), &fixedClock{t0}, nil); err == nil {
 		t.Error("Start succeeded on a state machine that applied no entry, while the log layer committed 1")
 	}
@@ -637,10 +640,7 @@ func TestTheLeaderTimeDoesNotGoBackFromTheLastEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := e.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), e.log, data)
 	if err := e.run.WaitApplied(t.Context(), ticket.LSN()); err != nil {
 		t.Fatal(err)
 	}

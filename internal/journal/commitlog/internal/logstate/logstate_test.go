@@ -30,9 +30,10 @@ func newTestState(t *testing.T) (*State, *Shard) {
 
 func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 	s, sh := newTestState(t)
-	lsn, err := s.Enqueue(sh, make([]byte, 16), 1024)
-	if err != nil || lsn != 1 {
-		t.Fatalf("Enqueue = (%d, %v), want (1, nil)", lsn, err)
+	res := s.Enqueue(sh, make([]byte, 16), 1024)
+	enq, ok := res.(Enqueued)
+	if !ok || enq.LSN != 1 {
+		t.Fatalf("Enqueue = %#v, want Enqueued{LSN: 1}", res)
 	}
 	step := s.NextWrite(1024)
 	rw, ok := step.(RotateAndWriteGroup)
@@ -41,7 +42,7 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 	}
 	seq, recs := s.PrepareNewSegment()
 	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, time.Time{}); err != nil {
 		t.Fatalf("RecordCommitted: %v", err)
 	}
 
@@ -60,8 +61,8 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 	if got := rot.Wait(); !errors.Is(got, errBoom) {
 		t.Fatalf("rot.Wait() = %v, want %v", got, errBoom)
 	}
-	if _, err := s.Enqueue(sh, nil, 1024); !errors.Is(err, errBoom) {
-		t.Fatalf("Enqueue after Fail = %v, want %v", err, errBoom)
+	if got := s.Enqueue(sh, nil, 1024); got != (EnqueueFailed{Err: errBoom}) {
+		t.Fatalf("Enqueue after Fail = %#v, want EnqueueFailed{Err: %v}", got, errBoom)
 	}
 	if _, ok := s.NextWrite(1024).(StopWrite); !ok {
 		t.Fatalf("NextWrite after Fail must return StopWrite")
@@ -113,7 +114,7 @@ func TestAdvanceCheckpointNoopVsRotation(t *testing.T) {
 
 func TestRecordCommittedReturnsErrorWithoutSegments(t *testing.T) {
 	s := New(Config{NextSeq: 1, NextShardNum: 1})
-	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, time.Time{}); err == nil {
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 0, time.Time{}); err == nil {
 		t.Fatal("RecordCommitted on empty segments returned nil error, want non-nil")
 	}
 }
@@ -141,8 +142,8 @@ func TestStartRunResultStates(t *testing.T) {
 func TestNextWriteSealedVariants(t *testing.T) {
 	s, sh := newTestState(t)
 	// First write for unpersisted shard rotates without Full.
-	if _, err := s.Enqueue(sh, []byte("a"), 1024); err != nil {
-		t.Fatal(err)
+	if res := s.Enqueue(sh, []byte("a"), 1024); !isEnqueued(res) {
+		t.Fatalf("Enqueue = %#v, want Enqueued", res)
 	}
 	rw, ok := s.NextWrite(1024).(RotateAndWriteGroup)
 	if !ok || rw.Full {
@@ -150,28 +151,33 @@ func TestNextWriteSealedVariants(t *testing.T) {
 	}
 	seq, recs := s.PrepareNewSegment()
 	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Next write below segmentSize targets the current segment directly.
-	if _, err := s.Enqueue(sh, []byte("b"), 1024); err != nil {
-		t.Fatal(err)
+	if res := s.Enqueue(sh, []byte("b"), 1024); !isEnqueued(res) {
+		t.Fatalf("Enqueue = %#v, want Enqueued", res)
 	}
 	ws, ok := s.NextWrite(1024).(WriteToSegment)
 	if !ok || ws.Seg.Seq != seq {
 		t.Fatalf("in-segment NextWrite = %#v, want WriteToSegment for seq %d", ws, seq)
 	}
-	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries, ws.Group.EntryBytes, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Next write when segment reached segmentSize rotates with Full=true.
-	if _, err := s.Enqueue(sh, []byte("c"), 1024); err != nil {
-		t.Fatal(err)
+	if res := s.Enqueue(sh, []byte("c"), 1024); !isEnqueued(res) {
+		t.Fatalf("Enqueue = %#v, want Enqueued", res)
 	}
 	rf, ok := s.NextWrite(32).(RotateAndWriteGroup)
 	if !ok || !rf.Full {
 		t.Fatalf("full segment NextWrite = %#v, want RotateAndWriteGroup{Full: true}", rf)
 	}
+}
+
+func isEnqueued(r EnqueueResult) bool {
+	_, ok := r.(Enqueued)
+	return ok
 }

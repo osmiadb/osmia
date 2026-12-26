@@ -178,9 +178,18 @@ func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commit
 		}
 
 		// Verify next = committed + 1 and durability across a second crash.
-		next, err := s.Append(ctx, []byte("after"))
+		res, err := s.Append(ctx, []byte("after"))
 		if err != nil {
 			return fmt.Errorf("shard %q Append after crash: %w", id, err)
+		}
+		var next logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			next = v.Ticket
+		case logentry.Full:
+			return fmt.Errorf("shard %q Append after crash returned Full; expected Accepted", id)
+		default:
+			return fmt.Errorf("shard %q Append after crash returned unexpected result %T", id, res)
 		}
 		if next.LSN() != committed+1 {
 			return fmt.Errorf("shard %q Append after crash returned LSN %d, want %d", id, next.LSN(), committed+1)
@@ -260,9 +269,18 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 		next := sc.appended[id] + 1
 		sc.appended[id] = next
 		ackMu.Unlock()
-		ticket, err := handles[id].Append(t.Context(), clPayload(id, next))
+		res, err := handles[id].Append(t.Context(), clPayload(id, next))
 		if err != nil {
 			return logentry.Ticket{}, err
+		}
+		var ticket logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			ticket = v.Ticket
+		case logentry.Full:
+			return logentry.Ticket{}, fmt.Errorf("shard %q Append returned Full; expected Accepted", id)
+		default:
+			return logentry.Ticket{}, fmt.Errorf("shard %q Append returned unexpected result %T", id, res)
 		}
 		if ticket.LSN() != next {
 			return logentry.Ticket{}, fmt.Errorf("shard %q got LSN %d, want %d", id, ticket.LSN(), next)
@@ -309,7 +327,18 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 				next := sc.appended[id] + 1
 				sc.appended[id] = next
 				ackMu.Unlock()
-				return handles[id].Append(t.Context(), clPayload(id, next))
+				res, err := handles[id].Append(t.Context(), clPayload(id, next))
+				if err != nil {
+					return logentry.Ticket{}, err
+				}
+				switch v := res.(type) {
+				case logentry.Accepted:
+					return v.Ticket, nil
+				case logentry.Full:
+					return logentry.Ticket{}, fmt.Errorf("shard %q Append returned Full; expected Accepted", id)
+				default:
+					return logentry.Ticket{}, fmt.Errorf("shard %q Append returned unexpected result %T", id, res)
+				}
 			}()
 			if err != nil {
 				return err
@@ -522,9 +551,7 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		hfs.armed = true
 		hfs.mu.Unlock()
 
-		if _, err := s0.Append(t.Context(), clPayload("meta", 2)); err != nil {
-			t.Fatal(err)
-		}
+		journaltest.MustAppend(t, t.Context(), s0, clPayload("meta", 2))
 		synctest.Wait()
 
 		hfs.mu.Lock()
@@ -535,14 +562,8 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		}
 
 		// Both entries enter the same group frame while the prior sync is blocked.
-		meta3, err := s0.Append(t.Context(), clPayload("meta", 3))
-		if err != nil {
-			t.Fatal(err)
-		}
-		shard2, err := s1.Append(t.Context(), clPayload("shard_0", 2))
-		if err != nil {
-			t.Fatal(err)
-		}
+		meta3 := journaltest.MustAppend(t, t.Context(), s0, clPayload("meta", 3))
+		shard2 := journaltest.MustAppend(t, t.Context(), s1, clPayload("shard_0", 2))
 		endSync()
 
 		if err := s0.WaitCommitted(t.Context(), meta3); err != nil {
@@ -649,10 +670,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 				if idx >= targets[id] {
 					continue
 				}
-				ticket, err := handles[id].Append(t.Context(), allEntries[id][idx])
-				if err != nil {
-					t.Fatal(err)
-				}
+				ticket := journaltest.MustAppend(t, t.Context(), handles[id], allEntries[id][idx])
 				nextIdx[id] = idx + 1
 				batch = append(batch, pending{id: id, ticket: ticket})
 			}

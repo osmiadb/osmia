@@ -1399,9 +1399,18 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 					LeaderTime: tc.lt,
 					Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(tc.k), Value: []byte(tc.v)}},
 				})
-				tk, aerr := sh1.Append(t.Context(), enc)
+				res, aerr := sh1.Append(t.Context(), enc)
 				if aerr != nil {
 					t.Fatal(aerr)
+				}
+				var tk logentry.Ticket
+				switch v := res.(type) {
+				case logentry.Accepted:
+					tk = v.Ticket
+				case logentry.Full:
+					t.Fatalf("Append returned Full; expected Accepted")
+				default:
+					t.Fatalf("Append returned unexpected result %T", res)
 				}
 				if werr := sh1.WaitCommitted(t.Context(), tk); werr != nil {
 					t.Fatal(werr)

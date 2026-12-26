@@ -35,6 +35,7 @@ var nodeComponents = map[string]Component{
 			"adjudicator",
 			"journal",
 			"journal/commitlog",
+			"journal/gate",
 			"journal/mem",
 			"storage/statemachine",
 			"storage/kv",

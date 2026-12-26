@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -367,10 +368,7 @@ func (ts *testShard) appendRawMutations(t *testing.T, leaderTime time.Time, muts
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := ts.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), ts.log, data)
 	lsn := ticket.LSN()
 	<-ts.machine.Views().Wait(lsn)
 	return lsn
@@ -1492,9 +1490,18 @@ func TestUnknownCommitOutcomeDoesNotDoubleCount(t *testing.T) {
 				if err != nil {
 					return commitrequest.Answer{}, err
 				}
-				ticket, err := ts.log.Append(ctx, data)
+				res, err := ts.log.Append(ctx, data)
 				if err != nil {
 					return commitrequest.Answer{}, err
+				}
+				var ticket logentry.Ticket
+				switch v := res.(type) {
+				case logentry.Accepted:
+					ticket = v.Ticket
+				case logentry.Full:
+					return commitrequest.Answer{}, errors.New("Append returned Full; expected Accepted")
+				default:
+					return commitrequest.Answer{}, fmt.Errorf("Append returned unexpected result %T", res)
 				}
 				submittedLSN.Store(uint64(ticket.LSN()))
 				return commitrequest.Answer{

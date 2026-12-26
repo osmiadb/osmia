@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -58,6 +59,10 @@ type Log struct {
 	// order gives each entry its place among the entries of the Logs that
 	// share it.
 	order *atomic.Uint64
+	// gate tracks pending WAL bytes across the Log or its owning Cluster.
+	// ownsGate is true only for standalone Logs created by New.
+	gate     *gate.Gate
+	ownsGate bool
 }
 
 // entry is an entry that a Log keeps.
@@ -75,12 +80,12 @@ const term logentry.Term = 1
 
 // New returns a Log with no entries.
 func New() *Log {
-	return newLog(new(atomic.Uint64))
+	return newLog(new(atomic.Uint64), gate.New(gate.Config{}), true)
 }
 
 // newLog returns a Log with no entries that orders its entries with order.
-func newLog(order *atomic.Uint64) *Log {
-	return &Log{changed: make(chan struct{}), leading: make(chan struct{}), order: order}
+func newLog(order *atomic.Uint64, g *gate.Gate, ownsGate bool) *Log {
+	return &Log{changed: make(chan struct{}), leading: make(chan struct{}), order: order, gate: g, ownsGate: ownsGate}
 }
 
 // last returns the LSN of the last entry. l.mu must be held.
@@ -94,20 +99,29 @@ func (l *Log) notify() {
 	l.changed = make(chan struct{})
 }
 
-// Append receives the entry, and commits it at once.
-func (l *Log) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+// Append receives the entry, and commits it at once, or returns logentry.Full
+// when the gate is full.
+func (l *Log) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if err := ctx.Err(); err != nil {
-		return logentry.Ticket{}, fmt.Errorf("append an entry: %w", err)
+		return nil, fmt.Errorf("append an entry: %w", err)
 	}
+	size := gate.EntryBytes(data)
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
-		return logentry.Ticket{}, journal.ErrClosed
+		l.mu.Unlock()
+		return nil, journal.ErrClosed
+	}
+	if full, ok := l.gate.Take(size).Get(); ok {
+		l.mu.Unlock()
+		l.gate.Press()
+		return full, nil
 	}
 	l.entries = append(l.entries, entry{order: l.order.Add(1), data: bytes.Clone(data)})
 	l.pendingBytes += int64(len(data))
 	l.notify()
-	return logentry.NewTicket(term, l.last()), nil
+	ticket := logentry.NewTicket(term, l.last())
+	l.mu.Unlock()
+	return logentry.Accepted{Ticket: ticket}, nil
 }
 
 // WaitCommitted returns nil when Append gave ticket, because the Log commits
@@ -237,8 +251,13 @@ func (l *Log) Checkpointed(lsn logentry.LSN) error {
 	case lsn <= l.logicalCheckpointed:
 		return nil
 	}
+	var freed int64
 	for _, e := range l.entries[l.logicalCheckpointed-l.checkpointed : lsn-l.checkpointed] {
 		l.pendingBytes -= int64(len(e.data))
+		freed += gate.EntryBytes(e.data)
+	}
+	if freed > 0 {
+		l.gate.Free(freed)
 	}
 	l.logicalCheckpointed = lsn
 	l.dropEligibleLocked()
@@ -321,14 +340,25 @@ func (l *Log) Close() error {
 // open.
 func (l *Log) end() bool {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
 		return false
+	}
+	var freed int64
+	for _, e := range l.entries[l.logicalCheckpointed-l.checkpointed:] {
+		freed += gate.EntryBytes(e.data)
 	}
 	l.closed = true
 	l.entries = nil
 	l.pendingBytes = 0
 	l.notify()
 	close(l.leading)
+	l.mu.Unlock()
+	if freed > 0 {
+		l.gate.Free(freed)
+	}
+	if l.ownsGate {
+		l.gate.Close()
+	}
 	return true
 }

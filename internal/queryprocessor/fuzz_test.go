@@ -1021,11 +1021,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		// Fast-forward mem.Log's checkpointed LSN to match the already-applied
 		// CoW state machine image so Run does not replay old entries.
 		for range baseLSN {
-			if _, err := log.Log.Append(context.Background(), nil); err != nil {
-				_ = machine.Close()
-				_ = log.Close()
-				tb.Fatalf("fast-forward log %s: %v", id, err)
-			}
+			journaltest.MustAppend(tb, context.Background(), log.Log, nil)
 		}
 		if err := log.Checkpointed(baseLSN); err != nil {
 			_ = machine.Close()

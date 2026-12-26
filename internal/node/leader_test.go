@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 )
 
@@ -103,10 +104,7 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 			}
 		}
 		n.hooks.beforeTerm.Store(&termHook)
-		ticket, err := l.Append(t.Context(), entries[0])
-		if err != nil {
-			t.Fatal(err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), l, entries[0])
 		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatal(err)
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -219,12 +220,7 @@ func TestCommitLogHeaderUnknownShardRejected(t *testing.T) {
 		_ = cl.Close()
 		t.Fatal(err)
 	}
-	ticket, err := sl.Append(t.Context(), data)
-	if err != nil {
-		_ = sl.Close()
-		_ = cl.Close()
-		t.Fatalf("append phantom entry: %v", err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), sl, data)
 	if err := sl.WaitCommitted(t.Context(), ticket); err != nil {
 		_ = sl.Close()
 		_ = cl.Close()

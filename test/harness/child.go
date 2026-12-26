@@ -386,9 +386,16 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 	out := &lifeRecord{Live: &state, Layers: &layers, Views: views}
 
 	for i, data := range spec.Foreign {
-		ticket, err := l.Append(ctx, data)
+		res, err := l.Append(ctx, data)
 		if err == nil {
-			err = l.WaitCommitted(ctx, ticket)
+			switch v := res.(type) {
+			case logentry.Accepted:
+				err = l.WaitCommitted(ctx, v.Ticket)
+			case logentry.Full:
+				err = fmt.Errorf("append foreign entry %d: journal gate is full", i)
+			default:
+				err = fmt.Errorf("append foreign entry %d: unexpected result %T", i, res)
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("append foreign entry %d: %w", i, err)

@@ -98,8 +98,16 @@ func (c *chain) Apply(ticket logentry.Ticket, data []byte) error {
 	}
 	c.applied = lsn
 	if lsn < c.last {
-		if _, err := c.s.Append(c.t.Context(), payload("chain", int(lsn)+1)); err != nil {
+		res, err := c.s.Append(c.t.Context(), payload("chain", int(lsn)+1))
+		if err != nil {
 			return err
+		}
+		switch res.(type) {
+		case logentry.Accepted:
+		case logentry.Full:
+			return errors.New("Append returned Full; expected Accepted")
+		default:
+			return fmt.Errorf("Append returned unexpected result %T", res)
 		}
 	}
 	return nil

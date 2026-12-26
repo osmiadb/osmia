@@ -181,10 +181,7 @@ func (n *node) appendEntry(t *testing.T, i int) time.Time {
 	if err != nil {
 		t.Fatalf("encode the entry of operation %d: %v", i, err)
 	}
-	ticket, err := n.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatalf("append the entry of operation %d: %v", i, err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), n.log, data)
 	lsn := ticket.LSN()
 	if err := n.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatalf("wait for the commit of the entry at LSN %d: %v", lsn, err)

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
@@ -56,10 +57,7 @@ func TestQuietWaitsForTheApplyOfTheCommittedEntries(t *testing.T) {
 
 	entries, _ := sizedEntries(t, 2)
 	commit := func(data []byte) logentry.LSN {
-		ticket, err := n.global.log.Append(t.Context(), data)
-		if err != nil {
-			t.Fatalf("append an entry: %v", err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), n.global.log, data)
 		if err := n.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatalf("wait for the commit of LSN %d: %v", ticket.LSN(), err)
 		}

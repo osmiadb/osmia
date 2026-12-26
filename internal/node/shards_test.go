@@ -30,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -225,10 +226,7 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode corrupt shard map entry: %v", err)
 	}
-	ticket, err := n2.meta.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatalf("append corrupt shard map: %v", err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), n2.meta.log, data)
 	if err := n2.meta.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatalf("wait corrupt shard map commit: %v", err)
 	}

@@ -377,10 +377,21 @@ func TestCheckServerRunDetectsTokenLeaksInAllSurfaces(t *testing.T) {
 		_ = cl.Close()
 		t.Fatalf("EncodeEntry: %v", err)
 	}
-	tk, err := sh.Append(t.Context(), data)
+	res, err := sh.Append(t.Context(), data)
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("Append: %v", err)
+	}
+	var tk logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		tk = v.Ticket
+	case logentry.Full:
+		_ = cl.Close()
+		t.Fatalf("Append returned Full; expected Accepted")
+	default:
+		_ = cl.Close()
+		t.Fatalf("Append returned unexpected result %T", res)
 	}
 	if err := sh.WaitCommitted(t.Context(), tk); err != nil {
 		_ = cl.Close()

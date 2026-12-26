@@ -42,9 +42,18 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 			data := func(c, i int) []byte { return fmt.Appendf(nil, "caller %d entry %d", c, i) }
 			appends := testworkers.Start(callers, func(c int) error {
 				for i := range each {
-					ticket, err := l.Append(t.Context(), data(c, i))
+					res, err := l.Append(t.Context(), data(c, i))
 					if err != nil {
 						return fmt.Errorf("caller %d: Append of entry %d: %w", c, i, err)
+					}
+					var ticket logentry.Ticket
+					switch v := res.(type) {
+					case logentry.Accepted:
+						ticket = v.Ticket
+					case logentry.Full:
+						return fmt.Errorf("caller %d: Append of entry %d returned Full; expected Accepted", c, i)
+					default:
+						return fmt.Errorf("caller %d: Append of entry %d returned unexpected result %T", c, i, res)
 					}
 					got[c] = append(got[c], ticket.LSN())
 				}
@@ -148,9 +157,18 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 			appends := testworkers.Start(callers, func(c int) error {
 				for i := range each {
 					data := fmt.Appendf(nil, "caller %d entry %d", c, i)
-					ticket, err := l.Append(t.Context(), data)
+					res, err := l.Append(t.Context(), data)
 					if err != nil {
 						return fmt.Errorf("caller %d: Append of entry %d: %w", c, i, err)
+					}
+					var ticket logentry.Ticket
+					switch v := res.(type) {
+					case logentry.Accepted:
+						ticket = v.Ticket
+					case logentry.Full:
+						return fmt.Errorf("caller %d: Append of entry %d returned Full; expected Accepted", c, i)
+					default:
+						return fmt.Errorf("caller %d: Append of entry %d returned unexpected result %T", c, i, res)
 					}
 					mu.Lock()
 					want[ticket.LSN()] = data
@@ -177,8 +195,8 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 			l := ll.open(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if ticket, err := l.Append(ctx, []byte("refused")); err == nil {
-				t.Fatalf("Append with an ended context returned LSN %d, want an error", ticket.LSN())
+			if res, err := l.Append(ctx, []byte("refused")); err == nil {
+				t.Fatalf("Append with an ended context returned %#v, want an error", res)
 			}
 			// The refused entry got no LSN, so the next entry gets LSN 1.
 			first := mustAppend(t, l, payload(1))
@@ -390,8 +408,8 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 			if err := ru.Wait(t.Context()); !errors.Is(err, journal.ErrClosed) {
 				t.Errorf("the Run at Close returned %v, want ErrClosed", err)
 			}
-			if ticket, err := l.Append(t.Context(), payload(2)); !errors.Is(err, journal.ErrClosed) {
-				t.Errorf("Append = LSN %d, %v, want ErrClosed", ticket.LSN(), err)
+			if res, err := l.Append(t.Context(), payload(2)); !errors.Is(err, journal.ErrClosed) {
+				t.Errorf("Append = %#v, %v, want ErrClosed", res, err)
 			}
 			if err := l.WaitCommitted(t.Context(), first); !errors.Is(err, journal.ErrClosed) {
 				t.Errorf("WaitCommitted = %v, want ErrClosed", err)

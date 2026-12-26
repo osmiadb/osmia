@@ -76,8 +76,16 @@ func restartable(lose int) harness.LogLayer {
 			}
 			n := mem.New()
 			for _, data := range entries[:max(0, len(entries)-lose)] {
-				if _, err := n.Append(context.Background(), data); err != nil {
+				res, err := n.Append(context.Background(), data)
+				if err != nil {
 					return nil, err
+				}
+				switch res.(type) {
+				case logentry.Accepted:
+				case logentry.Full:
+					return nil, errors.New("Append returned Full; expected Accepted")
+				default:
+					return nil, fmt.Errorf("Append returned unexpected result %T", res)
 				}
 			}
 			return n, nil
@@ -318,15 +326,15 @@ type lateLog struct {
 	pending [][]byte
 }
 
-func (l *lateLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+func (l *lateLog) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if err := ctx.Err(); err != nil {
-		return logentry.Ticket{}, err
+		return nil, err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.pending = append(l.pending, bytes.Clone(data))
 	st, _ := l.LeaderState()
-	return logentry.NewTicket(st.Term, l.CommittedLSN()+logentry.LSN(len(l.pending))), nil
+	return logentry.Accepted{Ticket: logentry.NewTicket(st.Term, l.CommittedLSN()+logentry.LSN(len(l.pending)))}, nil
 }
 
 func (l *lateLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
@@ -341,8 +349,16 @@ func (l *lateLog) commit(lsn logentry.LSN) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for len(l.pending) > 0 && l.CommittedLSN() < lsn {
-		if _, err := l.Log.Append(context.Background(), l.pending[0]); err != nil {
+		res, err := l.Log.Append(context.Background(), l.pending[0])
+		if err != nil {
 			return err
+		}
+		switch res.(type) {
+		case logentry.Accepted:
+		case logentry.Full:
+			return errors.New("Append returned Full; expected Accepted")
+		default:
+			return fmt.Errorf("Append returned unexpected result %T", res)
 		}
 		l.pending = l.pending[1:]
 	}

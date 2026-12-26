@@ -80,10 +80,7 @@ func entries(t testing.TB, n int) [][]byte {
 func appendCommitted(t testing.TB, l journal.Log, entries ...[]byte) {
 	t.Helper()
 	for _, data := range entries {
-		ticket, err := l.Append(t.Context(), data)
-		if err != nil {
-			t.Fatalf("Append: %v", err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), l, data)
 		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatalf("WaitCommitted(%d): %v", ticket.LSN(), err)
 		}

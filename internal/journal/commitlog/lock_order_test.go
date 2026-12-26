@@ -2,6 +2,7 @@ package commitlog
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path/filepath"
@@ -164,12 +165,21 @@ func TestConcurrentCheckpointReadAppendClose(t *testing.T) {
 			s := shards[idx]
 			id := shardIDs[idx]
 			for i := 1; i <= maxEntries; i++ {
-				ticket, err := s.Append(t.Context(), payload(string(id), i))
+				res, err := s.Append(t.Context(), payload(string(id), i))
 				if err != nil {
 					if isClosedErr(err) {
 						return nil
 					}
 					return err
+				}
+				var ticket logentry.Ticket
+				switch v := res.(type) {
+				case logentry.Accepted:
+					ticket = v.Ticket
+				case logentry.Full:
+					return errors.New("Append returned Full; expected Accepted")
+				default:
+					return fmt.Errorf("Append returned unexpected result %T", res)
 				}
 				if i%4 == 0 {
 					if err := s.WaitCommitted(t.Context(), ticket); err != nil {

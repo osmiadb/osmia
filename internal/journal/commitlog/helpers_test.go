@@ -75,10 +75,7 @@ func mustShard(t *testing.T, c *CommitLog, id ids.ShardID) *ShardLog {
 
 func mustAppend(t *testing.T, s *ShardLog, data []byte) logentry.LSN {
 	t.Helper()
-	ticket, err := s.Append(t.Context(), data)
-	if err != nil {
-		t.Fatalf("Append(%q): %v", data, err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), s, data)
 	if ticket.Term() != term {
 		t.Fatalf("Append(%q) gave a ticket of term %d, want term %d", data, ticket.Term(), term)
 	}

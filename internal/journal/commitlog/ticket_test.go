@@ -40,10 +40,7 @@ func TestShardLogRunUsesTermZeroForRecoveryAndTermOneForLiveAppends(t *testing.T
 		t.Fatalf("Shard 1: %v", err)
 	}
 	for range 2 {
-		tk, err := s1.Append(t.Context(), bytes.Repeat([]byte("a"), 8))
-		if err != nil {
-			t.Fatalf("Append pre-reopen: %v", err)
-		}
+		tk := journaltest.MustAppend(t, t.Context(), s1, bytes.Repeat([]byte("a"), 8))
 		if tk.Term() != 1 {
 			t.Fatalf("live append ticket term = %d, want 1", tk.Term())
 		}
@@ -69,10 +66,7 @@ func TestShardLogRunUsesTermZeroForRecoveryAndTermOneForLiveAppends(t *testing.T
 	}
 	defer func() { _ = s2.Close() }()
 
-	tk3, err := s2.Append(t.Context(), bytes.Repeat([]byte("b"), 8))
-	if err != nil {
-		t.Fatalf("Append post-reopen: %v", err)
-	}
+	tk3 := journaltest.MustAppend(t, t.Context(), s2, bytes.Repeat([]byte("b"), 8))
 	if err := s2.WaitCommitted(t.Context(), tk3); err != nil {
 		t.Fatalf("WaitCommitted(3): %v", err)
 	}

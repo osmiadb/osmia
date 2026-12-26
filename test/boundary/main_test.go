@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 )
@@ -55,7 +56,7 @@ var logLayers = []logLayer{{
 }, {
 	name: "mem-cluster",
 	open: func(t *testing.T) journal.Log {
-		c := mem.NewCluster()
+		c := mem.NewCluster(gate.New(gate.Config{}))
 		closeAtEnd(t, "Cluster.Close", c.Close)
 		s, err := c.Shard("shard_0")
 		if err != nil {
@@ -195,11 +196,7 @@ func payload(i int) []byte { return fmt.Appendf(nil, "entry %d", i) }
 
 func mustAppend(t *testing.T, l journal.Log, data []byte) logentry.Ticket {
 	t.Helper()
-	ticket, err := l.Append(t.Context(), data)
-	if err != nil {
-		t.Fatalf("Append(%q): %v", data, err)
-	}
-	return ticket
+	return journaltest.MustAppend(t, t.Context(), l, data)
 }
 
 // appendCommitted appends the entries, and waits until each is committed.

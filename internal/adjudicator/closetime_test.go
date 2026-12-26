@@ -67,19 +67,19 @@ func newCloseTimeJournal() *closeTimeJournal {
 	return &closeTimeJournal{unblock: make(chan struct{})}
 }
 
-func (j *closeTimeJournal) Append(_ context.Context, data []byte) (logentry.Ticket, error) {
+func (j *closeTimeJournal) Append(_ context.Context, data []byte) (logentry.Appended, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.last++
 	e, err := logentry.DecodeEntry(j.last, data)
 	if err != nil {
-		return logentry.Ticket{}, err
+		return nil, err
 	}
 	j.entries = append(j.entries, e)
 	if !j.holdWait {
 		j.committed = j.last
 	}
-	return logentry.NewTicket(1, j.last), nil
+	return logentry.Accepted{Ticket: logentry.NewTicket(1, j.last)}, nil
 }
 
 func (j *closeTimeJournal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {

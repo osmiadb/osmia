@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
@@ -438,10 +439,7 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ticket, err := log.Append(t.Context(), encoded)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), log, encoded)
 		<-m.Views().Wait(ticket.LSN())
 	}
 

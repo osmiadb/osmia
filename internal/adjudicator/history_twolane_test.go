@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 
@@ -348,12 +349,19 @@ type applyBeforeRecordJournal struct {
 	onAppend func(logentry.Ticket)
 }
 
-func (j *applyBeforeRecordJournal) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
-	t, err := j.journal.Append(ctx, data)
+func (j *applyBeforeRecordJournal) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
+	res, err := j.journal.Append(ctx, data)
 	if err == nil && j.onAppend != nil {
-		j.onAppend(t)
+		switch v := res.(type) {
+		case logentry.Accepted:
+			j.onAppend(v.Ticket)
+		case logentry.Full:
+			panic("applyBeforeRecordJournal.Append: unexpected Full")
+		default:
+			panic(fmt.Sprintf("applyBeforeRecordJournal.Append: unexpected result %T", res))
+		}
 	}
-	return t, err
+	return res, err
 }
 
 func TestAdjudicatorCommitForcesApplyBeforeRecordPendingAndSharedHistory(t *testing.T) {

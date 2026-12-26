@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -42,10 +43,7 @@ func TestApplySamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
 		s.hooks.afterApply.Store(&after)
 		s.hooks.beforeApply.Store(&before)
 		applyEach(t, s, entries[2:3])
-		ticket4, err := s.global.log.Append(t.Context(), entries[3])
-		if err != nil {
-			t.Fatalf("append entry 4: %v", err)
-		}
+		ticket4 := journaltest.MustAppend(t, t.Context(), s.global.log, entries[3])
 		if err := s.global.log.WaitCommitted(t.Context(), ticket4); err != nil {
 			t.Fatalf("wait for the commit of LSN %d: %v", ticket4.LSN(), err)
 		}
@@ -110,10 +108,7 @@ func TestFirstApplyAfterCheckpointSamplesPendingBytesBeforeWakingViewWaiters(t *
 		s.hooks.afterApply.Store(&after)
 		s.hooks.beforeApply.Store(&before)
 		applyEach(t, s, entries[:1])
-		ticket2, err := s.global.log.Append(t.Context(), entries[1])
-		if err != nil {
-			t.Fatalf("append entry 2: %v", err)
-		}
+		ticket2 := journaltest.MustAppend(t, t.Context(), s.global.log, entries[1])
 		if err := s.global.log.WaitCommitted(t.Context(), ticket2); err != nil {
 			t.Fatalf("wait for the commit of LSN %d: %v", ticket2.LSN(), err)
 		}

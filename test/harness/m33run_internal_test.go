@@ -427,10 +427,21 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 			_ = cl.Close()
 			t.Fatal(eerr)
 		}
-		tk, aerr := sh.Append(t.Context(), data)
+		res, aerr := sh.Append(t.Context(), data)
 		if aerr != nil {
 			_ = cl.Close()
 			t.Fatal(aerr)
+		}
+		var tk logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			tk = v.Ticket
+		case logentry.Full:
+			_ = cl.Close()
+			t.Fatalf("Append returned Full; expected Accepted")
+		default:
+			_ = cl.Close()
+			t.Fatalf("Append returned unexpected result %T", res)
 		}
 		if werr := sh.WaitCommitted(t.Context(), tk); werr != nil {
 			_ = cl.Close()

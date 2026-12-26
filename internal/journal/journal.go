@@ -50,16 +50,21 @@ import (
 
 // Log is a Journal. Its methods are safe for concurrent use.
 type Log interface {
-	// Append receives the entry with the bytes data, and returns its
-	// Ticket. The leader gives the entry the LSN after the LSN of the entry
-	// that it received before. The LSNs are 1, 2, 3, and so on. Append does
-	// not wait for the commit. WaitCommitted waits for it.
+	// Append attempts to enqueue the entry with the bytes data for commit.
+	// When it returns logentry.Accepted, the Journal received the entry and
+	// assigned its Ticket; WaitCommitted waits for the commit. When it
+	// returns logentry.Full, the Journal did not receive the entry because a
+	// gate limit is reached; Opened closes when room may be available, or
+	// when the Journal closes or fails.
+	//
+	// The leader gives accepted entries LSNs in the order in which it
+	// receives them (1, 2, 3, ...). Append does not wait for the commit.
 	//
 	// When Append returns an error, the Journal did not receive the entry,
 	// and never commits it. It returns ErrNotLeader when the node is not the
 	// leader, or when the leader drops the entry. Append does not keep data
 	// after it returns, so the caller can use data again.
-	Append(ctx context.Context, data []byte) (logentry.Ticket, error)
+	Append(ctx context.Context, data []byte) (logentry.Appended, error)
 
 	// WaitCommitted waits until the entry of ticket is committed, and
 	// returns nil. It returns nil only for that entry, and never for

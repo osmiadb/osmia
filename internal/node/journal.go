@@ -193,12 +193,12 @@ func (l *stoppingLog) stopOnFatal(ctx context.Context, err error) error {
 	return err
 }
 
-func (l *stoppingLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
-	ticket, err := l.log.Append(ctx, data)
+func (l *stoppingLog) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
+	res, err := l.log.Append(ctx, data)
 	if err != nil {
-		return logentry.Ticket{}, l.stopOnFatal(ctx, err)
+		return nil, l.stopOnFatal(ctx, err)
 	}
-	return ticket, nil
+	return res, nil
 }
 
 func (l *stoppingLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {

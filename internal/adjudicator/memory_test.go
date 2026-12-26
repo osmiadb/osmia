@@ -186,13 +186,13 @@ func newLateShard() *lateShard {
 	return &lateShard{journal: newJournal(0), state: newChunkStore(newJournal(0)), wake: make(chan struct{}, 1), moved: make(chan struct{})}
 }
 
-func (s *lateShard) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
-	tk, err := s.journal.Append(ctx, data)
+func (s *lateShard) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
+	res, err := s.journal.Append(ctx, data)
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
-	return tk, err
+	return res, err
 }
 
 // lastOf returns the last LSN of j.

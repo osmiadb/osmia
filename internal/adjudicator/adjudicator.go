@@ -467,9 +467,9 @@ import (
 
 // Journal is the Journal as the Adjudicator uses it. A journal.Log is one.
 type Journal interface {
-	// Append takes the entry with the bytes data, and returns its Ticket.
+	// Append attempts to take the entry with the bytes data.
 	// When it returns an error, the entry got no LSN, and never commits.
-	Append(ctx context.Context, data []byte) (logentry.Ticket, error)
+	Append(ctx context.Context, data []byte) (logentry.Appended, error)
 	// WaitCommitted waits until the entry of ticket is committed. It
 	// returns an error when the entry does not commit, or when it cannot
 	// tell whether the entry is committed.

@@ -44,7 +44,7 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 				continue
 			}
 			for _, target := range comp.MayUse {
-				if target != "journal" && strings.HasPrefix(target, "journal/") && !strings.HasPrefix(target, impl+"/internal/") {
+				if target != "journal" && target != "journal/gate" && strings.HasPrefix(target, "journal/") && !strings.HasPrefix(target, impl+"/internal/") {
 					t.Errorf("%s MayUse includes sibling implementation %s", name, target)
 				}
 			}

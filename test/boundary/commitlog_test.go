@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -32,7 +33,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			name:    "mem",
 			durable: false,
 			open: func(*testing.T, string) shardCluster {
-				c := mem.NewCluster()
+				c := mem.NewCluster(gate.New(gate.Config{}))
 				return shardCluster{shard: func(id string) (journal.Log, error) { return c.Shard(ids.ShardID(id)) }, close: c.Close}
 			},
 		},
@@ -84,9 +85,18 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 				s := shards[id]
 				var last logentry.Ticket
 				for i := 1; i <= perActive; i++ {
-					ticket, err := s.Append(t.Context(), fmt.Appendf(nil, "%s-%d", id, i))
+					res, err := s.Append(t.Context(), fmt.Appendf(nil, "%s-%d", id, i))
 					if err != nil {
 						return err
+					}
+					var ticket logentry.Ticket
+					switch v := res.(type) {
+					case logentry.Accepted:
+						ticket = v.Ticket
+					case logentry.Full:
+						return fmt.Errorf("shard %s Append returned Full; expected Accepted", id)
+					default:
+						return fmt.Errorf("shard %s Append returned unexpected result %T", id, res)
 					}
 					if int(ticket.LSN()) != i {
 						return fmt.Errorf("shard %s got LSN %d, want %d", id, ticket.LSN(), i)

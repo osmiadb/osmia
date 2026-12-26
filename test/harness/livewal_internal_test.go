@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -69,10 +70,7 @@ func mustEncodeMutations(t *testing.T, muts ...logentry.Mutation) []byte {
 
 func appendWALEntry(t *testing.T, ctx context.Context, sh *commitlog.ShardLog, data []byte) logentry.LSN {
 	t.Helper()
-	ticket, err := sh.Append(ctx, data)
-	if err != nil {
-		t.Fatalf("append WAL entry: %v", err)
-	}
+	ticket := journaltest.MustAppend(t, ctx, sh, data)
 	if err := sh.WaitCommitted(ctx, ticket); err != nil {
 		t.Fatalf("wait WAL entry committed: %v", err)
 	}

@@ -70,6 +70,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -114,6 +115,10 @@ type Options struct {
 	// MarkShipped.
 	RetainUntilShipped bool
 
+	// Gate tracks node-wide pending WAL and unapplied entry bytes. When nil,
+	// Open creates an unlimited Gate.
+	Gate *gate.Gate
+
 	maxEntry int
 	maxGroup int
 }
@@ -123,6 +128,7 @@ type Options struct {
 type CommitLog struct {
 	maxEntry int
 	maxGroup int
+	gate     *gate.Gate
 	state    *logstate.State
 	index    *segindex.Index
 	writer   *segmentWriter
@@ -177,6 +183,10 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		executor, ownsExecutor = background.New(background.Options{Clock: clk}), true
 	}
 
+	g := opts.Gate
+	if g == nil {
+		g = gate.New(gate.Config{})
+	}
 	initialMetas := make([]logstate.SegmentMeta, len(rec.segments))
 	for i, seg := range rec.segments {
 		initialMetas[i] = seg.Meta
@@ -186,6 +196,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		NextShardNum:       rec.nextShardNum,
 		RetainUntilShipped: opts.RetainUntilShipped,
 		Now:                clock.Monotonic(),
+		Gate:               g,
 		Shards:             rec.shards,
 		Segments:           rec.segments,
 	})
@@ -222,6 +233,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 	return &CommitLog{
 		maxEntry: maxEntry,
 		maxGroup: maxGroup,
+		gate:     g,
 		state:    state,
 		index:    index,
 		writer:   writer,

@@ -702,16 +702,6 @@ func TestEstimateFileHiddenValueFileIndexDifferential(t *testing.T) {
 			t.Fatalf("overlappingBytes(%v) = %d, want %d", ss, got, want)
 		}
 	}
-	// Verify gen wrap clears seen markers safely.
-	idx.gen = math.MaxUint32
-	ss := []base.Slice{{Range: base.Range{Lower: nil, Upper: base.NoUpper()}}}
-	var wantAll uint64
-	for _, vf := range vfs {
-		wantAll = addSat(wantAll, vf.ReferencedBytes)
-	}
-	if got := idx.overlappingBytes(ss); got != wantAll {
-		t.Fatalf("after gen wrap overlappingBytes = %d, want %d", got, wantAll)
-	}
 }
 
 func TestDenseHiddenValuesInValueFiles(t *testing.T) {

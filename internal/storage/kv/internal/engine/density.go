@@ -118,8 +118,8 @@ type valueFileIndex struct {
 	built    bool
 	entries  []valueFileRange
 	maxUpper []base.Upper
-	seen     []uint32
-	gen      uint32
+	seen     []uint64
+	gen      uint64
 }
 
 func (idx *valueFileIndex) ensure(files []manifest.ValueFile) {
@@ -142,7 +142,7 @@ func (idx *valueFileIndex) ensure(files []manifest.ValueFile) {
 	})
 	idx.entries = entries
 	idx.maxUpper = make([]base.Upper, len(entries))
-	idx.seen = make([]uint32, len(entries))
+	idx.seen = make([]uint64, len(entries))
 	idx.build(0, len(entries))
 }
 
@@ -168,10 +168,6 @@ func (idx *valueFileIndex) overlappingBytes(ss []base.Slice) uint64 {
 		return 0
 	}
 	idx.gen++
-	if idx.gen == 0 {
-		clear(idx.seen)
-		idx.gen = 1
-	}
 	var total uint64
 	for _, sl := range ss {
 		if sl.Range.IsEmpty() {

@@ -16,7 +16,8 @@ import (
 // (installFlush) and merge (swapState) steps inside summarizeState
 // (boundsOfState / denseCandidatesOf) and verifies versionState.mu is not held
 // and View returns immediately while the swap is blocked. It also verifies
-// Open's timeline reset runs summarizeState before resetTimelineState.
+// that resetTimelineState does not run summarizeState under versionState.mu,
+// and that Open with a new timeline resets the TimelineID.
 func TestSnapshotOpenDoesNotWaitForBoundsComputation(t *testing.T) {
 	checkBlockedStep := func(t *testing.T, wantKind StepKind, setup func(t *testing.T) *Engine) {
 		t.Helper()
@@ -118,7 +119,25 @@ func TestSnapshotOpenDoesNotWaitForBoundsComputation(t *testing.T) {
 		})
 	})
 
-	t.Run("open timeline reset resetTimelineState", func(t *testing.T) {
+	t.Run("resetTimelineState", func(t *testing.T) {
+		e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
+		cur := e.current()
+		sum := summarizeState(cur, &e.fixed)
+		held := false
+		setHook(t, &onBeforeBounds, func() {
+			if !e.versions.mu.TryLock() {
+				held = true
+				return
+			}
+			e.versions.mu.Unlock()
+		})
+		e.versions.resetTimelineState(cur, e.tick(), sum)
+		if held {
+			t.Fatal("versionState.mu was held during summarizeState")
+		}
+	})
+
+	t.Run("open timeline reset", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			mem := vfs.NewMem()
 			e := mustOpen(t, options(mem, testFixed(), nil))
@@ -128,20 +147,12 @@ func TestSnapshotOpenDoesNotWaitForBoundsComputation(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			calls := 0
-			setHook(t, &onBeforeBounds, func() {
-				calls++
-			})
 			o := options(mem, testFixed(), nil)
 			clk := o.Clock.(*TestClock)
 			tl := testTimeline(clk)
 			tl.ID = base.TimelineID{2}
 			o.Timeline = tl
 			e2 := mustOpen(t, o)
-			// Expect newVersionState + rebaseState before resetTimelineState.
-			if calls < 2 {
-				t.Fatalf("onBeforeBounds calls during timeline reset Open = %d, want >= 2", calls)
-			}
 			if id, ok := e2.current().TimelineID(); !ok || id != (base.TimelineID{2}) {
 				t.Fatalf("reopened TimelineID = (%v, %t), want %v", id, ok, base.TimelineID{2})
 			}

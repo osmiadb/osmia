@@ -15,6 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -238,7 +240,7 @@ func writeOneEntryRecording(t *testing.T, dir string) (*vfs.Recording, []byte, [
 	if err := vfs.MkdirAll(disk, walDir); err != nil {
 		t.Fatal(err)
 	}
-	cl, err := commitlog.Open(disk, walDir, commitlog.Options{})
+	cl, err := commitlog.Open(disk, walDir, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,10 +252,7 @@ func writeOneEntryRecording(t *testing.T, dir string) (*vfs.Recording, []byte, [
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := sl.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), sl, data)
 	if err := errors.Join(sl.WaitCommitted(t.Context(), ticket), sl.Close(), cl.Close()); err != nil {
 		t.Fatal(err)
 	}

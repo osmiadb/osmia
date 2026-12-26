@@ -6,9 +6,24 @@
 // timestamps for segment age tracking, and close/failure state.
 //
 // Invariants:
-//   - State.mu is the innermost lock of a CommitLog. No method in this package
-//     acquires any external lock, invokes a caller callback, or blocks on a
-//     channel while holding State.mu.
+//   - Lock ordering is State.mu -> gate.Gate.mu. gate.Gate.mu is a leaf mutex.
+//     Enqueue, BeginClose, Fail, and AdvanceCheckpoint may call Gate methods
+//     while holding State.mu. No method in this package acquires any other
+//     external lock, invokes a caller callback (Press runs outside State.mu in
+//     commitlog), or blocks on a channel while holding State.mu.
+//   - While failed == nil, unwrittenEntryBytes equals the sum of
+//     gate.EntryBytes of the entries that Enqueue accepted and RecordCommitted
+//     has not recorded: the groups in pending and the group that NextWrite
+//     handed to the writer.
+//   - Each segment's pendingEntryBytes tracks the committed gate.EntryBytes
+//     stored in that segment: New seeds segments from the first uncheckpointed
+//     segment onward from SegmentInit.EntryBytes, RecordCommitted adds each
+//     flushed frame's entryBytes to the tail segment, and every segment in the
+//     maximal checkpointed prefix has pendingEntryBytes == 0.
+//   - AdvanceCheckpoint zeroes newly covered checkpointed-prefix segments and
+//     calls Gate.Free with their sum, so while failed == nil, the CommitLog's
+//     contribution to Gate.WALBytes() equals unwrittenEntryBytes plus the sum
+//     of pendingEntryBytes across surviving segments.
 //   - Waiters that must block (CloseHandleAndWait) always release State.mu
 //     before receiving on a notification channel.
 //   - Segments in State.segments are ordered by ascending Seq. Only the writer
@@ -38,6 +53,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -77,11 +93,12 @@ type SegmentMeta struct {
 // HasFrames reports whether the segment holds at least one written frame.
 func (s SegmentMeta) HasFrames() bool { return s.End > s.Start }
 
-// SegmentInit supplies the recovered metadata and per-shard LSN spans of one
-// segment passed to New.
+// SegmentInit supplies the recovered metadata, per-shard LSN spans, and
+// total entry bytes (entry headers plus data) of one segment passed to New.
 type SegmentInit struct {
-	Meta   SegmentMeta
-	Shards map[ShardNum]ShardSpan
+	Meta       SegmentMeta
+	Shards     map[ShardNum]ShardSpan
+	EntryBytes int64
 }
 
 // Config holds the recovered initial state passed to New.
@@ -90,6 +107,7 @@ type Config struct {
 	NextShardNum       ShardNum
 	RetainUntilShipped bool
 	Now                time.Time
+	Gate               *gate.Gate
 	Shards             []ShardRecord
 	Segments           []SegmentInit
 }
@@ -102,9 +120,10 @@ type GroupEntry struct {
 
 // Group is one batch of entries written and fsynced together.
 type Group struct {
-	Count   int
-	Buf     []byte
-	Entries []GroupEntry
+	Count      int
+	EntryBytes int64
+	Buf        []byte
+	Entries    []GroupEntry
 }
 
 // Shard holds the identity and LSN/wait state of one registered shard. All
@@ -147,9 +166,10 @@ type commitWait struct {
 }
 
 type segmentEntry struct {
-	meta         SegmentMeta
-	shards       map[ShardNum]ShardSpan
-	firstFrameAt opt.Val[time.Time]
+	meta              SegmentMeta
+	shards            map[ShardNum]ShardSpan
+	firstFrameAt      opt.Val[time.Time]
+	pendingEntryBytes int64
 }
 
 // Rotation is the sealed outcome of AdvanceCheckpoint when no error occurred.
@@ -340,10 +360,12 @@ type State struct {
 	persistedShards       map[ShardNum]bool
 	persistedCheckpointed map[ShardNum]logentry.LSN
 
-	segments  []segmentEntry
-	pending   []*Group
-	lastShard *Shard
-	lastLSN   logentry.LSN
+	segments            []segmentEntry
+	pending             []*Group
+	gate                *gate.Gate
+	unwrittenEntryBytes int64
+	lastShard           *Shard
+	lastLSN             logentry.LSN
 
 	rotateReq chan error
 	wake      chan struct{}
@@ -391,6 +413,7 @@ func New(cfg Config) *State {
 		}
 		s.segments[i] = segmentEntry{meta: seg.Meta, shards: maps.Clone(seg.Shards), firstFrameAt: firstFrameAt}
 	}
+	s.initGateLocked(cfg.Gate, cfg.Segments)
 	return s
 }
 
@@ -478,6 +501,7 @@ func (s *State) BeginClose() ([]func(), error) {
 		return nil, journal.ErrClosed
 	}
 	s.closed = true
+	s.gate.Close()
 	for _, sh := range s.shardsByNum {
 		sh.notify()
 	}
@@ -511,6 +535,7 @@ func (s *State) Fail(err error) {
 	}
 	s.failed = err
 	s.pending = nil
+	s.gate.Close()
 	if s.rotateReq != nil {
 		ch := s.rotateReq
 		s.rotateReq = nil
@@ -640,33 +665,38 @@ func (s *State) blockedByCloneFloorLocked(seg segmentEntry) bool {
 
 // Enqueue assigns the next LSN on sh, appends the encoded entry to the tail
 // pending group (starting a new group when needed), and wakes the writer.
-func (s *State) Enqueue(sh *Shard, data []byte, maxGroup int) (logentry.LSN, error) {
+func (s *State) Enqueue(sh *Shard, data []byte, maxGroup int) EnqueueResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.closed:
-		return 0, journal.ErrClosed
+		return EnqueueClosed{}
 	case s.failed != nil:
-		return 0, s.failed
+		return EnqueueFailed{Err: s.failed}
+	}
+	entrySize := gate.EntryBytes(data)
+	if full, ok := s.gate.Take(entrySize).Get(); ok {
+		return EnqueueFull{Opened: full.Opened}
 	}
 	lsn := sh.next
 	sh.next++
 
-	entrySize := walformat.EntryHeaderSize + len(data)
 	var g *Group
 	if n := len(s.pending); n > 0 {
 		g = s.pending[n-1]
 	}
-	if g == nil || len(g.Buf)-walformat.FrameHeaderSize+entrySize > maxGroup {
-		g = &Group{Buf: make([]byte, walformat.FrameHeaderSize, walformat.FrameHeaderSize+entrySize)}
+	if g == nil || len(g.Buf)-walformat.FrameHeaderSize+int(entrySize) > maxGroup {
+		g = &Group{Buf: make([]byte, walformat.FrameHeaderSize, walformat.FrameHeaderSize+int(entrySize))}
 		s.pending = append(s.pending, g)
 	}
 	g.Buf = walformat.AppendEntry(g.Buf, sh.num, lsn, data)
 	g.Count++
+	g.EntryBytes += entrySize
 	g.Entries = append(g.Entries, GroupEntry{ShardNum: sh.num, LSN: lsn})
+	s.unwrittenEntryBytes += entrySize
 	s.lastShard, s.lastLSN = sh, lsn
 	s.wakeLocked()
-	return lsn, nil
+	return Enqueued{LSN: lsn}
 }
 
 // CheckWaitCommitted inspects whether lsn in gotTerm is committed on sh.
@@ -956,6 +986,7 @@ func (s *State) AdvanceCheckpoint(sh *Shard, lsn logentry.LSN) CheckpointStep {
 		return CheckpointFailed{Err: s.failed}
 	}
 	sh.checkpointed = lsn
+	s.freeCheckpointedPrefixLocked()
 	if !s.needsCheckpointRotationLocked(sh.num, lsn) {
 		return CheckpointAdvanced{Rotation: NoRotation{}}
 	}
@@ -1112,15 +1143,20 @@ func (s *State) TakeReclaimable() opt.Val[SegmentMeta] {
 }
 
 // RecordCommitted advances the tail segment's end offset and shard spans,
-// records now as the segment's first-frame timestamp when empty, and commits
-// and notifies every shard with entries in the flushed frame.
-func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry, now time.Time) error {
+// moves entryBytes from unwritten pending bytes to the tail segment, records
+// now as the segment's first-frame timestamp when empty, and commits and
+// notifies every shard with entries in the flushed frame.
+func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry, entryBytes int64, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.segments) == 0 {
 		return errors.New("record committed CommitLog frame: no segment is installed")
 	}
+	if entryBytes < 0 || entryBytes > s.unwrittenEntryBytes {
+		return fmt.Errorf("record committed CommitLog frame: entry bytes %d outside [0, %d]", entryBytes, s.unwrittenEntryBytes)
+	}
 	last := &s.segments[len(s.segments)-1]
+	s.recordCommittedBytesLocked(last, entryBytes)
 	if !last.firstFrameAt.IsSome() && frameLen > 0 {
 		last.firstFrameAt = opt.Some(now)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -247,9 +248,7 @@ func appendCommitted(t *testing.T, s *Node, from, to int) {
 		if err != nil {
 			t.Fatalf("encode entry %d: %v", i, err)
 		}
-		if last, err = s.global.log.Append(t.Context(), data); err != nil {
-			t.Fatalf("append entry %d: %v", i, err)
-		}
+		last = journaltest.MustAppend(t, t.Context(), s.global.log, data)
 	}
 	if err := s.global.log.WaitCommitted(t.Context(), last); err != nil {
 		t.Fatalf("wait for the commit of LSN %d: %v", last.LSN(), err)
@@ -343,10 +342,7 @@ func TestTheNodeStopsWhenAWriteOfTheWALFailsAfterItsCallerGaveUp(t *testing.T) {
 		}
 		entries, _ := sizedEntries(t, 1)
 		armed.Store(true)
-		ticket, err := s.global.log.Append(t.Context(), entries[0])
-		if err != nil {
-			t.Fatalf("append an entry: %v", err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), s.global.log, entries[0])
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		if err := s.global.log.WaitCommitted(ctx, ticket); !errors.Is(err, context.Canceled) {

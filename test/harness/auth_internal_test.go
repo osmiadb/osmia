@@ -36,6 +36,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -359,7 +360,7 @@ func TestCheckServerRunDetectsTokenLeaksInAllSurfaces(t *testing.T) {
 	// Case 5: token planted in a committed WAL entry (scanned via surfaces.Commits).
 	dir5 := mkDir(t)
 	walDir := filepath.Join(dir5, "data", serverWALDir)
-	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open commitlog: %v", err)
 	}
@@ -377,10 +378,21 @@ func TestCheckServerRunDetectsTokenLeaksInAllSurfaces(t *testing.T) {
 		_ = cl.Close()
 		t.Fatalf("EncodeEntry: %v", err)
 	}
-	tk, err := sh.Append(t.Context(), data)
+	res, err := sh.Append(t.Context(), data)
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("Append: %v", err)
+	}
+	var tk logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		tk = v.Ticket
+	case logentry.Full:
+		_ = cl.Close()
+		t.Fatalf("Append returned Full; expected Accepted")
+	default:
+		_ = cl.Close()
+		t.Fatalf("Append returned unexpected result %T", res)
 	}
 	if err := sh.WaitCommitted(t.Context(), tk); err != nil {
 		_ = cl.Close()

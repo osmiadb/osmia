@@ -123,9 +123,18 @@ func (sc *scene) waitApplied(node sim.NodeID, lsn logentry.LSN) error {
 func (sc *scene) commit(node sim.NodeID, entries ...[]byte) (logentry.LSN, error) {
 	var last logentry.LSN
 	for _, data := range entries {
-		ticket, err := sc.log(node).Append(sc.ctx, data)
+		res, err := sc.log(node).Append(sc.ctx, data)
 		if err != nil {
 			return 0, fmt.Errorf("Append(%q) on node %d: %w", data, node, err)
+		}
+		var ticket logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			ticket = v.Ticket
+		case logentry.Full:
+			return 0, fmt.Errorf("Append(%q) on node %d returned Full; expected Accepted", data, node)
+		default:
+			return 0, fmt.Errorf("Append(%q) on node %d returned unexpected result %T", data, node, res)
 		}
 		if err := sc.waitCommitted(node, ticket); err != nil {
 			return 0, err
@@ -270,9 +279,18 @@ func newLeaderWithOldEntry(sc *scene) error {
 	// did.
 	sc.c.Cut(old, other)
 	sc.c.Cut(next, old)
-	ticket, err := sc.log(old).Append(sc.ctx, payload(3))
+	res, err := sc.log(old).Append(sc.ctx, payload(3))
 	if err != nil {
 		return err
+	}
+	var ticket logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		ticket = v.Ticket
+	case logentry.Full:
+		return errors.New("Append returned Full; expected Accepted")
+	default:
+		return fmt.Errorf("Append returned unexpected result %T", res)
 	}
 	if err := sc.until("the next leader has the entry of the old leader", func() bool { return sc.g.Info(next).LastLSN == ticket.LSN() }); err != nil {
 		return err
@@ -331,9 +349,18 @@ func oneLSNForTwoEntries(sc *scene) error {
 		return err
 	}
 	sc.c.Isolate(node)
-	lost, err := sc.log(node).Append(sc.ctx, []byte("lost"))
+	res, err := sc.log(node).Append(sc.ctx, []byte("lost"))
 	if err != nil {
 		return err
+	}
+	var lost logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		lost = v.Ticket
+	case logentry.Full:
+		return errors.New("Append returned Full; expected Accepted")
+	default:
+		return fmt.Errorf("Append returned unexpected result %T", res)
 	}
 	sc.g.Campaign(a)
 	if _, err := sc.ready(a); err != nil {
@@ -353,9 +380,18 @@ func oneLSNForTwoEntries(sc *scene) error {
 	if _, err := sc.ready(node); err != nil {
 		return err
 	}
-	second, err := sc.log(node).Append(sc.ctx, []byte("second"))
+	res, err = sc.log(node).Append(sc.ctx, []byte("second"))
 	if err != nil {
 		return err
+	}
+	var second logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		second = v.Ticket
+	case logentry.Full:
+		return errors.New("Append returned Full; expected Accepted")
+	default:
+		return fmt.Errorf("Append returned unexpected result %T", res)
 	}
 	if second.LSN() != lost.LSN() {
 		return fmt.Errorf("the second entry got LSN %d, want the LSN %d of the lost entry", second.LSN(), lost.LSN())

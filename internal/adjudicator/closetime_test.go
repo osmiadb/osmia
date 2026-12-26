@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -67,19 +68,19 @@ func newCloseTimeJournal() *closeTimeJournal {
 	return &closeTimeJournal{unblock: make(chan struct{})}
 }
 
-func (j *closeTimeJournal) Append(_ context.Context, data []byte) (logentry.Ticket, error) {
+func (j *closeTimeJournal) Append(_ context.Context, data []byte) (logentry.Appended, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.last++
 	e, err := logentry.DecodeEntry(j.last, data)
 	if err != nil {
-		return logentry.Ticket{}, err
+		return nil, err
 	}
 	j.entries = append(j.entries, e)
 	if !j.holdWait {
 		j.committed = j.last
 	}
-	return logentry.NewTicket(1, j.last), nil
+	return logentry.Accepted{Ticket: logentry.NewTicket(1, j.last)}, nil
 }
 
 func (j *closeTimeJournal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
@@ -303,4 +304,63 @@ func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing
 	if !hasRef4 || ref4 != 0 {
 		t.Fatalf("entry 4 RefLSN = %+v, want Some(0)", e4.RefLSN)
 	}
+}
+
+type fullOnceJournal struct {
+	closeTimeJournal
+	fullNext bool
+}
+
+func (j *fullOnceJournal) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
+	j.mu.Lock()
+	if j.fullNext {
+		j.fullNext = false
+		j.mu.Unlock()
+		return logentry.Full{Opened: make(chan struct{})}, nil
+	}
+	j.mu.Unlock()
+	return j.closeTimeJournal.Append(ctx, data)
+}
+
+func (j *fullOnceJournal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	j.mu.Lock()
+	last := j.last
+	j.mu.Unlock()
+	if ticket.LSN() > last {
+		return errors.New("wait for unappended ticket")
+	}
+	return j.closeTimeJournal.WaitCommitted(ctx, ticket)
+}
+
+func TestAppendFullFailsWithoutAdvancingAppended(t *testing.T) {
+	j := &fullOnceJournal{closeTimeJournal: *newCloseTimeJournal()}
+	a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+
+	ans1 := commit(t, a, write(0, "first"))
+	if ans1.Kind != Committed || ans1.LSN != 1 {
+		t.Fatalf("first commit = %+v, want Committed LSN 1", ans1)
+	}
+	a.Release(ans1.Ticket)
+
+	j.mu.Lock()
+	j.fullNext = true
+	j.mu.Unlock()
+
+	if ans, err := a.Commit(t.Context(), write(1, "blocked")); err == nil {
+		t.Fatalf("Commit on Full journal = %+v, want error", ans)
+	}
+	if a.appended != 1 || a.appendedAtomic.Load() != 1 || a.lastTicket != ans1.Ticket {
+		t.Fatalf("state advanced on Full: appended=%d atomic=%d lastTicket=%+v, want 1/1/%+v",
+			a.appended, a.appendedAtomic.Load(), a.lastTicket, ans1.Ticket)
+	}
+
+	ans2 := commit(t, a, write(1, "after"))
+	if ans2.Kind != Committed || ans2.LSN != 2 {
+		t.Fatalf("commit after Full cleared = %+v, want Committed LSN 2", ans2)
+	}
+	if a.appended != 2 || a.appendedAtomic.Load() != 2 || a.lastTicket != ans2.Ticket {
+		t.Fatalf("state after recovery commit: appended=%d atomic=%d lastTicket=%+v, want 2/2/%+v",
+			a.appended, a.appendedAtomic.Load(), a.lastTicket, ans2.Ticket)
+	}
+	a.Release(ans2.Ticket)
 }

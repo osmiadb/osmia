@@ -105,10 +105,19 @@ func sweep(t *testing.T, seed uint64, mode sim.Mode) []byte {
 					n = lead
 				}
 				data := fmt.Appendf(nil, "seed %d op %d", seed, op)
-				ticket, err := sc.log(n).Append(ctx, data)
+				res, err := sc.log(n).Append(ctx, data)
 				if err != nil {
 					fmt.Fprintf(&ops, "op %d append on %d: %v\n", op, n, err)
 					break
+				}
+				var ticket logentry.Ticket
+				switch v := res.(type) {
+				case logentry.Accepted:
+					ticket = v.Ticket
+				case logentry.Full:
+					t.Fatalf("op %d append on %d returned Full; expected Accepted", op, n)
+				default:
+					t.Fatalf("op %d append on %d returned unexpected result %T", op, n, res)
 				}
 				err = sc.log(n).WaitCommitted(ctx, ticket)
 				entries = append(entries, appended{ticket: ticket, data: data, err: err})

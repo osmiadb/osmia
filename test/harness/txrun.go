@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -559,7 +560,7 @@ func copyLiveSegmentsWithHooks(walDir, removed, into string, hooks liveCopyHooks
 }
 
 func scanCopiedCommitLogFrames(ctx context.Context, into string) (_ []commitlog.FrameEntry, err error) {
-	cl, err := commitlog.Open(vfs.OS{}, into, commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, into, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("open the copy of the CommitLog: %w", err)

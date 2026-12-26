@@ -35,6 +35,7 @@ var nodeComponents = map[string]Component{
 			"adjudicator",
 			"journal",
 			"journal/commitlog",
+			"journal/gate",
 			"journal/mem",
 			"storage/statemachine",
 			"storage/kv",
@@ -314,6 +315,9 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/catalog",
 			"storage/kv",
 			"storage/statemachine",
+		},
+		MayTestUse: []string{
+			"journal/gate",
 		},
 	},
 	"backup/objstore": {

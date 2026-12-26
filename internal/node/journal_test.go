@@ -53,11 +53,11 @@ type failingLog struct {
 	appendErr, waitErr, readErr, runErr, checkpointErr, closeErr error
 }
 
-func (l *failingLog) Append(context.Context, []byte) (logentry.Ticket, error) {
+func (l *failingLog) Append(context.Context, []byte) (logentry.Appended, error) {
 	if l.appendErr != nil {
-		return logentry.Ticket{}, l.appendErr
+		return nil, l.appendErr
 	}
-	return logentry.NewTicket(1, 1), nil
+	return logentry.Accepted{Ticket: logentry.NewTicket(1, 1)}, nil
 }
 func (l *failingLog) WaitCommitted(context.Context, logentry.Ticket) error { return l.waitErr }
 func (l *failingLog) CommittedLSN() logentry.LSN                           { return 0 }

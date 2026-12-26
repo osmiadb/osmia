@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -44,6 +45,9 @@ func mustOpen(t *testing.T, fsys vfs.FS, opts Options) *CommitLog {
 	t.Helper()
 	if opts.Executor == nil {
 		opts.Executor = backgroundtest.New(t, clock.Real{})
+	}
+	if opts.Gate == nil {
+		opts.Gate = gate.New(gate.Config{})
 	}
 	c, err := Open(fsys, dir, opts)
 	if err != nil {
@@ -75,10 +79,7 @@ func mustShard(t *testing.T, c *CommitLog, id ids.ShardID) *ShardLog {
 
 func mustAppend(t *testing.T, s *ShardLog, data []byte) logentry.LSN {
 	t.Helper()
-	ticket, err := s.Append(t.Context(), data)
-	if err != nil {
-		t.Fatalf("Append(%q): %v", data, err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), s, data)
 	if ticket.Term() != term {
 		t.Fatalf("Append(%q) gave a ticket of term %d, want term %d", data, ticket.Term(), term)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -223,7 +224,7 @@ func TestARunAfterAConflictWaitsForTheEntryThatItConflictedWith(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := newGatedFS()
 		ex := backgroundtest.New(t, clock.Real{})
-		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex})
+		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex, Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatal(err)
 		}

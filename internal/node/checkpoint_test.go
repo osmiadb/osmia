@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -144,9 +145,18 @@ func (s *slowCheckpoint) open() {
 // apply appends an entry of one put of key to the Global Shard of n, and
 // waits until the State Machine applied it.
 func (s *slowCheckpoint) apply(ctx context.Context, data []byte) error {
-	ticket, err := s.n.global.log.Append(ctx, data)
+	res, err := s.n.global.log.Append(ctx, data)
 	if err != nil {
 		return err
+	}
+	var ticket logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		ticket = v.Ticket
+	case logentry.Full:
+		return errors.New("Append returned Full; expected Accepted")
+	default:
+		return fmt.Errorf("Append returned unexpected result %T", res)
 	}
 	if err := s.n.global.log.WaitCommitted(ctx, ticket); err != nil {
 		return err

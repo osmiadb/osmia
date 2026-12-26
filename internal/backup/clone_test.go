@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -1377,7 +1378,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 			t2 := clk.Now().UTC().Truncate(time.Microsecond).Add(5 * time.Second)
 			t3 := t2.Add(7 * time.Second)
 			ex := background.New(background.Options{Clock: clk, Stepped: true})
-			cl, err := commitlog.Open(mem, "/src/wal", commitlog.Options{Clock: clk, Executor: ex})
+			cl, err := commitlog.Open(mem, "/src/wal", commitlog.Options{Clock: clk, Executor: ex, Gate: gate.New(gate.Config{})})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1399,9 +1400,18 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 					LeaderTime: tc.lt,
 					Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(tc.k), Value: []byte(tc.v)}},
 				})
-				tk, aerr := sh1.Append(t.Context(), enc)
+				res, aerr := sh1.Append(t.Context(), enc)
 				if aerr != nil {
 					t.Fatal(aerr)
+				}
+				var tk logentry.Ticket
+				switch v := res.(type) {
+				case logentry.Accepted:
+					tk = v.Ticket
+				case logentry.Full:
+					t.Fatalf("Append returned Full; expected Accepted")
+				default:
+					t.Fatalf("Append returned unexpected result %T", res)
 				}
 				if werr := sh1.WaitCommitted(t.Context(), tk); werr != nil {
 					t.Fatal(werr)

@@ -169,8 +169,8 @@ func hasReasonOf(err error, r reasons.Error) bool {
 // closedJournal is a Journal that is closed: it takes no entry.
 type closedJournal struct{}
 
-func (closedJournal) Append(context.Context, []byte) (logentry.Ticket, error) {
-	return logentry.Ticket{}, journal.ErrClosed
+func (closedJournal) Append(context.Context, []byte) (logentry.Appended, error) {
+	return nil, journal.ErrClosed
 }
 
 func (closedJournal) WaitCommitted(context.Context, logentry.Ticket) error { return journal.ErrClosed }

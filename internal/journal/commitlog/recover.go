@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 )
 
 type recovered struct {
@@ -173,6 +174,7 @@ func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, is
 			}
 			span.Last = e.LSN
 			seg.Shards[num] = span
+			seg.EntryBytes += gate.EntryBytes(e.Data)
 		}
 		lastFrame = off
 		off += h.Size()

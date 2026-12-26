@@ -71,21 +71,21 @@ func newJournal(last logentry.LSN) *journal {
 // journalTerm is the term of the tickets of the journal.
 const journalTerm logentry.Term = 3
 
-func (j *journal) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+func (j *journal) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if j.hold != nil {
 		<-j.hold
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return logentry.Ticket{}, err
+		return nil, err
 	}
 	if j.appendErr != nil {
-		return logentry.Ticket{}, j.appendErr
+		return nil, j.appendErr
 	}
 	j.last++
 	j.entries[j.last] = bytes.Clone(data)
-	return logentry.NewTicket(journalTerm, j.last), nil
+	return logentry.Accepted{Ticket: logentry.NewTicket(journalTerm, j.last)}, nil
 }
 
 func (j *journal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {

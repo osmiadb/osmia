@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -73,10 +74,7 @@ func TestAStartOnAStatePastTheEndOfTheWALStopsWithDataCorrupted(t *testing.T) {
 		entries, _ := sizedEntries(t, 4)
 		for i, data := range entries {
 			testport.SetDefect("commit_without_fsync", i >= 2)
-			ticket, err := n.global.log.Append(t.Context(), data)
-			if err != nil {
-				t.Fatal(err)
-			}
+			ticket := journaltest.MustAppend(t, t.Context(), n.global.log, data)
 			if err := n.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 				t.Fatal(err)
 			}

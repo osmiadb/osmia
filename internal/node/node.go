@@ -191,6 +191,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -504,7 +505,7 @@ func open(o Options) (*Node, error) {
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
-		c := mem.NewCluster()
+		c := mem.NewCluster(gate.New(gate.Config{}))
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
@@ -516,6 +517,7 @@ func open(o Options) (*Node, error) {
 			Metrics:            o.Metrics,
 			Executor:           o.Executor,
 			RetainUntilShipped: o.Backup != nil,
+			Gate:               gate.New(gate.Config{}),
 		})
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())

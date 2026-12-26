@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -314,10 +315,7 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := n2.meta.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), n2.meta.log, data)
 	if err := n2.meta.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatal(err)
 	}
@@ -405,10 +403,7 @@ func TestCatsyncAndRefKVPropagateMinCommitTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tkt, err := n.global.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tkt := journaltest.MustAppend(t, t.Context(), n.global.log, data)
 	if err := n.global.log.WaitCommitted(t.Context(), tkt); err != nil {
 		t.Fatal(err)
 	}

@@ -74,10 +74,7 @@ func TestGroupOfOneNode(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := g.Log(id)
-		ticket, err := l.Append(t.Context(), []byte("one"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), l, []byte("one"))
 		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatal(err)
 		}
@@ -216,9 +213,7 @@ func TestCampaignOfALeaderEndsItsLeadership(t *testing.T) {
 		if err := c.WaitUntil(t.Context(), func() bool { st, _ := g.Log(lead).LeaderState(); return st.Ready }); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.Log(lead).Append(t.Context(), []byte("after")); err != nil {
-			t.Errorf("Append on the leader of a new term = %v, want the transfer of the old term to have ended", err)
-		}
+		journaltest.MustAppend(t, t.Context(), g.Log(lead), []byte("after"))
 		if err := c.Err(); err != nil {
 			t.Error(err)
 		}
@@ -238,10 +233,7 @@ func TestWaitAfterTheLeadershipEnded(t *testing.T) {
 		}
 		l := g.Log(lead)
 		c.Isolate(lead)
-		ticket, err := l.Append(t.Context(), []byte("open"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), l, []byte("open"))
 		if err := c.WaitUntil(t.Context(), func() bool { st, _ := l.LeaderState(); return !st.Leading }); err != nil {
 			t.Fatal(err)
 		}

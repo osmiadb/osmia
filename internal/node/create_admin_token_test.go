@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -868,6 +869,7 @@ func TestFinishAdminTokenRotationWrapsPostCommitErrors(t *testing.T) {
 			cl, err := commitlog.Open(mem, filepath.Join(dir, WALDir), commitlog.Options{
 				Clock:    clk,
 				Executor: ex,
+				Gate:     gate.New(gate.Config{}),
 			})
 			if err != nil {
 				_ = ex.Close()

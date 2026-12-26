@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/gate"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -24,9 +26,7 @@ func shard(t *testing.T, c *mem.Cluster, id ids.ShardID) *mem.Log {
 
 func appendData(t *testing.T, l *mem.Log, data string) {
 	t.Helper()
-	if _, err := l.Append(t.Context(), []byte(data)); err != nil {
-		t.Fatalf("Append(%q): %v", data, err)
-	}
+	journaltest.MustAppend(t, t.Context(), l, []byte(data))
 }
 
 func checkpoint(t *testing.T, l *mem.Log, lsn logentry.LSN) {
@@ -78,7 +78,7 @@ func scanShard(t *testing.T, c *mem.Cluster, id ids.ShardID) ([]scanned, error) 
 // the shards, and ScanShard, which starts at LSN 1, fails only on a shard
 // whose entries from LSN 1 a checkpoint dropped.
 func TestScansAfterACheckpointPassTheEntriesAfterIt(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	meta := shard(t, c, "meta")
 	s0 := shard(t, c, "shard_0")
@@ -123,7 +123,7 @@ func TestScansAfterACheckpointPassTheEntriesAfterIt(t *testing.T) {
 // PendingBytes counts the data of the entries after the last checkpoint of
 // each shard.
 func TestPendingBytesCountsTheEntriesAfterTheCheckpoints(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	s0 := shard(t, c, "meta")
 	s1 := shard(t, c, "shard_0")
@@ -154,7 +154,7 @@ func TestPendingBytesCountsTheEntriesAfterTheCheckpoints(t *testing.T) {
 }
 
 func TestShardOpensEachShardOnce(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	if _, err := c.Shard(""); err == nil {
 		t.Fatal(`Shard("") succeeded, want an error`)
@@ -174,7 +174,7 @@ func TestShardOpensEachShardOnce(t *testing.T) {
 // The Close of the Cluster ends the leadership of each Log and closes it,
 // and a second Close returns ErrClosed.
 func TestCloseOfTheClusterClosesItsShards(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	open := shard(t, c, "meta")
 	closed := shard(t, c, "shard_0")
 	appendData(t, open, "meta-1")
@@ -219,7 +219,7 @@ func TestCloseOfTheClusterClosesItsShards(t *testing.T) {
 
 // A scan stops at the first error of fn or of its context, and returns it.
 func TestScansReturnTheErrorOfTheCallerAndOfTheContext(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	l := shard(t, c, "shard_0")
 	appendData(t, l, "s0-1")
@@ -254,7 +254,7 @@ func scanShardRange(t *testing.T, c *mem.Cluster, id ids.ShardID, afterLSN, upTo
 }
 
 func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 
 	// Setting a clone floor before opening the shard still pins it once opened.
@@ -343,7 +343,7 @@ func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
 }
 
 func TestPendingBytesExcludesCloneRetainedEntries(t *testing.T) {
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	defer closeCluster(t, c)
 	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(1))); err != nil {
 		t.Fatalf("SetCloneFloor: %v", err)
@@ -375,5 +375,144 @@ func TestPendingBytesExcludesCloneRetainedEntries(t *testing.T) {
 	}
 	if _, err := scanShardRange(t, c, "s0", 0, 5); err == nil {
 		t.Fatal("ScanShardRange(s0, 0, 5) succeeded after releasing clone floor")
+	}
+}
+
+func TestClusterGateAccountingAndLifecycle(t *testing.T) {
+	entrySize := func(s string) int64 { return gate.EntryBytes([]byte(s)) }
+	limit := entrySize("aaaa") + entrySize("bbbb")
+	var (
+		c       *mem.Cluster
+		s0      *mem.Log
+		presses int
+		sawRead bool
+	)
+	g := gate.New(gate.Config{
+		WALLimit: opt.Some(limit),
+		OnPress: func() {
+			presses++
+			if c != nil && s0 != nil {
+				// Must not hold Cluster.mu or Log.mu when invoking OnPress.
+				_ = c.PendingBytes()
+				_ = s0.CommittedLSN()
+				sawRead = true
+			}
+		},
+	})
+	c = mem.NewCluster(g)
+	s0 = shard(t, c, "s0")
+	s1 := shard(t, c, "s1")
+
+	checkWAL := func(phase string, want int64) {
+		t.Helper()
+		if got := g.WALBytes(); got != want {
+			t.Fatalf("%s: gate.WALBytes() = %d, want %d", phase, got, want)
+		}
+	}
+	isOpen := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return false
+		default:
+			return true
+		}
+	}
+
+	var want int64
+	appendData(t, s0, "aaaa")
+	want += entrySize("aaaa")
+	appendData(t, s1, "bbbb")
+	want += entrySize("bbbb")
+	checkWAL("after multi-shard append", want)
+
+	res, err := s0.Append(t.Context(), []byte("blocked"))
+	if err != nil {
+		t.Fatalf("blocked Append error: %v", err)
+	}
+	full, ok := res.(logentry.Full)
+	if !ok {
+		t.Fatalf("blocked Append = %T, want logentry.Full", res)
+	}
+	if !isOpen(full.Opened) {
+		t.Fatal("Full.Opened closed while still at limit")
+	}
+	if presses != 1 || !sawRead {
+		t.Fatalf("OnPress presses=%d sawRead=%v, want 1 and true", presses, sawRead)
+	}
+	checkWAL("after rejected append", want)
+
+	checkpoint(t, s0, 1)
+	want -= entrySize("aaaa")
+	checkWAL("after s0 checkpoint", want)
+	if isOpen(full.Opened) {
+		t.Fatal("Full.Opened remained open after checkpoint freed room")
+	}
+
+	// Checkpointing under a clone floor frees bytes from the gate immediately;
+	// releasing the floor must not double-free them.
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(2))); err != nil {
+		t.Fatalf("SetCloneFloor: %v", err)
+	}
+	appendData(t, s0, "cc")
+	want += entrySize("cc")
+	appendData(t, s0, "ddd")
+	want += entrySize("ddd")
+	checkWAL("after s0 clone-floor appends", want)
+
+	checkpoint(t, s0, 2)
+	want -= entrySize("cc")
+	checkWAL("after s0 checkpoint under clone floor", want)
+	if got, err := scanShardRange(t, c, "s0", 1, 2); err != nil || len(got) != 1 || got[0].data != "cc" {
+		t.Fatalf("ScanShardRange(s0, 1, 2) = (%v, %v), want [s0#2 cc]", got, err)
+	}
+	if err := c.SetCloneFloor("s0", opt.None[logentry.LSN]()); err != nil {
+		t.Fatalf("release clone floor: %v", err)
+	}
+	checkWAL("after releasing clone floor", want)
+
+	// Re-pin clone floor at s0#3, checkpoint s0#3, append uncheckpointed s0#4,
+	// and push s1 alone above limit so s0.Close frees only s0#4 and leaves the
+	// shared Cluster gate open.
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(3))); err != nil {
+		t.Fatalf("SetCloneFloor(3): %v", err)
+	}
+	checkpoint(t, s0, 3)
+	want -= entrySize("ddd")
+	appendData(t, s0, "e")
+	want += entrySize("e")
+	big := string(make([]byte, limit))
+	appendData(t, s1, big)
+	want += entrySize(big)
+	checkWAL("before closing s0 with gate full", want)
+
+	res2, err := s1.Append(t.Context(), []byte("still-full"))
+	if err != nil {
+		t.Fatalf("s1 blocked Append error: %v", err)
+	}
+	full2, ok := res2.(logentry.Full)
+	if !ok || !isOpen(full2.Opened) {
+		t.Fatalf("s1 blocked Append = %T, want open logentry.Full", res2)
+	}
+	if presses != 2 {
+		t.Fatalf("presses = %d, want 2", presses)
+	}
+
+	if err := s0.Close(); err != nil {
+		t.Fatalf("s0.Close: %v", err)
+	}
+	want -= entrySize("e")
+	checkWAL("after s0.Close", want)
+	if !isOpen(full2.Opened) {
+		t.Fatal("s0.Close closed shared Cluster gate Full.Opened")
+	}
+
+	closeCluster(t, c)
+	checkWAL("after Cluster.Close", 0)
+	if isOpen(full2.Opened) {
+		t.Fatal("Cluster.Close did not close Full.Opened")
+	}
+	afterClose, ok := g.Take(1).Get()
+	if !ok || isOpen(afterClose.Opened) {
+		t.Fatalf("gate.Take after Cluster.Close = (%+v, %v), want closed Full", afterClose, ok)
 	}
 }

@@ -877,25 +877,25 @@ func (r *replica) fate(t logentry.Ticket) fate {
 }
 
 // Append receives the entry when the replica leads.
-func (r *replica) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+func (r *replica) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if err := ctx.Err(); err != nil {
-		return logentry.Ticket{}, fmt.Errorf("append an entry: %w", err)
+		return nil, fmt.Errorf("append an entry: %w", err)
 	}
 	r.c.mu.Lock()
 	defer r.c.mu.Unlock()
 	switch {
 	case r.closed:
-		return logentry.Ticket{}, journal.ErrClosed
+		return nil, journal.ErrClosed
 	case r.role != leader:
-		return logentry.Ticket{}, fmt.Errorf("append an entry on %s: the leader is %q: %w", nodeName(r.id), r.leaderState().LeaderID, journal.ErrNotLeader)
+		return nil, fmt.Errorf("append an entry on %s: the leader is %q: %w", nodeName(r.id), r.leaderState().LeaderID, journal.ErrNotLeader)
 	case r.transferTo != 0:
-		return logentry.Ticket{}, fmt.Errorf("append an entry on %s: it moves the leadership to %s: %w", nodeName(r.id), nodeName(r.transferTo), journal.ErrNotLeader)
+		return nil, fmt.Errorf("append an entry on %s: it moves the leadership to %s: %w", nodeName(r.id), nodeName(r.transferTo), journal.ErrNotLeader)
 	}
 	e := &entry{term: r.d.term, kind: entryData, lsn: r.d.lastLSN() + 1, data: bytes.Clone(data)}
 	r.d.log = append(r.d.log, e)
 	r.maybeCommit()
 	r.kick()
-	return logentry.NewTicket(e.term, e.lsn), nil
+	return logentry.Accepted{Ticket: logentry.NewTicket(e.term, e.lsn)}, nil
 }
 
 // WaitCommitted waits until the replica knows the fate of the entry of

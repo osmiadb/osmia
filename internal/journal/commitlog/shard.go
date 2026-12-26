@@ -47,26 +47,32 @@ func (s *ShardLog) isClosed() bool {
 	return closed
 }
 
-// Append assigns the next per-shard LSN to data and queues it for commit.
-func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+// Append assigns the next per-shard LSN to data and queues it for commit, or
+// returns logentry.Full when the node's gate is full.
+func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	if err := ctx.Err(); err != nil {
-		return logentry.Ticket{}, fmt.Errorf("append an entry to shard %q: %w", s.shard.ID(), err)
+		return nil, fmt.Errorf("append an entry to shard %q: %w", s.shard.ID(), err)
 	}
 	c := s.log
 	if len(data) > c.maxEntry {
-		return logentry.Ticket{}, fmt.Errorf("append an entry of %d bytes to shard %q: the CommitLog takes entries of at most %d bytes", len(data), s.shard.ID(), c.maxEntry)
+		return nil, fmt.Errorf("append an entry of %d bytes to shard %q: the CommitLog takes entries of at most %d bytes", len(data), s.shard.ID(), c.maxEntry)
 	}
 	if s.isClosed() {
-		return logentry.Ticket{}, journal.ErrClosed
+		return nil, journal.ErrClosed
 	}
-	lsn, err := c.state.Enqueue(s.shard, data, c.maxGroup)
-	if err != nil {
-		if errors.Is(err, journal.ErrClosed) {
-			return logentry.Ticket{}, journal.ErrClosed
-		}
-		return logentry.Ticket{}, fmt.Errorf("append an entry to shard %q: %w", s.shard.ID(), err)
+	switch res := c.state.Enqueue(s.shard, data, c.maxGroup).(type) {
+	case logstate.EnqueueClosed:
+		return nil, journal.ErrClosed
+	case logstate.EnqueueFailed:
+		return nil, fmt.Errorf("append an entry to shard %q: %w", s.shard.ID(), res.Err)
+	case logstate.EnqueueFull:
+		c.gate.Press()
+		return logentry.Full{Opened: res.Opened}, nil
+	case logstate.Enqueued:
+		return logentry.Accepted{Ticket: logentry.NewTicket(term, res.LSN)}, nil
+	default:
+		panic(fmt.Sprintf("unexpected EnqueueResult %T", res))
 	}
-	return logentry.NewTicket(term, lsn), nil
 }
 
 // WaitCommitted waits until the entry of ticket is durably committed for

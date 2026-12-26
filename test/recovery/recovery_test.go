@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -30,7 +31,9 @@ func (w *walHandle) Close() error {
 // openWAL opens the CommitLog in the directory "wal" on disk.
 func openWAL(t testing.TB, disk vfs.FS) *walHandle {
 	t.Helper()
-	cl, err := commitlog.Open(disk, "wal", walOptions)
+	opts := walOptions
+	opts.Gate = gate.New(gate.Config{})
+	cl, err := commitlog.Open(disk, "wal", opts)
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}

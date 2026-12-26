@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -25,9 +26,10 @@ type Cluster struct {
 	// order is the counter that the Logs of the Cluster share.
 	order atomic.Uint64
 
-	// Lock ordering: mu -> Log.mu.
+	// Lock ordering: mu -> Log.mu -> gate.Gate.mu.
 	mu     sync.Mutex
 	closed bool
+	gate   *gate.Gate
 	shards map[ids.ShardID]*Log
 	floors map[ids.ShardID]opt.Val[logentry.LSN]
 }
@@ -39,9 +41,13 @@ type FrameEntry struct {
 	Data    []byte
 }
 
-// NewCluster returns a Cluster with no shards.
-func NewCluster() *Cluster {
+// NewCluster returns a Cluster with no shards backed by g.
+func NewCluster(g *gate.Gate) *Cluster {
+	if g == nil {
+		panic("mem.NewCluster: gate must not be nil")
+	}
 	return &Cluster{
+		gate:   g,
 		shards: make(map[ids.ShardID]*Log),
 		floors: make(map[ids.ShardID]opt.Val[logentry.LSN]),
 	}
@@ -61,7 +67,7 @@ func (c *Cluster) Shard(id ids.ShardID) (*Log, error) {
 	if _, ok := c.shards[id]; ok {
 		return nil, fmt.Errorf("open the journal of shard %q: the cluster opened it already, and opens each shard once", id)
 	}
-	l := newLog(&c.order)
+	l := newLog(&c.order, c.gate)
 	if floor, ok := c.floors[id]; ok {
 		l.cloneFloor = floor
 	}
@@ -171,6 +177,7 @@ func (c *Cluster) Close() error {
 	for _, l := range c.shards {
 		l.end()
 	}
+	c.gate.Close()
 	return nil
 }
 

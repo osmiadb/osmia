@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -445,10 +446,7 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := sh.log.Append(t.Context(), delEntry)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), sh.log, delEntry)
 	if err := sh.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatal(err)
 	}

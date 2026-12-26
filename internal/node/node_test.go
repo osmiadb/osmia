@@ -27,6 +27,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -61,15 +63,13 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode entry %d: %v", i, err)
 		}
-		if _, err := s.global.log.Append(t.Context(), data); err != nil {
-			t.Fatalf("append entry %d: %v", i, err)
-		}
+		journaltest.MustAppend(t, t.Context(), s.global.log, data)
 	}
 	if err := s.Close(t.Context(), true); err != nil {
 		t.Fatalf("close the storage: %v", err)
 	}
 
-	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open the CommitLog after close: %v", err)
 	}
@@ -124,9 +124,7 @@ func TestTheNodeStopsTheProcessWhenTheStateMachineFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
-	if _, err := s.global.log.Append(t.Context(), []byte{0xff}); err != nil {
-		t.Fatalf("append an entry that does not decode: %v", err)
-	}
+	journaltest.MustAppend(t, t.Context(), s.global.log, []byte{0xff})
 	stopErr := <-s.Failed()
 	if _, ok := errors.AsType[*halt.Error](stopErr); !ok {
 		t.Errorf("failed received %v, want the *halt.Error of the stop", stopErr)
@@ -398,10 +396,7 @@ func sizedEntries(t *testing.T, n int) ([][]byte, int64) {
 func applyEach(t *testing.T, s *Node, entries [][]byte) {
 	t.Helper()
 	for _, data := range entries {
-		ticket, err := s.global.log.Append(t.Context(), data)
-		if err != nil {
-			t.Fatalf("append an entry: %v", err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), s.global.log, data)
 		if err := s.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatalf("wait for the commit of LSN %d: %v", ticket.LSN(), err)
 		}
@@ -572,10 +567,7 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := s.global.log.Append(t.Context(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := journaltest.MustAppend(t, t.Context(), s.global.log, data)
 	if err := s.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatal(err)
 	}
@@ -708,7 +700,7 @@ func TestOpenShardLogsCleanupNoNilWrap(t *testing.T) {
 		machines[i] = m
 	}
 
-	c := mem.NewCluster()
+	c := mem.NewCluster(gate.New(gate.Config{}))
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil {
 			t.Errorf("close cluster: %v", err)

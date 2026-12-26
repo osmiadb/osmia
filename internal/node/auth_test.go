@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -414,6 +415,7 @@ func TestStepByStepCommittedLSNReplayPreservesLastUsedAt(t *testing.T) {
 		cl, err := commitlog.Open(crashed, filepath.Join("data", WALDir), commitlog.Options{
 			Clock:    opts.Clock,
 			Executor: opts.Executor,
+			Gate:     gate.New(gate.Config{}),
 		})
 		if err != nil {
 			t.Fatalf("commitlog.Open: %v", err)

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -98,8 +99,16 @@ func (c *chain) Apply(ticket logentry.Ticket, data []byte) error {
 	}
 	c.applied = lsn
 	if lsn < c.last {
-		if _, err := c.s.Append(c.t.Context(), payload("chain", int(lsn)+1)); err != nil {
+		res, err := c.s.Append(c.t.Context(), payload("chain", int(lsn)+1))
+		if err != nil {
 			return err
+		}
+		switch res.(type) {
+		case logentry.Accepted:
+		case logentry.Full:
+			return errors.New("Append returned Full; expected Accepted")
+		default:
+			return fmt.Errorf("Append returned unexpected result %T", res)
 		}
 	}
 	return nil
@@ -160,7 +169,7 @@ func TestRunOpensEachSegmentOnceAcrossItsWakeups(t *testing.T) {
 // error of the close, and breaks the CommitLog.
 func TestAFailedCloseOfARemovedSegmentBreaksTheCommitLog(t *testing.T) {
 	fsys := newOpenCountFS()
-	c, err := Open(fsys, dir, Options{SegmentSize: 1, Executor: backgroundtest.New(t, clock.Real{})})
+	c, err := Open(fsys, dir, Options{SegmentSize: 1, Executor: backgroundtest.New(t, clock.Real{}), Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,15 +76,27 @@ func (h *holdLog) held(lsn logentry.LSN) bool {
 	}
 }
 
-func (h *holdLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
-	ticket, err := h.Log.Append(ctx, data)
+func (h *holdLog) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
+	res, err := h.Log.Append(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	var ticket logentry.Ticket
+	switch v := res.(type) {
+	case logentry.Accepted:
+		ticket = v.Ticket
+	case logentry.Full:
+		return res, nil
+	default:
+		panic(fmt.Sprintf("holdLog.Append: unexpected result %T", res))
+	}
 	h.mu.Lock()
-	first := err == nil && ticket.LSN() == h.from
+	first := ticket.LSN() == h.from
 	h.mu.Unlock()
 	if first {
 		h.appended <- ticket.LSN()
 	}
-	return ticket, err
+	return res, nil
 }
 
 func (h *holdLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {

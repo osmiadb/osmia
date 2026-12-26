@@ -16,6 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -51,7 +53,7 @@ func checkpointEntries(t *testing.T, n int) [][]byte {
 
 func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 	t.Helper()
-	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, node.WALDir), commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, node.WALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}
@@ -62,9 +64,7 @@ func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 	}
 	var last logentry.Ticket
 	for _, e := range entries {
-		if last, err = l.Append(t.Context(), e); err != nil {
-			t.Fatalf("append an entry to the WAL: %v", err)
-		}
+		last = journaltest.MustAppend(t, t.Context(), l, e)
 	}
 	if err := l.WaitCommitted(t.Context(), last); err != nil {
 		t.Fatalf("wait for the commit of LSN %d: %v", last.LSN(), err)

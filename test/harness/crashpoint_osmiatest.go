@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -78,7 +79,7 @@ type scenario struct {
 func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err error) {
 	disk := vfs.NewRecording(vfs.NewMem())
 	sc := &scenario{disk: disk, rec: &recorder{mark: func() int { return len(disk.Ops()) }}}
-	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize})
+	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		return nil, fmt.Errorf("open the CommitLog: %w", err)
 	}
@@ -323,7 +324,7 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []hist
 	stopped := func(format string, args ...any) ([]history.Violation, check.Scenes, error) {
 		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}, windows), check.Scenes{}, nil
 	}
-	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize})
+	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize, Gate: gate.New(gate.Config{})})
 	if err != nil {
 		return stopped("the CommitLog did not open after the crash: %v", err)
 	}

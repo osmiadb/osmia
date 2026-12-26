@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -223,7 +224,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		clProbe, cerr := commitlog.Open(crashedProbe, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
+		clProbe, cerr := commitlog.Open(crashedProbe, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{Gate: gate.New(gate.Config{})})
 		if cerr != nil {
 			continue
 		}

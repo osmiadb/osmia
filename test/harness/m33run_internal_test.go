@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -404,7 +405,7 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 	if err := os.MkdirAll(walDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{})
+	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,10 +428,21 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 			_ = cl.Close()
 			t.Fatal(eerr)
 		}
-		tk, aerr := sh.Append(t.Context(), data)
+		res, aerr := sh.Append(t.Context(), data)
 		if aerr != nil {
 			_ = cl.Close()
 			t.Fatal(aerr)
+		}
+		var tk logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			tk = v.Ticket
+		case logentry.Full:
+			_ = cl.Close()
+			t.Fatalf("Append returned Full; expected Accepted")
+		default:
+			_ = cl.Close()
+			t.Fatalf("Append returned unexpected result %T", res)
 		}
 		if werr := sh.WaitCommitted(t.Context(), tk); werr != nil {
 			_ = cl.Close()

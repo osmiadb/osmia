@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node"
@@ -113,7 +114,7 @@ func runLife(path string) error {
 	if spec.Load && spec.Kill != nil {
 		kill = startKill(*spec.Kill, t, rec)
 	}
-	cl, err := commitlog.Open(disk, spec.Data, commitlog.Options{})
+	cl, err := commitlog.Open(disk, spec.Data, commitlog.Options{Gate: gate.New(gate.Config{})})
 	if err != nil {
 		if halt.Fatal(err) {
 			return h.Stop(ctx, err)
@@ -386,9 +387,16 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 	out := &lifeRecord{Live: &state, Layers: &layers, Views: views}
 
 	for i, data := range spec.Foreign {
-		ticket, err := l.Append(ctx, data)
+		res, err := l.Append(ctx, data)
 		if err == nil {
-			err = l.WaitCommitted(ctx, ticket)
+			switch v := res.(type) {
+			case logentry.Accepted:
+				err = l.WaitCommitted(ctx, v.Ticket)
+			case logentry.Full:
+				err = fmt.Errorf("append foreign entry %d: journal gate is full", i)
+			default:
+				err = fmt.Errorf("append foreign entry %d: unexpected result %T", i, res)
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("append foreign entry %d: %w", i, err)

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
@@ -61,6 +62,7 @@ func TestReadAtHoldsReadLockAndSharesIt(t *testing.T) {
 		st := logstate.New(logstate.Config{
 			NextSeq:      2,
 			NextShardNum: 1,
+			Gate:         gate.New(gate.Config{}),
 			Segments: []logstate.SegmentInit{
 				{Meta: meta1, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
 			},
@@ -151,6 +153,7 @@ func TestReadAtBlocksRemovalUntilReadCompletesAndThenReportsNotExist(t *testing.
 		st := logstate.New(logstate.Config{
 			NextSeq:      3,
 			NextShardNum: 1,
+			Gate:         gate.New(gate.Config{}),
 			Segments: []logstate.SegmentInit{
 				{Meta: meta1, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
 				{Meta: meta2, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
@@ -200,13 +203,14 @@ func TestFindShardSegmentRespectsReadLockAndClose(t *testing.T) {
 	st := logstate.New(logstate.Config{
 		NextSeq:      2,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 	})
 	sh, _, _, err := st.OpenShard("s0", func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = st.InstallSegment(meta1, nil)
-	if err := st.RecordCommitted(3, []logstate.GroupEntry{{ShardNum: sh.Num(), LSN: 1}}, time.Time{}); err != nil {
+	if err := st.RecordCommitted(3, []logstate.GroupEntry{{ShardNum: sh.Num(), LSN: 1}}, 0, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	idx := New(vfs.NewMem(), st, []logstate.SegmentMeta{meta1})
@@ -265,6 +269,7 @@ func TestReadAtAndTakeReclaimableConcurrentRace(t *testing.T) {
 	st := logstate.New(logstate.Config{
 		NextSeq:      3,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 		Segments: []logstate.SegmentInit{
 			{Meta: meta1, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
 			{Meta: meta2, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
@@ -324,6 +329,7 @@ func TestCloseAllJoinsErrorsAndRejectsSubsequentReads(t *testing.T) {
 	st := logstate.New(logstate.Config{
 		NextSeq:      3,
 		NextShardNum: 1,
+		Gate:         gate.New(gate.Config{}),
 		Segments: []logstate.SegmentInit{
 			{Meta: meta1, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},
 			{Meta: meta2, Shards: map[logstate.ShardNum]logstate.ShardSpan{}},

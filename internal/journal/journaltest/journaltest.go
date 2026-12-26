@@ -62,6 +62,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -373,4 +374,24 @@ type withoutSnapshots struct {
 
 func (w withoutSnapshots) Apply(ticket logentry.Ticket, data []byte) error {
 	return w.Applier.Apply(ticket.LSN(), data)
+}
+
+// MustAppend calls l.Append(ctx, data) and returns the assigned Ticket when l
+// accepts the entry. It fails tb on an error or on any logentry.Appended value
+// other than logentry.Accepted.
+func MustAppend(tb testing.TB, ctx context.Context, l journal.Log, data []byte) logentry.Ticket {
+	tb.Helper()
+	res, err := l.Append(ctx, data)
+	if err != nil {
+		tb.Fatalf("Append: %v", err)
+	}
+	switch v := res.(type) {
+	case logentry.Accepted:
+		return v.Ticket
+	case logentry.Full:
+		tb.Fatalf("Append returned Full; expected Accepted")
+	default:
+		tb.Fatalf("Append returned unexpected result %T", res)
+	}
+	return logentry.Ticket{}
 }

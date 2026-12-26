@@ -5,9 +5,13 @@ var journalComponents = map[string]Component{
 		MayUse:     []string{"format/logentry"},
 		MayTestUse: []string{"journal/mem"},
 	},
+	"journal/gate": {
+		MayUse: []string{"format/logentry"},
+	},
 	"journal/commitlog": {
 		MayUse: []string{
 			"journal",
+			"journal/gate",
 			"format/logentry",
 			"journal/commitlog/internal/logstate",
 			"journal/commitlog/internal/reclaim",
@@ -18,6 +22,7 @@ var journalComponents = map[string]Component{
 	"journal/commitlog/internal/logstate": {
 		MayUse: []string{
 			"journal",
+			"journal/gate",
 			"format/logentry",
 			"journal/commitlog/internal/walformat",
 		},
@@ -33,6 +38,9 @@ var journalComponents = map[string]Component{
 			"journal/commitlog/internal/logstate",
 			"journal/commitlog/internal/segindex",
 		},
+		MayTestUse: []string{
+			"journal/gate",
+		},
 	},
 	"journal/commitlog/internal/segindex": {
 		MayUse: []string{
@@ -40,10 +48,14 @@ var journalComponents = map[string]Component{
 			"format/logentry",
 			"journal/commitlog/internal/logstate",
 		},
+		MayTestUse: []string{
+			"journal/gate",
+		},
 	},
 	"journal/mem": {
 		MayUse: []string{
 			"journal",
+			"journal/gate",
 			"format/logentry",
 		},
 	},

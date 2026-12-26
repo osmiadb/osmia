@@ -87,7 +87,7 @@ func (w *segmentWriter) commitGroup(seg logstate.SegmentMeta, g *logstate.Group)
 		w.state.Fail(err)
 		return false
 	}
-	if err := w.state.RecordCommitted(int64(len(frame)), g.Entries, clock.Monotonic()); err != nil {
+	if err := w.state.RecordCommitted(int64(len(frame)), g.Entries, g.EntryBytes, clock.Monotonic()); err != nil {
 		w.state.Fail(err)
 		return false
 	}

@@ -28,6 +28,7 @@ var nodeExternalEnvelope = []string{
 	"format/shardmap",
 	"journal",
 	"journal/commitlog",
+	"journal/gate",
 	"journal/mem",
 	"outbox",
 	"process/halt",

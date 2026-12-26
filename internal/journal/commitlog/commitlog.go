@@ -36,8 +36,8 @@
 // writes. A directory sync that failed in one start and succeeds in the next
 // counts as durable.
 //
-// Synchronization is partitioned into four single-lock owners ordered strictly
-// from outer to inner by package boundaries:
+// Synchronization is partitioned into single-lock owners ordered strictly from
+// outer to inner by package boundaries:
 //
 //   - checkpointer (checkpoint.go) owns checkpointer.mu.
 //   - internal/reclaim.Remover owns Remover.sem and accepts no rotation channel,
@@ -45,8 +45,11 @@
 //   - internal/segindex.Index owns Index.readMu and per-segment open read files.
 //   - internal/logstate.State owns State.mu and all shard, batch, segment
 //     metadata, and rotation-signaling state.
+//   - internal/journal/gate.Gate owns Gate.mu, a leaf lock acquired under
+//     State.mu; Gate.Press runs outside State.mu so OnPress never runs under
+//     State.mu or Gate.mu.
 //
-// ShardLog.mu is a leaf lock guarding only handle closure.
+// ShardLog.mu is a separate leaf lock guarding only handle closure.
 package commitlog
 
 import (
@@ -70,6 +73,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -114,6 +118,10 @@ type Options struct {
 	// MarkShipped.
 	RetainUntilShipped bool
 
+	// Gate tracks node-wide pending WAL and unapplied entry bytes. It must not
+	// be nil.
+	Gate *gate.Gate
+
 	maxEntry int
 	maxGroup int
 }
@@ -123,6 +131,7 @@ type Options struct {
 type CommitLog struct {
 	maxEntry int
 	maxGroup int
+	gate     *gate.Gate
 	state    *logstate.State
 	index    *segindex.Index
 	writer   *segmentWriter
@@ -136,6 +145,9 @@ func corrupted(err error) error   { return diskerr.Corrupted(err) }
 // (its parent must exist), acquiring LOCK, recovering segments, and starting
 // the group-commit writer as a stage of the executor of opts.
 func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
+	if opts.Gate == nil {
+		return nil, errors.New("open CommitLog: gate must not be nil")
+	}
 	segmentSize := opts.SegmentSize
 	if segmentSize <= 0 {
 		segmentSize = testport.Threshold(defaultSegmentSize, smallSegmentSize)
@@ -177,6 +189,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		executor, ownsExecutor = background.New(background.Options{Clock: clk}), true
 	}
 
+	g := opts.Gate
 	initialMetas := make([]logstate.SegmentMeta, len(rec.segments))
 	for i, seg := range rec.segments {
 		initialMetas[i] = seg.Meta
@@ -186,6 +199,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		NextShardNum:       rec.nextShardNum,
 		RetainUntilShipped: opts.RetainUntilShipped,
 		Now:                clock.Monotonic(),
+		Gate:               g,
 		Shards:             rec.shards,
 		Segments:           rec.segments,
 	})
@@ -222,6 +236,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 	return &CommitLog{
 		maxEntry: maxEntry,
 		maxGroup: maxGroup,
+		gate:     g,
 		state:    state,
 		index:    index,
 		writer:   writer,

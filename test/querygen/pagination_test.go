@@ -973,8 +973,16 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := n.Journal().Append(t.Context(), entry); err != nil {
+		res, err := n.Journal().Append(t.Context(), entry)
+		if err != nil {
 			t.Fatal(err)
+		}
+		switch res.(type) {
+		case logentry.Accepted:
+		case logentry.Full:
+			t.Fatal("Append returned Full; expected Accepted")
+		default:
+			t.Fatalf("Append returned unexpected result %T", res)
 		}
 		if err := n.Close(t.Context(), false); err != nil {
 			t.Fatal(err)

@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -120,6 +121,7 @@ func (sc *clScenario) checkpointAt(b int) (completed, started map[string]logentr
 // what it recovers, appends an entry to each shard, and checks both again
 // after a loss of power.
 func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commitlog.Options, shards []string, appended, mustHave, cpCompleted, cpStarted map[string]logentry.LSN) (err error) {
+	opts.Gate = gate.New(gate.Config{})
 	cl, err := commitlog.Open(rec, commitLogDir, opts)
 	if err != nil {
 		return fmt.Errorf("commitlog.Open: %w", err)
@@ -178,9 +180,18 @@ func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commit
 		}
 
 		// Verify next = committed + 1 and durability across a second crash.
-		next, err := s.Append(ctx, []byte("after"))
+		res, err := s.Append(ctx, []byte("after"))
 		if err != nil {
 			return fmt.Errorf("shard %q Append after crash: %w", id, err)
+		}
+		var next logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			next = v.Ticket
+		case logentry.Full:
+			return fmt.Errorf("shard %q Append after crash returned Full; expected Accepted", id)
+		default:
+			return fmt.Errorf("shard %q Append after crash returned unexpected result %T", id, res)
 		}
 		if next.LSN() != committed+1 {
 			return fmt.Errorf("shard %q Append after crash returned LSN %d, want %d", id, next.LSN(), committed+1)
@@ -200,6 +211,7 @@ func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commit
 	if err != nil {
 		return fmt.Errorf("second Crash: %w", err)
 	}
+	opts.Gate = gate.New(gate.Config{})
 	cl2, err := commitlog.Open(again, commitLogDir, opts)
 	if err != nil {
 		return fmt.Errorf("Open after second crash: %w", err)
@@ -233,7 +245,9 @@ func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commit
 func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 	opts := commitlog.Options{SegmentSize: 180}
 	rec := vfs.NewRecording(vfs.NewMem())
-	cl, err := commitlog.Open(rec, commitLogDir, opts)
+	openOpts := opts
+	openOpts.Gate = gate.New(gate.Config{})
+	cl, err := commitlog.Open(rec, commitLogDir, openOpts)
 	if err != nil {
 		t.Fatalf("commitlog.Open: %v", err)
 	}
@@ -260,9 +274,18 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 		next := sc.appended[id] + 1
 		sc.appended[id] = next
 		ackMu.Unlock()
-		ticket, err := handles[id].Append(t.Context(), clPayload(id, next))
+		res, err := handles[id].Append(t.Context(), clPayload(id, next))
 		if err != nil {
 			return logentry.Ticket{}, err
+		}
+		var ticket logentry.Ticket
+		switch v := res.(type) {
+		case logentry.Accepted:
+			ticket = v.Ticket
+		case logentry.Full:
+			return logentry.Ticket{}, fmt.Errorf("shard %q Append returned Full; expected Accepted", id)
+		default:
+			return logentry.Ticket{}, fmt.Errorf("shard %q Append returned unexpected result %T", id, res)
 		}
 		if ticket.LSN() != next {
 			return logentry.Ticket{}, fmt.Errorf("shard %q got LSN %d, want %d", id, ticket.LSN(), next)
@@ -309,7 +332,18 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 				next := sc.appended[id] + 1
 				sc.appended[id] = next
 				ackMu.Unlock()
-				return handles[id].Append(t.Context(), clPayload(id, next))
+				res, err := handles[id].Append(t.Context(), clPayload(id, next))
+				if err != nil {
+					return logentry.Ticket{}, err
+				}
+				switch v := res.(type) {
+				case logentry.Accepted:
+					return v.Ticket, nil
+				case logentry.Full:
+					return logentry.Ticket{}, fmt.Errorf("shard %q Append returned Full; expected Accepted", id)
+				default:
+					return logentry.Ticket{}, fmt.Errorf("shard %q Append returned unexpected result %T", id, res)
+				}
 			}()
 			if err != nil {
 				return err
@@ -372,7 +406,9 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 
 	// Verify the idle shard's original entries no longer exist on disk, yet
 	// reopening recovers committed=2, checkpointed=2, and rejects < 2.
-	clRe, err := commitlog.Open(rec, commitLogDir, opts)
+	reopenOpts := opts
+	reopenOpts.Gate = gate.New(gate.Config{})
+	clRe, err := commitlog.Open(rec, commitLogDir, reopenOpts)
 	if err != nil {
 		t.Fatalf("reopen after workload: %v", err)
 	}
@@ -502,7 +538,7 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 
 		rec := vfs.NewRecording(vfs.NewMem())
 		hfs := newHookSyncFS(rec, release)
-		cl, err := commitlog.Open(hfs, commitLogDir, commitlog.Options{})
+		cl, err := commitlog.Open(hfs, commitLogDir, commitlog.Options{Gate: gate.New(gate.Config{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -522,9 +558,7 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		hfs.armed = true
 		hfs.mu.Unlock()
 
-		if _, err := s0.Append(t.Context(), clPayload("meta", 2)); err != nil {
-			t.Fatal(err)
-		}
+		journaltest.MustAppend(t, t.Context(), s0, clPayload("meta", 2))
 		synctest.Wait()
 
 		hfs.mu.Lock()
@@ -535,14 +569,8 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		}
 
 		// Both entries enter the same group frame while the prior sync is blocked.
-		meta3, err := s0.Append(t.Context(), clPayload("meta", 3))
-		if err != nil {
-			t.Fatal(err)
-		}
-		shard2, err := s1.Append(t.Context(), clPayload("shard_0", 2))
-		if err != nil {
-			t.Fatal(err)
-		}
+		meta3 := journaltest.MustAppend(t, t.Context(), s0, clPayload("meta", 3))
+		shard2 := journaltest.MustAppend(t, t.Context(), s1, clPayload("shard_0", 2))
 		endSync()
 
 		if err := s0.WaitCommitted(t.Context(), meta3); err != nil {
@@ -585,7 +613,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	// multi-shard group-commit writes and checkpoints.
 	const warm = 2
 	startDisk := vfs.NewMem()
-	clWarm, err := commitlog.Open(startDisk, commitLogDir, opts)
+	warmOpts := opts
+	warmOpts.Gate = gate.New(gate.Config{})
+	clWarm, err := commitlog.Open(startDisk, commitLogDir, warmOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +634,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	}
 
 	rec := vfs.NewRecording(startDisk)
-	cl, err := commitlog.Open(rec, commitLogDir, opts)
+	liveOpts := opts
+	liveOpts.Gate = gate.New(gate.Config{})
+	cl, err := commitlog.Open(rec, commitLogDir, liveOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,10 +681,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 				if idx >= targets[id] {
 					continue
 				}
-				ticket, err := handles[id].Append(t.Context(), allEntries[id][idx])
-				if err != nil {
-					t.Fatal(err)
-				}
+				ticket := journaltest.MustAppend(t, t.Context(), handles[id], allEntries[id][idx])
 				nextIdx[id] = idx + 1
 				batch = append(batch, pending{id: id, ticket: ticket})
 			}
@@ -760,7 +789,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 			checked[key] = true
 			disks.Add(1)
 
-			clRe, err := commitlog.Open(disk, commitLogDir, opts)
+			reOpts := opts
+			reOpts.Gate = gate.New(gate.Config{})
+			clRe, err := commitlog.Open(disk, commitLogDir, reOpts)
 			if err != nil {
 				return fmt.Errorf("boundary %d (%v) with %q: commitlog.Open: %w", b, opBefore(ops, b), c.name, err)
 			}

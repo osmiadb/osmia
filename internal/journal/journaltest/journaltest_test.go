@@ -144,10 +144,7 @@ func stop(t *testing.T, r *journaltest.Run) {
 func appendCommitted(t *testing.T, l journal.Log, n int) {
 	t.Helper()
 	for range n {
-		ticket, err := l.Append(t.Context(), []byte("entry"))
-		if err != nil {
-			t.Fatalf("Append: %v", err)
-		}
+		ticket := journaltest.MustAppend(t, t.Context(), l, []byte("entry"))
 		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatalf("WaitCommitted(%d): %v", ticket.LSN(), err)
 		}

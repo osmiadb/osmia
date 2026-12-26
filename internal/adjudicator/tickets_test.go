@@ -43,16 +43,16 @@ func newTermJournal(term logentry.Term, last logentry.LSN) *termJournal {
 	return &termJournal{term: term, last: last, took: map[logentry.Ticket]bool{}, fate: map[logentry.Ticket]error{}, changed: make(chan struct{})}
 }
 
-func (j *termJournal) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+func (j *termJournal) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.appendErr != nil {
-		return logentry.Ticket{}, j.appendErr
+		return nil, j.appendErr
 	}
 	j.last++
 	t := logentry.NewTicket(j.term, j.last)
 	j.took[t] = true
-	return t, nil
+	return logentry.Accepted{Ticket: t}, nil
 }
 
 // WaitCommitted waits until the test decides the fate of the entry of

@@ -185,9 +185,17 @@ func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logen
 	if err != nil {
 		return 0, logentry.Ticket{}, nil, fmt.Errorf("worker %d: record the start of an operation: %w", worker, err)
 	}
-	ticket, appendErr = ld.log.Append(ctx, data)
+	res, appendErr := ld.log.Append(ctx, data)
 	if appendErr != nil {
 		return op, logentry.Ticket{}, appendErr, nil
+	}
+	switch v := res.(type) {
+	case logentry.Accepted:
+		ticket = v.Ticket
+	case logentry.Full:
+		return op, logentry.Ticket{}, fmt.Errorf("worker %d: journal gate is full", worker), nil
+	default:
+		return op, logentry.Ticket{}, fmt.Errorf("worker %d: unexpected journal append result %T", worker, res), nil
 	}
 	for s, n := range lengths {
 		ld.lengths[s] = n

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -13,12 +14,16 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
@@ -221,5 +226,91 @@ func TestTestServiceBoundaryValidation(t *testing.T) {
 	gotSpec := listRes.GetRules()[0].GetSpec()
 	if gotSpec.GetTenant().GetType() != "" || gotSpec.GetTenant().GetId() != "acme" || gotSpec.GetCommitUnknown().GetTag() != "checkout.pay" {
 		t.Fatalf("round-trip spec = %+v, want shorthand acme and checkout.pay", gotSpec)
+	}
+}
+
+type stubTenantResolver func(ctx context.Context, typ, id string, of dberr.Msg) (tenant.Key, error)
+
+func (fn stubTenantResolver) ResolveTenant(ctx context.Context, typ, id string, of dberr.Msg) (tenant.Key, error) {
+	return fn(ctx, typ, id, of)
+}
+
+func TestResolveMatchedRuleTenants(t *testing.T) {
+	wantKey, err := tenant.Parse(ids.TenantTypeID(1), "acme", dberr.ConstMsg("test tenant"))
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+	missingFilter, err := boundary.ParseTenantFilter("missing", "acme")
+	if err != nil {
+		t.Fatalf("ParseTenantFilter(missing): %v", err)
+	}
+	matchFilter, err := boundary.ParseTenantFilter("ws", "acme")
+	if err != nil {
+		t.Fatalf("ParseTenantFilter(ws): %v", err)
+	}
+
+	t.Run("no active filters skips resolver", func(t *testing.T) {
+		svc := &databaseService{boundary: boundary.New()}
+		called := false
+		got, err := svc.resolveMatchedRuleTenants(t.Context(), stubTenantResolver(func(context.Context, string, string, dberr.Msg) (tenant.Key, error) {
+			called = true
+			return tenant.Key{}, nil
+		}), wantKey)
+		if err != nil || len(got) != 0 || called {
+			t.Fatalf("resolveMatchedRuleTenants = (%v, %v, called=%t), want (nil, nil, called=false)", got, err, called)
+		}
+	})
+
+	t.Run("dberr lookup error counts as non-matching", func(t *testing.T) {
+		tbl := boundary.New()
+		for _, f := range []boundary.TenantFilter{missingFilter, matchFilter} {
+			if _, err := tbl.Add(boundary.RuleSpec{
+				Tenant: opt.Some(f),
+				Count:  boundary.UnlimitedCount{},
+				Effect: boundary.TxConflictEffect{Target: boundary.TxAny},
+			}); err != nil {
+				t.Fatalf("tbl.Add: %v", err)
+			}
+		}
+		svc := &databaseService{boundary: tbl}
+		got, err := svc.resolveMatchedRuleTenants(t.Context(), stubTenantResolver(func(_ context.Context, typ, _ string, _ dberr.Msg) (tenant.Key, error) {
+			if typ == "public.missing" {
+				return tenant.Key{}, dberr.New(reasons.ObjectNotFound, "tenant type does not exist")
+			}
+			return wantKey, nil
+		}), wantKey)
+		if err != nil {
+			t.Fatalf("resolveMatchedRuleTenants error = %v, want nil", err)
+		}
+		if len(got) != 1 || got[0] != matchFilter {
+			t.Fatalf("resolveMatchedRuleTenants = %+v, want [%+v]", got, matchFilter)
+		}
+	})
+
+	errIO := errors.New("synthetic catalog read failure")
+	for _, tc := range []struct {
+		name string
+		ret  error
+	}{
+		{name: "context canceled", ret: context.Canceled},
+		{name: "synthetic io error", ret: errIO},
+	} {
+		t.Run(tc.name+" is returned", func(t *testing.T) {
+			tbl := boundary.New()
+			if _, err := tbl.Add(boundary.RuleSpec{
+				Tenant: opt.Some(matchFilter),
+				Count:  boundary.UnlimitedCount{},
+				Effect: boundary.TxConflictEffect{Target: boundary.TxAny},
+			}); err != nil {
+				t.Fatalf("tbl.Add: %v", err)
+			}
+			svc := &databaseService{boundary: tbl}
+			got, err := svc.resolveMatchedRuleTenants(t.Context(), stubTenantResolver(func(context.Context, string, string, dberr.Msg) (tenant.Key, error) {
+				return tenant.Key{}, tc.ret
+			}), wantKey)
+			if !errors.Is(err, tc.ret) || got != nil {
+				t.Fatalf("resolveMatchedRuleTenants = (%+v, %v), want (nil, %v)", got, err, tc.ret)
+			}
+		})
 	}
 }

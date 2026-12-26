@@ -93,9 +93,6 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return cause
 	}
 	var matchedTenants []boundary.TenantFilter
-	if !b.ReadOnly && replayed == nil && s.boundary != nil && s.boundary.HasActive() {
-		matchedTenants = s.resolveMatchedRuleTenants(ctx, l, b.Tenant)
-	}
 	var end queryprocessor.End
 	var wm string
 	b.SetWatermark = func(w string) { wm = w }
@@ -106,7 +103,11 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 			return queryprocessor.Rollback, err
 		}
 		end, err = s.runSteps(ctx, ts, stream, tx)
-		if err == nil && end == queryprocessor.Commit && !b.ReadOnly && s.boundary != nil {
+		if err == nil && end == queryprocessor.Commit && !b.ReadOnly && s.boundary != nil && s.boundary.HasActive() {
+			matchedTenants, err = s.resolveMatchedRuleTenants(ctx, l, b.Tenant)
+			if err != nil {
+				return queryprocessor.Rollback, err
+			}
 			if ierr := s.boundary.MatchPreCommit(boundary.TxInteractive, matchedTenants, b.Tag); ierr != nil {
 				return queryprocessor.Rollback, ierr
 			}

@@ -159,7 +159,10 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	var matchedTenants []boundary.TenantFilter
 	skipBoundary := req.GetReadOnly() || req.GetDryRun()
 	if !skipBoundary && s.boundary != nil && s.boundary.HasActive() {
-		matchedTenants = s.resolveMatchedRuleTenants(ctx, l, tn)
+		matchedTenants, err = s.resolveMatchedRuleTenants(ctx, l, tn)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var preCommitEvaluated bool
 	var wm string
@@ -203,14 +206,18 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	return res, nil
 }
 
+type tenantResolver interface {
+	ResolveTenant(ctx context.Context, typ, id string, of dberr.Msg) (tenant.Key, error)
+}
+
 // resolveMatchedRuleTenants resolves active boundary rule tenant filters once
 // before commit so AFTER_COMMIT evaluation performs zero catalog lookups.
-// Lookup errors (such as a rule registered before CREATE TENANT TYPE) count as
-// non-matching.
-func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l *queryprocessor.Processor, tn tenant.Key) []boundary.TenantFilter {
+// Domain lookup errors (*dberr.Error, such as a rule registered before CREATE
+// TENANT TYPE) count as non-matching; all other errors are returned.
+func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l tenantResolver, tn tenant.Key) ([]boundary.TenantFilter, error) {
 	filters := s.boundary.ActiveTenantFilters()
 	if len(filters) == 0 {
-		return nil
+		return nil, nil
 	}
 	var matched []boundary.TenantFilter
 	for _, f := range filters {
@@ -220,13 +227,16 @@ func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l *quer
 		}
 		wantKey, err := l.ResolveTenant(ctx, rawType, f.ID, dberr.Sprintf("the tenant filter of a boundary rule"))
 		if err != nil {
-			continue
+			if _, ok := errors.AsType[*dberr.Error](err); ok {
+				continue
+			}
+			return nil, err
 		}
 		if wantKey == tn {
 			matched = append(matched, f)
 		}
 	}
-	return matched
+	return matched, nil
 }
 
 // txCommitMode identifies the execution and commit mode of a batch or catalog

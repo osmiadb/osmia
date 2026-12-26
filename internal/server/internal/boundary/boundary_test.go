@@ -276,4 +276,27 @@ func TestTableCapTenantFiltersAndExtend(t *testing.T) {
 	if tbl.Count() != 1 {
 		t.Fatalf("Count with exhausted rule = %d, want 1", tbl.Count())
 	}
+
+	// Removing an exhausted rule leaves remaining active rules enabled.
+	ex, err := tbl.Add(RuleSpec{
+		Count:  TimesCount{N: 1},
+		Effect: TxConflictEffect{Target: TxAny},
+	})
+	if err != nil {
+		t.Fatalf("Add exhausted candidate: %v", err)
+	}
+	if _, err := tbl.Add(RuleSpec{
+		Count:  UnlimitedCount{},
+		Effect: TxConflictEffect{Target: TxAny},
+	}); err != nil {
+		t.Fatalf("Add active keeper: %v", err)
+	}
+	wantDBErr(t, tbl.MatchPreCommit(TxBatch, nil, opt.None[ids.Tag]()), reasons.TxConflict, "")
+	if err := tbl.Remove(ex.ID); err != nil {
+		t.Fatalf("Remove exhausted rule: %v", err)
+	}
+	if !tbl.HasActive() {
+		t.Fatal("HasActive after removing exhausted rule = false, want true")
+	}
+	wantDBErr(t, tbl.MatchPreCommit(TxBatch, nil, opt.None[ids.Tag]()), reasons.TxConflict, "")
 }

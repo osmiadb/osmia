@@ -62,7 +62,10 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 			objKind = dberr.ConstMsg("scheduled target")
 		}
 		if normTarget, err := boundary.NormalizeObjectName(objKind, lease.Target); err == nil {
-			matchedTenants := s.resolveMatchedRuleTenants(ctx, l, lease.Tenant)
+			matchedTenants, err := s.resolveMatchedRuleTenants(ctx, l, lease.Tenant)
+			if err != nil {
+				return nil, err
+			}
 			if err := s.boundary.MatchExtend(kind, normTarget, matchedTenants); err != nil {
 				return nil, err
 			}

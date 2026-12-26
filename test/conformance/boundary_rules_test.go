@@ -351,13 +351,20 @@ func TestBoundaryRulesTxConflictAndCommitUnknown(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"))
 			// Register a tenant rule BEFORE CREATE TENANT TYPE to confirm
 			// unresolved tenant filters are non-matching until created.
 			preRule := addBoundaryRule(t, cl, txConflictSpec(osmiav1.TxTarget_TX_TARGET_ANY, "", unlimitedCount(), &osmiav1.TenantKey{Type: "tk_uuid", Id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"}, 0))
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps("INSERT INTO items (id, v) VALUES (0, 'pre')")}); got.code != 0 {
+				t.Fatalf("write before CREATE TENANT TYPE matched unresolved tenant rule: %+v", got)
+			}
+			if getBoundaryRule(t, cl, preRule.GetRuleId()).GetMatchedCount() != 0 {
+				t.Fatalf("unresolved tenant rule matched before CREATE TENANT TYPE")
+			}
 			cl.execDDL(t,
 				sqlStep("CREATE TENANT TYPE tk_uuid AS UUID"),
-				sqlStep("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE titems (tn tk_uuid, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"),
+				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (ack_wait = '10 seconds')"),
 			)
 			// Single-tenant-type shorthand + uppercase UUID match lowercase UUID tenant.
 			const lowerUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -382,16 +389,24 @@ func TestBoundaryRulesTxConflictAndCommitUnknown(t *testing.T) {
 				t.Fatalf("shorthand rule was not exhausted")
 			}
 
-			// Read-only and dry_run transactions never match TX_TARGET_ANY rules.
+			// Read-only and dry_run transactions never match TX_TARGET_ANY rules
+			// (neither pre-commit nor AFTER_COMMIT).
 			anyConflict := addBoundaryRule(t, cl, txConflictSpec(osmiav1.TxTarget_TX_TARGET_ANY, "", onceCount(), nil, 0))
+			anyAfter := addBoundaryRule(t, cl, commitUnknownSpec(osmiav1.TxTarget_TX_TARGET_ANY, osmiav1.CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_AFTER_COMMIT, "", unlimitedCount(), nil, 0))
 			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{ReadOnly: true, Steps: sqlSteps("SELECT id FROM items")}); got.code != 0 {
-				t.Fatalf("read_only ExecuteTx matched TX_CONFLICT: %+v", got)
+				t.Fatalf("read_only ExecuteTx matched boundary rule: %+v", got)
 			}
 			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{DryRun: true, Steps: sqlSteps("INSERT INTO items (id, v) VALUES (99, 'dry')")}); got.code != 0 {
-				t.Fatalf("dry_run ExecuteTx matched TX_CONFLICT: %+v", got)
+				t.Fatalf("dry_run ExecuteTx matched boundary rule: %+v", got)
 			}
 			if got := getBoundaryRule(t, cl, anyConflict.GetRuleId()); got.GetMatchedCount() != 0 || got.GetSkippedCount() != 0 {
-				t.Fatalf("TX_TARGET_ANY matched read_only/dry_run: %+v", got)
+				t.Fatalf("TX_TARGET_ANY pre-commit rule matched read_only/dry_run: %+v", got)
+			}
+			if got := getBoundaryRule(t, cl, anyAfter.GetRuleId()); got.GetMatchedCount() != 0 || got.GetSkippedCount() != 0 {
+				t.Fatalf("TX_TARGET_ANY AFTER_COMMIT rule matched read_only/dry_run: %+v", got)
+			}
+			if _, err := cl.test.RemoveBoundaryRule(t.Context(), &osmiav1.RemoveBoundaryRuleRequest{RuleId: anyAfter.GetRuleId()}); err != nil {
+				t.Fatalf("RemoveBoundaryRule anyAfter: %v", err)
 			}
 			// Real write matches TX_CONFLICT and does not commit.
 			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{IdempotencyKey: "k-conflict", Steps: sqlSteps("INSERT INTO items (id, v) VALUES (1, 'c')")}); got.reason != "TX_CONFLICT" {
@@ -437,8 +452,58 @@ func TestBoundaryRulesTxConflictAndCommitUnknown(t *testing.T) {
 				t.Fatalf("AFTER_COMMIT fired on batch idempotency replay")
 			}
 			cl.checkQueryIn(t, "", "SELECT id, v FROM items WHERE id = 2", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}}, []*osmiav1.Row{values(int64Value(2), stringValue("after"))}, true)
+
+			// A batch with EMIT calls fit more than once; preCommitEvaluated
+			// ensures a skip=1 rule consumes only one match for the RPC.
+			if _, err := cl.test.ClearBoundaryRules(t.Context(), &osmiav1.ClearBoundaryRulesRequest{}); err != nil {
+				t.Fatalf("ClearBoundaryRules: %v", err)
+			}
+			emitRule := addBoundaryRule(t, cl, txConflictSpec(osmiav1.TxTarget_TX_TARGET_BATCH, "", onceCount(), nil, 1))
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps("EMIT INTO q (type, payload) VALUES ('x', X'01')")}); got.code != 0 {
+				t.Fatalf("EMIT batch under skip=1 = %+v, want OK", got)
+			}
+			if g := getBoundaryRule(t, cl, emitRule.GetRuleId()); g.GetSkippedCount() != 1 || g.GetMatchedCount() != 0 {
+				t.Fatalf("EMIT batch evaluated pre-commit rule more than once: %+v", g)
+			}
 		},
 	})
+}
+
+func runInteractiveCommitUnknown(t *testing.T, cl *client, name string, begin *osmiav1.BeginTx, step *osmiav1.SqlStep, beforeCommit func()) {
+	t.Helper()
+	txCtx, txInfo := connect.NewClientContext(t.Context())
+	stream, err := cl.db.Transaction(txCtx)
+	if err != nil {
+		t.Fatalf("open Transaction (%s): %v", name, err)
+	}
+	if err := stream.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}}); err != nil {
+		t.Fatalf("send BeginTx (%s): %v", name, err)
+	}
+	begun, err := stream.Receive()
+	if err != nil || begun.GetBegun() == nil {
+		t.Fatalf("receive BeginTxResult (%s) = (%v, %v)", name, begun, err)
+	}
+	if err := stream.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: step}}); err != nil {
+		t.Fatalf("send SqlStep (%s): %v", name, err)
+	}
+	if stepRes, err := stream.Receive(); err != nil || stepRes.GetStep() == nil {
+		t.Fatalf("receive StepResult (%s) = (%v, %v)", name, stepRes, err)
+	}
+	if beforeCommit != nil {
+		beforeCommit()
+	}
+	if err := stream.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
+		t.Fatalf("send CommitTx (%s): %v", name, err)
+	}
+	respAfter, err := stream.Receive()
+	if respAfter != nil && respAfter.GetCommitted() != nil {
+		t.Fatalf("%s unexpectedly sent CommitTxResult: %v", name, respAfter)
+	}
+	if got := outcomeOf(t, name, nil, err); got.reason != "COMMIT_RESULT_UNKNOWN" {
+		t.Fatalf("%s = %+v, want COMMIT_RESULT_UNKNOWN", name, got)
+	}
+	parseCatalogVersionHeader(t, name, txInfo.ResponseHeader().Values(catalogVersionHeader))
+	_ = stream.Close()
 }
 
 // Interactive Transaction boundary rules skip BeginTx.read_only = true and
@@ -454,17 +519,29 @@ func TestBoundaryRulesInteractiveTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"))
+			cl.execDDL(t,
+				sqlStep(createTKString),
+				sqlStep("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE titems (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"),
+			)
 
-			// Read-only interactive transaction never matches TX_TARGET_ANY.
+			// Read-only interactive transaction never matches TX_TARGET_ANY
+			// (neither pre-commit nor AFTER_COMMIT).
 			anyConflict := addBoundaryRule(t, cl, txConflictSpec(osmiav1.TxTarget_TX_TARGET_ANY, "", onceCount(), nil, 0))
+			anyAfter := addBoundaryRule(t, cl, commitUnknownSpec(osmiav1.TxTarget_TX_TARGET_ANY, osmiav1.CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_AFTER_COMMIT, "", unlimitedCount(), nil, 0))
 			roTx := cl.begin(t, &osmiav1.BeginTx{ReadOnly: true})
 			roTx.run(t, sqlStep("SELECT id FROM items"))
 			if got := roTx.commit(t); got.code != 0 {
-				t.Fatalf("read_only interactive Transaction matched TX_CONFLICT: %+v", got)
+				t.Fatalf("read_only interactive Transaction matched boundary rule: %+v", got)
 			}
 			if got := getBoundaryRule(t, cl, anyConflict.GetRuleId()); got.GetMatchedCount() != 0 || got.GetSkippedCount() != 0 {
-				t.Fatalf("TX_TARGET_ANY matched BeginTx.read_only=true: %+v", got)
+				t.Fatalf("TX_TARGET_ANY pre-commit rule matched BeginTx.read_only=true: %+v", got)
+			}
+			if got := getBoundaryRule(t, cl, anyAfter.GetRuleId()); got.GetMatchedCount() != 0 || got.GetSkippedCount() != 0 {
+				t.Fatalf("TX_TARGET_ANY AFTER_COMMIT rule matched BeginTx.read_only=true: %+v", got)
+			}
+			if _, err := cl.test.RemoveBoundaryRule(t.Context(), &osmiav1.RemoveBoundaryRuleRequest{RuleId: anyAfter.GetRuleId()}); err != nil {
+				t.Fatalf("RemoveBoundaryRule anyAfter: %v", err)
 			}
 			// Real interactive write matches TX_CONFLICT and rolls back without recording key.
 			txConflict := cl.begin(t, &osmiav1.BeginTx{IdempotencyKey: "it-conflict"})
@@ -485,36 +562,7 @@ func TestBoundaryRulesInteractiveTransaction(t *testing.T) {
 
 			// Interactive AFTER_COMMIT preserves begin-snapshot catalog version header and replays durably.
 			addBoundaryRule(t, cl, commitUnknownSpec(osmiav1.TxTarget_TX_TARGET_INTERACTIVE, osmiav1.CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_AFTER_COMMIT, "", onceCount(), nil, 0))
-			txCtx, txInfo := connect.NewClientContext(t.Context())
-			stream, err := cl.db.Transaction(txCtx)
-			if err != nil {
-				t.Fatalf("open Transaction: %v", err)
-			}
-			if err := stream.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "it-after"}}}); err != nil {
-				t.Fatalf("send BeginTx: %v", err)
-			}
-			begun, err := stream.Receive()
-			if err != nil || begun.GetBegun() == nil {
-				t.Fatalf("receive BeginTxResult = (%v, %v)", begun, err)
-			}
-			if err := stream.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: sqlStep("INSERT INTO items (id, v) VALUES (4, 'it-after')")}}); err != nil {
-				t.Fatalf("send SqlStep: %v", err)
-			}
-			if stepRes, err := stream.Receive(); err != nil || stepRes.GetStep() == nil {
-				t.Fatalf("receive StepResult = (%v, %v)", stepRes, err)
-			}
-			if err := stream.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
-				t.Fatalf("send CommitTx: %v", err)
-			}
-			respAfter, err := stream.Receive()
-			if respAfter != nil && respAfter.GetCommitted() != nil {
-				t.Fatalf("interactive AFTER_COMMIT unexpectedly sent CommitTxResult: %v", respAfter)
-			}
-			if got := outcomeOf(t, "interactive AFTER_COMMIT", nil, err); got.reason != "COMMIT_RESULT_UNKNOWN" {
-				t.Fatalf("interactive AFTER_COMMIT = %+v, want COMMIT_RESULT_UNKNOWN", got)
-			}
-			parseCatalogVersionHeader(t, "interactive AFTER_COMMIT", txInfo.ResponseHeader().Values(catalogVersionHeader))
-			_ = stream.Close()
+			runInteractiveCommitUnknown(t, cl, "interactive AFTER_COMMIT", &osmiav1.BeginTx{IdempotencyKey: "it-after"}, sqlStep("INSERT INTO items (id, v) VALUES (4, 'it-after')"), nil)
 
 			// Replay returns replayed=true without firing AFTER_COMMIT again.
 			afterReplay := addBoundaryRule(t, cl, commitUnknownSpec(osmiav1.TxTarget_TX_TARGET_INTERACTIVE, osmiav1.CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_AFTER_COMMIT, "", onceCount(), nil, 0))
@@ -530,6 +578,56 @@ func TestBoundaryRulesInteractiveTransaction(t *testing.T) {
 				t.Fatalf("AFTER_COMMIT fired on interactive idempotency replay")
 			}
 			cl.checkQueryIn(t, "", "SELECT id, v FROM items WHERE id = 4", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}}, []*osmiav1.Row{values(int64Value(4), stringValue("it-after"))}, true)
+
+			// Tenant- and tag-filtered rules added after BeginTx and before CommitTx
+			// are resolved right before commit and reused by AFTER_COMMIT.
+			if _, err := cl.test.ClearBoundaryRules(t.Context(), &osmiav1.ClearBoundaryRulesRequest{}); err != nil {
+				t.Fatalf("ClearBoundaryRules: %v", err)
+			}
+			midTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), Tag: "pay"})
+			midTx.run(t, sqlStep("INSERT INTO titems (id) VALUES (30)"))
+			midConflict := addBoundaryRule(t, cl, txConflictSpec(osmiav1.TxTarget_TX_TARGET_INTERACTIVE, "pay", unlimitedCount(), &osmiav1.TenantKey{Type: "tk_string", Id: "a"}, 0))
+			if got := midTx.commit(t); got.reason != "TX_CONFLICT" {
+				t.Fatalf("mid-tx tenant/tag TX_CONFLICT = %+v, want TX_CONFLICT", got)
+			}
+			cl.checkQueryIn(t, "a", "SELECT id FROM titems WHERE id = 30", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, true)
+			otherTenantTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("b"), Tag: "pay"})
+			otherTenantTx.run(t, sqlStep("INSERT INTO titems (id) VALUES (31)"))
+			if got := otherTenantTx.commit(t); got.code != 0 {
+				t.Fatalf("interactive tenant=b tag=pay = %+v, want OK", got)
+			}
+			otherTagTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), Tag: "other"})
+			otherTagTx.run(t, sqlStep("INSERT INTO titems (id) VALUES (32)"))
+			if got := otherTagTx.commit(t); got.code != 0 {
+				t.Fatalf("interactive tenant=a tag=other = %+v, want OK", got)
+			}
+			if _, err := cl.test.RemoveBoundaryRule(t.Context(), &osmiav1.RemoveBoundaryRuleRequest{RuleId: midConflict.GetRuleId()}); err != nil {
+				t.Fatalf("RemoveBoundaryRule midConflict: %v", err)
+			}
+
+			var midAfterRule *osmiav1.BoundaryRule
+			runInteractiveCommitUnknown(
+				t,
+				cl,
+				"mid-tx interactive AFTER_COMMIT",
+				&osmiav1.BeginTx{Tenant: tenantKey("a"), Tag: "mid.after", IdempotencyKey: "it-mid-after"},
+				sqlStep("INSERT INTO titems (id) VALUES (40)"),
+				func() {
+					midAfterRule = addBoundaryRule(t, cl, commitUnknownSpec(osmiav1.TxTarget_TX_TARGET_INTERACTIVE, osmiav1.CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_AFTER_COMMIT, "mid.after", onceCount(), &osmiav1.TenantKey{Type: "tk_string", Id: "a"}, 0))
+				},
+			)
+			if !getBoundaryRule(t, cl, midAfterRule.GetRuleId()).GetExhausted() {
+				t.Fatalf("mid-tx AFTER_COMMIT rule was not exhausted")
+			}
+			midReplay, err := cl.db.Transaction(t.Context())
+			if err != nil {
+				t.Fatalf("open mid-tx replay Transaction: %v", err)
+			}
+			if out, res := (&txStream{stream: midReplay}).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tenant: tenantKey("a"), Tag: "mid.after", IdempotencyKey: "it-mid-after"})); out.code != 0 || !res.GetCommitted().GetReplayed() {
+				t.Fatalf("interactive replay after mid-tx AFTER_COMMIT = (%+v, %v), want replayed=true", out, res)
+			}
+			_ = midReplay.Close()
+			cl.checkQueryIn(t, "a", "SELECT id FROM titems WHERE id = 40", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(40))}, true)
 		},
 	})
 }

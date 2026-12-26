@@ -86,16 +86,33 @@ func (h *surrogateHandler) handleServerStream(
 		}
 	}
 
+	wantTCPClose := term.GetDisconnect().GetMode() == contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE
+	var waiters []*flushWaiter
+	tc, hasTC := connFromContext(ctx)
+	defer func() {
+		if hasTC {
+			for _, w := range waiters {
+				tc.removeWaiter(w)
+			}
+		}
+	}()
 	for _, fr := range ex.GetFrames() {
 		msg, err := unwrapResponseMessage(proc, fr)
 		if err != nil {
 			return connect.NewError(connect.CodeInternal, err.Error())
 		}
+		if wantTCPClose && hasTC {
+			w, err := tc.registerFrameWaiter(msg)
+			if err != nil {
+				return connect.NewError(connect.CodeInternal, "encode frame for TCP close flush barrier")
+			}
+			waiters = append(waiters, w)
+		}
 		if err := send(msg); err != nil {
 			return err
 		}
 	}
-	return finishStreamTerminal(ctx, term)
+	return finishStreamTerminal(ctx, term, waiters)
 }
 
 func (h *surrogateHandler) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
@@ -159,6 +176,23 @@ func (h *surrogateHandler) handleBidiStream(
 		}
 	}
 
+	wantTCPClose := false
+	for _, step := range ex.GetSteps() {
+		if step.GetTerminate().GetDisconnect().GetMode() == contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE {
+			wantTCPClose = true
+			break
+		}
+	}
+	var waiters []*flushWaiter
+	tc, hasTC := connFromContext(ctx)
+	defer func() {
+		if hasTC {
+			for _, w := range waiters {
+				tc.removeWaiter(w)
+			}
+		}
+	}()
+
 	for i, step := range ex.GetSteps() {
 		if d := step.GetDelay().AsDuration(); d > 0 {
 			if err := waitDelay(ctx, d); err != nil {
@@ -210,11 +244,18 @@ func (h *surrogateHandler) handleBidiStream(
 			if err != nil {
 				return connect.NewError(connect.CodeInternal, err.Error())
 			}
+			if wantTCPClose && hasTC {
+				w, err := tc.registerFrameWaiter(msg)
+				if err != nil {
+					return connect.NewError(connect.CodeInternal, "encode frame for TCP close flush barrier")
+				}
+				waiters = append(waiters, w)
+			}
 			if err := send(msg); err != nil {
 				return err
 			}
 		case *contractv1.BidiStreamStep_Terminate:
-			return finishStreamTerminal(ctx, st.Terminate)
+			return finishStreamTerminal(ctx, st.Terminate, waiters)
 		default:
 			return connect.NewError(connect.CodeInternal, "unsupported bidi stream step")
 		}
@@ -275,7 +316,7 @@ func (h *surrogateHandler) checkBidiClientFrame(run *scriptRun, proc contractv1.
 	return "unsupported bidi procedure"
 }
 
-func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal) error {
+func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal, waiters []*flushWaiter) error {
 	if d := term.GetDelay().AsDuration(); d > 0 {
 		if err := waitDelay(ctx, d); err != nil {
 			return connect.NewError(connect.CodeCanceled, "stream canceled during terminal delay")
@@ -287,7 +328,7 @@ func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTermina
 	case *contractv1.SurrogateTerminal_RpcError:
 		return rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return executeDisconnect(ctx, res.Disconnect.GetMode())
+		return executeDisconnect(ctx, res.Disconnect.GetMode(), waiters)
 	default:
 		return connect.NewError(connect.CodeInternal, "unsupported stream terminal")
 	}

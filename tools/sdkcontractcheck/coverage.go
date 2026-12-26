@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,11 +12,12 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiadefsv1 "github.com/osmiadb/osmia/internal/gen/osmia/defs/v1"
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"google.golang.org/genproto/googleapis/rpc/code"
 )
 
 const (
-	defaultErrorDomain  = "osmiadb"
+	defaultErrorDomain  = errorDomain("osmiadb")
 	authorizationHeader = "authorization"
 )
 
@@ -25,38 +28,70 @@ type loadedSuite struct {
 
 type reasonKey string
 
-type claimKind uint8
+type claimTarget interface {
+	isClaimTarget()
+	String() string
+	coverageTarget() coverageTarget
+}
 
-const (
-	claimReason claimKind = iota + 1
-	claimCodeOnlyRow
-	claimCodeFallback
-	claimOtherFallback
-)
+type coverageTarget interface {
+	isCoverageTarget()
+	String() string
+}
 
-type claimTarget struct {
-	kind   claimKind
+type reasonTarget struct {
 	reason reasonKey
 	code   connect.Code
 }
 
-func (t claimTarget) String() string {
-	switch t.kind {
-	case claimReason:
-		return fmt.Sprintf("reason %q", t.reason)
-	case claimCodeOnlyRow:
-		return fmt.Sprintf("code_only_row %s", t.code)
-	case claimCodeFallback:
-		return fmt.Sprintf("code_fallback %s", t.code)
-	case claimOtherFallback:
-		return "other_code_fallback"
-	default:
-		return fmt.Sprintf("claimKind(%d)", t.kind)
+func (reasonTarget) isClaimTarget()                   {}
+func (reasonTarget) isCoverageTarget()                {}
+func (t reasonTarget) coverageTarget() coverageTarget { return t }
+func (t reasonTarget) String() string                 { return fmt.Sprintf("reason %q", t.reason) }
+
+type codeOnlyRowTarget struct {
+	code connect.Code
+}
+
+func (codeOnlyRowTarget) isClaimTarget()                   {}
+func (codeOnlyRowTarget) isCoverageTarget()                {}
+func (t codeOnlyRowTarget) coverageTarget() coverageTarget { return t }
+func (t codeOnlyRowTarget) String() string                 { return fmt.Sprintf("code_only_row %s", t.code) }
+
+type codeFallbackTarget struct {
+	code connect.Code
+}
+
+func (codeFallbackTarget) isClaimTarget()                   {}
+func (codeFallbackTarget) isCoverageTarget()                {}
+func (t codeFallbackTarget) coverageTarget() coverageTarget { return t }
+func (t codeFallbackTarget) String() string                 { return fmt.Sprintf("code_fallback %s", t.code) }
+
+type otherFallbackTarget struct {
+	code connect.Code
+}
+
+func (otherFallbackTarget) isClaimTarget()                   {}
+func (t otherFallbackTarget) coverageTarget() coverageTarget { return otherFallbackAllTarget{} }
+func (t otherFallbackTarget) String() string                 { return fmt.Sprintf("other_code_fallback %s", t.code) }
+
+type otherFallbackAllTarget struct{}
+
+func (otherFallbackAllTarget) isCoverageTarget() {}
+func (otherFallbackAllTarget) String() string    { return "other_code_fallback" }
+
+func isFallbackClaim(target claimTarget) bool {
+	switch target.(type) {
+	case codeFallbackTarget, otherFallbackTarget:
+		return true
+	case reasonTarget, codeOnlyRowTarget:
+		return false
 	}
+	return false
 }
 
 type coverageKey struct {
-	target    claimTarget
+	target    coverageTarget
 	condition contractv1.RetryCondition
 	retry     bool
 }
@@ -71,53 +106,59 @@ type metaEntry struct {
 	val string
 }
 
-type rpcErrInfo struct {
-	code          connect.Code
-	reason        reasonKey
-	domain        string
-	omitErrorInfo bool
-	metadata      []metaEntry
+type errorIdentity interface {
+	isErrorIdentity()
+	errCode() connect.Code
+	matchesIdentity(other errorIdentity) bool
+	describe() string
 }
 
-func makeRPCErrInfo(spec *contractv1.RpcErrorSpec) rpcErrInfo {
+type bareError struct {
+	code connect.Code
+}
+
+func (bareError) isErrorIdentity()        {}
+func (e bareError) errCode() connect.Code { return e.code }
+func (e bareError) matchesIdentity(other errorIdentity) bool {
+	o, ok := other.(bareError)
+	return ok && e.code == o.code
+}
+func (e bareError) describe() string {
+	return fmt.Sprintf("(%s, omit=true)", e.code)
+}
+
+type infoError struct {
+	code     connect.Code
+	reason   reasonKey
+	domain   errorDomain
+	metadata []metaEntry
+}
+
+func (infoError) isErrorIdentity()        {}
+func (e infoError) errCode() connect.Code { return e.code }
+func (e infoError) matchesIdentity(other errorIdentity) bool {
+	o, ok := other.(infoError)
+	return ok && e.code == o.code && e.reason == o.reason && e.domain == o.domain
+}
+func (e infoError) describe() string {
+	return fmt.Sprintf("(%s, %q, domain=%q, omit=false)", e.code, e.reason, e.domain)
+}
+
+func makeErrorIdentity(spec *contractv1.RpcErrorSpec) (errorIdentity, bool) {
 	if spec == nil {
-		return rpcErrInfo{}
+		return nil, false
 	}
-	var meta []metaEntry
-	if m := spec.GetMetadata(); len(m) > 0 {
-		meta = make([]metaEntry, 0, len(m))
-		for _, k := range slices.Sorted(maps.Keys(m)) {
-			meta = append(meta, metaEntry{key: k, val: m[k]})
-		}
+	c := connect.Code(spec.GetCode())
+	if spec.GetOmitErrorInfo() {
+		return bareError{code: c}, true
 	}
-	domain := ""
-	if !spec.GetOmitErrorInfo() {
-		domain = spec.GetDomain()
-		if domain == "" {
-			domain = defaultErrorDomain
-		}
-	}
-	return rpcErrInfo{
-		code:          connect.Code(spec.GetCode()),
-		reason:        reasonKey(spec.GetReason()),
-		domain:        domain,
-		omitErrorInfo: spec.GetOmitErrorInfo(),
-		metadata:      meta,
-	}
-}
-
-func (a rpcErrInfo) matchesIdentity(b rpcErrInfo) bool {
-	return a.code == b.code && a.omitErrorInfo == b.omitErrorInfo && a.reason == b.reason
-}
-
-func (a rpcErrInfo) matchesOutcome(b rpcErrInfo) bool {
-	if !a.matchesIdentity(b) {
-		return false
-	}
-	if a.omitErrorInfo {
-		return true
-	}
-	return a.domain == b.domain
+	domain := cmp.Or(errorDomain(spec.GetDomain()), defaultErrorDomain)
+	return infoError{
+		code:     c,
+		reason:   reasonKey(spec.GetReason()),
+		domain:   domain,
+		metadata: makeMetaEntries(spec.GetMetadata()),
+	}, true
 }
 
 type unlistedShape uint8
@@ -141,10 +182,168 @@ func (s unlistedShape) String() string {
 	}
 }
 
+type retryStreamScope uint8
+
+const (
+	streamRetryNone retryStreamScope = iota + 1
+	streamRetryConsumeOnly
+	streamRetryWatchAndConsume
+)
+
+func streamScopeFor(target coverageTarget) retryStreamScope {
+	switch t := target.(type) {
+	case reasonTarget:
+		if t.code != connect.CodeAborted {
+			return streamRetryWatchAndConsume
+		}
+		return streamRetryNone
+	case codeOnlyRowTarget:
+		if t.code != connect.CodeAborted {
+			return streamRetryWatchAndConsume
+		}
+		return streamRetryNone
+	case codeFallbackTarget:
+		if t.code == connect.CodeAborted {
+			return streamRetryConsumeOnly
+		}
+		return streamRetryWatchAndConsume
+	case otherFallbackAllTarget:
+		return streamRetryWatchAndConsume
+	}
+	return streamRetryNone
+}
+
+// expectedPolicy is the single authoritative mapping from a defs/reasons.txtpb
+// Retry policy, its stream retry scope, and a RetryCondition to whether the
+// condition applies and whether the SDK must retry. Both claim validation and
+// required coverage enumeration derive from this function.
+func expectedPolicy(policy osmiadefsv1.Retry, scope retryStreamScope, cond contractv1.RetryCondition) (expectedRetry bool, applicable bool) {
+	switch policy {
+	case osmiadefsv1.Retry_RETRY_ALWAYS:
+		switch cond {
+		case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW:
+			return true, true
+		case contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW:
+			return false, true
+		case contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT:
+			if scope == streamRetryWatchAndConsume {
+				return true, true
+			}
+			return false, false
+		case contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT:
+			if scope == streamRetryWatchAndConsume || scope == streamRetryConsumeOnly {
+				return true, true
+			}
+			return false, false
+		case contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN,
+			contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED:
+			return false, false
+		}
+	case osmiadefsv1.Retry_RETRY_SAFE_OR_IDEMPOTENT:
+		switch cond {
+		case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT:
+			return true, true
+		case contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW:
+			return false, true
+		case contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED:
+			return false, false
+		}
+	case osmiadefsv1.Retry_RETRY_IF_IDEMPOTENCY_KEY:
+		switch cond {
+		case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY:
+			return true, true
+		case contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY:
+			return false, true
+		case contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN,
+			contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED:
+			return false, false
+		}
+	case osmiadefsv1.Retry_RETRY_WITH_NEW_TOKEN:
+		switch cond {
+		case contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK:
+			return true, true
+		case contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_TOKEN_CALLBACK:
+			return false, true
+		case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN,
+			contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED:
+			return false, false
+		}
+	case osmiadefsv1.Retry_RETRY_NEVER:
+		switch cond {
+		case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY:
+			return false, true
+		case contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN,
+			contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC,
+			contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW,
+			contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_TOKEN_CALLBACK,
+			contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED:
+			return false, false
+		}
+	case osmiadefsv1.Retry_RETRY_UNSPECIFIED:
+		return false, false
+	}
+	return false, false
+}
+
+func allRetryConditions() []contractv1.RetryCondition {
+	nums := slices.Sorted(maps.Values(contractv1.RetryCondition_value))
+	out := make([]contractv1.RetryCondition, 0, len(nums))
+	for _, n := range nums {
+		c := contractv1.RetryCondition(n)
+		if c != contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 type reasonsUniverse struct {
 	rows          []reasons.Error
 	byPair        map[errorPair]osmiadefsv1.Retry
 	byReason      map[reasonKey]connect.Code
+	byReasonRetry map[reasonKey]osmiadefsv1.Retry
 	byCodeOnly    map[connect.Code]osmiadefsv1.Retry
 	fallbacks     []reasons.CodeFallback
 	fallbackCodes map[connect.Code]osmiadefsv1.Retry
@@ -158,6 +357,7 @@ func loadReasonsUniverse() reasonsUniverse {
 		rows:          all,
 		byPair:        make(map[errorPair]osmiadefsv1.Retry, len(all)),
 		byReason:      make(map[reasonKey]connect.Code, len(all)),
+		byReasonRetry: make(map[reasonKey]osmiadefsv1.Retry, len(all)),
 		byCodeOnly:    map[connect.Code]osmiadefsv1.Retry{},
 		fallbacks:     fallbacks,
 		fallbackCodes: make(map[connect.Code]osmiadefsv1.Retry, len(fallbacks)),
@@ -168,6 +368,7 @@ func loadReasonsUniverse() reasonsUniverse {
 		u.byPair[errorPair{code: r.Code(), reason: rk}] = r.Retry()
 		if rk != "" {
 			u.byReason[rk] = r.Code()
+			u.byReasonRetry[rk] = r.Retry()
 		} else {
 			u.byCodeOnly[r.Code()] = r.Retry()
 		}
@@ -178,87 +379,111 @@ func loadReasonsUniverse() reasonsUniverse {
 	return u
 }
 
-func (u reasonsUniverse) classifyUnlisted(errInfo rpcErrInfo) (unlistedShape, string) {
-	if errInfo.omitErrorInfo {
-		if _, listed := u.byPair[errorPair{code: errInfo.code, reason: ""}]; listed {
-			return 0, fmt.Sprintf("bare %s with omit_error_info = true matches a listed code-only error row, not a fallback", errInfo.code)
-		}
-		return shapeOmitErrorInfo, ""
+func (u reasonsUniverse) policyOf(target coverageTarget) (osmiadefsv1.Retry, bool) {
+	switch t := target.(type) {
+	case reasonTarget:
+		p, ok := u.byReasonRetry[t.reason]
+		return p, ok
+	case codeOnlyRowTarget:
+		p, ok := u.byCodeOnly[t.code]
+		return p, ok
+	case codeFallbackTarget:
+		p, ok := u.fallbackCodes[t.code]
+		return p, ok
+	case otherFallbackAllTarget:
+		return u.otherFallback, true
 	}
-	if errInfo.reason == "" {
-		return 0, "error with omit_error_info = false must carry a non-empty reason"
-	}
-	if expectedCode, known := u.byReason[errInfo.reason]; known {
-		if expectedCode == errInfo.code {
-			return 0, fmt.Sprintf("(%s, %q) matches a listed error row, not a fallback", errInfo.code, errInfo.reason)
-		}
-		return shapeMismatchedPair, ""
-	}
-	return shapeUnknownReason, ""
+	return osmiadefsv1.Retry_RETRY_UNSPECIFIED, false
 }
 
-func (u reasonsUniverse) resolveClaimTarget(claim *contractv1.ErrorCoverageClaim) (claimTarget, rpcErrInfo, string) {
+func (u reasonsUniverse) requiredFallbackShapes(target coverageTarget) []unlistedShape {
+	switch t := target.(type) {
+	case codeFallbackTarget:
+		if _, bareListed := u.byCodeOnly[t.code]; bareListed {
+			return []unlistedShape{shapeUnknownReason, shapeMismatchedPair}
+		}
+		return []unlistedShape{shapeOmitErrorInfo, shapeUnknownReason, shapeMismatchedPair}
+	case otherFallbackAllTarget:
+		return []unlistedShape{shapeOmitErrorInfo, shapeUnknownReason, shapeMismatchedPair}
+	case reasonTarget, codeOnlyRowTarget:
+		return nil
+	}
+	return nil
+}
+
+func (u reasonsUniverse) classifyUnlisted(errInfo errorIdentity) (unlistedShape, error) {
+	switch e := errInfo.(type) {
+	case bareError:
+		if _, listed := u.byPair[errorPair{code: e.code, reason: ""}]; listed {
+			return 0, fmt.Errorf("bare %s with omit_error_info = true matches a listed code-only error row, not a fallback", e.code)
+		}
+		return shapeOmitErrorInfo, nil
+	case infoError:
+		if e.reason == "" {
+			return 0, errors.New("error with omit_error_info = false must carry a non-empty reason")
+		}
+		if expectedCode, known := u.byReason[e.reason]; known {
+			if expectedCode == e.code {
+				return 0, fmt.Errorf("(%s, %q) matches a listed error row, not a fallback", e.code, e.reason)
+			}
+			return shapeMismatchedPair, nil
+		}
+		return shapeUnknownReason, nil
+	}
+	return 0, errors.New("missing error identity")
+}
+
+func (u reasonsUniverse) resolveClaimTarget(claim *contractv1.ErrorCoverageClaim) (claimTarget, errorIdentity, error) {
 	switch t := claim.GetTarget().(type) {
 	case *contractv1.ErrorCoverageClaim_Reason:
 		rk := reasonKey(strings.TrimSpace(t.Reason))
 		if rk == "" {
-			return claimTarget{}, rpcErrInfo{}, "reason must not be empty"
+			return nil, nil, errors.New("reason must not be empty")
 		}
 		c, ok := u.byReason[rk]
 		if !ok {
-			return claimTarget{}, rpcErrInfo{}, fmt.Sprintf("reason %q is not defined in defs/reasons.txtpb", rk)
+			return nil, nil, fmt.Errorf("reason %q is not defined in defs/reasons.txtpb", rk)
 		}
-		return claimTarget{kind: claimReason, reason: rk, code: c}, rpcErrInfo{code: c, reason: rk, domain: defaultErrorDomain}, ""
+		return reasonTarget{reason: rk, code: c}, infoError{code: c, reason: rk, domain: defaultErrorDomain}, nil
 	case *contractv1.ErrorCoverageClaim_CodeOnlyRow:
 		if t.CodeOnlyRow == code.Code_OK {
-			return claimTarget{}, rpcErrInfo{}, "code_only_row must not be OK"
+			return nil, nil, errors.New("code_only_row must not be OK")
 		}
 		c := connect.Code(t.CodeOnlyRow)
 		if _, ok := u.byCodeOnly[c]; !ok {
-			return claimTarget{}, rpcErrInfo{}, fmt.Sprintf("code_only_row %s is not a code-only row in defs/reasons.txtpb", c)
+			return nil, nil, fmt.Errorf("code_only_row %s is not a code-only row in defs/reasons.txtpb", c)
 		}
-		return claimTarget{kind: claimCodeOnlyRow, code: c}, rpcErrInfo{code: c, omitErrorInfo: true}, ""
+		return codeOnlyRowTarget{code: c}, bareError{code: c}, nil
 	case *contractv1.ErrorCoverageClaim_CodeFallback:
 		if t.CodeFallback == code.Code_OK {
-			return claimTarget{}, rpcErrInfo{}, "code_fallback must not be OK"
+			return nil, nil, errors.New("code_fallback must not be OK")
 		}
 		c := connect.Code(t.CodeFallback)
 		if _, ok := u.fallbackCodes[c]; !ok {
-			return claimTarget{}, rpcErrInfo{}, fmt.Sprintf("code_fallback %s is not listed in code_fallbacks", c)
+			return nil, nil, fmt.Errorf("code_fallback %s is not listed in code_fallbacks", c)
 		}
-		return claimTarget{kind: claimCodeFallback, code: c}, rpcErrInfo{code: c}, ""
+		return codeFallbackTarget{code: c}, bareError{code: c}, nil
 	case *contractv1.ErrorCoverageClaim_OtherFallback:
 		if t.OtherFallback == code.Code_OK {
-			return claimTarget{}, rpcErrInfo{}, "other_fallback must not be OK"
+			return nil, nil, errors.New("other_fallback must not be OK")
 		}
 		c := connect.Code(t.OtherFallback)
 		if _, ok := u.fallbackCodes[c]; ok {
-			return claimTarget{}, rpcErrInfo{}, fmt.Sprintf("other_fallback %s is listed in code_fallbacks; use code_fallback instead", c)
+			return nil, nil, fmt.Errorf("other_fallback %s is listed in code_fallbacks; use code_fallback instead", c)
 		}
-		return claimTarget{kind: claimOtherFallback, code: c}, rpcErrInfo{code: c}, ""
+		return otherFallbackTarget{code: c}, bareError{code: c}, nil
 	default:
-		return claimTarget{}, rpcErrInfo{}, "target must be set"
+		return nil, nil, errors.New("target must be set")
 	}
-}
-
-func (t claimTarget) coverageTarget() claimTarget {
-	if t.kind == claimOtherFallback {
-		return claimTarget{kind: claimOtherFallback}
-	}
-	return t
-}
-
-func (t claimTarget) isFallback() bool {
-	return t.kind == claimCodeFallback || t.kind == claimOtherFallback
 }
 
 type coverageState struct {
-	covered                 map[coverageKey]bool
-	fallbackShapes          map[unlistedShape]bool
-	retryIfKeyProcs         map[claimTarget]map[contractv1.RpcProcedure]bool
-	unavailableReadDryKinds map[readDryKind]bool
-	tokenSuccessCovered     map[claimTarget]bool
-	tokenDoubleFailCovered  map[claimTarget]bool
+	covered                map[coverageKey]bool
+	fallbackShapes         map[coverageTarget]map[unlistedShape]bool
+	retryIfKeyProcs        map[coverageTarget]map[contractv1.RpcProcedure]bool
+	readDryKinds           map[coverageTarget]map[readDryKind]bool
+	tokenSuccessCovered    map[coverageTarget]bool
+	tokenDoubleFailCovered map[coverageTarget]bool
 }
 
 type readDryKind uint8
@@ -285,19 +510,19 @@ func (k readDryKind) String() string {
 	}
 }
 
-func readDryKindOf(a *observedAttempt) readDryKind {
+func readDryKindOf(a *observedAttempt) (readDryKind, bool) {
 	if a.proc == contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO {
-		return readDryGetServerInfo
+		return readDryGetServerInfo, true
 	}
 	if a.dryRun {
-		return readDryDryRun
+		return readDryDryRun, true
 	}
 	if a.readOnly {
 		switch a.proc {
 		case contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX:
-			return readDryExecuteTxReadOnly
+			return readDryExecuteTxReadOnly, true
 		case contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION:
-			return readDryTransactionReadOnly
+			return readDryTransactionReadOnly, true
 		case contractv1.RpcProcedure_RPC_PROCEDURE_UNSPECIFIED,
 			contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
 			contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
@@ -310,23 +535,24 @@ func readDryKindOf(a *observedAttempt) readDryKind {
 			contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO:
 		}
 	}
-	return 0
+	return 0, false
 }
 
 func newCoverageState() *coverageState {
 	return &coverageState{
-		covered:                 map[coverageKey]bool{},
-		fallbackShapes:          map[unlistedShape]bool{},
-		retryIfKeyProcs:         map[claimTarget]map[contractv1.RpcProcedure]bool{},
-		unavailableReadDryKinds: map[readDryKind]bool{},
-		tokenSuccessCovered:     map[claimTarget]bool{},
-		tokenDoubleFailCovered:  map[claimTarget]bool{},
+		covered:                map[coverageKey]bool{},
+		fallbackShapes:         map[coverageTarget]map[unlistedShape]bool{},
+		retryIfKeyProcs:        map[coverageTarget]map[contractv1.RpcProcedure]bool{},
+		readDryKinds:           map[coverageTarget]map[readDryKind]bool{},
+		tokenSuccessCovered:    map[coverageTarget]bool{},
+		tokenDoubleFailCovered: map[coverageTarget]bool{},
 	}
 }
 
 func checkCoverage(suites []loadedSuite) []problem {
 	universe := loadReasonsUniverse()
 	state := newCoverageState()
+	conditions := allRetryConditions()
 	var problems []problem
 	add := func(file relPath, format string, args ...any) {
 		problems = append(problems, problem{file: file, msg: fmt.Sprintf(format, args...)})
@@ -341,21 +567,31 @@ func checkCoverage(suites []loadedSuite) []problem {
 			attempts := extractObservedAttempts(sc)
 			for ci, claim := range claims {
 				where := fmt.Sprintf("scenario %q: error_claims[%d]", sc.GetId(), ci)
-				target, wantErr, errMsg := universe.resolveClaimTarget(claim)
-				if errMsg != "" {
-					add(ls.file, "%s: %s", where, errMsg)
+				target, wantErr, err := universe.resolveClaimTarget(claim)
+				if err != nil {
+					add(ls.file, "%s: %s", where, err)
 					continue
 				}
 				cond := claim.GetCondition()
 				if cond == contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED {
 					continue
 				}
-				if detail := verifyErrorClaim(universe, state, sc, attempts, target, wantErr, cond, claim.GetExpectedRetry()); detail != "" {
-					add(ls.file, "%s (%s, %s, expected_retry=%v): %s", where, target, cond, claim.GetExpectedRetry(), detail)
+				covTarget := target.coverageTarget()
+				policy, _ := universe.policyOf(covTarget)
+				wantRetry, applicable := expectedPolicy(policy, streamScopeFor(covTarget), cond)
+				if !applicable {
+					add(ls.file, "%s (%s, %s): condition is not applicable for policy %s", where, target, cond, policy)
 					continue
 				}
-				covTarget := target.coverageTarget()
-				state.covered[coverageKey{target: covTarget, condition: cond, retry: claim.GetExpectedRetry()}] = true
+				if claim.GetExpectedRetry() != wantRetry {
+					add(ls.file, "%s (%s, %s, expected_retry=%v): contradicts policy %s (want expected_retry=%v)", where, target, cond, claim.GetExpectedRetry(), policy, wantRetry)
+					continue
+				}
+				if detail := verifyErrorClaim(universe, state, sc, attempts, target, wantErr, cond, wantRetry); detail != "" {
+					add(ls.file, "%s (%s, %s, expected_retry=%v): %s", where, target, cond, wantRetry, detail)
+					continue
+				}
+				state.covered[coverageKey{target: covTarget, condition: cond, retry: wantRetry}] = true
 			}
 		}
 	}
@@ -363,70 +599,48 @@ func checkCoverage(suites []loadedSuite) []problem {
 	// Verify 100% matrix completeness against internal/gen/defs/reasons.
 	const coverageFile = relPath("spec/sdk-contract")
 	for _, row := range universe.rows {
-		var ct claimTarget
+		var ct coverageTarget
 		if row.Reason() != "" {
-			ct = claimTarget{kind: claimReason, reason: reasonKey(row.Reason()), code: row.Code()}
+			ct = reasonTarget{reason: reasonKey(row.Reason()), code: row.Code()}
 		} else {
-			ct = claimTarget{kind: claimCodeOnlyRow, code: row.Code()}
+			ct = codeOnlyRowTarget{code: row.Code()}
 		}
-		checkPolicyCoverage(coverageFile, ct, row.Retry(), true, state, add)
+		checkPolicyCoverage(coverageFile, universe, ct, row.Retry(), conditions, state, add)
 	}
 	for _, fb := range universe.fallbacks {
-		ct := claimTarget{kind: claimCodeFallback, code: fb.Code}
-		checkPolicyCoverage(coverageFile, ct, fb.Retry, false, state, add)
+		ct := codeFallbackTarget{code: fb.Code}
+		checkPolicyCoverage(coverageFile, universe, ct, fb.Retry, conditions, state, add)
 	}
-	checkPolicyCoverage(coverageFile, claimTarget{kind: claimOtherFallback}, universe.otherFallback, false, state, add)
-
-	for _, shape := range []unlistedShape{shapeOmitErrorInfo, shapeUnknownReason, shapeMismatchedPair} {
-		if !state.fallbackShapes[shape] {
-			add(coverageFile, "missing fallback coverage for unlisted error shape %s", shape)
-		}
-	}
-	if _, hasUnavailable := universe.fallbackCodes[connect.CodeUnavailable]; hasUnavailable {
-		for _, kind := range []readDryKind{readDryGetServerInfo, readDryExecuteTxReadOnly, readDryTransactionReadOnly, readDryDryRun} {
-			if !state.unavailableReadDryKinds[kind] {
-				add(coverageFile, "missing code_fallback UNAVAILABLE READ_ONLY_OR_DRY_RUN retry scenario for %s", kind)
-			}
-		}
-	}
+	checkPolicyCoverage(coverageFile, universe, otherFallbackAllTarget{}, universe.otherFallback, conditions, state, add)
 
 	return problems
 }
 
-func checkPolicyCoverage(file relPath, target claimTarget, policy osmiadefsv1.Retry, isReasonRow bool, state *coverageState, add func(relPath, string, ...any)) {
-	require := func(cond contractv1.RetryCondition, retry bool) {
-		if !state.covered[coverageKey{target: target, condition: cond, retry: retry}] {
-			add(file, "missing error coverage for %s with %s (expected_retry=%v)", target, cond, retry)
+func checkPolicyCoverage(
+	file relPath,
+	universe reasonsUniverse,
+	target coverageTarget,
+	policy osmiadefsv1.Retry,
+	conditions []contractv1.RetryCondition,
+	state *coverageState,
+	add func(relPath, string, ...any),
+) {
+	if policy == osmiadefsv1.Retry_RETRY_UNSPECIFIED {
+		add(file, "error %s has RETRY_UNSPECIFIED policy in defs/reasons.txtpb", target)
+		return
+	}
+	scope := streamScopeFor(target)
+	for _, cond := range conditions {
+		wantRetry, applicable := expectedPolicy(policy, scope, cond)
+		if !applicable {
+			continue
+		}
+		if !state.covered[coverageKey{target: target, condition: cond, retry: wantRetry}] {
+			add(file, "missing error coverage for %s with %s (expected_retry=%v)", target, cond, wantRetry)
 		}
 	}
-
 	switch policy {
-	case osmiadefsv1.Retry_RETRY_ALWAYS:
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW, false)
-		if isReasonRow && target.code != connect.CodeAborted {
-			require(contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT, true)
-			require(contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT, true)
-		}
-		if !isReasonRow && target.code == connect.CodeAborted {
-			require(contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT, true)
-		}
-	case osmiadefsv1.Retry_RETRY_SAFE_OR_IDEMPOTENT:
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_QUERY_BEFORE_FIRST_ROW, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_WATCH_RECONNECT, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC, false)
-		require(contractv1.RetryCondition_RETRY_CONDITION_CONTROL_JOB_RPC, false)
-		require(contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW, false)
 	case osmiadefsv1.Retry_RETRY_IF_IDEMPOTENCY_KEY:
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY, false)
 		procs := state.retryIfKeyProcs[target]
 		if !procs[contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX] {
 			add(file, "missing WITH_IDEMPOTENCY_KEY retry coverage for %s on RPC_PROCEDURE_EXECUTE_TX", target)
@@ -434,19 +648,29 @@ func checkPolicyCoverage(file relPath, target claimTarget, policy osmiadefsv1.Re
 		if !procs[contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION] {
 			add(file, "missing WITH_IDEMPOTENCY_KEY retry coverage for %s on RPC_PROCEDURE_TRANSACTION", target)
 		}
+	case osmiadefsv1.Retry_RETRY_SAFE_OR_IDEMPOTENT:
+		kinds := state.readDryKinds[target]
+		for _, kind := range []readDryKind{readDryGetServerInfo, readDryExecuteTxReadOnly, readDryTransactionReadOnly, readDryDryRun} {
+			if !kinds[kind] {
+				add(file, "missing %s READ_ONLY_OR_DRY_RUN retry scenario for %s", target, kind)
+			}
+		}
 	case osmiadefsv1.Retry_RETRY_WITH_NEW_TOKEN:
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK, true)
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_TOKEN_CALLBACK, false)
 		if !state.tokenSuccessCovered[target] {
 			add(file, "missing retry-success scenario for %s with %s", target, contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK)
 		}
 		if !state.tokenDoubleFailCovered[target] {
 			add(file, "missing consecutive second-failure termination scenario for %s with %s", target, contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK)
 		}
-	case osmiadefsv1.Retry_RETRY_NEVER:
-		require(contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY, false)
-	case osmiadefsv1.Retry_RETRY_UNSPECIFIED:
-		add(file, "error %s has RETRY_UNSPECIFIED policy in defs/reasons.txtpb", target)
+	case osmiadefsv1.Retry_RETRY_ALWAYS,
+		osmiadefsv1.Retry_RETRY_NEVER,
+		osmiadefsv1.Retry_RETRY_UNSPECIFIED:
+	}
+	shapes := state.fallbackShapes[target]
+	for _, shape := range universe.requiredFallbackShapes(target) {
+		if !shapes[shape] {
+			add(file, "missing fallback coverage for %s with unlisted error shape %s", target, shape)
+		}
 	}
 }
 
@@ -456,12 +680,12 @@ func verifyErrorClaim(
 	sc *contractv1.Scenario,
 	attempts []*observedAttempt,
 	target claimTarget,
-	wantErr rpcErrInfo,
+	wantErr errorIdentity,
 	cond contractv1.RetryCondition,
 	expectRetry bool,
 ) string {
 	isSurrogate := sc.GetServerScript().GetSurrogate() != nil
-	if target.isFallback() && !isSurrogate {
+	if isFallbackClaim(target) && !isSurrogate {
 		return "fallback claims require server_script.surrogate backed by RpcErrorSpec"
 	}
 
@@ -474,46 +698,50 @@ func verifyErrorClaim(
 
 	foundMatchingErr := false
 	for i, a1 := range attempts {
-		if !a1.matchesError(target, wantErr) {
+		gotErr, matched := a1.matchesError(target, wantErr)
+		if !matched {
 			continue
 		}
 		foundMatchingErr = true
 
 		// Anti-self-certification check against surrogate script.
-		var surrErr rpcErrInfo
+		actualErr := gotErr
+		var s1Opt opt.Val[surrogateView]
 		if isSurrogate {
-			if !a1.hasSurrogate {
+			s1, hasSurr := a1.surrogate.Get()
+			if !hasSurr {
 				recordFail("client_transcript error attempt has no matching surrogate interaction")
 				continue
 			}
-			if _, isDisc := a1.surrogateDisc.Get(); isDisc {
+			s1Opt = opt.Some(s1)
+			var surrErr errorIdentity
+			switch term := s1.terminal.(type) {
+			case surrDisconnect:
 				recordFail("claim is backed by TransportDisconnectSpec instead of RpcErrorSpec")
 				continue
-			}
-			var hasErr bool
-			surrErr, hasErr = a1.surrogateErr.Get()
-			if !hasErr {
+			case surrRPCError:
+				surrErr = term.err
+			case surrNoTerminal, surrOKUnary, surrStreamEOF:
 				recordFail("surrogate interaction does not inject an RpcErrorSpec")
 				continue
 			}
-			if target.isFallback() {
-				if surrErr.code != wantErr.code {
-					recordFail(fmt.Sprintf("surrogate RpcErrorSpec code %s does not match claim code %s", surrErr.code, wantErr.code))
+			actualErr = surrErr
+			if isFallbackClaim(target) {
+				if surrErr.errCode() != wantErr.errCode() {
+					recordFail(fmt.Sprintf("surrogate RpcErrorSpec code %s does not match claim code %s", surrErr.errCode(), wantErr.errCode()))
 					continue
 				}
-				shape, msg := universe.classifyUnlisted(surrErr)
-				if msg != "" {
-					recordFail(msg)
+				shape, err := universe.classifyUnlisted(surrErr)
+				if err != nil {
+					recordFail(err.Error())
 					continue
 				}
-				gotErr, _ := a1.rpcErr.Get()
 				if !gotErr.matchesIdentity(surrErr) {
-					recordFail(fmt.Sprintf("client_transcript rpc_error (%s, %q, omit=%v) does not match surrogate (%s, %q, omit=%v)",
-						gotErr.code, gotErr.reason, gotErr.omitErrorInfo, surrErr.code, surrErr.reason, surrErr.omitErrorInfo))
+					recordFail(fmt.Sprintf("client_transcript rpc_error %s does not match surrogate %s", gotErr.describe(), surrErr.describe()))
 					continue
 				}
 				if expectRetry {
-					if d := verifyRetryProof(a1, attempts, i, cond, sc); d != "" {
+					if d := verifyRetryProof(a1, s1Opt, attempts, i, cond, sc); d != "" {
 						recordFail(d)
 						continue
 					}
@@ -523,31 +751,32 @@ func verifyErrorClaim(
 						continue
 					}
 				}
-				state.fallbackShapes[shape] = true
-				recordExtraCoverage(state, target, cond, expectRetry, a1, attempts, i, sc)
+				covTarget := target.coverageTarget()
+				if state.fallbackShapes[covTarget] == nil {
+					state.fallbackShapes[covTarget] = map[unlistedShape]bool{}
+				}
+				state.fallbackShapes[covTarget][shape] = true
+				recordExtraCoverage(universe, state, target, cond, expectRetry, a1, attempts, i, sc)
 				return ""
 			}
 			if !surrErr.matchesIdentity(wantErr) {
-				recordFail(fmt.Sprintf("surrogate RpcErrorSpec (%s, %q, omit=%v) does not match claim (%s, %q, omit=%v)",
-					surrErr.code, surrErr.reason, surrErr.omitErrorInfo, wantErr.code, wantErr.reason, wantErr.omitErrorInfo))
+				recordFail(fmt.Sprintf("surrogate RpcErrorSpec %s does not match claim %s", surrErr.describe(), wantErr.describe()))
 				continue
 			}
-		} else {
-			surrErr, _ = a1.rpcErr.Get()
 		}
 
 		if expectRetry {
-			if d := verifyRetryProof(a1, attempts, i, cond, sc); d != "" {
+			if d := verifyRetryProof(a1, s1Opt, attempts, i, cond, sc); d != "" {
 				recordFail(d)
 				continue
 			}
 		} else {
-			if d := verifyNoRetryProof(a1, attempts, i, cond, sc, surrErr); d != "" {
+			if d := verifyNoRetryProof(a1, attempts, i, cond, sc, actualErr); d != "" {
 				recordFail(d)
 				continue
 			}
 		}
-		recordExtraCoverage(state, target, cond, expectRetry, a1, attempts, i, sc)
+		recordExtraCoverage(universe, state, target, cond, expectRetry, a1, attempts, i, sc)
 		return ""
 	}
 
@@ -557,66 +786,74 @@ func verifyErrorClaim(
 	return firstFailure
 }
 
-func recordExtraCoverage(state *coverageState, target claimTarget, cond contractv1.RetryCondition, expectRetry bool, a1 *observedAttempt, attempts []*observedAttempt, idx int, sc *contractv1.Scenario) {
+func recordExtraCoverage(universe reasonsUniverse, state *coverageState, target claimTarget, cond contractv1.RetryCondition, expectRetry bool, a1 *observedAttempt, attempts []*observedAttempt, idx int, sc *contractv1.Scenario) {
 	if !expectRetry {
 		return
 	}
+	covTarget := target.coverageTarget()
 	if cond == contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY {
-		if state.retryIfKeyProcs[target] == nil {
-			state.retryIfKeyProcs[target] = map[contractv1.RpcProcedure]bool{}
+		if state.retryIfKeyProcs[covTarget] == nil {
+			state.retryIfKeyProcs[covTarget] = map[contractv1.RpcProcedure]bool{}
 		}
-		state.retryIfKeyProcs[target][a1.proc] = true
+		state.retryIfKeyProcs[covTarget][a1.proc] = true
 	}
-	if target.kind == claimCodeFallback && target.code == connect.CodeUnavailable && cond == contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN {
-		if k := readDryKindOf(a1); k != 0 {
-			state.unavailableReadDryKinds[k] = true
+	if policy, ok := universe.policyOf(covTarget); ok && policy == osmiadefsv1.Retry_RETRY_SAFE_OR_IDEMPOTENT && cond == contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN {
+		if k, hasKind := readDryKindOf(a1); hasKind {
+			if state.readDryKinds[covTarget] == nil {
+				state.readDryKinds[covTarget] = map[readDryKind]bool{}
+			}
+			state.readDryKinds[covTarget][k] = true
 		}
 	}
 	if cond == contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK && idx+1 == len(attempts)-1 {
 		a2 := attempts[idx+1]
-		switch a2.outcome {
+		switch o2 := a2.outcome.(type) {
 		case outcomeOK, outcomeStreamEOF:
-			state.tokenSuccessCovered[target.coverageTarget()] = true
+			state.tokenSuccessCovered[covTarget] = true
 		case outcomeRPCError:
-			if err1, ok1 := a1.rpcErr.Get(); ok1 {
-				if err2, ok2 := a2.rpcErr.Get(); ok2 && err1.matchesIdentity(err2) {
-					surrOK := true
-					if a2.hasSurrogate {
-						se, hasSE := a2.surrogateErr.Get()
-						_, isDisc := a2.surrogateDisc.Get()
-						surrOK = hasSE && !isDisc && se.matchesIdentity(err2)
-					}
-					if surrOK && verifyNoRetryProof(a2, attempts, idx+1, cond, sc, err2) == "" {
-						state.tokenDoubleFailCovered[target.coverageTarget()] = true
-					}
+			if o1, ok1 := a1.outcome.(outcomeRPCError); ok1 && o1.err.matchesIdentity(o2.err) {
+				surrOK := true
+				if s2, hasSurr := a2.surrogate.Get(); hasSurr {
+					se, isErr := s2.terminal.(surrRPCError)
+					surrOK = isErr && se.err.matchesIdentity(o2.err)
+				}
+				if surrOK && verifyNoRetryProof(a2, attempts, idx+1, cond, sc, o2.err) == "" {
+					state.tokenDoubleFailCovered[covTarget] = true
 				}
 			}
-		case outcomeNone, outcomeTransportError:
+		case outcomeUnset, outcomeTransportError:
 		}
 	}
 }
 
 func verifyAttemptMatchesCondition(a *observedAttempt, cond contractv1.RetryCondition, sc *contractv1.Scenario) string {
+	s, hasSurrogate := a.surrogate.Get()
 	switch cond {
 	case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY:
 		if !isIdempotentWriteProc(a.proc) {
 			return fmt.Sprintf("procedure %s does not accept idempotency_key", a.proc)
 		}
-		if !a.hasIdempotencyKey {
+		if !a.key.isSet() {
 			return "request is missing idempotency_key"
 		}
-		if a.hasSurrogate && a.surrogateKey.shape != keyCaptureAuto && a.surrogateKey.shape != keyEqualsSlot && a.surrogateKey.shape != keyExact {
-			return "surrogate interaction does not expect an idempotency_key"
+		if hasSurrogate {
+			switch s.key.(type) {
+			case keyCaptureAuto, keyEqualsSlot, keyExact:
+			case keyUnset, keyMustBeEmpty, keyDiffersSlot:
+				return "surrogate interaction does not expect an idempotency_key"
+			}
 		}
 	case contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY:
 		if !isIdempotentWriteProc(a.proc) {
 			return fmt.Sprintf("procedure %s is not an idempotency-key RPC", a.proc)
 		}
-		if a.hasIdempotencyKey {
+		if a.key.isSet() {
 			return "WITHOUT_IDEMPOTENCY_KEY request must not set idempotency_key"
 		}
-		if a.hasSurrogate && a.surrogateKey.shape != keyMustBeEmpty {
-			return "surrogate interaction for WITHOUT_IDEMPOTENCY_KEY must set idempotency_key.must_be_empty = true"
+		if hasSurrogate {
+			if _, ok := s.key.(keyMustBeEmpty); !ok {
+				return "surrogate interaction for WITHOUT_IDEMPOTENCY_KEY must set idempotency_key.must_be_empty = true"
+			}
 		}
 	case contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC:
 		if a.proc != contractv1.RpcProcedure_RPC_PROCEDURE_CONTROL {
@@ -630,8 +867,16 @@ func verifyAttemptMatchesCondition(a *observedAttempt, cond contractv1.RetryCond
 		if !a.isReadOnlyOrDryRun() {
 			return fmt.Sprintf("procedure %s must be GetServerInfo, read_only, or dry_run", a.proc)
 		}
+		if a.key.isSet() {
+			return "READ_ONLY_OR_DRY_RUN request must not set idempotency_key"
+		}
 		if !a.readOnlyOrDryRunSurrogateOK() {
 			return "surrogate interaction must enforce read_only or dry_run matching client_transcript"
+		}
+		if hasSurrogate && isIdempotentWriteProc(a.proc) {
+			if _, ok := s.key.(keyMustBeEmpty); !ok {
+				return "surrogate interaction for READ_ONLY_OR_DRY_RUN must set idempotency_key.must_be_empty = true"
+			}
 		}
 	case contractv1.RetryCondition_RETRY_CONDITION_EXTEND_RPC:
 		if a.proc != contractv1.RpcProcedure_RPC_PROCEDURE_EXTEND {
@@ -652,7 +897,7 @@ func verifyAttemptMatchesCondition(a *observedAttempt, cond contractv1.RetryCond
 		if a.queryRowFrames > 0 || a.queryFramesTotal > 0 {
 			return "QUERY_BEFORE_FIRST_ROW must emit zero frames before error in client_transcript"
 		}
-		if a.hasSurrogate && (a.surrogateQueryRowFrms > 0 || a.surrogateQueryTotal > 0) {
+		if hasSurrogate && (s.queryRowFrames > 0 || s.queryTotal > 0) {
 			return "QUERY_BEFORE_FIRST_ROW must emit zero frames before error in surrogate script"
 		}
 	case contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW:
@@ -662,7 +907,7 @@ func verifyAttemptMatchesCondition(a *observedAttempt, cond contractv1.RetryCond
 		if a.queryRowFrames == 0 {
 			return "QUERY_AFTER_FIRST_ROW requires at least one row frame before error in client_transcript"
 		}
-		if a.hasSurrogate && a.surrogateQueryRowFrms == 0 {
+		if hasSurrogate && s.queryRowFrames == 0 {
 			return "QUERY_AFTER_FIRST_ROW requires at least one row frame before error in surrogate script"
 		}
 	case contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK:
@@ -677,7 +922,7 @@ func verifyAttemptMatchesCondition(a *observedAttempt, cond contractv1.RetryCond
 			return "WITHOUT_TOKEN_CALLBACK must not configure a multi-token refresh sequence"
 		}
 	case contractv1.RetryCondition_RETRY_CONDITION_UNSPECIFIED:
-		return "condition must not be RETRY_CONDITION_UNSPECIFIED"
+		// Filtered out in checkCoverage before verifyErrorClaim.
 	}
 	return ""
 }
@@ -702,7 +947,10 @@ func isIdempotentWriteProc(proc contractv1.RpcProcedure) bool {
 	return false
 }
 
-func verifyRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int, cond contractv1.RetryCondition, sc *contractv1.Scenario) string {
+func verifyRetryProof(a1 *observedAttempt, s1Opt opt.Val[surrogateView], attempts []*observedAttempt, idx int, cond contractv1.RetryCondition, sc *contractv1.Scenario) string {
+	if sc.GetSdkExpectations() == nil {
+		return "expected_retry = true requires sdk_expectations"
+	}
 	if d := verifyAttemptMatchesCondition(a1, cond, sc); d != "" {
 		return d
 	}
@@ -716,47 +964,76 @@ func verifyRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int,
 	if a2.proc != a1.proc {
 		return fmt.Sprintf("retry attempt uses procedure %s, want %s", a2.proc, a1.proc)
 	}
+	if a2.clientID != a1.clientID {
+		return fmt.Sprintf("retry attempt uses client_id %q, want %q", a2.clientID, a1.clientID)
+	}
+	if !a1.req.equal(a2.req) {
+		return "retry attempt request in client_transcript does not match initial attempt"
+	}
+
+	s1, isSurrogate := s1Opt.Get()
+	var s2 surrogateView
+	if isSurrogate {
+		var ok2 bool
+		s2, ok2 = a2.surrogate.Get()
+		if !ok2 {
+			return "retry attempt has no matching surrogate interaction"
+		}
+		if !s1.req.equal(s2.req) {
+			return "retry attempt request in surrogate script does not match initial attempt"
+		}
+	}
 
 	switch cond {
 	case contractv1.RetryCondition_RETRY_CONDITION_WITH_IDEMPOTENCY_KEY:
-		if !a2.hasIdempotencyKey {
+		if !a2.key.isSet() {
 			return "WITH_IDEMPOTENCY_KEY retry attempt is missing idempotency_key"
 		}
-		sameTranscriptKey := (a1.keySlot != "" && a1.keySlot == a2.keySlot)
-		if !sameTranscriptKey {
-			k1, ok1 := a1.exactKey.Get()
-			k2, ok2 := a2.exactKey.Get()
-			sameTranscriptKey = ok1 && ok2 && k1 == k2
-		}
-		if !sameTranscriptKey {
+		if !a1.key.sameAs(a2.key) {
 			return "WITH_IDEMPOTENCY_KEY retry attempt does not reuse the same idempotency_key slot or value"
 		}
-		if a1.hasSurrogate && a2.hasSurrogate {
-			switch a1.surrogateKey.shape {
-			case keyCaptureAuto, keyEqualsSlot:
-				if a2.surrogateKey.shape != keyEqualsSlot || a2.surrogateKey.value != a1.surrogateKey.value {
-					return fmt.Sprintf("WITH_IDEMPOTENCY_KEY surrogate retry must check equals_slot %q", a1.surrogateKey.value)
+		if isSurrogate {
+			switch k1 := s1.key.(type) {
+			case keyCaptureAuto:
+				k2, ok := s2.key.(keyEqualsSlot)
+				if !ok || k2.slot != k1.slot {
+					return fmt.Sprintf("WITH_IDEMPOTENCY_KEY surrogate retry must check equals_slot %q", k1.slot)
+				}
+			case keyEqualsSlot:
+				k2, ok := s2.key.(keyEqualsSlot)
+				if !ok || k2.slot != k1.slot {
+					return fmt.Sprintf("WITH_IDEMPOTENCY_KEY surrogate retry must check equals_slot %q", k1.slot)
 				}
 			case keyExact:
-				if a2.surrogateKey.shape != keyExact || a2.surrogateKey.value != a1.surrogateKey.value {
+				k2, ok := s2.key.(keyExact)
+				if !ok || k2.value != k1.value {
 					return "WITH_IDEMPOTENCY_KEY surrogate retry must check the same exact_key"
 				}
-			case keyNone, keyMustBeEmpty, keyDiffersSlot:
+			case keyUnset, keyMustBeEmpty, keyDiffersSlot:
 				return "WITH_IDEMPOTENCY_KEY surrogate initial attempt must capture or pin idempotency_key"
 			}
 		}
 
 	case contractv1.RetryCondition_RETRY_CONDITION_WITH_TOKEN_CALLBACK:
+		toks := sc.GetSdkExpectations().GetClientOptions().GetTokenSequence()
 		auth1, ok1 := a1.authHeader.Get()
 		auth2, ok2 := a2.authHeader.Get()
 		if !ok1 || !ok2 || auth1 == auth2 {
 			return "WITH_TOKEN_CALLBACK retry attempt must send a different authorization header"
 		}
-		if a1.hasSurrogate && a2.hasSurrogate {
-			sa1, sok1 := a1.surrogateAuth.Get()
-			sa2, sok2 := a2.surrogateAuth.Get()
+		wantAuth1 := "Bearer " + toks[0]
+		wantAuth2 := "Bearer " + toks[1]
+		if auth1 != wantAuth1 || auth2 != wantAuth2 {
+			return "WITH_TOKEN_CALLBACK client_transcript authorization headers must match sdk_expectations.client_options.token_sequence in order"
+		}
+		if isSurrogate {
+			sa1, sok1 := s1.auth.Get()
+			sa2, sok2 := s2.auth.Get()
 			if !sok1 || !sok2 || sa1 == sa2 {
 				return "WITH_TOKEN_CALLBACK surrogate retry must enforce distinct exact_authorization headers"
+			}
+			if sa1 != wantAuth1 || sa2 != wantAuth2 {
+				return "WITH_TOKEN_CALLBACK surrogate exact_authorization headers must match sdk_expectations.client_options.token_sequence in order"
 			}
 		}
 
@@ -765,8 +1042,8 @@ func verifyRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int,
 			return "WATCH_RECONNECT initial attempt must receive a non-heartbeat watermark before failure"
 		}
 		wantWM := a1.watchWatermarks[len(a1.watchWatermarks)-1]
-		if a1.hasSurrogate {
-			if len(a1.surrogateWatchWMs) == 0 || a1.surrogateWatchWMs[len(a1.surrogateWatchWMs)-1] != wantWM {
+		if isSurrogate {
+			if len(s1.watchWMs) == 0 || s1.watchWMs[len(s1.watchWMs)-1] != wantWM {
 				return "WATCH_RECONNECT surrogate initial attempt watermark does not match client_transcript"
 			}
 		}
@@ -774,8 +1051,8 @@ func verifyRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int,
 		if !ok || gotWM != wantWM {
 			return fmt.Sprintf("WATCH_RECONNECT retry attempt must preserve after_watermark %q", wantWM)
 		}
-		if a2.hasSurrogate {
-			sgotWM, sok := a2.surrogateAfterWM.Get()
+		if isSurrogate {
+			sgotWM, sok := s2.afterWM.Get()
 			if !sok || sgotWM != wantWM {
 				return fmt.Sprintf("WATCH_RECONNECT surrogate retry attempt must enforce after_watermark %q", wantWM)
 			}
@@ -785,13 +1062,21 @@ func verifyRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int,
 		if !a2.consumeOrder.validReconnect() {
 			return "CONSUME_RECONNECT retry attempt must send SubscribeInit, receive SubscribeResult, and then send PullCredit"
 		}
-		if a2.hasSurrogate && !a2.surrogateConsumeOrder.validReconnect() {
+		if isSurrogate && !s2.consumeOrder.validReconnect() {
 			return "CONSUME_RECONNECT surrogate retry must enforce SubscribeInit, SubscribeResult, and then PullCredit"
 		}
 
 	case contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN:
 		if !a2.isReadOnlyOrDryRun() || !a2.readOnlyOrDryRunSurrogateOK() {
 			return "READ_ONLY_OR_DRY_RUN retry attempt must preserve read_only or dry_run"
+		}
+		if a2.key.isSet() {
+			return "READ_ONLY_OR_DRY_RUN retry attempt must not set idempotency_key"
+		}
+		if isSurrogate && isIdempotentWriteProc(a2.proc) {
+			if _, ok := s2.key.(keyMustBeEmpty); !ok {
+				return "READ_ONLY_OR_DRY_RUN surrogate retry must set idempotency_key.must_be_empty = true"
+			}
 		}
 
 	case contractv1.RetryCondition_RETRY_CONDITION_CONTROL_RPC,
@@ -807,7 +1092,7 @@ func verifyRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int,
 	return ""
 }
 
-func verifyNoRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int, cond contractv1.RetryCondition, sc *contractv1.Scenario, actualErr rpcErrInfo) string {
+func verifyNoRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx int, cond contractv1.RetryCondition, sc *contractv1.Scenario, actualErr errorIdentity) string {
 	if d := verifyAttemptMatchesCondition(a1, cond, sc); d != "" {
 		return d
 	}
@@ -817,8 +1102,9 @@ func verifyNoRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx in
 		}
 	}
 	if script := sc.GetServerScript().GetSurrogate(); script != nil {
+		s1, hasSurr := a1.surrogate.Get()
 		isLastStrict := script.GetMatchMode() == contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER &&
-			a1.hasSurrogate && int(a1.surrogateIdx) == len(script.GetInteractions())-1
+			hasSurr && int(s1.idx) == len(script.GetInteractions())-1
 		if !a1.quiescentProcs[a1.proc] && !isLastStrict {
 			return fmt.Sprintf("non-retry surrogate scenario must assert_quiescent for %s or end a STRICT_ORDER script on the failing interaction", a1.proc)
 		}
@@ -827,23 +1113,26 @@ func verifyNoRetryProof(a1 *observedAttempt, attempts []*observedAttempt, idx in
 	if outcome == nil || outcome.GetExpectedError() == nil {
 		return "expected_retry = false requires sdk_expectations.outcome.expected_error"
 	}
-	wantOutcome := makeRPCErrInfo(outcome.GetExpectedError())
-	if !wantOutcome.matchesOutcome(actualErr) {
-		return fmt.Sprintf("sdk_expectations.outcome.expected_error (%s, %q, domain=%q, omit=%v) does not match injected error (%s, %q, domain=%q, omit=%v)",
-			wantOutcome.code, wantOutcome.reason, wantOutcome.domain, wantOutcome.omitErrorInfo,
-			actualErr.code, actualErr.reason, actualErr.domain, actualErr.omitErrorInfo)
+	wantOutcome, ok := makeErrorIdentity(outcome.GetExpectedError())
+	if !ok || !wantOutcome.matchesIdentity(actualErr) {
+		wantDesc := "<none>"
+		if ok {
+			wantDesc = wantOutcome.describe()
+		}
+		return fmt.Sprintf("sdk_expectations.outcome.expected_error %s does not match injected error %s", wantDesc, actualErr.describe())
 	}
-	if !actualErr.omitErrorInfo {
+	if actualInfo, isInfo := actualErr.(infoError); isInfo {
 		if !outcome.GetExpectMetadataPreserved() {
 			return "expected_retry = false on ErrorInfo-bearing error requires sdk_expectations.outcome.expect_metadata_preserved = true"
 		}
-		if !slices.Equal(wantOutcome.metadata, actualErr.metadata) {
+		wantInfo := wantOutcome.(infoError)
+		if !slices.Equal(wantInfo.metadata, actualInfo.metadata) {
 			return "sdk_expectations.outcome.expected_error metadata does not match injected error metadata"
 		}
 	}
 	if cond == contractv1.RetryCondition_RETRY_CONDITION_QUERY_AFTER_FIRST_ROW {
-		if a1.hasSurrogate && a1.surrogateQueryRowCount != a1.queryRowCount {
-			return fmt.Sprintf("QUERY_AFTER_FIRST_ROW surrogate emitted %d row(s), client_transcript expects %d", a1.surrogateQueryRowCount, a1.queryRowCount)
+		if s1, hasSurr := a1.surrogate.Get(); hasSurr && s1.queryRowCount != a1.queryRowCount {
+			return fmt.Sprintf("QUERY_AFTER_FIRST_ROW surrogate emitted %d row(s), client_transcript expects %d", s1.queryRowCount, a1.queryRowCount)
 		}
 		if len(outcome.GetExpectedRows()) != a1.queryRowCount {
 			return fmt.Sprintf("QUERY_AFTER_FIRST_ROW sdk_expectations.outcome.expected_rows count = %d, want %d emitted row(s)", len(outcome.GetExpectedRows()), a1.queryRowCount)

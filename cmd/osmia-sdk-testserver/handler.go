@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -155,14 +154,14 @@ func setResponseHeaders(ctx context.Context, hdrs map[string]string) {
 	}
 }
 
-func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode) error {
+func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode, waiters []*flushWaiter) error {
 	switch mode {
 	case contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE:
 		conn, ok := connFromContext(ctx)
 		if !ok {
 			return connect.NewError(connect.CodeInternal, "missing underlying connection for TCP close")
 		}
-		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := conn.gracefulTCPClose(ctx, waiters); err != nil {
 			return connect.NewError(connect.CodeInternal, "close underlying connection for TCP close")
 		}
 		panic(http.ErrAbortHandler)
@@ -218,7 +217,7 @@ func (h *surrogateHandler) handleUnary(
 	case *contractv1.SurrogateTerminal_RpcError:
 		return nil, rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return nil, executeDisconnect(ctx, res.Disconnect.GetMode())
+		return nil, executeDisconnect(ctx, res.Disconnect.GetMode(), nil)
 	default:
 		return nil, connect.NewError(connect.CodeInternal, "unsupported unary outcome")
 	}

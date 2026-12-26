@@ -10955,7 +10955,7 @@
               "unary": {
                 "request": {
                   "idempotencyKey": {
-                    "captureAutoSlot": "k1"
+                    "mustBeEmpty": true
                   },
                   "dryRun": true,
                   "executeTx": {
@@ -10982,7 +10982,7 @@
               "unary": {
                 "request": {
                   "idempotencyKey": {
-                    "equalsSlot": "k1"
+                    "mustBeEmpty": true
                   },
                   "dryRun": true,
                   "executeTx": {
@@ -11016,7 +11016,6 @@
           "clientId": "client_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-            "idempotencyKeySlot": "k1",
             "request": {
               "dryRun": true,
               "executeTx": {
@@ -11042,7 +11041,6 @@
           "clientId": "client_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-            "idempotencyKeySlot": "k1",
             "request": {
               "dryRun": true,
               "executeTx": {
@@ -11258,10 +11256,88 @@
       "description": "Unknown-reason unavailable on Extend retries.",
       "serverScript": {
         "surrogate": {
-          "matchMode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "matchMode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
           "interactions": [
             {
-              "interactionId": "attempt_1",
+              "interactionId": "consume_handshake",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidiStream": {
+                "steps": [
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "sendServer": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "public.w",
+                          "maxDeliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "sendServer": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-1",
+                          "eventId": "01950000-0000-7000-8000-000000000001",
+                          "seq": "1",
+                          "deliverCount": "1",
+                          "maxDeliver": "5",
+                          "ackWait": "10s",
+                          "columns": [
+                            {
+                              "name": "kind",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "stringValue": "job"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClientHalfClose": true
+                  },
+                  {
+                    "terminate": {
+                      "streamEof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interactionId": "extend_attempt_1",
               "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
@@ -11284,7 +11360,7 @@
               }
             },
             {
-              "interactionId": "attempt_2",
+              "interactionId": "extend_attempt_2",
               "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
@@ -11299,19 +11375,119 @@
                   }
                 }
               }
+            },
+            {
+              "interactionId": "ack_delivery_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotencyKey": {
+                    "captureAutoSlot": "ack_key_1"
+                  },
+                  "executeTx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "stringValue": "rcpt-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "okUnary": {
+                    "executeTx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
             }
           ]
         }
       },
       "clientTranscript": [
         {
-          "stepId": "attempt_1",
-          "clientId": "client_1",
+          "stepId": "open_consume",
+          "clientId": "worker_1",
+          "openBidi": {
+            "streamId": "s1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "stepId": "send_init",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "stepId": "recv_subscribed",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "okMessage": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "maxDeliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "stepId": "send_credit",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "stepId": "recv_message",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "okMessage": {
+                "consume": {
+                  "message": {
+                    "eventId": "01950000-0000-7000-8000-000000000001",
+                    "deliverCount": "1",
+                    "maxDeliver": "5"
+                  }
+                }
+              },
+              "captureReceiptSlot": "r1"
+            }
+          }
+        },
+        {
+          "stepId": "extend_attempt_1",
+          "clientId": "worker_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXTEND",
             "request": {
               "extend": {
-                "receipt": "rcpt-1",
+                "receipt": "$slot:r1",
                 "delivery": "public.w"
               }
             },
@@ -11329,13 +11505,13 @@
           }
         },
         {
-          "stepId": "attempt_2",
-          "clientId": "client_1",
+          "stepId": "extend_attempt_2",
+          "clientId": "worker_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXTEND",
             "request": {
               "extend": {
-                "receipt": "rcpt-1",
+                "receipt": "$slot:r1",
                 "delivery": "public.w"
               }
             },
@@ -11345,22 +11521,99 @@
               }
             }
           }
+        },
+        {
+          "stepId": "ack_delivery",
+          "clientId": "worker_1",
+          "unaryCall": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotencyKeySlot": "ack_key_1",
+            "request": {
+              "executeTx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "stringValue": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "okMessage": {
+                "executeTx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "stepId": "refill_credit",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "stepId": "half_close_consume",
+          "clientId": "worker_1",
+          "closeBidi": {
+            "streamId": "s1",
+            "halfCloseOnly": true
+          }
+        },
+        {
+          "stepId": "recv_eof",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "streamEof": true
+            }
+          }
         }
       ],
       "sdkExpectations": {
         "operation": {
-          "kind": "Extend",
-          "consumerTarget": "public.w"
+          "kind": "Consume",
+          "consumerTarget": "public.w",
+          "consumerConcurrency": 1,
+          "consumerHandlerMode": "hang_until_gate"
         },
         "driverSteps": [
+          {
+            "awaitHandlerGate": "msg_1"
+          },
+          {
+            "advanceUntilNextRpc": {
+              "step": "0.500s",
+              "maxTotal": "10s"
+            }
+          },
           {
             "advanceUntilNextRpc": {
               "step": "0.100s",
               "maxTotal": "5s"
             }
+          },
+          {
+            "releaseHandlerGate": "msg_1"
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expectedCallbackRuns": 1
+        }
       },
       "errorClaims": [
         {
@@ -13930,10 +14183,88 @@
       "description": "Transport disconnect (tcp_close) on Extend retries.",
       "serverScript": {
         "surrogate": {
-          "matchMode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "matchMode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
           "interactions": [
             {
-              "interactionId": "attempt_1",
+              "interactionId": "consume_handshake",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidiStream": {
+                "steps": [
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "sendServer": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "public.w",
+                          "maxDeliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "sendServer": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-1",
+                          "eventId": "01950000-0000-7000-8000-000000000001",
+                          "seq": "1",
+                          "deliverCount": "1",
+                          "maxDeliver": "5",
+                          "ackWait": "10s",
+                          "columns": [
+                            {
+                              "name": "kind",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "stringValue": "job"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClientHalfClose": true
+                  },
+                  {
+                    "terminate": {
+                      "streamEof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interactionId": "extend_attempt_1",
               "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
@@ -13950,7 +14281,7 @@
               }
             },
             {
-              "interactionId": "attempt_2",
+              "interactionId": "extend_attempt_2",
               "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
@@ -13965,19 +14296,119 @@
                   }
                 }
               }
+            },
+            {
+              "interactionId": "ack_delivery_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotencyKey": {
+                    "captureAutoSlot": "ack_key_1"
+                  },
+                  "executeTx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "stringValue": "rcpt-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "okUnary": {
+                    "executeTx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
             }
           ]
         }
       },
       "clientTranscript": [
         {
-          "stepId": "attempt_1",
-          "clientId": "client_1",
+          "stepId": "open_consume",
+          "clientId": "worker_1",
+          "openBidi": {
+            "streamId": "s1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "stepId": "send_init",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "stepId": "recv_subscribed",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "okMessage": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "maxDeliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "stepId": "send_credit",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "stepId": "recv_message",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "okMessage": {
+                "consume": {
+                  "message": {
+                    "eventId": "01950000-0000-7000-8000-000000000001",
+                    "deliverCount": "1",
+                    "maxDeliver": "5"
+                  }
+                }
+              },
+              "captureReceiptSlot": "r1"
+            }
+          }
+        },
+        {
+          "stepId": "extend_attempt_1",
+          "clientId": "worker_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXTEND",
             "request": {
               "extend": {
-                "receipt": "rcpt-1",
+                "receipt": "$slot:r1",
                 "delivery": "public.w"
               }
             },
@@ -13987,13 +14418,30 @@
           }
         },
         {
-          "stepId": "attempt_2",
-          "clientId": "client_1",
+          "stepId": "consume_dropped_by_tcp_close",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "transportError": true
+            }
+          }
+        },
+        {
+          "stepId": "close_dropped_consume",
+          "clientId": "worker_1",
+          "closeBidi": {
+            "streamId": "s1"
+          }
+        },
+        {
+          "stepId": "extend_attempt_2",
+          "clientId": "worker_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXTEND",
             "request": {
               "extend": {
-                "receipt": "rcpt-1",
+                "receipt": "$slot:r1",
                 "delivery": "public.w"
               }
             },
@@ -14003,22 +14451,69 @@
               }
             }
           }
+        },
+        {
+          "stepId": "ack_delivery",
+          "clientId": "worker_1",
+          "unaryCall": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotencyKeySlot": "ack_key_1",
+            "request": {
+              "executeTx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "stringValue": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "okMessage": {
+                "executeTx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
         }
       ],
       "sdkExpectations": {
         "operation": {
-          "kind": "Extend",
-          "consumerTarget": "public.w"
+          "kind": "Consume",
+          "consumerTarget": "public.w",
+          "consumerConcurrency": 1,
+          "consumerHandlerMode": "hang_until_gate"
         },
         "driverSteps": [
+          {
+            "awaitHandlerGate": "msg_1"
+          },
+          {
+            "advanceUntilNextRpc": {
+              "step": "0.500s",
+              "maxTotal": "10s"
+            }
+          },
           {
             "advanceUntilNextRpc": {
               "step": "0.100s",
               "maxTotal": "5s"
             }
+          },
+          {
+            "releaseHandlerGate": "msg_1"
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expectedCallbackRuns": 1
+        }
       }
     },
     {
@@ -15007,10 +15502,88 @@
       "description": "Transport disconnect (http2_rst_stream) on Extend retries.",
       "serverScript": {
         "surrogate": {
-          "matchMode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "matchMode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
           "interactions": [
             {
-              "interactionId": "attempt_1",
+              "interactionId": "consume_handshake",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidiStream": {
+                "steps": [
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "sendServer": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "public.w",
+                          "maxDeliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "sendServer": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-1",
+                          "eventId": "01950000-0000-7000-8000-000000000001",
+                          "seq": "1",
+                          "deliverCount": "1",
+                          "maxDeliver": "5",
+                          "ackWait": "10s",
+                          "columns": [
+                            {
+                              "name": "kind",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "stringValue": "job"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClient": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expectClientHalfClose": true
+                  },
+                  {
+                    "terminate": {
+                      "streamEof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interactionId": "extend_attempt_1",
               "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
@@ -15027,7 +15600,7 @@
               }
             },
             {
-              "interactionId": "attempt_2",
+              "interactionId": "extend_attempt_2",
               "procedure": "RPC_PROCEDURE_EXTEND",
               "unary": {
                 "request": {
@@ -15042,19 +15615,119 @@
                   }
                 }
               }
+            },
+            {
+              "interactionId": "ack_delivery_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotencyKey": {
+                    "captureAutoSlot": "ack_key_1"
+                  },
+                  "executeTx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "stringValue": "rcpt-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "okUnary": {
+                    "executeTx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
             }
           ]
         }
       },
       "clientTranscript": [
         {
-          "stepId": "attempt_1",
-          "clientId": "client_1",
+          "stepId": "open_consume",
+          "clientId": "worker_1",
+          "openBidi": {
+            "streamId": "s1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "stepId": "send_init",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "stepId": "recv_subscribed",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "okMessage": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "maxDeliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "stepId": "send_credit",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "stepId": "recv_message",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "okMessage": {
+                "consume": {
+                  "message": {
+                    "eventId": "01950000-0000-7000-8000-000000000001",
+                    "deliverCount": "1",
+                    "maxDeliver": "5"
+                  }
+                }
+              },
+              "captureReceiptSlot": "r1"
+            }
+          }
+        },
+        {
+          "stepId": "extend_attempt_1",
+          "clientId": "worker_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXTEND",
             "request": {
               "extend": {
-                "receipt": "rcpt-1",
+                "receipt": "$slot:r1",
                 "delivery": "public.w"
               }
             },
@@ -15064,13 +15737,13 @@
           }
         },
         {
-          "stepId": "attempt_2",
-          "clientId": "client_1",
+          "stepId": "extend_attempt_2",
+          "clientId": "worker_1",
           "unaryCall": {
             "procedure": "RPC_PROCEDURE_EXTEND",
             "request": {
               "extend": {
-                "receipt": "rcpt-1",
+                "receipt": "$slot:r1",
                 "delivery": "public.w"
               }
             },
@@ -15080,22 +15753,99 @@
               }
             }
           }
+        },
+        {
+          "stepId": "ack_delivery",
+          "clientId": "worker_1",
+          "unaryCall": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotencyKeySlot": "ack_key_1",
+            "request": {
+              "executeTx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "stringValue": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "okMessage": {
+                "executeTx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "stepId": "refill_credit",
+          "clientId": "worker_1",
+          "sendBidi": {
+            "streamId": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "stepId": "half_close_consume",
+          "clientId": "worker_1",
+          "closeBidi": {
+            "streamId": "s1",
+            "halfCloseOnly": true
+          }
+        },
+        {
+          "stepId": "recv_eof",
+          "clientId": "worker_1",
+          "recvBidi": {
+            "streamId": "s1",
+            "expect": {
+              "streamEof": true
+            }
+          }
         }
       ],
       "sdkExpectations": {
         "operation": {
-          "kind": "Extend",
-          "consumerTarget": "public.w"
+          "kind": "Consume",
+          "consumerTarget": "public.w",
+          "consumerConcurrency": 1,
+          "consumerHandlerMode": "hang_until_gate"
         },
         "driverSteps": [
+          {
+            "awaitHandlerGate": "msg_1"
+          },
+          {
+            "advanceUntilNextRpc": {
+              "step": "0.500s",
+              "maxTotal": "10s"
+            }
+          },
           {
             "advanceUntilNextRpc": {
               "step": "0.100s",
               "maxTotal": "5s"
             }
+          },
+          {
+            "releaseHandlerGate": "msg_1"
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expectedCallbackRuns": 1
+        }
       }
     },
     {
@@ -16094,6 +16844,87 @@
                 "request": {
                   "idempotencyKey": {
                     "captureAutoSlot": "k1"
+                  },
+                  "executeTx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "rpcError": {
+                    "code": "UNAVAILABLE",
+                    "reason": "LEADER_UNAVAILABLE",
+                    "domain": "osmiadb",
+                    "message": "leader_unavailable"
+                  }
+                }
+              }
+            },
+            {
+              "interactionId": "attempt_2_optional",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "idempotencyKey": {
+                    "equalsSlot": "k1"
+                  },
+                  "executeTx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "rpcError": {
+                    "code": "UNAVAILABLE",
+                    "reason": "LEADER_UNAVAILABLE",
+                    "domain": "osmiadb",
+                    "message": "leader_unavailable"
+                  }
+                }
+              }
+            },
+            {
+              "interactionId": "attempt_3_optional",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "idempotencyKey": {
+                    "equalsSlot": "k1"
+                  },
+                  "executeTx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "rpcError": {
+                    "code": "UNAVAILABLE",
+                    "reason": "LEADER_UNAVAILABLE",
+                    "domain": "osmiadb",
+                    "message": "leader_unavailable"
+                  }
+                }
+              }
+            },
+            {
+              "interactionId": "attempt_4_optional",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "idempotencyKey": {
+                    "equalsSlot": "k1"
                   },
                   "executeTx": {
                     "steps": [

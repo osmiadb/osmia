@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -1788,5 +1789,196 @@ func TestUnexpectedCloneRPCRecordsViolation(t *testing.T) {
 	}
 	if len(fin.GetViolations()) != 1 || fin.GetViolations()[0].GetProcedure() != contractv1.RpcProcedure_RPC_PROCEDURE_UNSPECIFIED || fin.GetViolations()[0].GetDetail() != "unexpected DatabaseService.Clone RPC" {
 		t.Fatalf("violations = %+v, want single Clone RPC violation", fin.GetViolations())
+	}
+}
+
+func TestServerStreamFramesThenTCPClose(t *testing.T) {
+	cl := startWithClients(t)
+	largeVal := strings.Repeat("x", 20<<10)
+	if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+		Script: &contractv1.SurrogateScript{
+			MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+			Interactions: []*contractv1.SurrogateInteraction{
+				{
+					InteractionId: "query_then_close",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+					Exchange: &contractv1.SurrogateInteraction_ServerStream{
+						ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Columns: []*osmiav1.Column{{Name: "payload", Type: "STRING"}},
+									Rows:    []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: "row1"}}}}},
+								}}},
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: largeVal}}}}},
+								}}},
+							},
+							Terminal: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_Disconnect{
+									Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+								},
+							},
+						},
+					},
+				},
+				{
+					InteractionId: "watch_then_close",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+					Exchange: &contractv1.SurrogateInteraction_ServerStream{
+						ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{
+								{Message: &contractv1.SurrogateResponseMessage_Watch{Watch: &osmiav1.WatchResponse{
+									State:     osmiav1.WatchState_WATCH_STATE_WATCHING,
+									Watermark: "w1",
+								}}},
+							},
+							Terminal: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_Disconnect{
+									Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+								},
+							},
+						},
+					},
+				},
+				{
+					InteractionId: "consume_then_close",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+					Exchange: &contractv1.SurrogateInteraction_BidiStream{
+						BidiStream: &contractv1.BidiStreamExchange{
+							Steps: []*contractv1.BidiStreamStep{
+								{Step: &contractv1.BidiStreamStep_ExpectClient{ExpectClient: &contractv1.BidiClientFrameMatch{
+									Frame: &contractv1.BidiClientFrameMatch_Consume{Consume: &osmiav1.ConsumeRequest{
+										Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.w"}},
+									}},
+								}}},
+								{Step: &contractv1.BidiStreamStep_SendServer{SendServer: &contractv1.SurrogateResponseMessage{
+									Message: &contractv1.SurrogateResponseMessage_Consume{Consume: &osmiav1.ConsumeResponse{
+										Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: "public.w", MaxDeliver: 5}},
+									}},
+								}}},
+								{Step: &contractv1.BidiStreamStep_Terminate{Terminate: &contractv1.SurrogateTerminal{
+									Result: &contractv1.SurrogateTerminal_Disconnect{
+										Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+									},
+								}}},
+							},
+						},
+					},
+				},
+				{
+					InteractionId: "after_all_closes",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+					Exchange: &contractv1.SurrogateInteraction_Unary{
+						Unary: &contractv1.UnaryExchange{
+							Outcome: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_OkUnary{
+									OkUnary: &contractv1.SurrogateResponseMessage{
+										Message: &contractv1.SurrogateResponseMessage_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoResponse{Version: "ok"}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("LoadScript: %v", err)
+	}
+
+	// Query: 2 frames (small + >16 KiB split across HTTP/2 DATA frames), then TCP_CLOSE.
+	qCl := newTestClients(t, cl.addr, connecthttp.WithGRPC())
+	qs, err := qCl.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT payload FROM t"})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	f1, err := qs.Receive()
+	if err != nil || f1.GetRows()[0].GetValues()[0].GetStringValue() != "row1" {
+		t.Fatalf("query frame 1 = (%+v, %v), want row1", f1, err)
+	}
+	f2, err := qs.Receive()
+	if err != nil || f2.GetRows()[0].GetValues()[0].GetStringValue() != largeVal {
+		t.Fatalf("query frame 2 err = %v, len = %d, want %d", err, len(f2.GetRows()[0].GetValues()[0].GetStringValue()), len(largeVal))
+	}
+	if _, err := qs.Receive(); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("query terminal err = %v, want non-EOF transport error", err)
+	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
+		t.Fatalf("query terminal expected no ErrorInfo, got %v", err)
+	}
+	_ = qs.Close()
+
+	// Watch: 1 frame, then TCP_CLOSE.
+	wCl := newTestClients(t, cl.addr, connecthttp.WithGRPC())
+	ws, err := wCl.db.Watch(t.Context(), &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	wf, err := ws.Receive()
+	if err != nil || wf.GetWatermark() != "w1" || wf.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+		t.Fatalf("watch frame 1 = (%+v, %v), want WATCHING/w1", wf, err)
+	}
+	if _, err := ws.Receive(); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("watch terminal err = %v, want non-EOF transport error", err)
+	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
+		t.Fatalf("watch terminal expected no ErrorInfo, got %v", err)
+	}
+	_ = ws.Close()
+
+	// Bidi Consume: Subscribed frame, then TCP_CLOSE.
+	cCl := newTestClients(t, cl.addr, connecthttp.WithGRPC())
+	cs, err := cCl.db.Consume(t.Context())
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if err := cs.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.w"}}}); err != nil {
+		t.Fatalf("send init: %v", err)
+	}
+	cf, err := cs.Receive()
+	if err != nil || cf.GetSubscribed().GetTarget() != "public.w" {
+		t.Fatalf("consume frame 1 = (%+v, %v), want subscribed public.w", cf, err)
+	}
+	if _, err := cs.Receive(); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("consume terminal err = %v, want non-EOF transport error", err)
+	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
+		t.Fatalf("consume terminal expected no ErrorInfo, got %v", err)
+	}
+	_ = cs.Close()
+
+	// Fresh RPC succeeds after all three closes.
+	info, err := qCl.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
+	if err != nil || info.GetVersion() != "ok" {
+		t.Fatalf("GetServerInfo = (%+v, %v), want ok", info, err)
+	}
+}
+
+func TestH2DataParserChunkedAndPadded(t *testing.T) {
+	t.Parallel()
+	var wire bytes.Buffer
+	writeFrame := func(ftype, flags byte, sid uint32, payload []byte) {
+		var hdr [h2FrameHeaderLen]byte
+		hdr[0] = byte(len(payload) >> 16)
+		hdr[1] = byte(len(payload) >> 8)
+		hdr[2] = byte(len(payload))
+		hdr[3] = ftype
+		hdr[4] = flags
+		binary.BigEndian.PutUint32(hdr[5:9], sid)
+		wire.Write(hdr[:])
+		wire.Write(payload)
+	}
+	// Non-DATA frame followed by padded DATA frame split across 1-byte writes.
+	writeFrame(0x04, 0x00, 0, []byte{1, 2, 3, 4, 5, 6})
+	writeFrame(h2FrameTypeData, h2FlagPadded, 3, append([]byte{2}, append([]byte("hello"), 0, 0)...))
+	writeFrame(h2FrameTypeData, 0x00, 5, []byte("world"))
+
+	var p h2DataParser
+	got := map[uint32][]byte{}
+	raw := wire.Bytes()
+	for i := range len(raw) {
+		p.feed(raw[i:i+1], func(sid uint32, data []byte) {
+			got[sid] = append(got[sid], data...)
+		})
+	}
+	if string(got[3]) != "hello" || string(got[5]) != "world" || len(got[0]) != 0 {
+		t.Fatalf("parsed DATA = %v, want map[3:hello 5:world]", got)
 	}
 }

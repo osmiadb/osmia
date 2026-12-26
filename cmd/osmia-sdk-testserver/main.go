@@ -59,10 +59,10 @@ const (
 type connContextKey struct{}
 
 type connHolder struct {
-	conn net.Conn
+	conn *trackedConn
 }
 
-func connFromContext(ctx context.Context) (net.Conn, bool) {
+func connFromContext(ctx context.Context) (*trackedConn, bool) {
 	holder, ok := ctx.Value(connContextKey{}).(connHolder)
 	return holder.conn, ok && holder.conn != nil
 }
@@ -101,12 +101,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		initial = loaded
 	}
 
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", *listenAddr)
+	tcpAddr, err := net.ResolveTCPAddr("tcp", *listenAddr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "osmia-sdk-testserver: resolve %s: %v\n", *listenAddr, err)
+		return exitError
+	}
+	tcpLn, err := net.ListenTCP("tcp", tcpAddr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "osmia-sdk-testserver: listen %s: %v\n", *listenAddr, err)
 		return exitError
 	}
+	ln := trackedListener{TCPListener: tcpLn}
 
 	engine := newScriptEngine()
 	if initial != nil {
@@ -185,7 +190,8 @@ func newHTTPServer(baseCtx context.Context, engine *scriptEngine) *http.Server {
 			return baseCtx
 		},
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
-			return context.WithValue(ctx, connContextKey{}, connHolder{conn: conn})
+			tc, _ := conn.(*trackedConn)
+			return context.WithValue(ctx, connContextKey{}, connHolder{conn: tc})
 		},
 		ReadHeaderTimeout: readHeaderTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,

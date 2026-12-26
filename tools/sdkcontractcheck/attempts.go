@@ -1,58 +1,246 @@
 package main
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"google.golang.org/protobuf/proto"
 )
 
-type outcomeKind uint8
-
-const (
-	outcomeNone outcomeKind = iota
-	outcomeOK
-	outcomeStreamEOF
-	outcomeRPCError
-	outcomeTransportError
+type (
+	clientID    string
+	errorDomain string
 )
 
-type keyShape uint8
+type attemptKey interface {
+	isAttemptKey()
+	isSet() bool
+	sameAs(other attemptKey) bool
+}
 
-const (
-	keyNone keyShape = iota
-	keyMustBeEmpty
-	keyExact
-	keyCaptureAuto
-	keyEqualsSlot
-	keyDiffersSlot
-)
+type noAttemptKey struct{}
 
-type keyExpectInfo struct {
-	shape keyShape
+func (noAttemptKey) isAttemptKey()          {}
+func (noAttemptKey) isSet() bool            { return false }
+func (noAttemptKey) sameAs(attemptKey) bool { return false }
+
+type slotAttemptKey struct {
+	slot slotName
+}
+
+func (slotAttemptKey) isAttemptKey() {}
+func (slotAttemptKey) isSet() bool   { return true }
+func (k slotAttemptKey) sameAs(other attemptKey) bool {
+	o, ok := other.(slotAttemptKey)
+	return ok && k.slot == o.slot
+}
+
+type exactAttemptKey struct {
 	value string
 }
 
-func extractKeyExpectInfo(ke *contractv1.KeyExpectation) keyExpectInfo {
+func (exactAttemptKey) isAttemptKey() {}
+func (exactAttemptKey) isSet() bool   { return true }
+func (k exactAttemptKey) sameAs(other attemptKey) bool {
+	o, ok := other.(exactAttemptKey)
+	return ok && k.value == o.value
+}
+
+type keyExpect interface {
+	isKeyExpect()
+}
+
+type keyUnset struct{}
+
+func (keyUnset) isKeyExpect() {}
+
+type keyMustBeEmpty struct{}
+
+func (keyMustBeEmpty) isKeyExpect() {}
+
+type keyExact struct {
+	value string
+}
+
+func (keyExact) isKeyExpect() {}
+
+type keyCaptureAuto struct {
+	slot slotName
+}
+
+func (keyCaptureAuto) isKeyExpect() {}
+
+type keyEqualsSlot struct {
+	slot slotName
+}
+
+func (keyEqualsSlot) isKeyExpect() {}
+
+type keyDiffersSlot struct {
+	slot slotName
+}
+
+func (keyDiffersSlot) isKeyExpect() {}
+
+func extractKeyExpect(ke *contractv1.KeyExpectation) keyExpect {
 	if ke == nil {
-		return keyExpectInfo{shape: keyNone}
+		return keyUnset{}
 	}
 	switch r := ke.GetRule().(type) {
 	case *contractv1.KeyExpectation_MustBeEmpty:
 		if r.MustBeEmpty {
-			return keyExpectInfo{shape: keyMustBeEmpty}
+			return keyMustBeEmpty{}
 		}
 	case *contractv1.KeyExpectation_ExactKey:
-		return keyExpectInfo{shape: keyExact, value: r.ExactKey}
+		return keyExact{value: r.ExactKey}
 	case *contractv1.KeyExpectation_CaptureAutoSlot:
-		return keyExpectInfo{shape: keyCaptureAuto, value: r.CaptureAutoSlot}
+		return keyCaptureAuto{slot: slotName(r.CaptureAutoSlot)}
 	case *contractv1.KeyExpectation_EqualsSlot:
-		return keyExpectInfo{shape: keyEqualsSlot, value: r.EqualsSlot}
+		return keyEqualsSlot{slot: slotName(r.EqualsSlot)}
 	case *contractv1.KeyExpectation_DiffersFromSlot:
-		return keyExpectInfo{shape: keyDiffersSlot, value: r.DiffersFromSlot}
+		return keyDiffersSlot{slot: slotName(r.DiffersFromSlot)}
 	}
-	return keyExpectInfo{shape: keyNone}
+	return keyUnset{}
+}
+
+type attemptOutcome interface {
+	isAttemptOutcome()
+}
+
+type outcomeUnset struct{}
+
+func (outcomeUnset) isAttemptOutcome() {}
+
+type outcomeOK struct{}
+
+func (outcomeOK) isAttemptOutcome() {}
+
+type outcomeStreamEOF struct{}
+
+func (outcomeStreamEOF) isAttemptOutcome() {}
+
+type outcomeRPCError struct {
+	err errorIdentity
+}
+
+func (outcomeRPCError) isAttemptOutcome() {}
+
+type outcomeTransportError struct{}
+
+func (outcomeTransportError) isAttemptOutcome() {}
+
+type surrogateTerminal interface {
+	isSurrogateTerminal()
+}
+
+type surrNoTerminal struct{}
+
+func (surrNoTerminal) isSurrogateTerminal() {}
+
+type surrOKUnary struct{}
+
+func (surrOKUnary) isSurrogateTerminal() {}
+
+type surrStreamEOF struct{}
+
+func (surrStreamEOF) isSurrogateTerminal() {}
+
+type surrRPCError struct {
+	err errorIdentity
+}
+
+func (surrRPCError) isSurrogateTerminal() {}
+
+type surrDisconnect struct {
+	mode contractv1.DisconnectMode
+}
+
+func (surrDisconnect) isSurrogateTerminal() {}
+
+type normalizedRequest interface {
+	isNormalizedRequest()
+	equal(other normalizedRequest) bool
+}
+
+type noRequest struct{}
+
+func (noRequest) isNormalizedRequest() {}
+func (noRequest) equal(other normalizedRequest) bool {
+	_, ok := other.(noRequest)
+	return ok
+}
+
+type unaryOrStreamReq struct {
+	match *contractv1.UnaryRequestMatch
+}
+
+func (unaryOrStreamReq) isNormalizedRequest() {}
+func (r unaryOrStreamReq) equal(other normalizedRequest) bool {
+	o, ok := other.(unaryOrStreamReq)
+	return ok && proto.Equal(r.match, o.match)
+}
+
+type bidiOpeningReq struct {
+	frame proto.Message
+}
+
+func (bidiOpeningReq) isNormalizedRequest() {}
+func (r bidiOpeningReq) equal(other normalizedRequest) bool {
+	o, ok := other.(bidiOpeningReq)
+	return ok && proto.Equal(r.frame, o.frame)
+}
+
+func normalizeUnaryRequest(req *contractv1.UnaryRequestMatch) normalizedRequest {
+	if req == nil {
+		return noRequest{}
+	}
+	c := proto.Clone(req).(*contractv1.UnaryRequestMatch)
+	c.IdempotencyKey = nil
+	switch p := c.GetPayload().(type) {
+	case *contractv1.UnaryRequestMatch_Watch:
+		if p.Watch != nil {
+			p.Watch.AfterWatermark = ""
+		}
+	case *contractv1.UnaryRequestMatch_ExecuteTx:
+		if p.ExecuteTx != nil {
+			p.ExecuteTx.IdempotencyKey = ""
+		}
+	case *contractv1.UnaryRequestMatch_ExecuteCatalogTx:
+		if p.ExecuteCatalogTx != nil {
+			p.ExecuteCatalogTx.IdempotencyKey = ""
+		}
+	case *contractv1.UnaryRequestMatch_StartJob:
+		if p.StartJob != nil {
+			p.StartJob.IdempotencyKey = ""
+		}
+	case *contractv1.UnaryRequestMatch_Query,
+		*contractv1.UnaryRequestMatch_Extend,
+		*contractv1.UnaryRequestMatch_Control,
+		*contractv1.UnaryRequestMatch_ControlJob,
+		*contractv1.UnaryRequestMatch_GetServerInfo,
+		nil:
+	}
+	return unaryOrStreamReq{match: c}
+}
+
+func normalizeTxBegin(begin *osmiav1.BeginTx) normalizedRequest {
+	if begin == nil {
+		return noRequest{}
+	}
+	c := proto.Clone(begin).(*osmiav1.BeginTx)
+	c.IdempotencyKey = ""
+	return bidiOpeningReq{frame: c}
+}
+
+func normalizeConsumeInit(init *osmiav1.SubscribeInit) normalizedRequest {
+	if init == nil {
+		return noRequest{}
+	}
+	return bidiOpeningReq{frame: proto.Clone(init).(*osmiav1.SubscribeInit)}
 }
 
 type consumeOrderState struct {
@@ -92,52 +280,67 @@ func (s consumeOrderState) validReconnect() bool {
 	return s.initFirst && s.sawSubscribed && !s.creditBefore && s.creditAfter
 }
 
-type observedAttempt struct {
-	proc              contractv1.RpcProcedure
-	startPos          eventPos
-	endPos            eventPos
-	errorPos          eventPos
-	hasIdempotencyKey bool
-	keySlot           slotName
-	exactKey          opt.Val[string]
-	authHeader        opt.Val[string]
-	readOnly          bool
-	dryRun            bool
-	afterWatermark    opt.Val[string]
-	queryFramesTotal  int
-	queryRowFrames    int
-	queryRowCount     int
-	watchWatermarks   []string
-	consumeOrder      consumeOrderState
-	outcome           outcomeKind
-	rpcErr            opt.Val[rpcErrInfo]
-	quiescentProcs    map[contractv1.RpcProcedure]bool
-	// Linked surrogate interaction fields when server_script is surrogate.
-	hasSurrogate           bool
-	surrogateIdx           interactionIdx
-	surrogateErr           opt.Val[rpcErrInfo]
-	surrogateDisc          opt.Val[contractv1.DisconnectMode]
-	surrogateKey           keyExpectInfo
-	surrogateAuth          opt.Val[string]
-	surrogateReadOnly      bool
-	surrogateDryRun        bool
-	surrogateAfterWM       opt.Val[string]
-	surrogateQueryTotal    int
-	surrogateQueryRowFrms  int
-	surrogateQueryRowCount int
-	surrogateWatchWMs      []string
-	surrogateConsumeOrder  consumeOrderState
+type surrogateView struct {
+	idx            interactionIdx
+	req            normalizedRequest
+	terminal       surrogateTerminal
+	key            keyExpect
+	auth           opt.Val[string]
+	readOnly       bool
+	dryRun         bool
+	afterWM        opt.Val[string]
+	queryTotal     int
+	queryRowFrames int
+	queryRowCount  int
+	watchWMs       []string
+	consumeOrder   consumeOrderState
 }
 
-func (a *observedAttempt) matchesError(target claimTarget, wantErr rpcErrInfo) bool {
-	gotErr, ok := a.rpcErr.Get()
-	if !ok || a.outcome != outcomeRPCError {
-		return false
+type observedAttempt struct {
+	proc             contractv1.RpcProcedure
+	clientID         clientID
+	startPos         eventPos
+	endPos           eventPos
+	errorPos         eventPos
+	key              attemptKey
+	req              normalizedRequest
+	authHeader       opt.Val[string]
+	readOnly         bool
+	dryRun           bool
+	afterWatermark   opt.Val[string]
+	queryFramesTotal int
+	queryRowFrames   int
+	queryRowCount    int
+	watchWatermarks  []string
+	consumeOrder     consumeOrderState
+	outcome          attemptOutcome
+	quiescentProcs   map[contractv1.RpcProcedure]bool
+	surrogate        opt.Val[surrogateView]
+}
+
+func (a *observedAttempt) matchesError(target claimTarget, wantErr errorIdentity) (errorIdentity, bool) {
+	rpcErr, ok := a.outcome.(outcomeRPCError)
+	if !ok {
+		return nil, false
 	}
-	if target.isFallback() {
-		return gotErr.code == wantErr.code
+	switch t := target.(type) {
+	case codeFallbackTarget:
+		if rpcErr.err.errCode() == t.code {
+			return rpcErr.err, true
+		}
+		return nil, false
+	case otherFallbackTarget:
+		if rpcErr.err.errCode() == t.code {
+			return rpcErr.err, true
+		}
+		return nil, false
+	case reasonTarget, codeOnlyRowTarget:
+		if rpcErr.err.matchesIdentity(wantErr) {
+			return rpcErr.err, true
+		}
+		return nil, false
 	}
-	return gotErr.matchesIdentity(wantErr)
+	return nil, false
 }
 
 func (a *observedAttempt) isReadOnlyOrDryRun() bool {
@@ -148,13 +351,14 @@ func (a *observedAttempt) isReadOnlyOrDryRun() bool {
 }
 
 func (a *observedAttempt) readOnlyOrDryRunSurrogateOK() bool {
-	if !a.hasSurrogate || a.proc == contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO {
+	s, hasSurrogate := a.surrogate.Get()
+	if !hasSurrogate || a.proc == contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO {
 		return true
 	}
-	if a.readOnly && a.surrogateReadOnly {
+	if a.readOnly && s.readOnly {
 		return true
 	}
-	if a.dryRun && a.surrogateDryRun {
+	if a.dryRun && s.dryRun {
 		return true
 	}
 	return false
@@ -189,85 +393,105 @@ func resolveTranscriptWatermark(raw string, watermarks map[slotName]string) opt.
 	return opt.Some(raw)
 }
 
-func attachSurrogateInteraction(a *observedAttempt, idx interactionIdx, it *contractv1.SurrogateInteraction) {
-	a.hasSurrogate = true
-	a.surrogateIdx = idx
+func buildSurrogateView(idx interactionIdx, it *contractv1.SurrogateInteraction) surrogateView {
+	s := surrogateView{
+		idx:      idx,
+		req:      noRequest{},
+		terminal: surrNoTerminal{},
+		key:      keyUnset{},
+	}
 	if auth := strings.TrimSpace(it.GetHeaders().GetExactAuthorization()); auth != "" {
-		a.surrogateAuth = opt.Some(auth)
+		s.auth = opt.Some(auth)
 	}
 	switch ex := it.GetExchange().(type) {
 	case *contractv1.SurrogateInteraction_Unary:
 		if req := ex.Unary.GetRequest(); req != nil {
-			a.surrogateKey = extractKeyExpectInfo(req.GetIdempotencyKey())
-			a.surrogateReadOnly = req.GetReadOnly() || req.GetExecuteTx().GetReadOnly()
-			a.surrogateDryRun = req.GetDryRun() || req.GetExecuteTx().GetDryRun() || req.GetExecuteCatalogTx().GetDryRun() || req.GetStartJob().GetDryRun()
+			s.req = normalizeUnaryRequest(req)
+			s.key = extractKeyExpect(req.GetIdempotencyKey())
+			s.readOnly = req.GetReadOnly() || req.GetExecuteTx().GetReadOnly()
+			s.dryRun = req.GetDryRun() || req.GetExecuteTx().GetDryRun() || req.GetExecuteCatalogTx().GetDryRun() || req.GetStartJob().GetDryRun()
 		}
-		attachSurrogateTerminal(a, ex.Unary.GetOutcome())
+		s.terminal = extractSurrogateTerminal(ex.Unary.GetOutcome())
 	case *contractv1.SurrogateInteraction_ServerStream:
 		if req := ex.ServerStream.GetRequest(); req != nil {
-			a.surrogateReadOnly = req.GetReadOnly()
-			a.surrogateDryRun = req.GetDryRun()
+			s.req = normalizeUnaryRequest(req)
+			s.readOnly = req.GetReadOnly()
+			s.dryRun = req.GetDryRun()
 			if w := req.GetWatch(); w != nil && w.GetAfterWatermark() != "" {
-				a.surrogateAfterWM = opt.Some(w.GetAfterWatermark())
+				s.afterWM = opt.Some(w.GetAfterWatermark())
 			}
 		}
 		for _, fr := range ex.ServerStream.GetFrames() {
 			if q := fr.GetQuery(); q != nil {
-				a.surrogateQueryTotal++
+				s.queryTotal++
 				if len(q.GetRows()) > 0 {
-					a.surrogateQueryRowFrms++
-					a.surrogateQueryRowCount += len(q.GetRows())
+					s.queryRowFrames++
+					s.queryRowCount += len(q.GetRows())
 				}
 			}
 			if w := fr.GetWatch(); w != nil && w.GetState() != osmiav1.WatchState_WATCH_STATE_HEARTBEAT && w.GetWatermark() != "" {
-				a.surrogateWatchWMs = append(a.surrogateWatchWMs, w.GetWatermark())
+				s.watchWMs = append(s.watchWMs, w.GetWatermark())
 			}
 		}
-		attachSurrogateTerminal(a, ex.ServerStream.GetTerminal())
+		s.terminal = extractSurrogateTerminal(ex.ServerStream.GetTerminal())
 	case *contractv1.SurrogateInteraction_BidiStream:
 		for _, step := range ex.BidiStream.GetSteps() {
 			switch st := step.GetStep().(type) {
 			case *contractv1.BidiStreamStep_ExpectClient:
 				ec := st.ExpectClient
 				if ec.GetBeginIdempotencyKey() != nil {
-					a.surrogateKey = extractKeyExpectInfo(ec.GetBeginIdempotencyKey())
+					s.key = extractKeyExpect(ec.GetBeginIdempotencyKey())
 				}
 				if tx := ec.GetTransaction(); tx != nil && tx.GetBegin() != nil {
-					if tx.GetBegin().GetReadOnly() {
-						a.surrogateReadOnly = true
+					if _, unset := s.req.(noRequest); unset {
+						s.req = normalizeTxBegin(tx.GetBegin())
 					}
-					if a.surrogateKey.shape == keyNone && tx.GetBegin().GetIdempotencyKey() != "" {
-						a.surrogateKey = keyExpectInfo{shape: keyExact, value: tx.GetBegin().GetIdempotencyKey()}
+					if tx.GetBegin().GetReadOnly() {
+						s.readOnly = true
+					}
+					if _, unset := s.key.(keyUnset); unset && tx.GetBegin().GetIdempotencyKey() != "" {
+						s.key = keyExact{value: tx.GetBegin().GetIdempotencyKey()}
 					}
 				}
 				if cons := ec.GetConsume(); cons != nil {
-					if cons.GetInit() != nil {
-						a.surrogateConsumeOrder.recordInit()
+					if init := cons.GetInit(); init != nil {
+						if _, unset := s.req.(noRequest); unset {
+							s.req = normalizeConsumeInit(init)
+						}
+						s.consumeOrder.recordInit()
 					} else if cr := cons.GetCredit(); cr != nil {
-						a.surrogateConsumeOrder.recordCredit(cr.GetCount())
+						s.consumeOrder.recordCredit(cr.GetCount())
 					}
 				}
 			case *contractv1.BidiStreamStep_SendServer:
 				if cons := st.SendServer.GetConsume(); cons != nil && cons.GetSubscribed() != nil {
-					a.surrogateConsumeOrder.recordSubscribed()
+					s.consumeOrder.recordSubscribed()
 				}
 			case *contractv1.BidiStreamStep_Terminate:
-				attachSurrogateTerminal(a, st.Terminate)
+				s.terminal = extractSurrogateTerminal(st.Terminate)
 			}
 		}
 	}
+	return s
 }
 
-func attachSurrogateTerminal(a *observedAttempt, term *contractv1.SurrogateTerminal) {
+func extractSurrogateTerminal(term *contractv1.SurrogateTerminal) surrogateTerminal {
 	if term == nil {
-		return
+		return surrNoTerminal{}
 	}
 	switch r := term.GetResult().(type) {
+	case *contractv1.SurrogateTerminal_OkUnary:
+		return surrOKUnary{}
+	case *contractv1.SurrogateTerminal_StreamEof:
+		return surrStreamEOF{}
 	case *contractv1.SurrogateTerminal_RpcError:
-		a.surrogateErr = opt.Some(makeRPCErrInfo(r.RpcError))
+		if id, ok := makeErrorIdentity(r.RpcError); ok {
+			return surrRPCError{err: id}
+		}
 	case *contractv1.SurrogateTerminal_Disconnect:
-		a.surrogateDisc = opt.Some(r.Disconnect.GetMode())
+		return surrDisconnect{mode: r.Disconnect.GetMode()}
 	}
+	return surrNoTerminal{}
 }
 
 func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
@@ -279,9 +503,9 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 		interactions = script.GetInteractions()
 		consumed = make([]bool, len(interactions))
 	}
-	matchNext := func(proc contractv1.RpcProcedure) opt.Val[interactionIdx] {
+	matchNext := func(proc contractv1.RpcProcedure) (interactionIdx, bool) {
 		if script == nil {
-			return opt.None[interactionIdx]()
+			return 0, false
 		}
 		switch script.GetMatchMode() {
 		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER:
@@ -289,26 +513,26 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 				if interactions[idx].GetProcedure() == proc {
 					consumed[idx] = true
 					nextStrict = idx + 1
-					return opt.Some(idx)
+					return idx, true
 				}
 				if !interactions[idx].GetOptional() {
-					return opt.None[interactionIdx]()
+					return 0, false
 				}
 			}
-			return opt.None[interactionIdx]()
+			return 0, false
 		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO:
 			for i, it := range interactions {
 				idx := interactionIdx(i)
 				if !consumed[idx] && it.GetProcedure() == proc {
 					consumed[idx] = true
-					return opt.Some(idx)
+					return idx, true
 				}
 			}
-			return opt.None[interactionIdx]()
+			return 0, false
 		case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_UNSPECIFIED:
-			return opt.None[interactionIdx]()
+			return 0, false
 		}
-		return opt.None[interactionIdx]()
+		return 0, false
 	}
 
 	var attempts []*observedAttempt
@@ -322,20 +546,24 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 			call := act.UnaryCall
 			a := &observedAttempt{
 				proc:           call.GetProcedure(),
+				clientID:       clientID(ev.GetClientId()),
 				startPos:       pos,
 				endPos:         pos,
 				errorPos:       pos,
+				key:            noAttemptKey{},
+				req:            normalizeUnaryRequest(call.GetRequest()),
 				authHeader:     eventAuthHeader(ev),
+				outcome:        outcomeUnset{},
 				quiescentProcs: map[contractv1.RpcProcedure]bool{},
 			}
 			if keySlot := slotName(call.GetIdempotencyKeySlot()); keySlot != "" {
-				a.hasIdempotencyKey = true
-				a.keySlot = keySlot
+				a.key = slotAttemptKey{slot: keySlot}
 			}
 			if req := call.GetRequest(); req != nil {
-				if ek := req.GetIdempotencyKey().GetExactKey(); ek != "" {
-					a.hasIdempotencyKey = true
-					a.exactKey = opt.Some(ek)
+				if !a.key.isSet() {
+					if ek := req.GetIdempotencyKey().GetExactKey(); ek != "" {
+						a.key = exactAttemptKey{value: ek}
+					}
 				}
 				if req.GetReadOnly() || req.GetExecuteTx().GetReadOnly() {
 					a.readOnly = true
@@ -343,43 +571,37 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 				if req.GetDryRun() || req.GetExecuteTx().GetDryRun() || req.GetExecuteCatalogTx().GetDryRun() || req.GetStartJob().GetDryRun() {
 					a.dryRun = true
 				}
-				for _, payloadKey := range []string{
-					req.GetExecuteTx().GetIdempotencyKey(),
-					req.GetExecuteCatalogTx().GetIdempotencyKey(),
-					req.GetStartJob().GetIdempotencyKey(),
-				} {
-					if payloadKey != "" {
-						a.hasIdempotencyKey = true
-						a.exactKey = opt.Some(payloadKey)
+				if !a.key.isSet() {
+					for _, payloadKey := range []string{
+						req.GetExecuteTx().GetIdempotencyKey(),
+						req.GetExecuteCatalogTx().GetIdempotencyKey(),
+						req.GetStartJob().GetIdempotencyKey(),
+					} {
+						if payloadKey != "" {
+							a.key = exactAttemptKey{value: payloadKey}
+							break
+						}
 					}
 				}
 			}
-			if idx, ok := matchNext(a.proc).Get(); ok {
-				attachSurrogateInteraction(a, idx, interactions[idx])
+			if idx, ok := matchNext(a.proc); ok {
+				a.surrogate = opt.Some(buildSurrogateView(idx, interactions[idx]))
 			}
-			if exp := call.GetExpect(); exp != nil {
-				switch r := exp.GetExpected().(type) {
-				case *contractv1.ExpectedWireOutcome_OkMessage:
-					a.outcome = outcomeOK
-				case *contractv1.ExpectedWireOutcome_RpcError:
-					a.outcome = outcomeRPCError
-					a.rpcErr = opt.Some(makeRPCErrInfo(r.RpcError))
-				case *contractv1.ExpectedWireOutcome_TransportError:
-					a.outcome = outcomeTransportError
-				case *contractv1.ExpectedWireOutcome_StreamEof:
-					a.outcome = outcomeStreamEOF
-				}
-			}
+			a.outcome = extractWireOutcome(call.GetExpect())
 			attempts = append(attempts, a)
 
 		case *contractv1.TranscriptEvent_ServerStreamCall:
 			call := act.ServerStreamCall
 			a := &observedAttempt{
 				proc:           call.GetProcedure(),
+				clientID:       clientID(ev.GetClientId()),
 				startPos:       pos,
 				endPos:         pos,
 				errorPos:       pos,
+				key:            noAttemptKey{},
+				req:            normalizeUnaryRequest(call.GetRequest()),
 				authHeader:     eventAuthHeader(ev),
+				outcome:        outcomeUnset{},
 				quiescentProcs: map[contractv1.RpcProcedure]bool{},
 			}
 			if req := call.GetRequest(); req != nil {
@@ -401,24 +623,14 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 					a.watchWatermarks = append(a.watchWatermarks, w.GetWatermark())
 				}
 			}
-			if idx, ok := matchNext(a.proc).Get(); ok {
-				attachSurrogateInteraction(a, idx, interactions[idx])
+			if idx, ok := matchNext(a.proc); ok {
+				a.surrogate = opt.Some(buildSurrogateView(idx, interactions[idx]))
 			}
 			if term := call.GetExpectTerminal(); term != nil {
 				if wmSlot := slotName(term.GetCaptureWatermarkSlot()); wmSlot != "" && len(a.watchWatermarks) > 0 {
 					watermarks[wmSlot] = a.watchWatermarks[len(a.watchWatermarks)-1]
 				}
-				switch r := term.GetExpected().(type) {
-				case *contractv1.ExpectedWireOutcome_StreamEof:
-					a.outcome = outcomeStreamEOF
-				case *contractv1.ExpectedWireOutcome_RpcError:
-					a.outcome = outcomeRPCError
-					a.rpcErr = opt.Some(makeRPCErrInfo(r.RpcError))
-				case *contractv1.ExpectedWireOutcome_TransportError:
-					a.outcome = outcomeTransportError
-				case *contractv1.ExpectedWireOutcome_OkMessage:
-					a.outcome = outcomeOK
-				}
+				a.outcome = extractWireOutcome(term)
 			}
 			attempts = append(attempts, a)
 
@@ -427,13 +639,17 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 			id := streamID(open.GetStreamId())
 			a := &observedAttempt{
 				proc:           open.GetProcedure(),
+				clientID:       clientID(ev.GetClientId()),
 				startPos:       pos,
 				endPos:         pos,
+				key:            noAttemptKey{},
+				req:            noRequest{},
 				authHeader:     eventAuthHeader(ev),
+				outcome:        outcomeUnset{},
 				quiescentProcs: map[contractv1.RpcProcedure]bool{},
 			}
-			if idx, ok := matchNext(a.proc).Get(); ok {
-				attachSurrogateInteraction(a, idx, interactions[idx])
+			if idx, ok := matchNext(a.proc); ok {
+				a.surrogate = opt.Some(buildSurrogateView(idx, interactions[idx]))
 			}
 			attempts = append(attempts, a)
 			if id != "" {
@@ -450,20 +666,23 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 			switch fr := send.GetFrame().(type) {
 			case *contractv1.TranscriptSendBidi_Transaction:
 				if begin := fr.Transaction.GetBegin(); begin != nil {
-					if keySlot := slotName(send.GetIdempotencyKeySlot()); keySlot != "" {
-						a.hasIdempotencyKey = true
-						a.keySlot = keySlot
+					if _, unset := a.req.(noRequest); unset {
+						a.req = normalizeTxBegin(begin)
 					}
-					if ek := begin.GetIdempotencyKey(); ek != "" {
-						a.hasIdempotencyKey = true
-						a.exactKey = opt.Some(ek)
+					if keySlot := slotName(send.GetIdempotencyKeySlot()); keySlot != "" {
+						a.key = slotAttemptKey{slot: keySlot}
+					} else if ek := begin.GetIdempotencyKey(); ek != "" {
+						a.key = exactAttemptKey{value: ek}
 					}
 					if begin.GetReadOnly() {
 						a.readOnly = true
 					}
 				}
 			case *contractv1.TranscriptSendBidi_Consume:
-				if fr.Consume.GetInit() != nil {
+				if init := fr.Consume.GetInit(); init != nil {
+					if _, unset := a.req.(noRequest); unset {
+						a.req = normalizeConsumeInit(init)
+					}
 					a.consumeOrder.recordInit()
 				} else if cr := fr.Consume.GetCredit(); cr != nil {
 					a.consumeOrder.recordCredit(cr.GetCount())
@@ -480,22 +699,25 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 			if exp := recv.GetExpect(); exp != nil {
 				switch r := exp.GetExpected().(type) {
 				case *contractv1.ExpectedWireOutcome_OkMessage:
-					if a.outcome == outcomeNone {
-						a.outcome = outcomeOK
+					if _, unset := a.outcome.(outcomeUnset); unset {
+						a.outcome = outcomeOK{}
 					}
 					if cons := r.OkMessage.GetConsume(); cons != nil && cons.GetSubscribed() != nil {
 						a.consumeOrder.recordSubscribed()
 					}
 				case *contractv1.ExpectedWireOutcome_RpcError:
-					a.outcome = outcomeRPCError
-					a.rpcErr = opt.Some(makeRPCErrInfo(r.RpcError))
+					if id, ok := makeErrorIdentity(r.RpcError); ok {
+						a.outcome = outcomeRPCError{err: id}
+					}
 					a.errorPos = pos
 				case *contractv1.ExpectedWireOutcome_TransportError:
-					a.outcome = outcomeTransportError
+					a.outcome = outcomeTransportError{}
 					a.errorPos = pos
 				case *contractv1.ExpectedWireOutcome_StreamEof:
-					if a.outcome == outcomeNone || a.outcome == outcomeOK {
-						a.outcome = outcomeStreamEOF
+					switch a.outcome.(type) {
+					case outcomeUnset, outcomeOK:
+						a.outcome = outcomeStreamEOF{}
+					case outcomeStreamEOF, outcomeRPCError, outcomeTransportError:
 					}
 				}
 			}
@@ -524,4 +746,35 @@ func extractObservedAttempts(sc *contractv1.Scenario) []*observedAttempt {
 		}
 	}
 	return attempts
+}
+
+func extractWireOutcome(exp *contractv1.ExpectedWireOutcome) attemptOutcome {
+	if exp == nil {
+		return outcomeUnset{}
+	}
+	switch r := exp.GetExpected().(type) {
+	case *contractv1.ExpectedWireOutcome_OkMessage:
+		return outcomeOK{}
+	case *contractv1.ExpectedWireOutcome_RpcError:
+		if id, ok := makeErrorIdentity(r.RpcError); ok {
+			return outcomeRPCError{err: id}
+		}
+	case *contractv1.ExpectedWireOutcome_TransportError:
+		return outcomeTransportError{}
+	case *contractv1.ExpectedWireOutcome_StreamEof:
+		return outcomeStreamEOF{}
+	}
+	return outcomeUnset{}
+}
+
+func makeMetaEntries(m map[string]string) []metaEntry {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(m))
+	meta := make([]metaEntry, len(keys))
+	for i, k := range keys {
+		meta[i] = metaEntry{key: k, val: m[k]}
+	}
+	return meta
 }

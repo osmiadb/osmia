@@ -3,9 +3,9 @@ name: caches
 # caches finds out whether main has the cache of each kind of job of ci.yml
 # and explore.yml. A pull request reads the caches of main. When main has no
 # cache of a kind, caches starts a workflow_dispatch run on main of the
-# workflow that saves it: ci.yml saves the caches static and test-osmiatest,
-# and explore.yml saves the caches race-harness, race-rest, and
-# test-release.
+# workflow that saves it: ci.yml saves the caches static, sdkbundle, and
+# test-osmiatest, and explore.yml saves the caches race-harness, race-rest,
+# and test-release.
 on:
   push:
     branches: [main]
@@ -41,6 +41,11 @@ jobs:
         with:
           kind: static
           lookup: true
+      - id: sdkbundle
+        uses: ./.github/actions/go
+        with:
+          kind: sdkbundle
+          lookup: true
       - id: test-release
         uses: ./.github/actions/go
         with:
@@ -64,6 +69,7 @@ jobs:
       - name: Start a run of ci.yml that saves the caches that main does not have
         if: >-
           ${{ !(steps.static.outputs.cache-hit == 'true'
+          && steps.sdkbundle.outputs.cache-hit == 'true'
           && steps.test-osmiatest.outputs.cache-hit == 'true') }}
         run: gh workflow run ci.yml --ref "$GITHUB_REF_NAME"
         env:

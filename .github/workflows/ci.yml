@@ -153,8 +153,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
 
-  # The jobs static, test, conformance, harness, and new-tests check a
-  # change. The job milestone needs them all.
+  # The jobs static, sdkbundle, test, conformance, harness, and new-tests check
+  # a change. The job milestone needs them all.
 
   static:
     needs: [changes]
@@ -266,6 +266,19 @@ jobs:
                 breaking:
                   use:
                     - PACKAGE
+
+  sdkbundle:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/go
+        with:
+          kind: sdkbundle
+      - name: Verify deterministic SDK specification bundle
+        run: go test -count=1 -v ./tools/sdkbundle -args -full-bundle
 
   # test runs the package tests of the test-only build once, in a fixed
   # order. The conformance tests have a job of their own. The job runs the
@@ -561,29 +574,32 @@ jobs:
   # not run, too: a job that is skipped counts as passed for a pull request.
   milestone:
     if: ${{ always() }}
-    needs: [changes, static, test, conformance, harness, new-tests]
+    needs: [changes, static, sdkbundle, test, conformance, harness, new-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every job of the change passed
         run: |
-          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, harness: $HARNESS, static: $STATIC, test: $TEST, conformance: $CONFORMANCE, harness job: $HARNESS_JOB, new-tests: $NEW_TESTS"
+          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, harness: $HARNESS, static: $STATIC, sdkbundle: $SDKBUNDLE, test: $TEST, conformance: $CONFORMANCE, harness job: $HARNESS_JOB, new-tests: $NEW_TESTS"
           [ "$CHANGES" = "success" ]
           if [ "$ALREADY_VERIFIED" = "true" ]; then
             [ "$EVENT_NAME" = "merge_group" ]
             [ "$STATIC" = "skipped" ] || [ "$STATIC" = "success" ]
+            [ "$SDKBUNDLE" = "skipped" ] || [ "$SDKBUNDLE" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$HARNESS_JOB" = "skipped" ] || [ "$HARNESS_JOB" = "success" ]
             [ "$NEW_TESTS" = "skipped" ]
           elif [ "$DOCS_ONLY" = "true" ]; then
             [ "$STATIC" = "success" ]
+            [ "$SDKBUNDLE" = "skipped" ] || [ "$SDKBUNDLE" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$HARNESS_JOB" = "skipped" ] || [ "$HARNESS_JOB" = "success" ]
             [ "$NEW_TESTS" = "skipped" ]
           else
             [ "$STATIC" = "success" ]
+            [ "$SDKBUNDLE" = "success" ]
             [ "$TEST" = "success" ]
             [ "$CONFORMANCE" = "success" ]
             if [ "$HARNESS" = "true" ]; then
@@ -604,6 +620,7 @@ jobs:
           ALREADY_VERIFIED: ${{ needs.changes.outputs.already_verified }}
           HARNESS: ${{ needs.changes.outputs.harness }}
           STATIC: ${{ needs.static.result }}
+          SDKBUNDLE: ${{ needs.sdkbundle.result }}
           TEST: ${{ needs.test.result }}
           CONFORMANCE: ${{ needs.conformance.result }}
           HARNESS_JOB: ${{ needs.harness.result }}

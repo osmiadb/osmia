@@ -548,7 +548,7 @@ func (c *JobCoordinator) ListActiveMetaDMLJobs(_ context.Context) (out []MetaDML
 // ListShardCrossTenantDMLJobs returns runnable cross-tenant DML tasks whose
 // unpaused DMLReservation is applied on shardID and whose owned buckets
 // still have unfinished work, sorted by (TableID, JobID).
-func (c *JobCoordinator) ListShardCrossTenantDMLJobs(_ context.Context, shardID ids.ShardID) (out []CrossTenantDMLTask, retErr error) {
+func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardID ids.ShardID) (out []CrossTenantDMLTask, retErr error) {
 	if c.meta.sharedRefs.IsMultiShard() && shardID == shardmap.GlobalID {
 		return nil, nil
 	}
@@ -565,7 +565,7 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(_ context.Context, shardID 
 		return nil, snapshots.StateStopped()
 	}
 	defer func() { retErr = errors.Join(retErr, v.Close()) }()
-	tables, err := catalog.ListObjects[*catalog.Table](v.Scan, v.Get)
+	tables, err := listTablesCtx(ctx, v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}

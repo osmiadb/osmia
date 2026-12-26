@@ -262,7 +262,7 @@ func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.
 // UNIQUE, and key rebuild) and online validation (CHECK, NOT NULL, and tenant
 // type) tasks whose table data lives on shardID, sorted by (TableID, JobID),
 // reading locally applied state without opening a foreground snapshot.
-func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.ShardID) (out []PendingDDLTask, retErr error) {
+func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.ShardID) (out []PendingDDLTask, retErr error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
 		return nil, nil
@@ -271,7 +271,7 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
-	tables, err := catalog.ListObjects[*catalog.Table](v.Scan, v.Get)
+	tables, err := listTablesCtx(ctx, v.Scan, v.Get)
 	if err != nil {
 		return nil, errors.Join(err, v.Close())
 	}

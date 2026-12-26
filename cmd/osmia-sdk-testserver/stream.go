@@ -80,13 +80,14 @@ func (h *surrogateHandler) handleServerStream(
 	term := ex.GetTerminal()
 	// Flush headers up front when frames or clean-EOF headers exist; leave
 	// frame-less errors/disconnects unflushed for Trailers-Only / raw abort.
+	responseStarted := false
 	if len(respHdrs) > 0 && (len(ex.GetFrames()) > 0 || term.GetStreamEof()) {
 		if err := sendHeaders(); err != nil {
 			return err
 		}
+		responseStarted = true
 	}
 
-	sentFrames := false
 	for _, fr := range ex.GetFrames() {
 		msg, err := unwrapResponseMessage(proc, fr)
 		if err != nil {
@@ -95,9 +96,9 @@ func (h *surrogateHandler) handleServerStream(
 		if err := send(msg); err != nil {
 			return err
 		}
-		sentFrames = true
+		responseStarted = true
 	}
-	return finishStreamTerminal(ctx, term, sentFrames)
+	return finishStreamTerminal(ctx, term, responseStarted)
 }
 
 func (h *surrogateHandler) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
@@ -155,13 +156,14 @@ func (h *surrogateHandler) handleBidiStream(
 	ex := it.GetBidiStream()
 	respHdrs := ex.GetResponseHeaders()
 	setResponseHeaders(ctx, respHdrs)
+	responseStarted := false
 	if len(respHdrs) > 0 {
 		if err := sendHeaders(); err != nil {
 			return err
 		}
+		responseStarted = true
 	}
 
-	sentFrames := false
 	for i, step := range ex.GetSteps() {
 		if d := step.GetDelay().AsDuration(); d > 0 {
 			if err := waitDelay(ctx, d); err != nil {
@@ -216,9 +218,9 @@ func (h *surrogateHandler) handleBidiStream(
 			if err := send(msg); err != nil {
 				return err
 			}
-			sentFrames = true
+			responseStarted = true
 		case *contractv1.BidiStreamStep_Terminate:
-			return finishStreamTerminal(ctx, st.Terminate, sentFrames)
+			return finishStreamTerminal(ctx, st.Terminate, responseStarted)
 		default:
 			return connect.NewError(connect.CodeInternal, "unsupported bidi stream step")
 		}
@@ -279,7 +281,7 @@ func (h *surrogateHandler) checkBidiClientFrame(run *scriptRun, proc contractv1.
 	return "unsupported bidi procedure"
 }
 
-func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal, sentFrames bool) error {
+func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal, responseStarted bool) error {
 	if d := term.GetDelay().AsDuration(); d > 0 {
 		if err := waitDelay(ctx, d); err != nil {
 			return connect.NewError(connect.CodeCanceled, "stream canceled during terminal delay")
@@ -291,7 +293,7 @@ func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTermina
 	case *contractv1.SurrogateTerminal_RpcError:
 		return rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return executeDisconnect(ctx, res.Disconnect.GetMode(), sentFrames)
+		return executeDisconnect(ctx, res.Disconnect.GetMode(), responseStarted)
 	default:
 		return connect.NewError(connect.CodeInternal, "unsupported stream terminal")
 	}

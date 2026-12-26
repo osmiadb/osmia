@@ -154,7 +154,7 @@ func setResponseHeaders(ctx context.Context, hdrs map[string]string) {
 	}
 }
 
-func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode, sentFrames bool) error {
+func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode, responseStarted bool) error {
 	switch mode {
 	case contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE:
 		conn, ok := connFromContext(ctx)
@@ -162,7 +162,7 @@ func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode, sent
 			return connect.NewError(connect.CodeInternal, "missing underlying connection for TCP close")
 		}
 		if conn.isHTTP2Connection() {
-			if !sentFrames || ctx.Err() != nil {
+			if !responseStarted || ctx.Err() != nil {
 				if err := conn.shutdownWriteOnce(); err != nil {
 					return connect.NewError(connect.CodeInternal, "shut down HTTP/2 connection for TCP close")
 				}

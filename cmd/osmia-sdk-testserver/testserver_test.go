@@ -3714,6 +3714,131 @@ func TestOrderForcedTCPCloseBarrier(t *testing.T) {
 			t.Fatalf("Consume decoded = %+v, want target=%q maxDeliver=9", &got, marker)
 		}
 	})
+
+	t.Run("bidi_stream_consume_headers_only", func(t *testing.T) {
+		const (
+			h2FrameTypeHeaders = 0x01
+			h2FlagPriority     = 0x20
+			hdrName            = "x-osmia-header-barrier"
+			hdrVal             = "PROMISED-HEADER-BARRIER"
+		)
+		hasHeader := func(payload []byte, flags byte) bool {
+			if flags&testH2FlagPadded != 0 && len(payload) > 0 {
+				pad := int(payload[0])
+				if 1+pad > len(payload) {
+					return false
+				}
+				payload = payload[1 : len(payload)-pad]
+			}
+			if flags&h2FlagPriority != 0 && len(payload) >= 5 {
+				payload = payload[5:]
+			}
+			matched := false
+			dec := hpack.NewDecoder(4096, func(f hpack.HeaderField) {
+				if f.Name == hdrName && f.Value == hdrVal {
+					matched = true
+				}
+			})
+			if _, err := dec.Write(payload); err != nil {
+				return false
+			}
+			if err := dec.Close(); err != nil {
+				return false
+			}
+			return matched
+		}
+		containsTargetHeaders := func(p []byte) bool {
+			for len(p) >= h2FrameHeaderLen {
+				length := int(p[0])<<16 | int(p[1])<<8 | int(p[2])
+				ftype := p[3]
+				flags := p[4]
+				sid := binary.BigEndian.Uint32(p[5:9]) & 0x7fffffff
+				p = p[h2FrameHeaderLen:]
+				if len(p) < length {
+					break
+				}
+				payload := p[:length]
+				p = p[length:]
+				if ftype == h2FrameTypeHeaders && sid == 1 && hasHeader(payload, flags) {
+					return true
+				}
+			}
+			return false
+		}
+
+		writePaused := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		var armed, pausedOnce atomic.Bool
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+		t.Cleanup(release)
+
+		addr, ln := startServerWithListener(t, func(p []byte) {
+			if armed.Load() && containsTargetHeaders(p) && pausedOnce.CompareAndSwap(false, true) {
+				close(writePaused)
+				<-releaseWrite
+			}
+		})
+		cl := newTestClients(t, addr)
+		initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.w"}}}
+		if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+			Script: &contractv1.SurrogateScript{
+				MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+				Interactions: []*contractv1.SurrogateInteraction{{
+					InteractionId: "consume_headers_only_barrier",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+					Exchange: &contractv1.SurrogateInteraction_BidiStream{BidiStream: &contractv1.BidiStreamExchange{
+						ResponseHeaders: map[string]string{hdrName: hdrVal},
+						Steps: []*contractv1.BidiStreamStep{
+							{Step: &contractv1.BidiStreamStep_Terminate{Terminate: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_Disconnect{
+									Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+								},
+							}}},
+						},
+					}},
+				}},
+			},
+		}); err != nil {
+			t.Fatalf("LoadScript: %v", err)
+		}
+
+		armed.Store(true)
+		c := dialRawH2CConn(t, addr)
+		defer func() { _ = c.Close() }()
+		if _, err := c.Write(makeRawH2Request(t, 1, "/osmia.v1.DatabaseService/Consume", initReq, false)); err != nil {
+			t.Fatalf("write Consume: %v", err)
+		}
+		waitSignal(t, "Consume HEADERS write paused", writePaused)
+		waitForCondition(t, "Consume HEADERS executeDisconnect barrier", func() bool {
+			tc := ln.last.Load()
+			return tc != nil && (tc.tcpCloseArmed.Load() || tc.writeShut.Load())
+		})
+		release()
+
+		if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		wire, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if !pausedOnce.Load() {
+			t.Fatal("onBeforeWrite never paused the Consume HEADERS frame")
+		}
+		sawHeaders := false
+		for _, fr := range parseH2Frames(t, wire) {
+			if fr.ftype == h2FrameTypeRSTStream {
+				t.Fatalf("Consume HEADERS TCP_CLOSE emitted RST_STREAM (stream=%d payload=%x)", fr.streamID, fr.payload)
+			}
+			if fr.ftype == h2FrameTypeHeaders && fr.streamID == 1 && hasHeader(fr.payload, fr.flags) {
+				sawHeaders = true
+			}
+		}
+		if !sawHeaders {
+			t.Fatalf("Consume HEADERS frame (%s: %s) missing before TCP FIN (wire=%x)", hdrName, hdrVal, wire)
+		}
+	})
 }
 
 func TestSiblingInternalRSTPreservesPromisedDataE2E(t *testing.T) {

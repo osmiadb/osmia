@@ -157,15 +157,16 @@ func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, sawIntern
 //     is already closed (for example, after a client RST_STREAM(CANCEL)); only
 //     StreamError bypasses stateClosed.
 //   - For DISCONNECT_MODE_TCP_CLOSE on HTTP/2:
-//   - When no stream frame was sent (including unary RPCs) or ctx is already
-//     canceled, the handler calls shutdownWriteOnce directly (sending FIN
-//     and setting a bounded read deadline without setting tcpCloseArmed) and
-//     panics with http.ErrAbortHandler.
-//   - When at least one stream frame was sent and ctx is not canceled, the
-//     handler calls armTCPClose (setting tcpCloseArmed and setting a bounded
-//     read deadline immediately so the connection still closes even if a
-//     client cancel arrives before handlerPanicRST) and panics with
+//   - When no HTTP/2 response headers or data frames were started/buffered on
+//     the stream (including unary RPCs) or ctx is already canceled, the handler
+//     calls shutdownWriteOnce directly (sending FIN and setting a bounded read
+//     deadline without setting tcpCloseArmed) and panics with
 //     http.ErrAbortHandler.
+//   - When HTTP/2 response headers or at least one data frame were
+//     started/buffered on the stream and ctx is not canceled, the handler calls
+//     armTCPClose (setting tcpCloseArmed and setting a bounded read deadline
+//     immediately so the connection still closes even if a client cancel
+//     arrives before handlerPanicRST) and panics with http.ErrAbortHandler.
 //   - While tcpCloseArmed is true, Write scans the entire slice p, drops every
 //     RST_STREAM(ErrCodeInternal) frame, keeps all other frames (including
 //     DATA frames of this stream that follow a sibling's

@@ -290,7 +290,8 @@ func (e *Engine) brokenBy(err error) {
 }
 
 // leaving forgets the data file or the value file of the name, which leaves
-// the disk, and closes it. The manifest calls it with its lock held.
+// the disk, and closes it. The manifest calls it without its lock held,
+// directly before it removes the file.
 func (e *Engine) leaving(name base.FileName) error {
 	e.tables.forget(name)
 	return e.files.Evict(name.String())

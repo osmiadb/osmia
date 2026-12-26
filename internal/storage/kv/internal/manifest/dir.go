@@ -9,8 +9,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // syncPoint names a sync of the open or of the switch.
@@ -38,8 +40,10 @@ var ErrClosed = errors.New("the directory of the storage engine is closed")
 //
 // The methods of a Dir are safe for concurrent use, except Switch, which one
 // goroutine calls at a time, and Close, which must not run at the same time
-// as Switch. A Dir calls the FS while it holds its lock, so the function
-// that the FS calls at a break must not call a method of the Dir.
+// as Switch. A Dir removes obsolete manifests, data files, and value files,
+// and calls the function of SetOnRemove, without holding its lock; it can
+// still call the FS while holding its lock, so the function that the FS calls
+// at a break must not call a method of the Dir.
 type Dir struct {
 	fs    *disk.FS
 	path  string
@@ -65,8 +69,14 @@ type Dir struct {
 	// it was made.
 	holds    map[*Hold]uint64
 	nextHold uint64
-	// onRemove, when it is not nil, is called before the Dir removes a data
-	// file or a value file that no state keeps.
+	// removing holds the names in the directory whose removals were claimed
+	// under mu and have not yet finished. No name in removing is added again
+	// before it is deleted. removeDone is closed and set to nil whenever
+	// removing shrinks.
+	removing   map[string]struct{}
+	removeDone chan struct{}
+	// onRemove, when it is not nil, is called without mu directly before the
+	// Dir removes a data file or a value file that no state keeps.
 	onRemove func(base.FileName) error
 }
 
@@ -99,12 +109,13 @@ func Open(fsys *disk.FS, path string) (*Dir, error) { return open(fsys, path, sy
 // open is Open with the deliberate defects of skip.
 func open(fsys *disk.FS, path string, skip syncSkips) (*Dir, error) {
 	d := &Dir{
-		fs:     fsys,
-		path:   filepath.Clean(path),
-		skip:   skip,
-		states: map[*State]int{},
-		files:  map[base.FileName]int{},
-		holds:  map[*Hold]uint64{},
+		fs:       fsys,
+		path:     filepath.Clean(path),
+		skip:     skip,
+		states:   map[*State]int{},
+		files:    map[base.FileName]int{},
+		holds:    map[*Hold]uint64{},
+		removing: map[string]struct{}{},
 	}
 	if err := d.makeDir(); err != nil {
 		return nil, err
@@ -410,11 +421,11 @@ func (d *Dir) setCurrent(s *State, raw []byte) {
 // SetOnRemove sets the function that the Dir calls before it removes a data
 // file or a value file that no state keeps any more: at the end of a switch,
 // at a Release, and at Close. The Dir calls it once for each such file, with
-// the name of the file, and with the lock of the Dir held, so fn must not
-// call a method of the Dir. When fn returns an error, the Dir does not remove
-// the file, and returns the error. fn must break the FS before it returns an
-// error, so that the Dir removes nothing more. The caller sets fn before it
-// uses the Dir.
+// the name of the file, without the lock of the Dir held, directly before the
+// Remove of that file. When fn returns an error, the Dir does not remove the
+// file, removes nothing more, and returns the error. fn must break the FS
+// before it returns an error, so that the Dir removes nothing more. The
+// caller sets fn before it uses the Dir.
 func (d *Dir) SetOnRemove(fn func(base.FileName) error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -500,6 +511,9 @@ func (d *Dir) Switch(next *State, files []NewFile, swap func()) error {
 	if err := d.checkSwitch(cur, next, files, swap); err != nil {
 		return err
 	}
+	if err := d.waitForNames(next.gen, files); err != nil {
+		return err
+	}
 	for _, f := range files {
 		final := d.Path(f.Name)
 		if err := d.absent(final, f.Name.Kind().String()); err != nil {
@@ -521,9 +535,122 @@ func (d *Dir) Switch(next *State, files []NewFile, swap func()) error {
 	d.setCurrent(next, raw)
 	swap()
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	err := d.fs.Remove(d.join(Name(cur.gen)))
-	return base.JoinErr(err, d.unhold(cur))
+	err := d.fs.Err()
+	var oldManifest opt.Val[string]
+	if err == nil {
+		oldManifest = opt.Some(Name(cur.gen))
+	}
+	filesToRemove := d.collectUnholdLocked(cur, err == nil)
+	var onRemove func(base.FileName) error
+	if err == nil {
+		onRemove = d.onRemove
+		d.markRemovingLocked(oldManifest, filesToRemove)
+	}
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return d.removeClaimed(oldManifest, filesToRemove, onRemove)
+}
+
+// markRemovingLocked records manifestName and files in removing. No name may
+// already be present in removing. The caller holds d.mu.
+func (d *Dir) markRemovingLocked(manifestName opt.Val[string], files []base.FileName) {
+	if name, ok := manifestName.Get(); ok {
+		d.removing[name] = struct{}{}
+	}
+	for _, f := range files {
+		d.removing[f.String()] = struct{}{}
+	}
+}
+
+// unmarkRemoving deletes manifestName and files from removing and wakes
+// waiters blocked in waitRemoving.
+func (d *Dir) unmarkRemoving(manifestName opt.Val[string], files []base.FileName) {
+	d.mu.Lock()
+	if name, ok := manifestName.Get(); ok {
+		delete(d.removing, name)
+	}
+	for _, f := range files {
+		delete(d.removing, f.String())
+	}
+	if d.removeDone != nil {
+		close(d.removeDone)
+		d.removeDone = nil
+	}
+	d.mu.Unlock()
+}
+
+// waitRemoving waits until match returns false. match is called with d.mu
+// held.
+func (d *Dir) waitRemoving(match func() bool) {
+	d.mu.Lock()
+	for match() {
+		if d.removeDone == nil {
+			d.removeDone = make(chan struct{})
+		}
+		ch := d.removeDone
+		d.mu.Unlock()
+		<-ch
+		d.mu.Lock()
+	}
+	d.mu.Unlock()
+}
+
+// waitForNames waits until none of the final names of a switch is still in
+// removing, and returns the first error if the FS broke while waiting.
+func (d *Dir) waitForNames(gen uint64, files []NewFile) error {
+	var manifestName string
+	d.waitRemoving(func() bool {
+		if len(d.removing) == 0 {
+			return false
+		}
+		if manifestName == "" {
+			manifestName = Name(gen)
+		}
+		if _, ok := d.removing[manifestName]; ok {
+			return true
+		}
+		for _, f := range files {
+			if _, ok := d.removing[f.Name.String()]; ok {
+				return true
+			}
+		}
+		return false
+	})
+	return d.fs.Err()
+}
+
+// removeClaimed removes manifestName (if present) and then each file of
+// files, calling onRemove (if non-nil) directly before removing each file.
+// It runs without d.mu held and clears every claimed name from removing on
+// return, including after an error or a break of the FS.
+func (d *Dir) removeClaimed(manifestName opt.Val[string], files []base.FileName, onRemove func(base.FileName) error) error {
+	defer d.unmarkRemoving(manifestName, files)
+	var err error
+	if name, ok := manifestName.Get(); ok {
+		err = d.fs.Remove(d.join(name))
+	}
+	for _, f := range files {
+		if err != nil {
+			break
+		}
+		if err = d.fs.Err(); err != nil {
+			break
+		}
+		if onRemove != nil {
+			if err = onRemove(f); err != nil {
+				break
+			}
+			if err = d.fs.Err(); err != nil {
+				break
+			}
+		}
+		if !testport.Defect(defectFilesStay) {
+			err = d.fs.Remove(d.Path(f))
+		}
+	}
+	return err
 }
 
 // checkSwitch returns an error, and breaks the FS, when a switch from cur to

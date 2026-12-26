@@ -2,14 +2,21 @@ package manifest
 
 import (
 	"errors"
+	"io"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // TestAHoldKeepsTheFilesOfItsStateUntilTheLastRelease holds a state twice,
@@ -402,4 +409,485 @@ func TestAnErrorOfOnRemoveKeepsTheFile(t *testing.T) {
 	if err := d.Close(); !errors.Is(err, failure) {
 		t.Errorf("Close after the break = %v, want the first error", err)
 	}
+}
+
+// removeGate blocks a single VFS Remove matching target until release closes.
+type removeGate struct {
+	mu          sync.Mutex
+	target      string
+	entered     chan struct{}
+	enteredOnce bool
+	release     chan struct{}
+	removes     map[string]int
+}
+
+func newRemoveGate(target string) *removeGate {
+	return &removeGate{
+		target:  target,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		removes: map[string]int{},
+	}
+}
+
+func (g *removeGate) hook(baseFS vfs.FS, name string) error {
+	baseName := filepath.Base(name)
+	g.mu.Lock()
+	match := baseName == g.target && !g.enteredOnce
+	if match {
+		g.enteredOnce = true
+	}
+	g.mu.Unlock()
+	if match {
+		close(g.entered)
+		<-g.release
+	}
+	g.mu.Lock()
+	g.removes[baseName]++
+	g.mu.Unlock()
+	return baseFS.Remove(name)
+}
+
+func (g *removeGate) count(name string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.removes[name]
+}
+
+// TestRemoveRunsOutsideLockAndCloseWaits verifies that VFS Remove and
+// SetOnRemove run without Dir.mu held, that Switch waits for an overlapping
+// name still being removed, and that Close waits until every removal ends.
+func TestRemoveRunsOutsideLockAndCloseWaits(t *testing.T) {
+	t.Run("release", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mem := vfs.NewMem()
+			hfs := &vfstest.HookFS{Base: mem}
+			d := mustOpen(t, hfs)
+			e := newEngine(d, 201)
+			e.mustStep(t, change{data: 1})
+			dropped := dataNames(e.state)[0]
+			h := mustHold(t, d, e.state)
+			e.mustStep(t, change{drop: []base.FileName{dropped}})
+
+			onRemoveChecked := false
+			d.SetOnRemove(func(n base.FileName) error {
+				if n != dropped {
+					t.Errorf("onRemove named %s, want %s", n, dropped)
+				}
+				// Holding Dir.mu across onRemove would deadlock here.
+				_ = d.HeldBytes()
+				onRemoveChecked = true
+				return nil
+			})
+
+			gate := newRemoveGate(dropped.String())
+			hfs.OnRemove = gate.hook
+
+			relDone := make(chan error, 1)
+			go func() { relDone <- h.Release() }()
+			<-gate.entered
+			synctest.Wait()
+
+			// Holds and copies must proceed while Remove is blocked.
+			hCur := mustHold(t, d, d.Current())
+			cp, err := d.HoldCopy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(hCur.Release(), cp.Release()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Close must wait until the in-flight Remove completes.
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- d.Close() }()
+			synctest.Wait()
+			select {
+			case err := <-closeDone:
+				t.Fatalf("Close returned (%v) while Remove was still blocked", err)
+			default:
+			}
+
+			close(gate.release)
+			if err := <-relDone; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-closeDone; err != nil {
+				t.Fatal(err)
+			}
+			if !onRemoveChecked {
+				t.Fatal("onRemove was not called")
+			}
+			if got := gate.count(dropped.String()); got != 1 {
+				t.Fatalf("removed %s %d times, want once", dropped, got)
+			}
+			if len(d.removing) != 0 {
+				t.Fatalf("removing still holds %v after Close", d.removing)
+			}
+		})
+	})
+
+	t.Run("switch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mem := vfs.NewMem()
+			hfs := &vfstest.HookFS{Base: mem}
+			d := mustOpen(t, hfs)
+			e := newEngine(d, 202)
+			e.mustStep(t, change{data: 1})
+			oldGen := e.state.Generation()
+			dropped := dataNames(e.state)[0]
+			gate := newRemoveGate(dropped.String())
+			hfs.OnRemove = gate.hook
+
+			swDone := make(chan error, 1)
+			go func() { swDone <- e.step(change{drop: []base.FileName{dropped}}) }()
+			<-gate.entered
+			synctest.Wait()
+
+			hCur := mustHold(t, d, d.Current())
+			cp, err := d.HoldCopy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(hCur.Release(), cp.Release()); err != nil {
+				t.Fatal(err)
+			}
+
+			close(gate.release)
+			if err := <-swDone; err != nil {
+				t.Fatal(err)
+			}
+			if got := gate.count(Name(oldGen)); got != 1 {
+				t.Fatalf("removed manifest %s %d times, want once", Name(oldGen), got)
+			}
+			if got := gate.count(dropped.String()); got != 1 {
+				t.Fatalf("removed %s %d times, want once", dropped, got)
+			}
+			if len(d.removing) != 0 {
+				t.Fatalf("removing still holds %v after Switch", d.removing)
+			}
+			mustClose(t, d)
+		})
+	})
+
+	t.Run("switch waits for same name in removing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mem := vfs.NewMem()
+			hfs := &vfstest.HookFS{Base: mem}
+			d := mustOpen(t, hfs)
+			e := newEngine(d, 203)
+			e.mustStep(t, change{data: 1})
+			oldFile := e.state.Runs(0)[0].Files()[0]
+			h := mustHold(t, d, e.state)
+			e.mustStep(t, change{drop: []base.FileName{oldFile.Name}})
+
+			// Prepare a new temp file whose content-addressed name matches oldFile.Name.
+			payload := make([]byte, oldFile.Size)
+			w, err := d.CreateTemp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			run := mustRun(t, []base.Slice{{File: oldFile.Name, Range: base.Range{Lower: []byte("a"), Upper: base.NoUpper()}}}, oldFile)
+			b := e.state.Edit()
+			b.SetRuns(0, []*Run{run})
+			next := mustBuild(t, b)
+			news := []NewFile{{Temp: w.Name(), Name: oldFile.Name}}
+
+			gate := newRemoveGate(oldFile.Name.String())
+			hfs.OnRemove = gate.hook
+
+			relDone := make(chan error, 1)
+			go func() { relDone <- h.Release() }()
+			<-gate.entered
+			synctest.Wait()
+
+			swDone := make(chan error, 1)
+			go func() { swDone <- d.Switch(next, news, func() { e.state = next }) }()
+			synctest.Wait()
+			select {
+			case err := <-swDone:
+				t.Fatalf("Switch returned (%v) while %s was still being removed", err, oldFile.Name)
+			default:
+			}
+
+			// Unrelated reads of Dir.mu must still proceed while Switch waits.
+			cp, err := d.HoldCopy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cp.Release(); err != nil {
+				t.Fatal(err)
+			}
+
+			close(gate.release)
+			if err := <-relDone; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-swDone; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mem.Stat(d.Path(oldFile.Name)); err != nil {
+				t.Fatalf("recreated file %s missing after Switch: %v", oldFile.Name, err)
+			}
+			if got := gate.count(oldFile.Name.String()); got != 1 {
+				t.Fatalf("removed %s %d times, want once", oldFile.Name, got)
+			}
+			if len(d.removing) != 0 {
+				t.Fatalf("removing still holds %v", d.removing)
+			}
+			mustClose(t, d)
+		})
+	})
+}
+
+// TestCloseAndReleaseConcurrentWithHeldRemove forces Close to overlap with a
+// Release blocked inside VFS Remove, checking that each file is removed once
+// and that the lock file is released only after every Remove returns.
+func TestCloseAndReleaseConcurrentWithHeldRemove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := vfs.NewMem()
+		var gate *removeGate
+		var f0Removed atomic.Bool
+		var unlockAfterRemove bool
+		hfs := &vfstest.HookFS{
+			Base: mem,
+			OnRemove: func(baseFS vfs.FS, name string) error {
+				if gate == nil {
+					return baseFS.Remove(name)
+				}
+				err := gate.hook(baseFS, name)
+				if filepath.Base(name) == gate.target {
+					f0Removed.Store(true)
+				}
+				return err
+			},
+			OnLock: func(baseFS vfs.FS, name string) (io.Closer, error) {
+				c, err := baseFS.Lock(name)
+				if err != nil {
+					return nil, err
+				}
+				return closeFunc(func() error {
+					unlockAfterRemove = f0Removed.Load()
+					return c.Close()
+				}), nil
+			},
+		}
+		d := mustOpen(t, hfs)
+		e := newEngine(d, 204)
+		e.mustStep(t, change{data: 1})
+		f0 := dataNames(e.state)[0]
+		h0 := mustHold(t, d, e.state)
+		e.mustStep(t, change{data: 1, drop: []base.FileName{f0}})
+		f1 := dataNames(e.state)[0]
+		mustHold(t, d, e.state)
+		e.mustStep(t, change{drop: []base.FileName{f1}})
+
+		gate = newRemoveGate(f0.String())
+
+		relDone := make(chan error, 1)
+		go func() { relDone <- h0.Release() }()
+		<-gate.entered
+		synctest.Wait()
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- d.Close() }()
+		synctest.Wait()
+
+		// Close removed f1 on its own while still waiting for f0's Remove.
+		if got := gate.count(f1.String()); got != 1 {
+			t.Fatalf("Close removed %s %d times before releasing %s, want once", f1, got, f0)
+		}
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned (%v) before %s finished removing", err, f0)
+		default:
+		}
+
+		close(gate.release)
+		if err := <-relDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-closeDone; err != nil {
+			t.Fatal(err)
+		}
+		if !unlockAfterRemove {
+			t.Fatal("lock file was released before Remove finished")
+		}
+		for _, n := range []base.FileName{f0, f1} {
+			if got := gate.count(n.String()); got != 1 {
+				t.Errorf("removed %s %d times, want once", n, got)
+			}
+		}
+		if len(d.removing) != 0 {
+			t.Fatalf("removing still holds %v after Close", d.removing)
+		}
+	})
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
+// TestRemoveErrorStopsFurtherRemovalsAndDrainsRemoving checks that errors from
+// SetOnRemove, VFS Remove, or a concurrent FS break stop further removals and
+// clear removing so Close never hangs.
+func TestRemoveErrorStopsFurtherRemovalsAndDrainsRemoving(t *testing.T) {
+	t.Run("onRemove error without breaking FS", func(t *testing.T) {
+		mem := vfs.NewMem()
+		d := mustOpen(t, mem)
+		e := newEngine(d, 301)
+		e.mustStep(t, change{data: 2})
+		files := e.state.Files()
+		h := mustHold(t, d, e.state)
+		e.mustStep(t, change{drop: []base.FileName{files[0].Name, files[1].Name}})
+
+		errStop := errors.New("onRemove stop")
+		calls := 0
+		d.SetOnRemove(func(base.FileName) error {
+			calls++
+			return errStop
+		})
+		if err := h.Release(); !errors.Is(err, errStop) || calls != 1 {
+			t.Fatalf("Release = %v after %d calls, want errStop after 1 call", err, calls)
+		}
+		for _, f := range files {
+			if _, err := mem.Stat(d.Path(f.Name)); err != nil {
+				t.Errorf("file %s left disk after onRemove error: %v", f.Name, err)
+			}
+		}
+		if len(d.removing) != 0 {
+			t.Fatalf("removing still holds %v after onRemove error", d.removing)
+		}
+		mustClose(t, d)
+	})
+
+	t.Run("vfs remove error", func(t *testing.T) {
+		mem := vfs.NewMem()
+		hfs := &vfstest.HookFS{Base: mem}
+		fsys, b := newDisk(hfs)
+		d, err := Open(fsys, "kv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := newEngine(d, 302)
+		e.mustStep(t, change{data: 2})
+		files := e.state.Files()
+		h := mustHold(t, d, e.state)
+		e.mustStep(t, change{drop: []base.FileName{files[0].Name, files[1].Name}})
+
+		var named []base.FileName
+		d.SetOnRemove(func(n base.FileName) error {
+			named = append(named, n)
+			return nil
+		})
+		hfs.OnRemove = func(baseFS vfs.FS, name string) error {
+			if filepath.Base(name) == files[0].Name.String() {
+				return syscall.EIO
+			}
+			return baseFS.Remove(name)
+		}
+		if err := h.Release(); !errors.Is(err, syscall.EIO) || !errors.Is(err, diskerr.ErrWriteFailed) || b.count() != 1 {
+			t.Fatalf("Release = %v with %d breaks, want EIO/ErrWriteFailed and 1 break", err, b.count())
+		}
+		if !slices.Equal(named, []base.FileName{files[0].Name}) {
+			t.Fatalf("onRemove named %v, want only %s", named, files[0].Name)
+		}
+		if _, err := mem.Stat(d.Path(files[1].Name)); err != nil {
+			t.Fatalf("second file %s left disk after first remove failed: %v", files[1].Name, err)
+		}
+		if len(d.removing) != 0 {
+			t.Fatalf("removing still holds %v after remove error", d.removing)
+		}
+		if err := d.Close(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Close = %v, want EIO", err)
+		}
+	})
+
+	t.Run("switch manifest remove error", func(t *testing.T) {
+		mem := vfs.NewMem()
+		hfs := &vfstest.HookFS{Base: mem}
+		fsys, b := newDisk(hfs)
+		d, err := Open(fsys, "kv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := newEngine(d, 303)
+		e.mustStep(t, change{data: 1})
+		oldGen := e.state.Generation()
+		dropped := dataNames(e.state)[0]
+
+		var named []base.FileName
+		d.SetOnRemove(func(n base.FileName) error {
+			named = append(named, n)
+			return nil
+		})
+		hfs.OnRemove = func(baseFS vfs.FS, name string) error {
+			if filepath.Base(name) == Name(oldGen) {
+				return syscall.EIO
+			}
+			return baseFS.Remove(name)
+		}
+		if err := e.step(change{drop: []base.FileName{dropped}}); !errors.Is(err, syscall.EIO) || !errors.Is(err, diskerr.ErrWriteFailed) || b.count() != 1 {
+			t.Fatalf("Switch = %v with %d breaks, want EIO/ErrWriteFailed and 1 break", err, b.count())
+		}
+		if len(named) != 0 {
+			t.Fatalf("onRemove named %v after manifest remove failed, want none", named)
+		}
+		if _, err := mem.Stat(d.Path(dropped)); err != nil {
+			t.Fatalf("dropped file %s left disk after manifest remove failed: %v", dropped, err)
+		}
+		if len(d.removing) != 0 {
+			t.Fatalf("removing still holds %v after Switch error", d.removing)
+		}
+		if err := d.Close(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Close = %v, want EIO", err)
+		}
+	})
+
+	t.Run("concurrent break during onRemove", func(t *testing.T) {
+		mem := vfs.NewMem()
+		fsys, b := newDisk(mem)
+		d, err := Open(fsys, "kv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := newEngine(d, 304)
+		e.mustStep(t, change{data: 2})
+		files := e.state.Files()
+		h := mustHold(t, d, e.state)
+		e.mustStep(t, change{drop: []base.FileName{files[0].Name, files[1].Name}})
+
+		failure := diskerr.Corrupted(errors.New("broken during onRemove"))
+		calls := 0
+		d.SetOnRemove(func(base.FileName) error {
+			calls++
+			if got := fsys.Fail(failure); !errors.Is(got, failure) {
+				t.Errorf("Fail = %v, want %v", got, failure)
+			}
+			return nil
+		})
+		if err := h.Release(); !errors.Is(err, failure) || calls != 1 || b.count() != 1 {
+			t.Fatalf("Release = %v after %d calls and %d breaks, want failure after 1 call and 1 break", err, calls, b.count())
+		}
+		for _, f := range files {
+			if _, err := mem.Stat(d.Path(f.Name)); err != nil {
+				t.Errorf("file %s left disk after concurrent break: %v", f.Name, err)
+			}
+		}
+		if len(d.removing) != 0 {
+			t.Fatalf("removing still holds %v after concurrent break", d.removing)
+		}
+		if err := d.Close(); !errors.Is(err, failure) {
+			t.Fatalf("Close = %v, want failure", err)
+		}
+	})
 }

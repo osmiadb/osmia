@@ -37,8 +37,8 @@ type JobDMLScope interface {
 	jobDMLScope()
 }
 
-// JobDMLSingleTenant is a background DML job scoped to one tenant, optionally
-// carrying its registration fence-binding state (nil when unspecified).
+// JobDMLSingleTenant is a background DML job scoped to one tenant, carrying
+// its registration fence-binding state.
 type JobDMLSingleTenant struct {
 	Registration JobRegistrationScope
 }
@@ -400,7 +400,6 @@ func encodeJobStartInvokeWire(seq, mark int, k JobStartInvokeRecord) (jobStartIn
 	case JobDMLSingleTenant:
 		dw.Scope = jobWireScopeSingleTenant
 		switch r := sc.Registration.(type) {
-		case nil:
 		case JobRegistrationUnbound:
 			w.RegistrationScope = jobWireRegUnbound
 		case JobRegistrationBoundTenant:
@@ -745,11 +744,13 @@ func validateJobDMLSpec(spec JobDMLSpec, tenant opt.Val[TenantRef]) error {
 			return errors.New("SINGLE_TENANT DML job start invoke record requires tenant")
 		}
 		switch r := sc.Registration.(type) {
-		case nil, JobRegistrationUnbound:
+		case JobRegistrationUnbound:
 		case JobRegistrationBoundTenant:
 			if r.Digest.IsZero() {
 				return errors.New("job start invoke record: fence token digest is all zeros")
 			}
+		case nil:
+			return errors.New("job start invoke record has nil registration_scope")
 		default:
 			return fmt.Errorf("job start invoke record has invalid registration_scope %T", sc.Registration)
 		}

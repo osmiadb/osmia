@@ -172,6 +172,7 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 	jobByID := map[ids.JobID]*walJobHint{}
 	var jobOrder []ids.JobID
 	idemHits := map[walIdemRef][]walIdemHit{}
+	idemJobs := map[ids.JobID]bool{}
 	recordJob := func(h walJobHint) {
 		if existing, seen := jobByID[h.jobID]; seen {
 			if existing.stmt == "" && h.stmt != "" {
@@ -191,6 +192,7 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 		jobOrder = append(jobOrder, h.jobID)
 	}
 	addIdem := func(ref walIdemRef, hit walIdemHit) {
+		idemJobs[hit.jobID] = true
 		for _, prev := range idemHits[ref] {
 			if prev.jobID == hit.jobID {
 				return
@@ -209,9 +211,13 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 			tenantType ids.TenantTypeID
 			tenantID   string
 		}
+		type entryIdemRef struct {
+			ref     walIdemRef
+			decoded bool
+		}
 		var entryHints []walJobHint
 		entryNewJobs := map[ids.JobID]entryJobRef{}
-		var entryIdems []walIdemRef
+		var entryIdems []entryIdemRef
 		for _, m := range e.Mutations {
 			put, ok := m.(logentry.TablePut)
 			if !ok || len(put.Key) == 0 {
@@ -315,32 +321,38 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 				}
 			case keys.IdempotencyKey.Tag()[0]:
 				tn, rest, derr := keyspace.DecodeIdempotencyKeyPrefix(put.Key)
-				if derr != nil || len(rest) == 0 {
-					continue
+				if derr != nil {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode idempotency_key (0x05) key %x: %w", cm.LSN, put.Key, derr)
+				}
+				if len(rest) == 0 {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: idempotency_key (0x05) key %x has empty key text", cm.LSN, put.Key)
 				}
 				tid, hasTn := tn.ID()
 				ref := walIdemRef{hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid, key: string(rest)}
-				entryIdems = append(entryIdems, ref)
+				decoded := false
 				if opts.DecodeIdemJobID != nil {
 					if jid, ok := opts.DecodeIdemJobID(put.Value); ok && !jid.IsZero() {
 						addIdem(ref, walIdemHit{jobID: jid, lsn: cm.LSN})
+						decoded = true
 					}
 				}
+				entryIdems = append(entryIdems, entryIdemRef{ref: ref, decoded: decoded})
 			}
 		}
 		for _, h := range entryHints {
 			recordJob(h)
 		}
 		// Link one newly seen job record and one idempotency put in the same
-		// tenant scope regardless of mutation order inside the entry.
-		if len(entryNewJobs) == 1 && len(entryIdems) == 1 {
+		// tenant scope regardless of mutation order inside the entry. Link per
+		// entry without skipping keys seen in earlier entries so a key reused
+		// after TTL expiry produces multiple hits instead of attributing an
+		// unanswered call to the earlier job.
+		if len(entryNewJobs) == 1 && len(entryIdems) == 1 && !entryIdems[0].decoded {
 			onlyID := slices.SortedFunc(maps.Keys(entryNewJobs), func(a, b ids.JobID) int { return a.Compare(b) })[0]
 			ej := entryNewJobs[onlyID]
-			ei := entryIdems[0]
+			ei := entryIdems[0].ref
 			if ej.hasTenant == ei.hasTenant && ej.tenantType == ei.tenantType && ej.tenantID == ei.tenantID {
-				if _, exists := idemHits[ei]; !exists {
-					addIdem(ei, walIdemHit{jobID: ej.jobID, lsn: cm.LSN})
-				}
+				addIdem(ei, walIdemHit{jobID: ej.jobID, lsn: cm.LSN})
 			}
 		}
 	}
@@ -446,7 +458,7 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 		}
 		eligible = append(eligible, i)
 		for _, jid := range jobOrder {
-			if claimed[jid] {
+			if claimed[jid] || idemJobs[jid] {
 				continue
 			}
 			h := jobByID[jid]
@@ -553,23 +565,18 @@ func sameDMLScopeAndStatement(want JobDMLSpec, gotScope JobDMLScope, gotStmt Job
 		if !ok {
 			return false
 		}
-		if ws.Registration != nil {
-			if gs.Registration == nil {
+		switch wr := ws.Registration.(type) {
+		case JobRegistrationUnbound:
+			if _, ok := gs.Registration.(JobRegistrationUnbound); !ok {
 				return false
 			}
-			switch wr := ws.Registration.(type) {
-			case JobRegistrationUnbound:
-				if _, ok := gs.Registration.(JobRegistrationUnbound); !ok {
-					return false
-				}
-			case JobRegistrationBoundTenant:
-				gr, ok := gs.Registration.(JobRegistrationBoundTenant)
-				if !ok || gr.Digest != wr.Digest {
-					return false
-				}
-			default:
+		case JobRegistrationBoundTenant:
+			gr, ok := gs.Registration.(JobRegistrationBoundTenant)
+			if !ok || gr.Digest != wr.Digest {
 				return false
 			}
+		default:
+			return false
 		}
 	case JobDMLGlobal:
 		if _, ok := gotScope.(JobDMLGlobal); !ok {

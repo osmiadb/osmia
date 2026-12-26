@@ -1,6 +1,5414 @@
 {
   "schema_version": 1,
   "suite_id": "transactions_params",
-  "description": "Batch, interactive, and catalog transactions, assertions, and three-state parameter contract scenarios.",
-  "scenarios": []
+  "description": "Batch, interactive, and catalog transactions, assertions, idempotent replays, three-state named parameters, and unnest batch writes.",
+  "scenarios": [
+    {
+      "id": "tx_interactive_write_auto_key_pipelined_surrogate",
+      "description": "Interactive write Transaction assigns an auto-generated UUID idempotency_key, pipelines the final execute frame with an empty CommitTx before awaiting step results, and returns the committed watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "tx_write_pipelined",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "capture_auto_slot": "tx_key"
+                      },
+                      "transaction": {
+                        "begin": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "INSERT INTO sc_tp_w.items (id, name) VALUES (1, 'a') RETURNING id"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "changed_count": "1",
+                          "returned_row_indices": [
+                            0
+                          ],
+                          "rows": {
+                            "columns": [
+                              {
+                                "name": "id",
+                                "type": "INT64"
+                              }
+                            ],
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "1"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-tx-write-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_w.items (id, name) VALUES (1, 'a') RETURNING id"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1",
+                    "returned_row_indices": [
+                      0
+                    ],
+                    "rows": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-tx-write-1"
+                  }
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tp_w.items (id, name) VALUES (1, 'a') RETURNING id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_callback_runs": 1,
+          "check_callback_runs": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expected_matched_count": 0,
+          "expected_changed_count": 1,
+          "check_counts": true,
+          "expected_returned_row_indices": [
+            0
+          ],
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_watermark": "wm-tx-write-1"
+        }
+      }
+    },
+    {
+      "id": "tx_interactive_write_real",
+      "description": "Interactive write Transaction commits a pipelined final execute and CommitTx on a real server, returns a non-empty watermark, and persists the inserted row.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_write"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_write.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_write.items (id, name) VALUES (1, 'alpha') RETURNING id"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1",
+                    "returned_row_indices": [
+                      0
+                    ],
+                    "rows": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "verify_row",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name FROM sc_tp_write.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "alpha"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Transaction",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_write.items (id, name) VALUES (1, 'alpha') RETURNING id"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 1,
+              "check_callback_runs": true,
+              "expected_replayed": false,
+              "check_replayed": true,
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_returned_row_indices": [
+                0
+              ],
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name FROM sc_tp_write.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "alpha"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx_interactive_read_only_surrogate",
+      "description": "Read-only interactive Transaction omits idempotency_key, sets BeginTx.read_only = true, and returns the queried rows with a watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "tx_ro",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "must_be_empty": true
+                      },
+                      "transaction": {
+                        "begin": {
+                          "read_only": true
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "SELECT id FROM sc_tp_ro_s.items ORDER BY id"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "matched_count": "1",
+                          "rows": {
+                            "columns": [
+                              {
+                                "name": "id",
+                                "type": "INT64"
+                              }
+                            ],
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "1"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-ro-tx-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "read_only": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "SELECT id FROM sc_tp_ro_s.items ORDER BY id"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "matched_count": "1",
+                    "rows": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-ro-tx-1"
+                  }
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "read_only": true,
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tp_ro_s.items ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_callback_runs": 1,
+          "check_callback_runs": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expected_matched_count": 1,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_watermark": "wm-ro-tx-1"
+        }
+      }
+    },
+    {
+      "id": "tx_interactive_read_only_real",
+      "description": "Read-only interactive Transaction without idempotency_key reads seeded rows on a real server and returns a non-empty snapshot watermark.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_ro"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_ro.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tp_ro.items (id, name) VALUES (1, 'ro')"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "read_only": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "SELECT id, name FROM sc_tp_ro.items ORDER BY id"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "matched_count": "1",
+                    "rows": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "name",
+                          "type": "STRING"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "string_value": "ro"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "read_only": true,
+          "steps": [
+            {
+              "sql": "SELECT id, name FROM sc_tp_ro.items ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_callback_runs": 1,
+          "check_callback_runs": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expected_matched_count": 1,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "ro"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tx_interactive_conflict_retry_real",
+      "description": "Interactive Transaction retries its callback once after a TX_CONFLICT boundary injection and commits on the second attempt.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_conflict"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_conflict.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "times": 1,
+              "tx_conflict": {
+                "target": "TX_TARGET_INTERACTIVE",
+                "tag": "sc_tp_conflict"
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx_1",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "sc_tp_conflict"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_conflict.items (id, name) VALUES (1, 'committed')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_conflict",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "rpc_error": {
+                "code": "ABORTED",
+                "reason": "TX_CONFLICT"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_1",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "open_tx_2",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx2",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "sc_tp_conflict"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_2",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_conflict.items (id, name) VALUES (1, 'committed')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step_2",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_2",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx2"
+          }
+        },
+        {
+          "step_id": "verify_row",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name FROM sc_tp_conflict.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "committed"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Transaction",
+            "tag": "sc_tp_conflict",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_conflict.items (id, name) VALUES (1, 'committed')"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 2,
+              "check_callback_runs": true,
+              "expected_replayed": false,
+              "check_replayed": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name FROM sc_tp_conflict.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "committed"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ]
+      },
+      "error_claims": [
+        {
+          "reason": "TX_CONFLICT",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "tx_interactive_commit_unknown_before_commit_retry_real",
+      "description": "Interactive Transaction failing with COMMIT_RESULT_UNKNOWN before commit reconnects with the same idempotency_key, receives begun because no record was persisted, reruns the callback, and commits on attempt two.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_before"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_before.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "times": 1,
+              "commit_unknown": {
+                "target": "TX_TARGET_INTERACTIVE",
+                "stage": "COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT",
+                "tag": "sc_tp_before_commit"
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx_1",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "sc_tp_before_commit"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_before.items (id, name) VALUES (1, 'retried')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_unknown",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "rpc_error": {
+                "code": "UNKNOWN",
+                "reason": "COMMIT_RESULT_UNKNOWN"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_1",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "open_tx_2",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx2",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "sc_tp_before_commit"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_2",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_before.items (id, name) VALUES (1, 'retried')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step_2",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_2",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx2"
+          }
+        },
+        {
+          "step_id": "verify_row",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name FROM sc_tp_before.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "retried"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Transaction",
+            "tag": "sc_tp_before_commit",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_before.items (id, name) VALUES (1, 'retried')"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 2,
+              "check_callback_runs": true,
+              "expected_replayed": false,
+              "check_replayed": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name FROM sc_tp_before.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "retried"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ]
+      },
+      "error_claims": [
+        {
+          "reason": "COMMIT_RESULT_UNKNOWN",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "tx_interactive_commit_unknown_after_commit_replay_real",
+      "description": "Interactive Transaction failing with COMMIT_RESULT_UNKNOWN after durable commit reconnects with the same idempotency_key, receives replayed = true without rerunning the callback, and preserves the committed row.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_after"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_after.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "times": 1,
+              "commit_unknown": {
+                "target": "TX_TARGET_INTERACTIVE",
+                "stage": "COMMIT_BOUNDARY_STAGE_AFTER_COMMIT",
+                "tag": "sc_tp_after_commit"
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx_1",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "sc_tp_after_commit"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_after.items (id, name) VALUES (1, 'durable')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_unknown",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "rpc_error": {
+                "code": "UNKNOWN",
+                "reason": "COMMIT_RESULT_UNKNOWN"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_1",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "open_tx_2",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx2",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "sc_tp_after_commit"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_replayed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "replayed": true
+                  }
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_2",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx2"
+          }
+        },
+        {
+          "step_id": "verify_row",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name FROM sc_tp_after.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "durable"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Transaction",
+            "tag": "sc_tp_after_commit",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_after.items (id, name) VALUES (1, 'durable')"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 1,
+              "check_callback_runs": true,
+              "expected_replayed": true,
+              "check_replayed": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name FROM sc_tp_after.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "durable"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ]
+      },
+      "error_claims": [
+        {
+          "reason": "COMMIT_RESULT_UNKNOWN",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "tx_interactive_row_error_app_rollback_real",
+      "description": "Interactive Transaction callback inspects StepResult.row_errors from ON ROW ERROR SKIP and returns a non-retryable application error, triggering RollbackTx without retrying and leaving the table uncommitted.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_rowerr_rb"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_rowerr_rb.items (id INT64, v INT64, PRIMARY KEY (id), CONSTRAINT v_non_neg CHECK (v >= 0))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_skip",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_rowerr_rb.items (id, v) VALUES (1, 10), (2, -1) ON ROW ERROR SKIP RETURNING id"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_skip_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1",
+                    "returned_row_indices": [
+                      0
+                    ],
+                    "rows": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "row_errors": [
+                      {
+                        "row_index": 1,
+                        "reason": "CHECK_VIOLATION",
+                        "metadata": {
+                          "constraint": "v_non_neg",
+                          "objectType": "TABLE",
+                          "objectName": "sc_tp_rowerr_rb.items"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_rollback",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "rollback": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_rollback_eof",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "verify_uncommitted",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM sc_tp_rowerr_rb.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Transaction",
+            "callback_returns_app_error": true,
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_rowerr_rb.items (id, v) VALUES (1, 10), (2, -1) ON ROW ERROR SKIP RETURNING id"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 1,
+              "check_callback_runs": true,
+              "expected_returned_row_indices": [
+                0
+              ],
+              "expected_row_errors": [
+                {
+                  "row_index": 1,
+                  "reason": "CHECK_VIOLATION",
+                  "metadata": {
+                    "constraint": "v_non_neg",
+                    "objectType": "TABLE",
+                    "objectName": "sc_tp_rowerr_rb.items"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id FROM sc_tp_rowerr_rb.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx_idempotent_empty_key_pre_send_error",
+      "description": "IdempotentTransaction rejects an empty user_idempotency_key before sending any Transaction RPC.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "optional_get_server_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.0.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_rpc",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_TRANSACTION"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "IdempotentTransaction",
+          "user_idempotency_key": "",
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tp_idem.items (id) VALUES (1)"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_TRANSACTION"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "tx_idempotent_read_only_pre_send_error",
+      "description": "IdempotentTransaction rejects read_only = true before sending any Transaction RPC.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "optional_get_server_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.0.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_rpc",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_TRANSACTION"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "IdempotentTransaction",
+          "read_only": true,
+          "user_idempotency_key": "01950000-0000-7000-8000-000000000101",
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tp_idem.items"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_TRANSACTION"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "tx_idempotent_key_ttl_fingerprint_surrogate",
+      "description": "IdempotentTransaction forwards user_idempotency_key, idempotency_ttl, and idempotency_fingerprint on BeginTx and returns replayed = false with the committed watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "idem_tx_fp",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "exact_key": "ext-key-tx-1"
+                      },
+                      "check_idempotency_fingerprint": true,
+                      "exact_idempotency_fingerprint": "ZnAtdHgtMDE=",
+                      "transaction": {
+                        "begin": {
+                          "idempotency_ttl": "3600s"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "INSERT INTO sc_tp_idem_fp.items (id) VALUES (1)"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "changed_count": "1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-idem-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "idempotency_key": "ext-key-tx-1",
+                "idempotency_ttl": "3600s",
+                "idempotency_fingerprint": "ZnAtdHgtMDE="
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_idem_fp.items (id) VALUES (1)"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-idem-1"
+                  }
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "IdempotentTransaction",
+          "user_idempotency_key": "ext-key-tx-1",
+          "idempotency_ttl": "3600s",
+          "user_idempotency_fingerprint": "ZnAtdHgtMDE=",
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tp_idem_fp.items (id) VALUES (1)"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_callback_runs": 1,
+          "check_callback_runs": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expected_watermark": "wm-idem-1"
+        }
+      }
+    },
+    {
+      "id": "tx_idempotent_already_recorded_replay_surrogate",
+      "description": "IdempotentTransaction receiving an immediate replayed CommitTxResult from BeginTx skips the callback and returns replayed = true with the recorded watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "idem_tx_replay",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "exact_key": "ext-key-recorded-1"
+                      },
+                      "transaction": {
+                        "begin": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "replayed": true,
+                          "watermark": "wm-idem-recorded-1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "begin": {
+                "idempotency_key": "ext-key-recorded-1"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_replayed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "replayed": true,
+                    "watermark": "wm-idem-recorded-1"
+                  }
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "IdempotentTransaction",
+          "user_idempotency_key": "ext-key-recorded-1",
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tp_idem_rec.items (id) VALUES (1)"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_callback_runs": 0,
+          "check_callback_runs": true,
+          "expected_replayed": true,
+          "check_replayed": true,
+          "expected_watermark": "wm-idem-recorded-1"
+        }
+      }
+    },
+    {
+      "id": "tx_idempotent_already_recorded_replay_real",
+      "description": "A second IdempotentTransaction using an already-committed user_idempotency_key short-circuits with replayed = true, zero callback runs, and the original commit watermark.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_idem_replay"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_idem_replay.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx_1",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "ext_key",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_tp_idem_replay.items (id, name) VALUES (1, 'first')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "commit_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              },
+              "default_fields": [
+                "transaction.committed.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_1",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "open_tx_2",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx2",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_2",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "idempotency_key_slot": "ext_key",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_replayed_2",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "replayed": true
+                  }
+                }
+              },
+              "capture_watermark_slot": "wm2"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_2",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx2"
+          }
+        },
+        {
+          "step_id": "verify_row",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name FROM sc_tp_idem_replay.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "first"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "IdempotentTransaction",
+            "user_idempotency_key": "sc-tp-idem-replay-k1",
+            "capture_watermark_slot": "wm1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_idem_replay.items (id, name) VALUES (1, 'first')"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 1,
+              "check_callback_runs": true,
+              "expected_replayed": false,
+              "check_replayed": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "IdempotentTransaction",
+            "user_idempotency_key": "sc-tp-idem-replay-k1",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_idem_replay.items (id, name) VALUES (1, 'first')"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 0,
+              "check_callback_runs": true,
+              "expected_replayed": true,
+              "check_replayed": true,
+              "expected_watermark": "$slot:wm1"
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name FROM sc_tp_idem_replay.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "first"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx_batch_step_params_real",
+      "description": "Batch ExecuteTx binds step 0 RETURNING columns into step 1 using both single-column and row-set step_params references.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_step"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_step.parents (id INT64, qty INT64, PRIMARY KEY (id))"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_step.tasks (id INT64, qty INT64, state STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tp_step.tasks (id, qty, state) VALUES (10, 2, 'OPEN'), (20, 2, 'OPEN')"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_step_params",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "step_key",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tp_step.parents (id, qty) VALUES (10, 2) RETURNING id, qty"
+                  },
+                  {
+                    "sql": "UPDATE sc_tp_step.tasks SET state = 'CLAIMED' WHERE has($ids, id) AND qty = $qty RETURNING id, state",
+                    "step_params": {
+                      "ids": {
+                        "step": 0,
+                        "columns": {
+                          "names": [
+                            "id"
+                          ]
+                        }
+                      },
+                      "qty": {
+                        "step": 0,
+                        "column": "qty"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1",
+                      "returned_row_indices": [
+                        0
+                      ],
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          },
+                          {
+                            "name": "qty",
+                            "type": "INT64"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "10"
+                              },
+                              {
+                                "int64_value": "2"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "matched_count": "1",
+                      "changed_count": "1",
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          },
+                          {
+                            "name": "state",
+                            "type": "STRING"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "10"
+                              },
+                              {
+                                "string_value": "CLAIMED"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "default_fields": [
+                "execute_tx.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "use_step_params": true,
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tp_step.parents (id, qty) VALUES (10, 2) RETURNING id, qty"
+            },
+            {
+              "sql": "UPDATE sc_tp_step.tasks SET state = 'CLAIMED' WHERE has($ids, id) AND qty = $qty RETURNING id, state",
+              "step_params": {
+                "ids": {
+                  "step": 0,
+                  "columns": {
+                    "names": [
+                      "id"
+                    ]
+                  }
+                },
+                "qty": {
+                  "step": 0,
+                  "column": "qty"
+                }
+              }
+            }
+          ]
+        },
+        "outcome": {
+          "expected_result_count": 2,
+          "check_result_count": true,
+          "expected_matched_count": 1,
+          "expected_changed_count": 1,
+          "check_counts": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "10"
+                },
+                {
+                  "string_value": "CLAIMED"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tx_batch_read_only_surrogate",
+      "description": "Read-only batch ExecuteTx omits idempotency_key, sets read_only = true, and returns the snapshot rows and watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "batch_ro",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "read_only": true,
+                  "execute_tx": {
+                    "read_only": true,
+                    "steps": [
+                      {
+                        "sql": "SELECT id FROM sc_tp_bro_s.items ORDER BY id"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {
+                          "matched_count": "1",
+                          "rows": {
+                            "columns": [
+                              {
+                                "name": "id",
+                                "type": "INT64"
+                              }
+                            ],
+                            "rows": [
+                              {
+                                "values": [
+                                  {
+                                    "int64_value": "1"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "watermark": "wm-batch-ro-1"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_ro",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "read_only": true,
+                "steps": [
+                  {
+                    "sql": "SELECT id FROM sc_tp_bro_s.items ORDER BY id"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "matched_count": "1",
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ],
+                  "watermark": "wm-batch-ro-1"
+                }
+              },
+              "default_fields": [
+                "execute_tx.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "read_only": true,
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tp_bro_s.items ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_result_count": 1,
+          "check_result_count": true,
+          "expected_matched_count": 1,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expected_watermark": "wm-batch-ro-1"
+        }
+      }
+    },
+    {
+      "id": "tx_batch_read_only_real",
+      "description": "Read-only batch ExecuteTx without idempotency_key reads a consistent snapshot on a real server and returns a non-empty watermark.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_bro"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_bro.items (id INT64, name STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tp_bro.items (id, name) VALUES (1, 'one'), (2, 'two')"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_ro",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "read_only": true,
+                "steps": [
+                  {
+                    "sql": "SELECT id, name FROM sc_tp_bro.items ORDER BY id"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "matched_count": "2",
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          },
+                          {
+                            "name": "name",
+                            "type": "STRING"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              },
+                              {
+                                "string_value": "one"
+                              }
+                            ]
+                          },
+                          {
+                            "values": [
+                              {
+                                "int64_value": "2"
+                              },
+                              {
+                                "string_value": "two"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "default_fields": [
+                "execute_tx.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "read_only": true,
+          "steps": [
+            {
+              "sql": "SELECT id, name FROM sc_tp_bro.items ORDER BY id"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_result_count": 1,
+          "check_result_count": true,
+          "expected_matched_count": 2,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "one"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "string_value": "two"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expected_replayed": false,
+          "check_replayed": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tx_batch_read_only_with_key_pre_send_error",
+      "description": "Batch ExecuteTx rejects combining read_only = true with a user_idempotency_key before sending any RPC.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "optional_get_server_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.0.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_rpc",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_EXECUTE_TX"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "read_only": true,
+          "user_idempotency_key": "ext-key-ro-invalid",
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tp_bro_err.items"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_EXECUTE_TX"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "tx_batch_read_only_dry_run_pre_send_error",
+      "description": "Batch ExecuteTx rejects combining read_only = true with dry_run = true before sending any RPC.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "optional_get_server_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.0.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_rpc",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_EXECUTE_TX"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "read_only": true,
+          "dry_run": true,
+          "steps": [
+            {
+              "sql": "SELECT id FROM sc_tp_bro_err.items"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_EXECUTE_TX"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "tx_batch_assertions_fixed_pass_and_fail_real",
+      "description": "Batch ExecuteTx exercises all six fixed count assertions (matched/changed eq, min, max) on a passing batch, fails with ASSERTION_FAILED and count metadata on a violating assertion, and rolls back the failing batch.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_afix"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_afix.items (id INT64, v INT64, PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pass_fixed_asserts",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "k_pass",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "SELECT id FROM sc_tp_afix.items",
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_EQ",
+                        "count": "0"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "SELECT id FROM sc_tp_afix.items",
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_MAX",
+                        "count": "0"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "INSERT INTO sc_tp_afix.items (id, v) VALUES (1, 10)",
+                    "assert": {
+                      "changed": {
+                        "op": "BOUND_OP_EQ",
+                        "count": "1"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "UPDATE sc_tp_afix.items SET v = 20 WHERE id = 1",
+                    "assert": {
+                      "changed": {
+                        "op": "BOUND_OP_MIN",
+                        "count": "1"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "UPDATE sc_tp_afix.items SET v = 20 WHERE id = 1",
+                    "assert": {
+                      "changed": {
+                        "op": "BOUND_OP_MAX",
+                        "count": "0"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "SELECT id FROM sc_tp_afix.items",
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_MIN",
+                        "count": "1"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "SELECT id FROM sc_tp_afix.items",
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_EQ",
+                        "count": "1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {},
+                    {},
+                    {
+                      "changed_count": "1"
+                    },
+                    {
+                      "matched_count": "1",
+                      "changed_count": "1"
+                    },
+                    {
+                      "matched_count": "1"
+                    },
+                    {
+                      "matched_count": "1"
+                    },
+                    {
+                      "matched_count": "1",
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "fail_fixed_assert",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "k_fail",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "UPDATE sc_tp_afix.items SET v = 30 WHERE id = 1",
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_EQ",
+                        "count": "1"
+                      },
+                      "changed": {
+                        "op": "BOUND_OP_EQ",
+                        "count": "0"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "ASSERTION_FAILED",
+                "metadata": {
+                  "stepIndex": "0",
+                  "matchedCount": "1",
+                  "changedCount": "1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "verify_rolled_back",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, v FROM sc_tp_afix.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "v",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "int64_value": "20"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "SELECT id FROM sc_tp_afix.items",
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_EQ",
+                    "count": "0"
+                  }
+                }
+              },
+              {
+                "sql": "SELECT id FROM sc_tp_afix.items",
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_MAX",
+                    "count": "0"
+                  }
+                }
+              },
+              {
+                "sql": "INSERT INTO sc_tp_afix.items (id, v) VALUES (1, 10)",
+                "assert": {
+                  "changed": {
+                    "op": "BOUND_OP_EQ",
+                    "count": "1"
+                  }
+                }
+              },
+              {
+                "sql": "UPDATE sc_tp_afix.items SET v = 20 WHERE id = 1",
+                "assert": {
+                  "changed": {
+                    "op": "BOUND_OP_MIN",
+                    "count": "1"
+                  }
+                }
+              },
+              {
+                "sql": "UPDATE sc_tp_afix.items SET v = 20 WHERE id = 1",
+                "assert": {
+                  "changed": {
+                    "op": "BOUND_OP_MAX",
+                    "count": "0"
+                  }
+                }
+              },
+              {
+                "sql": "SELECT id FROM sc_tp_afix.items",
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_MIN",
+                    "count": "1"
+                  }
+                }
+              },
+              {
+                "sql": "SELECT id FROM sc_tp_afix.items",
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_EQ",
+                    "count": "1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_result_count": 7,
+              "check_result_count": true,
+              "expected_matched_count": 1,
+              "expected_changed_count": 0,
+              "check_counts": true,
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "UPDATE sc_tp_afix.items SET v = 30 WHERE id = 1",
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_EQ",
+                    "count": "1"
+                  },
+                  "changed": {
+                    "op": "BOUND_OP_EQ",
+                    "count": "0"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "ASSERTION_FAILED",
+                "metadata": {
+                  "stepIndex": "0",
+                  "matchedCount": "1",
+                  "changedCount": "1"
+                }
+              },
+              "expect_metadata_preserved": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM sc_tp_afix.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "int64_value": "20"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx_batch_assertions_dynamic_pass_and_fail_real",
+      "description": "Batch ExecuteTx exercises all four dynamic CountBound builders (matched/changed param and param_len) across eq, min, and max bounds, and preserves ASSERTION_FAILED metadata for AssertionCountsOf.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_adyn"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_adyn.items (id INT64, v INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tp_adyn.items (id, v) VALUES (1, 10), (2, 20)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pass_dynamic_asserts",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "k_pass",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "SELECT id FROM sc_tp_adyn.items WHERE id <= $n ORDER BY id",
+                    "params": {
+                      "n": {
+                        "int64_value": "2"
+                      }
+                    },
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_EQ",
+                        "param": "n"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "SELECT id FROM sc_tp_adyn.items WHERE has($ids, id) ORDER BY id",
+                    "params": {
+                      "ids": {
+                        "array_value": {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "int64_value": "2"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_MIN",
+                        "param_len": "ids"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "UPDATE sc_tp_adyn.items SET v = 99 WHERE id <= $n",
+                    "params": {
+                      "n": {
+                        "int64_value": "2"
+                      }
+                    },
+                    "assert": {
+                      "changed": {
+                        "op": "BOUND_OP_EQ",
+                        "param": "n"
+                      }
+                    }
+                  },
+                  {
+                    "sql": "UPDATE sc_tp_adyn.items SET v = 100 WHERE has($ids, id)",
+                    "params": {
+                      "ids": {
+                        "array_value": {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "int64_value": "2"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "assert": {
+                      "matched": {
+                        "op": "BOUND_OP_MAX",
+                        "param_len": "ids"
+                      },
+                      "changed": {
+                        "op": "BOUND_OP_MAX",
+                        "param_len": "ids"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "matched_count": "2"
+                    },
+                    {
+                      "matched_count": "2"
+                    },
+                    {
+                      "matched_count": "2",
+                      "changed_count": "2"
+                    },
+                    {
+                      "matched_count": "2",
+                      "changed_count": "2"
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "fail_dynamic_assert",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "k_fail",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "UPDATE sc_tp_adyn.items SET v = 100 WHERE has($ids, id)",
+                    "params": {
+                      "ids": {
+                        "array_value": {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "int64_value": "2"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "assert": {
+                      "changed": {
+                        "op": "BOUND_OP_MIN",
+                        "param_len": "ids"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "ASSERTION_FAILED",
+                "metadata": {
+                  "stepIndex": "0",
+                  "matchedCount": "2",
+                  "changedCount": "0"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "SELECT id FROM sc_tp_adyn.items WHERE id <= $n ORDER BY id",
+                "params": {
+                  "n": {
+                    "int64_value": "2"
+                  }
+                },
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_EQ",
+                    "param": "n"
+                  }
+                }
+              },
+              {
+                "sql": "SELECT id FROM sc_tp_adyn.items WHERE has($ids, id) ORDER BY id",
+                "params": {
+                  "ids": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_MIN",
+                    "param_len": "ids"
+                  }
+                }
+              },
+              {
+                "sql": "UPDATE sc_tp_adyn.items SET v = 99 WHERE id <= $n",
+                "params": {
+                  "n": {
+                    "int64_value": "2"
+                  }
+                },
+                "assert": {
+                  "changed": {
+                    "op": "BOUND_OP_EQ",
+                    "param": "n"
+                  }
+                }
+              },
+              {
+                "sql": "UPDATE sc_tp_adyn.items SET v = 100 WHERE has($ids, id)",
+                "params": {
+                  "ids": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "assert": {
+                  "matched": {
+                    "op": "BOUND_OP_MAX",
+                    "param_len": "ids"
+                  },
+                  "changed": {
+                    "op": "BOUND_OP_MAX",
+                    "param_len": "ids"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_result_count": 4,
+              "check_result_count": true,
+              "expected_matched_count": 2,
+              "expected_changed_count": 2,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "UPDATE sc_tp_adyn.items SET v = 100 WHERE has($ids, id)",
+                "params": {
+                  "ids": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "assert": {
+                  "changed": {
+                    "op": "BOUND_OP_MIN",
+                    "param_len": "ids"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "ASSERTION_FAILED",
+                "metadata": {
+                  "stepIndex": "0",
+                  "matchedCount": "2",
+                  "changedCount": "0"
+                }
+              },
+              "expect_metadata_preserved": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx_batch_returned_indices_and_row_errors_real",
+      "description": "Batch ExecuteTx with ON ROW ERROR SKIP exposes returned_row_indices, row_errors, changed_count, and RETURNING rows for the passing input rows.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_skip"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_skip.items (id INT64, v INT64, PRIMARY KEY (id), CONSTRAINT v_non_neg CHECK (v >= 0))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_skip",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "skip_key",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tp_skip.items (id, v) VALUES (1, 10), (2, -1), (3, 20) ON ROW ERROR SKIP RETURNING id, v"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "2",
+                      "returned_row_indices": [
+                        0,
+                        2
+                      ],
+                      "row_errors": [
+                        {
+                          "row_index": 1,
+                          "reason": "CHECK_VIOLATION",
+                          "metadata": {
+                            "constraint": "v_non_neg",
+                            "objectType": "TABLE",
+                            "objectName": "sc_tp_skip.items"
+                          }
+                        }
+                      ],
+                      "rows": {
+                        "columns": [
+                          {
+                            "name": "id",
+                            "type": "INT64"
+                          },
+                          {
+                            "name": "v",
+                            "type": "INT64"
+                          }
+                        ],
+                        "rows": [
+                          {
+                            "values": [
+                              {
+                                "int64_value": "1"
+                              },
+                              {
+                                "int64_value": "10"
+                              }
+                            ]
+                          },
+                          {
+                            "values": [
+                              {
+                                "int64_value": "3"
+                              },
+                              {
+                                "int64_value": "20"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "steps": [
+            {
+              "sql": "INSERT INTO sc_tp_skip.items (id, v) VALUES (1, 10), (2, -1), (3, 20) ON ROW ERROR SKIP RETURNING id, v"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_result_count": 1,
+          "check_result_count": true,
+          "expected_matched_count": 0,
+          "expected_changed_count": 2,
+          "check_counts": true,
+          "expected_returned_row_indices": [
+            0,
+            2
+          ],
+          "expected_row_errors": [
+            {
+              "row_index": 1,
+              "reason": "CHECK_VIOLATION",
+              "metadata": {
+                "constraint": "v_non_neg",
+                "objectType": "TABLE",
+                "objectName": "sc_tp_skip.items"
+              }
+            }
+          ],
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "int64_value": "10"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "3"
+                },
+                {
+                  "int64_value": "20"
+                }
+              ]
+            }
+          ],
+          "check_rows": true,
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "tx_batch_replay_preserves_counts_real",
+      "description": "Replaying a batch ExecuteTx with the same idempotency_key returns replayed = true while preserving the first commit's matched_count, changed_count, and watermark.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_rcount"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_rcount.items (id INT64, v INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tp_rcount.items (id, v) VALUES (1, 10), (2, 20)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_first",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "rcount_key",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "UPDATE sc_tp_rcount.items SET v = 99 WHERE id = 1"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "matched_count": "1",
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              },
+              "default_fields": [
+                "execute_tx.replayed"
+              ],
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "exec_replay",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "rcount_key",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "UPDATE sc_tp_rcount.items SET v = 99 WHERE id = 1"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "matched_count": "1",
+                      "changed_count": "1"
+                    }
+                  ],
+                  "replayed": true
+                }
+              },
+              "capture_watermark_slot": "wm2"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "user_idempotency_key": "sc-tp-rcount-k1",
+            "capture_watermark_slot": "wm1",
+            "steps": [
+              {
+                "sql": "UPDATE sc_tp_rcount.items SET v = 99 WHERE id = 1"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true,
+              "expected_matched_count": 1,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_replayed": false,
+              "check_replayed": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "user_idempotency_key": "sc-tp-rcount-k1",
+            "steps": [
+              {
+                "sql": "UPDATE sc_tp_rcount.items SET v = 99 WHERE id = 1"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true,
+              "expected_matched_count": 1,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_replayed": true,
+              "check_replayed": true,
+              "expected_watermark": "$slot:wm1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx_catalog_multi_stmt_auto_key_surrogate",
+      "description": "ExecuteCatalogTx sends multiple DDL statements in order with an auto-generated UUID idempotency_key and returns one StepResult per statement.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "cat_ddl",
+              "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "cat_key"
+                  },
+                  "execute_catalog_tx": {
+                    "statements": [
+                      {
+                        "sql": "CREATE SCHEMA sc_tp_cat"
+                      },
+                      {
+                        "sql": "CREATE TABLE sc_tp_cat.items (id INT64, PRIMARY KEY (id))"
+                      }
+                    ]
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "10"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_catalog_tx": {
+                      "results": [
+                        {},
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_cat",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cat_v",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "cat_key",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE SCHEMA sc_tp_cat"
+                  },
+                  {
+                    "sql": "CREATE TABLE sc_tp_cat.items (id INT64, PRIMARY KEY (id))"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {},
+                    {}
+                  ]
+                }
+              },
+              "default_fields": [
+                "execute_catalog_tx.replayed"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteCatalogTx",
+          "steps": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_cat"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_cat.items (id INT64, PRIMARY KEY (id))"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_result_count": 2,
+          "check_result_count": true,
+          "expected_replayed": false,
+          "check_replayed": true
+        }
+      }
+    },
+    {
+      "id": "tx_catalog_multi_stmt_auto_key_real",
+      "description": "ExecuteCatalogTx commits multi-statement DDL on a real server, propagates x-osmia-catalog-version to the subsequent ExecuteTx, and makes the new table immediately writable and readable.",
+      "server_script": {
+        "real_in_memory": {}
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_cat",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cat_v",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "cat_key",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE SCHEMA sc_tp_cat_real"
+                  },
+                  {
+                    "sql": "CREATE TABLE sc_tp_cat_real.items (id INT64, name STRING, PRIMARY KEY (id))"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {},
+                    {}
+                  ]
+                }
+              },
+              "default_fields": [
+                "execute_catalog_tx.replayed"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "exec_insert",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cat_v"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ins_key",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tp_cat_real.items (id, name) VALUES (1, 'ok')"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "verify_row",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cat_v"
+          },
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name FROM sc_tp_cat_real.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "ok"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE SCHEMA sc_tp_cat_real"
+              },
+              {
+                "sql": "CREATE TABLE sc_tp_cat_real.items (id INT64, name STRING, PRIMARY KEY (id))"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 2,
+              "check_result_count": true,
+              "expected_replayed": false,
+              "check_replayed": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_cat_real.items (id, name) VALUES (1, 'ok')"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true,
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name FROM sc_tp_cat_real.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "ok"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tx6_create_token_commit_unknown_replay_surrogate",
+      "description": "ExecuteCatalogTx running CREATE TOKEN retries after COMMIT_RESULT_UNKNOWN with the identical idempotency_key and receives replayed = true instead of OBJECT_ALREADY_EXISTS.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "create_tok_unknown",
+              "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "tok_key"
+                  },
+                  "execute_catalog_tx": {
+                    "statements": [
+                      {
+                        "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "rpc_error": {
+                    "code": "UNKNOWN",
+                    "reason": "COMMIT_RESULT_UNKNOWN",
+                    "message": "commit result unknown"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "create_tok_replay",
+              "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "equals_slot": "tok_key"
+                  },
+                  "execute_catalog_tx": {
+                    "statements": [
+                      {
+                        "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                      }
+                    ]
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "25"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_catalog_tx": {
+                      "results": [
+                        {}
+                      ],
+                      "replayed": true
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "create_tok_attempt_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "tok_key",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNKNOWN",
+                "reason": "COMMIT_RESULT_UNKNOWN"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "create_tok_attempt_2",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cat_v",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "tok_key",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {}
+                  ],
+                  "replayed": true
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteCatalogTx",
+          "steps": [
+            {
+              "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "expected_result_count": 1,
+          "check_result_count": true,
+          "expected_replayed": true,
+          "check_replayed": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "COMMIT_RESULT_UNKNOWN",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "tx6_fence_tenant_commit_unknown_replay_real",
+      "description": "Batch ExecuteTx executing FENCE TENANT hits COMMIT_RESULT_UNKNOWN after durable commit, retries with the identical idempotency_key, receives replayed = true, and keeps the original fence_id entry intact in system.tenant_fences.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE TENANT TYPE sc_tp_fence_tk AS STRING"
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "tenant": {
+                "type": "public.sc_tp_fence_tk",
+                "id": "t1"
+              },
+              "times": 1,
+              "commit_unknown": {
+                "target": "TX_TARGET_BATCH",
+                "stage": "COMMIT_BOUNDARY_STAGE_AFTER_COMMIT",
+                "tag": "sc_tp_fence_replay"
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "fence_attempt_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "fence_key",
+            "request": {
+              "execute_tx": {
+                "tenant": {
+                  "type": "public.sc_tp_fence_tk",
+                  "id": "t1"
+                },
+                "fence_token": "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "tag": "sc_tp_fence_replay",
+                "steps": [
+                  {
+                    "sql": "FENCE TENANT"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNKNOWN",
+                "reason": "COMMIT_RESULT_UNKNOWN"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "fence_attempt_2_replay",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "fence_key",
+            "request": {
+              "execute_tx": {
+                "tenant": {
+                  "type": "public.sc_tp_fence_tk",
+                  "id": "t1"
+                },
+                "fence_token": "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "tag": "sc_tp_fence_replay",
+                "steps": [
+                  {
+                    "sql": "FENCE TENANT"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ],
+                  "replayed": true
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "verify_fence_row",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "CROSS TENANT SELECT tenant_type, tenant FROM system.tenant_fences WHERE tenant_type = 'public.sc_tp_fence_tk' AND tenant = 't1' AND fence_id IS NOT NULL"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "tenant_type",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "tenant",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "public.sc_tp_fence_tk"
+                        },
+                        {
+                          "string_value": "t1"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "tenant": {
+              "type": "public.sc_tp_fence_tk",
+              "id": "t1"
+            },
+            "fence_token": "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "tag": "sc_tp_fence_replay",
+            "steps": [
+              {
+                "sql": "FENCE TENANT"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true,
+              "expected_replayed": true,
+              "check_replayed": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "CROSS TENANT SELECT tenant_type, tenant FROM system.tenant_fences WHERE tenant_type = 'public.sc_tp_fence_tk' AND tenant = 't1' AND fence_id IS NOT NULL"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "string_value": "public.sc_tp_fence_tk"
+                    },
+                    {
+                      "string_value": "t1"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ],
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ]
+      },
+      "error_claims": [
+        {
+          "reason": "COMMIT_RESULT_UNKNOWN",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "params_three_state_optional_real",
+      "description": "Named parameters preserve the three states (omitted key, explicit NULL value, and typed non-null value) across OPTIONAL predicates on a real server.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_opt"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_opt.tasks (id INT64, assignee Nullable(INT64), PRIMARY KEY (id), INDEX (assignee))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_tp_opt.tasks (id, assignee) VALUES (1, 10), (2, NULL), (3, 20)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "query_omitted",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM sc_tp_opt.tasks WHERE OPTIONAL (assignee IS NOT DISTINCT FROM $assignee) ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "3"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "query_explicit_null",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM sc_tp_opt.tasks WHERE OPTIONAL (assignee IS NOT DISTINCT FROM $assignee) ORDER BY id",
+                "params": {
+                  "assignee": {
+                    "null": "NULL_VALUE"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "query_typed_value",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM sc_tp_opt.tasks WHERE OPTIONAL (assignee IS NOT DISTINCT FROM $assignee) ORDER BY id",
+                "params": {
+                  "assignee": {
+                    "int64_value": "10"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id FROM sc_tp_opt.tasks WHERE OPTIONAL (assignee IS NOT DISTINCT FROM $assignee) ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    }
+                  ]
+                },
+                {
+                  "values": [
+                    {
+                      "int64_value": "2"
+                    }
+                  ]
+                },
+                {
+                  "values": [
+                    {
+                      "int64_value": "3"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id FROM sc_tp_opt.tasks WHERE OPTIONAL (assignee IS NOT DISTINCT FROM $assignee) ORDER BY id",
+                "params": {
+                  "assignee": {
+                    "null": "NULL_VALUE"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "2"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id FROM sc_tp_opt.tasks WHERE OPTIONAL (assignee IS NOT DISTINCT FROM $assignee) ORDER BY id",
+                "params": {
+                  "assignee": {
+                    "int64_value": "10"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "params_unnest_array_struct_insert_real",
+      "description": "Batch ExecuteTx inserts multiple rows from an Array(Struct(...)) parameter using FROM unnest($rows) and reports changed_count = 2.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_tp_unnest"
+            },
+            {
+              "sql": "CREATE TABLE sc_tp_unnest.items (id INT64, name STRING, active BOOL, PRIMARY KEY (id))"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "insert_unnest",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "unnest_key",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tp_unnest.items (id, name, active) SELECT u.id, u.name, u.active FROM unnest($rows) AS u(id INT64, name STRING, active BOOL)",
+                    "params": {
+                      "rows": {
+                        "array_value": {
+                          "values": [
+                            {
+                              "struct_value": {
+                                "fields": [
+                                  {
+                                    "int64_value": "1"
+                                  },
+                                  {
+                                    "string_value": "alpha"
+                                  },
+                                  {
+                                    "bool_value": true
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "struct_value": {
+                                "fields": [
+                                  {
+                                    "int64_value": "2"
+                                  },
+                                  {
+                                    "string_value": "beta"
+                                  },
+                                  {
+                                    "bool_value": false
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "2"
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "verify_rows",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, name, active FROM sc_tp_unnest.items ORDER BY id"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "name",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "active",
+                      "type": "BOOL"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "string_value": "alpha"
+                        },
+                        {
+                          "bool_value": true
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "string_value": "beta"
+                        },
+                        {
+                          "bool_value": false
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tp_unnest.items (id, name, active) SELECT u.id, u.name, u.active FROM unnest($rows) AS u(id INT64, name STRING, active BOOL)",
+                "params": {
+                  "rows": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "struct_value": {
+                            "fields": [
+                              {
+                                "int64_value": "1"
+                              },
+                              {
+                                "string_value": "alpha"
+                              },
+                              {
+                                "bool_value": true
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "struct_value": {
+                            "fields": [
+                              {
+                                "int64_value": "2"
+                              },
+                              {
+                                "string_value": "beta"
+                              },
+                              {
+                                "bool_value": false
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true,
+              "expected_matched_count": 0,
+              "expected_changed_count": 2,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, name, active FROM sc_tp_unnest.items ORDER BY id"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "alpha"
+                    },
+                    {
+                      "bool_value": true
+                    }
+                  ]
+                },
+                {
+                  "values": [
+                    {
+                      "int64_value": "2"
+                    },
+                    {
+                      "string_value": "beta"
+                    },
+                    {
+                      "bool_value": false
+                    }
+                  ]
+                }
+              ],
+              "check_rows": true
+            }
+          }
+        ]
+      }
+    }
+  ]
 }

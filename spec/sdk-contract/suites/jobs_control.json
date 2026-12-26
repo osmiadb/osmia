@@ -1,6 +1,2513 @@
 {
   "schema_version": 1,
   "suite_id": "jobs_control",
-  "description": "Job registration, job control, job wait modes, and operational control contract scenarios.",
-  "scenarios": []
+  "description": "Job registration, job control, job wait modes, operational control, and per-call option forwarding.",
+  "scenarios": [
+    {
+      "id": "job_start_auto_key_surrogate",
+      "description": "StartJob attaches an auto-generated UUID idempotency_key and returns job_id with replayed = false.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "start_job_auto",
+              "procedure": "RPC_PROCEDURE_START_JOB",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "job_key"
+                  },
+                  "start_job": {
+                    "sql": "START JOB ALTER TABLE sc_jc_s.items ADD INDEX (k)"
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "11"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "start_job": {
+                      "job_id": "01950000-0000-7000-8000-000000000201"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "start_job",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cat_v",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "job_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_s.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {
+                  "job_id": "01950000-0000-7000-8000-000000000201"
+                }
+              },
+              "default_fields": [
+                "start_job.replayed"
+              ],
+              "capture_job_id_slot": "j1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "StartJob",
+          "steps": [
+            {
+              "sql": "START JOB ALTER TABLE sc_jc_s.items ADD INDEX (k)"
+            }
+          ]
+        },
+        "outcome": {
+          "expect_non_empty_job_id": true,
+          "expected_replayed": false,
+          "check_replayed": true
+        }
+      }
+    },
+    {
+      "id": "job_start_commit_unknown_retry_replay_surrogate",
+      "description": "StartJob retries after COMMIT_RESULT_UNKNOWN with the identical idempotency_key and returns the original job_id with replayed = true.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "start_job_unknown",
+              "procedure": "RPC_PROCEDURE_START_JOB",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "job_key"
+                  },
+                  "start_job": {
+                    "sql": "START JOB ALTER TABLE sc_jc_r.items ADD INDEX (k)"
+                  }
+                },
+                "outcome": {
+                  "rpc_error": {
+                    "code": "UNKNOWN",
+                    "reason": "COMMIT_RESULT_UNKNOWN",
+                    "message": "commit result unknown"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "start_job_replay",
+              "procedure": "RPC_PROCEDURE_START_JOB",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "equals_slot": "job_key"
+                  },
+                  "start_job": {
+                    "sql": "START JOB ALTER TABLE sc_jc_r.items ADD INDEX (k)"
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "12"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "start_job": {
+                      "job_id": "01950000-0000-7000-8000-000000000202",
+                      "replayed": true
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "start_job_attempt_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "job_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_r.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNKNOWN",
+                "reason": "COMMIT_RESULT_UNKNOWN"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "start_job_attempt_2",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cat_v",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "job_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_r.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {
+                  "job_id": "01950000-0000-7000-8000-000000000202",
+                  "replayed": true
+                }
+              },
+              "capture_job_id_slot": "j1"
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "StartJob",
+          "steps": [
+            {
+              "sql": "START JOB ALTER TABLE sc_jc_r.items ADD INDEX (k)"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "expect_non_empty_job_id": true,
+          "expected_replayed": true,
+          "check_replayed": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "COMMIT_RESULT_UNKNOWN",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "job_control_non_tenant_surrogate",
+      "description": "ControlJob omits tenant and idempotency_key for non-tenant jobs, passes uuid_value job ID, and returns state and changed.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "control_job_pause",
+              "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "check_tenant": true,
+                  "control_job": {
+                    "sql": "PAUSE JOB $id",
+                    "params": {
+                      "id": {
+                        "uuid_value": "01950000-0000-7000-8000-000000000203"
+                      }
+                    }
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control_job": {
+                      "state": "PAUSED",
+                      "changed": true
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "01950000-0000-7000-8000-000000000203"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ControlJob",
+          "job_id": "01950000-0000-7000-8000-000000000203",
+          "steps": [
+            {
+              "sql": "PAUSE JOB $id",
+              "params": {
+                "id": {
+                  "uuid_value": "01950000-0000-7000-8000-000000000203"
+                }
+              }
+            }
+          ]
+        },
+        "outcome": {
+          "expected_job_state": "PAUSED",
+          "expected_changed": true,
+          "check_changed": true
+        }
+      }
+    },
+    {
+      "id": "job_control_tenant_surrogate",
+      "description": "ControlJob routes a single-tenant job control statement with TenantKey, omits idempotency_key, and preserves changed = false when already RUNNING.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "control_job_tenant_resume",
+              "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "tenant": {
+                    "type": "public.sc_jc_tk",
+                    "id": "t1"
+                  },
+                  "check_tenant": true,
+                  "control_job": {
+                    "tenant": {
+                      "type": "public.sc_jc_tk",
+                      "id": "t1"
+                    },
+                    "sql": "RESUME JOB $id",
+                    "params": {
+                      "id": {
+                        "uuid_value": "01950000-0000-7000-8000-000000000204"
+                      }
+                    }
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control_job": {
+                      "state": "RUNNING"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "resume_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "sql": "RESUME JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "01950000-0000-7000-8000-000000000204"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "RUNNING"
+                }
+              },
+              "default_fields": [
+                "control_job.changed"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ControlJob",
+          "tenant": {
+            "type": "public.sc_jc_tk",
+            "id": "t1"
+          },
+          "job_id": "01950000-0000-7000-8000-000000000204",
+          "steps": [
+            {
+              "sql": "RESUME JOB $id",
+              "params": {
+                "id": {
+                  "uuid_value": "01950000-0000-7000-8000-000000000204"
+                }
+              }
+            }
+          ]
+        },
+        "outcome": {
+          "expected_job_state": "RUNNING",
+          "expected_changed": false,
+          "check_changed": true
+        }
+      }
+    },
+    {
+      "id": "job_control_non_tenant_real",
+      "description": "ControlJob pauses, idempotently re-pauses, and resumes a non-tenant DDL job using uuid_value job IDs on an isolated real server with background work paused.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true,
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_jc_ctrl"
+            },
+            {
+              "sql": "CREATE TABLE sc_jc_ctrl.items (id INT64, k INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_jc_ctrl.items (id, k) VALUES (1, 10)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_bg",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "start_ddl_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "j_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_ctrl.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {}
+              },
+              "default_fields": [
+                "start_job.replayed"
+              ],
+              "capture_job_id_slot": "j1"
+            }
+          }
+        },
+        {
+          "step_id": "pause_job_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "pause_job_2_idempotent",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED"
+                }
+              },
+              "default_fields": [
+                "control_job.changed"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "resume_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "RESUME JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "RUNNING",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "resume_bg",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "RESUME BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "StartJob",
+            "capture_job_id_slot": "j1",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE sc_jc_ctrl.items ADD INDEX (k)"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_job_id": true,
+              "expected_replayed": false,
+              "check_replayed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:j1",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:j1",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": false,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:j1",
+            "steps": [
+              {
+                "sql": "RESUME JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "RUNNING",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "job_control_tenant_real",
+      "description": "ControlJob with opts.Tenant routes strictly to the tenant shard and returns OBJECT_NOT_FOUND for a non-tenant DDL job ID, whereas omitting tenant controls the job on the Meta Shard.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true,
+          "catalog_setup": [
+            {
+              "sql": "CREATE TENANT TYPE sc_jc_ct_tk AS STRING"
+            },
+            {
+              "sql": "CREATE SCHEMA sc_jc_ct"
+            },
+            {
+              "sql": "CREATE TABLE sc_jc_ct.items (id INT64, k INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_jc_ct.items (id, k) VALUES (1, 10)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_bg",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "start_ddl_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "jt_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_ct.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {}
+              },
+              "default_fields": [
+                "start_job.replayed"
+              ],
+              "capture_job_id_slot": "jt1"
+            }
+          }
+        },
+        {
+          "step_id": "pause_job_wrong_tenant_scope",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "tenant": {
+                  "type": "public.sc_jc_ct_tk",
+                  "id": "t1"
+                },
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jt1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "NOT_FOUND",
+                "reason": "OBJECT_NOT_FOUND"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "pause_job_non_tenant_scope",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jt1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "kill_job_non_tenant_scope",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "KILL JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jt1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "KILLED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "resume_bg",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "RESUME BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "StartJob",
+            "capture_job_id_slot": "jt1",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE sc_jc_ct.items ADD INDEX (k)"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_job_id": true,
+              "expected_replayed": false,
+              "check_replayed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "tenant": {
+              "type": "public.sc_jc_ct_tk",
+              "id": "t1"
+            },
+            "job_id": "$slot:jt1",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jt1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_error": {
+                "code": "NOT_FOUND",
+                "reason": "OBJECT_NOT_FOUND"
+              }
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jt1",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jt1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jt1",
+            "steps": [
+              {
+                "sql": "KILL JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jt1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "KILLED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "job_wait_mode2_succeeded_real",
+      "description": "StartJob registers a DDL job and WaitJob without tenant reads system.jobs in mode 2 until the job completes with state SUCCEEDED.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_jc_wait_ok"
+            },
+            {
+              "sql": "CREATE TABLE sc_jc_wait_ok.items (id INT64, k INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_jc_wait_ok.items (id, k) VALUES (1, 10)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "start_job",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cat_v",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "j_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_wait_ok.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {}
+              },
+              "default_fields": [
+                "start_job.replayed"
+              ],
+              "capture_job_id_slot": "j1"
+            }
+          }
+        },
+        {
+          "step_id": "query_mode2_job_row",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cat_v"
+          },
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT kind, object_type FROM system.jobs WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "kind",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "object_type",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "DDL"
+                        },
+                        {
+                          "string_value": "TABLE"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "StartJob",
+            "capture_job_id_slot": "j1",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE sc_jc_wait_ok.items ADD INDEX (k)"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_job_id": true,
+              "expected_replayed": false,
+              "check_replayed": true
+            }
+          },
+          {
+            "kind": "WaitJob",
+            "job_id": "$slot:j1",
+            "expect": {
+              "expected_job_state": "SUCCEEDED"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "job_wait_mode2_killed_real",
+      "description": "PAUSE BACKGROUND holds a newly started DDL job long enough for ControlJob KILL JOB to terminate it deterministically, RESUME BACKGROUND restores workers, and WaitJob without tenant observes KILLED in mode 2.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true,
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA sc_jc_wait_kill"
+            },
+            {
+              "sql": "CREATE TABLE sc_jc_wait_kill.items (id INT64, k INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "INSERT INTO sc_jc_wait_kill.items (id, k) VALUES (1, 10)"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_bg",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "start_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "j_key",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_jc_wait_kill.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {}
+              },
+              "default_fields": [
+                "start_job.replayed"
+              ],
+              "capture_job_id_slot": "j1"
+            }
+          }
+        },
+        {
+          "step_id": "kill_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "KILL JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "KILLED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "resume_bg",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "RESUME BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "query_mode2_killed",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT state FROM system.jobs WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "state",
+                      "type": "STRING"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "KILLED"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "StartJob",
+            "capture_job_id_slot": "j1",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE sc_jc_wait_kill.items ADD INDEX (k)"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_job_id": true,
+              "expected_replayed": false,
+              "check_replayed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:j1",
+            "steps": [
+              {
+                "sql": "KILL JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "KILLED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "WaitJob",
+            "job_id": "$slot:j1",
+            "expect": {
+              "expected_job_state": "KILLED"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "job_wait_mode1_tenant_surrogate",
+      "description": "WaitJob with opts.Tenant sends single-tenant mode 1 Query calls carrying QueryRequest.tenant, polls RUNNING to SUCCEEDED, and returns SUCCEEDED.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "wait_poll_running",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "tenant": {
+                    "type": "public.sc_jc_tk",
+                    "id": "t1"
+                  },
+                  "check_tenant": true
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "state",
+                          "type": "STRING"
+                        },
+                        {
+                          "name": "error",
+                          "type": "Nullable(STRING)"
+                        },
+                        {
+                          "name": "error_reason",
+                          "type": "Nullable(STRING)"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "string_value": "RUNNING"
+                            },
+                            {
+                              "null": "NULL_VALUE"
+                            },
+                            {
+                              "null": "NULL_VALUE"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "wait_poll_succeeded",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "tenant": {
+                    "type": "public.sc_jc_tk",
+                    "id": "t1"
+                  },
+                  "check_tenant": true
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "state",
+                          "type": "STRING"
+                        },
+                        {
+                          "name": "error",
+                          "type": "Nullable(STRING)"
+                        },
+                        {
+                          "name": "error_reason",
+                          "type": "Nullable(STRING)"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "string_value": "SUCCEEDED"
+                            },
+                            {
+                              "null": "NULL_VALUE"
+                            },
+                            {
+                              "null": "NULL_VALUE"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "poll_1_running",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "sql": "SELECT state FROM system.jobs WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "01950000-0000-7000-8000-000000000205"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "state",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "error",
+                      "type": "Nullable(STRING)"
+                    },
+                    {
+                      "name": "error_reason",
+                      "type": "Nullable(STRING)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "RUNNING"
+                        },
+                        {
+                          "null": "NULL_VALUE"
+                        },
+                        {
+                          "null": "NULL_VALUE"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "poll_2_succeeded",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "sql": "SELECT state FROM system.jobs WHERE id = $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "01950000-0000-7000-8000-000000000205"
+                  }
+                }
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "state",
+                      "type": "STRING"
+                    },
+                    {
+                      "name": "error",
+                      "type": "Nullable(STRING)"
+                    },
+                    {
+                      "name": "error_reason",
+                      "type": "Nullable(STRING)"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "string_value": "SUCCEEDED"
+                        },
+                        {
+                          "null": "NULL_VALUE"
+                        },
+                        {
+                          "null": "NULL_VALUE"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WaitJob",
+          "tenant": {
+            "type": "public.sc_jc_tk",
+            "id": "t1"
+          },
+          "job_id": "01950000-0000-7000-8000-000000000205"
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.1s",
+              "max_total": "30s"
+            }
+          }
+        ],
+        "outcome": {
+          "expected_job_state": "SUCCEEDED"
+        }
+      }
+    },
+    {
+      "id": "control_surrogate_count_and_changed",
+      "description": "Control omits idempotency_key and reports count = 0 with changed = true on transition and changed = false when already in the target state.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "control_pause_1",
+              "procedure": "RPC_PROCEDURE_CONTROL",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "control": {
+                    "sql": "PAUSE CONSUMER sc_jc_s.w"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control": {
+                      "changed": true
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "control_pause_2",
+              "procedure": "RPC_PROCEDURE_CONTROL",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "control": {
+                    "sql": "PAUSE CONSUMER sc_jc_s.w"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control": {}
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE CONSUMER sc_jc_s.w"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "pause_2",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE CONSUMER sc_jc_s.w"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {}
+              },
+              "default_fields": [
+                "control.count",
+                "control.changed"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER sc_jc_s.w"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER sc_jc_s.w"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": false,
+              "check_changed": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "control_nonzero_count_surrogate",
+      "description": "Control omits idempotency_key and preserves a non-zero ControlResponse.count with changed = false.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "drop_outbox",
+              "procedure": "RPC_PROCEDURE_CONTROL",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "control": {
+                    "sql": "DROP OUTBOX TO TENANT public.sc_jc_tk 't1' ON sc_jc_s.events"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control": {
+                      "count": "3"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "drop_outbox",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "DROP OUTBOX TO TENANT public.sc_jc_tk 't1' ON sc_jc_s.events"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "count": "3"
+                }
+              },
+              "default_fields": [
+                "control.changed"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Control",
+          "steps": [
+            {
+              "sql": "DROP OUTBOX TO TENANT public.sc_jc_tk 't1' ON sc_jc_s.events"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_control_count": 3,
+          "check_control_count": true,
+          "expected_changed": false,
+          "check_changed": true
+        }
+      }
+    },
+    {
+      "id": "control_pause_resume_background_real",
+      "description": "Control executes PAUSE BACKGROUND and RESUME BACKGROUND idempotently on an isolated real server, reporting count = 0 and changed reflecting state transitions.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_bg_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "pause_bg_2",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {}
+              },
+              "default_fields": [
+                "control.count",
+                "control.changed"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "resume_bg_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "RESUME BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        },
+        {
+          "step_id": "resume_bg_2",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "RESUME BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {}
+              },
+              "default_fields": [
+                "control.count",
+                "control.changed"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": false,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": false,
+              "check_changed": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "call_options_forwarding_surrogate",
+      "description": "Per-call TenantKey, tag, fence_token, and traceparent options are forwarded verbatim across ExecuteTx, Transaction, StartJob, ControlJob, and Control (traceparent on Control).",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "fwd_execute_tx",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "headers": {
+                "exact_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "k_exec"
+                  },
+                  "tenant": {
+                    "type": "public.sc_jc_tk",
+                    "id": "t1"
+                  },
+                  "check_tenant": true,
+                  "tag": "tag-exec-tx",
+                  "check_tag": true,
+                  "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                  "execute_tx": {
+                    "tenant": {
+                      "type": "public.sc_jc_tk",
+                      "id": "t1"
+                    },
+                    "tag": "tag-exec-tx",
+                    "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO sc_jc_fwd.items (id) VALUES (1)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {
+                          "changed_count": "1"
+                        }
+                      ],
+                      "watermark": "wm-fwd-exec"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "fwd_transaction",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "headers": {
+                "exact_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-01"
+              },
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "capture_auto_slot": "k_tx"
+                      },
+                      "transaction": {
+                        "begin": {
+                          "tenant": {
+                            "type": "public.sc_jc_tk",
+                            "id": "t1"
+                          },
+                          "tag": "tag-interactive-tx",
+                          "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "INSERT INTO sc_jc_fwd.items (id) VALUES (2)"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "changed_count": "1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-fwd-tx"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "fwd_start_job",
+              "procedure": "RPC_PROCEDURE_START_JOB",
+              "headers": {
+                "exact_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b9-01"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "k_job"
+                  },
+                  "tenant": {
+                    "type": "public.sc_jc_tk",
+                    "id": "t1"
+                  },
+                  "check_tenant": true,
+                  "tag": "tag-start-job",
+                  "check_tag": true,
+                  "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                  "start_job": {
+                    "tenant": {
+                      "type": "public.sc_jc_tk",
+                      "id": "t1"
+                    },
+                    "tag": "tag-start-job",
+                    "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                    "sql": "START JOB UPDATE sc_jc_fwd.items SET v = 1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "start_job": {
+                      "job_id": "01950000-0000-7000-8000-000000000210"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "fwd_control_job",
+              "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+              "headers": {
+                "exact_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902ba-01"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "tenant": {
+                    "type": "public.sc_jc_tk",
+                    "id": "t1"
+                  },
+                  "check_tenant": true,
+                  "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                  "control_job": {
+                    "tenant": {
+                      "type": "public.sc_jc_tk",
+                      "id": "t1"
+                    },
+                    "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                    "sql": "PAUSE JOB $id",
+                    "params": {
+                      "id": {
+                        "uuid_value": "01950000-0000-7000-8000-000000000210"
+                      }
+                    }
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control_job": {
+                      "state": "PAUSED",
+                      "changed": true
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "fwd_control",
+              "procedure": "RPC_PROCEDURE_CONTROL",
+              "headers": {
+                "exact_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902bb-01"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "must_be_empty": true
+                  },
+                  "control": {
+                    "sql": "PAUSE CONSUMER sc_jc_fwd.w"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control": {
+                      "changed": true
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "call_execute_tx",
+          "client_id": "client_1",
+          "request_headers": {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "k_exec",
+            "request": {
+              "execute_tx": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "tag": "tag-exec-tx",
+                "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_jc_fwd.items (id) VALUES (1)"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ],
+                  "watermark": "wm-fwd-exec"
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "request_headers": {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-01"
+          },
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "k_tx",
+            "transaction": {
+              "begin": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "tag": "tag-interactive-tx",
+                "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_jc_fwd.items (id) VALUES (2)"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_step",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-fwd-tx"
+                  }
+                }
+              },
+              "capture_watermark_slot": "wm2"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "call_start_job",
+          "client_id": "client_1",
+          "request_headers": {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b9-01"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "k_job",
+            "request": {
+              "start_job": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "tag": "tag-start-job",
+                "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "sql": "START JOB UPDATE sc_jc_fwd.items SET v = 1"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {
+                  "job_id": "01950000-0000-7000-8000-000000000210"
+                }
+              },
+              "default_fields": [
+                "start_job.replayed"
+              ],
+              "capture_job_id_slot": "j1"
+            }
+          }
+        },
+        {
+          "step_id": "call_control_job",
+          "client_id": "client_1",
+          "request_headers": {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902ba-01"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "tenant": {
+                  "type": "public.sc_jc_tk",
+                  "id": "t1"
+                },
+                "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "call_control",
+          "client_id": "client_1",
+          "request_headers": {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902bb-01"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE CONSUMER sc_jc_fwd.w"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              },
+              "default_fields": [
+                "control.count"
+              ]
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "tenant": {
+              "type": "public.sc_jc_tk",
+              "id": "t1"
+            },
+            "tag": "tag-exec-tx",
+            "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_jc_fwd.items (id) VALUES (1)"
+              }
+            ],
+            "expect": {
+              "expected_result_count": 1,
+              "check_result_count": true,
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_watermark": "wm-fwd-exec"
+            }
+          },
+          {
+            "kind": "Transaction",
+            "tenant": {
+              "type": "public.sc_jc_tk",
+              "id": "t1"
+            },
+            "tag": "tag-interactive-tx",
+            "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-01",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_jc_fwd.items (id) VALUES (2)"
+              }
+            ],
+            "expect": {
+              "expected_callback_runs": 1,
+              "check_callback_runs": true,
+              "expected_replayed": false,
+              "check_replayed": true,
+              "expected_watermark": "wm-fwd-tx"
+            }
+          },
+          {
+            "kind": "StartJob",
+            "tenant": {
+              "type": "public.sc_jc_tk",
+              "id": "t1"
+            },
+            "tag": "tag-start-job",
+            "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b9-01",
+            "capture_job_id_slot": "j1",
+            "steps": [
+              {
+                "sql": "START JOB UPDATE sc_jc_fwd.items SET v = 1"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_job_id": true,
+              "expected_replayed": false,
+              "check_replayed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "tenant": {
+              "type": "public.sc_jc_tk",
+              "id": "t1"
+            },
+            "fence_token": "osmia_fence_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902ba-01",
+            "job_id": "$slot:j1",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:j1"
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902bb-01",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER sc_jc_fwd.w"
+              }
+            ],
+            "expect": {
+              "expected_control_count": 0,
+              "check_control_count": true,
+              "expected_changed": true,
+              "check_changed": true
+            }
+          }
+        ]
+      }
+    }
+  ]
 }

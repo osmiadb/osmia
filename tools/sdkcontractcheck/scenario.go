@@ -86,7 +86,7 @@ func checkScenario(sf relPath, idx int, sc *contractv1.Scenario, seenScenarios m
 	}
 
 	if exp := sc.GetSdkExpectations(); exp != nil {
-		c.checkSDKExpectations(exp)
+		c.checkSDKExpectations(exp, surrogate)
 	}
 
 	for i, claim := range sc.GetErrorClaims() {

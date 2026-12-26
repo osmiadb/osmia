@@ -3645,15 +3645,36 @@ func (x *TranscriptAssertQuiescent) GetForbiddenProcedures() []RpcProcedure {
 }
 
 // Connect handshake rule:
-//   - SDK runners establish a session before replaying operation or operations,
-//     outside the scenario's server_script.
-//   - The exception is when client_options.required_feature_level > 0 or the first
-//     operation has kind "Connect" or "GetServerInfo". In those cases, server_script
-//     explicitly includes the GetServerInfo interaction (mandatory for handshake and
-//     feature-level scenarios; otherwise omitted or optional: true).
-//   - operation and operations are mutually exclusive. Use operation for a single-call
-//     scenario, or operations for an ordered multi-call sequence on the same session
-//     (or across named logical clients via client_id).
+//   - Ordinary case (client_options.required_feature_level is 0 and the first
+//     operation kind is neither "Connect" nor "GetServerInfo"): the SDK runner
+//     connects its session before loading the scenario script. On a surrogate
+//     backend, it loads a one-interaction GetServerInfo script, calls
+//     FinishScript, and then loads the scenario's SurrogateScript. On surrogate
+//     scenarios in this ordinary case, server_script.surrogate omits
+//     GetServerInfo or marks it optional = true.
+//   - Handshake-in-script case (client_options.required_feature_level > 0, or
+//     the first operation kind is "Connect" or "GetServerInfo"): the SDK runner
+//     connects directly against the scenario backend. On surrogate scenarios,
+//     server_script.surrogate must include a GetServerInfo interaction. On
+//     real_in_memory scenarios, the server answers GetServerInfo natively.
+//
+// Execution and outcome rules:
+//   - operation and operations are mutually exclusive. In operations, calls run
+//     in order on the same session, or on the named logical handle client_id
+//     when set. An operation with background = true starts asynchronously
+//     before the next operation begins.
+//   - If a later operation references "$slot:<name>" captured by an earlier
+//     background = true operation, the runner waits for that background
+//     operation to produce the slot value before sending the referencing
+//     operation.
+//   - driver_steps run concurrently alongside operation or operations once the
+//     scenario begins. They advance virtual SDK clocks, coordinate handler
+//     gates, and assert quiescence.
+//   - All background = true operations are joined, and their per-operation
+//     expect assertions are evaluated, before sdk_expectations.outcome is
+//     checked. sdk_expectations.outcome asserts the result of the single
+//     operation or the last element of operations. Do not set both
+//     operations[len-1].expect and sdk_expectations.outcome.
 type SdkExpectations struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ClientOptions *SdkClientOptions      `protobuf:"bytes,1,opt,name=client_options,json=clientOptions,proto3" json:"client_options,omitempty"`
@@ -4396,6 +4417,15 @@ func (x *SdkOperation) GetBackground() bool {
 	return false
 }
 
+// Existing non-zero or non-empty values of expected_rows,
+// expected_callback_runs, and expected_replayed remain checked even when
+// check_rows, check_callback_runs, or check_replayed is false, preserving
+// schema_version = 1 compatibility with existing scenarios.
+//
+// expected_matched_count, expected_changed_count,
+// expected_returned_row_indices, and expected_row_errors apply to the last
+// StepResult returned to the caller (after any SDK-stripped trailing ACK result
+// in AckBatch).
 type SdkOutcomeAssertion struct {
 	state                          protoimpl.MessageState `protogen:"open.v1"`
 	PreSendClientError             bool                   `protobuf:"varint,1,opt,name=pre_send_client_error,json=preSendClientError,proto3" json:"pre_send_client_error,omitempty"` // Rejected before opening/sending any RPC after connect.
@@ -4433,6 +4463,11 @@ type SdkOutcomeAssertion struct {
 	CheckIsLastAttempt             bool                   `protobuf:"varint,33,opt,name=check_is_last_attempt,json=checkIsLastAttempt,proto3" json:"check_is_last_attempt,omitempty"`
 	ExpectedColumnTypes            []string               `protobuf:"bytes,34,rep,name=expected_column_types,json=expectedColumnTypes,proto3" json:"expected_column_types,omitempty"`                                 // Nominal Column.type values ("<schema>.<type>").
 	ExpectNonNilEmptyCollections   bool                   `protobuf:"varint,35,opt,name=expect_non_nil_empty_collections,json=expectNonNilEmptyCollections,proto3" json:"expect_non_nil_empty_collections,omitempty"` // Non-Nullable empty Array/Map decodes as non-nil empty collection.
+	CheckRows                      bool                   `protobuf:"varint,36,opt,name=check_rows,json=checkRows,proto3" json:"check_rows,omitempty"`                                                                // When true with empty expected_rows, asserts zero rows were returned.
+	CheckCallbackRuns              bool                   `protobuf:"varint,37,opt,name=check_callback_runs,json=checkCallbackRuns,proto3" json:"check_callback_runs,omitempty"`                                      // When true with expected_callback_runs == 0, asserts zero callback invocations.
+	CheckReplayed                  bool                   `protobuf:"varint,38,opt,name=check_replayed,json=checkReplayed,proto3" json:"check_replayed,omitempty"`                                                    // When true with expected_replayed == false, asserts replayed == false.
+	ExpectedResultCount            uint32                 `protobuf:"varint,39,opt,name=expected_result_count,json=expectedResultCount,proto3" json:"expected_result_count,omitempty"`                                // Expected number of StepResults returned to the caller.
+	CheckResultCount               bool                   `protobuf:"varint,40,opt,name=check_result_count,json=checkResultCount,proto3" json:"check_result_count,omitempty"`                                         // Required true when expected_result_count > 0; allows asserting 0 results.
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache
 }
@@ -4708,6 +4743,41 @@ func (x *SdkOutcomeAssertion) GetExpectedColumnTypes() []string {
 func (x *SdkOutcomeAssertion) GetExpectNonNilEmptyCollections() bool {
 	if x != nil {
 		return x.ExpectNonNilEmptyCollections
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckRows() bool {
+	if x != nil {
+		return x.CheckRows
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckCallbackRuns() bool {
+	if x != nil {
+		return x.CheckCallbackRuns
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckReplayed() bool {
+	if x != nil {
+		return x.CheckReplayed
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedResultCount() uint32 {
+	if x != nil {
+		return x.ExpectedResultCount
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetCheckResultCount() bool {
+	if x != nil {
+		return x.CheckResultCount
 	}
 	return false
 }
@@ -5533,7 +5603,7 @@ const file_osmia_sdkcontract_v1_contract_proto_rawDesc = "" +
 	"background\x1aA\n" +
 	"\x13RawParamInputsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x0f\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf2\x10\n" +
 	"\x13SdkOutcomeAssertion\x121\n" +
 	"\x15pre_send_client_error\x18\x01 \x01(\bR\x12preSendClientError\x12I\n" +
 	"\x0eexpected_error\x18\x02 \x01(\v2\".osmia.sdkcontract.v1.RpcErrorSpecR\rexpectedError\x12:\n" +
@@ -5570,7 +5640,13 @@ const file_osmia_sdkcontract_v1_contract_proto_rawDesc = "" +
 	"\x18expected_is_last_attempt\x18  \x01(\bR\x15expectedIsLastAttempt\x121\n" +
 	"\x15check_is_last_attempt\x18! \x01(\bR\x12checkIsLastAttempt\x122\n" +
 	"\x15expected_column_types\x18\" \x03(\tR\x13expectedColumnTypes\x12F\n" +
-	" expect_non_nil_empty_collections\x18# \x01(\bR\x1cexpectNonNilEmptyCollections\"\xcf\x02\n" +
+	" expect_non_nil_empty_collections\x18# \x01(\bR\x1cexpectNonNilEmptyCollections\x12\x1d\n" +
+	"\n" +
+	"check_rows\x18$ \x01(\bR\tcheckRows\x12.\n" +
+	"\x13check_callback_runs\x18% \x01(\bR\x11checkCallbackRuns\x12%\n" +
+	"\x0echeck_replayed\x18& \x01(\bR\rcheckReplayed\x122\n" +
+	"\x15expected_result_count\x18' \x01(\rR\x13expectedResultCount\x12,\n" +
+	"\x12check_result_count\x18( \x01(\bR\x10checkResultCount\"\xcf\x02\n" +
 	"\x12ErrorCoverageClaim\x12\x18\n" +
 	"\x06reason\x18\x01 \x01(\tH\x00R\x06reason\x126\n" +
 	"\rcode_only_row\x18\x02 \x01(\x0e2\x10.google.rpc.CodeH\x00R\vcodeOnlyRow\x127\n" +

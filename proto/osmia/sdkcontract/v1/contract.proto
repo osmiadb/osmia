@@ -372,15 +372,36 @@ message TranscriptAssertQuiescent {
 // --- 3. SdkExpectations (Executed by external osmiadb/osmia-<lang> runners) ---
 
 // Connect handshake rule:
-//   - SDK runners establish a session before replaying operation or operations,
-//     outside the scenario's server_script.
-//   - The exception is when client_options.required_feature_level > 0 or the first
-//     operation has kind "Connect" or "GetServerInfo". In those cases, server_script
-//     explicitly includes the GetServerInfo interaction (mandatory for handshake and
-//     feature-level scenarios; otherwise omitted or optional: true).
-//   - operation and operations are mutually exclusive. Use operation for a single-call
-//     scenario, or operations for an ordered multi-call sequence on the same session
-//     (or across named logical clients via client_id).
+//   - Ordinary case (client_options.required_feature_level is 0 and the first
+//     operation kind is neither "Connect" nor "GetServerInfo"): the SDK runner
+//     connects its session before loading the scenario script. On a surrogate
+//     backend, it loads a one-interaction GetServerInfo script, calls
+//     FinishScript, and then loads the scenario's SurrogateScript. On surrogate
+//     scenarios in this ordinary case, server_script.surrogate omits
+//     GetServerInfo or marks it optional = true.
+//   - Handshake-in-script case (client_options.required_feature_level > 0, or
+//     the first operation kind is "Connect" or "GetServerInfo"): the SDK runner
+//     connects directly against the scenario backend. On surrogate scenarios,
+//     server_script.surrogate must include a GetServerInfo interaction. On
+//     real_in_memory scenarios, the server answers GetServerInfo natively.
+//
+// Execution and outcome rules:
+//   - operation and operations are mutually exclusive. In operations, calls run
+//     in order on the same session, or on the named logical handle client_id
+//     when set. An operation with background = true starts asynchronously
+//     before the next operation begins.
+//   - If a later operation references "$slot:<name>" captured by an earlier
+//     background = true operation, the runner waits for that background
+//     operation to produce the slot value before sending the referencing
+//     operation.
+//   - driver_steps run concurrently alongside operation or operations once the
+//     scenario begins. They advance virtual SDK clocks, coordinate handler
+//     gates, and assert quiescence.
+//   - All background = true operations are joined, and their per-operation
+//     expect assertions are evaluated, before sdk_expectations.outcome is
+//     checked. sdk_expectations.outcome asserts the result of the single
+//     operation or the last element of operations. Do not set both
+//     operations[len-1].expect and sdk_expectations.outcome.
 message SdkExpectations {
   SdkClientOptions client_options = 1;
   SdkOperation operation = 2;
@@ -459,6 +480,15 @@ message SdkOperation {
   bool background = 41;                             // Starts this operation concurrently before the next operation in operations.
 }
 
+// Existing non-zero or non-empty values of expected_rows,
+// expected_callback_runs, and expected_replayed remain checked even when
+// check_rows, check_callback_runs, or check_replayed is false, preserving
+// schema_version = 1 compatibility with existing scenarios.
+//
+// expected_matched_count, expected_changed_count,
+// expected_returned_row_indices, and expected_row_errors apply to the last
+// StepResult returned to the caller (after any SDK-stripped trailing ACK result
+// in AckBatch).
 message SdkOutcomeAssertion {
   bool pre_send_client_error = 1; // Rejected before opening/sending any RPC after connect.
   RpcErrorSpec expected_error = 2;
@@ -495,6 +525,11 @@ message SdkOutcomeAssertion {
   bool check_is_last_attempt = 33;
   repeated string expected_column_types = 34; // Nominal Column.type values ("<schema>.<type>").
   bool expect_non_nil_empty_collections = 35; // Non-Nullable empty Array/Map decodes as non-nil empty collection.
+  bool check_rows = 36;                       // When true with empty expected_rows, asserts zero rows were returned.
+  bool check_callback_runs = 37;              // When true with expected_callback_runs == 0, asserts zero callback invocations.
+  bool check_replayed = 38;                   // When true with expected_replayed == false, asserts replayed == false.
+  uint32 expected_result_count = 39;          // Expected number of StepResults returned to the caller.
+  bool check_result_count = 40;               // Required true when expected_result_count > 0; allows asserting 0 results.
 }
 
 // --- 4. Error-Table Coverage Claims (Cross-checked against client_transcript!) ---

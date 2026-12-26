@@ -36,7 +36,7 @@ func (k sdkSlotKind) String() string {
 	}
 }
 
-func (c *scenarioChecker) checkSDKExpectations(exp *contractv1.SdkExpectations) {
+func (c *scenarioChecker) checkSDKExpectations(exp *contractv1.SdkExpectations, surrogate *contractv1.SurrogateScript) {
 	gates := map[gateName]gateState{}
 	for i, ds := range exp.GetDriverSteps() {
 		where := fmt.Sprintf("sdk_expectations.driver_steps[%d]", i)
@@ -96,33 +96,67 @@ func (c *scenarioChecker) checkSDKExpectations(exp *contractv1.SdkExpectations) 
 	sdkSlots := map[sdkSlotName]sdkSlotKind{}
 	hasSingle := exp.GetOperation() != nil
 	ops := exp.GetOperations()
+	var firstOp *contractv1.SdkOperation
 	switch {
 	case hasSingle && len(ops) > 0:
 		c.addf("sdk_expectations.operation and sdk_expectations.operations are mutually exclusive")
 	case hasSingle:
-		c.checkSDKOperation("sdk_expectations.operation", exp.GetOperation(), sdkSlots, true)
+		firstOp = exp.GetOperation()
+		c.checkSDKOperation("sdk_expectations.operation", firstOp, sdkSlots, true)
 	case len(ops) > 0:
+		firstOp = ops[0]
 		for i, op := range ops {
 			where := fmt.Sprintf("sdk_expectations.operations[%d]", i)
 			if op == nil {
 				c.addf("%s must not be nil", where)
 				continue
 			}
-			if strings.TrimSpace(op.GetKind()) == "" {
-				c.addf("%s.kind must not be empty", where)
-			}
-			if op.GetBackground() && i == len(ops)-1 {
-				c.addf("%s.background must be false on the last operation", where)
+			if i == len(ops)-1 {
+				if op.GetBackground() {
+					c.addf("%s.background must be false on the last operation", where)
+				}
+				if op.GetExpect() != nil && exp.GetOutcome() != nil {
+					c.addf("%s.expect must not be set on the last operation when sdk_expectations.outcome is set", where)
+				}
 			}
 			c.checkSDKOperation(where, op, sdkSlots, false)
 		}
 	}
-	if out := exp.GetOutcome(); out != nil {
-		c.checkSDKOutcomeAssertion("sdk_expectations.outcome", out, sdkSlots)
+	if surrogate != nil && firstOp != nil {
+		c.checkSurrogateHandshake(surrogate, exp, firstOp)
+	}
+	c.checkSDKOutcomeAssertion("sdk_expectations.outcome", exp.GetOutcome(), sdkSlots)
+}
+
+func (c *scenarioChecker) checkSurrogateHandshake(surrogate *contractv1.SurrogateScript, exp *contractv1.SdkExpectations, firstOp *contractv1.SdkOperation) {
+	handshakeInScript := exp.GetClientOptions().GetRequiredFeatureLevel() > 0 ||
+		firstOp.GetKind() == "Connect" ||
+		firstOp.GetKind() == "GetServerInfo"
+	interactions := surrogate.GetInteractions()
+	if handshakeInScript {
+		hasGetServerInfo := slices.ContainsFunc(interactions, func(it *contractv1.SurrogateInteraction) bool {
+			return it.GetProcedure() == contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO
+		})
+		if !hasGetServerInfo {
+			c.addf("surrogate.interactions must include RPC_PROCEDURE_GET_SERVER_INFO when required_feature_level > 0 or first operation kind is Connect or GetServerInfo")
+		}
+		return
+	}
+	for i, it := range interactions {
+		if it.GetProcedure() == contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO && !it.GetOptional() {
+			where := fmt.Sprintf("surrogate.interactions[%d]", i)
+			if iid := interactionID(it.GetInteractionId()); iid != "" {
+				where = fmt.Sprintf("surrogate interaction %q", iid)
+			}
+			c.addf("%s: RPC_PROCEDURE_GET_SERVER_INFO must be omitted or optional = true for ordinary operations", where)
+		}
 	}
 }
 
 func (c *scenarioChecker) checkSDKOperation(where string, op *contractv1.SdkOperation, slots map[sdkSlotName]sdkSlotKind, isSingle bool) {
+	if strings.TrimSpace(op.GetKind()) == "" {
+		c.addf("%s.kind must not be empty", where)
+	}
 	if isSingle {
 		if op.GetBackground() {
 			c.addf("%s.background must be false on a single operation", where)
@@ -130,6 +164,8 @@ func (c *scenarioChecker) checkSDKOperation(where string, op *contractv1.SdkOper
 		if op.GetExpect() != nil {
 			c.addf("%s.expect must not be set on a single operation; use sdk_expectations.outcome", where)
 		}
+	} else {
+		c.checkSDKOutcomeAssertion(where+".expect", op.GetExpect(), slots)
 	}
 	c.checkSDKSlotRef(where+".after_watermark", op.GetAfterWatermark(), slots, sdkSlotWatermark)
 	c.checkSDKSlotRef(where+".min_watermark", op.GetMinWatermark(), slots, sdkSlotWatermark)
@@ -146,9 +182,6 @@ func (c *scenarioChecker) checkSDKOperation(where string, op *contractv1.SdkOper
 		if k == "" {
 			c.addf("%s.raw_param_inputs must not contain an empty key", where)
 		}
-	}
-	if !isSingle && op.GetExpect() != nil {
-		c.checkSDKOutcomeAssertion(where+".expect", op.GetExpect(), slots)
 	}
 	c.defineSDKSlot(where+".capture_watermark_slot", op.GetCaptureWatermarkSlot(), slots, sdkSlotWatermark)
 	c.defineSDKSlot(where+".capture_job_id_slot", op.GetCaptureJobIdSlot(), slots, sdkSlotJobID)
@@ -246,6 +279,9 @@ func (c *scenarioChecker) checkSDKOutcomeAssertion(where string, out *contractv1
 	}
 	if out.GetExpectedIsLastAttempt() && !out.GetCheckIsLastAttempt() {
 		c.addf("%s.expected_is_last_attempt requires check_is_last_attempt = true", where)
+	}
+	if out.GetExpectedResultCount() > 0 && !out.GetCheckResultCount() {
+		c.addf("%s.expected_result_count requires check_result_count = true", where)
 	}
 	if sha := out.GetExpectedTokenSha256(); sha != "" && !isLowerHexSHA256(sha) {
 		c.addf("%s.expected_token_sha256 must be 64 lowercase hexadecimal characters", where)

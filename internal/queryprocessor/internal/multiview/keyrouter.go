@@ -88,7 +88,7 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 		if mv.only != nil {
 			return []*shardSnap{mv.only}, nil
 		}
-		if noTenantTenantOrGlobalRange(kind, lower, upper) {
+		if noTenantTenantOrGlobalRangeChecks.Get(kind)(lower, upper) {
 			return []*shardSnap{mv.globalOrMeta()}, nil
 		}
 		if mv.global != nil {
@@ -390,31 +390,71 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	TableJobLease:     notTenantOrGlobalKey,
 })
 
-func noTenantTenantOrGlobalRange(k keys.Kind, lower, upper []byte) bool {
+var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
+	ActiveDmlJob:      noTenantActiveDmlJobRange,
+	JobData:           noTenantJobDataRange,
+	TableRow:          noNoTenantRange,
+	IndexEntry:        noNoTenantRange,
+	UniqueEntry:       noNoTenantRange,
+	AutoIncrement:     noNoTenantRange,
+	IdempotencyKey:    noNoTenantRange,
+	Job:               noNoTenantRange,
+	StatementStats:    noNoTenantRange,
+	Descriptor:        noNoTenantRange,
+	Name:              noNoTenantRange,
+	IdCounter:         noNoTenantRange,
+	ConsumerState:     noNoTenantRange,
+	Role:              noNoTenantRange,
+	Grant:             noNoTenantRange,
+	Token:             noNoTenantRange,
+	Issuer:            noNoTenantRange,
+	TokenHash:         noNoTenantRange,
+	ClusterState:      noNoTenantRange,
+	StreamEnd:         noNoTenantRange,
+	ColumnarPart:      noNoTenantRange,
+	ColumnarWatermark: noNoTenantRange,
+	ShardMap:          noNoTenantRange,
+	RowIdCounter:      noNoTenantRange,
+	RowIdMap:          noNoTenantRange,
+	ColumnarMark:      noNoTenantRange,
+	StreamEvent:       noNoTenantRange,
+	StreamMeta:        noNoTenantRange,
+	ScheduleState:     noNoTenantRange,
+	TenantFence:       noNoTenantRange,
+	OutboxMeta:        noNoTenantRange,
+	OutboxPayload:     noNoTenantRange,
+	InboxDedup:        noNoTenantRange,
+	RetiredDedup:      noNoTenantRange,
+	ControlState:      noNoTenantRange,
+	DatabaseId:        noNoTenantRange,
+	TenantStats:       noNoTenantRange,
+	CompletedEvent:    noNoTenantRange,
+	JobProgress:       noNoTenantRange,
+	TenantJob:         noNoTenantRange,
+	TableJobLease:     noNoTenantRange,
+})
+
+func noTenantActiveDmlJobRange(lower, upper []byte) bool {
 	if upper == nil {
 		return false
 	}
-	var (
-		kt   keyspace.Tenant
-		span keyspace.Span
-		err  error
-	)
-	switch k {
-	case keys.ActiveDmlJob:
-		kt, _, err = keyspace.DecodeActiveDmlJobPrefix(lower)
-		if err != nil || kt.HasTenant() {
-			return false
-		}
-		span, err = keyspace.ActiveDmlJobSpan(kt.Scope())
-	case keys.JobData:
-		kt, _, err = keyspace.DecodeJobDataPrefix(lower)
-		if err != nil || kt.HasTenant() {
-			return false
-		}
-		span, err = keyspace.JobDataSpan(kt.Scope())
-	default:
+	kt, _, err := keyspace.DecodeActiveDmlJobPrefix(lower)
+	if err != nil || kt.HasTenant() {
 		return false
 	}
+	span, err := keyspace.ActiveDmlJobSpan(kt.Scope())
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
+
+func noTenantJobDataRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	kt, _, err := keyspace.DecodeJobDataPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := keyspace.JobDataSpan(kt.Scope())
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 

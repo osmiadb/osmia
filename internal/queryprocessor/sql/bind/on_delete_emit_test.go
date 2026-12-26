@@ -746,6 +746,19 @@ func TestOnDeleteTargetAlterChecksAndNoPanic(t *testing.T) {
 	wantBindErr(t, "corrupt target col on RENAME COLUMN", err, reasons.Internal, "", "")
 	_, err = c.bindOnDelete(t, "ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)", c, Request{})
 	wantBindErr(t, "corrupt target col on SET DATA TYPE", err, reasons.Internal, "", "")
+
+	// A target column that exists but is not public is the same catalog defect.
+	c.objs[src.ID] = src
+	gID := c.names[catalog.PublicID]["g"].ID
+	gHidden := c.objs[gID].(*catalog.Stream).Clone()
+	hidden, found := gHidden.Schema.ColumnIndex(src.OnDeleteEmits[0].TargetColumnIDs[0])
+	if !found {
+		t.Fatal("target column of hook h is not on stream g")
+	}
+	gHidden.Schema.Columns[hidden].Stage = catalog.StageWriteOnly
+	c.objs[gID] = gHidden
+	_, err = c.bindOnDelete(t, "ALTER TABLE src RENAME COLUMN a TO b", c, Request{})
+	wantBindErr(t, "non-public target col on RENAME COLUMN", err, reasons.Internal, "", "")
 }
 
 func TestOnDeleteDropColumnScansAllIncomingHooks(t *testing.T) {

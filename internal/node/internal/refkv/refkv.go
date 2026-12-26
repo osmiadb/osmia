@@ -169,6 +169,11 @@ func (s *Store) Root() Root {
 	return s.root
 }
 
+// History returns the projection's SHARED table write history.
+func (s *Store) History() *commithistory.CommitHistory {
+	return s.history
+}
+
 // Scan iterates over keys in [lower, upper) in the underlying KV store.
 func (s *Store) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
 	return s.store.Scan(lower, upper, fn)

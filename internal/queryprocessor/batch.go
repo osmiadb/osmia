@@ -348,8 +348,8 @@ type batchRun struct {
 	// the next run checks before it runs the batch again.
 	conflicted []txn.Required
 	// limited is true when the run that conflicted did so because the
-	// history of the Adjudicator dropped an entry after its snapshot at its
-	// budget.
+	// history of the Adjudicator dropped an entry after its snapshot for its
+	// age or at its limit.
 	limited bool
 	// read is the read of the run that conflicted that a commit after its
 	// snapshot wrote into, or the zero Conflicted when the run conflicted on

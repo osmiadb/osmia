@@ -145,7 +145,7 @@ metrics {
   name: "osmia_tx_history_limit_conflicts_total"
   type: METRIC_TYPE_COUNTER
   labels: "kind"
-  description: "The number of conflicts because the history of the committed writes dropped an entry at its limit. `osmia_tx_conflicts_total` also counts them"
+  description: "The number of conflicts because the history of the committed writes dropped an entry after the snapshot, by its age or at a limit. `osmia_tx_conflicts_total` also counts them"
   nodes: METRIC_NODES_LEADER
 }
 metrics {

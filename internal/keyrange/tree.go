@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
 const (
-	treeOrder = 32
+	treeOrder = 36
 	// TreeMaxNodeItems is the maximum number of items held in one Tree node.
 	TreeMaxNodeItems = treeOrder - 1
 	treeMinItems     = treeOrder/2 - 1
+
+	treeNodeBytes = int64(unsafe.Sizeof(node{}))
+	treeItemBytes = int64(unsafe.Sizeof(Item{}))
+	treePtrBytes  = int64(unsafe.Sizeof((*node)(nil)))
 )
 
 // Item is one non-empty write interval and the highest live LSN that wrote it.
@@ -38,13 +43,24 @@ type node struct {
 // Tree is a maxLSN-augmented slice-backed Interval B-Tree storing non-empty
 // half-open write ranges deduplicated by (Lower, Upper).
 type Tree struct {
-	root  *node
-	count int
+	root      *node
+	count     int
+	heapBytes int64
 }
 
 // Count returns the number of distinct ranges stored in t.
 func (t *Tree) Count() int {
 	return t.count
+}
+
+// HeapBytes returns the allocated heap bytes held by t's nodes and backing
+// slices, excluding the key byte slices referenced by each Item.
+func (t *Tree) HeapBytes() int64 {
+	return t.heapBytes
+}
+
+func (n *node) ownHeapBytes() int64 {
+	return treeNodeBytes + int64(cap(n.items))*treeItemBytes + int64(cap(n.children))*treePtrBytes
 }
 
 // Upsert inserts r with lsn, or raises the stored LSN of r if r is already
@@ -58,9 +74,10 @@ func (t *Tree) Upsert(r Range, lsn logentry.LSN) (logentry.LSN, bool) {
 		n.recompute()
 		t.root = n
 		t.count = 1
+		t.heapBytes = n.ownHeapBytes()
 		return 0, false
 	}
-	promoted, right, prev, inserted := t.root.upsert(r, lsn)
+	promoted, right, prev, inserted := t.root.upsert(r, lsn, &t.heapBytes)
 	if inserted {
 		t.count++
 	}
@@ -71,6 +88,7 @@ func (t *Tree) Upsert(r Range, lsn logentry.LSN) (logentry.LSN, bool) {
 		}
 		root.recompute()
 		t.root = root
+		t.heapBytes += root.ownHeapBytes()
 	}
 	return prev, !inserted
 }
@@ -80,11 +98,12 @@ func (t *Tree) DeleteIfLSN(r Range, lsn logentry.LSN) bool {
 	if t.root == nil {
 		return false
 	}
-	if !t.root.deleteIfLSN(r, lsn) {
+	if !t.root.deleteIfLSN(r, lsn, &t.heapBytes) {
 		return false
 	}
 	t.count--
 	if len(t.root.items) == 0 {
+		t.heapBytes -= t.root.ownHeapBytes()
 		if len(t.root.children) > 0 {
 			t.root = t.root.children[0]
 		} else {
@@ -155,8 +174,10 @@ func (t *Tree) CheckInvariants() error {
 	}
 	leafDepth := -1
 	var total int
+	var totalHeap int64
 	var checkNode func(n *node, depth, childIdx int, isRoot bool, minBound, maxBound *Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN, err error)
 	checkNode = func(n *node, depth, childIdx int, isRoot bool, minBound, maxBound *Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN, err error) {
+		totalHeap += n.ownHeapBytes()
 		nodePos := func() string {
 			if isRoot {
 				return fmt.Sprintf("root node at depth %d", depth)
@@ -261,6 +282,9 @@ func (t *Tree) CheckInvariants() error {
 	if total != t.count {
 		return fmt.Errorf("tree count=%d, actual items=%d", t.count, total)
 	}
+	if totalHeap != t.heapBytes {
+		return fmt.Errorf("tree heapBytes=%d, actual=%d", t.heapBytes, totalHeap)
+	}
 	return nil
 }
 
@@ -317,7 +341,7 @@ func (n *node) recompute() {
 // upsert inserts r with lsn into the subtree of n, or raises its LSN. It
 // returns the item and the node that a split promotes, the LSN that the
 // subtree held for r before, and whether it inserted r.
-func (n *node) upsert(r Range, lsn logentry.LSN) (Item, *node, logentry.LSN, bool) {
+func (n *node) upsert(r Range, lsn logentry.LSN, heapBytes *int64) (Item, *node, logentry.LSN, bool) {
 	idx, found := n.find(r)
 	if found {
 		prev := n.items[idx].LSN
@@ -328,46 +352,85 @@ func (n *node) upsert(r Range, lsn logentry.LSN) (Item, *node, logentry.LSN, boo
 		return Item{}, nil, prev, false
 	}
 	if len(n.children) == 0 {
+		before := n.ownHeapBytes()
 		n.insertItemAt(idx, Item{Range: r, LSN: lsn})
 		if len(n.items) > TreeMaxNodeItems {
 			promoted, right := n.split()
+			*heapBytes += n.ownHeapBytes() + right.ownHeapBytes() - before
 			return promoted, right, 0, true
 		}
+		*heapBytes += n.ownHeapBytes() - before
 		n.recompute()
 		return Item{}, nil, 0, true
 	}
-	promoted, right, prev, inserted := n.children[idx].upsert(r, lsn)
+	promoted, right, prev, inserted := n.children[idx].upsert(r, lsn, heapBytes)
 	if !inserted {
 		n.maxLSN = max(n.maxLSN, lsn)
 		return Item{}, nil, prev, false
 	}
 	if right != nil {
+		before := n.ownHeapBytes()
 		n.insertItemAt(idx, promoted)
 		n.insertChildAt(idx+1, right)
 		if len(n.items) > TreeMaxNodeItems {
 			up, sib := n.split()
+			*heapBytes += n.ownHeapBytes() + sib.ownHeapBytes() - before
 			return up, sib, 0, true
 		}
+		*heapBytes += n.ownHeapBytes() - before
 	}
 	n.recompute()
 	return Item{}, nil, 0, true
+}
+
+func nextTreeItemCap(need int) int {
+	switch {
+	case need <= 9:
+		return 9
+	case need <= 18:
+		return 18
+	case need <= 27:
+		return 27
+	default:
+		return treeOrder
+	}
+}
+
+func nextTreeChildCap(need int) int {
+	switch {
+	case need <= 8:
+		return 8
+	case need <= 16:
+		return 16
+	case need <= 24:
+		return 24
+	case need <= 32:
+		return 32
+	default:
+		return treeOrder + 1
+	}
 }
 
 func (n *node) split() (Item, *node) {
 	mid := len(n.items) / 2
 	promoted := n.items[mid]
 
-	rightItems := make([]Item, len(n.items)-mid-1)
+	rightLen := len(n.items) - mid - 1
+	rightItems := make([]Item, rightLen, nextTreeItemCap(rightLen))
 	copy(rightItems, n.items[mid+1:])
-	clear(n.items[mid:])
-	n.items = n.items[:mid]
+	leftItems := make([]Item, mid, nextTreeItemCap(mid))
+	copy(leftItems, n.items[:mid])
+	n.items = leftItems
 
 	right := &node{items: rightItems}
 	if len(n.children) > 0 {
-		rightChildren := make([]*node, len(n.children)-mid-1)
+		rightChLen := len(n.children) - mid - 1
+		rightChildren := make([]*node, rightChLen, nextTreeChildCap(rightChLen))
 		copy(rightChildren, n.children[mid+1:])
-		clear(n.children[mid+1:])
-		n.children = n.children[:mid+1]
+		leftChLen := mid + 1
+		leftChildren := make([]*node, leftChLen, nextTreeChildCap(leftChLen))
+		copy(leftChildren, n.children[:leftChLen])
+		n.children = leftChildren
 		right.children = rightChildren
 	}
 	n.recompute()
@@ -375,7 +438,7 @@ func (n *node) split() (Item, *node) {
 	return promoted, right
 }
 
-func (n *node) deleteIfLSN(r Range, lsn logentry.LSN) bool {
+func (n *node) deleteIfLSN(r Range, lsn logentry.LSN, heapBytes *int64) bool {
 	idx, found := n.find(r)
 	if found {
 		if n.items[idx].LSN != lsn {
@@ -388,8 +451,8 @@ func (n *node) deleteIfLSN(r Range, lsn logentry.LSN) bool {
 			}
 			return true
 		}
-		n.items[idx] = n.children[idx].removeMax()
-		n.rebalanceChild(idx)
+		n.items[idx] = n.children[idx].removeMax(heapBytes)
+		n.rebalanceChild(idx, heapBytes)
 		if len(n.items) > 0 {
 			n.recompute()
 		}
@@ -398,17 +461,17 @@ func (n *node) deleteIfLSN(r Range, lsn logentry.LSN) bool {
 	if len(n.children) == 0 {
 		return false
 	}
-	if !n.children[idx].deleteIfLSN(r, lsn) {
+	if !n.children[idx].deleteIfLSN(r, lsn, heapBytes) {
 		return false
 	}
-	n.rebalanceChild(idx)
+	n.rebalanceChild(idx, heapBytes)
 	if len(n.items) > 0 {
 		n.recompute()
 	}
 	return true
 }
 
-func (n *node) removeMax() Item {
+func (n *node) removeMax(heapBytes *int64) Item {
 	if len(n.children) == 0 {
 		last := len(n.items) - 1
 		it := n.items[last]
@@ -420,21 +483,22 @@ func (n *node) removeMax() Item {
 		return it
 	}
 	lastChild := len(n.children) - 1
-	it := n.children[lastChild].removeMax()
-	n.rebalanceChild(lastChild)
+	it := n.children[lastChild].removeMax(heapBytes)
+	n.rebalanceChild(lastChild, heapBytes)
 	if len(n.items) > 0 {
 		n.recompute()
 	}
 	return it
 }
 
-func (n *node) rebalanceChild(idx int) {
+func (n *node) rebalanceChild(idx int, heapBytes *int64) {
 	c := n.children[idx]
 	if len(c.items) >= treeMinItems {
 		return
 	}
 	if idx > 0 && len(n.children[idx-1].items) > treeMinItems {
 		left := n.children[idx-1]
+		before := c.ownHeapBytes()
 		lastIdx := len(left.items) - 1
 		c.insertItemAt(0, n.items[idx-1])
 		n.items[idx-1] = left.items[lastIdx]
@@ -446,12 +510,14 @@ func (n *node) rebalanceChild(idx int) {
 			left.children[lastChild] = nil
 			left.children = left.children[:lastChild]
 		}
+		*heapBytes += c.ownHeapBytes() - before
 		left.recompute()
 		c.recompute()
 		return
 	}
 	if idx+1 < len(n.children) && len(n.children[idx+1].items) > treeMinItems {
 		right := n.children[idx+1]
+		before := c.ownHeapBytes()
 		c.items = append(c.items, n.items[idx])
 		n.items[idx] = right.items[0]
 		right.removeItemAt(0)
@@ -459,25 +525,28 @@ func (n *node) rebalanceChild(idx int) {
 			c.children = append(c.children, right.children[0])
 			right.removeChildAt(0)
 		}
+		*heapBytes += c.ownHeapBytes() - before
 		c.recompute()
 		right.recompute()
 		return
 	}
 	if idx > 0 {
-		n.mergeChildren(idx - 1)
+		n.mergeChildren(idx-1, heapBytes)
 	} else {
-		n.mergeChildren(idx)
+		n.mergeChildren(idx, heapBytes)
 	}
 }
 
-func (n *node) mergeChildren(leftIdx int) {
+func (n *node) mergeChildren(leftIdx int, heapBytes *int64) {
 	left := n.children[leftIdx]
 	right := n.children[leftIdx+1]
+	before := left.ownHeapBytes() + right.ownHeapBytes()
 	left.items = append(left.items, n.items[leftIdx])
 	left.items = append(left.items, right.items...)
 	if len(right.children) > 0 {
 		left.children = append(left.children, right.children...)
 	}
+	*heapBytes += left.ownHeapBytes() - before
 	n.removeItemAt(leftIdx)
 	n.removeChildAt(leftIdx + 1)
 	left.recompute()
@@ -582,8 +651,16 @@ func (n *node) anyPointInRangeAfter(lower, upper []byte, snapshot logentry.LSN, 
 }
 
 func (n *node) insertItemAt(idx int, it Item) {
-	n.items = append(n.items, Item{})
-	copy(n.items[idx+1:], n.items[idx:])
+	need := len(n.items) + 1
+	if need > cap(n.items) {
+		items := make([]Item, need, nextTreeItemCap(need))
+		copy(items, n.items[:idx])
+		copy(items[idx+1:], n.items[idx:])
+		n.items = items
+	} else {
+		n.items = n.items[:need]
+		copy(n.items[idx+1:], n.items[idx:])
+	}
 	n.items[idx] = it
 }
 
@@ -595,8 +672,16 @@ func (n *node) removeItemAt(idx int) {
 }
 
 func (n *node) insertChildAt(idx int, ch *node) {
-	n.children = append(n.children, nil)
-	copy(n.children[idx+1:], n.children[idx:])
+	need := len(n.children) + 1
+	if need > cap(n.children) {
+		children := make([]*node, need, nextTreeChildCap(need))
+		copy(children, n.children[:idx])
+		copy(children[idx+1:], n.children[idx:])
+		n.children = children
+	} else {
+		n.children = n.children[:need]
+		copy(n.children[idx+1:], n.children[idx:])
+	}
 	n.children[idx] = ch
 }
 

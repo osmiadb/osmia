@@ -304,8 +304,8 @@ func (r *Registry) TxConflicted(kind string) { r.txConflicts.Inc(kind) }
 func (r *Registry) TxCommitTook(d time.Duration) { r.txDuration.Observe(d.Seconds()) }
 
 // TxHistoryLimitConflicted counts one conflict of a transaction of the kind
-// kind because the history of the committed writes dropped an entry at its
-// limit.
+// kind because the history of the committed writes dropped an entry for its
+// age or at its limit.
 func (r *Registry) TxHistoryLimitConflicted(kind string) { r.txLimited.Inc(kind) }
 
 // TxHistorySize records the size of the history of the committed writes.

@@ -33,7 +33,7 @@
 //
 // The history holds its memory in the budget of the node as a reservation:
 // it raises the pressure on the pools of the node, and the memory of the
-// node never makes it drop an entry. Only its own budget does. The caches
+// node never makes it drop an entry. Its age and own budget do. The caches
 // of the bitmap chunks, of the state of the Streams, and of the schedulers of
 // the Consumers hold their memory in the pool of the caches of the node. While
 // the pool is over its limit, each checks its equal part when it adds an

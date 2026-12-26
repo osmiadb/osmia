@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -145,6 +146,11 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		initialWALShards: initialWALShards,
 		o:                o,
 	}
+	n.histPool = commithistory.NewPool(o.Clock, n.stopOnFailure)
+	for _, sh := range n.shards {
+		n.histPool.Add(sh.history)
+	}
+	n.histPool.Add(n.ref.History())
 	n.jwks = jwks.New(jwks.Config{
 		Executor:      o.Executor,
 		Clock:         o.Clock,
@@ -515,6 +521,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	}
 	n.columnar.Start()
 	n.diskMon.Start(o.Executor)
+	n.histPool.Start(o.Executor)
 	for _, sh := range n.dataShards {
 		sh.applyMu.Lock()
 		pending := slices.ContainsFunc(sh.machine.ColumnarParts(), func(p statemachine.ColumnarPart) bool {

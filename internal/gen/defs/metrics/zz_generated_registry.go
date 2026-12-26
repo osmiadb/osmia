@@ -662,7 +662,7 @@ type OsmiaTxHistoryLimitConflictsTotalMetric struct {
 // RegisterOsmiaTxHistoryLimitConflictsTotal registers the counter osmia_tx_history_limit_conflicts_total in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaTxHistoryLimitConflictsTotal() (*OsmiaTxHistoryLimitConflictsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_tx_history_limit_conflicts_total", Help: "The number of conflicts because the history of the committed writes dropped an entry at its limit. `osmia_tx_conflicts_total` also counts them"}, []string{"kind"})
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_tx_history_limit_conflicts_total", Help: "The number of conflicts because the history of the committed writes dropped an entry after the snapshot, by its age or at a limit. `osmia_tx_conflicts_total` also counts them"}, []string{"kind"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -683,7 +683,7 @@ func (m *OsmiaTxHistoryLimitConflictsTotalMetric) Add(kind string, n float64) {
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaTxHistoryLimitConflictsTotalFunc(f func(add func(kind string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_tx_history_limit_conflicts_total", "The number of conflicts because the history of the committed writes dropped an entry at its limit. `osmia_tx_conflicts_total` also counts them", []string{"kind"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_tx_history_limit_conflicts_total", "The number of conflicts because the history of the committed writes dropped an entry after the snapshot, by its age or at a limit. `osmia_tx_conflicts_total` also counts them", []string{"kind"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
 		return f(func(kind string, n float64) { add(n, kind) })
 	}})
 }

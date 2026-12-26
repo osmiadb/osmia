@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"reflect"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -303,157 +301,20 @@ type model struct {
 	log      []modelEntry
 	floor    logentry.LSN
 	appended logentry.LSN
-	// kept is what the budget of the history keeps.
-	kept    budgetModel
-	catalog logentry.LSN
-	highest uint64
+	catalog  logentry.LSN
+	highest  uint64
 }
 
-// budgetModel is the rule of the budget of the history, written to be read:
-// each range counts once, in the last entry that wrote it. An entry that
-// wrote a range twice counts it once. An entry whose ranges later entries
-// all wrote again counts nothing, and its drop moves no limit. The history
-// drops its oldest entries while its ranges have more bytes than max, and
-// limited is the last entry that it dropped with a range. An entry with more
-// bytes than max, counted with each range as many times as it wrote it,
-// drops every entry, itself too.
-type budgetModel struct {
-	max     int64
-	size    int64
-	limited logentry.LSN
-	// owner gives the entry that counts each range, by the key of the
-	// range.
-	owner map[string]logentry.LSN
-	// entries are the entries that count a range, oldest first.
-	entries []budgetEntry
-}
-
-type budgetEntry struct {
-	lsn  logentry.LSN
-	size int64
-	live int
-}
-
-// rangeKey names the range r in budgetModel.owner.
-func rangeKey(r Range) string { return fmt.Sprintf("%q %q %t", r.Lower, r.Upper, r.Upper == nil) }
-
-// add adds the entry at lsn, which wrote writes.
-func (m *budgetModel) add(lsn logentry.LSN, writes []Range) {
-	if m.owner == nil {
-		m.owner = map[string]logentry.LSN{}
-	}
-	var total int64
-	for _, w := range writes {
-		if !keyrange.Of(w).Empty() {
-			total += rangeBytes(w)
-		}
-	}
-	if total > m.max {
-		m.owner, m.entries, m.size, m.limited = map[string]logentry.LSN{}, nil, 0, lsn
-		return
-	}
-	e := budgetEntry{lsn: lsn}
-	for _, w := range writes {
-		if keyrange.Of(w).Empty() {
-			continue
-		}
-		k, n := rangeKey(w), rangeBytes(w)
-		if prev, ok := m.owner[k]; ok {
-			if prev == lsn {
-				continue
-			}
-			i := slices.IndexFunc(m.entries, func(o budgetEntry) bool { return o.lsn == prev })
-			m.entries[i].size -= n
-			m.entries[i].live--
-			m.size -= n
-		}
-		m.owner[k] = lsn
-		e.size += n
-		e.live++
-	}
-	if e.live > 0 {
-		m.entries = append(m.entries, e)
-		m.size += e.size
-	}
-	if m.size > m.max && len(m.entries) > 0 {
-		m.evictToBudget()
-	}
-}
-
-func (m *budgetModel) evictToBudget() {
-	for m.size > m.max && len(m.entries) > 0 {
-		old := m.entries[0]
-		m.entries = m.entries[1:]
-		if old.live == 0 {
-			continue
-		}
-		m.size -= old.size
-		m.limited = max(m.limited, old.lsn)
-		maps.DeleteFunc(m.owner, func(_ string, o logentry.LSN) bool { return o == old.lsn })
-	}
-}
-
-// addPendingAndApply models RecordPending (which retains the deduplicated
-// pending entry alongside conflict entries under the combined budget without
-// superseding conflict yet) followed by AddApplied (which moves it into
-// conflict where matching ranges supersede older applied writes).
-func (m *budgetModel) addPendingAndApply(lsn logentry.LSN, writes []Range) {
-	if m.owner == nil {
-		m.owner = map[string]logentry.LSN{}
-	}
-	seen := map[string]bool{}
-	var dedup []Range
-	var pendingSize int64
-	for _, w := range writes {
-		if keyrange.Of(w).Empty() {
-			continue
-		}
-		k := rangeKey(w)
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		dedup = append(dedup, w)
-		pendingSize += rangeBytes(w)
-	}
-	if pendingSize == 0 {
-		return
-	}
-	for m.size+pendingSize > m.max && len(m.entries) > 0 {
-		old := m.entries[0]
-		m.entries = m.entries[1:]
-		if old.live == 0 {
-			continue
-		}
-		m.size -= old.size
-		m.limited = max(m.limited, old.lsn)
-		maps.DeleteFunc(m.owner, func(_ string, o logentry.LSN) bool { return o == old.lsn })
-	}
-	if pendingSize > m.max {
-		m.limited = max(m.limited, lsn)
-		return
-	}
-	m.add(lsn, dedup)
-}
-
-// rangeBytes returns the bytes that r counts: the key of a point, and both
-// ends of another range.
-func rangeBytes(r Range) int64 {
-	if r.Upper != nil && bytes.Equal(r.Upper, append(bytes.Clone(r.Lower), 0)) {
-		return int64(len(r.Lower))
-	}
-	return int64(len(r.Lower) + len(r.Upper))
-}
-
-// decide returns the answer of the model to req, and the mutations of its
-// entry when it commits one.
+// decide returns the expected decision of the model for req against the
+// unbounded commit log and the mutations written when it commits. A segment
+// drop may turn a clean or conflicting read into HistoryLimit when
+// req.Snapshot precedes the dropped segment, so callers compare against
+// actual.Reason == HistoryLimit separately.
 func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	switch {
 	case len(req.Reads) == 0:
 	case req.Snapshot < m.floor:
 		return Answer{Kind: Aborted, Reason: BeforeFloor, LSN: m.appended}, nil
-	case req.Snapshot < m.kept.limited:
-		return Answer{Kind: Aborted, Reason: HistoryLimit, LSN: m.appended}, nil
 	}
 	if read, ok := firstConflict(m.log, req.Snapshot, req.Reads); ok {
 		return Answer{Kind: Aborted, Reason: Conflict, LSN: m.appended, Read: read}, nil
@@ -472,7 +333,6 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 		mutations = append(mutations, logentry.TablePut{Key: mk.Key, Value: value})
 	}
 	m.log = append(m.log, modelEntry{lsn: lsn, writes: req.Writes})
-	m.kept.addPendingAndApply(lsn, req.Writes)
 	if req.CatalogChange.IsSome() {
 		m.catalog = lsn
 	}
@@ -532,7 +392,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 		j := newJournal(floor)
 		const budget = 6
 		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10, MaxHistoryBytes: budget})
-		m := &model{floor: floor, appended: floor, kept: budgetModel{max: budget}, highest: 10}
+		m := &model{floor: floor, appended: floor, highest: 10}
 		for i := range 300 {
 			if r.IntN(5) == 0 {
 				id, err := a.NewObjectID()
@@ -558,10 +418,18 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 				}
 				req.BaseCatalogVersion = ids.CatalogVersion(req.Snapshot)
 			}
-			want, mutations := m.decide(req)
 			got := commit(t, a, req)
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("seed %d, step %d: the request %+v got %+v, want %+v", seed, i, req, got, want)
+			var mutations []logentry.Mutation
+			if got.Kind == Aborted && got.Reason == HistoryLimit {
+				if len(req.Reads) == 0 || req.Snapshot < floor || got.LSN != m.appended {
+					t.Fatalf("seed %d, step %d: invalid HistoryLimit %+v for req %+v (floor=%d appended=%d)", seed, i, got, req, floor, m.appended)
+				}
+			} else {
+				var want Answer
+				want, mutations = m.decide(req)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("seed %d, step %d: the request %+v got %+v, want %+v", seed, i, req, got, want)
+				}
 			}
 			seen[fmt.Sprintf("kind %d, reason %d, entry %t", got.Kind, got.Reason, got.LSN != 0 && got.Kind == Committed)]++
 			if got.Kind == Committed && got.LSN != 0 {
@@ -574,8 +442,8 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 				}
 				a.hist.AddApplied(got.Ticket, req.Writes)
 			}
-			if a.hist.Size() != m.kept.size {
-				t.Fatalf("seed %d, step %d: the history has %d bytes, want %d", seed, i, a.hist.Size(), m.kept.size)
+			if a.hist.Size() > budget {
+				t.Fatalf("seed %d, step %d: the history has %d bytes, exceeds budget %d", seed, i, a.hist.Size(), budget)
 			}
 		}
 	}

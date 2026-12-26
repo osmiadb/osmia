@@ -113,6 +113,16 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 			want: "defs/reasons.txtpb: the reason CODE_FALLBACK gives the Go identifier CodeFallback, which the Go code of the list also gives",
 		},
 		{
+			name: "a reason that gives the CodeFallbacks identifier of the fallback API",
+			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "CODE_FALLBACKS"`),
+			want: "defs/reasons.txtpb: the reason CODE_FALLBACKS gives the Go identifier CodeFallbacks, which the Go code of the list also gives",
+		},
+		{
+			name: "a reason that gives the OtherCodeFallback identifier of the fallback API",
+			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "OTHER_CODE_FALLBACK"`),
+			want: "defs/reasons.txtpb: the reason OTHER_CODE_FALLBACK gives the Go identifier OtherCodeFallback, which the Go code of the list also gives",
+		},
+		{
 			name: "a reason that gives the identifier of an error with no reason",
 			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "INTERNAL"`),
 			want: "defs/reasons.txtpb: the error with the gRPC code INTERNAL and no reason gives the Go identifier Internal, which the reason INTERNAL also gives",
@@ -200,6 +210,11 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 		{
 			name: "a code fallback with the gRPC code OK",
 			edit: edit(reasonsPath, "code_fallbacks {\n  code: ABORTED\n", "code_fallbacks {\n  code: OK\n"),
+			want: "defs/reasons.txtpb: code fallback 1: the field code must be a gRPC code other than OK",
+		},
+		{
+			name: "a code fallback with an undefined gRPC code",
+			edit: edit(reasonsPath, "code_fallbacks {\n  code: ABORTED\n", "code_fallbacks {\n  code: 99\n"),
 			want: "defs/reasons.txtpb: code fallback 1: the field code must be a gRPC code other than OK",
 		},
 		{

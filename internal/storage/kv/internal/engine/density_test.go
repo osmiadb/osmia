@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -564,8 +565,8 @@ func TestDenseOrderingGiveWayAndUrgentPriority(t *testing.T) {
 		}
 		inD, cutsD := e.inputOf(cur, stDense, nil)
 		in0, cuts0 := e.inputOf(cur, stL0, nil)
-		mayDense := e.bound(inD, cutsD)
-		mayL0 := e.bound(in0, cuts0)
+		mayDense := boundOf(&e.fixed, inD, cutsD)
+		mayL0 := boundOf(&e.fixed, in0, cuts0)
 		if mayL0 >= mayDense {
 			t.Fatalf("expected mayL0 (%d) < mayDense (%d)", mayL0, mayDense)
 		}
@@ -649,6 +650,370 @@ func TestDenseOrderingGiveWayAndUrgentPriority(t *testing.T) {
 		})
 		if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.row != RowUrgent || st.file != n[6][0][0] {
 			t.Fatalf("at 20h RangeDeleted nextStep = %+v, want RowUrgent on L6 file", st)
+		}
+	})
+}
+
+func TestEstimateFileHiddenValueFileIndexDifferential(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 23))
+	var vfs []manifest.ValueFile
+	for i := range 200 {
+		a := rng.IntN(100)
+		b := a + rng.IntN(100-a)
+		vfs = append(vfs, manifest.ValueFile{
+			ID:              base.ValueFileID(i + 1),
+			Smallest:        fmt.Appendf(nil, "k%02d", a),
+			Largest:         fmt.Appendf(nil, "k%02d", b),
+			ReferencedBytes: uint64(1 + rng.IntN(5000)),
+		})
+	}
+	// Include a wide spanning file and a zero-key file.
+	vfs = append(vfs,
+		manifest.ValueFile{ID: 201, Smallest: nil, Largest: []byte("z"), ReferencedBytes: 777},
+		manifest.ValueFile{ID: 202, Smallest: nil, Largest: nil, ReferencedBytes: 13},
+	)
+	var idx valueFileIndex
+	idx.ensure(vfs)
+	for range 200 {
+		var ss []base.Slice
+		nSlices := rng.IntN(5)
+		lo := 0
+		for range nSlices {
+			a := lo + rng.IntN(30)
+			if a >= 100 {
+				break
+			}
+			b := a + 1 + rng.IntN(25)
+			u := base.UpperAt(fmt.Appendf(nil, "k%02d", b))
+			if b > 100 {
+				u = base.NoUpper()
+			}
+			ss = append(ss, base.Slice{Range: base.Range{Lower: fmt.Appendf(nil, "k%02d", a), Upper: u}})
+			lo = b
+		}
+		var want uint64
+		for _, vf := range vfs {
+			rg := base.RangeOf(vf.Smallest, vf.Largest)
+			if slices.ContainsFunc(ss, func(sl base.Slice) bool { return rg.Overlaps(sl.Range) }) {
+				want = addSat(want, vf.ReferencedBytes)
+			}
+		}
+		if got := idx.overlappingBytes(ss); got != want {
+			t.Fatalf("overlappingBytes(%v) = %d, want %d", ss, got, want)
+		}
+	}
+	// Verify gen wrap clears seen markers safely.
+	idx.gen = math.MaxUint32
+	ss := []base.Slice{{Range: base.Range{Lower: nil, Upper: base.NoUpper()}}}
+	var wantAll uint64
+	for _, vf := range vfs {
+		wantAll = addSat(wantAll, vf.ReferencedBytes)
+	}
+	if got := idx.overlappingBytes(ss); got != wantAll {
+		t.Fatalf("after gen wrap overlappingBytes = %d, want %d", got, wantAll)
+	}
+}
+
+func TestDenseHiddenValuesInValueFiles(t *testing.T) {
+	setup := func(t *testing.T, markLevel int) (*Engine, base.FileName, manifest.DataFile, uint64) {
+		t.Helper()
+		f := valueFixed()
+		f.DataFileSizeTarget = 16 << 20
+		f.BaseSize = 64 << 20
+		f.Level0MergeRuns = 4
+		f.Level0RunsMax = 8
+		e := mustOpen(t, options(vfs.NewMem(), f, nil))
+		var ops []memtable.Op
+		var aMarks []base.Item
+		for i := 1; i <= 4; i++ {
+			k := fmt.Sprintf("a%d", i)
+			ops = append(ops, set(k, big(k, 'a', 1200)))
+			aMarks = append(aMarks, mark(k))
+		}
+		// Add inline keys in the same L6 data file so data-file-only bytes
+		// for deleted value references stay well under half of L6 Size.
+		pad := string(bytes.Repeat([]byte("p"), 60))
+		for i := 1; i <= 8; i++ {
+			k := fmt.Sprintf("b%d/%s", i, pad)
+			ops = append(ops, set(k, "inline"))
+		}
+		mustWrite(t, e, "", ops...)
+		// Write an unrelated value-file group outside a*'s key range.
+		var zOps []memtable.Op
+		for i := 1; i <= 4; i++ {
+			k := fmt.Sprintf("z%d", i)
+			zOps = append(zOps, set(k, big(k, 'z', 400)))
+		}
+		mustWrite(t, e, "", zOps...)
+		mustFlush(t, e)
+		// Move the flushed L0 run to L6 while keeping value files intact.
+		testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
+			b.SetRuns(6, cur.Runs(0))
+			b.SetRuns(0, nil)
+		})
+		l6File := e.current().Runs(6)[0].Files()[0]
+		if l6File.ValueRefs == 0 {
+			t.Fatalf("expected L6 file to hold value refs, got %+v", l6File)
+		}
+		var aRefBytes uint64
+		for _, vf := range e.current().ValueFiles() {
+			if string(vf.Smallest) < "b" {
+				aRefBytes = addSat(aRefBytes, vf.ReferencedBytes)
+			}
+		}
+		if aRefBytes == 0 {
+			t.Fatal("expected value files for group a")
+		}
+		markName := addRun(t, e, aMarks)
+		if markLevel != 0 {
+			testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
+				b.SetRuns(markLevel, cur.Runs(0))
+				b.SetRuns(0, nil)
+			})
+		}
+		return e, markName, l6File, aRefBytes
+	}
+
+	t.Run("cheap estimate includes overlapping value file ReferencedBytes", func(t *testing.T) {
+		e, _, l6File, aRefBytes := setup(t, 5)
+		cur := e.current()
+		in := filesOf(cur.Runs(5)[0], func(base.FileName) bool { return true })[0]
+		var vfIdx valueFileIndex
+		got := estimateFileHidden(cur, &vfIdx, place{level: 5}, in)
+		wantWithRefs := mulDivSat(in.file.DeleteMarks, addSat(l6File.RawBytes, aRefBytes), l6File.Items)
+		if got != wantWithRefs {
+			t.Fatalf("estimateFileHidden = %d, want %d (rawBytes=%d aRefBytes=%d items=%d marks=%d)",
+				got, wantWithRefs, l6File.RawBytes, aRefBytes, l6File.Items, in.file.DeleteMarks)
+		}
+		withoutRefs := mulDivSat(in.file.DeleteMarks, l6File.RawBytes, l6File.Items)
+		if got <= withoutRefs {
+			t.Fatalf("estimateFileHidden = %d did not exceed data-only estimate %d", got, withoutRefs)
+		}
+		if dc := denseCandidatesOf(cur, &e.fixed); !dc.pushDown.IsSome() {
+			t.Fatalf("denseCandidatesOf did not select L5 dense candidate with value-file refs: %+v", dc)
+		}
+	})
+
+	t.Run("live measurement includes Ref.Size", func(t *testing.T) {
+		e, _, l6File, aRefBytes := setup(t, 0)
+		in := filesOf(e.current().Runs(0)[0], func(base.FileName) bool { return true })[0]
+		got, err := measureFileHidden(e, e.current(), place{level: 0, run: 0}, in, &datafile.ReadMeter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got < aRefBytes || got <= l6File.Size {
+			t.Fatalf("measureFileHidden = %d, want >= %d and > l6File.Size (%d)", got, aRefBytes, l6File.Size)
+		}
+		r, err := e.StepIfRoom()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.Ran() || r.Row != RowDenseLevel0 || r.Files == 0 {
+			t.Fatalf("StepIfRoom = %+v, want executed RowDenseLevel0 merge", r)
+		}
+	})
+}
+
+func TestDenseMergeResultReadIncludesMeasuredRead(t *testing.T) {
+	f := denseProductFixed(16 << 20)
+	e := mustOpen(t, options(vfs.NewMem(), f, nil))
+	payload := bytes.Repeat([]byte("m"), 4096)
+	var l6Items, marks []base.Item
+	for i := range 50 {
+		k := fmt.Sprintf("k%03d", i)
+		l6Items = append(l6Items, base.Item{Key: []byte(k), Kind: base.KindValue, Value: payload})
+		marks = append(marks, mark(k))
+	}
+	l6Items = append(l6Items, val("z-keep", "alive"))
+	n := layout(t, e, levelSpecs{
+		0: {{file(marks...)}},
+		6: {{file(l6Items...)}},
+	})
+	l0File, _ := e.current().DataFile(n[0][0][0])
+	l6File, _ := e.current().DataFile(n[6][0][0])
+	inputBytes := l0File.Size + l6File.Size
+
+	in := filesOf(e.current().Runs(0)[0], func(base.FileName) bool { return true })[0]
+	meter := &datafile.ReadMeter{}
+	if _, err := measureFileHidden(e, e.current(), place{level: 0, run: 0}, in, meter); err != nil {
+		t.Fatal(err)
+	}
+	wantMeasured := meter.Bytes()
+	if wantMeasured == 0 {
+		t.Fatal("expected non-zero measured read bytes")
+	}
+
+	r, err := e.StepIfRoom()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Ran() || r.Row != RowDenseLevel0 || r.Files == 0 || r.Written == 0 {
+		t.Fatalf("StepIfRoom = %+v, want executed RowDenseLevel0 merge writing output", r)
+	}
+	if r.Read != inputBytes+wantMeasured {
+		t.Fatalf("Result.Read = %d, want %d (input=%d + measured=%d)", r.Read, inputBytes+wantMeasured, inputBytes, wantMeasured)
+	}
+}
+
+func TestDensePushDownSelectsHighestRatio(t *testing.T) {
+	t.Run("cross-level lower level with higher ratio beats higher level", func(t *testing.T) {
+		f := denseProductFixed(16 << 20)
+		f.BaseSize = 64 << 20
+		e := mustOpen(t, options(vfs.NewMem(), f, nil))
+		n := layout(t, e, levelSpecs{
+			4: {{file(mark("a"))}},
+			5: {{file(mark("b"))}},
+		})
+		l4Name, l5Name := n[4][0][0], n[5][0][0]
+		l4File, _ := e.current().DataFile(l4Name)
+		l5File, _ := e.current().DataFile(l5Name)
+		// L5 has ratio 0.60 (and higher level); L4 has ratio 0.90.
+		setFileHidden(t, e, 5, 0, l5Name, opt.Some(l5File.Size*6/10))
+		setFileHidden(t, e, 4, 0, l4Name, opt.Some(l4File.Size*9/10))
+		st := nextStep(e.current(), false, e.tick(), false, &e.fixed)
+		if st.row != RowDensePushDown || st.level != 4 || st.file != l4Name {
+			t.Fatalf("nextStep = %+v, want RowDensePushDown on L4 file %s", st, l4Name)
+		}
+	})
+
+	t.Run("same-level larger name with higher ratio beats smaller name", func(t *testing.T) {
+		f := denseProductFixed(16 << 20)
+		f.BaseSize = 64 << 20
+		e := mustOpen(t, options(vfs.NewMem(), f, nil))
+		n := layout(t, e, levelSpecs{
+			5: {{file(mark("a")), file(mark("z"))}},
+		})
+		first, second := n[5][0][0], n[5][0][1]
+		if !nameBefore(first, second) {
+			first, second = second, first
+		}
+		f1, _ := e.current().DataFile(first)
+		f2, _ := e.current().DataFile(second)
+		setFileHidden(t, e, 5, 0, first, opt.Some(f1.Size*55/100))
+		setFileHidden(t, e, 5, 0, second, opt.Some(f2.Size*90/100))
+		st := nextStep(e.current(), false, e.tick(), false, &e.fixed)
+		if st.row != RowDensePushDown || st.level != 5 || st.file != second {
+			t.Fatalf("nextStep = %+v, want RowDensePushDown on higher-ratio file %s (not %s)", st, second, first)
+		}
+	})
+}
+
+func TestDenseShadowedDeleteMarksNotDoubleCounted(t *testing.T) {
+	f := denseProductFixed(16 << 20)
+	f.Level0MergeRuns = 4
+	f.Level0RunsMax = 8
+	e := mustOpen(t, options(vfs.NewMem(), f, nil))
+	payload := bytes.Repeat([]byte("s"), 4096)
+	var marks, l6Items []base.Item
+	for i := range 10 {
+		k := fmt.Sprintf("k%02d", i)
+		marks = append(marks, mark(k))
+		l6Items = append(l6Items, base.Item{Key: []byte(k), Kind: base.KindValue, Value: payload})
+	}
+	for i := range 15 {
+		l6Items = append(l6Items, base.Item{Key: fmt.Appendf(nil, "z%02d", i), Kind: base.KindValue, Value: payload})
+	}
+	layout(t, e, levelSpecs{
+		0: {{file(marks...)}, {file(marks...)}},
+		6: {{file(l6Items...)}},
+	})
+	runs := e.current().Runs(0)
+	olderIn := filesOf(runs[0], func(base.FileName) bool { return true })[0]
+	newerIn := filesOf(runs[1], func(base.FileName) bool { return true })[0]
+	newerHidden, err := measureFileHidden(e, e.current(), place{level: 0, run: 1}, newerIn, &datafile.ReadMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newerHidden != 0 {
+		t.Fatalf("newer shadowed delete marks measured hidden = %d, want 0", newerHidden)
+	}
+	olderHidden, err := measureFileHidden(e, e.current(), place{level: 0, run: 0}, olderIn, &datafile.ReadMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if olderHidden == 0 {
+		t.Fatal("older unshadowed delete marks measured hidden = 0, want > 0")
+	}
+	// If shadowed marks were counted twice (~80 KiB >= ~100 KiB / 2), this
+	// would execute a merge instead of a manifest-only update.
+	r, err := e.StepIfRoom()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Ran() || r.Row != RowDenseLevel0 || r.Files != 0 || r.Written != 0 {
+		t.Fatalf("StepIfRoom = %+v, want manifest-only RowDenseLevel0 update", r)
+	}
+}
+
+func TestDenseLevel0FallsBackToMergeLevel0(t *testing.T) {
+	f := denseProductFixed(16 << 20)
+	f.Level0MergeRuns = 2
+	f.Level0RunsMax = 4
+	e := mustOpen(t, options(vfs.NewMem(), f, nil))
+	deadVal := string(bytes.Repeat([]byte("d"), 60))
+	liveVal := bytes.Repeat([]byte("l"), 4096)
+	var marks, l6Items []base.Item
+	for i := range 10 {
+		k := fmt.Sprintf("k%02d", i)
+		marks = append(marks, mark(k))
+		l6Items = append(l6Items, val(k, deadVal))
+	}
+	for i := range 25 {
+		l6Items = append(l6Items, base.Item{Key: fmt.Appendf(nil, "z%02d", i), Kind: base.KindValue, Value: liveVal})
+	}
+	n := layout(t, e, levelSpecs{
+		0: {{file(marks...)}, {file(val("m", "1"))}},
+		6: {{file(l6Items...)}},
+	})
+	setFileHidden(t, e, 0, 0, n[0][0][0], opt.Some(uint64(10<<20)))
+	if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.row != RowDenseLevel0 {
+		t.Fatalf("nextStep = %+v, want RowDenseLevel0 before live re-measure", st)
+	}
+	r, err := e.StepIfRoom()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Ran() || r.Kind != StepMergeLevel0 || r.Row != RowMergeLevel0 {
+		t.Fatalf("StepIfRoom = %+v, want fallback to RowMergeLevel0", r)
+	}
+	if len(e.current().Runs(0)) != 0 {
+		t.Fatalf("level 0 still has %d runs after fallback merge", len(e.current().Runs(0)))
+	}
+}
+
+func TestDenseRowsDisabledInInspectMode(t *testing.T) {
+	f := denseProductFixed(16 << 20)
+	f.BaseSize = 64 << 20
+
+	t.Run("RowDensePushDown", func(t *testing.T) {
+		fPush := f
+		fPush.BaseSize = 1024
+		e := mustOpen(t, options(vfs.NewMem(), fPush, nil))
+		n := layout(t, e, levelSpecs{
+			5: {{file(mark("k"))}},
+			6: {{file(val("k", string(bytes.Repeat([]byte("v"), 4096))), val("z", string(bytes.Repeat([]byte("z"), 4096))))}},
+		})
+		setFileHidden(t, e, 5, 0, n[5][0][0], opt.Some(uint64(10<<20)))
+		if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.row != RowDensePushDown {
+			t.Fatalf("live nextStep = %+v, want RowDensePushDown", st)
+		}
+		if st := nextStep(e.current(), false, e.tick(), true, &e.fixed); st.row != RowNone {
+			t.Fatalf("inspect nextStep = %+v, want RowNone", st)
+		}
+	})
+
+	t.Run("RowDenseLevel0", func(t *testing.T) {
+		e := mustOpen(t, options(vfs.NewMem(), f, nil))
+		n := layout(t, e, levelSpecs{
+			0: {{file(mark("k"))}},
+			6: {{file(val("k", string(bytes.Repeat([]byte("v"), 4096))))}},
+		})
+		setFileHidden(t, e, 0, 0, n[0][0][0], opt.Some(uint64(10<<20)))
+		if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.row != RowDenseLevel0 {
+			t.Fatalf("live nextStep = %+v, want RowDenseLevel0", st)
+		}
+		if st := nextStep(e.current(), false, e.tick(), true, &e.fixed); st.row != RowNone {
+			t.Fatalf("inspect nextStep = %+v, want RowNone", st)
 		}
 	})
 }

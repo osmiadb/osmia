@@ -612,7 +612,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 		return e.step(checkRoom, when, mayWait, releaseStep)
 	}
 	in, cuts := e.inputOf(cur, st, f)
-	r := Result{Kind: st.kind, Row: st.row, MayWrite: e.bound(in, cuts), Raw: in.raw, Items: in.items}
+	r := Result{Kind: st.kind, Row: st.row, MayWrite: boundOf(&e.fixed, in, cuts), Raw: in.raw, Items: in.items}
 	// The rewrite of a value file checks the room itself, after it checked
 	// the liveness of the values.
 	if checkRoom && st.kind != StepRewriteValue {
@@ -637,7 +637,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 				return e.step(checkRoom, when, mayWait, releaseStep)
 			}
 			in2, cuts2 := e.inputOf(cur, st2, f)
-			r2 := Result{Kind: st2.kind, Row: st2.row, MayWrite: e.bound(in2, cuts2), Raw: in2.raw, Items: in2.items}
+			r2 := Result{Kind: st2.kind, Row: st2.row, MayWrite: boundOf(&e.fixed, in2, cuts2), Raw: in2.raw, Items: in2.items}
 			if st2.kind != StepRewriteValue {
 				ok2, err := e.room(r2.MayWrite)
 				if err != nil {

@@ -563,7 +563,7 @@ func (v *versionState) updateMemStepMaxLocked() {
 	var most int64
 	for _, m := range []*mem{v.active, v.frozen} {
 		if m != nil {
-			most = max(most, v.owner.bound(boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
+			most = max(most, boundOf(&v.fixed, boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
 		}
 	}
 	v.memStepMax.Store(most)

@@ -106,15 +106,110 @@ func olderRunsOf(cur *manifest.State, at place) []*manifest.Run {
 	return out
 }
 
-func overlapsSlices(rg base.Range, ss []base.Slice) bool {
-	return slices.ContainsFunc(ss, func(sl base.Slice) bool { return rg.Overlaps(sl.Range) })
+type valueFileRange struct {
+	rg       base.Range
+	refBytes uint64
+}
+
+// valueFileIndex answers overlapping value-file ReferencedBytes sums in
+// O((k+1) log V) per slice using an implicit augmented interval tree sorted
+// by Range.Lower.
+type valueFileIndex struct {
+	built    bool
+	entries  []valueFileRange
+	maxUpper []base.Upper
+	seen     []uint32
+	gen      uint32
+}
+
+func (idx *valueFileIndex) ensure(files []manifest.ValueFile) {
+	if idx.built {
+		return
+	}
+	idx.built = true
+	if len(files) == 0 {
+		return
+	}
+	entries := make([]valueFileRange, len(files))
+	for i, vf := range files {
+		entries[i] = valueFileRange{
+			rg:       base.RangeOf(vf.Smallest, vf.Largest),
+			refBytes: vf.ReferencedBytes,
+		}
+	}
+	slices.SortFunc(entries, func(a, b valueFileRange) int {
+		return bytes.Compare(a.rg.Lower, b.rg.Lower)
+	})
+	idx.entries = entries
+	idx.maxUpper = make([]base.Upper, len(entries))
+	idx.seen = make([]uint32, len(entries))
+	idx.build(0, len(entries))
+}
+
+func (idx *valueFileIndex) build(lo, hi int) base.Upper {
+	mid := lo + (hi-lo)/2
+	mx := idx.entries[mid].rg.Upper
+	if lo < mid {
+		if left := idx.build(lo, mid); base.CompareUpper(left, mx) > 0 {
+			mx = left
+		}
+	}
+	if mid+1 < hi {
+		if right := idx.build(mid+1, hi); base.CompareUpper(right, mx) > 0 {
+			mx = right
+		}
+	}
+	idx.maxUpper[mid] = mx
+	return mx
+}
+
+func (idx *valueFileIndex) overlappingBytes(ss []base.Slice) uint64 {
+	if len(idx.entries) == 0 || len(ss) == 0 {
+		return 0
+	}
+	idx.gen++
+	if idx.gen == 0 {
+		clear(idx.seen)
+		idx.gen = 1
+	}
+	var total uint64
+	for _, sl := range ss {
+		if sl.Range.IsEmpty() {
+			continue
+		}
+		total = addSat(total, idx.query(0, len(idx.entries), sl.Range))
+	}
+	return total
+}
+
+func (idx *valueFileIndex) query(lo, hi int, q base.Range) uint64 {
+	if lo >= hi {
+		return 0
+	}
+	mid := lo + (hi-lo)/2
+	if !idx.maxUpper[mid].After(q.Lower) {
+		return 0
+	}
+	var total uint64
+	if lo < mid {
+		total = addSat(total, idx.query(lo, mid, q))
+	}
+	e := &idx.entries[mid]
+	if idx.seen[mid] != idx.gen && e.rg.Overlaps(q) {
+		idx.seen[mid] = idx.gen
+		total = addSat(total, e.refBytes)
+	}
+	if mid+1 < hi && q.Upper.After(e.rg.Lower) {
+		total = addSat(total, idx.query(mid+1, hi, q))
+	}
+	return total
 }
 
 // estimateFileHidden returns the cheap manifest-only estimate of older bytes
 // hidden by in's delete marks when manifest.DataFile.Hidden is unset:
 // min(deleteMarks, lowerItems) * (lowerRawBytes + overlappingValueFileBytes) /
 // lowerItems.
-func estimateFileHidden(cur *manifest.State, at place, in *input) uint64 {
+func estimateFileHidden(cur *manifest.State, vfIdx *valueFileIndex, at place, in *input) uint64 {
 	if in.file.DeleteMarks == 0 {
 		return 0
 	}
@@ -146,11 +241,8 @@ func estimateFileHidden(cur *manifest.State, at place, in *input) uint64 {
 		return 0
 	}
 	if anyRefs {
-		for _, vf := range cur.ValueFiles() {
-			if overlapsSlices(base.RangeOf(vf.Smallest, vf.Largest), in.slices) {
-				lowerBytes = addSat(lowerBytes, vf.ReferencedBytes)
-			}
-		}
+		vfIdx.ensure(cur.ValueFiles())
+		lowerBytes = addSat(lowerBytes, vfIdx.overlappingBytes(in.slices))
 	}
 	marks := min(in.file.DeleteMarks, lowerItems)
 	return mulDivSat(marks, lowerBytes, lowerItems)
@@ -161,6 +253,7 @@ func estimateFileHidden(cur *manifest.State, at place, in *input) uint64 {
 // acts solely as a row-selection filter; unset files use estimateFileHidden.
 func denseCandidatesOf(cur *manifest.State, fixed *base.Fixed) denseCandidates {
 	var out denseCandidates
+	var vfIdx valueFileIndex
 	var best densePushCandidate
 	haveBest := false
 	for level := manifest.NumLevels - 2; level >= 1; level-- {
@@ -176,7 +269,7 @@ func denseCandidatesOf(cur *manifest.State, fixed *base.Fixed) denseCandidates {
 			read := addSat(in.file.Size, overlapBytes(nextRun, in.slices))
 			hidden, ok := in.file.Hidden.Get()
 			if !ok {
-				hidden = estimateFileHidden(cur, place{level: level}, in)
+				hidden = estimateFileHidden(cur, &vfIdx, place{level: level}, in)
 			}
 			if !atLeastHalf(hidden, read) {
 				continue
@@ -207,7 +300,7 @@ func denseCandidatesOf(cur *manifest.State, fixed *base.Fixed) denseCandidates {
 				anyMarks = true
 				h, ok := in.file.Hidden.Get()
 				if !ok {
-					h = estimateFileHidden(cur, place{level: 0, run: i}, in)
+					h = estimateFileHidden(cur, &vfIdx, place{level: 0, run: i}, in)
 				}
 				hidden = addSat(hidden, h)
 			}

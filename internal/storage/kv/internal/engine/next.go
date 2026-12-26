@@ -176,13 +176,6 @@ var order = [...]orderRow{
 	{row: RowValue, take: valueRow},
 }
 
-// nextStep returns the next step for the state s, when a frozen memtable
-// waits for its flush or not, at the time now of the engine. When inspect is
-// true, no rewrite or dense row matches.
-func nextStep(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed) step {
-	return nextStepWith(s, frozen, now, inspect, f, denseCandidatesOf(s, f), true)
-}
-
 // nextStepWith returns the next step using precomputed dense candidates. When
 // allowOptional is false, optional rows are skipped.
 func nextStepWith(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed, dense denseCandidates, allowOptional bool) step {

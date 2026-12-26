@@ -773,13 +773,13 @@ func TestTwoValueFilesOfOneGroupInOneStepFollowTheKeys(t *testing.T) {
 	}
 }
 
-// TestTheRow8DissolvesASmallValueFileWithEachValueLive cuts each value of a
+// TestRowValueDissolvesASmallValueFileWithEachValueLive cuts each value of a
 // group into a value file of its own. Each such file holds 8 bytes, all
 // live, which is under half of ValueSplitMin, so RowValue takes it. The
 // rewrite dissolves it, also with each value live: a rewrite that wrote
 // nothing would leave the file under half of ValueSplitMin, and RowValue
 // would take it again with no end. The steps end with no value file.
-func TestTheRow8DissolvesASmallValueFileWithEachValueLive(t *testing.T) {
+func TestRowValueDissolvesASmallValueFileWithEachValueLive(t *testing.T) {
 	f := valueFixed()
 	f.ValueFileSizeTarget = 8
 	f.Level0RunsMax = 16

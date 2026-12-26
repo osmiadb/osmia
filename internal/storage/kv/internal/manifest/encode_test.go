@@ -180,6 +180,7 @@ func TestAnExtensionDecodesAndOnlyAnEditOfTheStateDropsIt(t *testing.T) {
 	}{
 		{"verified only stays 9 bytes", opt.None[uint64](), nil, timeSize},
 		{"hidden zero stays set", opt.Some(uint64(0)), nil, timeSize + hiddenSize},
+		{"hidden unset with trailing ext", opt.None[uint64](), []byte("future"), timeSize + hiddenSize + len("future")},
 		{"hidden non-zero with trailing ext", opt.Some(uint64(12345)), []byte("future"), timeSize + hiddenSize + len("future")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -237,6 +238,7 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 		flag byte
 		val  uint64
 	}{
+		{"unset hidden without trailing ext", 0, 0},
 		{"unset hidden non-zero", 0, 7},
 		{"invalid hidden flag", 2, 0},
 	} {

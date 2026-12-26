@@ -267,7 +267,7 @@ func TestVerifiedStampRulesAndMemtableAgeInvariant(t *testing.T) {
 	vup = 40 * time.Hour
 	ve.tick()
 	ve.steps.lock()
-	err := ve.rewriteValue(ve.current(), step{kind: StepRewriteValue, row: 7, value: id}, false, &Result{})
+	err := ve.rewriteValue(ve.current(), step{kind: StepRewriteValue, row: RowRewrite, value: id}, false, &Result{})
 	ve.steps.unlock()
 	if err != nil {
 		t.Fatal(err)

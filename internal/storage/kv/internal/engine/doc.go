@@ -154,8 +154,8 @@
 //
 // # The bound of a step
 //
-// A step writes at most the raw bytes of the items of its input, itemOverhead
-// for each of them, and fileOverhead for each new file (SE-11). The raw bytes
+// A step writes at most the raw bytes of the items of its input, itemOverheadOf
+// for each of them, and fileOverheadOf for each new file (SE-11). The raw bytes
 // of an item are base.Fixed.RawBytes: its key and its value, and its key
 // once more and the checksums of its chunks when its value is large. The
 // engine computes the bound before the step, from the manifest and the
@@ -182,7 +182,7 @@
 // valuefile.FileOverhead. The raw bytes of a large value count its record
 // and its key in a value file, so a moved item adds at most the reference
 // (base.ValueRefSize) and valuefile.ValueOverhead to what a data file holds
-// for an item: itemOverhead is the sum. fileOverhead is the larger of the
+// for an item: itemOverheadOf is the sum. fileOverheadOf is the larger of the
 // two overheads of a file. The bound holds for keys of at most
 // base.MaxKeySize bytes, the keys of the Table / State layer. Insert refuses
 // a batch with a longer key, or a longer bound of a range: the callers never
@@ -198,7 +198,7 @@
 // range, and a new value file at ValueFileSizeTarget and for each group of
 // at least ValueSplitMin bytes. The Size of a data file is at most the bound
 // of the items that it holds, so a file that ends at DataFileSizeTarget takes
-// at least DataFileSizeTarget less fileOverhead of the bound of the input,
+// at least DataFileSizeTarget less fileOverheadOf of the bound of the input,
 // and each data file holds an item. The result of the step holds that bound,
 // MayWrite, and the input that it counts.
 //

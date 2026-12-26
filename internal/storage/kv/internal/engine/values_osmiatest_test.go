@@ -252,10 +252,10 @@ func TestTheNumberOfValueFilesStaysUnderTheBound(t *testing.T) {
 	t.Logf("the rounds: %s", stats)
 }
 
-// TestTheBoundFindsAnOrderWithoutTheRow8 takes RowValue out of the order of
+// TestTheBoundFindsAnOrderWithoutRowValue takes RowValue out of the order of
 // the steps. The value files with few live values stay, and their number
 // passes the bound.
-func TestTheBoundFindsAnOrderWithoutTheRow8(t *testing.T) {
+func TestTheBoundFindsAnOrderWithoutRowValue(t *testing.T) {
 	withDefect(t, &noValueRow)
 	if _, err := valueFilesBound(t); err == nil {
 		t.Fatal("the bound of the number of the value files held with no RowValue")

@@ -3,52 +3,148 @@
 package engine
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
 
-// TestSnapshotOpenDoesNotWaitForBoundsComputation blocks a state swap inside
-// summarizeState (boundsOf / dense candidate computation) and verifies that
-// View returns immediately while the swap is blocked.
+// TestSnapshotOpenDoesNotWaitForBoundsComputation blocks real flush
+// (installFlush) and merge (swapState) steps inside summarizeState
+// (boundsOfState / denseCandidatesOf) and verifies versionState.mu is not held
+// and View returns immediately while the swap is blocked. It also verifies
+// Open's timeline reset runs summarizeState before resetTimelineState.
 func TestSnapshotOpenDoesNotWaitForBoundsComputation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
-		mustWrite(t, e, "", set("k", "v"))
-		mustFlush(t, e)
-
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		armed := true
-		setHook(t, &onBeforeBounds, func() {
-			if !armed {
-				return
-			}
-			armed = false
-			close(entered)
-			<-release
-		})
-
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			testStep(t, e, nil, func(b *manifest.Builder, _ *manifest.State) {
-				b.SetApplied([]byte("swap"))
+	checkBlockedStep := func(t *testing.T, wantKind StepKind, setup func(t *testing.T) *Engine) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			e := setup(t)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			var armed atomic.Bool
+			armed.Store(true)
+			var hookHits atomic.Int64
+			var muHeld atomic.Bool
+			setHook(t, &onBeforeBounds, func() {
+				hookHits.Add(1)
+				if !e.versions.mu.TryLock() {
+					muHeld.Store(true)
+					enterOnce.Do(func() { close(entered) })
+					return
+				}
+				e.versions.mu.Unlock()
+				if armed.CompareAndSwap(true, false) {
+					enterOnce.Do(func() { close(entered) })
+					<-release
+				}
 			})
-		}()
 
-		<-entered
-		// View must complete while summarizeState is still blocked.
-		snap, err := e.View()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := snap.Close(); err != nil {
-			t.Fatal(err)
-		}
-		close(release)
-		<-done
+			done := make(chan struct{})
+			var res Result
+			var stepErr error
+			go func() {
+				defer close(done)
+				res, stepErr = e.StepIfRoom()
+			}()
+			defer func() {
+				unblock()
+				<-done
+			}()
+
+			<-entered
+			if !muHeld.Load() {
+				snap, err := e.View()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := snap.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unblock()
+			<-done
+			if muHeld.Load() {
+				t.Fatalf("step %v: versionState.mu was held during summarizeState", wantKind)
+			}
+			if hookHits.Load() == 0 {
+				t.Fatalf("step %v: onBeforeBounds hook did not run", wantKind)
+			}
+			if stepErr != nil {
+				t.Fatalf("StepIfRoom = %v", stepErr)
+			}
+			if !res.Ran() || res.Kind != wantKind {
+				t.Fatalf("StepIfRoom = %+v, want kind %v", res, wantKind)
+			}
+		})
+	}
+
+	t.Run("real flush installFlush", func(t *testing.T) {
+		checkBlockedStep(t, StepFlush, func(t *testing.T) *Engine {
+			e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
+			mustWrite(t, e, "", set("k", "v"))
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			return e
+		})
+	})
+
+	t.Run("real merge swapState", func(t *testing.T) {
+		checkBlockedStep(t, StepMergeLevel0, func(t *testing.T) *Engine {
+			f := testFixed()
+			f.Level0MergeRuns = 2
+			f.Level0RunsMax = 4
+			e := mustOpen(t, options(vfs.NewMem(), f, nil))
+			mustWrite(t, e, "", set("k1", "v1"))
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := e.StepIfRoom(); err != nil || r.Kind != StepFlush {
+				t.Fatalf("flush 1 = (%+v, %v), want StepFlush", r, err)
+			}
+			mustWrite(t, e, "", set("k2", "v2"))
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := e.StepIfRoom(); err != nil || r.Kind != StepFlush {
+				t.Fatalf("flush 2 = (%+v, %v), want StepFlush", r, err)
+			}
+			return e
+		})
+	})
+
+	t.Run("open timeline reset resetTimelineState", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mem := vfs.NewMem()
+			e := mustOpen(t, options(mem, testFixed(), nil))
+			mustWrite(t, e, "", set("k", "v"))
+			mustFlush(t, e)
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			calls := 0
+			setHook(t, &onBeforeBounds, func() {
+				calls++
+			})
+			o := options(mem, testFixed(), nil)
+			clk := o.Clock.(*TestClock)
+			tl := testTimeline(clk)
+			tl.ID = base.TimelineID{2}
+			o.Timeline = tl
+			e2 := mustOpen(t, o)
+			// Expect newVersionState + rebaseState before resetTimelineState.
+			if calls < 2 {
+				t.Fatalf("onBeforeBounds calls during timeline reset Open = %d, want >= 2", calls)
+			}
+			if id, ok := e2.current().TimelineID(); !ok || id != (base.TimelineID{2}) {
+				t.Fatalf("reopened TimelineID = (%v, %t), want %v", id, ok, base.TimelineID{2})
+			}
+		})
 	})
 }

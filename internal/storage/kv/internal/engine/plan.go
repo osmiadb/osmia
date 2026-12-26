@@ -167,7 +167,7 @@ func rewriteCuts(cur *manifest.State, at place, r *manifest.Run, in *input) int 
 	return cuts
 }
 
-// itemOverhead returns the most bytes beyond its raw bytes that a step
+// itemOverheadOf returns the most bytes beyond its raw bytes that a step
 // writes for one item of its input: what a data file holds for an item
 // (datafile.ItemOverhead), and, when the step moves its large value into a
 // value file, the reference in the data file in place of the value and the
@@ -190,7 +190,7 @@ func fileOverheadOf(fixed *base.Fixed) uint64 {
 	return max(uint64(max(datafile.FileOverhead(*fixed), 0)), valuefile.FileOverhead)
 }
 
-// filesMax returns the most files that a step with the input in and the
+// filesMaxOf returns the most files that a step with the input in and the
 // cuts may write. A step starts a new data file after the item at which the
 // file reached DataFileSizeTarget, and at each of the cuts: a slice of the
 // destination that lies in the range of the input and is not an input, and
@@ -220,10 +220,6 @@ func boundForOf(fixed *base.Fixed, in boundInput, files uint64) uint64 {
 	return addSat(addSat(in.raw, mulSat(in.items, itemOverheadOf(fixed))), mulSat(files, fileOverheadOf(fixed)))
 }
 
-func (e *Engine) boundFor(in boundInput, files uint64) uint64 {
-	return boundForOf(&e.fixed, in, files)
-}
-
 // checkBytes returns an error when the step r on the state cur wrote more
 // bytes than its bound (SE-11): the raw bytes of the items of its input, a
 // fixed amount for each of them, and a fixed amount for each file that it
@@ -236,12 +232,12 @@ func (e *Engine) checkBytes(cur *manifest.State, r Result) error {
 	in := boundInput{raw: r.Raw, items: r.Items}
 	var err error
 	switch {
-	case r.Written > e.boundFor(in, uint64(max(r.Files, 0))):
-		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than its bound of %d bytes for %d items of %d raw bytes (SE-11)", r.Kind, r.Written, r.Files, e.boundFor(in, uint64(max(r.Files, 0))), r.Items, r.Raw)
+	case r.Written > boundForOf(&e.fixed, in, uint64(max(r.Files, 0))):
+		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than its bound of %d bytes for %d items of %d raw bytes (SE-11)", r.Kind, r.Written, r.Files, boundForOf(&e.fixed, in, uint64(max(r.Files, 0))), r.Items, r.Raw)
 	case r.Written > uint64(max(r.MayWrite, 0)):
 		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than the %d bytes that it may write (SE-11)", r.Kind, r.Written, r.Files, r.MayWrite)
-	case r.Kind != StepFlush && r.MayWrite > e.boundsOf(cur).of(r.Kind):
-		err = fmt.Errorf("the %s may write %d bytes, more than the %d bytes of its bound in the threshold of the steps", r.Kind, r.MayWrite, e.boundsOf(cur).of(r.Kind))
+	case r.Kind != StepFlush && r.MayWrite > boundsOfState(cur, &e.fixed).of(r.Kind):
+		err = fmt.Errorf("the %s may write %d bytes, more than the %d bytes of its bound in the threshold of the steps", r.Kind, r.MayWrite, boundsOfState(cur, &e.fixed).of(r.Kind))
 	}
 	if err != nil {
 		return e.fs.Fail(err)
@@ -249,14 +245,10 @@ func (e *Engine) checkBytes(cur *manifest.State, r Result) error {
 	return nil
 }
 
-// bound returns the most bytes that a step with the input in and the cuts
-// may write: boundFor the most files that it may write.
+// boundOf returns the most bytes that a step with the input in and the cuts
+// may write: boundForOf for the most files that it may write.
 func boundOf(fixed *base.Fixed, in boundInput, cuts int) int64 {
 	return int64(min(boundForOf(fixed, in, filesMaxOf(fixed, in, cuts)), math.MaxInt64))
-}
-
-func (e *Engine) bound(in boundInput, cuts int) int64 {
-	return boundOf(&e.fixed, in, cuts)
 }
 
 // addSat returns a + b, or the largest uint64 when the sum is larger.
@@ -365,12 +357,6 @@ func (b stepBounds) of(k StepKind) int64 {
 	case StepNone, StepFlush:
 	}
 	return 0
-}
-
-// boundsOf returns the bounds of the steps on the levels of the state cur,
-// as StepBytesMax says.
-func (e *Engine) boundsOf(cur *manifest.State) stepBounds {
-	return boundsOfState(cur, &e.fixed)
 }
 
 // boundsOfState computes stepBounds from cur and fixed without taking any

@@ -338,5 +338,12 @@ func items(t testing.TB, e *Engine, name base.FileName) []base.Item {
 	return out
 }
 
+// nextStep returns the next step for the state s, when a frozen memtable
+// waits for its flush or not, at the time now of the engine. When inspect is
+// true, no rewrite or dense row matches.
+func nextStep(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed) step {
+	return nextStepWith(s, frozen, now, inspect, f, denseCandidatesOf(s, f), true)
+}
+
 // clockOf returns the TestClock of the engine.
 func clockOf(e *Engine) *TestClock { return e.clock.(*TestClock) }

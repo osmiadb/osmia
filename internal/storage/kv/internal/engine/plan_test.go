@@ -461,17 +461,17 @@ func TestTheCheckOfTheBytesBreaksTheEngineInEachBuild(t *testing.T) {
 		want string
 	}{
 		{"within the bounds", func(e *Engine) Result {
-			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: e.bound(in, 0), Written: in.raw, Files: 1}
+			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: boundOf(&e.fixed, in, 0), Written: in.raw, Files: 1}
 		}, ""},
 		{"over the bound of the input", func(e *Engine) Result {
-			bound := e.boundFor(in, 1)
+			bound := boundForOf(&e.fixed, in, 1)
 			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: int64(bound) + 1, Written: bound + 1, Files: 1}
 		}, "SE-11"},
 		{"over the bytes that it may write", func(e *Engine) Result {
 			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: int64(in.raw) - 1, Written: in.raw, Files: 1}
 		}, "SE-11"},
 		{"over the threshold of its kind", func(e *Engine) Result {
-			return Result{Kind: StepRewrite, MayWrite: e.boundsOf(e.current()).rewrite + 1}
+			return Result{Kind: StepRewrite, MayWrite: boundsOfState(e.current(), &e.fixed).rewrite + 1}
 		}, "threshold"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

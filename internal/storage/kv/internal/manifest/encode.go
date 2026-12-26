@@ -570,6 +570,10 @@ func (r *reader) dataFileExt() (opt.Val[time.Time], opt.Val[uint64], []byte) {
 			r.fail(at, "a hidden byte estimate that is not set is not 0")
 			return opt.None[time.Time](), opt.None[uint64](), nil
 		}
+		if len(rest) == hiddenSize {
+			r.fail(at, "a hidden byte estimate that is not set has no trailing extension bytes")
+			return opt.None[time.Time](), opt.None[uint64](), nil
+		}
 	case 1:
 		hidden = opt.Some(n)
 	default:

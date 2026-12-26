@@ -330,6 +330,9 @@ func bindStartJobAddUnique(b alterBinder, s *syntax.SchemaAlteration, a *alterat
 		return nil, err
 	}
 	added := def.Uniques[len(def.Uniques)-1]
+	if err := checkTTLAfterAddUnique(b, def, added.Columns, a.full); err != nil {
+		return nil, err
+	}
 	return &DDLJobPlan{
 		NamespaceID: ns,
 		TableID:     oldTbl.ID,

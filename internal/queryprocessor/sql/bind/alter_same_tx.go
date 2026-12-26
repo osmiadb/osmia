@@ -40,7 +40,11 @@ func (b alterBinder) addTableConstraint(s *syntax.SchemaAlteration, a *alteratio
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name, Constraints: []*syntax.Constraint{s.Constraint}}
-	return uniqueConstraints(t, decl, a.full)
+	if err := uniqueConstraints(t, decl, a.full); err != nil {
+		return err
+	}
+	added := t.Uniques[len(t.Uniques)-1]
+	return checkTTLAfterAddUnique(b, t, added.Columns, a.full)
 }
 
 // rebuildIndex binds REBUILD INDEX (<column>) into the table of a: the

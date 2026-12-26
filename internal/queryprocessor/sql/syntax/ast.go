@@ -831,8 +831,10 @@ type SchemaElements struct {
 	Indexes     []*IndexDef
 	Links       []*LinkDef
 	// InTupleTTLs holds the expressions of TTL (<expression>) elements, in
-	// their order.
-	InTupleTTLs []Expr
+	// their order. InTupleTTLTexts holds their SQL text inside the
+	// parentheses, at matching indexes.
+	InTupleTTLs     []Expr
+	InTupleTTLTexts []string
 }
 
 // ObjectScope is the scope clause that follows the elements of CREATE
@@ -881,11 +883,13 @@ type ColumnDef struct {
 	// Generated in the statement, from the start of their first token to
 	// the end of their last token.
 	DefaultText, GeneratedText string
-	// TTL and TTLSet are the expressions of TTL <expression> SET
-	// <expression> of the column, and nil when the column has none. TTLAt
-	// is the offset of the word TTL.
-	TTL, TTLSet Expr
-	TTLAt       int
+	// TTL and TTLSet are the expressions of TTL (<expression>) SET
+	// <expression> of the column, and nil when the column has none. TTLText
+	// and TTLSetText hold their SQL text (without the outer parentheses of
+	// TTL). TTLAt is the offset of the word TTL.
+	TTL, TTLSet         Expr
+	TTLText, TTLSetText string
+	TTLAt               int
 }
 
 // ConstraintKind is the kind of a constraint.

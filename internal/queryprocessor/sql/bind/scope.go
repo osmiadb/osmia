@@ -460,7 +460,11 @@ func (b exprBinder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHa
 		return nil, nil, err
 	}
 	if m.link != nil {
-		linkIdent := ref.Parts[len(ref.Parts)-len(fields)-1]
+		prefixLen := len(ref.Parts) - len(fields) - 1
+		linkIdent := ref.Parts[prefixLen]
+		if prefixLen > 0 && m.rel.table != nil && b.s.ec.rule != nil && b.s.ec.rule.names != nil {
+			b.s.ec.rule.names(ref.Parts[prefixLen-1], nameUse{table: m.rel.table.ID})
+		}
 		pb := pathBinder(b)
 		h, err := pb.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
 		if err != nil {

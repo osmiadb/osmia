@@ -349,4 +349,5 @@ func (t *Table) SetID(id ObjectID) {
 			t.IncomingTableLinks[i].Table = id
 		}
 	}
+	fixTTLTableIDs(t, id)
 }

@@ -177,7 +177,7 @@ func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) (Sta
 			return nil, err
 		}
 	}
-	if err := b.checkDependents(a, dberr.IdentOf(col)); err != nil {
+	if err := b.checkDependents(a, col); err != nil {
 		return nil, err
 	}
 	if b.s.ec.job {
@@ -287,7 +287,8 @@ func (b alterBinder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnI
 // with the definition after the change: each DEFAULT, each generated
 // column, and each CHECK constraint. The first that does not bind fails the
 // statement, which changes the column column, with DEPENDENTS_EXIST.
-func (b alterBinder) checkDependents(a *alteration, column dberr.Ident) error {
+func (b alterBinder) checkDependents(a *alteration, changedCol catalog.Column) error {
+	column := dberr.IdentOf(changedCol)
 	t := a.def.columns()
 	fullID := qualifiedIdent(a.full)
 	for _, c := range t.Columns {
@@ -317,7 +318,7 @@ func (b alterBinder) checkDependents(a *alteration, column dberr.Ident) error {
 			return dependent(err, objConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
 		}
 	}
-	return nil
+	return checkTTLAfterColumnChange(b, a, changedCol)
 }
 
 // keptAgain binds the text of the expression x that the definition d keeps
@@ -393,6 +394,9 @@ func (b alterBinder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration
 		if err := renameField(a.def, short, *col, path, s.NewName.Name); err != nil {
 			return err
 		}
+		if err := renameFieldInTTLs(b, a, *col, path, s.NewName.Name); err != nil {
+			return err
+		}
 		col.Type = to
 		return nil
 	})
@@ -428,7 +432,7 @@ func (b alterBinder) alterField(s *syntax.SchemaAlteration, a *alteration, apply
 	if err := apply(col, path, a.name.Name.Name); err != nil {
 		return err
 	}
-	return b.checkDependents(a, dberr.IdentOf(*col))
+	return b.checkDependents(a, *col)
 }
 
 // renameField renames the field at path of the column col to name in the

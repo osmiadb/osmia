@@ -87,6 +87,35 @@ type DMLSlotReservation struct {
 	Paused  bool
 }
 
+func fixTTLTableIDs(t *Table, id ObjectID) {
+	if spec, ok := t.RowTTL.Get(); ok {
+		for i := range spec.LinkedRefs {
+			if spec.LinkedRefs[i].OwnerTable == 0 {
+				spec.LinkedRefs[i].OwnerTable = id
+			}
+			if spec.LinkedRefs[i].TargetTable == 0 {
+				spec.LinkedRefs[i].TargetTable = id
+			}
+		}
+		t.RowTTL = opt.Some(spec)
+	}
+	for ci := range t.Columns {
+		spec, ok := t.Columns[ci].TTL.Get()
+		if !ok {
+			continue
+		}
+		for i := range spec.LinkedRefs {
+			if spec.LinkedRefs[i].OwnerTable == 0 {
+				spec.LinkedRefs[i].OwnerTable = id
+			}
+			if spec.LinkedRefs[i].TargetTable == 0 {
+				spec.LinkedRefs[i].TargetTable = id
+			}
+		}
+		t.Columns[ci].TTL = opt.Some(spec)
+	}
+}
+
 func cloneTableTTL(src opt.Val[TableTTLSpec]) opt.Val[TableTTLSpec] {
 	v, ok := src.Get()
 	if !ok {

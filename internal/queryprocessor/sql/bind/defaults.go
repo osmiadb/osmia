@@ -54,6 +54,13 @@ type exprRule struct {
 	// reads, when it is not nil, receives the position of each column of
 	// the row that the expression reads.
 	reads *ColumnSet
+	// allowLinks is true when the expression may traverse declared LINKs
+	// (row and column TTL expiration expressions).
+	allowLinks bool
+	// onLinkStep records a traversed LINK hop target when allowLinks is true.
+	onLinkStep func(schema, object string, target *catalog.Table, pathIdent dberr.Ident) error
+	// onLinkCol records a target column reached via LINK hops when allowLinks is true.
+	onLinkCol func(h *linkHandle, col catalog.Column, ident *syntax.Ident) error
 }
 
 // kept checks an expression of the definition of the table of the rule r,
@@ -117,12 +124,24 @@ func (r *exprRule) subquery(at int) error {
 }
 
 // path fails with INVALID_REQUEST for a step of a path of the expression of
-// r at the offset at, which reads another row.
+// r at the offset at, which reads another row, unless r allows LINK traversal.
 func (r *exprRule) path(at int) error {
-	if r == nil {
+	if r == nil || r.allowLinks {
 		return nil
 	}
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s follows a link at the offset %d; the table keeps the expression, which reads no row but the row that a statement writes", r.what, at))
+}
+
+// checkLinkTargetColumn fails with INVALID_REQUEST when r refuses col reached
+// across a LINK hop.
+func (r *exprRule) checkLinkTargetColumn(col catalog.Column, at int) error {
+	if r == nil || r.refuse == nil {
+		return nil
+	}
+	if why, refused := r.refuse(col); refused {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s reads the column %s at the offset %d; %s", r.what, dberr.IdentOf(col), at, why))
+	}
+	return nil
 }
 
 // call fails with INVALID_REQUEST when the expression of r does not call the

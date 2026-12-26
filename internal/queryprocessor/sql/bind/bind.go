@@ -531,6 +531,9 @@ type bindConfig struct {
 	paginated bool
 	// readOnly is the ReadOnly of the request.
 	readOnly bool
+	// allowTTLDDL enables internal binding of row and column TTL DDL while
+	// public Bind keeps TTL DDL fail-closed with UNIMPLEMENTED.
+	allowTTLDDL bool
 }
 
 // stmtOutput holds only outputs that belong to the bound statement. It only
@@ -699,7 +702,11 @@ func configOf(c Catalog, req Request) bindConfig {
 // specifications. A statement of a kind that this server does not run fails
 // with UNIMPLEMENTED.
 func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
-	if req.Paginated {
+	return bindParsed(p, configOf(c, req), req.Paginated)
+}
+
+func bindParsed(p *syntax.Parsed, cfg bindConfig, paginated bool) (Bound, error) {
+	if paginated {
 		inner := p.Statement
 		if ex, ok := inner.(*syntax.Explain); ok {
 			inner = ex.Statement
@@ -710,7 +717,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 			}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
 		}
 	}
-	b := newBinder(configOf(c, req), p.ParamNames, p.Params)
+	b := newBinder(cfg, p.ParamNames, p.Params)
 	if q, isQuery := p.Statement.(*syntax.Query); !isQuery {
 		b.s.out.recordWatchViolation(p.Statement.Pos(), dberr.Const("Watch only accepts SELECT statements"))
 	} else if q.CrossTenant {

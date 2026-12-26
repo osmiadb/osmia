@@ -32,7 +32,7 @@ const (
 	AlterRenameField
 	// AlterDropField is ALTER COLUMN <column> DROP FIELD <field>.
 	AlterDropField
-	// AlterSetColumnTTL is ALTER COLUMN <column> SET TTL <expression> SET
+	// AlterSetColumnTTL is ALTER COLUMN <column> SET TTL (<expression>) SET
 	// <expression>.
 	AlterSetColumnTTL
 	// AlterDropColumnTTL is ALTER COLUMN <column> DROP TTL.
@@ -50,7 +50,7 @@ const (
 	AlterDropConstraint
 	// AlterRebuildConstraint is REBUILD CONSTRAINT <name>.
 	AlterRebuildConstraint
-	// AlterSetTTL is SET TTL <expression>.
+	// AlterSetTTL is SET TTL (<expression>).
 	AlterSetTTL
 	// AlterDropTTL is DROP TTL.
 	AlterDropTTL
@@ -132,8 +132,10 @@ type SchemaAlteration struct {
 	Default     Expr
 	DefaultText string
 	// TTL is the expression of SET TTL of the table or of a column, and
-	// TTLSet the expression after SET of the TTL of a column.
-	TTL, TTLSet Expr
+	// TTLSet the expression after SET of the TTL of a column. TTLText and
+	// TTLSetText hold their SQL text (without the outer parentheses of TTL).
+	TTL, TTLSet         Expr
+	TTLText, TTLSetText string
 }
 
 // Pos returns the offset of ALTER.
@@ -184,8 +186,7 @@ func (p *parser) alterAction(a *SchemaAlteration, renameWant dberr.ConstMsg) {
 			p.unexpected("INDEX or CONSTRAINT")
 		}
 	case p.acceptKeyword("SET"):
-		p.expectKeyword("TTL")
-		a.Action, a.TTL = AlterSetTTL, p.expr()
+		parseAlterSetTTL(p, a)
 	default:
 		p.unexpected("ADD, DROP, RENAME, ALTER, REBUILD, or SET")
 	}
@@ -255,9 +256,7 @@ func (p *parser) alterColumn(a *SchemaAlteration) {
 			p.expectKeyword("TYPE")
 			a.Action, a.Type = AlterSetDataType, p.typ()
 		case p.acceptKeyword("TTL"):
-			a.Action, a.TTL = AlterSetColumnTTL, p.expr()
-			p.expectKeyword("SET")
-			a.TTLSet = p.expr()
+			parseAlterSetColumnTTL(p, a)
 		default:
 			p.unexpected("DEFAULT, DATA TYPE, or TTL")
 		}

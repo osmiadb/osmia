@@ -276,21 +276,26 @@ func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *cata
 		return nil, err
 	}
 	targetFull := targetSchema + "." + targetObject
+	pathIdent := dberr.Qualified(rel.nameIdent(), dberr.IdentOf(*lnk))
 	if b.s.ec.rule == nil {
 		across, err := stmtBinder(b).checkTableAccess(targetDef, targetFull)
 		if err != nil {
 			return nil, err
 		}
 		b.s.out.readsAcross(across)
-		if err := b.s.out.recordLinkTargetSelect(targetSchema, targetObject, targetDef, across, b.s.ec.crossPriv(), dberr.Qualified(rel.nameIdent(), dberr.IdentOf(*lnk))); err != nil {
+		if err := b.s.out.recordLinkTargetSelect(targetSchema, targetObject, targetDef, across, b.s.ec.crossPriv(), pathIdent); err != nil {
 			return nil, err
 		}
-	}
-	switch {
-	case rel.table != nil:
-		b.s.out.recordUsedLink(rel.table.ID, lnk.ID, rel.schema+"."+rel.object, lnk.Name)
-	case rel.events != nil:
-		b.s.out.recordUsedLink(rel.eventsID, lnk.ID, rel.eventsName, lnk.Name)
+		switch {
+		case rel.table != nil:
+			b.s.out.recordUsedLink(rel.table.ID, lnk.ID, rel.schema+"."+rel.object, lnk.Name)
+		case rel.events != nil:
+			b.s.out.recordUsedLink(rel.eventsID, lnk.ID, rel.eventsName, lnk.Name)
+		}
+	} else if b.s.ec.rule.onLinkStep != nil {
+		if err := b.s.ec.rule.onLinkStep(targetSchema, targetObject, targetDef, pathIdent); err != nil {
+			return nil, err
+		}
 	}
 	keys := make([]*Expr, len(lnk.Columns))
 	colPos := make([]catalog.ColPos, len(lnk.Columns))
@@ -365,7 +370,7 @@ func (b pathBinder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, e
 // (returning the next *linkHandle).
 func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
 	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok && h.targetDef.Columns[pos].Stage == catalog.StagePublic {
-		x, err := b.linkColumn(h, pos, name.At, depth, sc)
+		x, err := b.linkColumn(h, pos, name, name.At, depth, sc)
 		return x, nil, err
 	}
 	if nextLnk, ok := h.targetDef.LinkByName(name.Name); ok && nextLnk.Stage == catalog.StagePublic {
@@ -381,11 +386,30 @@ func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int,
 // constituent columns of a nullable link and short-circuiting to NULL if any
 // constituent column is NULL. Every other column reads the target row, and a
 // missing row of a default LINK gives NULL.
-func (b pathBinder) linkColumn(h *linkHandle, pos catalog.ColPos, at, depth int, sc *scope) (*Expr, error) {
+func (b pathBinder) linkColumn(h *linkHandle, pos catalog.ColPos, ident *syntax.Ident, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
 	if h.orNull() {
 		typ = typerule.OrNone(typ)
+	}
+	if r := b.s.ec.rule; r != nil && r.allowLinks {
+		if sc.nesting(depth)+h.hops+1 > syntax.MaxDepth {
+			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+		}
+		if err := r.checkLinkTargetColumn(col, at); err != nil {
+			return nil, err
+		}
+		if ident != nil {
+			if r.names != nil {
+				r.names(ident, nameUse{table: h.targetDef.ID, column: col.ID})
+			}
+			if r.onLinkCol != nil {
+				if err := r.onLinkCol(h, col, ident); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return newExpr(typ, nil), nil
 	}
 	makeLinkCol := func(p *Path, key opt.Val[int]) opt.Val[ColumnOrigin] {
 		if h.relLevel != 0 || h.rel.table == nil {
@@ -554,17 +578,22 @@ func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int
 		return nil, err
 	}
 	nextFull := nextSchema + "." + nextObject
+	nextPathIdent := dberr.Qualified(h.pathIdent, dberr.IdentOf(*nextLnk))
 	if b.s.ec.rule == nil {
 		across, err := stmtBinder(b).checkTableAccess(nextTargetDef, nextFull)
 		if err != nil {
 			return nil, err
 		}
 		b.s.out.readsAcross(across)
-		if err := b.s.out.recordLinkTargetSelect(nextSchema, nextObject, nextTargetDef, across, b.s.ec.crossPriv(), dberr.Qualified(h.pathIdent, dberr.IdentOf(*nextLnk))); err != nil {
+		if err := b.s.out.recordLinkTargetSelect(nextSchema, nextObject, nextTargetDef, across, b.s.ec.crossPriv(), nextPathIdent); err != nil {
+			return nil, err
+		}
+		b.s.out.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
+	} else if b.s.ec.rule.onLinkStep != nil {
+		if err := b.s.ec.rule.onLinkStep(nextSchema, nextObject, nextTargetDef, nextPathIdent); err != nil {
 			return nil, err
 		}
 	}
-	b.s.out.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
 	nextColPos := make([]catalog.ColPos, len(nextLnk.Columns))
 	nextNullable := h.orNull()
@@ -580,7 +609,7 @@ func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int
 		if !h.shortcut(colID).IsSome() {
 			readH = true
 		}
-		x, err := b.linkColumn(h, pos, at, depth, sc)
+		x, err := b.linkColumn(h, pos, nil, at, depth, sc)
 		if err != nil {
 			return nil, err
 		}

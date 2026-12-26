@@ -166,6 +166,9 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, targetSchema); err != nil {
 		return err
 	}
+	if ld.Enforced && targetDef.RowTTL.IsSome() {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the ENFORCED link %s of the table %s cannot point to the table %s, which declares a row TTL", linkID, fullID, targetFullID))
+	}
 	if !self && !linkScopeAllowed(d, targetDef, ld.Enforced) {
 		kind := dberr.Sprintf("a LINK")
 		if ld.Enforced {

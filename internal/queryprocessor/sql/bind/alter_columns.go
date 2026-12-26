@@ -55,7 +55,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
-	if c.TTL != nil {
+	if c.TTL != nil && !b.s.cfg.allowTTLDDL {
 		if t, isTable := a.def.table(); isTable {
 			if err := recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, schemaNameOf(a.name), a.name.Name.Name, c.TTL, c.TTLSet); err != nil {
 				return nil, err
@@ -109,6 +109,11 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 				held = dberr.Sprintf("events")
 			}
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", colID, objectKindWord(a.kind), fullID, held))
+		}
+	}
+	if c.TTL != nil {
+		if err := bindAddColumnTTL(b, a, c, pos); err != nil {
+			return nil, err
 		}
 	}
 	if err := b.checkAlterClass(s, a, class); err != nil {
@@ -313,12 +318,17 @@ func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error
 			return dependentsExist(dberr.IdentOf(col), full, objLink, dberr.IdentOf(l))
 		}
 	}
+	if isTable {
+		if err := checkDropColumnTTL(b, a, col); err != nil {
+			return err
+		}
+	}
 	use := nameUse{table: a.def.objectID(), column: col.ID}
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
-		if k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
+		if k.kind == keptRowTTL || k.kind == keptColumnTTL || k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
 			return nil
 		}
-		if k.check >= 0 {
+		if k.kind == keptCheck {
 			return dependentsExist(dberr.IdentOf(col), full, objConstraint, dberr.IdentOf(def.Checks[k.check]))
 		}
 		return dependentsExist(dberr.IdentOf(col), full, objColumn, dberr.IdentOf(def.Columns[k.col]))
@@ -399,9 +409,9 @@ func (b alterBinder) renameTable(s *syntax.SchemaAlteration, a *alteration) erro
 		}
 	}
 	err = b.keptNames(a.old, a.full, func(k keptText, names []namedAt) error {
-		old := k.sql(a.old.columns())
+		old := k.sql(a.old)
 		if text := renameIn(old, names, nameUse{table: id}, to); text != old {
-			k.set(a.def.columns(), text)
+			k.set(a.def, text)
 		}
 		return nil
 	})
@@ -448,13 +458,16 @@ func (b alterBinder) renameColumn(s *syntax.SchemaAlteration, a *alteration) err
 	use := nameUse{table: a.def.objectID(), column: def.Columns[pos].ID}
 	def.RenameColumn(pos, toName)
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
-		sql := k.sql(a.old.columns())
+		sql := k.sql(a.old)
 		if text := renameIn(sql, names, use, to); text != sql {
-			k.set(def, text)
+			k.set(a.def, text)
 		}
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := renameColumnInTTLPeers(b, a, def.Columns[pos].ID, to); err != nil {
 		return err
 	}
 	return b.checkKept(a, full)
@@ -564,6 +577,9 @@ func (b alterBinder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
 		return catalog.NotFound(catalog.ObjectLink, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.LinkName)))
 	}
 	l := def.Links[i]
+	if err := checkDropLinkTTL(b, a, l.ID, dberr.IdentOf(l)); err != nil {
+		return err
+	}
 	def.Links = slices.Delete(def.Links, i, i+1)
 	target, err := b.peer(a, l.TargetTable, l.TargetSchema+"."+l.TargetName)
 	if err != nil {

@@ -195,7 +195,7 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 		{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", s.tabs, reasons.ObjectAlreadyExists, map[string]string{"objectType": "COLUMN", "objectName": "public.items.name"}},
 		{"ALTER TABLE items ADD COLUMN _note Nullable(STRING)", s.tabs, reasons.InvalidValue, nil},
 		{"ALTER TABLE items ADD COLUMN Note Nullable(STRING)", s.tabs, reasons.InvalidValue, nil},
-		{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL now() SET NULL", s.tabs, reasons.Unimplemented, nil},
+		{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL (now()) SET NULL", s.tabs, reasons.Unimplemented, nil},
 		{"ALTER TABLE items ADD COLUMN note INT64 DEFAULT 'x'", s.tabs, reasons.TypeMismatch, nil},
 		{"ALTER TABLE items ADD COLUMN note INT64 DEFAULT qty", s.tabs, reasons.InvalidRequest, nil},
 		{"START JOB ALTER TABLE items ADD COLUMN note Nullable(INT64)", s.tabs, reasons.InvalidRequest, nil},

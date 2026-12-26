@@ -86,7 +86,7 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE STREAM s (region INT64, LINK _event_id (region) TO regions)", invalidValue},
 				{"CREATE QUEUE q (region INT64, LINK _r (region) TO regions)", invalidValue},
 				{"CREATE QUEUE q (at TIMESTAMP, TTL (at))", invalidRequest},
-				{"CREATE STREAM s (at TIMESTAMP TTL at + INTERVAL '1 day' SET NULL)", invalidRequest},
+				{"CREATE STREAM s (at TIMESTAMP TTL (at + INTERVAL '1 day') SET NULL)", invalidRequest},
 				{"CREATE QUEUE q (ws Nullable(tk_string)) TENANT KEY (ws)", invalidRequest},
 				{"CREATE STREAM s (ws STRING) TENANT KEY (ws)", invalidRequest},
 				{"CREATE QUEUE q (ws tk_string DEFAULT 'a') TENANT KEY (ws)", invalidRequest},

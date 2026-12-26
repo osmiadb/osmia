@@ -163,39 +163,93 @@ func bindOnDeleteExpr(b ddlBinder, t *catalog.Table, tableFull string, what dber
 	return err
 }
 
-type deleteHookSlotKind uint8
+type deleteHookKept interface {
+	keptText
+	slot(h catalog.OnDeleteEmit, events *catalog.EventSchema, full string) (deleteHookSlot, error)
+}
 
-const (
-	slotValue deleteHookSlotKind = iota
-	slotOrderingKey
-	slotHeaders
-	slotWhere
-)
+type deleteHookSlot interface {
+	deleteHookSlot()
+	what(hookWhat dberr.Msg) dberr.Msg
+	compile(cb stmtBinder, expr syntax.Expr, sc *scope) (*Expr, error)
+}
 
-func visitDeleteHookExprs(hookIdx int, h *catalog.OnDeleteEmit, fn func(slot deleteHookSlotKind, valIdx int, k keptText, expr catalog.Expression, set func(catalog.Expression)) error) error {
+type deleteHookValueSlot struct{ col catalog.Column }
+type deleteHookOrderingKeySlot struct{}
+type deleteHookHeadersSlot struct{}
+type deleteHookWhereSlot struct{}
+
+func (deleteHookValueSlot) deleteHookSlot()       {}
+func (deleteHookOrderingKeySlot) deleteHookSlot() {}
+func (deleteHookHeadersSlot) deleteHookSlot()     {}
+func (deleteHookWhereSlot) deleteHookSlot()       {}
+
+func (deleteHookValueSlot) what(hookWhat dberr.Msg) dberr.Msg { return hookWhat }
+func (s deleteHookValueSlot) compile(cb stmtBinder, expr syntax.Expr, sc *scope) (*Expr, error) {
+	return exprBinder(cb).assigned(expr, s.col, sc)
+}
+
+func (deleteHookOrderingKeySlot) what(hookWhat dberr.Msg) dberr.Msg {
+	return dberr.Sprintf("ORDERING KEY of %s", hookWhat)
+}
+func (deleteHookOrderingKeySlot) compile(cb stmtBinder, expr syntax.Expr, sc *scope) (*Expr, error) {
+	return eventBinder(cb).emitPart(expr, sc, types.Of(types.String))
+}
+
+func (deleteHookHeadersSlot) what(hookWhat dberr.Msg) dberr.Msg {
+	return dberr.Sprintf("HEADERS of %s", hookWhat)
+}
+func (deleteHookHeadersSlot) compile(cb stmtBinder, expr syntax.Expr, sc *scope) (*Expr, error) {
+	return eventBinder(cb).emitPart(expr, sc, headersType())
+}
+
+func (deleteHookWhereSlot) what(hookWhat dberr.Msg) dberr.Msg {
+	return dberr.Sprintf("WHERE of %s", hookWhat)
+}
+func (deleteHookWhereSlot) compile(cb stmtBinder, expr syntax.Expr, sc *scope) (*Expr, error) {
+	return exprBinder(cb).condition(expr, sc, "WHERE")
+}
+
+func (k keptDeleteHookValue) slot(h catalog.OnDeleteEmit, events *catalog.EventSchema, full string) (deleteHookSlot, error) {
+	colID := h.TargetColumnIDs[k.val]
+	pos, found := events.ColumnIndex(colID)
+	if !found || events.Columns[pos].Stage != catalog.StagePublic {
+		return nil, dberr.Internal(fmt.Errorf("target column %d of delete hook %q of table %s is missing or not public", colID, h.Name, full))
+	}
+	return deleteHookValueSlot{col: events.Columns[pos]}, nil
+}
+
+func (keptDeleteHookOrderingKey) slot(catalog.OnDeleteEmit, *catalog.EventSchema, string) (deleteHookSlot, error) {
+	return deleteHookOrderingKeySlot{}, nil
+}
+
+func (keptDeleteHookHeaders) slot(catalog.OnDeleteEmit, *catalog.EventSchema, string) (deleteHookSlot, error) {
+	return deleteHookHeadersSlot{}, nil
+}
+
+func (keptDeleteHookWhere) slot(catalog.OnDeleteEmit, *catalog.EventSchema, string) (deleteHookSlot, error) {
+	return deleteHookWhereSlot{}, nil
+}
+
+func visitDeleteHookExprs(hookIdx int, h *catalog.OnDeleteEmit, fn func(k deleteHookKept, expr catalog.Expression) error) error {
 	for vi, v := range h.Values {
-		if err := fn(slotValue, vi, keptDeleteHookValue{hook: hookIdx, val: vi}, v, func(next catalog.Expression) {
-			h.Values[vi] = next
-		}); err != nil {
+		if err := fn(keptDeleteHookValue{hook: hookIdx, val: vi}, v); err != nil {
 			return err
 		}
 	}
 	for _, item := range []struct {
-		slot  deleteHookSlotKind
-		kept  keptText
-		field *opt.Val[catalog.Expression]
+		kept  deleteHookKept
+		field opt.Val[catalog.Expression]
 	}{
-		{slotOrderingKey, keptDeleteHookOrderingKey{hook: hookIdx}, &h.OrderingKey},
-		{slotHeaders, keptDeleteHookHeaders{hook: hookIdx}, &h.Headers},
-		{slotWhere, keptDeleteHookWhere{hook: hookIdx}, &h.Where},
+		{keptDeleteHookOrderingKey{hook: hookIdx}, h.OrderingKey},
+		{keptDeleteHookHeaders{hook: hookIdx}, h.Headers},
+		{keptDeleteHookWhere{hook: hookIdx}, h.Where},
 	} {
 		x, ok := item.field.Get()
 		if !ok {
 			continue
 		}
-		if err := fn(item.slot, -1, item.kept, x, func(next catalog.Expression) {
-			*item.field = opt.Some(next)
-		}); err != nil {
+		if err := fn(item.kept, x); err != nil {
 			return err
 		}
 	}
@@ -207,37 +261,14 @@ func bindDeleteHookSlot(
 	t *catalog.Table,
 	tableFull string,
 	hookWhat dberr.Msg,
-	slot deleteHookSlotKind,
+	slot deleteHookSlot,
 	expr syntax.Expr,
-	targetCol catalog.Column,
 	refCols *[]catalog.ColumnID,
 	names func(*syntax.Ident, nameUse),
 ) error {
-	var what dberr.Msg
-	var compile func(cb stmtBinder, sc *scope) (*Expr, error)
-	switch slot {
-	case slotValue:
-		what = hookWhat
-		compile = func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return exprBinder(cb).assigned(expr, targetCol, sc)
-		}
-	case slotOrderingKey:
-		what = dberr.Sprintf("ORDERING KEY of %s", hookWhat)
-		compile = func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return eventBinder(cb).emitPart(expr, sc, types.Of(types.String))
-		}
-	case slotHeaders:
-		what = dberr.Sprintf("HEADERS of %s", hookWhat)
-		compile = func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return eventBinder(cb).emitPart(expr, sc, headersType())
-		}
-	case slotWhere:
-		what = dberr.Sprintf("WHERE of %s", hookWhat)
-		compile = func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return exprBinder(cb).condition(expr, sc, "WHERE")
-		}
-	}
-	return bindOnDeleteExpr(b, t, tableFull, what, refCols, names, compile)
+	return bindOnDeleteExpr(b, t, tableFull, slot.what(hookWhat), refCols, names, func(cb stmtBinder, sc *scope) (*Expr, error) {
+		return slot.compile(cb, expr, sc)
+	})
 }
 
 func bindKeptDeleteHook(
@@ -248,12 +279,8 @@ func bindKeptDeleteHook(
 	hookIdx int,
 	h catalog.OnDeleteEmit,
 	checkOmit bool,
-	targetName opt.Val[string],
 	onSlot func(k keptText, names []namedAt) error,
 ) error {
-	if len(h.TargetColumnIDs) != len(h.Values) {
-		return dberr.Internal(fmt.Errorf("delete hook %q of table %s has %d target columns and %d values", h.Name, full, len(h.TargetColumnIDs), len(h.Values)))
-	}
 	var kind catalog.ObjectKind
 	var id catalog.ObjectID
 	var events *catalog.EventSchema
@@ -268,31 +295,19 @@ func bindKeptDeleteHook(
 	what := dberr.Sprintf("the delete hook %s of the table %s", hookID, qualifiedIdent(full))
 	if checkOmit && len(h.TargetColumnIDs) == 0 {
 		if c, blocked := firstRequiredColumn(&events.ColumnSchema); blocked {
-			resolved, hasName := targetName.Get()
-			if !hasName && b.s.cfg.catalog.Scan != nil {
-				var err error
-				resolved, hasName, err = b.s.cfg.catalog.Scan.ObjectFullNameByID(kind, id)
-				if err != nil {
-					return err
-				}
+			resolved, err := resolveDeleteHookObjectName(b.s.cfg.catalog.Scan, kind, id)
+			if err != nil {
+				return err
 			}
-			if hasName {
-				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", dberr.IdentOf(c), objectKindWord(kind), qualifiedIdent(resolved)))
-			}
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the EMIT writes no column, and the column %s of the %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", dberr.IdentOf(c), objectKindWord(kind)))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", dberr.IdentOf(c), objectKindWord(kind), qualifiedIdent(resolved)))
 		}
 	}
 	var names []namedAt
 	record := func(n *syntax.Ident, use nameUse) { names = append(names, namedAt{n: n, use: use}) }
-	return visitDeleteHookExprs(hookIdx, &h, func(slot deleteHookSlotKind, valIdx int, k keptText, expr catalog.Expression, _ func(catalog.Expression)) error {
-		var targetCol catalog.Column
-		if slot == slotValue {
-			colID := h.TargetColumnIDs[valIdx]
-			pos, found := events.ColumnIndex(colID)
-			if !found || events.Columns[pos].Stage != catalog.StagePublic {
-				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("target column %d of %s is missing", colID, what))
-			}
-			targetCol = events.Columns[pos]
+	return visitDeleteHookExprs(hookIdx, &h, func(k deleteHookKept, expr catalog.Expression) error {
+		slot, err := k.slot(h, events, full)
+		if err != nil {
+			return err
 		}
 		e, err := parseKept(tableDef{t}, expr.SQL)
 		if err != nil {
@@ -303,7 +318,7 @@ func bindKeptDeleteHook(
 		if onSlot != nil {
 			namesCB = record
 		}
-		if err := bindDeleteHookSlot(ddlBinder(b), t, full, what, slot, e, targetCol, nil, namesCB); err != nil {
+		if err := bindDeleteHookSlot(ddlBinder(b), t, full, what, slot, e, nil, namesCB); err != nil {
 			return err
 		}
 		if onSlot != nil {
@@ -335,7 +350,7 @@ func bindOnDeleteEmitExprs(b ddlBinder, t *catalog.Table, tableFull string, st S
 		values = make([]catalog.Expression, len(targets))
 		for i, pos := range targets {
 			col := tRow.cols[pos]
-			if err = bindDeleteHookSlot(b, t, tableFull, what, slotValue, hd.Values[i].Expr, col, &refCols, nil); err != nil {
+			if err = bindDeleteHookSlot(b, t, tableFull, what, deleteHookValueSlot{col: col}, hd.Values[i].Expr, &refCols, nil); err != nil {
 				return nil, nil, ord, hdr, where, nil, err
 			}
 			targetColIDs[i] = col.ID
@@ -343,19 +358,19 @@ func bindOnDeleteEmitExprs(b ddlBinder, t *catalog.Table, tableFull string, st S
 		}
 	}
 	if v, ok := hd.OrderingKey.Get(); ok {
-		if err = bindDeleteHookSlot(b, t, tableFull, what, slotOrderingKey, v.Expr, catalog.Column{}, &refCols, nil); err != nil {
+		if err = bindDeleteHookSlot(b, t, tableFull, what, deleteHookOrderingKeySlot{}, v.Expr, &refCols, nil); err != nil {
 			return nil, nil, ord, hdr, where, nil, err
 		}
 		ord = opt.Some(catalog.Expression{SQL: v.Text})
 	}
 	if v, ok := hd.Headers.Get(); ok {
-		if err = bindDeleteHookSlot(b, t, tableFull, what, slotHeaders, v.Expr, catalog.Column{}, &refCols, nil); err != nil {
+		if err = bindDeleteHookSlot(b, t, tableFull, what, deleteHookHeadersSlot{}, v.Expr, &refCols, nil); err != nil {
 			return nil, nil, ord, hdr, where, nil, err
 		}
 		hdr = opt.Some(catalog.Expression{SQL: v.Text})
 	}
 	if v, ok := hd.Where.Get(); ok {
-		if err = bindDeleteHookSlot(b, t, tableFull, what, slotWhere, v.Expr, catalog.Column{}, &refCols, nil); err != nil {
+		if err = bindDeleteHookSlot(b, t, tableFull, what, deleteHookWhereSlot{}, v.Expr, &refCols, nil); err != nil {
 			return nil, nil, ord, hdr, where, nil, err
 		}
 		where = opt.Some(catalog.Expression{SQL: v.Text})

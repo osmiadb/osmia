@@ -204,6 +204,15 @@ func (e *extraBytesTxn) CatalogBytes() (int64, error) {
 	return n + e.extra, err
 }
 
+type failScanTxn struct {
+	*memTxn
+	err error
+}
+
+func (f *failScanTxn) Scan(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
+	return f.err
+}
+
 func TestPutEventHookTargetLimits(t *testing.T) {
 	tx := newMemTxn()
 	nsA := catalog.ObjectID(30)
@@ -261,5 +270,13 @@ func TestPutEventHookTargetLimits(t *testing.T) {
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.SizeLimitExceeded || !strings.Contains(err.Error(), "a.ev") {
 		t.Fatalf("definition limit err = %v, want SIZE_LIMIT_EXCEEDED naming a.ev", err)
+	}
+
+	// A scan failure while resolving the target name must be returned directly
+	// instead of being masked as SIZE_LIMIT_EXCEEDED.
+	scanErr := errors.New("scan failed")
+	err = putEventHookTarget(&failScanTxn{memTxn: tx, err: scanErr}, tooBig)
+	if !errors.Is(err, scanErr) {
+		t.Fatalf("resolveName scan err = %v, want %v", err, scanErr)
 	}
 }

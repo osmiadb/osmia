@@ -710,19 +710,23 @@ func TestOnDeleteTargetAlterChecksAndNoPanic(t *testing.T) {
 	}
 
 	// F4: If a pre-existing omitted-column hook targets a stream with a required column,
-	// altering the source table returns DEPENDENTS_EXIST instead of panicking (both with and without Scan).
+	// altering the source table returns DEPENDENTS_EXIST naming the target when Scan is
+	// present, and INTERNAL (without panicking) when Scan is nil.
 	ogID := c.names[catalog.PublicID]["og"].ID
 	ogBroken := c.objs[ogID].(*catalog.Stream).Clone()
 	ogBroken.Schema.Columns[1].Generated = nil
 	c.objs[ogID] = ogBroken
 	_, err = c.bindOnDelete(t, "ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)", c, Request{})
 	wantBindErr(t, "F4 with scan", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+	if !strings.Contains(err.Error(), "public.og") {
+		t.Errorf("F4 with scan: error %q does not contain public.og", err.Error())
+	}
 	p, perr := syntax.Parse("ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)")
 	if perr != nil {
 		t.Fatal(perr)
 	}
 	_, err = bindWithOnDelete(p, Catalog{Uses: c, Reads: c, Snapshot: c, Scan: nil}, Request{})
-	wantBindErr(t, "F4 without scan", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+	wantBindErr(t, "F4 without scan", err, reasons.Internal, "", "")
 
 	// F11 (internal_masked_as_dependents): INTERNAL from a corrupt hook expression must not be rewritten to DEPENDENTS_EXIST.
 	corruptSrc := src.Clone()
@@ -732,6 +736,16 @@ func TestOnDeleteTargetAlterChecksAndNoPanic(t *testing.T) {
 	wantBindErr(t, "INTERNAL unmasked on source alter", err, reasons.Internal, "", "")
 	_, err = c.bindOnDelete(t, "ALTER STREAM g ALTER COLUMN id SET DATA TYPE INT64", c, Request{})
 	wantBindErr(t, "INTERNAL unmasked on target alter", err, reasons.Internal, "", "")
+
+	// A hook whose target column ID is missing from the target is a catalog defect
+	// and must report INTERNAL instead of DEPENDENTS_EXIST or INVALID_REQUEST.
+	corruptColSrc := src.Clone()
+	corruptColSrc.OnDeleteEmits[0].TargetColumnIDs[0] = 77
+	c.objs[src.ID] = corruptColSrc
+	_, err = c.bindOnDelete(t, "ALTER TABLE src RENAME COLUMN a TO b", c, Request{})
+	wantBindErr(t, "corrupt target col on RENAME COLUMN", err, reasons.Internal, "", "")
+	_, err = c.bindOnDelete(t, "ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)", c, Request{})
+	wantBindErr(t, "corrupt target col on SET DATA TYPE", err, reasons.Internal, "", "")
 }
 
 func TestOnDeleteDropColumnScansAllIncomingHooks(t *testing.T) {

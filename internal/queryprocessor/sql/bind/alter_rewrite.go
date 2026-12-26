@@ -244,7 +244,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 			}
 		}
 		for hi, h := range t.OnDeleteEmits {
-			if err := bindKeptDeleteHook(alterBinder(cb), b.s.cfg.catalog.Uses, t, full, hi, h, false, opt.None[string](), f); err != nil {
+			if err := bindKeptDeleteHook(alterBinder(cb), b.s.cfg.catalog.Uses, t, full, hi, h, false, f); err != nil {
 				return err
 			}
 		}

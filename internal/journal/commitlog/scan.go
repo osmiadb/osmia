@@ -123,12 +123,7 @@ func ScanDirReadOnly(ctx context.Context, fsys vfs.FS, dir string, fn func([]Fra
 	if len(seqs) == 0 {
 		return nil, nil
 	}
-	rs := &recoveryState{
-		fsys:        fsys,
-		dir:         dir,
-		shardsByNum: make(map[logstate.ShardNum]*logstate.ShardRecord),
-		shardsByID:  make(map[ids.ShardID]*logstate.ShardRecord),
-	}
+	rs := newRecoveryState(fsys, dir)
 	var maxShardNum logstate.ShardNum
 	expectedSeq := seqs[0]
 	for i, seq := range seqs {

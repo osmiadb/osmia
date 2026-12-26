@@ -12,16 +12,23 @@
 // {shard_num, shard_id, committed_lsn, checkpointed_lsn} as of segment creation,
 // so idle shards whose entries lived only in deleted segments still recover
 // exact committed, checkpointed, and next = committed + 1 LSNs, and detect
-// AppliedLSN() < checkpointed as journal.ErrDataCorrupted.
+// AppliedLSN() < checkpointed as journal.ErrDataCorrupted. Because a segment
+// is unlinked only after every shard with entries in it has checkpointed past
+// them, recovery validates headers with their raw checkpointed_lsn values and
+// then raises each shard's checkpointed LSN to at least the committed_lsn in
+// the oldest surviving segment header (0 for shards only named in later
+// headers).
 //
-// An old segment is unlinked (with a directory fsync per unlink) only after
-// every shard with entries in that segment has advanced Checkpointed to at
-// least its highest LSN in that segment, and—when RetainUntilShipped is true
-// or a shard has an active clone floor—after MarkShipped passes that LSN and
-// the segment holds no LSN at or after the clone floor. Any disk write or
-// fsync failure marks the CommitLog broken and returns journal.ErrWriteFailed
-// to all current and subsequent callers without advancing CommittedLSN for
-// unsynced entries.
+// Only Cut requests a segment rotation outside full segments and new shards;
+// Checkpointed, MarkShipped, and SetCloneFloor reclaim already-closed segments
+// without rotating. An old segment is unlinked (with a directory fsync per
+// unlink) only after every shard with entries in that segment has advanced
+// Checkpointed to at least its highest LSN in that segment, and—when
+// RetainUntilShipped is true or a shard has an active clone floor—after
+// MarkShipped passes that LSN and the segment holds no LSN at or after the
+// clone floor. Any disk write or fsync failure marks the CommitLog broken and
+// returns journal.ErrWriteFailed to all current and subsequent callers without
+// advancing CommittedLSN for unsynced entries.
 //
 // Open gives a CommittedLSN only for entries that it made durable, because the
 // process before it can stop between a write and its fsync, or stop after an
@@ -306,6 +313,13 @@ func (c *CommitLog) PendingBytes() int64 {
 // enabled, or 0 otherwise.
 func (c *CommitLog) UnshippedBytes() int64 {
 	return c.state.UnshippedBytes()
+}
+
+// Cut rotates the active segment when it holds at least one frame so every
+// entry committed before Cut sits in a sealed segment. It is a no-op when
+// the active segment holds no frames.
+func (c *CommitLog) Cut() error {
+	return c.cp.cut()
 }
 
 // MarkShipped advances shardID's shipped LSN monotonically to lsn and reclaims

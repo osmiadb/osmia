@@ -266,32 +266,6 @@ func TestTheCheckpointOfTheAmountHoldsNoApply(t *testing.T) {
 	})
 }
 
-// The background task does not run, as on a disk that is slower than the
-// writes. At four times the amount, the apply of the Global Shard makes the
-// checkpoint itself, so the CommitLog stays bounded.
-func TestTheApplyBoundsTheCommitLogWhenTheTaskDoesNotRun(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		entries, size := sizedEntries(t, 40)
-		s := openSlowCheckpointAt(t, 4*size)
-		defer pauseBackgroundTasks(s.n.o.Executor)()
-		limit := 4 * 4 * size
-		var most int64
-		for _, data := range entries[2:] {
-			if err := s.apply(t.Context(), data); err != nil {
-				t.Fatal(err)
-			}
-			synctest.Wait()
-			most = max(most, s.n.checkpointer.Pending())
-		}
-		if most >= limit || most <= limit/2 {
-			t.Errorf("the CommitLog held up to %d bytes that wait for a checkpoint, want under the limit of %d and over half of it", most, limit)
-		}
-		if err := s.n.Close(t.Context(), true); err != nil {
-			t.Fatalf("close the node: %v", err)
-		}
-	})
-}
-
 // An install of a snapshot and a Close start while a checkpoint waits for
 // its sync. Each waits for the checkpoint, so neither replaces nor closes
 // the State Machine under the flush: the install creates no file while the

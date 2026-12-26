@@ -61,20 +61,19 @@
 //
 // When pending CommitLog bytes reach Options.CheckpointAmount, or when
 // checkpointTime elapses on the clock of the node after the first
-// uncheckpointed entry, a background task checkpoints every shard whose
-// AppliedLSN() advanced past its saved LSN and reports each shard's
-// checkpointed LSN to its ShardLog so CommitLog reclaims old segments. A
-// checkpoint holds the lock of the apply of a shard only to read its
-// AppliedLSN() and freeze the memtable of its KV Store; the shard applies the
-// next entries while the flush syncs. The apply of a shard waits for a
-// checkpoint only when the pending bytes reach a multiple of
-// Options.CheckpointAmount, which bounds the CommitLog on a disk that is
-// slower than the writes. internal/node/internal/checkpointer owns the
-// triggers and serializes checkpoints with snapshot installs and Close.
+// uncheckpointed entry, a background stage cuts the CommitLog, waits for
+// shard apply up to the committed LSNs without holding the checkpoint turn,
+// flushes every shard whose AppliedLSN() advanced past its saved LSN, updates
+// saved under the shard apply lock, and notifies ShardLog.Checkpointed outside
+// the apply lock so CommitLog fsyncs and unlinks never block Apply. Direct
+// Checkpoint calls and the apply fallback run cut, flush, and notify without
+// waiting for apply. internal/node/internal/checkpointer owns the triggers,
+// stage, timer task, and turn serializing checkpoints with snapshot installs
+// and Close.
 //
 // # Background work
 //
-// The background work of the node runs as tasks of the executor of
+// The background work of the node runs as tasks and stages of the executor of
 // Options.Executor, owned by internal/node/internal/checkpointer,
 // internal/node/internal/colbuild, internal/node/internal/streamupkeep, and
 // internal/outbox.
@@ -354,6 +353,9 @@ type clusterLog interface {
 	// PendingBytes returns the bytes of the entries that wait for a
 	// checkpoint.
 	PendingBytes() int64
+	// Cut rotates the active segment when it holds entries so entries
+	// committed before Cut sit in sealed segments.
+	Cut() error
 	// ShardIDs returns the shard IDs registered in the log.
 	ShardIDs() []ids.ShardID
 	// ScanShardRange streams committed entries of shardID in (afterLSN, upToLSN]

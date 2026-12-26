@@ -3,11 +3,13 @@
 package commitlog
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -248,5 +250,86 @@ func TestOpenAndSeedSyncParentForNonCanonicalDirSpellings(t *testing.T) {
 				t.Fatalf("makeDir(%q) = %v, want nil without syncing itself", rootDir, err)
 			}
 		}
+	})
+}
+
+func TestSecondSegmentBetweenCutAndCheckpointedCrashRecovery(t *testing.T) {
+	t.Run("full_segment", func(t *testing.T) {
+		rec := vfs.NewRecording(vfs.NewMem())
+		c := mustOpen(t, rec, Options{SegmentSize: 1})
+		s0 := mustShard(t, c, "shard_0")
+		appendCommitted(t, s0, payload("s0", 1))
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
+		// Fill the post-cut segment and force a second new segment before Checkpointed.
+		appendCommitted(t, s0, payload("s0", 2))
+		appendCommitted(t, s0, payload("s0", 3))
+		wantPending := c.PendingBytes() - int64(len(sealOneEntryFrame(1, 1, payload("s0", 1))))
+		if err := s0.Checkpointed(1); err != nil {
+			t.Fatalf("Checkpointed(1): %v", err)
+		}
+		if got := c.PendingBytes(); got != wantPending {
+			t.Fatalf("PendingBytes before crash = %d, want %d", got, wantPending)
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatalf("Crash: %v", err)
+		}
+		_ = c.Close()
+
+		re := mustOpen(t, disk, Options{SegmentSize: 1})
+		defer mustClose(t, re)
+		if got := re.PendingBytes(); got != wantPending {
+			t.Fatalf("PendingBytes after crash = %d, want %d", got, wantPending)
+		}
+		rs0 := mustShard(t, re, "shard_0")
+		if got := rs0.CommittedLSN(); got != 3 {
+			t.Fatalf("s0 CommittedLSN after crash = %d, want 3", got)
+		}
+		if _, err := tryCollect(t, rs0, 0); !errors.Is(err, journal.ErrDataCorrupted) {
+			t.Fatalf("s0 Run from 0 (< checkpoint 1) = %v, want ErrDataCorrupted", err)
+		}
+		checkCollected(t, collect(t, rs0, 1), 1, payloads("s0", 2, 3))
+	})
+
+	t.Run("new_shard", func(t *testing.T) {
+		rec := vfs.NewRecording(vfs.NewMem())
+		c := mustOpen(t, rec, Options{SegmentSize: 1 << 20})
+		s0 := mustShard(t, c, "shard_0")
+		appendCommitted(t, s0, payload("s0", 1))
+		if err := c.Cut(); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
+		// Introduce a new shard after Cut so a second segment starts before Checkpointed.
+		s1 := mustShard(t, c, "shard_1")
+		appendCommitted(t, s1, payload("s1", 1))
+		wantPending := int64(len(sealOneEntryFrame(2, 1, payload("s1", 1))))
+		if err := s0.Checkpointed(1); err != nil {
+			t.Fatalf("Checkpointed(1): %v", err)
+		}
+		if got := c.PendingBytes(); got != wantPending {
+			t.Fatalf("PendingBytes before crash = %d, want %d", got, wantPending)
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatalf("Crash: %v", err)
+		}
+		_ = c.Close()
+
+		re := mustOpen(t, disk, Options{SegmentSize: 1 << 20})
+		defer mustClose(t, re)
+		if got := re.PendingBytes(); got != wantPending {
+			t.Fatalf("PendingBytes after crash = %d, want %d", got, wantPending)
+		}
+		rs0 := mustShard(t, re, "shard_0")
+		rs1 := mustShard(t, re, "shard_1")
+		if rs0.CommittedLSN() != 1 || rs1.CommittedLSN() != 1 {
+			t.Fatalf("CommittedLSN after crash = (s0:%d s1:%d), want (1 1)", rs0.CommittedLSN(), rs1.CommittedLSN())
+		}
+		if _, err := tryCollect(t, rs0, 0); !errors.Is(err, journal.ErrDataCorrupted) {
+			t.Fatalf("s0 Run from 0 (< checkpoint 1) = %v, want ErrDataCorrupted", err)
+		}
+		checkCollected(t, collect(t, rs1, 0), 0, payloads("s1", 1, 1))
 	})
 }

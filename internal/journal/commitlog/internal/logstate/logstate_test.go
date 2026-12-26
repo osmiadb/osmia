@@ -48,26 +48,39 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 		t.Fatalf("RecordCommitted: %v", err)
 	}
 
-	cpStep := s.AdvanceCheckpoint(sh, 1)
-	adv, ok := cpStep.(CheckpointAdvanced)
+	cutStep := s.RequestCut()
+	cpCut, ok := cutStep.(CutPending)
 	if !ok {
-		t.Fatalf("AdvanceCheckpoint = %T, want CheckpointAdvanced", cpStep)
+		t.Fatalf("RequestCut = %T, want CutPending", cutStep)
 	}
-	rot, ok := adv.Rotation.(PendingRotation)
-	if !ok {
-		t.Fatalf("Rotation = %T, want PendingRotation", adv.Rotation)
-	}
+	rot := cpCut.Rotation
 
 	errBoom := errors.New("boom")
 	s.Fail(errBoom)
 	if got := rot.Wait(); !errors.Is(got, errBoom) {
 		t.Fatalf("rot.Wait() = %v, want %v", got, errBoom)
 	}
+	if _, ok := s.RequestCut().(CutFailed); !ok {
+		t.Fatalf("RequestCut after Fail must return CutFailed")
+	}
 	if got := s.Enqueue(sh, nil, 1024); got != (EnqueueFailed{Err: errBoom}) {
 		t.Fatalf("Enqueue after Fail = %#v, want EnqueueFailed{Err: %v}", got, errBoom)
 	}
 	if _, ok := s.NextWrite(1024).(StopWrite); !ok {
 		t.Fatalf("NextWrite after Fail must return StopWrite")
+	}
+}
+
+func TestRequestCutNoopOnEmptyActiveAndClosed(t *testing.T) {
+	s, _ := newTestState(t)
+	if _, ok := s.RequestCut().(CutNoop); !ok {
+		t.Fatalf("RequestCut on empty active segment must return CutNoop")
+	}
+	if _, err := s.BeginClose(); err != nil {
+		t.Fatalf("BeginClose: %v", err)
+	}
+	if _, ok := s.RequestCut().(CutClosed); !ok {
+		t.Fatalf("RequestCut after BeginClose must return CutClosed")
 	}
 }
 

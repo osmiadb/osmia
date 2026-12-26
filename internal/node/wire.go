@@ -145,6 +145,12 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		Logger:        o.Logger,
 		StopOnFailure: n.stopOnFailure,
 	})
+	// Create every journalRun (with passed initialized from AppliedLSN) before
+	// columnar.Start and TriggerAfterReplay so checkpointer.WaitApplied never
+	// observes a nil run; start the stage goroutines after TriggerAfterReplay.
+	for _, sh := range n.shards {
+		sh.run = newJournalRun(n, sh)
+	}
 	// Register before any journal apply, replay, or Lead so every catalog
 	// version > 0 reaches the JWKS manager.
 	n.catObservers.Register(n.jwks)
@@ -228,6 +234,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			IsGlobal:     sh == n.global,
 			Machine:      sh.machine,
 			CommittedLSN: sh.log.CommittedLSN,
+			WaitApplied:  sh.run.waitPassed,
 			Checkpointed: sh.log.Checkpointed,
 			LockApply: func() checkpointer.ApplyGuard {
 				sh.applyMu.Lock()
@@ -371,6 +378,12 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			}
 			return n.cluster.PendingBytes()
 		},
+		Cut: func() error {
+			if n.cluster == nil {
+				return nil
+			}
+			return n.cluster.Cut()
+		},
 		SaveUptime: n.uptime.Save,
 		FlushRef:   n.ref.Flush,
 		WakeDisk:   n.diskMon.Wake,
@@ -468,8 +481,9 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	if needsStartupCP {
 		n.checkpointer.TriggerAfterReplay()
 	}
+	n.checkpointer.Start()
 	for _, sh := range n.shards {
-		sh.run = startJournalRun(n, sh)
+		sh.run.start(n.checkpointer)
 	}
 	return n, nil
 }

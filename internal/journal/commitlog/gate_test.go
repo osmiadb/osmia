@@ -106,10 +106,13 @@ func TestGateCountsMatchIndependentModel(t *testing.T) {
 		sA := mustShard(t, c1, "shard_a")
 		sB := mustShard(t, c1, "shard_b")
 
-		// Register both shards in the segment header and checkpoint the warmup
-		// entries so a1 and b1 land together in the same segment.
+		// Register both shards in the segment header, cut, and checkpoint the
+		// warmup entries so a1 and b1 land together in a fresh empty segment.
 		appendCommitted(t, sA, []byte("wa"))
 		appendCommitted(t, sB, []byte("wb"))
+		if err := c1.Cut(); err != nil {
+			t.Fatal(err)
+		}
 		if err := sA.Checkpointed(1); err != nil {
 			t.Fatal(err)
 		}
@@ -185,13 +188,19 @@ func TestGateCountsMatchIndependentModel(t *testing.T) {
 		}
 		checkGateWAL(t, "after clone floor and shipped LSN advance", g1, segSecond+segThird)
 
-		// Checkpoint sA#3 so segSecond also drops to 0 while segThird remains.
+		// Cut to seal segThird, then checkpoint sA#3 so segSecond drops to 0
+		// while segThird remains.
+		if err := c1.Cut(); err != nil {
+			t.Fatal(err)
+		}
 		if err := sA.Checkpointed(3); err != nil {
 			t.Fatal(err)
 		}
 		checkGateWAL(t, "after sA#3 checkpoint", g1, segThird)
 
-		// Reopen with unshipped segThird retained and check exact seed sum.
+		// Because segSecond is retained unshipped and Checkpointed did not
+		// write a new header, reopening sees sA.checkpointed=2 and seeds both
+		// segSecond and segThird until startup re-reports sA#3.
 		mustClose(t, c1)
 		g2 := gate.New(gate.Config{})
 		c2 := mustOpen(t, fsys, Options{
@@ -199,23 +208,49 @@ func TestGateCountsMatchIndependentModel(t *testing.T) {
 			SegmentSize:        160,
 			RetainUntilShipped: true,
 		})
-		checkGateWAL(t, "after reopen with segThird uncheckpointed", g2, segThird)
-
-		// Checkpoint remaining entry, reopen, and verify seed is 0.
+		checkGateWAL(t, "after reopen with segSecond and segThird unshipped", g2, segSecond+segThird)
 		sA2 := mustShard(t, c2, "shard_a")
-		if err := sA2.Checkpointed(4); err != nil {
+		if err := sA2.Checkpointed(3); err != nil {
 			t.Fatal(err)
 		}
-		checkGateWAL(t, "after checkpointing last entry", g2, 0)
-		mustClose(t, c2)
+		checkGateWAL(t, "after re-reporting sA#3 checkpoint", g2, segThird)
 
+		// Shipping shard_a#3 unlinks segSecond so segThird's header raises
+		// oldestCommitted to 3; reopen now seeds only segThird.
+		if err := c2.MarkShipped("shard_a", 3); err != nil {
+			t.Fatal(err)
+		}
+		mustClose(t, c2)
 		g3 := gate.New(gate.Config{})
-		_ = mustOpen(t, fsys, Options{
+		c3 := mustOpen(t, fsys, Options{
 			Gate:               g3,
 			SegmentSize:        160,
 			RetainUntilShipped: true,
 		})
-		checkGateWAL(t, "after reopen with all entries checkpointed", g3, 0)
+		checkGateWAL(t, "after reopen with unshipped segThird retained", g3, segThird)
+
+		// Checkpoint and ship remaining entry so only the empty active segment
+		// survives, then reopen and verify seed is 0.
+		sA3 := mustShard(t, c3, "shard_a")
+		if err := sA3.Checkpointed(4); err != nil {
+			t.Fatal(err)
+		}
+		checkGateWAL(t, "after checkpointing last entry", g3, 0)
+		if err := c3.MarkShipped("shard_a", 4); err != nil {
+			t.Fatal(err)
+		}
+		if segs := segments(t, fsys); len(segs) != 1 {
+			t.Fatalf("surviving segments after shipping last entry = %v, want 1 empty active segment", segs)
+		}
+		mustClose(t, c3)
+
+		g4 := gate.New(gate.Config{})
+		_ = mustOpen(t, fsys, Options{
+			Gate:               g4,
+			SegmentSize:        160,
+			RetainUntilShipped: true,
+		})
+		checkGateWAL(t, "after reopen with only empty active segment", g4, 0)
 	})
 
 	t.Run("checkpoint_all_in_active_segment_then_append_and_reopen", func(t *testing.T) {
@@ -235,20 +270,62 @@ func TestGateCountsMatchIndependentModel(t *testing.T) {
 		appendCommitted(t, sA, d1)
 		checkGateWAL(t, "before active-segment checkpoint", g1, entrySize(d1))
 
+		if err := c1.Cut(); err != nil {
+			t.Fatal(err)
+		}
 		if err := sA.Checkpointed(1); err != nil {
 			t.Fatal(err)
 		}
-		checkGateWAL(t, "after checkpointing all entries in active segment", g1, 0)
+		if segs := segments(t, fsys); len(segs) != 1 {
+			t.Fatalf("segments after cut+checkpoint = %v, want 1 empty active segment", segs)
+		}
+		checkGateWAL(t, "after checkpointing all entries in cut segment", g1, 0)
 
 		appendCommitted(t, sA, d2)
-		checkGateWAL(t, "after one more append following full active checkpoint", g1, entrySize(d2))
+		checkGateWAL(t, "after one more append following cut+checkpoint", g1, entrySize(d2))
 
 		mustClose(t, c1)
 		g2 := gate.New(gate.Config{})
 		_ = mustOpen(t, fsys, Options{Gate: g2, SegmentSize: 4096})
-		// Because d2 lives in a new rotated segment created by Checkpointed(1),
-		// reopen counts only d2.
+		// Because d2 lives in the new active segment created by Cut before
+		// Checkpointed(1), reopen counts only d2.
 		checkGateWAL(t, "after reopen with only d2 in uncheckpointed segment", g2, entrySize(d2))
+	})
+
+	t.Run("cut_checkpoint_empty_active_segment_reopen", func(t *testing.T) {
+		fsys := vfs.NewMem()
+		g1 := gate.New(gate.Config{})
+		c1, err := Open(fsys, dir, Options{
+			Gate:        g1,
+			SegmentSize: 4096,
+			Executor:    backgroundtest.New(t, clock.Real{}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sA := mustShard(t, c1, "shard_a")
+		d1 := bytes.Repeat([]byte("z"), 48)
+		appendCommitted(t, sA, d1)
+		checkGateWAL(t, "before cut", g1, entrySize(d1))
+		if err := c1.Cut(); err != nil {
+			t.Fatal(err)
+		}
+		checkGateWAL(t, "after cut before checkpoint", g1, entrySize(d1))
+		if err := sA.Checkpointed(1); err != nil {
+			t.Fatal(err)
+		}
+		if segs := segments(t, fsys); len(segs) != 1 {
+			t.Fatalf("segments after cut+checkpoint = %v, want 1 empty active segment", segs)
+		}
+		checkGateWAL(t, "after cut+checkpoint leaving empty active segment", g1, 0)
+		mustClose(t, c1)
+
+		g2 := gate.New(gate.Config{})
+		c2 := mustOpen(t, fsys, Options{Gate: g2, SegmentSize: 4096})
+		checkGateWAL(t, "after reopen with empty active segment", g2, 0)
+		if got := mustShard(t, c2, "shard_a").CommittedLSN(); got != 1 {
+			t.Fatalf("reopened CommittedLSN = %d, want 1", got)
+		}
 	})
 
 	t.Run("reopen_counts_all_entries_in_segments_from_oldest_uncheckpointed", func(t *testing.T) {

@@ -151,6 +151,16 @@ func (c *Cluster) OldestPinnedCloneSegmentAge() opt.Val[time.Duration] {
 	return opt.None[time.Duration]()
 }
 
+// Cut is a no-op on in-memory clusters after checking that the cluster is open.
+func (c *Cluster) Cut() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return journal.ErrClosed
+	}
+	return nil
+}
+
 // MarkShipped is a no-op on in-memory clusters after checking that id is
 // non-empty and the cluster is open.
 func (c *Cluster) MarkShipped(id ids.ShardID, _ logentry.LSN) error {

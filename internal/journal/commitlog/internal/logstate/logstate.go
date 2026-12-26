@@ -172,26 +172,40 @@ type segmentEntry struct {
 	pendingEntryBytes int64
 }
 
-// Rotation is the sealed outcome of AdvanceCheckpoint when no error occurred.
-type Rotation interface {
-	rotation()
-}
-
-// NoRotation indicates no segment rotation is needed.
-type NoRotation struct{}
-
-func (NoRotation) rotation() {}
-
 // PendingRotation indicates the writer has been asked to rotate to a new
-// segment so the advanced checkpoint floor is persisted in its header.
+// segment.
 type PendingRotation struct {
 	done <-chan error
 }
 
-func (PendingRotation) rotation() {}
-
 // Wait blocks until the requested rotation completes or fails.
 func (r PendingRotation) Wait() error { return <-r.done }
+
+// CutStep is the sealed result of RequestCut.
+type CutStep interface {
+	cutStep()
+}
+
+// CutClosed reports that the CommitLog is already closed.
+type CutClosed struct{}
+
+func (CutClosed) cutStep() {}
+
+// CutFailed reports that the CommitLog has already failed with Err.
+type CutFailed struct{ Err error }
+
+func (CutFailed) cutStep() {}
+
+// CutNoop reports that the active segment holds no frames, so no rotation is
+// needed.
+type CutNoop struct{}
+
+func (CutNoop) cutStep() {}
+
+// CutPending reports that a rotation was scheduled to seal the active segment.
+type CutPending struct{ Rotation PendingRotation }
+
+func (CutPending) cutStep() {}
 
 // CheckpointStep is the sealed result of AdvanceCheckpoint.
 type CheckpointStep interface {
@@ -219,10 +233,8 @@ type CheckpointNoop struct{}
 
 func (CheckpointNoop) checkpointStep() {}
 
-// CheckpointAdvanced reports that the shard's checkpoint floor advanced, with
-// Rotation describing whether to wait for segment rotation before reclaiming
-// older segments.
-type CheckpointAdvanced struct{ Rotation Rotation }
+// CheckpointAdvanced reports that the shard's checkpoint floor advanced.
+type CheckpointAdvanced struct{}
 
 func (CheckpointAdvanced) checkpointStep() {}
 
@@ -355,10 +367,9 @@ type State struct {
 	shardsByNum map[ShardNum]*Shard
 	handles     map[HandleID]func()
 
-	// persistedShards and persistedCheckpointed reflect the shard table
-	// written into the header of the newest segment.
-	persistedShards       map[ShardNum]bool
-	persistedCheckpointed map[ShardNum]logentry.LSN
+	// persistedShards reflects the shards present in the header of the newest
+	// segment.
+	persistedShards map[ShardNum]bool
 
 	segments            []segmentEntry
 	pending             []*Group
@@ -381,16 +392,15 @@ var closedChan = func() chan struct{} {
 // New constructs a State initialized from recovered metadata.
 func New(cfg Config) *State {
 	s := &State{
-		retainUntilShipped:    cfg.RetainUntilShipped,
-		nextSeq:               cfg.NextSeq,
-		nextShardNum:          cfg.NextShardNum,
-		shardsByID:            make(map[ids.ShardID]*Shard, len(cfg.Shards)),
-		shardsByNum:           make(map[ShardNum]*Shard, len(cfg.Shards)),
-		handles:               make(map[HandleID]func()),
-		persistedShards:       make(map[ShardNum]bool, len(cfg.Shards)),
-		persistedCheckpointed: make(map[ShardNum]logentry.LSN, len(cfg.Shards)),
-		segments:              make([]segmentEntry, len(cfg.Segments)),
-		wake:                  make(chan struct{}, 1),
+		retainUntilShipped: cfg.RetainUntilShipped,
+		nextSeq:            cfg.NextSeq,
+		nextShardNum:       cfg.NextShardNum,
+		shardsByID:         make(map[ids.ShardID]*Shard, len(cfg.Shards)),
+		shardsByNum:        make(map[ShardNum]*Shard, len(cfg.Shards)),
+		handles:            make(map[HandleID]func()),
+		persistedShards:    make(map[ShardNum]bool, len(cfg.Shards)),
+		segments:           make([]segmentEntry, len(cfg.Segments)),
+		wake:               make(chan struct{}, 1),
 	}
 	for _, r := range cfg.Shards {
 		sh := &Shard{
@@ -404,7 +414,6 @@ func New(cfg Config) *State {
 		s.shardsByID[r.ID] = sh
 		s.shardsByNum[r.Num] = sh
 		s.persistedShards[r.Num] = true
-		s.persistedCheckpointed[r.Num] = r.Checkpointed
 	}
 	for i, seg := range cfg.Segments {
 		var firstFrameAt opt.Val[time.Time]
@@ -894,84 +903,86 @@ func (s *State) ShardScanRangeTarget(id ids.ShardID, afterLSN, upToLSN logentry.
 	return sh, nil
 }
 
-// MarkShipped advances id's shipped watermark monotonically to lsn and
-// requests segment rotation when unblocking reclamation requires persisting an
-// updated checkpoint floor first.
-func (s *State) MarkShipped(id ids.ShardID, lsn logentry.LSN) (Rotation, error) {
+// MarkShipped advances id's shipped watermark monotonically to lsn.
+func (s *State) MarkShipped(id ids.ShardID, lsn logentry.LSN) error {
 	if id == "" {
-		return NoRotation{}, errors.New("mark shard shipped: shard ID must not be empty")
+		return errors.New("mark shard shipped: shard ID must not be empty")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.closed:
-		return NoRotation{}, journal.ErrClosed
+		return journal.ErrClosed
 	case s.failed != nil:
-		return NoRotation{}, s.failed
+		return s.failed
 	}
 	sh, ok := s.shardsByID[id]
 	if !ok {
 		if lsn == 0 {
-			return NoRotation{}, nil
+			return nil
 		}
-		return NoRotation{}, fmt.Errorf("mark shard %q shipped at LSN %d: the last committed LSN is 0", id, lsn)
+		return fmt.Errorf("mark shard %q shipped at LSN %d: the last committed LSN is 0", id, lsn)
 	}
 	if lsn > sh.committed {
-		return NoRotation{}, fmt.Errorf("mark shard %q shipped at LSN %d: the last committed LSN is %d", id, lsn, sh.committed)
+		return fmt.Errorf("mark shard %q shipped at LSN %d: the last committed LSN is %d", id, lsn, sh.committed)
 	}
-	if lsn <= sh.shipped {
-		return NoRotation{}, nil
+	if lsn > sh.shipped {
+		sh.shipped = lsn
 	}
-	sh.shipped = lsn
-	if s.needsReclaimRotationLocked() {
-		return s.requestRotationLocked(), nil
-	}
-	return NoRotation{}, nil
+	return nil
 }
 
 // SetCloneFloor pins or monotonically advances id's clone retention floor when
-// floor is Some, or releases it when floor is None. It requests segment
-// rotation when unblocking reclamation requires persisting an updated
-// checkpoint floor first.
-func (s *State) SetCloneFloor(id ids.ShardID, floor opt.Val[logentry.LSN]) (Rotation, error) {
+// floor is Some, or releases it when floor is None.
+func (s *State) SetCloneFloor(id ids.ShardID, floor opt.Val[logentry.LSN]) error {
 	if id == "" {
-		return NoRotation{}, errors.New("set shard clone floor: shard ID must not be empty")
+		return errors.New("set shard clone floor: shard ID must not be empty")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.closed:
-		return NoRotation{}, journal.ErrClosed
+		return journal.ErrClosed
 	case s.failed != nil:
-		return NoRotation{}, s.failed
+		return s.failed
 	}
 	if lsn, ok := floor.Get(); ok {
 		if lsn == 0 {
-			return NoRotation{}, fmt.Errorf("set clone floor for shard %q: LSN must be at least 1", id)
+			return fmt.Errorf("set clone floor for shard %q: LSN must be at least 1", id)
 		}
 		sh := s.ensureShardLocked(id)
-		if cur, has := sh.cloneFloor.Get(); has && lsn <= cur {
-			return NoRotation{}, nil
+		if cur, has := sh.cloneFloor.Get(); !has || lsn > cur {
+			sh.cloneFloor = opt.Some(lsn)
 		}
-		sh.cloneFloor = opt.Some(lsn)
-		if s.needsReclaimRotationLocked() {
-			return s.requestRotationLocked(), nil
-		}
-		return NoRotation{}, nil
+		return nil
 	}
 	sh, ok := s.shardsByID[id]
 	if !ok || !sh.cloneFloor.IsSome() {
-		return NoRotation{}, nil
+		return nil
 	}
 	sh.cloneFloor = opt.None[logentry.LSN]()
-	if s.needsReclaimRotationLocked() {
-		return s.requestRotationLocked(), nil
-	}
-	return NoRotation{}, nil
+	return nil
 }
 
-// AdvanceCheckpoint updates sh.checkpointed to lsn and schedules a segment
-// rotation when needed to persist the new floor before reclaiming segments.
+// RequestCut schedules a segment rotation when the active segment holds at
+// least one frame so entries committed before the call sit in sealed segments.
+func (s *State) RequestCut() CutStep {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closed:
+		return CutClosed{}
+	case s.failed != nil:
+		return CutFailed{Err: s.failed}
+	case len(s.segments) == 0 || !s.segments[len(s.segments)-1].meta.HasFrames():
+		return CutNoop{}
+	}
+	return CutPending{Rotation: s.requestRotationLocked()}
+}
+
+// AdvanceCheckpoint updates sh.checkpointed to lsn, frees newly covered
+// checkpointed-prefix entry bytes from Gate, and does not request a segment
+// rotation.
 func (s *State) AdvanceCheckpoint(sh *Shard, lsn logentry.LSN) CheckpointStep {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -987,41 +998,14 @@ func (s *State) AdvanceCheckpoint(sh *Shard, lsn logentry.LSN) CheckpointStep {
 	}
 	sh.checkpointed = lsn
 	s.freeCheckpointedPrefixLocked()
-	if !s.needsCheckpointRotationLocked(sh.num, lsn) {
-		return CheckpointAdvanced{Rotation: NoRotation{}}
-	}
-	return CheckpointAdvanced{Rotation: s.requestRotationLocked()}
+	return CheckpointAdvanced{}
 }
 
-func (s *State) requestRotationLocked() Rotation {
+func (s *State) requestRotationLocked() PendingRotation {
 	done := make(chan error, 1)
 	s.rotateReq = done
 	s.wakeLocked()
 	return PendingRotation{done: done}
-}
-
-func (s *State) needsCheckpointRotationLocked(shardNum ShardNum, lsn logentry.LSN) bool {
-	last := s.segments[len(s.segments)-1]
-	if span, ok := last.shards[shardNum]; ok && span.First <= lsn {
-		return true
-	}
-	return s.needsHeaderPersistRotationLocked(s.allCheckpointedLocked)
-}
-
-func (s *State) needsReclaimRotationLocked() bool {
-	return s.needsHeaderPersistRotationLocked(s.canReclaimLocked)
-}
-
-func (s *State) needsHeaderPersistRotationLocked(eligible func(segmentEntry) bool) bool {
-	if len(s.segments) < 2 || !eligible(s.segments[0]) {
-		return false
-	}
-	for num, sh := range s.shardsByNum {
-		if s.persistedCheckpointed[num] < sh.checkpointed {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *State) allCheckpointedLocked(seg segmentEntry) bool {
@@ -1114,10 +1098,8 @@ func (s *State) InstallSegment(meta SegmentMeta, records []ShardRecord) opt.Val[
 		shards: make(map[ShardNum]ShardSpan),
 	})
 	s.persistedShards = make(map[ShardNum]bool, len(records))
-	s.persistedCheckpointed = make(map[ShardNum]logentry.LSN, len(records))
 	for _, r := range records {
 		s.persistedShards[r.Num] = true
-		s.persistedCheckpointed[r.Num] = r.Checkpointed
 	}
 	if len(s.segments) >= 2 && !s.segments[0].meta.HasFrames() {
 		drop := s.segments[0].meta

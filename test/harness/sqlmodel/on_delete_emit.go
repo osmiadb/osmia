@@ -5,12 +5,24 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
+)
+
+const (
+	hookOrderingKeyMaxBytes = 255
+	hookEventMaxBytes       = 1 << 20
+	hookHeadersMax          = 64
+	hookHeaderNameMaxBytes  = 64
+	hookHeadersMaxBytes     = 16 << 10
+	hookRowDeleteWritesMax  = 64 << 20
 )
 
 func bindTableDeleteHooks(cat *Catalog, t *catalog.Table, mode deleteHookMode) (*Bound, []boundDeleteHook, error) {
@@ -82,6 +94,20 @@ func (tx *Tx) deleteWithHooks(qr *queryRun, s *syntax.Delete) (*Result, error) {
 		return nil, &FailError{Fails: fails, What: "the DELETE of the table " + w.name}
 	}
 	tx.fails |= fails
+	deleted := make([][]Value, len(rows))
+	changes := make([]rowChange, len(rows))
+	for k, r := range rows {
+		tx.put(rowRef{table: t.ID, key: r.Key}, write{def: t, row: r.Values, deleted: true})
+		deleted[k] = r.Values
+		changes[k] = rowChange{old: r.Values}
+	}
+	f, err := tx.applyRules(qr.b, w.rules, changes)
+	if err != nil {
+		return nil, err
+	}
+	if f != 0 {
+		return nil, &FailError{Fails: f | tx.fails, What: "the DELETE of the table " + w.name}
+	}
 	hb, hooks, err := bindTableDeleteHooks(qr.b.cat, t, deleteHookEmitPublic)
 	if err != nil {
 		return nil, err
@@ -103,20 +129,6 @@ func (tx *Tx) deleteWithHooks(qr *queryRun, s *syntax.Delete) (*Result, error) {
 			emits = append(emits, rowEmits...)
 		}
 	}
-	deleted := make([][]Value, len(rows))
-	changes := make([]rowChange, len(rows))
-	for k, r := range rows {
-		tx.put(rowRef{table: t.ID, key: r.Key}, write{def: t, row: r.Values, deleted: true})
-		deleted[k] = r.Values
-		changes[k] = rowChange{old: r.Values}
-	}
-	f, err := tx.applyRules(qr.b, w.rules, changes)
-	if err != nil {
-		return nil, err
-	}
-	if f != 0 {
-		return nil, &FailError{Fails: f | tx.fails, What: "the DELETE of the table " + w.name}
-	}
 	res, err := tx.returning(qr, deleted)
 	if err != nil {
 		return nil, err
@@ -130,6 +142,7 @@ func (tx *Tx) deleteWithHooks(qr *queryRun, s *syntax.Delete) (*Result, error) {
 func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook, ev evaluator, row []Value, rk string, mode deleteHookMode) ([]TTLEmittedEvent, Failures, *TTLSkip, error) {
 	var emits []TTLEmittedEvent
 	var mayFail Failures
+	var totalWriteBytes int64
 	for _, bh := range hooks {
 		if mode == deleteHookEmitPublic && bh.hook.Stage != catalog.StagePublic {
 			continue
@@ -155,12 +168,14 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 		for i := range dst {
 			dst[i] = history.NullValue()
 		}
+		var explicitTenant bool
+		var srcTenantPos, dstTenantPos catalog.ColPos
+		hasTenantPair := false
 		if bh.targetDef.HasTenant() && table.HasTenant() {
-			srcPos, ok := table.ColumnIndex(table.TenantColumn)
-			dstPos, dok := bh.targetDef.ColumnIndex(bh.targetDef.TenantColumn)
-			if ok && dok {
-				dst[dstPos] = row[srcPos]
-			}
+			var ok, dok bool
+			srcTenantPos, ok = table.ColumnIndex(table.TenantColumn)
+			dstTenantPos, dok = bh.targetDef.ColumnIndex(bh.targetDef.TenantColumn)
+			hasTenantPair = ok && dok
 		}
 		setCols := make(map[int]bool, len(bh.targetColPos))
 		for i, colPos := range bh.targetColPos {
@@ -184,6 +199,13 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 			}
 			dst[colPos] = v
 			setCols[colPos] = true
+		}
+		if hasTenantPair {
+			if setCols[int(dstTenantPos)] {
+				explicitTenant = true
+			} else {
+				dst[dstTenantPos] = row[srcTenantPos]
+			}
 		}
 
 		// Fill omitted target columns from DEFAULT expressions before generated
@@ -236,6 +258,16 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 				return nil, 0, &TTLSkip{RowKey: rk, Fails: mayFail | FailNotNull, Hook: opt.Some(bh.hook.Name)}, nil
 			}
 		}
+		if explicitTenant {
+			dstTn, dok := b.cat.Layout().TenantOf(bh.targetDef.TenantTypeID(), dst[dstTenantPos])
+			if !dok {
+				return nil, 0, &TTLSkip{RowKey: rk, Fails: mayFail | FailInvalid, Hook: opt.Some(bh.hook.Name)}, nil
+			}
+			srcTn, sok := b.cat.Layout().TenantOf(table.TenantTypeID(), row[srcTenantPos])
+			if sok && dstTn != srcTn {
+				return nil, 0, nil, NotRunForm("ON DELETE hook %q explicit target tenant mismatch is not modeled", bh.hook.Name)
+			}
+		}
 		checkFails, checkFailed, err := bh.targetRules.check(b, dst)
 		if err != nil {
 			return nil, 0, nil, err
@@ -269,10 +301,17 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 				if serr != nil {
 					return nil, 0, nil, fmt.Errorf("store ON DELETE hook %q ORDERING KEY: %w", bh.hook.Name, serr)
 				}
+				if v.String == nil {
+					return nil, 0, &TTLSkip{RowKey: rk, Fails: mayFail | FailInvalid, Hook: opt.Some(bh.hook.Name)}, nil
+				}
+				if f := checkModelOrderingKey(*v.String); f != 0 {
+					return nil, 0, &TTLSkip{RowKey: rk, Fails: mayFail | f, Hook: opt.Some(bh.hook.Name)}, nil
+				}
 				ordVal = opt.Some(v)
 			}
 		}
 		var hdrVal opt.Val[Value]
+		var headerBytes int
 		if bh.headers != nil {
 			hdrType, err := types.MapOf(types.Of(types.String), types.Of(types.String))
 			if err != nil {
@@ -299,7 +338,20 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 			if serr != nil {
 				return nil, 0, nil, fmt.Errorf("store ON DELETE hook %q HEADERS: %w", bh.hook.Name, serr)
 			}
+			hb, hf := checkModelHeaders(v)
+			if hf != 0 {
+				return nil, 0, &TTLSkip{RowKey: rk, Fails: mayFail | hf, Hook: opt.Some(bh.hook.Name)}, nil
+			}
+			headerBytes = hb
 			hdrVal = opt.Some(v)
+		}
+		evBytes := modelValuesBytes(dst) + int64(headerBytes)
+		if evBytes > hookEventMaxBytes {
+			return nil, 0, nil, NotRunForm("ON DELETE hook %q event size %d exceeds 1 MiB cap, which sqlmodel does not compute", bh.hook.Name, evBytes)
+		}
+		totalWriteBytes += evBytes
+		if totalWriteBytes > hookRowDeleteWritesMax {
+			return nil, 0, nil, NotRunForm("ON DELETE hook %q cumulative row delete writes %d exceed 64 MiB cap, which sqlmodel does not compute", bh.hook.Name, totalWriteBytes)
 		}
 		if mode == deleteHookEmitPublic {
 			emits = append(emits, TTLEmittedEvent{
@@ -313,4 +365,96 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 		}
 	}
 	return emits, mayFail, nil, nil
+}
+
+func checkModelOrderingKey(k string) Failures {
+	if k == "" || len(k) > hookOrderingKeyMaxBytes || !utf8.ValidString(k) || strings.IndexFunc(k, unicode.IsControl) >= 0 {
+		return FailInvalid
+	}
+	return 0
+}
+
+func checkModelHeaders(v Value) (int, Failures) {
+	if v.Map == nil {
+		return 0, FailInvalid
+	}
+	if len(*v.Map) > hookHeadersMax {
+		return 0, FailInvalid
+	}
+	entries := slices.Clone(*v.Map)
+	slices.SortFunc(entries, func(a, b history.MapEntry) int {
+		if a.Key.String == nil || b.Key.String == nil {
+			return 0
+		}
+		return strings.Compare(*a.Key.String, *b.Key.String)
+	})
+	total := 0
+	for i, e := range entries {
+		if e.Key.String == nil || e.Value.String == nil {
+			return 0, FailInvalid
+		}
+		name, val := *e.Key.String, *e.Value.String
+		switch {
+		case i > 0 && entries[i-1].Key.String != nil && name == *entries[i-1].Key.String:
+			return 0, FailRequest
+		case name == "" || len(name) > hookHeaderNameMaxBytes:
+			return 0, FailInvalid
+		case strings.IndexFunc(name, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '-' }) >= 0:
+			return 0, FailInvalid
+		case !utf8.ValidString(val):
+			return 0, FailInvalid
+		}
+		total += len(name) + len(val)
+	}
+	if total > hookHeadersMaxBytes {
+		return 0, FailInvalid
+	}
+	return total, 0
+}
+
+func modelValuesBytes(vals []Value) int64 {
+	var total int64
+	for _, v := range vals {
+		total += modelValueBytes(v)
+	}
+	return total
+}
+
+func modelValueBytes(v Value) int64 {
+	switch {
+	case v.Null || v.Omitted:
+		return 0
+	case v.Bool != nil:
+		return 1
+	case v.Int64 != nil, v.Uint64 != nil, v.Float64 != nil:
+		return 8
+	case v.Decimal != nil:
+		return int64(len(*v.Decimal))
+	case v.String != nil:
+		return int64(len(*v.String))
+	case v.Bytes != nil:
+		return int64(len(*v.Bytes) / 2)
+	case v.UUID != nil:
+		return 16
+	case v.Timestamp != nil:
+		return int64(len(*v.Timestamp))
+	case v.Date != nil:
+		return int64(len(*v.Date))
+	case v.Interval != nil:
+		return int64(len(*v.Interval))
+	case v.JSON != nil:
+		return int64(len(*v.JSON))
+	case v.Array != nil:
+		return modelValuesBytes(*v.Array)
+	case v.Struct != nil:
+		return modelValuesBytes(*v.Struct)
+	case v.Map != nil:
+		var total int64
+		for _, e := range *v.Map {
+			total += modelValueBytes(e.Key) + modelValueBytes(e.Value)
+		}
+		return total
+	default:
+		return 0
+	}
 }

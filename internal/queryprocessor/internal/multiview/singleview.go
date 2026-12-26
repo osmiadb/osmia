@@ -175,6 +175,11 @@ func (q *SingleView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error)
 	return q.get(key)
 }
 
+// LookupRange scans [lower, upper) over q's snapshot without recording reads.
+func (q *SingleView) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return q.SnapshotLookupRange(lower, upper, fn)
+}
+
 // AuthSnapshot returns the decoded auth catalog snapshot at q's snapshot.
 func (q *SingleView) AuthSnapshot() (catalog.AuthSnapshot, error) {
 	var out catalog.AuthSnapshot

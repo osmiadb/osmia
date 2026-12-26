@@ -1,6 +1,8 @@
 package rowwrite
 
 import (
+	"math"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -13,7 +15,8 @@ import (
 // row from t: the row key, every removed UNIQUE entry key, and (when t has row
 // IDs) the row ID map key, bitmap reverse keys, and forward bitmap chunk bytes
 // for each indexed value. When row carries RowID 0 on a table with row IDs,
-// ids.RowID(1) is used for fixed-width key sizing.
+// ids.RowID(math.MaxUint64) is used so variable-width varint row ID keys are
+// sized conservatively (matching lastBitmapChunk).
 func DeleteWriteSize(acct *account.Statement, t codec.Table, row codec.Row) (int64, error) {
 	total := int64(len(row.Key()))
 	sets, err := uniqueEntrySets(t.Def)
@@ -21,7 +24,12 @@ func DeleteWriteSize(acct *account.Statement, t codec.Table, row codec.Row) (int
 		return 0, err
 	}
 	if len(sets) > 0 {
-		ec, err := entryChanges(t, sets, Change{Old: &row}, acct, nil)
+		var held *account.Statement
+		if acct != nil {
+			held = acct.Scope()
+			defer held.Release()
+		}
+		ec, err := entryChanges(t, sets, Change{Old: &row}, acct, held)
 		if err != nil {
 			return 0, err
 		}
@@ -40,7 +48,7 @@ func DeleteWriteSize(acct *account.Statement, t codec.Table, row codec.Row) (int
 	}
 	rid := row.RowID()
 	if rid == 0 {
-		rid = ids.RowID(1)
+		rid = ids.RowID(math.MaxUint64)
 	}
 	mapKey, err := tablekey.RowIdMapKey(t.Def.ID, kt, rid)
 	if err != nil {

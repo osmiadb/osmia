@@ -11,6 +11,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
+// DeleteHookTenantFill maps the source table tenant column to the target
+// Stream or Queue tenant column when a hook omits the target tenant column.
+type DeleteHookTenantFill struct {
+	Src catalog.ColPos
+	Dst catalog.ColPos
+}
+
 // DeleteHook holds a compiled ON DELETE EMIT INTO hook ready for write-time
 // validation or foreground DELETE emission without exposing bound AST nodes.
 type DeleteHook struct {
@@ -21,11 +28,9 @@ type DeleteHook struct {
 	Target       catalog.StreamRef
 	TargetSchema string
 	TargetObject string
-	TargetPos    []int
+	TargetPos    []catalog.ColPos
 	Values       []EvalExpr
-	FillsTenant  bool
-	SrcTenantPos int
-	DstTenantPos int
+	TenantFill   opt.Val[DeleteHookTenantFill]
 	Defaults     []ColumnExpr
 	Generated    []ColumnExpr
 	Checks       []Check
@@ -99,15 +104,15 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	}
 	hookIdent := nameIdent("delete hook", h.Name)
 	what := dberr.Sprintf("the delete hook %s of the table %s", hookIdent, t.NameIdent)
-	targetPos := make([]int, len(h.TargetColumnIDs))
+	targetPos := make([]catalog.ColPos, len(h.TargetColumnIDs))
 	vals := make([]EvalExpr, len(h.Values))
 	for i, colID := range h.TargetColumnIDs {
 		pos, found := events.ColumnIndex(colID)
 		if !found || events.Columns[pos].Stage != catalog.StagePublic {
 			return DeleteHook{}, dberr.Internal(fmt.Errorf("target column %d of delete hook %q of table %s is missing or not public", colID, h.Name, t.Name))
 		}
-		targetPos[i] = int(pos)
-		x, err := b.compileDeleteHookSlot(t.Def, t.Name, what, deleteHookValueSlot{col: events.Columns[pos]}, h.Values[i].SQL)
+		targetPos[i] = pos
+		x, err := b.compileDeleteHookSlot(t, what, deleteHookValueSlot{col: events.Columns[pos]}, h.Values[i].SQL)
 		if err != nil {
 			return DeleteHook{}, err
 		}
@@ -118,7 +123,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 		if !ok {
 			return opt.None[EvalExpr](), nil
 		}
-		x, err := b.compileDeleteHookSlot(t.Def, t.Name, what, slot, expr.SQL)
+		x, err := b.compileDeleteHookSlot(t, what, slot, expr.SQL)
 		if err != nil {
 			return opt.None[EvalExpr](), err
 		}
@@ -136,8 +141,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	if err != nil {
 		return DeleteHook{}, err
 	}
-	fillsTenant := false
-	srcTenantPos, dstTenantPos := -1, -1
+	tenantFill := opt.None[DeleteHookTenantFill]()
 	if t.Def.HasTenant() && events.HasTenant() {
 		srcPos, found := t.Def.ColumnIndex(t.Def.TenantColumn)
 		if !found {
@@ -148,13 +152,15 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 			return DeleteHook{}, dberr.Internal(fmt.Errorf("target %s has missing tenant column %d", targetFull, events.TenantColumn))
 		}
 		if !slices.Contains(h.TargetColumnIDs, events.TenantColumn) {
-			fillsTenant = true
-			srcTenantPos, dstTenantPos = int(srcPos), int(dstPos)
+			tenantFill = opt.Some(DeleteHookTenantFill{Src: srcPos, Dst: dstPos})
 		}
 	}
-	defaultTargets := slices.Clone(targetPos)
-	if fillsTenant {
-		defaultTargets = append(defaultTargets, dstTenantPos)
+	defaultTargets := make([]int, len(targetPos), len(targetPos)+1)
+	for i, pos := range targetPos {
+		defaultTargets[i] = int(pos)
+	}
+	if tf, ok := tenantFill.Get(); ok {
+		defaultTargets = append(defaultTargets, int(tf.Dst))
 	}
 	cb := dmlBinder(newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0))
 	tRow := eventRow(targetStream)
@@ -170,6 +176,9 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	if err != nil {
 		return DeleteHook{}, err
 	}
+	for _, ut := range cb.s.out.usedTypes {
+		b.s.out.recordUsedType(ut.ID, ut.Schema, ut.Name)
+	}
 	return DeleteHook{
 		ID:           h.ID,
 		Name:         h.Name,
@@ -180,9 +189,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 		TargetObject: targetObject,
 		TargetPos:    targetPos,
 		Values:       vals,
-		FillsTenant:  fillsTenant,
-		SrcTenantPos: srcTenantPos,
-		DstTenantPos: dstTenantPos,
+		TenantFill:   tenantFill,
 		Defaults:     defaults,
 		Generated:    generated,
 		Checks:       checks,
@@ -192,17 +199,20 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	}, nil
 }
 
-func (b dmlBinder) compileDeleteHookSlot(t *catalog.Table, tableFull string, hookWhat dberr.Msg, slot deleteHookSlot, sql string) (EvalExpr, error) {
+func (b dmlBinder) compileDeleteHookSlot(t Table, hookWhat dberr.Msg, slot deleteHookSlot, sql string) (EvalExpr, error) {
 	e, perr := syntax.ParseExpression(sql)
 	if perr != nil {
-		return EvalExpr{}, dberr.Internal(fmt.Errorf("parse delete hook expression on table %s: %w", tableFull, perr))
+		return EvalExpr{}, dberr.Internal(fmt.Errorf("parse delete hook expression on table %s: %w", t.Name, perr))
 	}
 	cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
-	cb.s.ec.rule = onDeleteExprRule(t, slot.what(hookWhat), nil, nil)
-	sc := checkScope(tableDef{t}, tableFull, nil)
+	cb.s.ec.rule = onDeleteExprRule(t.Def, slot.what(hookWhat), nil, nil)
+	sc := checkScope(tableDef{t.Def}, t.Name, t.Reads)
 	x, err := slot.compile(cb, e, sc)
 	if err != nil {
-		return EvalExpr{}, dberr.Internal(fmt.Errorf("bind delete hook expression on table %s: %w", tableFull, err))
+		return EvalExpr{}, dberr.Internal(fmt.Errorf("bind delete hook expression on table %s: %w", t.Name, err))
+	}
+	for _, ut := range cb.s.out.usedTypes {
+		b.s.out.recordUsedType(ut.ID, ut.Schema, ut.Name)
 	}
 	return x.AsEval(), nil
 }

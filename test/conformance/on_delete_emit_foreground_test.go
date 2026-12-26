@@ -138,6 +138,30 @@ func TestOnDeleteEmitForegroundCreateAlterAndGates(t *testing.T) {
 		t.Errorf("DELETE with DELETE-only role emitted %d events to g_q, want 1", got)
 	}
 
+	// EXPLAIN DML on a hooked table succeeds via the Query RPC (uses unrecorded catalog scan).
+	for _, q := range []string{
+		"EXPLAIN INSERT INTO g_items (id, note, active) VALUES (9, 'n', TRUE)",
+		"EXPLAIN UPDATE g_items SET note = 'x' WHERE id = 9",
+		"EXPLAIN DELETE FROM g_items WHERE id = 9",
+	} {
+		queryOK(t, cl, q)
+	}
+
+	// SHARED and TENANT KEY tables actually emit on DELETE.
+	cl.batch(t, sqlStep("INSERT INTO s_items (id) VALUES (10)"), sqlStep("DELETE FROM s_items WHERE id = 10"))
+	gqRows := queryOK(t, cl, "SELECT id FROM unsettled_events(g_q) ORDER BY _seq").GetRows()
+	if len(gqRows) != 2 || gqRows[0].GetValues()[0].GetInt64Value() != 1 || gqRows[1].GetValues()[0].GetInt64Value() != 10 {
+		t.Errorf("g_q rows after g_items + s_items DELETE = %v, want [1, 10]", gqRows)
+	}
+	batchInTenant(t, cl, "ws_id/t1", sqlStep("INSERT INTO t_items (id) VALUES (20)"), sqlStep("DELETE FROM t_items WHERE id = 20"))
+	gotTQ, tqRes := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("ws_id/t1"), Sql: "SELECT ws, id FROM unsettled_events(t_q) ORDER BY _seq"})
+	if gotTQ.code != 0 {
+		t.Fatalf("Query unsettled_events(t_q) = %v, want OK", gotTQ)
+	}
+	if rows := tqRes.GetRows(); len(rows) != 1 || rows[0].GetValues()[0].GetStringValue() != "t1" || rows[0].GetValues()[1].GetInt64Value() != 20 {
+		t.Errorf("t_q rows after t_items DELETE = %v, want [(t1, 20)]", rows)
+	}
+
 	// Immediate DROP ON DELETE succeeds.
 	cl.execDDL(t, sqlStep("ALTER TABLE new_tbl DROP ON DELETE h_new"))
 }
@@ -270,6 +294,50 @@ func TestOnDeleteEmitForegroundWriteValidation(t *testing.T) {
 			if n := cl.countOf(t, "big_s"); n != 0 {
 				t.Errorf("big_s has %d events after write-time validations, want 0", n)
 			}
+
+			// UNIQUE constraint + ON DELETE hook must not crash on INSERT, UPDATE, upsert, or DELETE.
+			cl.execDDL(t, sqlStep(`CREATE TABLE uq_t (
+				id INT64,
+				k STRING,
+				req Nullable(STRING),
+				PRIMARY KEY (id),
+				UNIQUE (k),
+				ON DELETE h_uq EMIT INTO val_s (id, req, v) VALUES (id, req, 1)
+			)`))
+			cl.batch(t,
+				sqlStep("INSERT INTO uq_t (id, k, req) VALUES (1, 'k1', 'ok')"),
+				sqlStep("UPDATE uq_t SET k = 'k2' WHERE id = 1"),
+				sqlStep("INSERT INTO uq_t (id, k, req) VALUES (1, 'k3', 'ok') ON CONFLICT (id) DO UPDATE SET k = 'k3'"),
+				sqlStep("DELETE FROM uq_t WHERE id = 1"),
+			)
+			if n := cl.countOf(t, "val_s"); n != 1 {
+				t.Errorf("val_s has %d events after UNIQUE table DELETE, want 1", n)
+			}
+
+			// mixedUpsert: AUTO_INCREMENT omitted by INSERT and written by ON CONFLICT DO UPDATE validates hooks.
+			cl.execDDL(t, sqlStep(`CREATE TABLE mix_t (
+				id INT64,
+				n INT64 AUTO_INCREMENT,
+				req Nullable(STRING),
+				PRIMARY KEY (id),
+				ON DELETE h_mix EMIT INTO val_s (id, req, v) VALUES (id, req, 1)
+			)`))
+			cl.batch(t, sqlStep("INSERT INTO mix_t (id, req) VALUES (1, 'ok')"))
+			gotMixFail := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+				Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO mix_t (id, req) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET n = 7, req = 'fixed'")},
+			})
+			checkFailure(t, "mixedUpsert invalid INSERT candidate validates hook", gotMixFail, stepFailure(failure{
+				code:   connect.CodeFailedPrecondition,
+				reason: "NOT_NULL_VIOLATION",
+				metadata: map[string]string{
+					"objectType": "TABLE",
+					"objectName": "public.mix_t",
+					"column":     "req",
+					"onDelete":   "h_mix",
+					"target":     "public.val_s",
+				},
+			}, 1))
+			cl.batch(t, sqlStep("INSERT INTO mix_t (id, req) VALUES (1, 'ok') ON CONFLICT (id) DO UPDATE SET n = 7, req = 'fixed'"))
 		},
 	})
 }
@@ -286,7 +354,7 @@ func TestOnDeleteEmitForegroundAtomicEmissionAndNonEmittingOps(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA drop_ns"),
 				sqlStep("CREATE TENANT TYPE ws_id AS STRING"),
-				sqlStep("CREATE STREAM order_s (id INT64, tag STRING)"),
+				sqlStep("CREATE STREAM order_s (id INT64, tag STRING, def_col STRING DEFAULT 'dval', gen_col STRING AS (tag || '!') STORED)"),
 				sqlStep("CREATE QUEUE trigger_q (msg STRING)"),
 				sqlStep("CREATE QUEUE small_q (id INT64, pad STRING) WITH (max_size = '1 MiB')"),
 				sqlStep("CREATE QUEUE quota_q (ws ws_id, id INT64, pad STRING) TENANT KEY (ws) WITH (max_size_per_tenant = '1 MiB')"),
@@ -376,17 +444,40 @@ func TestOnDeleteEmitForegroundAtomicEmissionAndNonEmittingOps(t *testing.T) {
 			)
 			cs.close(t)
 
-			res := queryOK(t, cl, "SELECT id, tag, _ordering_key, _headers, _caused_by FROM order_s ORDER BY _seq")
+			res := queryOK(t, cl, "SELECT id, tag, def_col, gen_col, _ordering_key, _headers, _caused_by FROM order_s ORDER BY _seq")
 			if len(res.GetRows()) != 4 {
 				t.Fatalf("order_s has %d rows, want 4", len(res.GetRows()))
 			}
-			wantPairs := [][2]any{{int64(1), "first:a2"}, {int64(1), "second:a2"}, {int64(2), "first:b2"}, {int64(2), "second:b2"}}
-			for i, wp := range wantPairs {
+			wantEvents := []struct {
+				id  int64
+				tag string
+				ord string
+				seq string
+			}{
+				{1, "first:a2", "k1", "1"},
+				{1, "second:a2", "k2", "2"},
+				{2, "first:b2", "k1", "1"},
+				{2, "second:b2", "k2", "2"},
+			}
+			for i, we := range wantEvents {
 				row := res.GetRows()[i].GetValues()
-				if row[0].GetInt64Value() != wp[0].(int64) || row[1].GetStringValue() != wp[1].(string) {
-					t.Errorf("row %d = (%v, %v), want %v", i, row[0], row[1], wp)
+				if row[0].GetInt64Value() != we.id || row[1].GetStringValue() != we.tag {
+					t.Errorf("row %d = (%v, %v), want (%d, %q)", i, row[0], row[1], we.id, we.tag)
 				}
-				caused := row[4].GetArrayValue().GetValues()
+				if gotDef := row[2].GetStringValue(); gotDef != "dval" {
+					t.Errorf("row %d def_col = %q, want %q", i, gotDef, "dval")
+				}
+				if gotGen, wantGen := row[3].GetStringValue(), we.tag+"!"; gotGen != wantGen {
+					t.Errorf("row %d gen_col = %q, want %q", i, gotGen, wantGen)
+				}
+				if gotOrd := row[4].GetStringValue(); gotOrd != we.ord {
+					t.Errorf("row %d _ordering_key = %q, want %q", i, gotOrd, we.ord)
+				}
+				hdrs := row[5].GetMapValue().GetEntries()
+				if len(hdrs) != 1 || hdrs[0].GetKey().GetStringValue() != "seq" || hdrs[0].GetValue().GetStringValue() != we.seq {
+					t.Errorf("row %d _headers = %v, want [seq => %s]", i, hdrs, we.seq)
+				}
+				caused := row[6].GetArrayValue().GetValues()
 				if len(caused) != 1 || caused[0].GetUuidValue() != causeID {
 					t.Errorf("row %d _caused_by = %v, want [%s]", i, caused, causeID)
 				}
@@ -406,7 +497,7 @@ func TestOnDeleteEmitForegroundHookSetConflict(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			setup := func() {
 				cl.execDDL(t,
-					sqlStep("CREATE QUEUE cq (id INT64)"),
+					sqlStep("CREATE QUEUE cq (id INT64, tag Nullable(STRING))"),
 					sqlStep("CREATE TABLE hook_t (id INT64, note STRING, PRIMARY KEY (id), ON DELETE h EMIT INTO cq (id) VALUES (id))"),
 				)
 				cl.batch(t, sqlStep("INSERT INTO hook_t (id, note) VALUES (1, 'old')"))
@@ -428,6 +519,64 @@ func TestOnDeleteEmitForegroundHookSetConflict(t *testing.T) {
 			})
 			if n := countQueue(t, cl, "cq"); n != 0 {
 				t.Errorf("cq has %d events after TX_CONFLICT, want 0", n)
+			}
+			teardown()
+
+			// Interactive: DELETE across target SET DEFAULT on omitted nullable column => TX_CONFLICT (never commits NULL).
+			setup()
+			txDef := cl.begin(t, &osmiav1.BeginTx{})
+			txDef.run(t, sqlStep("DELETE FROM hook_t WHERE id = 1"))
+			cl.execDDL(t, sqlStep("ALTER QUEUE cq ALTER COLUMN tag SET DEFAULT 'v2'"))
+			checkFailure(t, "interactive DELETE across target SET DEFAULT", txDef.commit(t), failure{
+				code:     connect.CodeAborted,
+				reason:   "TX_CONFLICT",
+				metadata: map[string]string{"objectType": "QUEUE", "objectName": "public.cq"},
+			})
+			if n := countQueue(t, cl, "cq"); n != 0 {
+				t.Errorf("cq has %d events after SET DEFAULT TX_CONFLICT, want 0", n)
+			}
+			teardown()
+
+			// Interactive: DELETE of an existing row across DROP ON DELETE + DROP QUEUE => OBJECT_NOT_FOUND (WroteStream precondition).
+			setup()
+			txDelDrop := cl.begin(t, &osmiav1.BeginTx{})
+			txDelDrop.run(t, sqlStep("DELETE FROM hook_t WHERE id = 1"))
+			cl.execDDL(t, sqlStep("ALTER TABLE hook_t DROP ON DELETE h"), sqlStep("DROP QUEUE cq"))
+			checkFailure(t, "interactive DELETE across DROP ON DELETE + DROP QUEUE", txDelDrop.commit(t), failure{
+				code:     connect.CodeNotFound,
+				reason:   "OBJECT_NOT_FOUND",
+				metadata: map[string]string{"objectType": "QUEUE", "objectName": "public.cq"},
+			})
+			cl.execDDL(t, sqlStep("DROP TABLE hook_t"))
+
+			// Interactive: non-deleting INSERT, UPDATE, and 0-row DELETE succeed across DROP ON DELETE + DROP QUEUE.
+			for _, tc := range []struct {
+				name  string
+				steps []string
+			}{
+				{"INSERT", []string{"INSERT INTO hook_t (id, note) VALUES (2, 'add')"}},
+				{"UPDATE", []string{"UPDATE hook_t SET note = 'upd' WHERE id = 1"}},
+				{"0-row DELETE + INSERT", []string{"DELETE FROM hook_t WHERE id = 999", "INSERT INTO hook_t (id, note) VALUES (3, 'x')"}},
+			} {
+				setup()
+				txOK := cl.begin(t, &osmiav1.BeginTx{})
+				for _, s := range tc.steps {
+					txOK.run(t, sqlStep(s))
+				}
+				cl.execDDL(t, sqlStep("ALTER TABLE hook_t DROP ON DELETE h"), sqlStep("DROP QUEUE cq"))
+				if gotOK := txOK.commit(t); gotOK.code != 0 {
+					t.Errorf("interactive %s across DROP ON DELETE + DROP QUEUE = %v, want commit", tc.name, gotOK)
+				}
+				cl.execDDL(t, sqlStep("DROP TABLE hook_t"))
+			}
+
+			// Interactive: non-deleting INSERT succeeds across DROP ON DELETE + ALTER QUEUE SET DEFAULT.
+			setup()
+			txInsDef := cl.begin(t, &osmiav1.BeginTx{})
+			txInsDef.run(t, sqlStep("INSERT INTO hook_t (id, note) VALUES (2, 'add')"))
+			cl.execDDL(t, sqlStep("ALTER TABLE hook_t DROP ON DELETE h"), sqlStep("ALTER QUEUE cq ALTER COLUMN tag SET DEFAULT 'v2'"))
+			if gotOK := txInsDef.commit(t); gotOK.code != 0 {
+				t.Errorf("interactive INSERT across DROP ON DELETE + SET DEFAULT = %v, want commit", gotOK)
 			}
 			teardown()
 

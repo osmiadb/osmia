@@ -91,7 +91,6 @@ func newTableDML(tx Txn, r *run) *tableDML {
 func (d *tableDML) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Table.TableRef)
 	d.uses.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
-	recordDeleteHookUses(d.uses, p.Table.DeleteHooks)
 	fill, err := fillTenant(d.tenant, &p.Table.Def.ColumnSchema, p.Table.NameIdent, p.FillsTenant)
 	if err != nil {
 		return Result{}, err
@@ -470,7 +469,6 @@ func hasMissingWriteOnlyGen(def *catalog.Table, old codec.Row) bool {
 // as they are.
 func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
-	recordDeleteHookUses(d.uses, p.Scan.Table.DeleteHooks)
 	set := usedAssignments(p.Optional, env)
 	if len(set) == 0 {
 		return d.matched(p, env)
@@ -641,7 +639,6 @@ func assign(row, src []types.Value, targets []int, values []bind.EvalExpr, set [
 // removes until it writes them, and counts it in its working memory.
 func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
-	recordDeleteHookUses(d.uses, p.Scan.Table.DeleteHooks)
 	var removed []rowwrite.Change
 	err := d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
 		if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
@@ -653,21 +650,12 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
+		return Result{}, err
+	}
 	if len(p.Scan.Table.DeleteHooks) > 0 && len(removed) > 0 {
-		sp, err := d.tx.Savepoint()
-		if err != nil {
-			return Result{}, err
-		}
-		defer sp.Rollback()
-		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
-			return Result{}, err
-		}
+		recordDeleteHookUses(d.uses, p.Scan.Table.DeleteHooks)
 		if err := d.emitDeleteHooks(p.Scan.Table, t, removed, env); err != nil {
-			return Result{}, err
-		}
-		sp.Commit()
-	} else {
-		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
 			return Result{}, err
 		}
 	}

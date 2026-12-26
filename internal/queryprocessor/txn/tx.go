@@ -38,6 +38,13 @@
 // Request. Internal monotonic row IDs (TakeRowID) use Counter marks without
 // enqueueing SaveNumbers on interactive transactions.
 //
+// A transaction records in deletedTables the first statement step that deletes
+// a row of a table together with the table's snapshot delete hook set (hook
+// IDs and stages). Subsequent deletes and re-inserts of the same table keep
+// that first entry so commit checks detect hook-set changes from the earliest
+// delete step; rolling back a savepoint removes entries added within that
+// savepoint.
+//
 // A transaction keeps its operations on the Streams, such as the events of
 // EMIT, until its commit, and the request of the commit builds them with its
 // catalog: streams.go has the rules.

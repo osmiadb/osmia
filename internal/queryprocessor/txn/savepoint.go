@@ -57,18 +57,18 @@ type Savepoint struct {
 	hasShared        bool
 	preconditionsLen int
 
-	addedUsed        []catalog.ObjectID
-	definitionsLen   int
-	truncated        map[catalog.ObjectID]truncUndo
-	truncatedDefsLen int
-	wroteCatalog     bool
-	columnUsesLen    int
-	addedUsedParts   []usedPart
-	written          map[catalog.ObjectID]writtenUndo
-	linkUsesLen      int
-	addedUsedLinks   []usedLink
-	ddlChecksLen     int
-	deletedTables    map[catalog.ObjectID]deletedTableUndo
+	addedUsed          []catalog.ObjectID
+	definitionsLen     int
+	truncated          map[catalog.ObjectID]truncUndo
+	truncatedDefsLen   int
+	wroteCatalog       bool
+	columnUsesLen      int
+	addedUsedParts     []usedPart
+	written            map[catalog.ObjectID]writtenUndo
+	linkUsesLen        int
+	addedUsedLinks     []usedLink
+	ddlChecksLen       int
+	addedDeletedTables []catalog.ObjectID
 
 	eventsOpsLen   int
 	eventsEmits    int
@@ -122,11 +122,6 @@ type namedUndo struct {
 type counterFloorUndo struct {
 	floor uint64
 	limit uint64
-}
-
-type deletedTableUndo struct {
-	existed bool
-	val     deletedTable
 }
 
 // Savepoint begins an undo savepoint on t. It returns an error when another
@@ -374,15 +369,8 @@ func (s *Savepoint) rollbackSchema(t *Tx) {
 	}
 	clear(sc.ddlChecks[s.ddlChecksLen:])
 	sc.ddlChecks = sc.ddlChecks[:s.ddlChecksLen]
-	for id, u := range s.deletedTables {
-		if u.existed {
-			if sc.deletedTables == nil {
-				sc.deletedTables = map[catalog.ObjectID]deletedTable{}
-			}
-			sc.deletedTables[id] = u.val
-		} else {
-			delete(sc.deletedTables, id)
-		}
+	for _, id := range s.addedDeletedTables {
+		delete(sc.deletedTables, id)
 	}
 }
 
@@ -621,18 +609,11 @@ func (s *Savepoint) recordAddedUsedLink(k usedLink) {
 	s.addedUsedLinks = append(s.addedUsedLinks, k)
 }
 
-func (s *Savepoint) beforeDeletedTable(sc *schemaUseTracker, id catalog.ObjectID) {
+func (s *Savepoint) recordAddedDeletedTable(id catalog.ObjectID) {
 	if s == nil {
 		return
 	}
-	if _, ok := s.deletedTables[id]; ok {
-		return
-	}
-	if s.deletedTables == nil {
-		s.deletedTables = map[catalog.ObjectID]deletedTableUndo{}
-	}
-	val, existed := sc.deletedTables[id]
-	s.deletedTables[id] = deletedTableUndo{existed: existed, val: val}
+	s.addedDeletedTables = append(s.addedDeletedTables, id)
 }
 
 func (s *Savepoint) beforeOutbox(ev *eventTxBuffer, k string) {

@@ -1000,15 +1000,14 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 	if pre != nil {
 		cp, err = pre.cp, pre.err
 	} else {
-		var scan catalog.Scan
 		if !parsed.Statement.Kind().Class().Sends(statements.RpcExecuteTx) {
-			scan = func(lower, upper []byte, fn func(key, value []byte) error) error {
+			scan := func(lower, upper []byte, fn func(key, value []byte) error) error {
 				return tx.Scan(nil, lower, upper, fn)
 			}
+			cp, err = plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 		} else {
-			scan = tx.LookupRange
+			cp, err = plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 		}
-		cp, err = plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	}
 	if aerr := sa.authorize(cp.Bound); aerr != nil {
 		return exec.Result{}, nil, opt.None[StatementSample](), aerr

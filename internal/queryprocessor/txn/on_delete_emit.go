@@ -45,7 +45,7 @@ func recordDeletedTable(t *Tx, def *catalog.Table) {
 	if _, exists := t.schema.deletedTables[def.ID]; exists {
 		return
 	}
-	t.sp.beforeDeletedTable(&t.schema, def.ID)
+	t.sp.recordAddedDeletedTable(def.ID)
 	if t.schema.deletedTables == nil {
 		t.schema.deletedTables = map[catalog.ObjectID]deletedTable{}
 	}

@@ -3,6 +3,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -265,5 +266,188 @@ func TestOnDeleteRowDeleteWrites64MiBCap(t *testing.T) {
 	}
 	if got, _ := res.ChangedCount.Get(); got != 1 {
 		t.Fatalf("ChangedCount = %d, want 1 (row 2 written)", got)
+	}
+
+	// DELETE re-checks the 64 MiB row_delete_writes cap when the target grew after INSERT.
+	nearLimit := types.StringValue(strings.Repeat("w", (1<<20)-1500))
+	if _, err := runHookSQL(t, tx, "INSERT INTO big_t (id, pad) VALUES (3, $p1)", nearLimit); err != nil {
+		t.Fatalf("INSERT near 64 MiB: %v", err)
+	}
+	grown := st.Clone()
+	grown.Schema.Columns = append(grown.Schema.Columns, catalog.Column{
+		ID:      2,
+		Name:    "extra",
+		Type:    types.Of(types.String),
+		Default: &catalog.Expression{SQL: "'" + strings.Repeat("e", 1480) + "'"},
+		Stage:   catalog.StagePublic,
+	})
+	cat.objs[20] = grown
+	_, err = runHookSQL(t, tx, "DELETE FROM big_t WHERE id = 3")
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SizeLimitExceeded {
+		t.Fatalf("DELETE after target grew = %v, want SIZE_LIMIT_EXCEEDED", err)
+	}
+	md = metadataOf(t, de)
+	if md["limit"] != "row_delete_writes" || md["objectType"] != "TABLE" || md["objectName"] != "public.big_t" || md["target"] != "public.big_s" || md["onDelete"] == "" {
+		t.Fatalf("DELETE row_delete_writes metadata = %v", md)
+	}
+}
+
+type recordingHookTxn struct {
+	hookExecTxn
+	usedQueues []catalog.ObjectID
+	usedStream []catalog.ObjectID
+	usedTypes  []catalog.ObjectID
+	streamUses []txn.ColumnUse
+	tableUses  []txn.ColumnUse
+}
+
+func (r *recordingHookTxn) UseQueue(id catalog.ObjectID, _, _ string, _ dberr.Ident) {
+	r.usedQueues = append(r.usedQueues, id)
+}
+func (r *recordingHookTxn) UseStream(id catalog.ObjectID, _, _ string, _ dberr.Ident) {
+	r.usedStream = append(r.usedStream, id)
+}
+func (r *recordingHookTxn) UseType(id catalog.ObjectID, _, _ string, _ dberr.Ident) {
+	r.usedTypes = append(r.usedTypes, id)
+}
+func (r *recordingHookTxn) UseStreamColumns(_ catalog.StreamRef, _, _ string, _ dberr.Ident, use txn.ColumnUse) {
+	r.streamUses = append(r.streamUses, use)
+}
+func (r *recordingHookTxn) UseColumns(_ *catalog.Table, _, _ string, _ dberr.Ident, use txn.ColumnUse) {
+	r.tableUses = append(r.tableUses, use)
+}
+
+func (r *recordingHookTxn) resetUses() {
+	r.usedQueues = nil
+	r.usedStream = nil
+	r.usedTypes = nil
+	r.streamUses = nil
+	r.tableUses = nil
+}
+
+func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
+	cat := &hookExecCatalog{
+		objs:  map[catalog.ObjectID]catalog.Descriptor{},
+		names: map[catalog.ObjectID]string{},
+	}
+	nomDef := &catalog.NominalType{ID: 30, Base: types.Of(types.Int64)}
+	cat.objs[30] = nomDef
+	cat.names[30] = "public.my_num"
+	nomType := types.NominalOf(types.NominalTarget{ID: 30, Schema: "public", Name: "my_num"}, types.Of(types.Int64))
+	castDef := &catalog.NominalType{ID: 31, Base: types.Of(types.Int64)}
+	cat.objs[31] = castDef
+	cat.names[31] = "public.cast_num"
+	tgtDef := &catalog.NominalType{ID: 32, Base: types.Of(types.Int64)}
+	cat.objs[32] = tgtDef
+	cat.names[32] = "public.tgt_num"
+	tgtNullType, err := types.NullableOf(types.NominalOf(types.NominalTarget{ID: 32, Schema: "public", Name: "tgt_num"}, types.Of(types.Int64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullStr, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := &catalog.Queue{
+		ID: 20,
+		Schema: catalog.EventSchema{
+			ColumnSchema: catalog.ColumnSchema{
+				MaxColumnID: 5,
+				Columns: []catalog.Column{
+					{ID: 1, Name: "id", Type: nomType, Stage: catalog.StagePublic},
+					{ID: 2, Name: "tag", Type: nullStr, Stage: catalog.StagePublic},
+					{ID: 3, Name: "g", Type: types.Of(types.Int64), Generated: &catalog.Expression{SQL: "1"}, Stage: catalog.StagePublic},
+					{ID: 4, Name: "opt_t", Type: nullStr, Stage: catalog.StagePublic},
+					{ID: 5, Name: "t_only", Type: tgtNullType, Default: &catalog.Expression{SQL: "NULL"}, Stage: catalog.StagePublic},
+				},
+			},
+		},
+	}
+	cat.objs[20] = q
+	cat.names[20] = "public.audit_q"
+
+	tbl := catalog.NewTable(10)
+	_, _ = tbl.AddColumn("id", nomType)
+	_, _ = tbl.AddColumn("note", types.Of(types.String))
+	_, _ = tbl.AddColumn("extra", types.Of(types.String))
+	_ = tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	_, _ = catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
+		Name:                "h_pub",
+		Target:              catalog.QueueTarget{ID: 20},
+		TargetColumnIDs:     []catalog.ColumnID{1},
+		Values:              []catalog.Expression{{SQL: "id"}},
+		Where:               opt.Some(catalog.Expression{SQL: "note <> '' AND CAST(1 AS cast_num) = CAST(1 AS cast_num)"}),
+		ReferencedColumnIDs: []catalog.ColumnID{1, 2},
+		Stage:               catalog.StagePublic,
+	})
+	cat.objs[10] = tbl
+	cat.names[10] = "public.items"
+
+	tx := &recordingHookTxn{hookExecTxn: hookExecTxn{pageTestTxn: pageTestTxn{keys: map[string][]byte{}, cat: cat}, cat: cat}}
+	run := func(sql string) {
+		t.Helper()
+		tx.resetUses()
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		bc := bind.Catalog{Uses: cat, Reads: cat, Snapshot: cat, Scan: cat.scan}
+		bound, err := bind.Bind(parsed, bc, bind.Request{})
+		if err != nil {
+			t.Fatalf("bind %q: %v", sql, err)
+		}
+		if _, err := Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(), &pageTestLeader{}); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	// INSERT, UPDATE, and 0-row DELETE record no target queue/stream uses.
+	run("INSERT INTO items (id, note, extra) VALUES (1, 'hi', 'x')")
+	if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
+		t.Fatalf("INSERT recorded target uses: queues=%v streamUses=%+v", tx.usedQueues, tx.streamUses)
+	}
+	run("UPDATE items SET extra = 'y' WHERE id = 1")
+	if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
+		t.Fatalf("UPDATE recorded target uses: queues=%v streamUses=%+v", tx.usedQueues, tx.streamUses)
+	}
+	run("DELETE FROM items WHERE id = 999")
+	if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
+		t.Fatalf("0-row DELETE recorded target uses: queues=%v streamUses=%+v", tx.usedQueues, tx.streamUses)
+	}
+
+	// Non-empty DELETE records target queue, Written, Defaults (including nil-default omitted columns), Generated, nominal types, and source Reads (including hook-only column note).
+	run("DELETE FROM items WHERE id = 1")
+	if !slices.Equal(tx.usedQueues, []catalog.ObjectID{20}) {
+		t.Fatalf("DELETE usedQueues = %v, want [20]", tx.usedQueues)
+	}
+	if len(tx.streamUses) != 1 {
+		t.Fatalf("DELETE streamUses = %+v, want 1 entry", tx.streamUses)
+	}
+	su := tx.streamUses[0]
+	if !slices.Equal(su.Written, []catalog.ColumnID{1}) {
+		t.Errorf("DELETE target Written = %v, want [1]", su.Written)
+	}
+	if !slices.Equal(su.Defaults, []catalog.ColumnID{2, 4, 5}) {
+		t.Errorf("DELETE target Defaults = %v, want [2, 4, 5]", su.Defaults)
+	}
+	if !slices.Equal(su.Generated, []catalog.ColumnID{3}) {
+		t.Errorf("DELETE target Generated = %v, want [3]", su.Generated)
+	}
+	if !slices.Contains(tx.usedTypes, 30) {
+		t.Errorf("DELETE usedTypes = %v, want target nominal type 30", tx.usedTypes)
+	}
+	if !slices.Contains(tx.usedTypes, 31) {
+		t.Errorf("DELETE usedTypes = %v, want hook-expression nominal type 31", tx.usedTypes)
+	}
+	if !slices.Contains(tx.usedTypes, 32) {
+		t.Errorf("DELETE usedTypes = %v, want target default nominal type 32", tx.usedTypes)
+	}
+	var readCols []catalog.ColumnID
+	for _, tu := range tx.tableUses {
+		readCols = append(readCols, tu.Read...)
+	}
+	if !slices.Contains(readCols, 1) || !slices.Contains(readCols, 2) {
+		t.Errorf("DELETE source Reads = %v, want both 1 (id) and 2 (note referenced by hook)", readCols)
 	}
 }

@@ -62,32 +62,33 @@ var deleteHookMetaReasons = reasons.NewTable(reasons.Cases[bool]{
 	Internal:              false,
 })
 
-// recordDeleteHookUses records descriptor and column-part uses for every
-// target Stream or Queue referenced by hooks.
+// recordDeleteHookUses records descriptor, column-part, and nominal type uses
+// for every StagePublic target Stream or Queue referenced by hooks.
 func recordDeleteHookUses(uses SchemaUseRecorder, hooks []bind.DeleteHook) {
 	for _, h := range hooks {
+		if h.Stage != catalog.StagePublic {
+			continue
+		}
 		if h.Target.Kind == catalog.KindQueue {
 			uses.UseQueue(h.Target.ID, h.TargetSchema, h.TargetObject, h.Target.NameIdent)
 		} else {
 			uses.UseStream(h.Target.ID, h.TargetSchema, h.TargetObject, h.Target.NameIdent)
 		}
-		var defIDs, genIDs []catalog.ColumnID
-		if len(h.Defaults) > 0 {
-			defIDs = make([]catalog.ColumnID, len(h.Defaults))
-			for i, d := range h.Defaults {
-				defIDs[i] = h.Target.Events.Columns[d.Pos].ID
-			}
+		targetCols := make([]int, len(h.TargetPos), len(h.TargetPos)+1)
+		for i, p := range h.TargetPos {
+			targetCols[i] = int(p)
 		}
-		if len(h.Generated) > 0 {
-			genIDs = make([]catalog.ColumnID, len(h.Generated))
-			for i, g := range h.Generated {
-				genIDs[i] = h.Target.Events.Columns[g.Pos].ID
-			}
+		if tf, ok := h.TenantFill.Get(); ok {
+			targetCols = append(targetCols, int(tf.Dst))
 		}
-		uses.UseStreamColumns(h.Target, h.TargetSchema, h.TargetObject, h.Target.NameIdent, txn.ColumnUse{
-			Defaults:  defIDs,
-			Generated: genIDs,
-		})
+		events := &h.Target.Events.ColumnSchema
+		use := txn.ColumnUse{
+			Written:   columnIDs(events, targetCols),
+			Defaults:  leftOut(events, targetCols),
+			Generated: generatedIDs(events, h.Generated),
+		}
+		uses.UseStreamColumns(h.Target, h.TargetSchema, h.TargetObject, h.Target.NameIdent, use)
+		useColumnsUseNominalTypes(uses, events.Columns, use)
 	}
 }
 
@@ -120,9 +121,7 @@ func (d *tableDML) validateDeleteHooks(table bind.Table, ct codec.Table, row cod
 }
 
 // emitDeleteHooks evaluates and stages every matching StagePublic ON DELETE
-// EMIT INTO hook in declaration order per deleted row in removed. It must be
-// invoked inside a transaction savepoint when len(removed) > 0 so any failure
-// discards both row deletions and earlier staged hook events.
+// EMIT INTO hook in declaration order per deleted row in removed.
 func (d *tableDML) emitDeleteHooks(table bind.Table, ct codec.Table, removed []rowwrite.Change, env *bind.Env) error {
 	wroteTarget := map[catalog.ObjectID]bool{}
 	for _, ch := range removed {
@@ -173,8 +172,8 @@ func buildDeleteHookEvent(h bind.DeleteHook, tn tenant.Key, row []types.Value, e
 	for i := range values {
 		values[i] = types.Null()
 	}
-	if h.FillsTenant {
-		values[h.DstTenantPos] = row[h.SrcTenantPos]
+	if tf, ok := h.TenantFill.Get(); ok {
+		values[tf.Dst] = row[tf.Src]
 	}
 	for i, pos := range h.TargetPos {
 		v, err := h.Values[i].Eval(row, env)

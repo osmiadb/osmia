@@ -150,7 +150,8 @@ type Catalog struct {
 	// the transaction: the snapshot does not change.
 	Snapshot catalog.Reader
 	// Scan enumerates catalog names for privilege collection on DROP SCHEMA
-	// CASCADE. DROP SCHEMA CASCADE fails closed with INTERNAL when Scan is nil.
+	// CASCADE and for resolving delete hook target names. Either fails closed
+	// with INTERNAL when Scan is nil.
 	Scan catalog.Scan
 }
 

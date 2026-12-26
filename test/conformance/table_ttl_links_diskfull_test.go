@@ -305,3 +305,102 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 		t.Fatal("hold_live row 2 did not expire after disk space recovery")
 	}
 }
+
+func TestTableTTLDependentsExistAndEnforcedRowTTLRejected(t *testing.T) {
+	parallel(t)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s, p, control, cl := startTTLControlled(t, base)
+
+	cl.execDDL(t,
+		sqlStep(`CREATE TABLE par_col (id INT64, at TIMESTAMP, code Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), UNIQUE (code))`),
+		sqlStep(`CREATE TABLE chi_col (id INT64, code Nullable(STRING), PRIMARY KEY (id), INDEX (code), LINK p (code) TO par_col (code) ENFORCED)`),
+		sqlStep(`CREATE TABLE par_row (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))`),
+		sqlStep(`CREATE TABLE par_enf (id INT64, at TIMESTAMP, PRIMARY KEY (id))`),
+		sqlStep(`CREATE TABLE chi_enf (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par_enf ENFORCED)`),
+	)
+	cl.execDDLFails(t, invalidRequest, sqlStep(`CREATE TABLE chi_row (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par_row ENFORCED)`))
+	cl.execDDLFails(t, dependentsExist("LINK", "public.chi_enf.p"), sqlStep(`ALTER TABLE par_enf SET TTL (at)`))
+	past := base.Add(-time.Hour).Format(time.RFC3339)
+	cl.batch(t,
+		sqlStep(fmt.Sprintf(`INSERT INTO par_col (id, at, code) VALUES (1, TIMESTAMP '%s', 'a'), (2, TIMESTAMP '%s', 'b')`, past, past)),
+		sqlStep(`INSERT INTO chi_col (id, code) VALUES (1, 'a')`),
+	)
+	setTTLClock(control, base)
+	if !procrunner.Until(consumePatience, func() bool {
+		return ttlSkipMetric(t, s, "par_col", "dependents_exist") >= 1
+	}) {
+		t.Fatalf("dependents_exist metric: par_col=%v", ttlSkipMetric(t, s, "par_col", "dependents_exist"))
+	}
+	colRows := queryOK(t, cl, "SELECT id, code FROM par_col ORDER BY id").GetRows()
+	_, row2Null := colRows[1].GetValues()[1].GetKind().(*osmiav1.Value_Null)
+	if len(colRows) != 2 || colRows[0].GetValues()[1].GetStringValue() != "a" || !row2Null {
+		t.Fatalf("par_col rows = %v, want (1,'a') and (2,NULL)", colRows)
+	}
+	cl.batch(t, sqlStep("INSERT INTO chi_col (id, code) VALUES (2, 'a')"))
+	logs := awaitLogLines(t, p, 1, eventLine("table_ttl_row_skipped"))
+	if logs[0].fields["reason"] != "dependents_exist" || logs[0].fields["table_name"] != "par_col" {
+		t.Fatalf("expected dependents_exist warn log for par_col, got %+v", logs)
+	}
+}
+
+func TestTableTTLSameRowReplacedBase(t *testing.T) {
+	parallel(t)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	_, _, control, cl := startTTLControlled(t, base)
+	cl.execDDL(t, sqlStep("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET INTERVAL '1 minute', PRIMARY KEY (id), TTL (at + keep))"))
+	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO rb (id, at, trial_end, keep) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', NULL)", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
+	setTTLClock(control, base.Add(15*time.Second))
+	if !procrunner.Until(consumePatience, func() bool {
+		rows := queryOK(t, cl, "SELECT keep IS NULL FROM rb").GetRows()
+		return len(rows) == 1 && !rows[0].GetValues()[0].GetBoolValue()
+	}) {
+		t.Fatal("setup: keep was not replaced")
+	}
+	setTTLClock(control, base.Add(10*time.Minute))
+	if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM rb").GetRows()) == 0 }) {
+		t.Fatal("row did not expire at at+1m on the idle shard")
+	}
+}
+
+func TestTableTTLSharedTargetReplacedByColumnTTL(t *testing.T) {
+	parallel(t)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	_, _, control, cl := startTTLControlled(t, base)
+	cl.execDDL(t,
+		sqlStep("CREATE TENANT TYPE ws_id AS STRING"),
+		sqlStep("CREATE TABLE plans (plan_code STRING, promo_end TIMESTAMP, history_for Nullable(INTERVAL) TTL (promo_end) SET INTERVAL '1 day', PRIMARY KEY (plan_code)) SHARED"),
+		sqlStep("CREATE TABLE usage_d (ws ws_id, id INT64, plan_code STRING, at TIMESTAMP, PRIMARY KEY (id), LINK plan (plan_code) TO plans, TTL (at + plan.history_for)) TENANT KEY (ws)"),
+	)
+	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO plans (plan_code, promo_end, history_for) VALUES ('pro', TIMESTAMP '%s', INTERVAL '30 days')", base.Add(15*time.Second).Format(time.RFC3339))))
+	tn := ofType("ws_id", "a")
+	cl.batchIn(t, tn, sqlStep(fmt.Sprintf("INSERT INTO usage_d (ws, id, plan_code, at) VALUES ('a', 1, 'pro', TIMESTAMP '%s')", base.Add(-48*time.Hour).Format(time.RFC3339))))
+	setTTLClock(control, base.Add(15*time.Second))
+	if !procrunner.Until(consumePatience, func() bool {
+		rows := queryOK(t, cl, "SELECT history_for = INTERVAL '1 day' FROM plans").GetRows()
+		return len(rows) == 1 && rows[0].GetValues()[0].GetBoolValue()
+	}) {
+		t.Fatal("setup: plans.history_for was not replaced")
+	}
+	if !procrunner.Until(consumePatience, func() bool {
+		_, res := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(tn), Sql: "SELECT id FROM usage_d"})
+		return len(res.GetRows()) == 0
+	}) {
+		t.Fatal("usage_d row did not expire after column TTL shortened plan.history_for")
+	}
+}
+
+func TestTableTTLOverdueStartsWhilePaused(t *testing.T) {
+	parallel(t)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s, _, control, cl := startTTLControlled(t, base)
+	cl.execDDL(t, sqlStep("CREATE TABLE pz (id INT64, at TIMESTAMP, PRIMARY KEY (id), INDEX (at), TTL (at))"))
+	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO pz (id, at) VALUES (1, TIMESTAMP '%s')", base.Add(15*time.Second).Format(time.RFC3339))))
+	if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM pz").GetRows()) == 1 }) {
+		t.Fatal("row missing")
+	}
+	controlled(t, cl, "PAUSE BACKGROUND", true)
+	setTTLClock(control, base.Add(24*time.Hour))
+	if !procrunner.Until(consumePatience, func() bool { return ttlOldestOverdue(t, s, "pz") > 0 }) {
+		t.Fatal("oldest_overdue_seconds = 0 although row is 24h overdue while paused")
+	}
+}

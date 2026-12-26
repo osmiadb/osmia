@@ -130,14 +130,29 @@ func touchesTableTTLData(m logentry.Mutation) bool {
 	}
 }
 
+func touchesTableTTLUpdate(m logentry.Mutation) bool {
+	put, ok := m.(logentry.TablePut)
+	return ok && bytes.HasPrefix(put.Key, keys.TableRow.Tag())
+}
+
 func wakeTableTTLForApply(n *Node, sh *shardUnit, e logentry.Entry, catalogChanged bool) {
 	if sh.id == shardmap.MetaID {
 		if slices.ContainsFunc(e.Mutations, touchesControlState) {
-			n.tableTTL.WakeAllData()
+			n.tableTTL.WakeAllData(false)
 		}
 		return
 	}
 	if e.TTLOrigin {
+		// Delete-only TTL commits cannot introduce or shorten a deadline, but
+		// column TTL replacements can alter columns read by the same row or by
+		// dependent tables (including tenant tables referencing a SHARED row).
+		if slices.ContainsFunc(e.Mutations, touchesTableTTLUpdate) {
+			if sh.id == shardmap.GlobalID {
+				n.tableTTL.WakeAllData(true)
+				return
+			}
+			n.tableTTL.WakeShard(sh.id, false)
+		}
 		return
 	}
 	if catalogChanged || slices.ContainsFunc(e.Mutations, touchesTableTTLData) {
@@ -146,7 +161,7 @@ func wakeTableTTLForApply(n *Node, sh *shardUnit, e logentry.Entry, catalogChang
 				n.tableTTL.WakeAll()
 				return
 			}
-			n.tableTTL.WakeAllData()
+			n.tableTTL.WakeAllData(true)
 			return
 		}
 		n.tableTTL.WakeShard(sh.id, catalogChanged)

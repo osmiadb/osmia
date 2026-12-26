@@ -516,7 +516,7 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 		}
 
 		r.WakeShard(shardmap.GlobalID, false)
-		r.WakeAllData()
+		r.WakeAllData(true)
 		ex.RunUntilQuiet()
 		if got := listCalls.Load(); got != 1 {
 			t.Fatalf("data-only wake listCalls = %d, want 1", got)
@@ -531,5 +531,459 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 		if ms := r.Metrics(); len(ms) != 1 {
 			t.Fatalf("metrics after catalog change = %+v, want 1 table", ms)
 		}
+	})
+}
+
+func TestRunnerRetriesAfterChunkError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		defer func() { _ = ex.Close() }()
+		tbl := makeTestTable(70, "err_tbl", false)
+		var calls atomic.Int32
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		r.Start(Config{
+			Now:                clk.Now,
+			ShardLeading:       func(ids.ShardID) bool { return true },
+			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+			IsDiskFull:         func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{tbl}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				if calls.Add(1) == 1 {
+					return nil, context.Canceled
+				}
+				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+		})
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("initial calls = %d, want 1", got)
+		}
+		if _, err := clk.Advance(retryInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("calls after retryInterval = %d, want 2", got)
+		}
+	})
+}
+
+func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
+	t.Run("starts_while_paused", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			base := clk.Now()
+			ex := background.New(background.Options{Clock: clk})
+			defer func() { _ = ex.Close() }()
+			var paused atomic.Bool
+			due := base.Add(15 * time.Second)
+			tbl := makeTestTable(71, "pz", false)
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                clk.Now,
+				ShardLeading:       func(ids.ShardID) bool { return true },
+				IsBackgroundPaused: func(context.Context) (bool, error) { return paused.Load(), nil },
+				IsDiskFull:         func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					return []queryprocessor.TTLTableTarget{tbl}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
+				},
+				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+			})
+			ex.RunUntilQuiet()
+			paused.Store(true)
+			if _, err := clk.Advance(time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			want := time.Hour - 15*time.Second
+			if ms := r.Metrics(); len(ms) != 1 || ms[0].OldestOverdue != want {
+				t.Fatalf("metrics while paused = %+v, want overdue=%v", ms, want)
+			}
+		})
+	})
+
+	t.Run("held_at_commit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := background.New(background.Options{Clock: clk})
+			defer func() { _ = ex.Close() }()
+			tbl := makeTestTable(72, "held", false)
+			var calls int
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                clk.Now,
+				ShardLeading:       func(ids.ShardID) bool { return true },
+				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+				IsDiskFull:         func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					return []queryprocessor.TTLTableTarget{tbl}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					calls++
+					if calls == 1 {
+						past := clk.Now().Add(-time.Hour)
+						return queryprocessor.TTLChunkCommitted{
+							Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(past)}},
+							OldestOverdue: opt.Some(past),
+							LastPK:        opt.Some([]byte("k")),
+						}, nil
+					}
+					return queryprocessor.TTLChunkHeld{DiskFull: true}, nil
+				},
+				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+			})
+			ex.RunUntilQuiet()
+			if _, err := clk.Advance(time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if ms := r.Metrics(); len(ms) != 1 || ms[0].OldestOverdue < 2*time.Hour {
+				t.Fatalf("metrics while held = %+v, want overdue>=2h", ms)
+			}
+		})
+	})
+}
+
+func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		base := clk.Now()
+		ex := background.New(background.Options{Clock: clk})
+		defer func() { _ = ex.Close() }()
+		tbl := makeTestTable(73, "sd", false)
+		past := base.Add(-2 * time.Hour)
+		future := base.Add(30 * time.Minute)
+		var (
+			step      int
+			resumedAt string
+			wokeLater bool
+		)
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		r.Start(Config{
+			Now:                clk.Now,
+			ShardLeading:       func(ids.ShardID) bool { return true },
+			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+			IsDiskFull:         func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{tbl}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				step++
+				if step == 1 {
+					return queryprocessor.TTLChunkSharedDataSize{
+						Applied:            []queryprocessor.TTLAppliedRow{{PK: []byte("a"), EstDelta: 1}, {PK: []byte("b"), EstDelta: 1}},
+						Skipped:            []queryprocessor.TTLSkippedRow{{PK: []byte("s"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(past)}},
+						OldestOverdue:      opt.Some(past),
+						NextFutureDeadline: opt.Some(future),
+						LastPK:             opt.Some([]byte("b")),
+						ReachedEnd:         false,
+					}, nil
+				}
+				if len(req.OnlyPKs) == 0 && !clk.Now().Before(future) {
+					wokeLater = true
+				} else if len(req.OnlyPKs) == 0 {
+					if pk, ok := req.AfterPK.Get(); ok {
+						resumedAt = string(pk)
+					}
+				}
+				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+		})
+		ex.RunUntilQuiet()
+		if resumedAt != "b" {
+			t.Fatalf("resumed AfterPK = %q, want %q", resumedAt, "b")
+		}
+		if ms := r.Metrics(); len(ms) != 1 || ms[0].SkippedRows[metrics.TableTTLSkipCheckViolation] != 1 || ms[0].OldestOverdue != 2*time.Hour {
+			t.Fatalf("metrics = %+v, want check_violation=1 overdue=2h", ms)
+		}
+		if _, err := clk.Advance(30 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if !wokeLater {
+			t.Fatal("did not wake at NextFutureDeadline carried by TTLChunkSharedDataSize")
+		}
+	})
+}
+
+func TestRunnerTooLargeHalvesDownToSingleRow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		defer func() { _ = ex.Close() }()
+		tbl := makeTestTable(74, "tl", false)
+		committed := map[string]bool{}
+		var reportErrs int
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		r.Start(Config{
+			Now:                clk.Now,
+			ShardLeading:       func(ids.ShardID) bool { return true },
+			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+			IsDiskFull:         func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{tbl}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				if len(req.OnlyPKs) == 0 {
+					return queryprocessor.TTLChunkTooLarge{
+						Applied:    []queryprocessor.TTLAppliedRow{{PK: []byte("r1")}, {PK: []byte("r2")}, {PK: []byte("r3")}, {PK: []byte("r4")}},
+						ReachedEnd: true,
+					}, nil
+				}
+				if len(req.OnlyPKs) >= 2 {
+					applied := make([]queryprocessor.TTLAppliedRow, len(req.OnlyPKs))
+					for i, pk := range req.OnlyPKs {
+						applied[i] = queryprocessor.TTLAppliedRow{PK: pk}
+					}
+					return queryprocessor.TTLChunkTooLarge{Applied: applied, ReachedEnd: true}, nil
+				}
+				pk := string(req.OnlyPKs[0])
+				if pk == "r3" {
+					return queryprocessor.TTLChunkTooLarge{Applied: []queryprocessor.TTLAppliedRow{{PK: req.OnlyPKs[0]}}, ReachedEnd: true}, nil
+				}
+				committed[pk] = true
+				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) { reportErrs++ },
+		})
+		ex.RunUntilQuiet()
+		if !committed["r1"] || !committed["r2"] || committed["r3"] || reportErrs != 1 {
+			t.Fatalf("committed=%v reportErrs=%d, want r1,r2 committed and 1 error for single oversized r3", committed, reportErrs)
+		}
+	})
+}
+
+func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		defer func() { _ = ex.Close() }()
+		hot := makeTestTable(75, "hot", false)
+		cold := makeTestTable(76, "cold", false)
+		var coldRuns, hotRuns int
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		r.Start(Config{
+			Now:                clk.Now,
+			ShardLeading:       func(ids.ShardID) bool { return true },
+			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+			IsDiskFull:         func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{hot, cold}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				if req.TableID == hot.TableID {
+					hotRuns++
+					return queryprocessor.TTLChunkConflict{}, nil
+				}
+				coldRuns++
+				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+		})
+		ex.RunUntilQuiet()
+		if coldRuns == 0 || hotRuns > maxChunkConflicts {
+			t.Fatalf("hotRuns=%d coldRuns=%d, want cold to run and hot capped at %d", hotRuns, coldRuns, maxChunkConflicts)
+		}
+		if _, err := clk.Advance(conflictBackoffInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if coldRuns < 2 || hotRuns <= maxChunkConflicts {
+			t.Fatalf("after backoff hotRuns=%d coldRuns=%d, want both to run again", hotRuns, coldRuns)
+		}
+	})
+}
+
+func TestRunnerSkipPKsBoundedAndDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
+	t.Run("no_skip_pk_accumulation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := background.New(background.Options{Clock: clk})
+			defer func() { _ = ex.Close() }()
+			tbl := makeTestTable(77, "skips", false)
+			var chunk int
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                clk.Now,
+				ShardLeading:       func(ids.ShardID) bool { return true },
+				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+				IsDiskFull:         func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					return []queryprocessor.TTLTableTarget{tbl}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					if len(req.SkipPKs) != 0 {
+						t.Errorf("chunk %d received SkipPKs=%v, want empty outside retry group", chunk, req.SkipPKs)
+					}
+					chunk++
+					if chunk < 3 {
+						pk := []byte{byte('a' + chunk)}
+						return queryprocessor.TTLChunkCommitted{
+							LeaderNow: clk.Now(),
+							Skipped:   []queryprocessor.TTLSkippedRow{{PK: pk, Reason: metrics.TableTTLSkipCheckViolation}},
+							LastPK:    opt.Some(pk),
+						}, nil
+					}
+					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				},
+				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+			})
+			ex.RunUntilQuiet()
+		})
+	})
+
+	t.Run("coalesce_data_wakes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := background.New(background.Options{Clock: clk})
+			defer func() { _ = ex.Close() }()
+			tbl := makeTestTable(78, "coal", false)
+			var runs atomic.Int32
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                clk.Now,
+				ShardLeading:       func(ids.ShardID) bool { return true },
+				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+				IsDiskFull:         func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					return []queryprocessor.TTLTableTarget{tbl}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					runs.Add(1)
+					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				},
+				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+			})
+			ex.RunUntilQuiet()
+			if got := runs.Load(); got != 1 {
+				t.Fatalf("initial runs = %d, want 1", got)
+			}
+			// First data wake after startup runs immediately and starts the coalesce window.
+			r.WakeAllData(true)
+			ex.RunUntilQuiet()
+			if got := runs.Load(); got != 2 {
+				t.Fatalf("first data wake runs = %d, want 2", got)
+			}
+			for range 5 {
+				r.WakeAllData(true)
+				if _, err := clk.Advance(10 * time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+				ex.RunUntilQuiet()
+			}
+			if got := runs.Load(); got != 2 {
+				t.Fatalf("runs during coalesce window = %d, want 2", got)
+			}
+			if _, err := clk.Advance(dataWakeCoalesceInterval); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if got := runs.Load(); got != 3 {
+				t.Fatalf("runs after coalesce window = %d, want 3", got)
+			}
+			// Urgent wake bypasses coalescing immediately.
+			r.WakeAllData(false)
+			ex.RunUntilQuiet()
+			if got := runs.Load(); got != 4 {
+				t.Fatalf("runs after urgent WakeAllData(false) = %d, want 4", got)
+			}
+		})
+	})
+
+	t.Run("catalog_dirty_restored_on_list_error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := background.New(background.Options{Clock: clk})
+			defer func() { _ = ex.Close() }()
+			tbl := makeTestTable(79, "dirty", false)
+			var listCalls atomic.Int32
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                clk.Now,
+				ShardLeading:       func(ids.ShardID) bool { return true },
+				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+				IsDiskFull:         func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					if listCalls.Add(1) == 1 {
+						return nil, context.Canceled
+					}
+					return []queryprocessor.TTLTableTarget{tbl}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				},
+				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+			})
+			ex.RunUntilQuiet()
+			if _, err := clk.Advance(retryInterval); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if got := listCalls.Load(); got != 2 {
+				t.Fatalf("listCalls after error + retryInterval = %d, want 2 (catalogDirty must be restored)", got)
+			}
+		})
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -78,6 +79,24 @@ type TTLChunkResult struct {
 	LastPK             opt.Val[[]byte]
 	ReachedEnd         bool
 	UsedIndex          bool
+}
+
+// IsTTLChunkSplitErr reports whether err is a TX_TOO_LARGE or
+// SIZE_LIMIT_EXCEEDED(statement_memory) failure that can be retried with a
+// smaller TTL chunk down to a single row.
+func IsTTLChunkSplitErr(err error) bool {
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return false
+	}
+	if de.Reason() == reasons.TxTooLarge {
+		return true
+	}
+	if de.Reason() == reasons.SizeLimitExceeded {
+		lim, _ := de.Value(reasons.MetadataLimit)
+		return lim == "statement_memory"
+	}
+	return false
 }
 
 var ttlSkipReasonMap = reasons.NewTable(reasons.Cases[metrics.TableTTLSkipReason]{
@@ -182,8 +201,39 @@ func extractTTLSelectParts(sel *plan.Select) (*plan.Scan, []bind.EvalExpr, error
 	}
 }
 
+func ttlScanIsPKOrdered(s *plan.Scan) bool {
+	if s.Reverse {
+		return false
+	}
+	if s.Bitmap != nil {
+		return s.Bitmap.OrderByKey && s.Bitmap.OrderKey.Kind() == catalog.PrimaryKeyKind && !s.Bitmap.OrderPKDesc
+	}
+	if len(s.Range.Columns) > 0 {
+		return s.Range.Key.Kind() == catalog.PrimaryKeyKind
+	}
+	return false
+}
+
+func ttlNeed(scanNode *plan.Scan, upd *plan.Update, opts TTLChunkOptions, t codec.Table, env *bind.Env) codec.Need {
+	if scanNode.Table.Reads == nil || (upd != nil && upd.Scan.Table.Reads == nil) {
+		return codec.Every()
+	}
+	nb := codec.NewNeed(len(t.Def.Columns)).Values(scanNode.ReadColumnsIn(env))
+	rowwrite.AddWriteOldColumns(nb, t)
+	if upd != nil {
+		nb.Values(upd.Scan.ReadColumnsIn(env))
+		for _, ct := range opts.ColTTLs {
+			nb.Compare(int(ct.Pos))
+		}
+		for _, g := range upd.Generated {
+			nb.Compare(g.Pos)
+		}
+	}
+	return nb.Build()
+}
+
 type ttlCandidate struct {
-	old           codec.Row
+	old           codec.KVRow
 	pk            []byte
 	size          int
 	rowExpired    bool
@@ -194,7 +244,7 @@ type ttlCandidate struct {
 
 // ExecuteTTLChunk scans and evaluates at most one bounded chunk of row and
 // column TTLs on tx using sel (and optional upd for column TTL replacements,
-// generated columns, and CHECK constraints).
+// generated columns, CHECK constraints, and incoming ENFORCED links).
 //
 // Phase 1 evaluates every TTL expression on the pre-change snapshot so
 // self-links observe pre-change rows and link target reads enter tx's read set
@@ -227,22 +277,29 @@ func ExecuteTTLChunk(
 		}
 	}()
 	env.Now = leaderNow
+	writeRef := scanNode.Table.TableRef
 	if upd != nil {
 		useTables(tx, upd)
+		writeRef = upd.Scan.Table.TableRef
 	}
-	t := r.tables.table(scanNode.Table.TableRef)
+	t := r.tables.table(writeRef)
 	if len(t.Def.OnDeleteEmits) > 0 {
 		return TTLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run table TTL on tables with ON DELETE EMIT INTO delete hooks")
 	}
+	need := ttlNeed(scanNode, upd, opts, t, env)
+	src := Transactional(tx).scanSource()
 	replVals := make([]types.Value, 0, len(opts.ColTTLs))
+	replSizes := make([]int64, 0, len(opts.ColTTLs))
 	if upd != nil {
 		replVals = make([]types.Value, len(upd.Values))
+		replSizes = make([]int64, len(upd.Values))
 		for i, vx := range upd.Values {
 			v, verr := vx.Eval(nil, env)
 			if verr != nil {
 				return TTLChunkResult{}, verr
 			}
 			replVals[i] = v
+			replSizes[i] = int64(account.ValueMemorySize(v))
 		}
 	}
 
@@ -260,7 +317,7 @@ func ExecuteTTLChunk(
 		oldestOverdue  opt.Val[time.Time]
 		afterPK, hasAF = opts.AfterPK.Get()
 	)
-	evalCandidate := func(old codec.Row, pkBytes []byte, size int) (stop bool, err error) {
+	evalCandidate := func(old codec.KVRow, pkBytes []byte, size int) (stop bool, err error) {
 		if opts.SkipPKs != nil && opts.SkipPKs[string(pkBytes)] {
 			return false, nil
 		}
@@ -271,17 +328,14 @@ func ExecuteTTLChunk(
 			reachedEnd = false
 			return true, nil
 		}
-		visitedRows++
-		readBytes += int64(size)
-		lastPKBytes = bytes.Clone(pkBytes)
 
 		cand := ttlCandidate{
-			old:  old,
 			pk:   bytes.Clone(pkBytes),
 			size: size,
 		}
+		oldVals := old.Values()
 		evalOne := func(exprIdx int, isRow bool, colIdx int) error {
-			v, eerr := ttlExprs[exprIdx].Eval(old.Values, env)
+			v, eerr := ttlExprs[exprIdx].Eval(oldVals, env)
 			if eerr != nil {
 				if sr, ok := TTLSkipReasonOf(eerr); ok {
 					if !cand.skipReason.IsSome() {
@@ -319,17 +373,38 @@ func ExecuteTTLChunk(
 				return false, err
 			}
 		}
+		rowEstWrite := int64(0)
+		if !cand.skipReason.IsSome() && (cand.rowExpired || len(cand.expiredCols) > 0) {
+			rowEstWrite = int64(size) * writeFactor
+			if !cand.rowExpired && upd != nil {
+				var replEst int64
+				for _, colIdx := range cand.expiredCols {
+					replEst += replSizes[opts.ColTTLs[colIdx].SetIdx]
+				}
+				rowEstWrite += replEst * writeFactor
+			}
+			if visitedRows > 0 && estWriteBytes+rowEstWrite > opts.MaxWriteBytes {
+				reachedEnd = false
+				return true, nil
+			}
+		}
+		visitedRows++
+		readBytes += int64(size)
+		lastPKBytes = bytes.Clone(pkBytes)
 		if !cand.skipReason.IsSome() && !cand.rowExpired && len(cand.expiredCols) == 0 {
 			return false, nil
 		}
-		rowMem := account.RowMemorySize(size, old.Values)
+		rowMem := account.RowMemorySize(size, oldVals)
 		if err := acct.Hold(rowMem); err != nil {
 			return false, err
 		}
 		heldBytes += int64(rowMem)
-		if !cand.skipReason.IsSome() {
-			estWriteBytes += int64(size) * writeFactor
+		if cand.rowExpired {
+			cand.old = old.WithoutRaw()
+		} else {
+			cand.old = old
 		}
+		estWriteBytes += rowEstWrite
 		cands = append(cands, cand)
 		return false, nil
 	}
@@ -358,11 +433,10 @@ func ExecuteTTLChunk(
 			if !found {
 				continue
 			}
-			values, rowID, missing, derr := t.DecodeRowWithMissing(rowKey, val)
+			old, derr := access.DecodeKVRow(src, acct, t, rowKey, val, need)
 			if derr != nil {
 				return TTLChunkResult{}, derr
 			}
-			old := codec.NewRow(values, rowKey, rowID, false, nil).WithMissing(missing)
 			stop, eerr := evalCandidate(old, pkBytes, len(rowKey)+len(val))
 			if eerr != nil {
 				return TTLChunkResult{}, eerr
@@ -371,26 +445,18 @@ func ExecuteTTLChunk(
 				break
 			}
 		}
-	case scanNode.Bitmap != nil || len(scanNode.Range.Columns) > 0:
+	case !opts.ExpireBeforeDeadline && ttlScanIsPKOrdered(scanNode):
 		usedIndex = true
 		fullScan := *scanNode
 		fullScan.Columns = nil
-		// When running defect mode, scan the whole key span so rows before
-		// deadline are visible.
-		if opts.ExpireBeforeDeadline {
-			fullScan.Bitmap = nil
-			fullScan.Range = plan.Range{Key: catalog.PKKey()}
-			usedIndex = false
-		}
-		err = r.scanner.withKVOnly(hasWriteOnlyColumn(t.Def), func() error {
-			return r.scanner.scan(&fullScan, env, nil, func(old codec.Row, size int) (bool, error) {
-				_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &old)
-				if kerr != nil {
-					return false, kerr
-				}
-				stop, eerr := evalCandidate(old, pkBytes, size)
-				return !stop && eerr == nil, eerr
-			})
+		err = r.scanner.scanKVWhere(&fullScan, opt.None[bind.EvalExpr](), need, env, func(old codec.KVRow, size int) (bool, error) {
+			row := old.Row()
+			_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
+			if kerr != nil {
+				return false, kerr
+			}
+			stop, eerr := evalCandidate(old, pkBytes, size)
+			return !stop && eerr == nil, eerr
 		})
 		if err != nil {
 			return TTLChunkResult{}, err
@@ -406,20 +472,31 @@ func ExecuteTTLChunk(
 				// Record the earliest future deadline from any tenant-constant
 				// TTL expression so idle shards wake exactly when it expires.
 				row := cache.Row()
-				if opts.HasRowTTL {
-					if v, eerr := ttlExprs[opts.RowExprIdx].Eval(row, env); eerr == nil && !v.IsNull() {
-						d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
-						if d.After(leaderNow) {
-							nextFuture = minTimeOpt(nextFuture, d)
+				evalConst := func(exprIdx int) error {
+					v, eerr := ttlExprs[exprIdx].Eval(row, env)
+					if eerr != nil {
+						if _, ok := TTLSkipReasonOf(eerr); ok {
+							return nil
 						}
+						return eerr
+					}
+					if v.IsNull() {
+						return nil
+					}
+					d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
+					if d.After(leaderNow) {
+						nextFuture = minTimeOpt(nextFuture, d)
+					}
+					return nil
+				}
+				if opts.HasRowTTL {
+					if err := evalConst(opts.RowExprIdx); err != nil {
+						return TTLChunkResult{}, err
 					}
 				}
 				for _, ct := range opts.ColTTLs {
-					if v, eerr := ttlExprs[ct.ExprIdx].Eval(row, env); eerr == nil && !v.IsNull() {
-						d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
-						if d.After(leaderNow) {
-							nextFuture = minTimeOpt(nextFuture, d)
-						}
+					if err := evalConst(ct.ExprIdx); err != nil {
+						return TTLChunkResult{}, err
 					}
 				}
 				return TTLChunkResult{ReachedEnd: true, NextFutureDeadline: nextFuture}, nil
@@ -482,12 +559,12 @@ func ExecuteTTLChunk(
 					if !exists {
 						continue
 					}
-					values, rowID, missing, derr := t.DecodeRowWithMissing(ref.key, curVal)
+					old, derr := access.DecodeKVRow(src, acct, t, ref.key, curVal, need)
 					if derr != nil {
 						return TTLChunkResult{}, derr
 					}
-					old := codec.NewRow(values, ref.key, rowID, false, nil).WithMissing(missing)
-					_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &old)
+					row := old.Row()
+					_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
 					if kerr != nil {
 						return TTLChunkResult{}, kerr
 					}
@@ -511,9 +588,10 @@ func ExecuteTTLChunk(
 	// Phase 2: apply each candidate inside its own Savepoint so build-time
 	// failures leave the row untouched and let the rest of the chunk commit.
 	var (
-		applied    []TTLAppliedRow
-		skipped    []TTLSkippedRow
-		wroteTable bool
+		applied          []TTLAppliedRow
+		skipped          []TTLSkippedRow
+		wroteTable       bool
+		phase2WriteBytes int64
 	)
 	for _, cand := range cands {
 		if sr, isSkip := cand.skipReason.Get(); isSkip {
@@ -527,12 +605,19 @@ func ExecuteTTLChunk(
 		}
 		rowAcct := acct.Scope()
 		if cand.rowExpired {
-			oldCopy := cand.old
-			aerr := rowwrite.Apply(tx, rowAcct, &t, "the row that table TTL deletes", rowwrite.Change{Old: &oldCopy, N: 0})
+			rowWrite := int64(cand.size) * writeFactor
+			if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
+				rowAcct.Release()
+				sp.Rollback()
+				reachedEnd = false
+				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				break
+			}
+			aerr := rowwrite.Apply(tx, rowAcct, &t, "the row that table TTL deletes", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), N: 0})
 			rowAcct.Release()
 			if aerr != nil {
 				sp.Rollback()
-				if de, isDB := errors.AsType[*dberr.Error](aerr); isDB && de.Reason() == reasons.TxTooLarge && len(applied) > 0 {
+				if IsTTLChunkSplitErr(aerr) && len(applied) > 0 {
 					reachedEnd = false
 					lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
 					break
@@ -546,9 +631,10 @@ func ExecuteTTLChunk(
 			}
 			sp.Commit()
 			wroteTable = true
+			phase2WriteBytes += rowWrite
 			applied = append(applied, TTLAppliedRow{
 				PK:       cand.pk,
-				EstDelta: -int64(len(cand.old.Key()) + len(cand.old.Value())),
+				EstDelta: -int64(cand.size),
 				Deleted:  true,
 				Deadline: cand.oldestExpired,
 			})
@@ -562,16 +648,23 @@ func ExecuteTTLChunk(
 			sp.Rollback()
 			return TTLChunkResult{}, dberr.Internal(errors.New("column TTL expired without an update plan"))
 		}
-		nextVals := slices.Clone(cand.old.Values)
+		nextVals := slices.Clone(cand.old.Values())
+		written := make([]bool, len(t.Def.Columns))
 		for _, colIdx := range cand.expiredCols {
 			ct := opts.ColTTLs[colIdx]
 			nextVals[ct.Pos] = replVals[ct.SetIdx]
+			written[ct.Pos] = true
 		}
 		omit := writeOnlyOmitted(t.Def, cand.old)
-		nextRow, eerr := encodeRowOmit(t, nextVals, upd.Generated, omit, env)
+		nextRow, eerr := encodeRowOmitFrom(t, cand.old, nextVals, written, upd.Generated, omit, env)
 		if eerr != nil {
 			rowAcct.Release()
 			sp.Rollback()
+			if IsTTLChunkSplitErr(eerr) && len(applied) > 0 {
+				reachedEnd = false
+				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				break
+			}
 			if sr, ok := TTLSkipReasonOf(eerr); ok {
 				skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 				oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
@@ -579,7 +672,7 @@ func ExecuteTTLChunk(
 			}
 			return TTLChunkResult{}, eerr
 		}
-		publicChanged := !samePublicStoredRow(cand.old.Values, nextRow.Values, t.Def.Columns)
+		publicChanged := !samePublicStoredRow(cand.old, nextRow, t.Def.Columns)
 		if !publicChanged && !hasMissingWriteOnlyGen(t.Def, cand.old) {
 			// Idempotent no-rewrite: replacement values and generated columns already agree.
 			rowAcct.Release()
@@ -589,6 +682,11 @@ func ExecuteTTLChunk(
 		if cerr := checkRow(upd.Scan.Table, nextRow.Values, env); cerr != nil {
 			rowAcct.Release()
 			sp.Rollback()
+			if IsTTLChunkSplitErr(cerr) && len(applied) > 0 {
+				reachedEnd = false
+				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+				break
+			}
 			if sr, ok := TTLSkipReasonOf(cerr); ok {
 				skipped = append(skipped, TTLSkippedRow{PK: cand.pk, Reason: sr, Deadline: cand.oldestExpired})
 				oldestOverdue = mergeMinTimeOpt(oldestOverdue, cand.oldestExpired)
@@ -596,12 +694,19 @@ func ExecuteTTLChunk(
 			}
 			return TTLChunkResult{}, cerr
 		}
-		oldCopy := cand.old
-		nextCopy := nextRow
-		if aerr := rowwrite.ApplyRow(tx, rowAcct, &t, "the row that table TTL updates", rowwrite.Change{Old: &oldCopy, New: &nextCopy, N: 0}); aerr != nil {
+		rowWrite := int64(cand.size+len(nextRow.Key())+len(nextRow.Value())) * writeFactor
+		if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
 			rowAcct.Release()
 			sp.Rollback()
-			if de, isDB := errors.AsType[*dberr.Error](aerr); isDB && de.Reason() == reasons.TxTooLarge && len(applied) > 0 {
+			reachedEnd = false
+			lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
+			break
+		}
+		nextCopy := nextRow
+		if aerr := rowwrite.ApplyRow(tx, rowAcct, &t, "the row that table TTL updates", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), New: &nextCopy, N: 0}); aerr != nil {
+			rowAcct.Release()
+			sp.Rollback()
+			if IsTTLChunkSplitErr(aerr) && len(applied) > 0 {
 				reachedEnd = false
 				lastPKBytes = bytes.Clone(applied[len(applied)-1].PK)
 				break
@@ -616,14 +721,16 @@ func ExecuteTTLChunk(
 		rowAcct.Release()
 		sp.Commit()
 		wroteTable = true
+		phase2WriteBytes += rowWrite
 		var cleared []string
+		oldVals := cand.old.Values()
 		for _, colIdx := range cand.expiredCols {
 			ct := opts.ColTTLs[colIdx]
-			if !types.SameStoredValue(cand.old.Values[ct.Pos], nextRow.Values[ct.Pos]) {
+			if !types.SameStoredValue(oldVals[ct.Pos], nextRow.Values[ct.Pos]) {
 				cleared = append(cleared, ct.Name)
 			}
 		}
-		delta := int64(len(nextRow.Key())+len(nextRow.Value())) - int64(len(cand.old.Key())+len(cand.old.Value()))
+		delta := int64(len(nextRow.Key())+len(nextRow.Value())) - int64(cand.size)
 		applied = append(applied, TTLAppliedRow{
 			PK:          cand.pk,
 			EstDelta:    delta,
@@ -674,6 +781,47 @@ func EvalTTLFutureDeadline(tx Txn, acct *account.Statement, sel *plan.Select, se
 				best = minTimeOpt(best, d)
 			}
 		}
+	}
+	return best, nil
+}
+
+// EvalTTLFutureDeadlineScan scans sel row by row, skips rows whose TTL
+// expression fails with a skippable TTL reason, returns non-skippable errors,
+// and reports the earliest non-NULL deadline strictly after leaderNow.
+func EvalTTLFutureDeadlineScan(tx Txn, acct *account.Statement, sel *plan.Select, selParams *bind.ParamValues, lead Leader, leaderNow time.Time) (res opt.Val[time.Time], retErr error) {
+	scanNode, ttlExprs, err := extractTTLSelectParts(sel)
+	if err != nil {
+		return opt.None[time.Time](), err
+	}
+	r, env := newRun(Transactional(tx), tx, acct, sel, selParams, lead)
+	defer func() {
+		if cerr := r.cursors.close(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+	env.Now = leaderNow.Truncate(time.Microsecond)
+	var best opt.Val[time.Time]
+	err = r.scanner.scan(scanNode, env, nil, func(row codec.Row, _ int) (bool, error) {
+		for _, expr := range ttlExprs {
+			v, eerr := expr.Eval(row.Values, env)
+			if eerr != nil {
+				if _, ok := TTLSkipReasonOf(eerr); ok {
+					continue
+				}
+				return false, eerr
+			}
+			if v.IsNull() {
+				continue
+			}
+			d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
+			if d.After(env.Now) {
+				best = minTimeOpt(best, d)
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return opt.None[time.Time](), err
 	}
 	return best, nil
 }

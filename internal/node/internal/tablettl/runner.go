@@ -44,10 +44,11 @@ import (
 )
 
 const (
-	conflictBackoffInterval = 10 * time.Millisecond
-	retryInterval           = 100 * time.Millisecond
-	maxBufferFullRetries    = 16
-	maxChunkConflicts       = 32
+	conflictBackoffInterval  = 10 * time.Millisecond
+	dataWakeCoalesceInterval = 100 * time.Millisecond
+	retryInterval            = 100 * time.Millisecond
+	maxBufferFullRetries     = 16
+	maxChunkConflicts        = 2
 )
 
 // Config supplies narrow shard and queryprocessor callbacks for Runner.
@@ -68,13 +69,16 @@ type Config struct {
 }
 
 type tableState struct {
-	schemaName     string
-	tableName      string
-	deletedRows    uint64
-	clearedColumns map[string]uint64
-	skippedRows    map[metrics.TableTTLSkipReason]uint64
-	activeSkips    map[metrics.TableTTLSkipReason]struct{}
-	oldestDeadline opt.Val[time.Time]
+	schemaName          string
+	tableName           string
+	deletedRows         uint64
+	clearedColumns      map[string]uint64
+	skippedRows         map[metrics.TableTTLSkipReason]uint64
+	activeSkips         map[metrics.TableTTLSkipReason]struct{}
+	oldestDeadline      opt.Val[time.Time]
+	knownNextDeadline   opt.Val[time.Time]
+	hasBackoff          bool
+	backoffUntilElapsed time.Duration
 }
 
 type shardWorker struct {
@@ -82,9 +86,16 @@ type shardWorker struct {
 	task         atomic.Pointer[background.Task]
 	catalogDirty atomic.Bool
 	hasTables    atomic.Bool
+	urgentWake   atomic.Bool
 
-	mu     sync.Mutex
-	tables map[ids.ObjectID]*tableState
+	mu                       sync.Mutex
+	tables                   map[ids.ObjectID]*tableState
+	nextTableID              ids.ObjectID
+	hasDataRun               bool
+	lastDataElapsed          time.Duration
+	dataWakePending          bool
+	hasDataDefer             bool
+	dataDeferredUntilElapsed time.Duration
 }
 
 // Runner owns one autonomous TTL expiration task per Data Shard and the
@@ -133,8 +144,9 @@ func (r *Runner) Start(cfg Config) {
 }
 
 // WakeShard wakes the TTL worker of shardID if known. When catalogChanged is
-// true, the worker re-scans the shard's descriptors even if it previously saw
-// no TTL tables.
+// true, the worker re-scans the shard's descriptors immediately even if it
+// previously saw no TTL tables. Data-only wakes coalesce within
+// dataWakeCoalesceInterval after the previous data run.
 func (r *Runner) WakeShard(shardID ids.ShardID, catalogChanged bool) {
 	if r == nil {
 		return
@@ -145,28 +157,29 @@ func (r *Runner) WakeShard(shardID ids.ShardID, catalogChanged bool) {
 	}
 	if catalogChanged {
 		w.catalogDirty.Store(true)
+		r.wakeWorkerUrgent(w)
+		return
 	}
-	if t := w.task.Load(); t != nil {
-		t.Wake()
-	}
+	r.wakeWorkerData(w)
 }
 
-// WakeAll marks every Data Shard for descriptor discovery and wakes all workers.
+// WakeAll marks every Data Shard for descriptor discovery and wakes all workers
+// immediately.
 func (r *Runner) WakeAll() {
 	if r == nil {
 		return
 	}
 	for _, w := range r.workers {
 		w.catalogDirty.Store(true)
-		if t := w.task.Load(); t != nil {
-			t.Wake()
-		}
+		r.wakeWorkerUrgent(w)
 	}
 }
 
-// WakeAllData wakes every Data Shard worker without forcing descriptor
-// re-scans on shards that currently have no TTL tables.
-func (r *Runner) WakeAllData() {
+// WakeAllData wakes every Data Shard worker that has pending discovery or known
+// TTL tables without forcing descriptor re-scans on shards without TTL tables.
+// When coalesce is true, consecutive wakes within dataWakeCoalesceInterval are
+// coalesced into a single pass.
+func (r *Runner) WakeAllData(coalesce bool) {
 	if r == nil {
 		return
 	}
@@ -174,9 +187,41 @@ func (r *Runner) WakeAllData() {
 		if !w.catalogDirty.Load() && !w.hasTables.Load() {
 			continue
 		}
-		if t := w.task.Load(); t != nil {
-			t.Wake()
+		if coalesce {
+			r.wakeWorkerData(w)
+		} else {
+			r.wakeWorkerUrgent(w)
 		}
+	}
+}
+
+func (r *Runner) wakeWorkerUrgent(w *shardWorker) {
+	w.urgentWake.Store(true)
+	w.mu.Lock()
+	w.hasDataDefer = false
+	w.mu.Unlock()
+	if t := w.task.Load(); t != nil {
+		t.Wake()
+	}
+}
+
+func (r *Runner) wakeWorkerData(w *shardWorker) {
+	if !w.catalogDirty.Load() && !w.hasTables.Load() {
+		return
+	}
+	if r.executor != nil {
+		el := r.executor.Elapsed()
+		w.mu.Lock()
+		if w.hasDataDefer && el < w.dataDeferredUntilElapsed && w.dataDeferredUntilElapsed-el <= dataWakeCoalesceInterval {
+			w.dataWakePending = true
+			w.mu.Unlock()
+			return
+		}
+		w.dataWakePending = true
+		w.mu.Unlock()
+	}
+	if t := w.task.Load(); t != nil {
+		t.Wake()
 	}
 }
 
@@ -217,7 +262,8 @@ func (r *Runner) Metrics() []metrics.TableTTLStats {
 		w.mu.Lock()
 		for _, ts := range w.tables {
 			var overdue time.Duration
-			if d, ok := ts.oldestDeadline.Get(); ok {
+			effective := mergeMinTime(ts.oldestDeadline, ts.knownNextDeadline)
+			if d, ok := effective.Get(); ok {
 				if diff := now.Sub(d); diff > 0 {
 					overdue = diff
 				}
@@ -310,7 +356,54 @@ func (r *Runner) recordSkip(ctx context.Context, cfg *Config, w *shardWorker, tb
 	}
 }
 
-func (r *Runner) recordCommitted(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget, out queryprocessor.TTLChunkCommitted, skipPKs map[string]bool, seen map[metrics.TableTTLSkipReason]struct{}) {
+func (r *Runner) recordOverdue(w *shardWorker, tableID ids.ObjectID, oldest opt.Val[time.Time]) {
+	d, ok := oldest.Get()
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	if ts := w.tables[tableID]; ts != nil {
+		ts.oldestDeadline = minTime(ts.oldestDeadline, d)
+	}
+	w.mu.Unlock()
+}
+
+func (r *Runner) recordNextFuture(w *shardWorker, tableID ids.ObjectID, next opt.Val[time.Time]) {
+	d, ok := next.Get()
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	if ts := w.tables[tableID]; ts != nil {
+		ts.knownNextDeadline = minTime(ts.knownNextDeadline, d)
+	}
+	w.mu.Unlock()
+}
+
+func (r *Runner) setTableBackoff(w *shardWorker, tableID ids.ObjectID, until opt.Val[time.Duration]) {
+	w.mu.Lock()
+	if ts := w.tables[tableID]; ts != nil {
+		if d, ok := until.Get(); ok {
+			ts.hasBackoff = true
+			ts.backoffUntilElapsed = d
+		} else {
+			ts.hasBackoff = false
+			ts.backoffUntilElapsed = 0
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (r *Runner) tableBackoff(w *shardWorker, tableID ids.ObjectID) (time.Duration, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ts := w.tables[tableID]; ts != nil && ts.hasBackoff {
+		return ts.backoffUntilElapsed, true
+	}
+	return 0, false
+}
+
+func (r *Runner) recordCommitted(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget, out queryprocessor.TTLChunkCommitted, seen map[metrics.TableTTLSkipReason]struct{}) {
 	w.mu.Lock()
 	ts := w.tables[tbl.TableID]
 	if ts != nil {
@@ -318,19 +411,21 @@ func (r *Runner) recordCommitted(ctx context.Context, cfg *Config, w *shardWorke
 		for _, col := range out.ClearedColumns {
 			ts.clearedColumns[col.Name] += col.Count
 		}
+		ts.oldestDeadline = mergeMinTime(ts.oldestDeadline, out.OldestOverdue)
+		ts.knownNextDeadline = mergeMinTime(ts.knownNextDeadline, out.NextFutureDeadline)
 	}
 	w.mu.Unlock()
 	for _, sk := range out.Skipped {
-		skipPKs[string(sk.PK)] = true
 		r.recordSkip(ctx, cfg, w, tbl, sk.Reason, seen)
 	}
 }
 
-func (r *Runner) finishTablePass(w *shardWorker, tableID ids.ObjectID, oldest opt.Val[time.Time], seen map[metrics.TableTTLSkipReason]struct{}) {
+func (r *Runner) finishTablePass(w *shardWorker, tableID ids.ObjectID, oldest, nextFuture opt.Val[time.Time], seen map[metrics.TableTTLSkipReason]struct{}) {
 	w.mu.Lock()
 	ts := w.tables[tableID]
 	if ts != nil {
 		ts.oldestDeadline = oldest
+		ts.knownNextDeadline = nextFuture
 		ts.activeSkips = seen
 	}
 	w.mu.Unlock()
@@ -361,6 +456,54 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{}, nil
 	}
 
+	now := cfg.Now()
+	el := r.executor.Elapsed()
+	urgent := w.urgentWake.Swap(false)
+	w.mu.Lock()
+	if !urgent && w.dataWakePending && w.hasDataRun {
+		since := el - w.lastDataElapsed
+		if since >= 0 && since < dataWakeCoalesceInterval {
+			hasDue := false
+			wait := dataWakeCoalesceInterval - since
+			for _, ts := range w.tables {
+				if ts.hasBackoff {
+					rem := ts.backoffUntilElapsed - el
+					if rem <= 0 {
+						hasDue = true
+						break
+					}
+					if rem < wait {
+						wait = rem
+					}
+				}
+				if d, ok := ts.knownNextDeadline.Get(); ok {
+					rem := d.Sub(now)
+					if rem <= 0 {
+						hasDue = true
+						break
+					}
+					if rem < wait {
+						wait = rem
+					}
+				}
+			}
+			if !hasDue {
+				w.hasDataDefer = true
+				w.dataDeferredUntilElapsed = el + wait
+				w.mu.Unlock()
+				return background.Next{After: wait}, nil
+			}
+		}
+	}
+	w.dataWakePending = false
+	w.hasDataDefer = false
+	if !urgent {
+		w.hasDataRun = true
+		w.lastDataElapsed = el
+	}
+	startAfterID := w.nextTableID
+	w.mu.Unlock()
+
 	w.catalogDirty.Store(false)
 	tables, err := cfg.ListShardTTLTables(ctx, w.shardID)
 	if err != nil {
@@ -377,28 +520,78 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{}, nil
 	}
 
-	var shardNextFuture opt.Val[time.Time]
-	for _, tbl := range tables {
+	startIdx := 0
+	if startAfterID != 0 {
+		for i, tbl := range tables {
+			if tbl.TableID >= startAfterID {
+				startIdx = i
+				break
+			}
+		}
+	}
+
+	var (
+		shardNextWake   opt.Val[time.Time]
+		shardBackoff    opt.Val[time.Duration]
+		shardIncomplete bool
+		nextStartID     ids.ObjectID
+	)
+	minDur := func(cur opt.Val[time.Duration], next time.Duration) opt.Val[time.Duration] {
+		if prev, ok := cur.Get(); ok && prev <= next {
+			return cur
+		}
+		return opt.Some(next)
+	}
+	for offset := range len(tables) {
 		if ctx.Err() != nil {
 			return background.Next{}, nil
 		}
+		idx := (startIdx + offset) % len(tables)
+		tbl := tables[idx]
 		r.ensureTable(w, tbl)
-		next, held, conflict, nextFuture := r.runTablePass(ctx, cfg, w, tbl)
-		shardNextFuture = mergeMinTime(shardNextFuture, nextFuture)
+		if bu, has := r.tableBackoff(w, tbl.TableID); has && el < bu && bu-el <= conflictBackoffInterval {
+			shardBackoff = minDur(shardBackoff, bu-el)
+			continue
+		}
+		next, held, conflict, incomplete, nextFuture := r.runTablePass(ctx, cfg, w, tbl)
+		shardNextWake = mergeMinTime(shardNextWake, nextFuture)
 		if held {
 			return next, nil
 		}
 		if conflict {
-			return background.Next{After: conflictBackoffInterval}, nil
+			r.setTableBackoff(w, tbl.TableID, opt.Some(r.executor.Elapsed()+conflictBackoffInterval))
+			shardBackoff = minDur(shardBackoff, conflictBackoffInterval)
+			if nextStartID == 0 {
+				nextStartID = tables[(idx+1)%len(tables)].TableID
+			}
+			continue
+		}
+		r.setTableBackoff(w, tbl.TableID, opt.None[time.Duration]())
+		if incomplete {
+			shardIncomplete = true
 		}
 	}
-	if at, has := shardNextFuture.Get(); has {
+	w.mu.Lock()
+	w.nextTableID = nextStartID
+	w.mu.Unlock()
+	if shardIncomplete {
+		shardBackoff = minDur(shardBackoff, retryInterval)
+	}
+	if wait, has := shardBackoff.Get(); has {
+		if at, hasAt := shardNextWake.Get(); hasAt {
+			if rem := at.Sub(cfg.Now()); rem < wait {
+				return background.Next{At: at}, nil
+			}
+		}
+		return background.Next{After: wait}, nil
+	}
+	if at, has := shardNextWake.Get(); has {
 		return background.Next{At: at}, nil
 	}
 	return background.Next{}, nil
 }
 
-func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget) (holdNext background.Next, held bool, conflict bool, nextFuture opt.Val[time.Time]) {
+func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget) (holdNext background.Next, held bool, conflict bool, incomplete bool, nextFuture opt.Val[time.Time]) {
 	var partitions []opt.Val[keyspace.Tenant]
 	if !tbl.HasTenant {
 		partitions = []opt.Val[keyspace.Tenant]{opt.None[keyspace.Tenant]()}
@@ -408,7 +601,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 			if ctx.Err() == nil {
 				cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
 			}
-			return background.Next{After: retryInterval}, true, false, opt.None[time.Time]()
+			return background.Next{After: retryInterval}, true, false, true, opt.None[time.Time]()
 		}
 		partitions = make([]opt.Val[keyspace.Tenant], len(tenants))
 		for i, kt := range tenants {
@@ -424,7 +617,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 
 	for _, tnOpt := range partitions {
 		if ctx.Err() != nil {
-			return background.Next{}, true, false, nextFuture
+			return background.Next{}, true, false, true, nextFuture
 		}
 		if kt, has := tnOpt.Get(); has && !skipFenceDefect {
 			fenced, err := cfg.IsTTLTenantFenced(ctx, w.shardID, kt)
@@ -432,7 +625,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 				if ctx.Err() == nil {
 					cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
 				}
-				return background.Next{After: retryInterval}, true, false, nextFuture
+				return background.Next{After: retryInterval}, true, false, true, nextFuture
 			}
 			if fenced {
 				continue
@@ -445,19 +638,19 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 		case partDone, partFenced:
 		case partTableGone:
 			r.deleteTable(w, tbl.TableID)
-			return background.Next{}, false, false, nextFuture
+			return background.Next{}, false, false, false, nextFuture
 		case partHeld:
-			return pRes.holdNext, true, false, nextFuture
+			return pRes.holdNext, true, false, true, nextFuture
 		case partConflict:
-			return background.Next{After: conflictBackoffInterval}, false, true, nextFuture
+			return background.Next{After: conflictBackoffInterval}, false, true, true, nextFuture
 		case partError:
 			passIncomplete = true
 		}
 	}
 	if !passIncomplete {
-		r.finishTablePass(w, tbl.TableID, passOldest, passSkips)
+		r.finishTablePass(w, tbl.TableID, passOldest, nextFuture, passSkips)
 	}
-	return background.Next{}, false, false, nextFuture
+	return background.Next{}, false, false, passIncomplete, nextFuture
 }
 
 type partStatus uint8
@@ -494,7 +687,6 @@ func (r *Runner) runPartitionPass(
 	var (
 		res           partitionPassResult
 		afterPK       opt.Val[[]byte]
-		skipPKs       = map[string]bool{}
 		retryQueue    []retryGroup
 		resumeAfterPK opt.Val[[]byte]
 		resumePending bool
@@ -511,13 +703,6 @@ func (r *Runner) runPartitionPass(
 		if inRetry {
 			onlyPKs = retryQueue[0].pks
 		}
-		var skipSlice [][]byte
-		if len(skipPKs) > 0 {
-			skipSlice = make([][]byte, 0, len(skipPKs))
-			for pk := range skipPKs {
-				skipSlice = append(skipSlice, []byte(pk))
-			}
-		}
 		var blockedSlice []queryprocessor.TTLBlockedTarget
 		if len(blockedTargets) > 0 {
 			blockedSlice = make([]queryprocessor.TTLBlockedTarget, 0, len(blockedTargets))
@@ -529,7 +714,6 @@ func (r *Runner) runPartitionPass(
 			TableID:        tbl.TableID,
 			Tenant:         tnOpt,
 			AfterPK:        afterPK,
-			SkipPKs:        skipSlice,
 			OnlyPKs:        onlyPKs,
 			BlockedTargets: blockedSlice,
 		}
@@ -547,7 +731,7 @@ func (r *Runner) runPartitionPass(
 		case queryprocessor.TTLChunkCommitted:
 			conflicts = 0
 			bufferRetries = 0
-			r.recordCommitted(ctx, cfg, w, tbl, out, skipPKs, passSkips)
+			r.recordCommitted(ctx, cfg, w, tbl, out, passSkips)
 			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
 			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
 			if inRetry {
@@ -570,6 +754,15 @@ func (r *Runner) runPartitionPass(
 			return res
 
 		case queryprocessor.TTLChunkSharedDataSize:
+			conflicts = 0
+			bufferRetries = 0
+			for _, sk := range out.Skipped {
+				r.recordSkip(ctx, cfg, w, tbl, sk.Reason, passSkips)
+			}
+			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
+			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
+			r.recordOverdue(w, tbl.TableID, out.OldestOverdue)
+			r.recordNextFuture(w, tbl.TableID, out.NextFutureDeadline)
 			if !inRetry && !out.ReachedEnd && out.LastPK.IsSome() {
 				resumeAfterPK = out.LastPK
 				resumePending = true
@@ -583,9 +776,9 @@ func (r *Runner) runPartitionPass(
 			}
 			if len(out.Applied) == 1 {
 				row := out.Applied[0]
-				skipPKs[string(row.PK)] = true
 				r.recordSkip(ctx, cfg, w, tbl, metrics.TableTTLSkipSharedDataSize, passSkips)
 				res.oldestOverdue = mergeMinTime(res.oldestOverdue, row.Deadline)
+				r.recordOverdue(w, tbl.TableID, row.Deadline)
 				if len(retryQueue) == 0 && !resumePending {
 					res.status = partDone
 					return res
@@ -621,6 +814,42 @@ func (r *Runner) runPartitionPass(
 			}
 			retryQueue = append(next, retryQueue...)
 
+		case queryprocessor.TTLChunkTooLarge:
+			conflicts = 0
+			bufferRetries = 0
+			for _, sk := range out.Skipped {
+				r.recordSkip(ctx, cfg, w, tbl, sk.Reason, passSkips)
+			}
+			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
+			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
+			r.recordOverdue(w, tbl.TableID, out.OldestOverdue)
+			r.recordNextFuture(w, tbl.TableID, out.NextFutureDeadline)
+			if !inRetry && !out.ReachedEnd && out.LastPK.IsSome() {
+				resumeAfterPK = out.LastPK
+				resumePending = true
+			}
+			var curOnly [][]byte
+			if inRetry {
+				curOnly = retryQueue[0].pks
+				retryQueue = retryQueue[1:]
+			}
+			var split [][]byte
+			if len(out.Applied) >= 2 {
+				split = make([][]byte, len(out.Applied))
+				for i, row := range out.Applied {
+					split[i] = row.PK
+				}
+			} else if len(out.Applied) == 0 && len(curOnly) >= 2 {
+				split = curOnly
+			}
+			if len(split) < 2 {
+				cfg.ReportError(ctx, w.shardID, tbl.TableID, errors.New("table TTL single row exceeds transaction size or statement memory limit"))
+				res.status = partError
+				return res
+			}
+			mid := len(split) / 2
+			retryQueue = append([]retryGroup{{pks: split[:mid]}, {pks: split[mid:]}}, retryQueue...)
+
 		case queryprocessor.TTLChunkBufferFull:
 			if _, seen := blockedTargets[out.Blocked]; !seen {
 				blockedTargets[out.Blocked] = struct{}{}
@@ -635,7 +864,7 @@ func (r *Runner) runPartitionPass(
 
 		case queryprocessor.TTLChunkConflict:
 			conflicts++
-			if conflicts > maxChunkConflicts {
+			if conflicts >= maxChunkConflicts {
 				res.status = partConflict
 				return res
 			}

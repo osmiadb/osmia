@@ -263,6 +263,14 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		a.n.columnar.Wake()
 	}
 	a.n.diskMon.Wake()
+	switch sh.id {
+	case shardmap.GlobalID:
+		a.n.tableTTL.WakeAll()
+	case shardmap.MetaID:
+		a.n.tableTTL.WakeAllData(false)
+	default:
+		a.n.tableTTL.WakeShard(sh.id, true)
+	}
 	if sh.id == shardmap.MetaID && metaVer > 0 {
 		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.Now())
 	}

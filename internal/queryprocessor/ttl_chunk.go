@@ -54,7 +54,6 @@ type TTLTableTarget struct {
 	HasTenant    bool
 	TenantTypeID ids.TenantTypeID
 	HasRowTTL    bool
-	TTLColumns   []string
 	IsShared     bool
 }
 
@@ -118,9 +117,24 @@ type TTLChunkNotLeader struct{}
 // TTLChunkSharedDataSize reports that commit rejected the chunk for exceeding
 // shared_data_size.
 type TTLChunkSharedDataSize struct {
-	Applied    []exec.TTLAppliedRow
-	LastPK     opt.Val[[]byte]
-	ReachedEnd bool
+	Applied            []exec.TTLAppliedRow
+	Skipped            []exec.TTLSkippedRow
+	OldestOverdue      opt.Val[time.Time]
+	NextFutureDeadline opt.Val[time.Time]
+	LastPK             opt.Val[[]byte]
+	ReachedEnd         bool
+}
+
+// TTLChunkTooLarge reports that building or committing the chunk hit
+// TX_TOO_LARGE or statement_memory and must be retried with a smaller chunk
+// down to a single row.
+type TTLChunkTooLarge struct {
+	Applied            []exec.TTLAppliedRow
+	Skipped            []exec.TTLSkippedRow
+	OldestOverdue      opt.Val[time.Time]
+	NextFutureDeadline opt.Val[time.Time]
+	LastPK             opt.Val[[]byte]
+	ReachedEnd         bool
 }
 
 // TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
@@ -136,6 +150,7 @@ func (TTLChunkHeld) ttlChunkOutcome()           {}
 func (TTLChunkTableGone) ttlChunkOutcome()      {}
 func (TTLChunkNotLeader) ttlChunkOutcome()      {}
 func (TTLChunkSharedDataSize) ttlChunkOutcome() {}
+func (TTLChunkTooLarge) ttlChunkOutcome()       {}
 func (TTLChunkBufferFull) ttlChunkOutcome()     {}
 
 func tableHasTTL(t *catalog.Table) bool {
@@ -236,12 +251,6 @@ func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.Shard
 		schemaName, tableName := sn.String(), on.String()
 		schemaIdent := dberr.IdentOf(sn)
 		tableIdent := dberr.IdentOf(on)
-		var cols []string
-		for _, col := range tbl.Columns {
-			if col.Stage == catalog.StagePublic && col.TTL.IsSome() {
-				cols = append(cols, col.Name)
-			}
-		}
 		out = append(out, TTLTableTarget{
 			TableID:      id,
 			SchemaName:   schemaName,
@@ -251,7 +260,6 @@ func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.Shard
 			HasTenant:    tbl.HasTenant(),
 			TenantTypeID: tbl.TenantTypeID(),
 			HasRowTTL:    tbl.RowTTL.IsSome(),
-			TTLColumns:   cols,
 			IsShared:     tbl.Shared,
 		})
 		return nil
@@ -415,21 +423,29 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	acct := tx.Account().Statement()
 	chunkRes, err := exec.ExecuteTTLChunk(tx, acct, selPlan, nil, updPlan, p.lead, opts)
 	if err != nil {
+		if exec.IsTTLChunkSplitErr(err) {
+			return TTLChunkTooLarge{}, nil
+		}
 		return classifyTTLChunkErr(err)
 	}
 	nextFuture := chunkRes.NextFutureDeadline
-	if len(chunkRes.Applied) == 0 && chunkRes.UsedIndex && chunkRes.ReachedEnd && !nextFuture.IsSome() {
+	mergeOptTime := mergeTTLOptTime
+	if len(chunkRes.Applied) == 0 && chunkRes.UsedIndex && chunkRes.ReachedEnd {
 		peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, leaderNow, p.lead)
-		if perr == nil {
-			nextFuture = peek
+		if perr != nil {
+			return classifyTTLChunkErr(perr)
 		}
+		nextFuture = mergeOptTime(nextFuture, peek)
 	}
 
 	deletedRows := uint64(0)
+	hasColumnUpdates := false
 	clearedCounts := map[string]uint64{}
 	for _, a := range chunkRes.Applied {
 		if a.Deleted {
 			deletedRows++
+		} else {
+			hasColumnUpdates = true
 		}
 		for _, cn := range a.ClearedCols {
 			clearedCounts[cn]++
@@ -460,12 +476,61 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 
 	commitReq, failure, err := tx.Request()
 	if err != nil {
+		if exec.IsTTLChunkSplitErr(err) {
+			nf := nextFuture
+			if chunkRes.UsedIndex && chunkRes.ReachedEnd {
+				var perr TTLChunkOutcome
+				nf, perr, err = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
+				if err != nil {
+					return nil, err
+				}
+				if perr != nil {
+					return perr, nil
+				}
+			}
+			return TTLChunkTooLarge{
+				Applied:            chunkRes.Applied,
+				Skipped:            chunkRes.Skipped,
+				OldestOverdue:      chunkRes.OldestOverdue,
+				NextFutureDeadline: nf,
+				LastPK:             chunkRes.LastPK,
+				ReachedEnd:         chunkRes.ReachedEnd,
+			}, nil
+		}
 		return classifyTTLChunkErr(err)
 	}
 	if failure != nil {
+		if exec.IsTTLChunkSplitErr(failure) {
+			nf := nextFuture
+			if chunkRes.UsedIndex && chunkRes.ReachedEnd {
+				var perr TTLChunkOutcome
+				nf, perr, err = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
+				if err != nil {
+					return nil, err
+				}
+				if perr != nil {
+					return perr, nil
+				}
+			}
+			return TTLChunkTooLarge{
+				Applied:            chunkRes.Applied,
+				Skipped:            chunkRes.Skipped,
+				OldestOverdue:      chunkRes.OldestOverdue,
+				NextFutureDeadline: nf,
+				LastPK:             chunkRes.LastPK,
+				ReachedEnd:         chunkRes.ReachedEnd,
+			}, nil
+		}
 		return classifyTTLChunkErr(failure)
 	}
 	if len(commitReq.Mutations) == 0 && len(commitReq.BitmapEdits) == 0 {
+		if chunkRes.UsedIndex && chunkRes.ReachedEnd {
+			peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, leaderNow, p.lead)
+			if perr != nil {
+				return classifyTTLChunkErr(perr)
+			}
+			committedOut.NextFutureDeadline = mergeOptTime(committedOut.NextFutureDeadline, peek)
+		}
 		committedOut.Applied = nil
 		committedOut.DeletedRows = 0
 		committedOut.ClearedColumns = nil
@@ -496,10 +561,25 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 				return TTLChunkHeld{DiskFull: true}, nil
 			case ttlCommitErrSizeLimit:
 				if lim, _ := de.Value(reasons.MetadataLimit); lim == "shared_data_size" {
+					nf := nextFuture
+					if chunkRes.UsedIndex && chunkRes.ReachedEnd {
+						var failOut TTLChunkOutcome
+						var perr error
+						nf, failOut, perr = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
+						if perr != nil {
+							return nil, perr
+						}
+						if failOut != nil {
+							return failOut, nil
+						}
+					}
 					return TTLChunkSharedDataSize{
-						Applied:    chunkRes.Applied,
-						LastPK:     chunkRes.LastPK,
-						ReachedEnd: chunkRes.ReachedEnd,
+						Applied:            chunkRes.Applied,
+						Skipped:            chunkRes.Skipped,
+						OldestOverdue:      chunkRes.OldestOverdue,
+						NextFutureDeadline: nf,
+						LastPK:             chunkRes.LastPK,
+						ReachedEnd:         chunkRes.ReachedEnd,
 					}, nil
 				}
 			case ttlCommitErrBufferFull:
@@ -525,10 +605,15 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return nil, err
 		}
-		if chunkRes.UsedIndex && chunkRes.ReachedEnd && !committedOut.NextFutureDeadline.IsSome() {
-			if peek, perr := c.peekTTLFutureAfterCommit(ctx, p, req.TableID, tn, leaderNow); perr == nil {
-				committedOut.NextFutureDeadline = peek
+		if chunkRes.ReachedEnd && (chunkRes.UsedIndex || hasColumnUpdates) {
+			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline)
+			if perr != nil {
+				return nil, perr
 			}
+			if failOut != nil {
+				return failOut, nil
+			}
+			committedOut.NextFutureDeadline = nf
 		}
 		return committedOut, nil
 	default:
@@ -659,6 +744,36 @@ func buildTTLPlans(
 	return selPlan, updPlan, opts, nil
 }
 
+func mergeTTLOptTime(a, b opt.Val[time.Time]) opt.Val[time.Time] {
+	bv, hasB := b.Get()
+	if !hasB {
+		return a
+	}
+	av, hasA := a.Get()
+	if !hasA || bv.Before(av) {
+		return opt.Some(bv)
+	}
+	return a
+}
+
+func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, leaderNow time.Time, cur opt.Val[time.Time]) (opt.Val[time.Time], TTLChunkOutcome, error) {
+	peek, perr := c.peekTTLFutureAfterCommit(ctx, p, tableID, tn, leaderNow)
+	if perr != nil {
+		out, coutErr := classifyTTLChunkErr(perr)
+		if coutErr != nil {
+			return cur, nil, coutErr
+		}
+		if _, isConflict := out.(TTLChunkConflict); isConflict {
+			return cur, nil, nil
+		}
+		if _, isNotLeader := out.(TTLChunkNotLeader); isNotLeader {
+			return cur, nil, nil
+		}
+		return cur, out, nil
+	}
+	return mergeTTLOptTime(cur, peek), nil, nil
+}
+
 func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, leaderNow time.Time) (res opt.Val[time.Time], retErr error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tn, 0)
 	if err != nil {
@@ -726,19 +841,40 @@ func peekTTLFutureDeadline(
 		sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + nowLit + " ORDER BY (" + e + ") LIMIT 1"
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
-			continue
+			return opt.None[time.Time](), perr
 		}
 		bound, berr := bind.Bind(parsed, cat, bReq)
 		if berr != nil {
-			continue
+			return opt.None[time.Time](), berr
 		}
 		sp, isSel := plan.Build(bound.Statement).(*plan.Select)
 		if !isSel {
-			continue
+			return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline peek did not produce *plan.Select"))
 		}
 		dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, leaderNow)
 		if derr != nil {
-			continue
+			if _, ok := exec.TTLSkipReasonOf(derr); !ok {
+				return opt.None[time.Time](), derr
+			}
+			// A single row's TTL expression failed (e.g., timestamp overflow):
+			// fall back to a row-by-row scan so valid rows still schedule wake.
+			scanSQL := "SELECT (" + e + ") FROM " + fullTable
+			parsedScan, sperr := syntax.Parse(scanSQL)
+			if sperr != nil {
+				return opt.None[time.Time](), sperr
+			}
+			boundScan, sberr := bind.Bind(parsedScan, cat, bReq)
+			if sberr != nil {
+				return opt.None[time.Time](), sberr
+			}
+			scanPlan, isScanSel := plan.Build(boundScan.Statement).(*plan.Select)
+			if !isScanSel {
+				return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline scan did not produce *plan.Select"))
+			}
+			dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, leaderNow)
+			if derr != nil {
+				return opt.None[time.Time](), derr
+			}
 		}
 		if d, has := dOpt.Get(); has {
 			if prev, hasPrev := best.Get(); !hasPrev || d.Before(prev) {

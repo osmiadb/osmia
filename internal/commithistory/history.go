@@ -41,8 +41,9 @@
 //     limited.
 //   - Lock ordering: Pool.mu -> CommitHistory.mu -> memlimit.Account.mu;
 //     SetSizeObserver callbacks run under mu and must not block or call back
-//     into CommitHistory or its Pool. Mutators invoke Pool.relieve only after
-//     releasing CommitHistory.mu, and Pool.mu is never held across Trim.
+//     into CommitHistory or its Pool. Read and write releases of
+//     CommitHistory.mu run Pool.relieve after the release when the Pool is over
+//     its limit, and Pool.mu is never held across Trim.
 //   - The package performs no map iteration or randomness. Monotonic time is
 //     clamped non-decreasing under mu so non-monotonic injected clocks never
 //     reorder segment ages.
@@ -1097,6 +1098,10 @@ func (c *CommitHistory) AppliedLSN() logentry.LSN {
 func (c *CommitHistory) CheckInvariants() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.checkInvariantsLocked()
+}
+
+func (c *CommitHistory) checkInvariantsLocked() error {
 	var appliedBytes, appliedHeap int64
 	for i := range c.segments {
 		if i > 0 && c.segments[i].maxLSN < c.segments[i-1].maxLSN {

@@ -875,7 +875,7 @@ func TestPoolTrimRelievesExcess(t *testing.T) {
 	// Trim can still find.
 	victim.mu.Lock()
 	other.RecordPending(logentry.NewTicket(1, 1), []Range{makeSpan('\x02', 12<<10)})
-	victim.mu.unlockUnderPool()
+	victim.mu.unlockNoRelieve()
 	if got := pool.Used(); got <= limit {
 		t.Fatalf("setup: pool.Used() = %d, want > %d", got, limit)
 	}
@@ -886,6 +886,121 @@ func TestPoolTrimRelievesExcess(t *testing.T) {
 	}
 	if err := pool.CheckInvariants(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A Trim that waits for one member must not keep another member from relieving
+// its own excess.
+func TestPoolTrimDoesNotBlockReliefOfOtherMembers(t *testing.T) {
+	const limit = int64(64 << 10)
+	synctest.Test(t, func(t *testing.T) {
+		pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+		t.Cleanup(func() { _ = pool.Close() })
+		writer := NewCommitHistory(0)
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		var armed atomic.Bool
+		// Trim reads the clock of a member while it holds the lock of that member.
+		trimmed := NewCommitHistory(0, func(cfg *config) {
+			cfg.now = func() time.Time {
+				if armed.CompareAndSwap(true, false) {
+					close(paused)
+					<-release
+				}
+				return clock.Monotonic()
+			}
+		})
+		pool.Add(writer)
+		pool.Add(trimmed)
+
+		armed.Store(true)
+		done := make(chan struct{})
+		go func() {
+			pool.Trim()
+			close(done)
+		}()
+		<-paused
+
+		writer.Add(1, []Range{makeSpan('\x01', 100<<10)})
+		if got := pool.Used(); got > limit {
+			t.Errorf("pool.Used() = %d > %d while Trim waits for another member", got, limit)
+		}
+		close(release)
+		<-done
+		if err := pool.CheckInvariants(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// CheckInvariants of a Pool over its limit must neither drop segments nor ask a
+// relief to run again.
+func TestPoolCheckInvariantsOnlyReads(t *testing.T) {
+	const limit = int64(72 << 10)
+	pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+	t.Cleanup(func() { _ = pool.Close() })
+	other := NewCommitHistory(0)
+	victim := NewCommitHistory(0)
+	pool.Add(other)
+	pool.Add(victim)
+	victim.Add(1, []Range{makeSpan('\x01', 40<<10)})
+
+	// Release the victim without its relief, which leaves the excess that any
+	// relief could drop.
+	victim.mu.Lock()
+	other.RecordPending(logentry.NewTicket(1, 1), []Range{makeSpan('\x02', 12<<10)})
+	victim.mu.unlockNoRelieve()
+	before := pool.Used()
+	if before <= limit {
+		t.Fatalf("setup: pool.Used() = %d, want > %d", before, limit)
+	}
+
+	var wanted, relieved bool
+	pool.beforeReadRelease = func() { wanted = wanted || pool.relieveWanted.Load() }
+	pool.beforeRelieveUnlock = func() { relieved = true }
+	if err := pool.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+	if wanted || pool.relieveWanted.Load() {
+		t.Error("CheckInvariants asked for a relief")
+	}
+	if relieved {
+		t.Error("CheckInvariants ran a relief")
+	}
+	if got := pool.Used(); got != before {
+		t.Fatalf("pool.Used() = %d after CheckInvariants, want %d", got, before)
+	}
+}
+
+// A Trim that finds the Pool over its limit drops expired segments before it
+// lets a relief take a live one.
+func TestPoolTrimDropsExpiredBeforeLiveSegments(t *testing.T) {
+	const limit = int64(72 << 10)
+	pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+	t.Cleanup(func() { _ = pool.Close() })
+	now := time.Unix(0, 0)
+	live := NewCommitHistory(0)
+	stale := NewCommitHistory(0, func(cfg *config) { cfg.now = func() time.Time { return now } })
+	pool.Add(live)
+	pool.Add(stale)
+	live.Add(1, []Range{makeSpan('\x01', 40<<10)})
+
+	// The larger member stays locked while the smaller one grows, so the excess
+	// is left for Trim.
+	live.mu.Lock()
+	stale.Add(1, []Range{makeSpan('\x02', 12<<10)})
+	live.mu.unlockNoRelieve()
+	if got := pool.Used(); got <= limit {
+		t.Fatalf("setup: pool.Used() = %d, want > %d", got, limit)
+	}
+	now = now.Add(2 * Window)
+
+	pool.Trim()
+	if got := pool.Used(); got > limit {
+		t.Fatalf("pool.Used() = %d > %d after Trim", got, limit)
+	}
+	if reason, _, abort := live.CheckConflict(0, 0, []Range{Point([]byte("\xffz"))}); abort {
+		t.Fatalf("CheckConflict of the live member = %v, want its segment kept", reason)
 	}
 }
 

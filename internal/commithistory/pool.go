@@ -74,7 +74,9 @@ func WithPoolSegmentFloor(floor int64) PoolOption {
 //     A member's lock is a historyMutex, whose read and write release run
 //     relieve. A holder of Pool.mu other than relieve releases it with
 //     unlock. relieve itself repeats when a caller found Pool.mu busy
-//     (relieveWanted) since it acquired it.
+//     (relieveWanted) since it acquired it. CheckInvariants alone releases its
+//     locks without relief, so a relief that meets it waits for the next
+//     release.
 //   - Victim selection under Pool.mu reads only each member's atomic
 //     countedBytes and hasDroppable fields (zero member locks during scan) and
 //     breaks ties by lowest registration index.
@@ -139,9 +141,14 @@ func (m *historyMutex) RUnlock() {
 	p.relieve()
 }
 
-// unlockUnderPool releases the write lock for a caller that holds Pool.mu and
-// relieves or re-reads used itself.
-func (m *historyMutex) unlockUnderPool() { m.rw.Unlock() }
+// unlockNoRelieve releases the write lock without relief, for a caller that
+// holds Pool.mu or runs relieve itself afterwards.
+func (m *historyMutex) unlockNoRelieve() { m.rw.Unlock() }
+
+// runlockNoRelieve releases the read lock without relief, for a read that must
+// leave the Pool unchanged. A relief that found the member locked stays owed to
+// the next release.
+func (m *historyMutex) runlockNoRelieve() { m.rw.RUnlock() }
 
 // NewPool returns a Pool that schedules trim runs on clk and reports task
 // errors through onFail.
@@ -191,7 +198,7 @@ func (p *Pool) Add(h *CommitHistory) {
 	h.countedBytes.Store(cur)
 	h.hasDroppable.Store(len(h.segments) > 0 || len(h.pending) > 0)
 	p.addUsed(cur)
-	h.mu.unlockUnderPool()
+	h.mu.unlockNoRelieve()
 	if p.afterMemberRelease != nil {
 		p.afterMemberRelease()
 	}
@@ -245,31 +252,43 @@ func (p *Pool) Limit() opt.Val[int64] {
 }
 
 // Trim drops expired segments from every registered CommitHistory in order and
-// then relieves any remaining node-wide memory excess. No member loses a live
-// segment before every member has lost its expired ones.
+// then relieves any remaining node-wide memory excess. Trim itself drops no live
+// segment before every member has lost its expired ones. It does not hold mu
+// while it waits for a member, so other members relieve their excess meanwhile.
 func (p *Pool) Trim() {
 	p.mu.Lock()
-	defer p.unlock()
-	for _, h := range p.members {
+	members := slices.Clone(p.members)
+	// The relief that this hold of mu may block runs at the end, after every
+	// member lost its expired segments.
+	p.mu.Unlock()
+	for _, h := range members {
 		h.mu.Lock()
 		prev := h.totalSizeLocked()
 		h.trimExpiredLocked(h.nowLocked())
 		h.finishMutationLocked(prev)
-		h.mu.unlockUnderPool()
+		h.mu.unlockNoRelieve()
 	}
+	p.relieve()
 }
 
 // CheckInvariants verifies each registered member's invariants and that used
-// equals the sum of all members' counted heap bytes.
+// equals the sum of all members' counted heap bytes. It only reads: it drops
+// nothing and requests no relief. The sum is meaningful only while no member
+// changes.
 func (p *Pool) CheckInvariants() error {
 	p.mu.Lock()
-	defer p.unlock()
+	members := slices.Clone(p.members)
+	// unlock would run a relief.
+	p.mu.Unlock()
 	var total int64
-	for i, h := range p.members {
-		if err := h.CheckInvariants(); err != nil {
+	for i, h := range members {
+		h.mu.RLock()
+		err := h.checkInvariantsLocked()
+		total += h.memoryLocked()
+		h.mu.runlockNoRelieve()
+		if err != nil {
 			return fmt.Errorf("member %d: %w", i, err)
 		}
-		total += h.Memory()
 	}
 	if got := p.used.Load(); got != total {
 		return fmt.Errorf("pool used=%d want %d", got, total)
@@ -398,6 +417,6 @@ func (c *CommitHistory) tryDropOneForPool() (locked, dropped bool) {
 	if dropped {
 		c.finishMutationLocked(prev)
 	}
-	c.mu.unlockUnderPool()
+	c.mu.unlockNoRelieve()
 	return true, dropped
 }

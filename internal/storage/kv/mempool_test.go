@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -108,4 +109,85 @@ func checkMemtablesOfThePool(t *testing.T, f base.Fixed, newPool func() *kv.Pool
 			t.Fatalf("%d stores flushed, want Pool.MakeRoom to flush at least half of the stores", flushed)
 		}
 	})
+}
+
+// TestMemtableAccountMatchesPoolStats verifies that Used(Memtables) equals
+// kv.Pool.Stats().MemtableBytes after writes, flush, and store close under
+// both a finite budget and NewBudget(0), preserving the no-limit default.
+func TestMemtableAccountMatchesPoolStats(t *testing.T) {
+	baseline := kv.NewPool(kv.PoolOptions{MemoryBudget: 0})
+	t.Cleanup(func() {
+		if err := baseline.Close(); err != nil {
+			t.Errorf("baseline Pool.Close: %v", err)
+		}
+	})
+	wantNoLimit := baseline.Stats().MemtableLimit
+
+	for _, tc := range []struct {
+		name    string
+		budget  int64
+		wantHas bool
+	}{
+		{name: "limited_128MiB", budget: 128 << 20, wantHas: true},
+		{name: "unlimited_0", budget: 0, wantHas: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := memlimit.NewBudget(tc.budget)
+				if b.HasLimit() != tc.wantHas {
+					t.Fatalf("HasLimit() = %t, want %t", b.HasLimit(), tc.wantHas)
+				}
+				pool := kv.NewPool(kv.PoolOptions{
+					MemoryBudget:    tc.budget,
+					Memtables:       b.Memtables(),
+					MemtableAccount: b.Account(memlimit.Memtables),
+				})
+				t.Cleanup(func() {
+					if err := pool.Close(); err != nil {
+						t.Errorf("Pool.Close: %v", err)
+					}
+				})
+				if !tc.wantHas && pool.Stats().MemtableLimit != wantNoLimit {
+					t.Fatalf("unlimited MemtableLimit = %d, want %d", pool.Stats().MemtableLimit, wantNoLimit)
+				}
+				f := base.LoadFixed(tc.budget)
+				ex, clk := sharedExecutor(t)
+				s := openPooled(t, vfs.NewMem(), "s0", pool, ex, clk, &f, nil)
+				var batch kv.Batch
+				batch.Set([]byte("k1"), bytes.Repeat([]byte("a"), 1024))
+				if err := s.Write(&batch); err != nil {
+					t.Fatal(err)
+				}
+				afterWrite := pool.Stats().MemtableBytes
+				if afterWrite <= 0 || b.Used(memlimit.Memtables) != afterWrite {
+					t.Fatalf("after write: Used(Memtables)=%d Stats.MemtableBytes=%d, want equal and > 0",
+						b.Used(memlimit.Memtables), afterWrite)
+				}
+				if err := s.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				afterFlush := pool.Stats().MemtableBytes
+				if afterFlush != 0 || b.Used(memlimit.Memtables) != afterFlush {
+					t.Fatalf("after flush: Used(Memtables)=%d Stats.MemtableBytes=%d, want 0",
+						b.Used(memlimit.Memtables), afterFlush)
+				}
+				var batch2 kv.Batch
+				batch2.Set([]byte("k2"), bytes.Repeat([]byte("b"), 2048))
+				if err := s.Write(&batch2); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := b.Used(memlimit.Memtables), pool.Stats().MemtableBytes; got <= 0 || got != want {
+					t.Fatalf("after second write: Used(Memtables)=%d Stats.MemtableBytes=%d, want equal and > 0", got, want)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				afterClose := pool.Stats().MemtableBytes
+				if afterClose != 0 || b.Used(memlimit.Memtables) != afterClose {
+					t.Fatalf("after close: Used(Memtables)=%d Stats.MemtableBytes=%d, want 0",
+						b.Used(memlimit.Memtables), afterClose)
+				}
+			})
+		})
+	}
 }

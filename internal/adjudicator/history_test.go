@@ -115,7 +115,7 @@ func TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey(t *testing.T) {
 	m := &historyMetrics{}
 	j := newJournal(0)
 	budget := memlimit.NewBudget(64 << 20)
-	pressure := budget.Reservation()
+	pressure := budget.Account(memlimit.CommitHistory)
 	pressure.Add(1 << 40)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, Memory: budget})
 	key := Point([]byte("the-hot-key"))

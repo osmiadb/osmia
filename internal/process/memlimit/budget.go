@@ -49,23 +49,29 @@ const (
 // caches of the Adjudicators. Each pool has a limit, which is its part of the
 // budget, and which the pool keeps by evicting or flushing what it holds.
 //
-// Memory accounted outside the pools, such as the commit histories, is a
-// reservation. A reservation takes from the limit of each pool in proportion
-// to its part, so that the pools and the reservations together stay within the
-// sum of the parts. A reservation does not itself evict its owner; commit
-// histories enforce their own node-wide cap via HistoryLimit. The limit of a
-// pool never goes below its floor. The pool of the caches can pass its limit,
-// because an owner that is within its own part gives nothing back; see
-// Class.OverPart.
+// Every Account belongs to a User. Reserved users (such as CommitHistory)
+// take from the limit of each pool in proportion to its part, so that the
+// pools and the reservations together stay within the sum of the parts. A
+// reservation does not itself evict its owner; commit histories enforce their
+// own node-wide cap via HistoryLimit. Apart and Unbounded users track live
+// bytes without shrinking any pool. The limit of a pool never goes below its
+// floor. The pool of the caches can pass its limit, because an owner that is
+// within its own part gives nothing back; see Class.OverPart.
 //
+// NewBudget always returns a non-nil Budget. When memoryBudget <= 0 or
+// memoryBudget == math.MaxInt64, HasLimit reports false, pool limits are
+// math.MaxInt64, HistoryLimit is None, and Account and Used remain active.
 // The methods of a nil Budget, of its nil Classes, and of their nil Accounts
-// are safe: a nil Class has no limit, and a nil Account counts nothing.
+// are also safe no-ops.
 type Budget struct {
+	limited  bool
 	total    int64
 	pooled   int64
-	reserved tally
+	reserved atomic.Int64
 	// memtables, chunks, and caches are the pools.
 	memtables, chunks, caches *Class
+	// users tracks the open Account count and live bytes of each User.
+	users [CommitLogBuffers + 1]tally
 }
 
 // Class is a pool of a Budget.
@@ -73,38 +79,42 @@ type Class struct {
 	b     *Budget
 	share int64
 	floor int64
-	used  tally
+	used  *tally
 }
 
-// tally is the sum of the bytes that the Accounts of one Class, or of the
-// reservations of a Budget, hold, and the number of those that are open.
+// tally is the sum of the bytes that the Accounts of one User hold, and the
+// number of those that are open.
 type tally struct{ bytes, open atomic.Int64 }
 
-// account returns a new open Account of t.
-func (t *tally) account() *Account {
-	t.open.Add(1)
-	return &Account{total: t}
-}
-
 // NewBudget returns the Budget of the working memory budget memoryBudget, in
-// bytes. It returns nil for no budget: 0, a negative budget, and
-// math.MaxInt64, which is the memory limit of the Go runtime when there is no
-// limit.
+// bytes. It always returns a non-nil Budget. For 0, a negative budget, or
+// math.MaxInt64 (the Go runtime value for no limit), HasLimit is false, pool
+// limits are math.MaxInt64, and Account/Used continue tracking live bytes.
 func NewBudget(memoryBudget int64) *Budget {
+	b := &Budget{}
 	if memoryBudget <= 0 || memoryBudget == math.MaxInt64 {
-		return nil
+		b.memtables = &Class{b: b, share: math.MaxInt64, floor: math.MaxInt64, used: &b.users[Memtables]}
+		b.chunks = &Class{b: b, share: math.MaxInt64, floor: math.MaxInt64, used: &b.users[ColumnarChunkCache]}
+		b.caches = &Class{b: b, share: math.MaxInt64, floor: math.MaxInt64, used: &b.users[AdjudicatorCaches]}
+		return b
 	}
-	b := &Budget{total: memoryBudget}
-	class := func(divisor, floor int64) *Class {
-		c := &Class{b: b, share: max(memoryBudget/divisor, floor), floor: floor}
+	b.limited = true
+	b.total = memoryBudget
+	class := func(u User, divisor, floor int64) *Class {
+		c := &Class{b: b, share: max(memoryBudget/divisor, floor), floor: floor, used: &b.users[u]}
 		b.pooled += c.share
 		return c
 	}
 	memFloor := max(MemtablesFloor, min(MemtablesFloorMax, memoryBudget/MemtablesDivisor))
-	b.memtables = class(MemtablesDivisor, memFloor)
-	b.chunks = class(ChunksDivisor, ChunksFloor)
-	b.caches = class(CachesDivisor, CachesFloor)
+	b.memtables = class(Memtables, MemtablesDivisor, memFloor)
+	b.chunks = class(ColumnarChunkCache, ChunksDivisor, ChunksFloor)
+	b.caches = class(AdjudicatorCaches, CachesDivisor, CachesFloor)
 	return b
+}
+
+// HasLimit reports whether b enforces a finite memory budget.
+func (b *Budget) HasLimit() bool {
+	return b != nil && b.limited
 }
 
 // Memtables returns the pool of the active and frozen memtables of all the
@@ -134,54 +144,64 @@ func (b *Budget) Caches() *Class {
 	return b.caches
 }
 
-// Reservation returns a new Account of the reservations of b.
-func (b *Budget) Reservation() *Account {
+// Account returns a new open Account charged to u in b, or nil for a nil
+// Budget.
+func (b *Budget) Account(u User) *Account {
 	if b == nil {
 		return nil
 	}
-	return b.reserved.account()
+	rule := u.Rule()
+	var group *atomic.Int64
+	switch rule.Kind {
+	case Pooled, Apart, Unbounded:
+	case Reserved:
+		group = &b.reserved
+	}
+	t := &b.users[u]
+	t.open.Add(1)
+	return &Account{total: t, group: group}
 }
 
-// Reserved returns the bytes that the Accounts of the reservations of b
-// hold.
+// Used returns the live bytes held by all Accounts of u in b.
+func (b *Budget) Used(u User) int64 {
+	if b == nil {
+		return 0
+	}
+	_ = u.Rule()
+	return b.users[u].bytes.Load()
+}
+
+// Reserved returns the bytes held by all Reserved Accounts of b.
 func (b *Budget) Reserved() int64 {
 	if b == nil {
 		return 0
 	}
-	return b.reserved.bytes.Load()
+	return b.reserved.Load()
 }
 
 // HistoryLimit returns the node-wide cap on counted heap bytes across all
 // commit histories for b, or opt.None when there is no budget.
 func (b *Budget) HistoryLimit() opt.Val[int64] {
-	if b == nil {
+	if b == nil || !b.limited {
 		return opt.None[int64]()
 	}
 	return opt.Some(max(b.total/HistoryDivisor, HistoryFloor))
 }
 
 // Limit returns the limit of c now: its part of the budget, less its part of
-// the reservations, and at least its floor. A nil Class has no limit, and
-// returns math.MaxInt64.
+// the reservations, and at least its floor. A nil Class or an unlimited Budget
+// has no limit, and returns math.MaxInt64.
 func (c *Class) Limit() int64 {
-	if c == nil {
+	if c == nil || !c.b.limited {
 		return math.MaxInt64
 	}
-	r := max(c.b.reserved.bytes.Load(), 0)
+	r := max(c.b.reserved.Load(), 0)
 	if r >= c.b.pooled {
 		return c.floor
 	}
 	// share × r ÷ pooled, without the overflow of the product: r < pooled.
 	taken := int64(float64(c.share) * (float64(r) / float64(c.b.pooled)))
 	return max(c.share-taken, c.floor)
-}
-
-// Account returns a new Account of the bytes of c.
-func (c *Class) Account() *Account {
-	if c == nil {
-		return nil
-	}
-	return c.used.account()
 }
 
 // Used returns the bytes that the Accounts of c hold.
@@ -207,23 +227,32 @@ func (c *Class) Used() int64 {
 // the limit in a model with 30 owners), so the Accounts of a node must open
 // before it serves.
 func (c *Class) OverPart(held int64) bool {
-	if c == nil {
+	if c == nil || !c.b.limited {
 		return false
 	}
 	limit := c.Limit()
 	return c.Used() > limit && held > limit/max(c.used.open.Load(), 1)
 }
 
-// Account holds a part of the bytes of a Class or of the reservations of a
-// Budget: the bytes of one owner. Close gives them back at once, so an owner
-// that ends gives back what it held, also when a call that ran before its
-// end adds bytes after it. Its methods are safe for concurrent use.
+// Account holds a part of the bytes of one User of a Budget: the bytes of one
+// owner. Close gives them back at once, so an owner that ends gives back what
+// it held, also when a call that ran before its end adds bytes after it. Its
+// methods are safe for concurrent use.
 type Account struct {
 	total *tally
+	group *atomic.Int64
 
 	mu     sync.Mutex
 	held   int64
 	closed bool
+}
+
+func (a *Account) addLocked(delta int64) {
+	a.held += delta
+	a.total.bytes.Add(delta)
+	if a.group != nil {
+		a.group.Add(delta)
+	}
 }
 
 // Add adds delta bytes to a. It does nothing after Close.
@@ -233,8 +262,7 @@ func (a *Account) Add(delta int64) {
 	}
 	a.mu.Lock()
 	if !a.closed {
-		a.held += delta
-		a.total.bytes.Add(delta)
+		a.addLocked(delta)
 	}
 	a.mu.Unlock()
 }
@@ -246,8 +274,7 @@ func (a *Account) Set(n int64) {
 	}
 	a.mu.Lock()
 	if !a.closed {
-		a.total.bytes.Add(n - a.held)
-		a.held = n
+		a.addLocked(n - a.held)
 	}
 	a.mu.Unlock()
 }
@@ -261,8 +288,7 @@ func (a *Account) Close() {
 	if !a.closed {
 		a.closed = true
 		a.total.open.Add(-1)
-		a.total.bytes.Add(-a.held)
-		a.held = 0
+		a.addLocked(-a.held)
 	}
 	a.mu.Unlock()
 }

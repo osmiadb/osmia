@@ -340,7 +340,7 @@ func TestOpenRebuildBoundsMemtableMemory(t *testing.T) {
 			rows      = 1536 // 96 MiB under a 32 MiB memtable limit
 		)
 		budget := memlimit.NewBudget(memBudget)
-		pool := kv.NewPool(kv.PoolOptions{MemoryBudget: memBudget, Memtables: budget.Memtables()})
+		pool := kv.NewPool(kv.PoolOptions{MemoryBudget: memBudget, Memtables: budget.Memtables(), MemtableAccount: budget.Account(memlimit.Memtables)})
 		t.Cleanup(func() {
 			if err := pool.Close(); err != nil {
 				t.Errorf("Pool.Close: %v", err)

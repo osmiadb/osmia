@@ -18,7 +18,7 @@ func (p *Pool) CheckRoom(waiting int64) (used, limit int64, ok bool) {
 // a dynamic memtable byte limit returned by limit. Only the test-only build
 // has it.
 func NewPoolWithLimit(memoryBudget int64, limit func() int64) *Pool {
-	return newPool(base.LoadFixed(memoryBudget), limit, nil)
+	return newPool(base.LoadFixed(memoryBudget), limit, nil, nil)
 }
 
 // OpenWithMemtableSize opens a Store with o and memtableSize overriding its

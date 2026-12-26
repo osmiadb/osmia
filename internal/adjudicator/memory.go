@@ -5,18 +5,18 @@ import (
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
-// share binds the caches to their pool of b, and reserves the history in b
-// only when this term owns it. When waitApplied is nil, every entry counts as
-// applied.
+// share binds the caches to their pool of b and opens typed Accounts for the
+// caches and, when this term owns it, the history. When waitApplied is nil,
+// every entry counts as applied.
 func (a *Adjudicator) share(b *memlimit.Budget, ownHistory bool) {
 	if b == nil {
 		return
 	}
 	pool := b.Caches()
-	bm, st, cons := pool.Account(), pool.Account(), pool.Account()
+	bm, st, cons := b.Account(memlimit.AdjudicatorCaches), b.Account(memlimit.AdjudicatorCaches), b.Account(memlimit.AdjudicatorCaches)
 	a.accounts = []*memlimit.Account{bm, st, cons}
 	if ownHistory {
-		hist := b.Reservation()
+		hist := b.Account(memlimit.CommitHistory)
 		a.accounts = append(a.accounts, hist)
 		a.hist.Reserve(hist)
 	}

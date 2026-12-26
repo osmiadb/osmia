@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -30,7 +31,10 @@ const cacheShards = 16
 type ChunkCache struct {
 	capacity int64
 	pool     *memlimit.Class
-	bytes    atomic.Int64
+	// mem, when non-nil, tracks bytes. Account.mu is a leaf lock acquired
+	// under cacheShard.mu on duplicate rollback and eviction.
+	mem   *memlimit.Account
+	bytes atomic.Int64
 	// clock counts the uses of the chunks, so that an eviction finds the
 	// least recently used chunk of all the shards.
 	clock  atomic.Uint64
@@ -73,17 +77,29 @@ func NewChunkCache(capacityBytes int64) *ChunkCache {
 }
 
 // NewPooledChunkCache returns an empty ChunkCache whose capacity is the limit
-// of pool, or DefaultCacheBytes when pool is nil.
-func NewPooledChunkCache(pool *memlimit.Class) *ChunkCache {
+// of pool, or DefaultCacheBytes when pool is nil or unlimited. When mem is
+// non-nil, it tracks the live bytes held in the cache.
+func NewPooledChunkCache(pool *memlimit.Class, mem *memlimit.Account) *ChunkCache {
 	c := NewChunkCache(DefaultCacheBytes)
 	c.pool = pool
+	c.mem = mem
 	return c
+}
+
+// Close releases the memory account of c.
+func (c *ChunkCache) Close() {
+	if c == nil {
+		return
+	}
+	c.mem.Close()
 }
 
 // limit returns the capacity of c now.
 func (c *ChunkCache) limit() int64 {
 	if c.pool != nil {
-		return c.pool.Limit()
+		if l := c.pool.Limit(); l != math.MaxInt64 {
+			return l
+		}
 	}
 	return c.capacity
 }
@@ -132,6 +148,7 @@ func (c *ChunkCache) put(k cacheKey, b *block) {
 	defer s.mu.Unlock()
 	if _, ok := s.items[k]; ok {
 		c.bytes.Add(-size)
+		c.mem.Add(-size)
 		return
 	}
 	s.items[k] = s.order.PushFront(&cacheItem{key: k, blk: b, size: size, stamp: c.clock.Add(1)})
@@ -157,6 +174,7 @@ func (c *ChunkCache) reserve(size int64) bool {
 		held := c.bytes.Load()
 		if held+size <= c.limit() {
 			if c.bytes.CompareAndSwap(held, held+size) {
+				c.mem.Add(size)
 				return true
 			}
 			continue
@@ -194,6 +212,7 @@ func (c *ChunkCache) evictOne() bool {
 			s.order.Remove(e)
 			delete(s.items, it.key)
 			c.bytes.Add(-it.size)
+			c.mem.Add(-it.size)
 		}
 		s.mu.Unlock()
 		if e != nil {

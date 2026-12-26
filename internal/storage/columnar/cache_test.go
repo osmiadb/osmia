@@ -176,7 +176,7 @@ func TestConcurrentPutsKeepTheBound(t *testing.T) {
 func TestAPooledCacheFollowsTheLimitOfItsPool(t *testing.T) {
 	b := memlimit.NewBudget(256 << 20)
 	pool := b.Chunks()
-	c := NewPooledChunkCache(pool)
+	c := NewPooledChunkCache(pool, b.Account(memlimit.ColumnarChunkCache))
 	if c.limit() != 8<<20 {
 		t.Fatalf("the capacity is %d, want the limit of the pool %d", c.limit(), 8<<20)
 	}
@@ -187,7 +187,7 @@ func TestAPooledCacheFollowsTheLimitOfItsPool(t *testing.T) {
 	if got, _ := held(c); got < 6<<20 {
 		t.Fatalf("the cache holds %d bytes, want most of its capacity", got)
 	}
-	r := b.Reservation()
+	r := b.Account(memlimit.CommitHistory)
 	r.Add(1 << 40)
 	c.put(keyOf(2, 0, 0), sizedBlock(size))
 	if got, _ := held(c); got > pool.Limit() || c.Bytes() != got {
@@ -199,10 +199,58 @@ func TestAPooledCacheFollowsTheLimitOfItsPool(t *testing.T) {
 	r.Close()
 }
 
+// TestPooledChunkCacheAccountMatchesBytes verifies that Used(ColumnarChunkCache)
+// equals ChunkCache.Bytes() after puts and evictions under both a finite
+// budget and NewBudget(0), and drops to 0 on Close.
+func TestPooledChunkCacheAccountMatchesBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		budget    int64
+		wantLimit int64
+		wantHas   bool
+		chunkSize int
+		puts      int
+	}{
+		{name: "limited_256MiB", budget: 256 << 20, wantLimit: 8 << 20, wantHas: true, chunkSize: 1536 << 10, puts: 7},
+		{name: "unlimited_0", budget: 0, wantLimit: DefaultCacheBytes, wantHas: false, chunkSize: 12 << 20, puts: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := memlimit.NewBudget(tc.budget)
+			if b.HasLimit() != tc.wantHas {
+				t.Fatalf("HasLimit() = %t, want %t", b.HasLimit(), tc.wantHas)
+			}
+			c := NewPooledChunkCache(b.Chunks(), b.Account(memlimit.ColumnarChunkCache))
+			if got := c.limit(); got != tc.wantLimit {
+				t.Fatalf("limit() = %d, want %d", got, tc.wantLimit)
+			}
+			var inserted int64
+			for i := range tc.puts {
+				blk := sizedBlock(tc.chunkSize)
+				inserted += blk.memSize()
+				c.put(keyOf(1, uint32(i), 0), blk)
+				if got, want := b.Used(memlimit.ColumnarChunkCache), c.Bytes(); got != want {
+					t.Fatalf("after put %d: Used(ColumnarChunkCache) = %d, ChunkCache.Bytes() = %d", i, got, want)
+				}
+			}
+			total, _ := held(c)
+			if c.Bytes() >= inserted {
+				t.Fatalf("expected eviction after %d puts: bytes=%d inserted=%d", tc.puts, c.Bytes(), inserted)
+			}
+			if got := b.Used(memlimit.ColumnarChunkCache); got != c.Bytes() || got != total || got > tc.wantLimit {
+				t.Fatalf("after evictions: Used=%d Bytes=%d held=%d limit=%d", got, c.Bytes(), total, tc.wantLimit)
+			}
+			c.Close()
+			if got := b.Used(memlimit.ColumnarChunkCache); got != 0 {
+				t.Fatalf("after Close: Used(ColumnarChunkCache) = %d, want 0", got)
+			}
+		})
+	}
+}
+
 // TestACacheWithNoPoolHasTheDefaultCapacity checks the capacity of a pooled
 // cache of a node with no budget.
 func TestACacheWithNoPoolHasTheDefaultCapacity(t *testing.T) {
-	if got := NewPooledChunkCache(nil).limit(); got != DefaultCacheBytes {
+	if got := NewPooledChunkCache(nil, nil).limit(); got != DefaultCacheBytes {
 		t.Fatalf("the capacity is %d, want %d", got, DefaultCacheBytes)
 	}
 }

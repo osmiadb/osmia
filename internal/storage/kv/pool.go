@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -21,11 +22,14 @@ type PoolOptions struct {
 	// block cache. 0 means no budget, and the cache takes the size of the
 	// build for no memory limit.
 	MemoryBudget int64
-	// Memtables, when it is not nil, is the pool of the node budget that
-	// bounds the memory of the active and frozen memtables of all the
-	// stores on the Pool. When it is nil, the Pool enforces a fixed 256 MiB
-	// internal bound.
+	// Memtables, when it is not nil and has a finite limit, is the pool of the
+	// node budget that bounds the memory of the active and frozen memtables of
+	// all the stores on the Pool. When it is nil or unlimited, the Pool
+	// enforces a fixed 256 MiB internal bound.
 	Memtables *memlimit.Class
+	// MemtableAccount, when it is not nil, tracks the combined active and
+	// frozen memtable bytes across all stores on the Pool.
+	MemtableAccount *memlimit.Account
 	// Files, when it is not nil, is the pool of the open files that the
 	// stores of the Pool share with the other stores of the node, such as
 	// the Columnar Stores and the Stream layers. When it is nil, NewPool
@@ -79,11 +83,16 @@ func NewPool(o PoolOptions) *Pool {
 	}
 	var limit func() int64
 	if o.Memtables != nil {
-		limit = func() int64 { return testport.Threshold(o.Memtables.Limit(), smallMemtablesMax) }
+		limit = func() int64 {
+			if l := o.Memtables.Limit(); l != math.MaxInt64 {
+				return testport.Threshold(l, smallMemtablesMax)
+			}
+			return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax)
+		}
 	} else {
 		limit = func() int64 { return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax) }
 	}
-	return newPool(f, limit, o.Files)
+	return newPool(f, limit, o.MemtableAccount, o.Files)
 }
 
 // memtablesWithoutMemoryLimit bounds the combined active and frozen memtables
@@ -96,10 +105,10 @@ const memtablesWithoutMemoryLimit = storagefixed.BlockCacheSizeWithoutMemoryLimi
 // memtable backpressure without excessive flushing.
 const smallMemtablesMax = 128 << 10
 
-func newPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
+func newPool(f base.Fixed, memtables func() int64, memAcct *memlimit.Account, files *filepool.Pool) *Pool {
 	return &Pool{
 		fixed: f,
-		ep:    engine.NewPool(f, memtables, files),
+		ep:    engine.NewPool(f, memtables, memAcct, files),
 		pacer: newPacer(f.BackgroundSpeed),
 		steps: newPoolStepGate(),
 	}

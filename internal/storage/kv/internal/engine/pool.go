@@ -3,6 +3,7 @@ package engine
 import (
 	"sync/atomic"
 
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
@@ -24,11 +25,12 @@ type Pool struct {
 // NewPool allocates a Pool bounded by the node-wide limits in f. memtables
 // returns the limit of the memory of the active and frozen memtables of all
 // the engines of the Pool, which can change over time. When it is nil, that
-// memory has no limit but the memtables of each engine. files is the pool of
-// the open files that the engines share with the other stores of the node.
-// When it is nil, NewPool makes one of f.OpenFilesMax files, and Close
-// closes it.
-func NewPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
+// memory has no limit but the memtables of each engine. memAcct, when non-nil,
+// tracks the combined active and frozen memtable bytes across all engines of
+// the Pool. files is the pool of the open files that the engines share with
+// the other stores of the node. When it is nil, NewPool makes one of
+// f.OpenFilesMax files, and Close closes it.
+func NewPool(f base.Fixed, memtables func() int64, memAcct *memlimit.Account, files *filepool.Pool) *Pool {
 	owns := files == nil
 	if owns {
 		files = filepool.New(int(f.OpenFilesMax))
@@ -38,7 +40,7 @@ func NewPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
 		files:     files,
 		ownsFiles: owns,
 		pins:      newPinPool(f.PinnedMemtableMemoryMax),
-		mem:       newMemPool(memtables),
+		mem:       newMemPool(memtables, memAcct),
 	}
 }
 
@@ -73,10 +75,12 @@ func (p *Pool) NotifyBroken() {
 	p.mem.notifyBroken()
 }
 
-// Close disables memory gating, wakes registered listeners, and closes the
-// pool of open files when NewPool made it.
+// Close disables memory gating, wakes registered listeners, releases the
+// memtable memory account, and closes the pool of open files when NewPool made
+// it.
 func (p *Pool) Close() error {
 	p.NotifyBroken()
+	p.mem.closeAccount()
 	if !p.ownsFiles {
 		return nil
 	}

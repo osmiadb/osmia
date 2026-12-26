@@ -108,12 +108,12 @@ type Config struct {
 	StrictClientDiskFullPolicy bool
 
 	// Memory, when it is not nil, is the budget of the memory of the node.
-	// The history holds its memory there as a reservation, and the caches
+	// The history holds its memory in a CommitHistory account, and the caches
 	// of the bitmap chunks, of the state of the Streams, and of the
-	// schedulers of the Consumers hold theirs in its pool of the caches.
-	// While that pool is over its limit, each of them keeps itself within
-	// its part of the pool; see memlimit.Class.OverPart. StopWaiting gives
-	// back what they hold.
+	// schedulers of the Consumers hold theirs in AdjudicatorCaches accounts of
+	// its pool of the caches. While that pool is over its limit, each of them
+	// keeps itself within its part of the pool; see memlimit.Class.OverPart.
+	// StopWaiting gives back what they hold.
 	Memory *memlimit.Budget
 
 	// Optional cache budget overrides; zero uses the default (or small-threshold)

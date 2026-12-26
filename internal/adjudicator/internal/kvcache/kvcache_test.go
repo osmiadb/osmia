@@ -647,9 +647,10 @@ func everyLSN(logentry.LSN) bool { return true }
 // items down to the part of the Cache, which is half of the limit for two
 // owners, and raises the floor. The Account of the Cache holds its bytes.
 func TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode(t *testing.T) {
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	c := New(0, 1<<30)
-	c.Share(pool, pool.Account(), everyLSN)
+	c.Share(pool, b.Account(memlimit.AdjudicatorCaches), everyLSN)
 	value := bytes.Repeat([]byte{1}, 64<<10)
 	for i := range 64 {
 		c.PutPoint(fmt.Appendf(nil, "k%03d", i), value, logentry.LSN(i+1))
@@ -657,7 +658,7 @@ func TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode(t *testing.T) {
 	if len(c.items) != 64 || pool.Used() != c.Bytes() {
 		t.Fatalf("the cache holds %d items, and the pool %d of its %d bytes, want 64 and all", len(c.items), pool.Used(), c.Bytes())
 	}
-	pool.Account().Add(pool.Limit())
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	c.PutPoint([]byte("k064"), value, 65)
 	size := c.head.size
 	want := int(pool.Limit() / 2 / size)
@@ -673,13 +674,14 @@ func TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode(t *testing.T) {
 // every entry counts as applied.
 func TestThePoolKeepsTheNewestItemOverThePart(t *testing.T) {
 	const extra = 197
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	c := New(0, 1<<30)
-	c.Share(pool, pool.Account(), everyLSN)
+	c.Share(pool, b.Account(memlimit.AdjudicatorCaches), everyLSN)
 	for range extra {
-		pool.Account()
+		b.Account(memlimit.AdjudicatorCaches)
 	}
-	pool.Account().Add(pool.Limit())
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	part := pool.Limit() / (extra + 2)
 	value := bytes.Repeat([]byte{1}, 64<<10)
 	c.PutPoint([]byte("k1"), value, 1)
@@ -696,17 +698,18 @@ func TestThePoolKeepsTheNewestItemOverThePart(t *testing.T) {
 // keeping the unapplied items that fit within maxBytes.
 func TestCacheKeepsMaxBytesForUnappliedItems(t *testing.T) {
 	const extra = 197
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	value := bytes.Repeat([]byte{1}, 64<<10)
 	key := []byte("k001")
 	sz := (&Item{id: PointID(key), key: key, value: opt.Some(value)}).sizeOf()
 	maxBytes := 3 * sz
 	c := New(0, maxBytes)
-	c.Share(pool, pool.Account(), func(logentry.LSN) bool { return false })
+	c.Share(pool, b.Account(memlimit.AdjudicatorCaches), func(logentry.LSN) bool { return false })
 	for range extra {
-		pool.Account()
+		b.Account(memlimit.AdjudicatorCaches)
 	}
-	pool.Account().Add(pool.Limit())
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	for i := range 5 {
 		c.PutPoint(fmt.Appendf(nil, "k%03d", i+1), value, logentry.LSN(i+1))
 	}
@@ -722,11 +725,12 @@ func TestCacheKeepsMaxBytesForUnappliedItems(t *testing.T) {
 // those entries alone, so its floor stays at the last applied LSN or below
 // it, and of the other items over its part once their entries are applied.
 func TestThePoolTakesNoItemThatTheShardHasNotApplied(t *testing.T) {
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	applied := logentry.LSN(10)
 	c := New(0, 1<<30)
-	c.Share(pool, pool.Account(), func(lsn logentry.LSN) bool { return lsn <= applied })
-	pool.Account().Add(pool.Limit())
+	c.Share(pool, b.Account(memlimit.AdjudicatorCaches), func(lsn logentry.LSN) bool { return lsn <= applied })
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	value := bytes.Repeat([]byte{1}, 64<<10)
 	put := func(i int) { c.PutPoint(fmt.Appendf(nil, "k%03d", i), value, logentry.LSN(i)) }
 	for i := range 100 {

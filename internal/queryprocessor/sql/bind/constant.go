@@ -25,7 +25,7 @@ import (
 // offset of the first part of e that is not a constant. A constant whose
 // value the statement would refuse fails as the statement does.
 func Constant(e syntax.Expr) (types.Value, types.Type, error) {
-	if err := checkConstant(e); err != nil {
+	if err := checkConstant(e, scalarCastOnly); err != nil {
 		return types.Value{}, types.Type{}, err
 	}
 	b := exprBinder(newBinder(bindConfig{}, nil, 0))
@@ -47,9 +47,19 @@ type unbounded struct{}
 func (unbounded) Pass(int) error          { return nil }
 func (unbounded) RecordComputedValue(int) {}
 
+// constantCastRule selects which CAST targets checkConstant accepts.
+type constantCastRule uint8
+
+const (
+	scalarCastOnly constantCastRule = iota
+	anyCastTarget
+)
+
 // checkConstant returns the INVALID_REQUEST error of the first part of e
-// that is not a constant, as Constant says, or nil.
-func checkConstant(e syntax.Expr) error {
+// that is not a constant, as Constant says (when casts is scalarCastOnly) or
+// allowing non-scalar CAST targets such as Nullable (when casts is
+// anyCastTarget), or nil.
+func checkConstant(e syntax.Expr, casts constantCastRule) error {
 	switch e := e.(type) {
 	case *syntax.Literal, *syntax.TypedLiteral:
 		return nil
@@ -57,41 +67,41 @@ func checkConstant(e syntax.Expr) error {
 		if _, ok := typerule.NegativeNumber(e); ok {
 			return nil
 		}
-		return notConstant(e.At, dberr.Sprintf("an operator"))
+		return notConstant(e.At, dberr.Sprintf("an operator"), casts)
 	case *syntax.Cast:
-		if e.Type.Kind < syntax.TypeBool || e.Type.Kind > syntax.TypeJSON {
-			return notConstant(e.Type.At, dberr.Sprintf("a CAST to a type that is not a scalar type of the DB"))
+		if casts == scalarCastOnly && (e.Type.Kind < syntax.TypeBool || e.Type.Kind > syntax.TypeJSON) {
+			return notConstant(e.Type.At, dberr.Sprintf("a CAST to a type that is not a scalar type of the DB"), casts)
 		}
-		return checkConstant(e.X)
+		return checkConstant(e.X, casts)
 	case *syntax.ArrayLit:
-		return checkConstants(e.Elems)
+		return checkConstants(e.Elems, casts)
 	case *syntax.StructLit:
 		for _, f := range e.Fields {
-			if err := checkConstant(f.X); err != nil {
+			if err := checkConstant(f.X, casts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case *syntax.MapLit:
-		if err := checkConstants(e.Keys); err != nil {
+		if err := checkConstants(e.Keys, casts); err != nil {
 			return err
 		}
-		return checkConstants(e.Values)
+		return checkConstants(e.Values, casts)
 	case *syntax.ColumnRef:
-		return notConstant(e.Pos(), dberr.Sprintf("a column"))
+		return notConstant(e.Pos(), dberr.Sprintf("a column"), casts)
 	case *syntax.Param:
-		return notConstant(e.At, dberr.Sprintf("a parameter"))
+		return notConstant(e.At, dberr.Sprintf("a parameter"), casts)
 	case *syntax.Call:
-		return notConstant(e.Pos(), dberr.Sprintf("a function"))
+		return notConstant(e.Pos(), dberr.Sprintf("a function"), casts)
 	case *syntax.Subquery, *syntax.Exists, *syntax.ArrayQuery:
-		return notConstant(e.Pos(), dberr.Sprintf("a query"))
+		return notConstant(e.Pos(), dberr.Sprintf("a query"), casts)
 	}
-	return notConstant(e.Pos(), dberr.Sprintf("an operator"))
+	return notConstant(e.Pos(), dberr.Sprintf("an operator"), casts)
 }
 
-func checkConstants(es []syntax.Expr) error {
+func checkConstants(es []syntax.Expr, casts constantCastRule) error {
 	for _, e := range es {
-		if err := checkConstant(e); err != nil {
+		if err := checkConstant(e, casts); err != nil {
 			return err
 		}
 	}
@@ -99,7 +109,12 @@ func checkConstants(es []syntax.Expr) error {
 }
 
 // notConstant returns the INVALID_REQUEST error of a part of an expression
-// at the offset at that is not a constant. what says what the part is.
-func notConstant(at int, what dberr.Msg) error {
-	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, a string, a bytes literal, a typed literal, CAST of a constant to a scalar type, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what))
+// at the offset at that is not a constant. what says what the part is, and
+// casts selects whether the hint restricts CAST targets to scalar types.
+func notConstant(at int, what dberr.Msg, casts constantCastRule) error {
+	castHint := dberr.ConstMsg("CAST of a constant to a scalar type")
+	if casts == anyCastTarget {
+		castHint = "CAST of a constant"
+	}
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, a string, a bytes literal, a typed literal, %s, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what, dberr.Const(castHint)))
 }

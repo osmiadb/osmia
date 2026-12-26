@@ -2,6 +2,7 @@ package bind
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -50,50 +51,19 @@ func tableHasTTL(t *catalog.Table) bool {
 	return false
 }
 
-func hasTTLLinkedRef(t *catalog.Table, pred func(catalog.LinkedTableColumnRef) bool) bool {
-	if spec, ok := t.RowTTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
-		return true
-	}
-	for _, c := range t.Columns {
-		if spec, ok := c.TTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
-			return true
-		}
-	}
-	return false
-}
-
 // collectTTLDependents walks IncomingTableLinks backwards from targetDef
 // (through Reads so concurrent TTL declarations conflict) and returns every
 // other table that declares a row or column TTL.
-func collectTTLDependents(b alterBinder, targetID catalog.ObjectID, targetDef *catalog.Table) ([]ttlDependent, error) {
-	if targetDef == nil || len(targetDef.IncomingTableLinks) == 0 {
-		return nil, nil
-	}
-	visited := map[catalog.ObjectID]bool{targetID: true}
-	type item struct {
-		id   catalog.ObjectID
-		full string
-		def  *catalog.Table
-	}
-	queue := []item{{id: targetID, def: targetDef}}
+func collectTTLDependents(b alterBinder, targetDef *catalog.Table) ([]ttlDependent, error) {
 	var out []ttlDependent
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, in := range cur.def.IncomingTableLinks {
-			if in.ChildKind != catalog.KindTable || visited[in.Table] {
-				continue
-			}
-			visited[in.Table] = true
-			def, err := b.readTable(in.Table)
-			if err != nil {
-				return nil, err
-			}
-			if tableHasTTL(def) {
-				out = append(out, ttlDependent{id: in.Table, full: in.TableName, def: def})
-			}
-			queue = append(queue, item{id: in.Table, full: in.TableName, def: def})
+	err := catalog.WalkIncomingTables(targetDef, b.readTable, func(in catalog.IncomingTableLink, def *catalog.Table) (bool, error) {
+		if tableHasTTL(def) {
+			out = append(out, ttlDependent{id: in.Table, full: in.TableName, def: def})
 		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -120,7 +90,7 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 			return err
 		}
 		t.RowTTL = opt.Some(catalog.TableTTLSpec{
-			Expr:                catalog.Expression{SQL: ttlExprSQL(act.TTL, act.TTLText)},
+			Expr:                catalog.Expression{SQL: act.TTLText},
 			ReferencedColumnIDs: refCols,
 			LinkedRefs:          linked,
 		})
@@ -144,8 +114,8 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 			return err
 		}
 		t.Columns[pos].TTL = opt.Some(catalog.ColumnTTLSpec{
-			Expr:                catalog.Expression{SQL: ttlExprSQL(act.TTL, act.TTLText)},
-			SetExpr:             catalog.Expression{SQL: ttlExprSQL(act.TTLSet, act.TTLSetText)},
+			Expr:                catalog.Expression{SQL: act.TTLText},
+			SetExpr:             catalog.Expression{SQL: act.TTLSetText},
 			ReferencedColumnIDs: refCols,
 			LinkedRefs:          linked,
 		})
@@ -185,8 +155,8 @@ func bindAddColumnTTL(b alterBinder, a *alteration, c *syntax.ColumnDef, colPos 
 		return err
 	}
 	t.Columns[pos].TTL = opt.Some(catalog.ColumnTTLSpec{
-		Expr:                catalog.Expression{SQL: ttlExprSQL(c.TTL, c.TTLText)},
-		SetExpr:             catalog.Expression{SQL: ttlExprSQL(c.TTLSet, c.TTLSetText)},
+		Expr:                catalog.Expression{SQL: c.TTLText},
+		SetExpr:             catalog.Expression{SQL: c.TTLSetText},
 		ReferencedColumnIDs: refCols,
 		LinkedRefs:          linked,
 	})
@@ -206,15 +176,15 @@ func checkDropLinkTTL(b alterBinder, a *alteration, linkID catalog.LinkID, linkI
 		return r.OwnerTable == ownerID && r.Link == linkID
 	}
 	what := dberr.Sprintf("DROP LINK %s of the table %s", linkIdent, qualifiedIdent(a.full))
-	if hasTTLLinkedRef(oldTbl, pred) {
+	if oldTbl.HasTTLLinkedRef(pred) {
 		return ttlDependentErr(what, a.full)
 	}
-	deps, err := collectTTLDependents(b, ownerID, oldTbl)
+	deps, err := collectTTLDependents(b, oldTbl)
 	if err != nil {
 		return err
 	}
 	for _, d := range deps {
-		if hasTTLLinkedRef(d.def, pred) {
+		if d.def.HasTTLLinkedRef(pred) {
 			return ttlDependentErr(what, d.full)
 		}
 	}
@@ -251,12 +221,12 @@ func checkDropColumnTTL(b alterBinder, a *alteration, col catalog.Column) error 
 			}
 		}
 	}
-	deps, err := collectTTLDependents(b, ownerID, oldTbl)
+	deps, err := collectTTLDependents(b, oldTbl)
 	if err != nil {
 		return err
 	}
 	for _, d := range deps {
-		if hasTTLLinkedRef(d.def, pred) {
+		if d.def.HasTTLLinkedRef(pred) {
 			return ttlDependentErr(what, d.full)
 		}
 	}
@@ -312,7 +282,7 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 		tid, hasCol := r.TargetColumn.Get()
 		return hasCol && r.TargetTable == defTbl.ID && tid == changedCol.ID
 	}
-	deps, err := collectTTLDependents(b, defTbl.ID, oldTbl)
+	deps, err := collectTTLDependents(b, oldTbl)
 	if err != nil {
 		return err
 	}
@@ -321,7 +291,7 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 		if i := slices.IndexFunc(a.peers, func(p catalog.TableDefinition) bool { return p.Def.ID == d.id }); i >= 0 {
 			target = a.peers[i].Def
 		}
-		if !hasTTLLinkedRef(target, pred) {
+		if !target.HasTTLLinkedRef(pred) {
 			continue
 		}
 		if spec, ok := target.RowTTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
@@ -350,11 +320,12 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 	return nil
 }
 
-// checkTTLAfterAddUnique fails with DEPENDENTS_EXIST (objectType = "TABLE")
-// when adding a UNIQUE constraint over uniqueCols violates the SET NULL-only
-// rule of a column TTL on any column in uniqueCols.
-func checkTTLAfterAddUnique(b alterBinder, t *catalog.Table, uniqueCols []catalog.ColumnID, full string) error {
-	for _, colID := range uniqueCols {
+// checkTTLForColumns fails with DEPENDENTS_EXIST (objectType = "TABLE") when
+// any column in cols has a column TTL whose replacement expression fails to
+// bind under t (for example after ADD UNIQUE, ADD LINK ... ENFORCED, or
+// ADD CHECK).
+func checkTTLForColumns(b alterBinder, t *catalog.Table, cols []catalog.ColumnID, full string, action dberr.ConstMsg) error {
+	for _, colID := range cols {
 		pos, found := t.ColumnIndex(colID)
 		if !found {
 			continue
@@ -369,8 +340,31 @@ func checkTTLAfterAddUnique(b alterBinder, t *catalog.Table, uniqueCols []catalo
 			return err
 		}
 		if _, err := bindTTLSetExpr(ddlBinder(b), t, full, pos, se); err != nil {
-			return ttlDependentCauseErr(err, dberr.Sprintf("ADD UNIQUE on the column %s of the table %s", dberr.IdentOf(col), qualifiedIdent(full)), full)
+			return ttlDependentCauseErr(err, dberr.Sprintf("%s on the column %s of the table %s", dberr.Const(action), dberr.IdentOf(col), qualifiedIdent(full)), full)
 		}
+	}
+	return nil
+}
+
+// checkTTLForAddedCheck re-checks the column TTL replacement rule for the
+// column read solely by ck when ck is a single-column CHECK constraint.
+func checkTTLForAddedCheck(b alterBinder, t *catalog.Table, ck catalog.Check, full string) error {
+	if !slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.TTL.IsSome() }) {
+		return nil
+	}
+	e, err := parseKept(tableDef{t}, ck.Condition.SQL)
+	if err != nil {
+		return err
+	}
+	reads := map[int]bool{}
+	if _, err := ddlBinder(b).checkCondition(e, defRow(tableDef{t}, full), reads); err != nil {
+		return err
+	}
+	if len(reads) != 1 {
+		return nil
+	}
+	for pos := range reads {
+		return checkTTLForColumns(b, t, []catalog.ColumnID{t.Columns[pos].ID}, full, "ADD CHECK")
 	}
 	return nil
 }
@@ -386,13 +380,13 @@ func renameColumnInTTLPeers(b alterBinder, a *alteration, colID catalog.ColumnID
 		tid, hasCol := r.TargetColumn.Get()
 		return hasCol && r.TargetTable == oldTbl.ID && tid == colID
 	}
-	deps, err := collectTTLDependents(b, oldTbl.ID, oldTbl)
+	deps, err := collectTTLDependents(b, oldTbl)
 	if err != nil {
 		return err
 	}
 	use := nameUse{table: oldTbl.ID, column: colID}
 	for _, d := range deps {
-		if !hasTTLLinkedRef(d.def, pred) {
+		if !d.def.HasTTLLinkedRef(pred) {
 			continue
 		}
 		pd, err := b.peer(a, d.id, d.full)
@@ -400,12 +394,13 @@ func renameColumnInTTLPeers(b alterBinder, a *alteration, colID catalog.ColumnID
 			return err
 		}
 		err = b.keptNames(tableDef{d.def}, d.full, func(k keptText, names []namedAt) error {
-			if k.kind != keptRowTTL && k.kind != keptColumnTTL {
-				return nil
-			}
-			sql := k.sql(tableDef{d.def})
-			if text := renameIn(sql, names, use, to); text != sql {
-				k.set(tableDef{pd}, text)
+			switch k.(type) {
+			case keptRowTTL, keptColumnTTL:
+				sql := k.sql(tableDef{d.def})
+				if text := renameIn(sql, names, use, to); text != sql {
+					k.set(tableDef{pd}, text)
+				}
+			case keptGenerated, keptCheck:
 			}
 			return nil
 		})
@@ -431,7 +426,10 @@ func renameFieldInTTLs(b alterBinder, a *alteration, col catalog.Column, path []
 		if err != nil {
 			return catalog.Expression{}, err
 		}
-		names := fieldNamesAt(e, cat, target, targetFull, defTbl.ID, col, path)
+		names, err := fieldNamesAt(e, cat, target, targetFull, defTbl.ID, col, path)
+		if err != nil {
+			return catalog.Expression{}, err
+		}
 		if len(names) == 0 {
 			return x, nil
 		}
@@ -472,12 +470,12 @@ func renameFieldInTTLs(b alterBinder, a *alteration, col catalog.Column, path []
 		tid, hasCol := r.TargetColumn.Get()
 		return hasCol && r.TargetTable == defTbl.ID && tid == col.ID
 	}
-	deps, err := collectTTLDependents(b, defTbl.ID, oldTbl)
+	deps, err := collectTTLDependents(b, oldTbl)
 	if err != nil {
 		return err
 	}
 	for _, d := range deps {
-		if !hasTTLLinkedRef(d.def, pred) {
+		if !d.def.HasTTLLinkedRef(pred) {
 			continue
 		}
 		pd, err := b.peer(a, d.id, d.full)
@@ -495,25 +493,9 @@ func renameFieldInTTLs(b alterBinder, a *alteration, col catalog.Column, path []
 // fieldNamesAt returns every identifier in e (parsed for owner at ownerFull)
 // selecting path within targetCol on targetID, either directly or across LINK
 // hops resolved through cat.
-func fieldNamesAt(e syntax.Expr, cat catalog.Reader, owner *catalog.Table, ownerFull string, targetID catalog.ObjectID, targetCol catalog.Column, path []string) []*syntax.Ident {
+func fieldNamesAt(e syntax.Expr, cat catalog.Reader, owner *catalog.Table, ownerFull string, targetID catalog.ObjectID, targetCol catalog.Column, path []string) ([]*syntax.Ident, error) {
 	ownerSchema, ownerShort := catalog.SplitName(ownerFull)
-	var out []*syntax.Ident
-	follow := func(typ types.Type, at []string, name *syntax.Ident) (types.Type, []string, bool) {
-		t := typ.NonNull()
-		if t.Kind() != types.Struct {
-			return types.Type{}, nil, false
-		}
-		i := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.Name == name.Name })
-		if i < 0 {
-			return types.Type{}, nil, false
-		}
-		at = append(slices.Clone(at), name.Name)
-		if slices.Equal(at, path) && !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-		return t.Fields()[i].Type, at, true
-	}
-	resolveTarget := func(ref *syntax.ColumnRef) (types.Type, []string, bool) {
+	return walkFieldNames(e, path, func(ref *syntax.ColumnRef, follow fieldFollow) (types.Type, []string, bool, error) {
 		parts := ref.Parts
 		switch {
 		case len(parts) > 2 && parts[0].Name == ownerSchema && parts[1].Name == ownerShort:
@@ -525,7 +507,7 @@ func fieldNamesAt(e syntax.Expr, cat catalog.Reader, owner *catalog.Table, owner
 		for i, p := range parts {
 			if pos, ok := cur.ColumnIndexByName(p.Name); ok && cur.Columns[pos].Stage == catalog.StagePublic {
 				if cur.ID != targetID || cur.Columns[pos].ID != targetCol.ID {
-					return types.Type{}, nil, false
+					return types.Type{}, nil, false, nil
 				}
 				typ, at, ok := targetCol.Type, []string{}, true
 				for _, fp := range parts[i+1:] {
@@ -533,62 +515,22 @@ func fieldNamesAt(e syntax.Expr, cat catalog.Reader, owner *catalog.Table, owner
 						break
 					}
 				}
-				return typ, at, ok
+				return typ, at, ok, nil
 			}
 			lnk, ok := cur.LinkByName(p.Name)
 			if !ok || lnk.Stage != catalog.StagePublic {
-				return types.Type{}, nil, false
+				return types.Type{}, nil, false, nil
 			}
 			d, found, err := cat.Descriptor(lnk.TargetTable)
-			if err != nil || !found {
-				return types.Type{}, nil, false
+			if err != nil {
+				return types.Type{}, nil, false, err
 			}
 			next, ok := d.(*catalog.Table)
-			if !ok {
-				return types.Type{}, nil, false
+			if !found || !ok {
+				return types.Type{}, nil, false, dberr.Internal(fmt.Errorf("the table %d, which a LINK names, has no definition", lnk.TargetTable))
 			}
 			cur = next
 		}
-		return types.Type{}, nil, false
-	}
-	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
-		switch n := n.(type) {
-		case *syntax.Query:
-			return syntax.WalkSkip
-		case *syntax.ColumnRef:
-			resolveTarget(n)
-		case *syntax.Fold:
-			ref, isRef := n.First.(*syntax.ColumnRef)
-			if !isRef {
-				return syntax.WalkContinue
-			}
-			typ, at, ok := resolveTarget(ref)
-			for _, st := range n.Steps {
-				if !ok {
-					return syntax.WalkContinue
-				}
-				switch st.Op {
-				case syntax.OpField:
-					typ, at, ok = follow(typ, at, st.Name)
-				case syntax.OpIndex:
-					switch t := typ.NonNull(); t.Kind() {
-					case types.Array:
-						typ = t.Elem()
-					case types.Map:
-						typ = t.Value()
-					case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-						types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
-						types.Interval, types.JSON, types.Struct, types.Nominal:
-						ok = false
-					}
-				case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
-					syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
-					syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpProject:
-					ok = false
-				}
-			}
-		}
-		return syntax.WalkContinue
+		return types.Type{}, nil, false, nil
 	})
-	return out
 }

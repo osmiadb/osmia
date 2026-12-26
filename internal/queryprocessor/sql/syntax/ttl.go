@@ -16,8 +16,7 @@ func parseParenthesizedTTLExpr(p *parser) (Expr, string) {
 func parseTableTTL(p *parser, c *SchemaElements) {
 	p.advance()
 	e, text := parseParenthesizedTTLExpr(p)
-	c.InTupleTTLs = append(c.InTupleTTLs, e)
-	c.InTupleTTLTexts = append(c.InTupleTTLTexts, text)
+	c.InTupleTTLs = append(c.InTupleTTLs, TTLClause{Expr: e, Text: text})
 }
 
 // parseColumnTTL parses an optional column-level TTL (<expression>) SET

@@ -253,7 +253,13 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.kind, Table: d.objectID(), Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	}
 	if a != nil && isTable {
-		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
+		added := t.Links[len(t.Links)-1]
+		if err := checkLinkIndexes(t, added, full); err != nil {
+			return err
+		}
+		if added.Enforced {
+			return checkTTLForColumns(alterBinder(b), t, added.Columns, full, "ADD LINK")
+		}
 	}
 	return nil
 }

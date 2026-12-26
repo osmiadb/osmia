@@ -258,55 +258,23 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 // d.def in its row or column TTL LinkedRefs. Tables in dropped are skipped so
 // DROP SCHEMA ... CASCADE co-drops a TTL table with its in-schema targets.
 func checkDropTableTTLDependents(tx Txn, d droppedTable, tables []droppedTable, dropped func(catalog.ObjectID) bool, what dberr.ConstMsg) error {
-	if len(d.def.IncomingTableLinks) == 0 {
-		return nil
-	}
 	targetID := d.def.ID
-	referencesTarget := func(tbl *catalog.Table) bool {
-		if spec, ok := tbl.RowTTL.Get(); ok {
-			if slices.ContainsFunc(spec.LinkedRefs, func(r catalog.LinkedTableColumnRef) bool { return r.TargetTable == targetID }) {
-				return true
-			}
+	refsTarget := func(r catalog.LinkedTableColumnRef) bool { return r.TargetTable == targetID }
+	lookup := func(id catalog.ObjectID) (*catalog.Table, error) {
+		if idx := slices.IndexFunc(tables, func(dt droppedTable) bool { return dt.def.ID == id }); idx >= 0 {
+			return tables[idx].def, nil
 		}
-		for _, c := range tbl.Columns {
-			if spec, ok := c.TTL.Get(); ok {
-				if slices.ContainsFunc(spec.LinkedRefs, func(r catalog.LinkedTableColumnRef) bool { return r.TargetTable == targetID }) {
-					return true
-				}
-			}
-		}
-		return false
+		return tableDef(tx, id)
 	}
-	visited := map[catalog.ObjectID]bool{targetID: true}
-	queue := []*catalog.Table{d.def}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, in := range cur.IncomingTableLinks {
-			if in.ChildKind != catalog.KindTable || visited[in.Table] {
-				continue
-			}
-			visited[in.Table] = true
-			var childDef *catalog.Table
-			if idx := slices.IndexFunc(tables, func(dt droppedTable) bool { return dt.def.ID == in.Table }); idx >= 0 {
-				childDef = tables[idx].def
-			} else {
-				var err error
-				childDef, err = tableDef(tx, in.Table)
-				if err != nil {
-					return err
-				}
-			}
-			if !dropped(in.Table) && referencesTarget(childDef) {
-				ownerID := qualifiedIdent(in.TableName)
-				return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the table %s, which the TTL of the table %s references; drop or change that TTL first, or in the same transaction", dberr.Const(what), qualifiedIdent(d.full), ownerID),
-					dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-					dberr.FieldIdent(reasons.MetadataObjectName, ownerID))
-			}
-			queue = append(queue, childDef)
+	return catalog.WalkIncomingTables(d.def, lookup, func(in catalog.IncomingTableLink, childDef *catalog.Table) (bool, error) {
+		if !dropped(in.Table) && childDef.HasTTLLinkedRef(refsTarget) {
+			ownerID := qualifiedIdent(in.TableName)
+			return false, dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the table %s, which the TTL of the table %s references; drop or change that TTL first, or in the same transaction", dberr.Const(what), qualifiedIdent(d.full), ownerID),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
+				dberr.FieldIdent(reasons.MetadataObjectName, ownerID))
 		}
-	}
-	return nil
+		return true, nil
+	})
 }
 
 // tableLinkedTable returns the DEPENDENTS_EXIST error of the statement what

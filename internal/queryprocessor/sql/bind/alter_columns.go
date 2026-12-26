@@ -325,13 +325,21 @@ func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error
 	}
 	use := nameUse{table: a.def.objectID(), column: col.ID}
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
-		if k.kind == keptRowTTL || k.kind == keptColumnTTL || k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
+		switch k := k.(type) {
+		case keptRowTTL, keptColumnTTL:
 			return nil
-		}
-		if k.kind == keptCheck {
+		case keptGenerated:
+			if k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
+				return nil
+			}
+			return dependentsExist(dberr.IdentOf(col), full, objColumn, dberr.IdentOf(def.Columns[k.col]))
+		case keptCheck:
+			if !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
+				return nil
+			}
 			return dependentsExist(dberr.IdentOf(col), full, objConstraint, dberr.IdentOf(def.Checks[k.check]))
 		}
-		return dependentsExist(dberr.IdentOf(col), full, objColumn, dberr.IdentOf(def.Columns[k.col]))
+		return nil
 	})
 	if err != nil {
 		return err

@@ -16,15 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// bindWithTTL binds p as Bind does while enabling internal row and column TTL
-// DDL validation. Public Bind leaves allowTTLDDL false so public TTL DDL stays
-// fail-closed with UNIMPLEMENTED.
-func bindWithTTL(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
-	cfg := configOf(c, req)
-	cfg.allowTTLDDL = true
-	return bindParsed(p, cfg, req.Paginated)
-}
-
 // ttlExprCollector deduplicates local column IDs and linked table/column
 // references collected while binding a TTL expiration expression.
 type ttlExprCollector struct {
@@ -130,58 +121,6 @@ func bindTTLExpr(b ddlBinder, t *catalog.Table, full string, e syntax.Expr, what
 	return collector.refCols, collector.linked, nil
 }
 
-// checkTTLSetConstant enforces that a column TTL SET replacement expression is
-// a constant literal, negative number, CAST of a constant, or composite
-// literal of constants.
-func checkTTLSetConstant(e syntax.Expr) error {
-	switch e := e.(type) {
-	case *syntax.Literal, *syntax.TypedLiteral:
-		return nil
-	case *syntax.Unary:
-		if _, ok := typerule.NegativeNumber(e); ok {
-			return nil
-		}
-		return notConstant(e.At, dberr.Sprintf("an operator"))
-	case *syntax.Cast:
-		return checkTTLSetConstant(e.X)
-	case *syntax.ArrayLit:
-		for _, elem := range e.Elems {
-			if err := checkTTLSetConstant(elem); err != nil {
-				return err
-			}
-		}
-		return nil
-	case *syntax.StructLit:
-		for _, f := range e.Fields {
-			if err := checkTTLSetConstant(f.X); err != nil {
-				return err
-			}
-		}
-		return nil
-	case *syntax.MapLit:
-		for _, k := range e.Keys {
-			if err := checkTTLSetConstant(k); err != nil {
-				return err
-			}
-		}
-		for _, v := range e.Values {
-			if err := checkTTLSetConstant(v); err != nil {
-				return err
-			}
-		}
-		return nil
-	case *syntax.ColumnRef:
-		return notConstant(e.Pos(), dberr.Sprintf("a column"))
-	case *syntax.Param:
-		return notConstant(e.At, dberr.Sprintf("a parameter"))
-	case *syntax.Call:
-		return notConstant(e.Pos(), dberr.Sprintf("a function"))
-	case *syntax.Subquery, *syntax.Exists, *syntax.ArrayQuery:
-		return notConstant(e.Pos(), dberr.Sprintf("a query"))
-	}
-	return notConstant(e.Pos(), dberr.Sprintf("an operator"))
-}
-
 func columnInUnique(t *catalog.Table, colID catalog.ColumnID) bool {
 	for _, u := range t.Uniques {
 		if slices.Contains(u.Columns, colID) {
@@ -227,7 +166,7 @@ func bindTTLSetExpr(b ddlBinder, t *catalog.Table, full string, colPos catalog.C
 	if err := checkColumnAllowsTTL(t, col, full); err != nil {
 		return types.Value{}, err
 	}
-	if err := checkTTLSetConstant(setExpr); err != nil {
+	if err := checkConstant(setExpr, anyCastTarget); err != nil {
 		return types.Value{}, err
 	}
 	cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
@@ -296,13 +235,6 @@ func checkSingleColumnChecks(b ddlBinder, t *catalog.Table, full string, colPos 
 	return nil
 }
 
-func ttlExprSQL(e syntax.Expr, raw string) string {
-	if raw != "" {
-		return raw
-	}
-	return syntax.FormatExpr(e)
-}
-
 func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, full string) error {
 	if len(s.InTupleTTLs) > 1 {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s declares %d row TTL clauses; a table declares at most one", qualifiedIdent(full), len(s.InTupleTTLs)))
@@ -313,16 +245,13 @@ func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, fu
 				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s cannot declare both a row TTL and the ENFORCED link %s pointing to itself", qualifiedIdent(full), in.LinkIdent()))
 			}
 		}
-		var raw string
-		if len(s.InTupleTTLTexts) > 0 {
-			raw = s.InTupleTTLTexts[0]
-		}
-		refCols, linked, err := bindTTLExpr(b, t, full, s.InTupleTTLs[0], dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), b.s.out, nil)
+		ttl := s.InTupleTTLs[0]
+		refCols, linked, err := bindTTLExpr(b, t, full, ttl.Expr, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), b.s.out, nil)
 		if err != nil {
 			return err
 		}
 		t.RowTTL = opt.Some(catalog.TableTTLSpec{
-			Expr:                catalog.Expression{SQL: ttlExprSQL(s.InTupleTTLs[0], raw)},
+			Expr:                catalog.Expression{SQL: ttl.Text},
 			ReferencedColumnIDs: refCols,
 			LinkedRefs:          linked,
 		})
@@ -342,8 +271,8 @@ func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, fu
 			return err
 		}
 		t.Columns[colPos].TTL = opt.Some(catalog.ColumnTTLSpec{
-			Expr:                catalog.Expression{SQL: ttlExprSQL(c.TTL, c.TTLText)},
-			SetExpr:             catalog.Expression{SQL: ttlExprSQL(c.TTLSet, c.TTLSetText)},
+			Expr:                catalog.Expression{SQL: c.TTLText},
+			SetExpr:             catalog.Expression{SQL: c.TTLSetText},
 			ReferencedColumnIDs: refCols,
 			LinkedRefs:          linked,
 		})

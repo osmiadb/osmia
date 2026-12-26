@@ -285,7 +285,9 @@ func (b alterBinder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnI
 
 // checkDependents binds each expression that the object of a keeps again
 // with the definition after the change: each DEFAULT, each generated
-// column, and each CHECK constraint. The first that does not bind fails the
+// column, each CHECK constraint, and each row or column TTL expression
+// (including cross-table TTLs referencing changedCol, which report
+// objectType = "TABLE"). The first that does not bind fails the
 // statement, which changes the column column, with DEPENDENTS_EXIST.
 func (b alterBinder) checkDependents(a *alteration, changedCol catalog.Column) error {
 	column := dberr.IdentOf(changedCol)
@@ -447,7 +449,27 @@ func renameField(d schemaDef, short string, col catalog.Column, path []string, n
 		if err != nil {
 			return catalog.Expression{}, err
 		}
-		names := fieldNames(e, short, col, path)
+		names, err := walkFieldNames(e, path, func(ref *syntax.ColumnRef, follow fieldFollow) (types.Type, []string, bool, error) {
+			parts := ref.Parts
+			switch {
+			case parts[0].Name == col.Name:
+				parts = parts[1:]
+			case len(parts) > 1 && parts[0].Name == short && parts[1].Name == col.Name:
+				parts = parts[2:]
+			default:
+				return types.Type{}, nil, false, nil
+			}
+			typ, at, ok := col.Type, []string{}, true
+			for _, p := range parts {
+				if typ, at, ok = follow(typ, at, p); !ok {
+					break
+				}
+			}
+			return typ, at, ok, nil
+		})
+		if err != nil {
+			return catalog.Expression{}, err
+		}
 		if len(names) == 0 {
 			return x, nil
 		}
@@ -473,15 +495,16 @@ func renameField(d schemaDef, short string, col catalog.Column, path []string, n
 	return nil
 }
 
-// fieldNames returns the names in e, a kept expression of the table short,
-// that select the field at path of the column col, each once: after the
-// name of the column, alone or after the name of the table, each name after
-// '.' selects a field of the Struct of the value before it, and '[...]'
-// selects an element of an Array or a value of a Map, as path passes
-// through them. A Fold that begins with the column follows the names of the
-// column again, so a name can come twice.
-func fieldNames(e syntax.Expr, short string, col catalog.Column, path []string) []*syntax.Ident {
+type fieldFollow func(typ types.Type, at []string, name *syntax.Ident) (types.Type, []string, bool)
+type fieldRoot func(ref *syntax.ColumnRef, follow fieldFollow) (types.Type, []string, bool, error)
+
+// walkFieldNames returns the names in e that select the field at path, each
+// once. root resolves the leading ColumnRef to its type and current field path
+// using follow; each subsequent '.' selects a Struct field and '[...]' selects
+// an Array element or Map value, as path passes through them.
+func walkFieldNames(e syntax.Expr, path []string, root fieldRoot) ([]*syntax.Ident, error) {
 	var out []*syntax.Ident
+	var walkErr error
 	// follow selects the field name of the value of the type typ at the
 	// path at of the column, and records name when it is the field of path.
 	follow := func(typ types.Type, at []string, name *syntax.Ident) (types.Type, []string, bool) {
@@ -499,38 +522,28 @@ func fieldNames(e syntax.Expr, short string, col catalog.Column, path []string) 
 		}
 		return t.Fields()[i].Type, at, true
 	}
-	// column returns the type and the path at the end of ref, when ref
-	// names the column.
-	column := func(ref *syntax.ColumnRef) (types.Type, []string, bool) {
-		parts := ref.Parts
-		switch {
-		case parts[0].Name == col.Name:
-			parts = parts[1:]
-		case len(parts) > 1 && parts[0].Name == short && parts[1].Name == col.Name:
-			parts = parts[2:]
-		default:
-			return types.Type{}, nil, false
-		}
-		typ, at, ok := col.Type, []string{}, true
-		for _, p := range parts {
-			if typ, at, ok = follow(typ, at, p); !ok {
-				break
-			}
-		}
-		return typ, at, ok
-	}
 	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
+		if walkErr != nil {
+			return syntax.WalkStop
+		}
 		switch n := n.(type) {
 		case *syntax.Query:
 			return syntax.WalkSkip
 		case *syntax.ColumnRef:
-			column(n)
+			if _, _, _, err := root(n, follow); err != nil {
+				walkErr = err
+				return syntax.WalkStop
+			}
 		case *syntax.Fold:
 			ref, isRef := n.First.(*syntax.ColumnRef)
 			if !isRef {
 				return syntax.WalkContinue
 			}
-			typ, at, ok := column(ref)
+			typ, at, ok, err := root(ref, follow)
+			if err != nil {
+				walkErr = err
+				return syntax.WalkStop
+			}
 			for _, st := range n.Steps {
 				if !ok {
 					return syntax.WalkContinue
@@ -558,7 +571,10 @@ func fieldNames(e syntax.Expr, short string, col catalog.Column, path []string) 
 		}
 		return syntax.WalkContinue
 	})
-	return out
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	return out, nil
 }
 
 // replaceNames returns the text sql with each name of names replaced by the

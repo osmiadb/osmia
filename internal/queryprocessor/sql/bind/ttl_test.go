@@ -1,7 +1,9 @@
 package bind
 
 import (
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -10,6 +12,15 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
+
+// bindWithTTL binds p as Bind does while enabling internal row and column TTL
+// DDL validation. Public Bind leaves allowTTLDDL false so public TTL DDL stays
+// fail-closed with UNIMPLEMENTED.
+func bindWithTTL(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
+	cfg := configOf(c, req)
+	cfg.allowTTLDDL = true
+	return bindParsed(p, cfg, req.Paginated)
+}
 
 func bindTTLSQL(t *testing.T, sql string, cat catalog.Reader) (Bound, error) {
 	t.Helper()
@@ -229,6 +240,29 @@ func TestTTLBindLinksAllThreeKindsAndSelectPrivileges(t *testing.T) {
 	}
 	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
 		t.Errorf("ALTER TABLE SET TTL missing SELECT on public.plans: %+v", b.Privileges)
+	}
+
+	// ALTER COLUMN SET TTL and ADD COLUMN ... TTL also record SELECT on every traversed link target.
+	b, err = bindTTLAlterSQL(t, "ALTER TABLE public.usage ALTER COLUMN raw_body SET TTL (received_at + workspace.plan.history_for) SET NULL", pc, pc)
+	if err != nil {
+		t.Fatalf("ALTER COLUMN SET TTL 2-hop: %v", err)
+	}
+	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "workspaces"))) {
+		t.Errorf("ALTER COLUMN SET TTL missing SELECT on public.workspaces: %+v", b.Privileges)
+	}
+	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
+		t.Errorf("ALTER COLUMN SET TTL missing SELECT on public.plans: %+v", b.Privileges)
+	}
+
+	b, err = bindTTLAlterSQL(t, "ALTER TABLE public.usage ADD COLUMN extra Nullable(STRING) TTL (received_at + workspace.plan.history_for) SET NULL", pc, pc)
+	if err != nil {
+		t.Fatalf("ADD COLUMN TTL 2-hop: %v", err)
+	}
+	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "workspaces"))) {
+		t.Errorf("ADD COLUMN TTL missing SELECT on public.workspaces: %+v", b.Privileges)
+	}
+	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
+		t.Errorf("ADD COLUMN TTL missing SELECT on public.plans: %+v", b.Privileges)
 	}
 }
 
@@ -482,5 +516,168 @@ func TestTTLRenameColumnAndRenameField(t *testing.T) {
 	noteSpec, ok := noteCol.TTL.Get()
 	if !ok || noteSpec.Expr.SQL != "lm.due" {
 		t.Fatalf("after local RENAME COLUMN/FIELD, note TTL = (%+v, %t), want %q", noteSpec, ok, "lm.due")
+	}
+}
+
+func TestTTLAfterAddEnforcedLink(t *testing.T) {
+	s := newTTLSchema(t,
+		"CREATE TABLE parent (id INT64, PRIMARY KEY (id))",
+		"CREATE TABLE nn (id INT64, at TIMESTAMP, pid INT64 TTL (at) SET 0, PRIMARY KEY (id), INDEX (pid))",
+		"CREATE TABLE opt_bad (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET 0, PRIMARY KEY (id), INDEX (pid))",
+		"CREATE TABLE opt_ok (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), INDEX (pid))",
+	)
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		snapshot catalog.Reader
+		wantObj  string
+	}{
+		{"sametx non-null", "ALTER TABLE nn ADD LINK p (pid) TO parent ENFORCED", tables{}, "public.nn"},
+		{"job non-null", "START JOB ALTER TABLE nn ADD LINK p (pid) TO parent ENFORCED", s.tabs, "public.nn"},
+		{"sametx nullable SET 0", "ALTER TABLE opt_bad ADD LINK p (pid) TO parent ENFORCED", tables{}, "public.opt_bad"},
+		{"job nullable SET 0", "START JOB ALTER TABLE opt_bad ADD LINK p (pid) TO parent ENFORCED", s.tabs, "public.opt_bad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot)
+			wantError(t, tc.sql, err, reasons.DependentsExist, map[string]string{
+				"objectType": "TABLE",
+				"objectName": tc.wantObj,
+			})
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		snapshot catalog.Reader
+	}{
+		{"sametx nullable SET NULL", "ALTER TABLE opt_ok ADD LINK p (pid) TO parent ENFORCED", tables{}},
+		{"job nullable SET NULL", "START JOB ALTER TABLE opt_ok ADD LINK p (pid) TO parent ENFORCED", s.tabs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot); err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.sql, err)
+			}
+		})
+	}
+}
+
+func TestTTLAfterAddCheck(t *testing.T) {
+	s := newTTLSchema(t,
+		"CREATE TABLE nums (id INT64, at TIMESTAMP, n INT64 TTL (at) SET 0, b INT64, PRIMARY KEY (id))",
+	)
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		snapshot catalog.Reader
+	}{
+		{"sametx ADD CHECK violation", "ALTER TABLE nums ADD CONSTRAINT pos CHECK (n > 0)", tables{}},
+		{"job ADD CHECK violation", "START JOB ALTER TABLE nums ADD CONSTRAINT pos CHECK (n > 0)", s.tabs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot)
+			wantError(t, tc.sql, err, reasons.DependentsExist, map[string]string{
+				"objectType": "TABLE",
+				"objectName": "public.nums",
+			})
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		snapshot catalog.Reader
+	}{
+		{"sametx ADD CHECK satisfied", "ALTER TABLE nums ADD CONSTRAINT nonneg CHECK (n >= 0)", tables{}},
+		{"job ADD CHECK satisfied", "START JOB ALTER TABLE nums ADD CONSTRAINT nonneg CHECK (n >= 0)", s.tabs},
+		{"sametx ADD CHECK multi-column", "ALTER TABLE nums ADD CONSTRAINT cmp CHECK (n > b)", tables{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot); err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.sql, err)
+			}
+		})
+	}
+}
+
+type failingDescriptorReader struct {
+	base   catalog.Reader
+	failID catalog.ObjectID
+	err    error
+}
+
+func (r failingDescriptorReader) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	return r.base.Name(ns, name)
+}
+
+func (r failingDescriptorReader) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if id == r.failID {
+		return nil, false, r.err
+	}
+	return r.base.Descriptor(id)
+}
+
+func TestTTLRenameFieldPropagatesCatalogErrors(t *testing.T) {
+	s := newTTLSchema(t,
+		"CREATE TABLE grand (id INT64, meta Struct(at TIMESTAMP), PRIMARY KEY (id))",
+		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
+		"CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.gp.meta.at))",
+	)
+	boom := errors.New("catalog read failed")
+	grand := s.tabs["grand"]
+	parent := s.tabs["parent"]
+	metaCol := columnNamed(t, grand, "meta")
+	oldGrand := grand.Clone()
+	newGrand := grand.Clone()
+	a := &alteration{
+		full:   "public.grand",
+		kind:   catalog.KindTable,
+		old:    tableDef{oldGrand},
+		def:    tableDef{newGrand},
+		object: newGrand,
+	}
+
+	failUses := failingDescriptorReader{base: s.tabs, failID: parent.ID, err: boom}
+	b := alterBinder(newBinder(bindConfig{catalog: Catalog{Uses: failUses, Reads: s.tabs, Snapshot: s.tabs}}, nil, 0))
+	if err := renameFieldInTTLs(b, a, metaCol, []string{"at"}, "deadline"); !errors.Is(err, boom) {
+		t.Fatalf("renameFieldInTTLs err = %v, want %v", err, boom)
+	}
+
+	// Missing link target maps to INTERNAL.
+	bMissing := alterBinder(newBinder(bindConfig{catalog: Catalog{Uses: tables{}, Reads: s.tabs, Snapshot: s.tabs}}, nil, 0))
+	err := renameFieldInTTLs(bMissing, a, metaCol, []string{"at"}, "deadline")
+	wantError(t, "renameFieldInTTLs missing link target", err, reasons.Internal, nil)
+}
+
+func TestTTLConstantMessageMatchesCastRule(t *testing.T) {
+	cat := tables{}
+	_, err := bindTTLSQL(t, "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET 1 + 2, PRIMARY KEY (id))", cat)
+	wantError(t, "TTL SET operator", err, reasons.InvalidRequest, nil)
+	if strings.Contains(err.Error(), "to a scalar type") {
+		t.Fatalf("TTL SET error unexpectedly restricts CAST to scalar types: %v", err)
+	}
+
+	expr, perr := syntax.ParseExpression("CAST(NULL AS Nullable(INT64))")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	_, _, err = Constant(expr)
+	wantError(t, "Constant non-scalar CAST", err, reasons.InvalidRequest, nil)
+	if !strings.Contains(err.Error(), "scalar type") {
+		t.Fatalf("Constant error missing scalar type restriction: %v", err)
+	}
+}
+
+func TestTTLRenameTableQualifiedLinkHop(t *testing.T) {
+	s := newTTLSchema(t,
+		"CREATE TABLE parent (id INT64, meta Struct(at TIMESTAMP), PRIMARY KEY (id))",
+		"CREATE TABLE child (id INT64, sid Nullable(INT64), pid INT64, PRIMARY KEY (id), LINK self (sid) TO child, LINK up (pid) TO parent, TTL (child.self.up.meta.at))",
+		"CREATE TABLE qchild (id INT64, sid Nullable(INT64), pid INT64, PRIMARY KEY (id), LINK self (sid) TO qchild, LINK up (pid) TO parent, TTL (public.qchild.self.up.meta.at))",
+	)
+	a := s.apply("ALTER TABLE child RENAME TO child2")
+	if spec, ok := a.Def.RowTTL.Get(); !ok || spec.Expr.SQL != "child2.self.up.meta.at" {
+		t.Fatalf("after RENAME TABLE child->child2, RowTTL = (%+v, %t), want %q", spec, ok, "child2.self.up.meta.at")
+	}
+	qa := s.apply("ALTER TABLE qchild RENAME TO qchild2")
+	if spec, ok := qa.Def.RowTTL.Get(); !ok || spec.Expr.SQL != "public.qchild2.self.up.meta.at" {
+		t.Fatalf("after RENAME TABLE qchild->qchild2, RowTTL = (%+v, %t), want %q", spec, ok, "public.qchild2.self.up.meta.at")
 	}
 }

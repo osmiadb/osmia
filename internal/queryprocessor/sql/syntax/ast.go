@@ -823,6 +823,13 @@ type CreateTable struct {
 	TenantKey *Ident
 }
 
+// TTLClause holds a table-level TTL (<expression>) clause and its raw SQL
+// text inside the parentheses.
+type TTLClause struct {
+	Expr Expr
+	Text string
+}
+
 // SchemaElements are the elements in the parentheses of CREATE TABLE,
 // CREATE STREAM, and CREATE QUEUE, each kind in the order of the statement.
 type SchemaElements struct {
@@ -830,11 +837,8 @@ type SchemaElements struct {
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
-	// InTupleTTLs holds the expressions of TTL (<expression>) elements, in
-	// their order. InTupleTTLTexts holds their SQL text inside the
-	// parentheses, at matching indexes.
-	InTupleTTLs     []Expr
-	InTupleTTLTexts []string
+	// InTupleTTLs holds the TTL (<expression>) elements, in their order.
+	InTupleTTLs []TTLClause
 }
 
 // ObjectScope is the scope clause that follows the elements of CREATE

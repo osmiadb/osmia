@@ -146,17 +146,28 @@ const (
 	subsysCount
 )
 
-// baseCut is the instant at which a base checkpoint was cut. The periodic and
-// cooldown cadence is measured from it, so it is read once, before the
-// checkpoint is held: the upload takes time, and the destination can show the
-// manifest before its Put returns, or when its Put fails.
+// baseCut is the instant at which a base checkpoint was cut. The periodic
+// cadence is measured from it, and the manifest of a checkpoint without an
+// entry has it as the cut time. It is read once, before the checkpoint is held:
+// the upload takes time, and the destination can show the manifest before its
+// Put returns, or when its Put fails.
 type baseCut struct {
+	wall time.Time
+	mono time.Time
+}
+
+// baseUploaded is the instant at which the upload of a base ended. The
+// cooldown is measured from it. An upload can take longer than the cooldown,
+// so a cooldown that started at the cut would let the next base start at once,
+// and a base upload goes before retention GC.
+type baseUploaded struct {
 	wall time.Time
 	mono time.Time
 }
 
 type baseRecord struct {
 	cut       baseCut
+	uploaded  baseUploaded
 	liveBytes int64
 }
 
@@ -501,13 +512,12 @@ func (s *Shipper) baseDueLocked(shard ids.ShardID, now, mono time.Time) (due, ad
 	if s.forceBaseAdvance[shard] {
 		return true, true
 	}
-	wallElapsed := now.Sub(last.cut.wall)
-	monoElapsed := mono.Sub(last.cut.mono)
-	if wallElapsed >= s.basePeriodic || monoElapsed >= s.basePeriodic {
+	if now.Sub(last.cut.wall) >= s.basePeriodic || mono.Sub(last.cut.mono) >= s.basePeriodic {
 		return true, false
 	}
 	threshold := max(last.liveBytes, s.baseMinBytes)
-	if s.shippedWALBytesSinceBase[shard] > threshold && (wallElapsed >= s.baseCooldown || monoElapsed >= s.baseCooldown) {
+	cooled := now.Sub(last.uploaded.wall) >= s.baseCooldown || mono.Sub(last.uploaded.mono) >= s.baseCooldown
+	if s.shippedWALBytesSinceBase[shard] > threshold && cooled {
 		return true, false
 	}
 	return false, false

@@ -404,6 +404,7 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 	if err := s.store.Put(ctx, pm.key, pm.env); err != nil {
 		return err
 	}
+	uploaded := baseUploaded{wall: s.clk.Now().UTC(), mono: clock.Monotonic()}
 
 	var totalBytes int64
 	for _, f := range b.manifestFiles {
@@ -418,11 +419,11 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 		}
 	}
 	s.releaseInFlightLocked(b.hashes)
-	// Cadence tracks wall/monotonic cut time; manifest.CutTime remains the
-	// checkpoint entry's LeaderTime for retention B_anchor selection. A
-	// checkpoint without an entry has the cut time there.
+	// manifest.CutTime is the checkpoint entry's LeaderTime for retention
+	// B_anchor selection, so it can differ from b.cut.
 	s.lastBase[b.shard] = baseRecord{
 		cut:       b.cut,
+		uploaded:  uploaded,
 		liveBytes: totalBytes,
 	}
 	s.shippedWALBytesSinceBase[b.shard] = b.postCutWALBytes

@@ -611,44 +611,44 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 		e.steps.waitValueScan()
 		return e.step(checkRoom, when, mayWait, releaseStep)
 	}
-	in, cuts := e.inputOf(cur, st, f)
-	r := Result{Kind: st.kind, Row: st.row, MayWrite: boundOf(&e.fixed, in, cuts), Raw: in.raw, Items: in.items}
+	r := stepResult(e, cur, st, f)
 	// The rewrite of a value file checks the room itself, after it checked
 	// the liveness of the values.
 	if checkRoom && st.kind != StepRewriteValue {
-		ok, err := e.room(r.MayWrite)
+		avail, hasSpace, err := e.fs.Avail(e.path)
 		if err != nil {
 			return Result{}, err
 		}
-		if !ok {
+		fits := func(need int64) bool { return !hasSpace || avail >= uint64(max(need, 0)) }
+		if !fits(r.MayWrite) {
 			r.NoRoom = true
-			if !st.optional {
-				return r, nil
-			}
-			st2 := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, false)
-			if st2.kind == StepNone {
-				return r, nil
-			}
-			if st2.kind == StepRewriteValue && e.steps.valueScanActive() {
-				if !mayWait {
+			if st.optional {
+				st2 := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, false)
+				if st2.kind == StepNone {
 					return r, nil
 				}
-				e.steps.waitValueScan()
-				return e.step(checkRoom, when, mayWait, releaseStep)
-			}
-			in2, cuts2 := e.inputOf(cur, st2, f)
-			r2 := Result{Kind: st2.kind, Row: st2.row, MayWrite: boundOf(&e.fixed, in2, cuts2), Raw: in2.raw, Items: in2.items}
-			if st2.kind != StepRewriteValue {
-				ok2, err := e.room(r2.MayWrite)
-				if err != nil {
-					return Result{}, err
+				if st2.kind == StepRewriteValue && e.steps.valueScanActive() {
+					if !mayWait {
+						return r, nil
+					}
+					e.steps.waitValueScan()
+					return e.step(checkRoom, when, mayWait, releaseStep)
 				}
-				if !ok2 {
-					r2.NoRoom = true
-					return r2, nil
+				st, r = st2, stepResult(e, cur, st2, f)
+				if st.kind != StepRewriteValue && !fits(r.MayWrite) {
+					r.NoRoom = true
 				}
 			}
-			st, r = st2, r2
+			if r.NoRoom {
+				if f == nil || st.kind == StepFlush || when == whileUnfrozen {
+					return r, nil
+				}
+				stF, rF, ok := flushFallback(e, cur, f, fits)
+				if !ok {
+					return r, nil
+				}
+				st, r = stF, rF
+			}
 		}
 	}
 	e.steps.resetDone()
@@ -669,7 +669,24 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 		err = e.rewriteValue(cur, st, checkRoom, &r)
 		if err == nil && r.NoRoom {
 			stepRuns(StepNone)
-			return r, nil
+			if !checkRoom || when == whileUnfrozen {
+				return r, nil
+			}
+			stF, rF, curF, fF, fdF, ok, snapErr := flushFallbackSnapshot(e)
+			if snapErr != nil {
+				return Result{}, snapErr
+			}
+			if !ok {
+				return r, nil
+			}
+			cur, f, fd, st, r = curF, fF, fdF, stF, rF
+			e.steps.resetDone()
+			e.countStepScenes(cur, st)
+			stepRuns(st.kind)
+			r.Full = f.full
+			if err = e.callBeforeFlush(cur); err == nil {
+				err = e.flush(f, fd, cur, releaseStep)
+			}
 		}
 	}
 	stepRuns(StepNone)
@@ -688,6 +705,41 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 		err = e.checkNames(false)
 	}
 	return r, err
+}
+
+// stepResult builds the Result with its MayWrite bound for st on cur.
+func stepResult(e *Engine, cur *manifest.State, st step, f *mem) Result {
+	in, cuts := e.inputOf(cur, st, f)
+	return Result{Kind: st.kind, Row: st.row, MayWrite: boundOf(&e.fixed, in, cuts), Raw: in.raw, Items: in.items}
+}
+
+// flushFallback evaluates StepFlush directly when a chosen non-flush step
+// lacks disk room and a frozen memtable waits, ignoring Level0RunsMax. It
+// reports whether the flush fits under fits.
+func flushFallback(e *Engine, cur *manifest.State, f *mem, fits func(int64) bool) (step, Result, bool) {
+	st := step{kind: StepFlush, row: RowFlush}
+	r := stepResult(e, cur, st, f)
+	if !fits(r.MayWrite) {
+		return step{}, Result{}, false
+	}
+	return st, r, true
+}
+
+// flushFallbackSnapshot re-reads the current step snapshot after a value-file
+// scan released stepGate.mu and evaluates StepFlush against the current disk
+// free space.
+func flushFallbackSnapshot(e *Engine) (step, Result, *manifest.State, *mem, flushed, bool, error) {
+	f, cur, fd, _, err := e.versions.stepSnapshot()
+	if err != nil || f == nil {
+		return step{}, Result{}, nil, nil, flushed{}, false, err
+	}
+	st := step{kind: StepFlush, row: RowFlush}
+	r := stepResult(e, cur, st, f)
+	ok, err := e.room(r.MayWrite)
+	if err != nil || !ok {
+		return step{}, Result{}, nil, nil, flushed{}, false, err
+	}
+	return st, r, cur, f, fd, true, nil
 }
 
 // callBeforeFlush calls the function BeforeFlush of the owner before the

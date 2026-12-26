@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -490,4 +492,199 @@ func TestTheCheckOfTheBytesBreaksTheEngineInEachBuild(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestStepIfRoomFlushesPastNoRoomStep verifies that when a chosen non-flush
+// step lacks disk room and a frozen memtable waits, StepIfRoom and
+// StepIfRoomWhile(true) run the flush past Level0RunsMax if the flush itself
+// fits, return NoRoom when neither fits, and recover level 0 when space
+// returns. It also verifies that a zero-live value file rewrites with 0 B
+// free and zero free-space reads.
+func TestStepIfRoomFlushesPastNoRoomStep(t *testing.T) {
+	t.Run("level-0 merge with no room flushes at Level0RunsMax", func(t *testing.T) {
+		f := testFixed()
+		f.Level0RunsMax = 4
+		f.Level0MergeRuns = 2
+		f.DataFileSizeTarget = 4 << 10
+		fsys := newSpaceFS(1 << 40)
+		e := mustOpen(t, options(fsys, f, nil))
+		bigVal := string(bytes.Repeat([]byte("m"), 256))
+		for r := range 4 {
+			var ops []memtable.Op
+			for i := range 20 {
+				ops = append(ops, set(fmt.Sprintf("k%02d", i), fmt.Sprintf("%d-%s", r, bigVal)))
+			}
+			mustWrite(t, e, "", ops...)
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			// Run only the flush so all 4 runs stay in level 0.
+			res, err := e.StepIfRoomWhile(true)
+			if err != nil || !res.Ran() || res.Kind != StepFlush {
+				t.Fatalf("setup flush %d = (%+v, %v), want StepFlush", r, res, err)
+			}
+		}
+		if got := len(e.current().Runs(0)); got != 4 {
+			t.Fatalf("setup left %d level-0 runs, want 4", got)
+		}
+		mustWrite(t, e, "", set("small", "1"))
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		fm, cur, _, _, err := e.versions.stepSnapshot()
+		if err != nil || fm == nil {
+			t.Fatalf("stepSnapshot = (%v, %v), want frozen memtable", fm, err)
+		}
+		stMerge := nextStep(cur, true, e.tick(), false, &e.fixed)
+		if stMerge.kind != StepMergeLevel0 || stMerge.row != RowMergeLevel0 {
+			t.Fatalf("nextStep = %+v, want RowMergeLevel0", stMerge)
+		}
+		flushMay := stepResult(e, cur, step{kind: StepFlush, row: RowFlush}, fm).MayWrite
+		mergeMay := stepResult(e, cur, stMerge, fm).MayWrite
+		if flushMay >= mergeMay {
+			t.Fatalf("expected flushMay (%d) < mergeMay (%d)", flushMay, mergeMay)
+		}
+
+		// When neither merge nor flush fits, StepIfRoom returns NoRoom.
+		fsys.set(0)
+		if r, err := e.StepIfRoom(); err != nil || !r.NoRoom || r.Ran() {
+			t.Fatalf("StepIfRoom with 0 B free = (%+v, %v), want NoRoom", r, err)
+		}
+		if got := len(e.current().Runs(0)); got != 4 {
+			t.Fatalf("after NoRoom, level 0 has %d runs, want 4", got)
+		}
+
+		// When flush fits but merge does not, flush runs past Level0RunsMax.
+		fsys.set(uint64(flushMay))
+		if r, err := e.StepIfRoomWhile(false); err != nil || r.Kind != StepNone {
+			t.Fatalf("StepIfRoomWhile(false) while frozen = (%+v, %v), want StepNone", r, err)
+		}
+		r, err := e.StepIfRoomWhile(true)
+		if err != nil || !r.Ran() || r.Kind != StepFlush || r.Row != RowFlush {
+			t.Fatalf("StepIfRoomWhile(true) = (%+v, %v), want fallback StepFlush", r, err)
+		}
+		if got := len(e.current().Runs(0)); got != 5 {
+			t.Fatalf("after fallback flush, level 0 has %d runs, want 5", got)
+		}
+
+		// Once free space returns, level 0 merges back to <= Level0RunsMax.
+		fsys.set(1 << 40)
+		mustSteps(t, e)
+		if got := len(e.current().Runs(0)); got > int(f.Level0RunsMax) {
+			t.Fatalf("after space returned, level 0 has %d runs, want <= %d", got, f.Level0RunsMax)
+		}
+	})
+
+	t.Run("urgent live value-file rewrite with no room flushes in same call", func(t *testing.T) {
+		f := valueFixed()
+		f.Level0RunsMax = 4
+		f.Level0MergeRuns = 4
+		f.LargeValueThreshold = 64
+		f.ValueSplitMin = 256
+		f.ValueFileSizeTarget = 1 << 20
+		f.ValueChunkSize = 64
+		fsys := newSpaceFS(1 << 40)
+		e := mustOpen(t, options(fsys, f, nil))
+		ops := sets(keysOf("a", 8), 'v', 1024)
+		mustWrite(t, e, "", ops...)
+		mustFlush(t, e)
+		vfs := valueFilesOf(e)
+		if len(vfs) != 1 {
+			t.Fatalf("setup wrote %d value files, want 1", len(vfs))
+		}
+		// Replace half so the value file stays live (needs copy, not 0-output).
+		mustWrite(t, e, "", sets(keysOf("a", 4), 's', 3)...)
+		mustFlush(t, e)
+		// Stamp RangeDeleted on the value file without deleting all keys.
+		mustWrite(t, e, "", delRange("a0", "a0z"), set("z0", "1"))
+		mustFlush(t, e)
+		mustWrite(t, e, "", set("z", "1"))
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := e.StepIfRoomWhile(true); err != nil || !res.Ran() || res.Kind != StepFlush {
+			t.Fatalf("setup flush 4 = (%+v, %v), want StepFlush", res, err)
+		}
+		if got := len(e.current().Runs(0)); got != 4 {
+			t.Fatalf("setup left %d level-0 runs, want 4", got)
+		}
+		clockOf(e).Advance(f.RewriteUrgentAge)
+		// Move only the value file's RangeDeleted earlier so RowUrgent picks
+		// the value file ahead of any data file.
+		testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
+			files := slices.Clone(cur.ValueFiles())
+			files[0].RangeDeleted = base.UptimeOrigin()
+			b.SetValueFiles(files)
+		})
+		mustWrite(t, e, "", set("w", "2"))
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		fm, cur, _, _, err := e.versions.stepSnapshot()
+		if err != nil || fm == nil {
+			t.Fatalf("stepSnapshot = (%v, %v), want frozen memtable", fm, err)
+		}
+		st := nextStep(cur, true, e.tick(), false, &e.fixed)
+		if st.kind != StepRewriteValue || st.row != RowUrgent {
+			t.Fatalf("nextStep = %+v, want RowUrgent StepRewriteValue", st)
+		}
+		flushMay := stepResult(e, cur, step{kind: StepFlush, row: RowFlush}, fm).MayWrite
+		valMay := stepResult(e, cur, st, fm).MayWrite
+		if flushMay >= valMay {
+			t.Fatalf("expected flushMay (%d) < valMay (%d)", flushMay, valMay)
+		}
+		fsys.set(uint64(flushMay))
+		r, err := e.StepIfRoom()
+		if err != nil || !r.Ran() || r.Kind != StepFlush || r.Row != RowFlush {
+			t.Fatalf("StepIfRoom = (%+v, %v), want fallback StepFlush past NoRoom value rewrite", r, err)
+		}
+		if got := len(e.current().Runs(0)); got != 5 {
+			t.Fatalf("after fallback flush, level 0 has %d runs, want 5", got)
+		}
+		if got := len(valueFilesOf(e)); got != 1 {
+			t.Fatalf("value file count = %d, want 1 (rewrite lacked room)", got)
+		}
+	})
+
+	t.Run("zero-live value file rewrites with 0 B free and zero statfs reads", func(t *testing.T) {
+		f := valueFixed()
+		f.Level0RunsMax = 4
+		f.Level0MergeRuns = 4
+		fsys := newSpaceFS(1 << 40)
+		var reads int
+		orig := fsys.OnStatfs
+		fsys.OnStatfs = func(base vfs.FS, path string) (vfs.DiskSpace, error) {
+			reads++
+			return orig(base, path)
+		}
+		e := mustOpen(t, options(fsys, f, nil))
+		id, _, _ := valueRewriteState(t, e, keysOf("a", 8)...)
+		if got := len(valueFilesOf(e)); got != 1 {
+			t.Fatalf("setup wrote %d value files, want 1", got)
+		}
+		// Mark ReferencedBytes = 0 so RowValue selects the dead value file.
+		testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
+			files := slices.Clone(cur.ValueFiles())
+			files[0].ReferencedBytes = 0
+			b.SetValueFiles(files)
+		})
+		if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewriteValue || st.value != id {
+			t.Fatalf("nextStep = %+v, want StepRewriteValue(%d)", st, id)
+		}
+		fsys.set(0)
+		reads = 0
+		r, err := e.StepIfRoom()
+		if err != nil || !r.Ran() || r.Kind != StepRewriteValue || r.NoRoom {
+			t.Fatalf("StepIfRoom with 0 B free on dead value file = (%+v, %v), want ran StepRewriteValue", r, err)
+		}
+		if reads != 0 {
+			t.Fatalf("zero-live value rewrite made %d free-space reads, want 0", reads)
+		}
+		if got := valueFilesOf(e); len(got) != 0 {
+			t.Fatalf("after rewrite, value files = %+v, want none", got)
+		}
+		if got := valueFileNames(t, fsys); len(got) != 0 {
+			t.Fatalf("after rewrite, value files on disk = %v, want none", got)
+		}
+	})
 }

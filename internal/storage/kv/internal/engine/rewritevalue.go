@@ -83,8 +83,13 @@ type valueStats struct {
 // live values again in the current state, and rewrites the value file of
 // that state; when that state no longer has the value file of cur, or when
 // the rewrite dissolves the value file and level 0 of that state has
-// Level0RunsMax runs, it ends with no change. With checkRoom, it writes nothing, and sets r.NoRoom, when
-// the disk has less free space than r.MayWrite. It writes each file, and
+// Level0RunsMax runs, it ends with no change. With checkRoom, it checks the
+// free space of the disk only when it will write a data file or a value file
+// (a dissolve, or a copy of some but not all values); when zero values are
+// live or every value is live without a dissolve, it skips the free-space
+// check and updates the manifest (and unlinks a dead value file) with zero
+// free-space requirement. When the check finds less free space than
+// r.MayWrite, it writes nothing and sets r.NoRoom. It writes each file, and
 // switches the manifest, with e.steps held.
 //
 // The caller holds e.steps. A failure breaks the engine, and rewriteValue
@@ -130,7 +135,8 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		// the run of the dissolve has no room.
 		return nil
 	}
-	if checkRoom {
+	writesFile := len(l.live) > 0 && (dissolve || !l.all())
+	if checkRoom && writesFile {
 		ok, err := e.room(r.MayWrite)
 		if err != nil {
 			return err

@@ -127,11 +127,19 @@ func (ge *groupExecutor) groupShards(n *plan.Group, env *bind.Env, views []Shard
 	}
 	for i := range parts {
 		for _, pg := range parts[i].list {
+			if err := ge.acct.Pass(account.ValuesMemorySize(pg.keys)); err != nil {
+				return err
+			}
 			g, err := all.find(ge.acct, pg.keys, n.Aggregates)
 			if err != nil {
 				return err
 			}
 			for j, a := range n.Aggregates {
+				if a.Keeps() {
+					if err := ge.acct.Pass(pg.states[j].KeptBytes()); err != nil {
+						return err
+					}
+				}
 				if err := mergers[j].Merge(&g.states[j], &pg.states[j]); err != nil {
 					return err
 				}

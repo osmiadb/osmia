@@ -710,11 +710,14 @@ func newIsolatedRun(tx ReadContext, acct *account.Statement, lead Leader, subque
 	}
 	pull := func(subIdx int, env *bind.Env, scope *account.Statement, fn func(row []types.Value, size int) (bool, error)) (err error) {
 		pr := newIsolatedRun(tx.unrecorded(), scope, lead, subqueries, paths, tables, excludingFenced)
+		penv := env.CopyForChild()
+		penv.Outer, penv.Queries, penv.Work = nil, pr.queryRunner(), scope
 		defer func() {
+			if aerr := env.Absorb(&penv); err == nil {
+				err = aerr
+			}
 			err = errors.Join(err, pr.cursors.close())
 		}()
-		penv := *env
-		penv.Outer, penv.Queries, penv.Work = nil, pr.queryRunner(), scope
 		return pr.rows(subqueries[subIdx], &penv, nil, fn)
 	}
 	semis := &semiPlanner{tx: tx, acct: acct, tables: tables, semis: nil, owned: nil, pull: pull}

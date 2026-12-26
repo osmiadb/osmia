@@ -14,12 +14,17 @@ import (
 // levels that enclose the query, and what runs its subqueries. The executor
 // builds one Env for each run of a statement, and passes it to every
 // evaluation of the run, with the row of each. A run of a subquery has its
-// own Env, which differs in Outer and Queries alone.
+// own Env, which differs in Outer, in Queries, and in its empty small-step
+// accumulator.
 //
 // The row and the Env are two arguments of an evaluation: the row changes at
 // each row, and the Env stays for the run. So the executor builds no value
 // for each row, and an evaluation inside another, with another row, does not
-// change the Env of the outer one.
+// change the Env of the outer one. An Env holds a small-step work accumulator
+// and is not safe for concurrent use. Every copy of an Env for a sequential
+// nested query level starts via CopyForChild with an empty accumulator and
+// returns its remaining smallWork to the parent via Absorb on exit, including
+// on error.
 type Env struct {
 	// Params holds the values of the parameters, in their order.
 	Params []types.Value
@@ -35,6 +40,10 @@ type Env struct {
 	// Work counts the work of the evaluations in the account of the
 	// statement, which stops them when the statement must end.
 	Work Work
+	// smallWork accumulates expression steps smaller than smallStep until
+	// they reach smallStep and flush to Work.Pass. Every copied Env returns
+	// its remaining smallWork to the parent via Absorb on exit.
+	smallWork int
 	// Outer is the frame of the query level that encloses the query of the
 	// run: the row for which the subquery runs. It is nil in a run of the
 	// query of the statement itself.

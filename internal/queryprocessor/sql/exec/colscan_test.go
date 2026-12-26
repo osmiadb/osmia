@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -1026,5 +1027,158 @@ func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
 	row, err := fold.row()
 	if err != nil || len(row) != 2 || row[0].AsString() != "acme" {
 		t.Fatalf("retry row() = (%v, %v), want tenant row for acme", row, err)
+	}
+}
+
+// sealColRows builds n sealed rows packed into one Row Group of rowGroupRows
+// rows with even v values in [0, 1000] and short s strings ("abcdefghij").
+func sealColRows(t *testing.T, n, rowGroupRows int) *colTestTxn {
+	t.Helper()
+	tbl := colTable(t)
+	kv := newPageTestTxn(oneTable{t: tbl})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	for id := range int64(n) {
+		vals := []types.Value{
+			types.Int64Value(id),
+			types.Int64Value(id % 10),
+			types.Int64Value((id % 501) * 2),
+			types.Float64Value(float64(id)),
+			types.StringValue("abcdefghij"),
+			types.Null(),
+		}
+		row, err := codec.Encode(at, vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proj := accesstest.New()
+	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, rowGroupRows, colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	return &colTestTxn{pageTestTxn: kv, proj: proj}
+}
+
+type countingWork struct {
+	passes int
+	at     int
+	err    error
+}
+
+func (w *countingWork) Pass(int) error {
+	w.passes++
+	if w.passes == w.at {
+		return w.err
+	}
+	return nil
+}
+
+func (*countingWork) RecordComputedValue(int) {}
+
+func TestColumnarZeroMatchFilterAndGroupCheckEveryBatch(t *testing.T) {
+	const (
+		totalRows = 10 * colpart.MaxBatchRows
+		batches   = 10
+	)
+	col := sealColRows(t, totalRows, totalRows)
+	// ZoneMap covers [0, 1000], so v = 501 is never pruned yet matches 0 even rows.
+	for _, sql := range []string{
+		"SELECT id FROM t WHERE v = 501",
+		"SELECT k, count(*) AS c FROM t WHERE v = 501 GROUP BY k",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			parsed := planSQL(t, col.pageTestTxn, sql, nil, false)
+			col.proj.Batches = 0
+			checks := 0
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+				checks++
+				return nil
+			}).Statement()
+			res, err := Execute(col, acct, parsed, bind.Values(), &pageTestLeader{})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 0 {
+				t.Fatalf("got %d rows, want 0", len(res.Rows))
+			}
+			if col.proj.Batches != batches {
+				t.Fatalf("proj.Batches = %d, want %d", col.proj.Batches, batches)
+			}
+			if checks < batches {
+				t.Errorf("expiry checks = %d, want >= %d", checks, batches)
+			}
+
+			// Expiring on the first check aborts within one batch.
+			expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+			col.proj.Batches = 0
+			expChecks := 0
+			expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+				expChecks++
+				return expired
+			}).Statement()
+			if _, err := Execute(col, expAcct, parsed, bind.Values(), &pageTestLeader{}); !errors.Is(err, expired) {
+				t.Fatalf("Execute after expiry = %v, want %v", err, expired)
+			}
+			if col.proj.Batches > 1 || expChecks != 1 {
+				t.Errorf("after expiry: batches=%d checks=%d, want batches<=1 checks=1", col.proj.Batches, expChecks)
+			}
+		})
+	}
+}
+
+func TestColumnarScanWith200LikeTermsCountsSmallSteps(t *testing.T) {
+	const (
+		totalRows = 400
+		terms     = 200
+	)
+	col := sealColRows(t, totalRows, totalRows)
+	conds := make([]string, terms)
+	for i := range conds {
+		conds[i] = "s LIKE '%z%'"
+	}
+	sql := "SELECT id FROM t WHERE " + strings.Join(conds, " OR ")
+	parsed := planSQL(t, col.pageTestTxn, sql, nil, false)
+	sel := parsed.(*plan.Select)
+
+	// (a) Counting bind.Work observes >= (rows * terms) / 32 Pass calls.
+	spy := &countingWork{}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	r := newIsolatedRun(Transactional(col), acct, &pageTestLeader{}, nil, nil, newTableCache(col.Tenant()), false)
+	env := &bind.Env{Work: spy, Queries: testQueriesOf(r)}
+	if err := r.rows(sel.Root, env, nil, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if want := (totalRows * terms) / 32; spy.passes < want {
+		t.Errorf("LIKE Work.Pass calls = %d, want >= %d", spy.passes, want)
+	}
+
+	// (b) Error on first Work.Pass stops within 1 row.
+	stopErr := errors.New("stopped")
+	failFirst := &countingWork{at: 1, err: stopErr}
+	col.proj.Batches = 0
+	var rowsSeen int
+	rFail := newIsolatedRun(Transactional(col), acct, &pageTestLeader{}, nil, nil, newTableCache(col.Tenant()), false)
+	origRows := col.rows
+	err := rFail.rows(sel.Root, &bind.Env{Work: failFirst, Queries: testQueriesOf(rFail)}, nil, func([]types.Value, int) (bool, error) {
+		rowsSeen++
+		return true, nil
+	})
+	if !errors.Is(err, stopErr) || failFirst.passes != 1 || rowsSeen != 0 || col.rows != origRows {
+		t.Errorf("failFirst = (err=%v, passes=%d, rowsSeen=%d, kvRows=%d), want (stopErr, 1, 0, %d)", err, failFirst.passes, rowsSeen, col.rows, origRows)
+	}
+
+	// (c) Real account expiring on first expiry check aborts promptly with 0 rows.
+	expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	realChecks := 0
+	expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		realChecks++
+		return expired
+	}).Statement()
+	res, err := Execute(col, expAcct, parsed, bind.Values(), &pageTestLeader{})
+	if !errors.Is(err, expired) || realChecks != 1 || len(res.Rows) != 0 {
+		t.Errorf("real expiry = (err=%v, checks=%d, rows=%d), want (expired, 1, 0)", err, realChecks, len(res.Rows))
 	}
 }

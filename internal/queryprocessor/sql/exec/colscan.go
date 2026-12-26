@@ -324,9 +324,6 @@ func (sc *tableScanner) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, l
 				eval.Set(int(i))
 			}
 		}
-		if err := sc.acct.Pass(0); err != nil {
-			return false, err
-		}
 		for _, i := range b.Sel {
 			row, size, err := b.Row(int(i))
 			if err != nil {

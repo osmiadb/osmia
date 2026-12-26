@@ -10,9 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // The tests of the aggregate functions compare the results of sum and avg
@@ -33,15 +36,16 @@ func aggregatesOf(t *testing.T, typ, sql string) []*Aggregate {
 func over(t *testing.T, a *Aggregate, vs []types.Value) (types.Value, error) {
 	t.Helper()
 	s := a.Start()
+	env := &Env{Work: unlimited{}}
 	for _, v := range vs {
 		if v.IsNull() {
 			continue
 		}
-		if err := s.Add(v, &Env{Work: unlimited{}}); err != nil {
+		if err := s.Add(v, env); err != nil {
 			return types.Value{}, err
 		}
 	}
-	return s.Result()
+	return s.Result(env)
 }
 
 // ratOf returns the exact value of the DECIMAL, INT64, or UINT64 v.
@@ -233,7 +237,7 @@ func TestTheAggregateFunctionsOfOtherTypes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got, err := s.Result(); err != nil || !types.Equal(got, want) {
+			if got, err := s.Result(&Env{Work: unlimited{}}); err != nil || !types.Equal(got, want) {
 				t.Errorf("count(*) of 4 rows = %v, %v, want 4", got, err)
 			}
 			continue
@@ -249,7 +253,7 @@ func TestTheAggregateFunctionsOfOtherTypes(t *testing.T) {
 	}
 	for i, want := range []types.Value{types.Null(), types.Null(), types.Null(), types.Null(), types.Int64Value(0), types.Int64Value(0)} {
 		st := aggs[i].Start()
-		if got, err := st.Result(); err != nil || !types.Equal(got, want) {
+		if got, err := st.Result(&Env{Work: unlimited{}}); err != nil || !types.Equal(got, want) {
 			t.Errorf("the aggregate %d of no value = %v, %v, want %v", i, got, err, want)
 		}
 	}
@@ -392,6 +396,66 @@ func TestTheQuantileOfPercentileIsALiteral(t *testing.T) {
 		_, err := bindIn(t, "SELECT percentile(c, "+p+") AS v FROM t", cat, cat)
 		if got := reasonOf(err); got != want {
 			t.Errorf("percentile(c, %s) fails with %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestPercentileResultAbortsWhenSnapshotExpires(t *testing.T) {
+	const count = 50_000
+	expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	var end error
+	checks := 0
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		return end
+	}).Statement()
+	env := &Env{Work: acct}
+	agg := aggregatesOf(t, "FLOAT64", "SELECT percentile(c, 0.5) AS v FROM t")[0]
+	st := agg.Start()
+	r := rand.New(rand.NewPCG(42, 7))
+	for range count {
+		if err := st.Add(types.Float64Value(r.Float64()*1000), env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end = expired
+	if _, err := st.Result(env); !errors.Is(err, expired) {
+		t.Fatalf("percentile.Result after expiry = %v, want %v", err, expired)
+	}
+	if checks == 0 {
+		t.Fatal("percentile.Result performed 0 expiry checks")
+	}
+}
+
+func TestSortFloatsMatchesSlicesSort(t *testing.T) {
+	r := rand.New(rand.NewPCG(99, 13))
+	cases := [][]float64{
+		{},
+		{1},
+		{2, 1},
+		{1, 1, 1, 1, 1},
+		{1, 2, 3, 4, 5, 6, 7},
+		{7, 6, 5, 4, 3, 2, 1},
+		{-math.MaxFloat64, math.MaxFloat64, 0, -1, 1, 0, math.SmallestNonzeroFloat64},
+	}
+	bigSlice := make([]float64, 50_000)
+	for i := range bigSlice {
+		bigSlice[i] = r.NormFloat64() * 1e6
+	}
+	cases = append(cases, bigSlice)
+	for i, input := range cases {
+		got := slices.Clone(input)
+		want := slices.Clone(input)
+		slices.Sort(want)
+		spy := &stopAt{at: math.MaxInt}
+		if err := sortFloats(got, &Env{Work: spy}); err != nil {
+			t.Fatalf("case %d: sortFloats err = %v", i, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("case %d: sortFloats disagreed with slices.Sort", i)
+		}
+		if len(input) == 50_000 && spy.passes < 50_000 {
+			t.Errorf("50k sortFloats made %d Pass calls, want >= 50000", spy.passes)
 		}
 	}
 }

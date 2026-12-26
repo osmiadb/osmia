@@ -67,6 +67,9 @@ func (cur *colCursor) seek(r ids.RowID) (i int, ok bool, err error) {
 		}
 		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && cur.sp.MaxRowID >= r {
 			n := min(colpart.MaxBatchRows, int(cur.sp.StartRow+cur.sp.RowCount)-cur.next)
+			if err := c.acct.PassRows(n, 0); err != nil {
+				return 0, false, err
+			}
 			if err := cur.reader.Read(b, cur.next, n, c.cols, colpart.SysAll); err != nil {
 				return 0, false, err
 			}

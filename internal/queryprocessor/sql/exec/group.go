@@ -88,9 +88,9 @@ func (ge *groupExecutor) group(n *plan.Group, env *bind.Env, left []types.Value,
 		return err
 	}
 	if bs != nil {
-		return ge.passFilled(n.Aggregates, bs, &all, out)
+		return ge.passFilled(n.Aggregates, bs, &all, env, out)
 	}
-	return ge.passGroups(n, &all, out)
+	return ge.passGroups(n, &all, env, out)
 }
 
 // newGroups returns the groups of a Group with no row, which count what
@@ -176,12 +176,12 @@ func (g *group) take(passAcct, acct *account.Statement, i int, a *plan.Aggregate
 // passGroups passes the row of each group of all to out, in the order of
 // the first rows of the groups: the one group of a Group with no keys when
 // no row came.
-func (ge *groupExecutor) passGroups(n *plan.Group, all *groups, out emit) error {
+func (ge *groupExecutor) passGroups(n *plan.Group, all *groups, env *bind.Env, out emit) error {
 	if len(n.Keys) == 0 && len(all.list) == 0 {
 		all.list = append(all.list, newGroup(nil, n.Aggregates))
 	}
 	for _, g := range all.list {
-		row, err := g.row()
+		row, err := g.row(env)
 		if err != nil {
 			return err
 		}
@@ -193,12 +193,12 @@ func (ge *groupExecutor) passGroups(n *plan.Group, all *groups, out emit) error 
 }
 
 // row returns the row of g: the values of its keys, and then the value of
-// each aggregate over its rows.
-func (g *group) row() ([]types.Value, error) {
+// each aggregate over its rows, counting work in env.
+func (g *group) row(env *bind.Env) ([]types.Value, error) {
 	row := make([]types.Value, len(g.keys), len(g.keys)+len(g.states))
 	copy(row, g.keys)
 	for i := range g.states {
-		v, err := g.states[i].Result()
+		v, err := g.states[i].Result(env)
 		if err != nil {
 			return nil, err
 		}

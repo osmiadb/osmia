@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -407,5 +408,127 @@ func TestPullFenceIsolationKeepsMainFenceState(t *testing.T) {
 	}
 	if next := txAcct.Statement(); next.Memory() != 0 {
 		t.Errorf("next statement account holds %d bytes, want 0", next.Memory())
+	}
+}
+
+func TestCorrelatedScalarSubqueryPreservesSmallWork(t *testing.T) {
+	const (
+		totalRows = 4000
+		terms     = 100
+	)
+	conds := make([]string, terms)
+	for i := range conds {
+		conds[i] = "(SELECT t.s LIKE '%z%')"
+	}
+	sql := "SELECT id FROM t WHERE " + strings.Join(conds, " OR ")
+
+	for _, tc := range []struct {
+		name      string
+		strLen    int
+		minChecks int
+	}{
+		// 900 + 3 + 64 = 967 < 1024 so each subquery makes 0 internal Work.Pass calls.
+		{name: "sub-1KiB", strLen: 900, minChecks: 195},
+		// 10 + 3 + 64 = 77 < 1024 so short values rely on parent Absorb across calls.
+		{name: "short", strLen: 10, minChecks: 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := make([][]types.Value, totalRows)
+			val := types.StringValue(strings.Repeat("a", tc.strLen))
+			for i := range rows {
+				rows[i] = []types.Value{types.Int64Value(int64(i + 1)), val, types.Null()}
+			}
+			_, tx := execTableWithNullable(t, rows)
+			parsed := planSQL(t, tx, sql, nil, false)
+
+			checks := 0
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+				checks++
+				return nil
+			}).Statement()
+			res, err := Execute(tx, acct, parsed, bind.Values(), &pageTestLeader{})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 0 {
+				t.Fatalf("got %d rows, want 0", len(res.Rows))
+			}
+			if checks < tc.minChecks {
+				t.Errorf("%s expiry checks = %d, want >= %d", tc.name, checks, tc.minChecks)
+			}
+
+			expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+			expChecks := 0
+			expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+				expChecks++
+				return expired
+			}).Statement()
+			res, err = Execute(tx, expAcct, parsed, bind.Values(), &pageTestLeader{})
+			if !errors.Is(err, expired) || expChecks != 1 || len(res.Rows) != 0 {
+				t.Errorf("%s after expiry = (err=%v, checks=%d, rows=%d), want (SNAPSHOT_EXPIRED, 1, 0)", tc.name, err, expChecks, len(res.Rows))
+			}
+		})
+	}
+}
+
+// Each nested query level returns its small steps to the level that encloses
+// it, when the nested level fails too, and returns the error of the flush that
+// this causes unless the nested level has an error of its own.
+func TestNestedLevelsAbsorbSmallWork(t *testing.T) {
+	discard := func([]types.Value, int) (bool, error) { return true, nil }
+	for _, level := range []struct {
+		name string
+		run  func(r *run, env *bind.Env) error
+	}{
+		{
+			name: "Run",
+			run: func(r *run, env *bind.Env) error {
+				return r.sub.Run(bind.SubqueryRef{Index: 0}, nil, env, discard)
+			},
+		},
+		{
+			name: "withScan",
+			run: func(r *run, env *bind.Env) error {
+				return r.withScan(&plan.WithScan{Query: 0}, env, nil, discard)
+			},
+		},
+		{
+			name: "pull",
+			run: func(r *run, env *bind.Env) error {
+				scope := r.acct.Scope()
+				defer scope.Release()
+				return r.semis.pull(0, env, scope, discard)
+			},
+		},
+	} {
+		passErr, childErr := errors.New("pass"), errors.New("child")
+		for _, tc := range []struct {
+			name          string
+			child         error
+			first, second error
+		}{
+			{name: "flush error", child: nil, first: nil, second: passErr},
+			{name: "child error", child: childErr, first: childErr, second: childErr},
+		} {
+			t.Run(level.name+"/"+tc.name, func(t *testing.T) {
+				node := &callbackNode{fn: func(_ *run, env *bind.Env) error {
+					if err := env.Step(600); err != nil {
+						return err
+					}
+					return tc.child
+				}}
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+				r := newIsolatedRun(Transactional(newPageTestTxn(oneTable{t: catalog.NewTable(1)})), acct, nil, []plan.Node{node}, nil, newTableCache(tenant.Key{}), false)
+				spy := &countingWork{at: 1, err: passErr}
+				env := &bind.Env{Work: spy, Queries: testQueriesOf(r)}
+				if err := level.run(r, env); !errors.Is(err, tc.first) || spy.passes != 0 {
+					t.Fatalf("first call = (%v, passes=%d), want (%v, 0)", err, spy.passes, tc.first)
+				}
+				// The second call reaches the small step through Absorb.
+				if err := level.run(r, env); !errors.Is(err, tc.second) || spy.passes != 1 {
+					t.Fatalf("second call = (%v, passes=%d), want (%v, 1)", err, spy.passes, tc.second)
+				}
+			})
+		}
 	}
 }

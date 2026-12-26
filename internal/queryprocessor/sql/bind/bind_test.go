@@ -687,8 +687,8 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want, werr := whole.Result()
-			got, gerr := merged.Result()
+			want, werr := whole.Result(env)
+			got, gerr := merged.Result(env)
 			if werr != nil || gerr != nil || !types.Identical(got, want) || merged.KeptBytes() != whole.KeptBytes() {
 				t.Fatalf("%s of %s: the merged state gives %v (%v) and keeps %d bytes, want %v (%v) and %d bytes", c.sql, c.typ, got, gerr, merged.KeptBytes(), want, werr, whole.KeptBytes())
 			}

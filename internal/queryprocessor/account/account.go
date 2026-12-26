@@ -43,12 +43,13 @@
 // So the count of a limit is never over the limit, and a test reaches the
 // limit exactly, and passes it by one byte.
 //
-// A loop that runs once for each row or key calls Pass for each turn. An
-// evaluation of an expression calls Pass for each step whose time grows with
-// the size of its values, so that the evaluation of one row is counted too.
-// After a fixed amount of work, Pass checks that the request was not
-// canceled, and that the transaction has not held its snapshot past its
-// limit.
+// A loop that runs once for each row or key calls Pass for each turn, and a
+// loop that handles a batch of rows at a time calls PassRows with the batch
+// row count and byte size. An evaluation of an expression calls Pass for each
+// step whose time grows with the size of its values, so that the evaluation
+// of one row is counted too. After a fixed amount of work, Pass and PassRows
+// check that the request was not canceled, and that the transaction has not
+// held its snapshot past its limit.
 //
 // An account is not safe for concurrent use.
 package account
@@ -185,10 +186,18 @@ func (t *Transaction) Check() error {
 // handles size bytes. After passWork units of work, Pass checks t as Check
 // does. It returns the first failure of t, at once when t failed before.
 func (t *Transaction) Pass(size int) error {
+	return t.PassRows(1, size)
+}
+
+// PassRows counts rows turns of a loop that handles bytes bytes together.
+// After passWork units of work, PassRows checks t as Check does. It returns
+// the first failure of t, at once when t failed before. Non-positive rows or
+// bytes count as 0.
+func (t *Transaction) PassRows(rows, bytes int) error {
 	if t.err != nil {
 		return t.err
 	}
-	if t.work += 1 + size/passUnitBytes; t.work < passWork {
+	if t.work += max(rows, 0) + max(bytes, 0)/passUnitBytes; t.work < passWork {
 		return nil
 	}
 	t.work = 0
@@ -541,3 +550,7 @@ func (s *Statement) Hold(size int) error {
 // Pass counts one turn of a loop of s, or one step of an evaluation of s, as
 // the Pass of its transaction does.
 func (s *Statement) Pass(size int) error { return s.tx.Pass(size) }
+
+// PassRows counts rows turns of a batch loop of s handling bytes bytes, as
+// the PassRows of its transaction does.
+func (s *Statement) PassRows(rows, bytes int) error { return s.tx.PassRows(rows, bytes) }

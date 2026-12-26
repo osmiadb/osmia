@@ -131,11 +131,11 @@ func (b *buckets) next(cur timeval.Timestamp) (timeval.Timestamp, bool) {
 // key, or the values of the aggregates over no row when no group has it,
 // and then each other group, in the order of their first rows, such as the
 // group of NULL. A bucket without a group takes no memory after its row.
-func (ge *groupExecutor) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out emit) error {
+func (ge *groupExecutor) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, env *bind.Env, out emit) error {
 	empty := make([]types.Value, len(aggs))
 	for i, a := range aggs {
 		s := a.Start()
-		v, err := s.Result()
+		v, err := s.Result(env)
 		if err != nil {
 			return err
 		}
@@ -150,7 +150,7 @@ func (ge *groupExecutor) passFilled(aggs []*plan.Aggregate, bs *buckets, all *gr
 		var row []types.Value
 		if g != nil {
 			g.filled = true
-			if row, err = g.row(); err != nil {
+			if row, err = g.row(env); err != nil {
 				return err
 			}
 		} else {
@@ -165,7 +165,7 @@ func (ge *groupExecutor) passFilled(aggs []*plan.Aggregate, bs *buckets, all *gr
 		if g.filled {
 			continue
 		}
-		row, err := g.row()
+		row, err := g.row(env)
 		if err != nil {
 			return err
 		}

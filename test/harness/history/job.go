@@ -40,76 +40,122 @@ const (
 	JobControlKill   JobControlAction = "KILL"
 )
 
-// JobDMLScopeKind identifies the partition scope of a background DML job.
-type JobDMLScopeKind string
-
-const (
-	JobDMLScopeSingleTenant JobDMLScopeKind = "SINGLE_TENANT"
-	JobDMLScopeGlobal       JobDMLScopeKind = "GLOBAL"
-	JobDMLScopeCrossTenant  JobDMLScopeKind = "CROSS_TENANT"
-)
-
-// JobDMLKind identifies the SQL statement shape of a background DML job.
-type JobDMLKind string
-
-const (
-	JobDMLUpdate       JobDMLKind = "UPDATE"
-	JobDMLDelete       JobDMLKind = "DELETE"
-	JobDMLInsertSelect JobDMLKind = "INSERT_SELECT"
-)
-
-// JobDMLSpec records the logical scope, statement kind, and target/source
-// tables of a background DML StartJob invocation.
-type JobDMLSpec struct {
-	Scope       JobDMLScopeKind `json:"scope"`
-	Kind        JobDMLKind      `json:"kind"`
-	TargetTable string          `json:"target_table"`
-	SourceTable opt.Val[string] `json:"source_table,omitzero"`
+// JobDMLScope is the sealed partition scope of a background DML job.
+type JobDMLScope interface {
+	jobDMLScope()
 }
 
-// JobRegistrationScope identifies whether a single-tenant DML job binds to a
-// tenant fence token digest at registration time.
-type JobRegistrationScope string
+// JobDMLSingleTenant is a background DML job scoped to one tenant, optionally
+// carrying its registration fence-binding state.
+type JobDMLSingleTenant struct {
+	Registration opt.Val[JobRegistrationScope]
+}
 
-const (
-	JobRegistrationUnbound     JobRegistrationScope = "UNBOUND"
-	JobRegistrationBoundTenant JobRegistrationScope = "BOUND_TENANT"
-)
+func (JobDMLSingleTenant) jobDMLScope() {}
 
-// FenceTokenDigest is a lowercase hexadecimal SHA-256 digest of a tenant fence
-// token. Raw fence token strings and bearer secrets are never stored.
-type FenceTokenDigest string
+// JobDMLGlobal is a non-tenant background DML job running on the Global Shard.
+type JobDMLGlobal struct{}
 
-// FenceTokenDigestFromSHA256 returns the canonical FenceTokenDigest for sum,
-// rejecting the all-zero digest.
+func (JobDMLGlobal) jobDMLScope() {}
+
+// JobDMLCrossTenant is a Meta-owned background DML job spanning every tenant.
+type JobDMLCrossTenant struct{}
+
+func (JobDMLCrossTenant) jobDMLScope() {}
+
+// JobDMLStatement is the sealed SQL statement shape of a background DML job.
+type JobDMLStatement interface {
+	jobDMLStatement()
+}
+
+// JobDMLUpdate is a background UPDATE job.
+type JobDMLUpdate struct{}
+
+func (JobDMLUpdate) jobDMLStatement() {}
+
+// JobDMLDelete is a background DELETE job.
+type JobDMLDelete struct{}
+
+func (JobDMLDelete) jobDMLStatement() {}
+
+// JobDMLInsertSelect is a background INSERT ... SELECT job with a non-empty
+// source table name.
+type JobDMLInsertSelect struct {
+	SourceTable string
+}
+
+func (JobDMLInsertSelect) jobDMLStatement() {}
+
+// JobDMLSpec records the sealed scope, statement shape, and target table of a
+// background DML StartJob invocation.
+type JobDMLSpec struct {
+	Scope       JobDMLScope
+	Statement   JobDMLStatement
+	TargetTable string
+}
+
+// JobRegistrationScope is the sealed fence-binding state of a single-tenant
+// DML job registration.
+type JobRegistrationScope interface {
+	jobRegistrationScope()
+}
+
+// JobRegistrationUnbound marks a single-tenant DML job not bound to any fence
+// token digest.
+type JobRegistrationUnbound struct{}
+
+func (JobRegistrationUnbound) jobRegistrationScope() {}
+
+// JobRegistrationBoundTenant marks a single-tenant DML job bound to a non-zero
+// fence token digest.
+type JobRegistrationBoundTenant struct {
+	Digest FenceTokenDigest
+}
+
+func (JobRegistrationBoundTenant) jobRegistrationScope() {}
+
+// FenceTokenDigest holds the non-zero SHA-256 digest of a tenant fence token.
+// Raw fence token strings and bearer secrets are never stored.
+type FenceTokenDigest struct {
+	sum [sha256.Size]byte
+}
+
+// FenceTokenDigestFromSHA256 returns the FenceTokenDigest for sum, rejecting
+// the all-zero digest.
 func FenceTokenDigestFromSHA256(sum [sha256.Size]byte) (FenceTokenDigest, error) {
 	if sum == ([sha256.Size]byte{}) {
-		return "", errors.New("fence token digest is all zeros")
+		return FenceTokenDigest{}, errors.New("fence token digest is all zeros")
 	}
-	return FenceTokenDigest(hex.EncodeToString(sum[:])), nil
+	return FenceTokenDigest{sum: sum}, nil
 }
 
-// SHA256 validates d and decodes it to its 32-byte non-zero SHA-256 digest.
-func (d FenceTokenDigest) SHA256() ([sha256.Size]byte, error) {
-	if len(d) != sha256.Size*2 {
-		return [sha256.Size]byte{}, fmt.Errorf("fence token digest has %d hex characters, want %d", len(d), sha256.Size*2)
+// ParseFenceTokenDigest parses a 64-character lowercase hexadecimal non-zero
+// SHA-256 digest.
+func ParseFenceTokenDigest(s string) (FenceTokenDigest, error) {
+	if len(s) != sha256.Size*2 {
+		return FenceTokenDigest{}, fmt.Errorf("fence token digest has %d hex characters, want %d", len(s), sha256.Size*2)
 	}
-	for i := range len(d) {
-		c := d[i]
+	for i := range len(s) {
+		c := s[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return [sha256.Size]byte{}, errors.New("fence token digest must be lowercase hexadecimal")
+			return FenceTokenDigest{}, errors.New("fence token digest must be lowercase hexadecimal")
 		}
 	}
-	raw, err := hex.DecodeString(string(d))
+	raw, err := hex.DecodeString(s)
 	if err != nil {
-		return [sha256.Size]byte{}, fmt.Errorf("decode fence token digest: %w", err)
+		return FenceTokenDigest{}, fmt.Errorf("decode fence token digest: %w", err)
 	}
-	sum := [sha256.Size]byte(raw)
-	if sum == ([sha256.Size]byte{}) {
-		return [sha256.Size]byte{}, errors.New("fence token digest is all zeros")
-	}
-	return sum, nil
+	return FenceTokenDigestFromSHA256([sha256.Size]byte(raw))
 }
+
+// SHA256 returns the 32-byte digest held by d.
+func (d FenceTokenDigest) SHA256() [sha256.Size]byte { return d.sum }
+
+// IsZero reports whether d is the uninitialized zero digest.
+func (d FenceTokenDigest) IsZero() bool { return d.sum == ([sha256.Size]byte{}) }
+
+// String returns the canonical lowercase hexadecimal form of d.
+func (d FenceTokenDigest) String() string { return hex.EncodeToString(d.sum[:]) }
 
 // JobStopCause identifies the event that stopped execution of a job at StopSeq.
 type JobStopCause string
@@ -179,24 +225,22 @@ func (r JobRecord) Match[R any](c JobRecordCases[R]) R {
 // JobStartInvokeRecord is recorded durably before sending a StartJob RPC. Raw
 // bearer secrets and raw fence token strings are never stored.
 type JobStartInvokeRecord struct {
-	CallID                int                           `json:"call_id"`
-	Worker                int                           `json:"worker"`
-	Life                  int                           `json:"life"`
-	Protocol              JobProtocol                   `json:"protocol"`
-	Tenant                opt.Val[TenantRef]            `json:"tenant,omitzero"`
-	TokenName             opt.Val[string]               `json:"token_name,omitzero"`
-	JWT                   JWTCredential                 `json:"jwt,omitzero"`
-	FenceTokenRef         opt.Val[string]               `json:"fence_token_ref,omitzero"`
-	DMLSpec               opt.Val[JobDMLSpec]           `json:"dml_spec,omitzero"`
-	RegistrationScope     opt.Val[JobRegistrationScope] `json:"registration_scope,omitzero"`
-	BoundFenceDigest      opt.Val[FenceTokenDigest]     `json:"bound_fence_digest,omitzero"`
-	SQL                   string                        `json:"sql"`
-	Params                []Value                       `json:"params,omitempty"`
-	IdempotencyKey        opt.Val[string]               `json:"idempotency_key,omitzero"`
-	IdempotencyTTLSeconds opt.Val[int64]                `json:"idempotency_ttl_seconds,omitzero"`
-	Tag                   opt.Val[string]               `json:"tag,omitzero"`
-	DryRun                bool                          `json:"dry_run,omitzero"`
-	SentAt                opt.Val[time.Time]            `json:"sent_at,omitzero"`
+	CallID                int
+	Worker                int
+	Life                  int
+	Protocol              JobProtocol
+	Tenant                opt.Val[TenantRef]
+	TokenName             opt.Val[string]
+	JWT                   JWTCredential
+	FenceTokenRef         opt.Val[string]
+	DMLSpec               opt.Val[JobDMLSpec]
+	SQL                   string
+	Params                []Value
+	IdempotencyKey        opt.Val[string]
+	IdempotencyTTLSeconds opt.Val[int64]
+	Tag                   opt.Val[string]
+	DryRun                bool
+	SentAt                opt.Val[time.Time]
 }
 
 func (k JobStartInvokeRecord) acceptJob(v jobRecordVisitor) { v.startInvoke(k) }
@@ -291,9 +335,207 @@ type jobHeaderWire struct {
 	Kind       string `json:"kind"`
 }
 
+const (
+	jobWireScopeSingleTenant = "SINGLE_TENANT"
+	jobWireScopeGlobal       = "GLOBAL"
+	jobWireScopeCrossTenant  = "CROSS_TENANT"
+
+	jobWireKindUpdate       = "UPDATE"
+	jobWireKindDelete       = "DELETE"
+	jobWireKindInsertSelect = "INSERT_SELECT"
+
+	jobWireRegUnbound     = "UNBOUND"
+	jobWireRegBoundTenant = "BOUND_TENANT"
+)
+
+type jobDMLSpecWire struct {
+	Scope       string `json:"scope"`
+	Kind        string `json:"kind"`
+	TargetTable string `json:"target_table"`
+	SourceTable string `json:"source_table,omitempty"`
+}
+
 type jobStartInvokeWire struct {
 	jobHeaderWire
-	JobStartInvokeRecord
+	CallID                int                `json:"call_id"`
+	Worker                int                `json:"worker"`
+	Life                  int                `json:"life"`
+	Protocol              JobProtocol        `json:"protocol"`
+	Tenant                opt.Val[TenantRef] `json:"tenant,omitzero"`
+	TokenName             opt.Val[string]    `json:"token_name,omitzero"`
+	JWT                   JWTCredential      `json:"jwt,omitzero"`
+	FenceTokenRef         opt.Val[string]    `json:"fence_token_ref,omitzero"`
+	DMLSpec               *jobDMLSpecWire    `json:"dml_spec,omitempty"`
+	RegistrationScope     string             `json:"registration_scope,omitempty"`
+	BoundFenceDigest      string             `json:"bound_fence_digest,omitempty"`
+	SQL                   string             `json:"sql"`
+	Params                []Value            `json:"params,omitempty"`
+	IdempotencyKey        opt.Val[string]    `json:"idempotency_key,omitzero"`
+	IdempotencyTTLSeconds opt.Val[int64]     `json:"idempotency_ttl_seconds,omitzero"`
+	Tag                   opt.Val[string]    `json:"tag,omitzero"`
+	DryRun                bool               `json:"dry_run,omitzero"`
+	SentAt                opt.Val[time.Time] `json:"sent_at,omitzero"`
+}
+
+func encodeJobStartInvokeWire(seq, mark int, k JobStartInvokeRecord) (jobStartInvokeWire, error) {
+	if err := validateJobStartInvoke(k); err != nil {
+		return jobStartInvokeWire{}, err
+	}
+	w := jobStartInvokeWire{
+		jobHeaderWire:         jobHeaderWire{Seq: seq, PrefixMark: mark, Kind: jobKindStartInvoke},
+		CallID:                k.CallID,
+		Worker:                k.Worker,
+		Life:                  k.Life,
+		Protocol:              k.Protocol,
+		Tenant:                k.Tenant,
+		TokenName:             k.TokenName,
+		JWT:                   k.JWT,
+		FenceTokenRef:         k.FenceTokenRef,
+		SQL:                   k.SQL,
+		Params:                k.Params,
+		IdempotencyKey:        k.IdempotencyKey,
+		IdempotencyTTLSeconds: k.IdempotencyTTLSeconds,
+		Tag:                   k.Tag,
+		DryRun:                k.DryRun,
+		SentAt:                k.SentAt,
+	}
+	spec, hasSpec := k.DMLSpec.Get()
+	if !hasSpec {
+		return w, nil
+	}
+	dw := &jobDMLSpecWire{TargetTable: spec.TargetTable}
+	switch sc := spec.Scope.(type) {
+	case JobDMLSingleTenant:
+		dw.Scope = jobWireScopeSingleTenant
+		if reg, hasReg := sc.Registration.Get(); hasReg {
+			switch r := reg.(type) {
+			case JobRegistrationUnbound:
+				w.RegistrationScope = jobWireRegUnbound
+			case JobRegistrationBoundTenant:
+				w.RegistrationScope = jobWireRegBoundTenant
+				w.BoundFenceDigest = r.Digest.String()
+			default:
+				return jobStartInvokeWire{}, fmt.Errorf("job start invoke record has unknown registration scope %T", reg)
+			}
+		}
+	case JobDMLGlobal:
+		dw.Scope = jobWireScopeGlobal
+	case JobDMLCrossTenant:
+		dw.Scope = jobWireScopeCrossTenant
+	default:
+		return jobStartInvokeWire{}, fmt.Errorf("job start invoke record has unknown dml_spec scope %T", spec.Scope)
+	}
+	switch st := spec.Statement.(type) {
+	case JobDMLUpdate:
+		dw.Kind = jobWireKindUpdate
+	case JobDMLDelete:
+		dw.Kind = jobWireKindDelete
+	case JobDMLInsertSelect:
+		dw.Kind = jobWireKindInsertSelect
+		dw.SourceTable = st.SourceTable
+	default:
+		return jobStartInvokeWire{}, fmt.Errorf("job start invoke record has unknown dml_spec statement %T", spec.Statement)
+	}
+	w.DMLSpec = dw
+	return w, nil
+}
+
+func decodeJobStartInvokeWire(w jobStartInvokeWire) (JobStartInvokeRecord, error) {
+	k := JobStartInvokeRecord{
+		CallID:                w.CallID,
+		Worker:                w.Worker,
+		Life:                  w.Life,
+		Protocol:              w.Protocol,
+		Tenant:                w.Tenant,
+		TokenName:             w.TokenName,
+		JWT:                   w.JWT,
+		FenceTokenRef:         w.FenceTokenRef,
+		SQL:                   w.SQL,
+		Params:                w.Params,
+		IdempotencyKey:        w.IdempotencyKey,
+		IdempotencyTTLSeconds: w.IdempotencyTTLSeconds,
+		Tag:                   w.Tag,
+		DryRun:                w.DryRun,
+		SentAt:                w.SentAt,
+	}
+	if w.DMLSpec == nil {
+		if w.RegistrationScope != "" || w.BoundFenceDigest != "" {
+			return JobStartInvokeRecord{}, errors.New("job start invoke record sets registration_scope or bound_fence_digest without dml_spec")
+		}
+		if err := validateJobStartInvoke(k); err != nil {
+			return JobStartInvokeRecord{}, err
+		}
+		return k, nil
+	}
+	var reg opt.Val[JobRegistrationScope]
+	switch w.RegistrationScope {
+	case "":
+		if w.BoundFenceDigest != "" {
+			return JobStartInvokeRecord{}, errors.New("job start invoke record sets bound_fence_digest without BOUND_TENANT registration_scope")
+		}
+	case jobWireRegUnbound:
+		if w.BoundFenceDigest != "" {
+			return JobStartInvokeRecord{}, errors.New("job start invoke record with UNBOUND registration_scope must not set bound_fence_digest")
+		}
+		reg = opt.Some[JobRegistrationScope](JobRegistrationUnbound{})
+	case jobWireRegBoundTenant:
+		if w.BoundFenceDigest == "" {
+			return JobStartInvokeRecord{}, errors.New("job start invoke record with BOUND_TENANT registration_scope requires bound_fence_digest")
+		}
+		d, err := ParseFenceTokenDigest(w.BoundFenceDigest)
+		if err != nil {
+			return JobStartInvokeRecord{}, fmt.Errorf("job start invoke record: %w", err)
+		}
+		reg = opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: d})
+	default:
+		return JobStartInvokeRecord{}, fmt.Errorf("job start invoke record has invalid registration_scope %q", w.RegistrationScope)
+	}
+	var scope JobDMLScope
+	switch w.DMLSpec.Scope {
+	case jobWireScopeSingleTenant:
+		scope = JobDMLSingleTenant{Registration: reg}
+	case jobWireScopeGlobal:
+		if reg.IsSome() {
+			return JobStartInvokeRecord{}, errors.New("job start invoke record allows registration_scope only for SINGLE_TENANT DML jobs")
+		}
+		scope = JobDMLGlobal{}
+	case jobWireScopeCrossTenant:
+		if reg.IsSome() {
+			return JobStartInvokeRecord{}, errors.New("job start invoke record allows registration_scope only for SINGLE_TENANT DML jobs")
+		}
+		scope = JobDMLCrossTenant{}
+	default:
+		return JobStartInvokeRecord{}, fmt.Errorf("job start invoke record has invalid dml_spec scope %q", w.DMLSpec.Scope)
+	}
+	var stmt JobDMLStatement
+	switch w.DMLSpec.Kind {
+	case jobWireKindUpdate:
+		if w.DMLSpec.SourceTable != "" {
+			return JobStartInvokeRecord{}, errors.New("UPDATE DML job start invoke record must not set source_table")
+		}
+		stmt = JobDMLUpdate{}
+	case jobWireKindDelete:
+		if w.DMLSpec.SourceTable != "" {
+			return JobStartInvokeRecord{}, errors.New("DELETE DML job start invoke record must not set source_table")
+		}
+		stmt = JobDMLDelete{}
+	case jobWireKindInsertSelect:
+		if w.DMLSpec.SourceTable == "" {
+			return JobStartInvokeRecord{}, errors.New("INSERT_SELECT DML job start invoke record requires non-empty source_table")
+		}
+		stmt = JobDMLInsertSelect{SourceTable: w.DMLSpec.SourceTable}
+	default:
+		return JobStartInvokeRecord{}, fmt.Errorf("job start invoke record has invalid dml_spec kind %q", w.DMLSpec.Kind)
+	}
+	k.DMLSpec = opt.Some(JobDMLSpec{
+		Scope:       scope,
+		Statement:   stmt,
+		TargetTable: w.DMLSpec.TargetTable,
+	})
+	if err := validateJobStartInvoke(k); err != nil {
+		return JobStartInvokeRecord{}, err
+	}
+	return k, nil
 }
 
 type jobStartEndWire struct {
@@ -324,13 +566,11 @@ func (r JobRecord) MarshalJSON() ([]byte, error) {
 	return r.Match(JobRecordCases[func() ([]byte, error)]{
 		StartInvoke: func(k JobStartInvokeRecord) func() ([]byte, error) {
 			return func() ([]byte, error) {
-				if err := validateJobStartInvoke(k); err != nil {
+				w, err := encodeJobStartInvokeWire(r.Seq, r.PrefixMark, k)
+				if err != nil {
 					return nil, err
 				}
-				return json.Marshal(jobStartInvokeWire{
-					jobHeaderWire:        jobHeaderWire{Seq: r.Seq, PrefixMark: r.PrefixMark, Kind: jobKindStartInvoke},
-					JobStartInvokeRecord: k,
-				}, json.Deterministic(true))
+				return json.Marshal(w, json.Deterministic(true))
 			}
 		},
 		StartEnd: func(k JobStartEndRecord) func() ([]byte, error) {
@@ -401,10 +641,11 @@ func (r *JobRecord) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		if err := validateJobStartInvoke(w.JobStartInvokeRecord); err != nil {
+		k, err := decodeJobStartInvokeWire(w)
+		if err != nil {
 			return err
 		}
-		*r = JobRecord{Seq: w.Seq, PrefixMark: w.PrefixMark, Kind: w.JobStartInvokeRecord}
+		*r = JobRecord{Seq: w.Seq, PrefixMark: w.PrefixMark, Kind: k}
 		return nil
 	case jobKindStartEnd:
 		var w jobStartEndWire
@@ -503,60 +744,52 @@ func validateJobStartInvoke(k JobStartInvokeRecord) error {
 			return err
 		}
 	}
-	if reg, hasReg := k.RegistrationScope.Get(); hasReg {
-		switch reg {
-		case JobRegistrationUnbound:
-			if k.BoundFenceDigest.IsSome() {
-				return errors.New("job start invoke record with UNBOUND registration scope must not set bound_fence_digest")
-			}
-		case JobRegistrationBoundTenant:
-			digest, hasDigest := k.BoundFenceDigest.Get()
-			if !hasDigest {
-				return errors.New("job start invoke record with BOUND_TENANT registration scope requires bound_fence_digest")
-			}
-			if _, err := digest.SHA256(); err != nil {
-				return fmt.Errorf("job start invoke record: %w", err)
-			}
-			if spec, hasSpec := k.DMLSpec.Get(); hasSpec && spec.Scope != JobDMLScopeSingleTenant {
-				return errors.New("job start invoke record allows BOUND_TENANT registration scope only for SINGLE_TENANT DML jobs")
-			}
-		default:
-			return fmt.Errorf("job start invoke record has invalid registration_scope %q", reg)
-		}
-	} else if k.BoundFenceDigest.IsSome() {
-		return errors.New("job start invoke record sets bound_fence_digest without BOUND_TENANT registration_scope")
-	}
 	return nil
 }
 
 func validateJobDMLSpec(spec JobDMLSpec, tenant opt.Val[TenantRef]) error {
-	switch spec.Scope {
-	case JobDMLScopeSingleTenant:
+	switch sc := spec.Scope.(type) {
+	case JobDMLSingleTenant:
 		if !tenant.IsSome() {
 			return errors.New("SINGLE_TENANT DML job start invoke record requires tenant")
 		}
-	case JobDMLScopeGlobal, JobDMLScopeCrossTenant:
-		if tenant.IsSome() {
-			return fmt.Errorf("%s DML job start invoke record must not set tenant", spec.Scope)
+		if reg, hasReg := sc.Registration.Get(); hasReg {
+			switch r := reg.(type) {
+			case JobRegistrationUnbound:
+			case JobRegistrationBoundTenant:
+				if r.Digest.IsZero() {
+					return errors.New("job start invoke record: fence token digest is all zeros")
+				}
+			default:
+				return fmt.Errorf("job start invoke record has invalid registration_scope %T", reg)
+			}
 		}
+	case JobDMLGlobal:
+		if tenant.IsSome() {
+			return errors.New("GLOBAL DML job start invoke record must not set tenant")
+		}
+	case JobDMLCrossTenant:
+		if tenant.IsSome() {
+			return errors.New("CROSS_TENANT DML job start invoke record must not set tenant")
+		}
+	case nil:
+		return errors.New("job start invoke record has nil dml_spec scope")
 	default:
-		return fmt.Errorf("job start invoke record has invalid dml_spec scope %q", spec.Scope)
+		return fmt.Errorf("job start invoke record has invalid dml_spec scope %T", spec.Scope)
 	}
 	if spec.TargetTable == "" {
 		return errors.New("job start invoke record has empty dml_spec target_table")
 	}
-	switch spec.Kind {
+	switch st := spec.Statement.(type) {
 	case JobDMLUpdate, JobDMLDelete:
-		if spec.SourceTable.IsSome() {
-			return fmt.Errorf("%s DML job start invoke record must not set source_table", spec.Kind)
-		}
 	case JobDMLInsertSelect:
-		src, hasSrc := spec.SourceTable.Get()
-		if !hasSrc || src == "" {
+		if st.SourceTable == "" {
 			return errors.New("INSERT_SELECT DML job start invoke record requires non-empty source_table")
 		}
+	case nil:
+		return errors.New("job start invoke record has nil dml_spec statement")
 	default:
-		return fmt.Errorf("job start invoke record has invalid dml_spec kind %q", spec.Kind)
+		return fmt.Errorf("job start invoke record has invalid dml_spec statement %T", spec.Statement)
 	}
 	return nil
 }
@@ -695,17 +928,15 @@ type RecoverJobOptions struct {
 }
 
 type walJobHint struct {
-	lsn         logentry.LSN
-	jobID       ids.JobID
-	stmt        string
-	rawSQL      string
-	hasTenant   bool
-	tenantType  ids.TenantTypeID
-	tenantID    string
-	isDML       bool
-	dmlScope    JobDMLScopeKind
-	dmlKind     JobDMLKind
-	boundDigest opt.Val[[sha256.Size]byte]
+	lsn        logentry.LSN
+	jobID      ids.JobID
+	stmt       string
+	rawSQL     string
+	hasTenant  bool
+	tenantType ids.TenantTypeID
+	tenantID   string
+	dmlScope   JobDMLScope
+	dmlStmt    JobDMLStatement
 }
 
 type walIdemRef struct {
@@ -795,11 +1026,9 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 			if existing.rawSQL == "" && h.rawSQL != "" {
 				existing.rawSQL = h.rawSQL
 			}
-			if !existing.isDML && h.isDML {
-				existing.isDML = true
+			if existing.dmlScope == nil && h.dmlScope != nil {
 				existing.dmlScope = h.dmlScope
-				existing.dmlKind = h.dmlKind
-				existing.boundDigest = h.boundDigest
+				existing.dmlStmt = h.dmlStmt
 			}
 			return
 		}
@@ -826,7 +1055,8 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 			tenantType ids.TenantTypeID
 			tenantID   string
 		}
-		var entryJobs []entryJobRef
+		var entryHints []walJobHint
+		entryNewJobs := map[ids.JobID]entryJobRef{}
 		var entryIdems []walIdemRef
 		for _, m := range e.Mutations {
 			put, ok := m.(logentry.TablePut)
@@ -837,63 +1067,97 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 			case keys.Job.Tag()[0]:
 				jid, derr := keyspace.DecodeJobKey(put.Key)
 				if derr != nil {
-					continue
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job (0x06) key %x: %w", cm.LSN, put.Key, derr)
 				}
 				jrec, rerr := jobfmt.DecodeJobRecord(put.Value)
 				if rerr != nil {
-					continue
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job (0x06) value for %s: %w", cm.LSN, jid, rerr)
 				}
-				h := jobHintFromRecord(cm.LSN, jid, keyspace.NoTenant(), jrec)
-				_, seen := jobByID[jid]
-				recordJob(h)
-				if !seen {
-					entryJobs = append(entryJobs, entryJobRef{jobID: jid})
+				h, herr := jobHintFromRecord(cm.LSN, jid, keyspace.NoTenant(), jrec)
+				if herr != nil {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: job (0x06) %s: %w", cm.LSN, jid, herr)
+				}
+				entryHints = append(entryHints, h)
+				if _, seenBefore := jobByID[jid]; !seenBefore {
+					entryNewJobs[jid] = entryJobRef{jobID: jid}
 				}
 			case keys.TenantJob.Tag()[0]:
 				tn, jid, derr := keyspace.DecodeTenantJobKey(put.Key)
 				if derr != nil {
-					continue
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode tenant_job (0x28) key %x: %w", cm.LSN, put.Key, derr)
 				}
 				jrec, rerr := jobfmt.DecodeJobRecord(put.Value)
 				if rerr != nil {
-					continue
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode tenant_job (0x28) value for %s: %w", cm.LSN, jid, rerr)
 				}
 				tid, hasTn := tn.ID()
-				h := jobHintFromRecord(cm.LSN, jid, tn, jrec)
-				_, seen := jobByID[jid]
-				recordJob(h)
-				if !seen {
-					entryJobs = append(entryJobs, entryJobRef{jobID: jid, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid})
+				h, herr := jobHintFromRecord(cm.LSN, jid, tn, jrec)
+				if herr != nil {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: tenant_job (0x28) %s: %w", cm.LSN, jid, herr)
+				}
+				entryHints = append(entryHints, h)
+				if _, seenBefore := jobByID[jid]; !seenBefore {
+					entryNewJobs[jid] = entryJobRef{jobID: jid, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid}
 				}
 			case keys.ActiveDmlJob.Tag()[0]:
 				tn, jid, derr := keyspace.DecodeActiveDmlJobKey(put.Key)
 				if derr != nil {
-					continue
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode active_dml_job (0x2a) key %x: %w", cm.LSN, put.Key, derr)
 				}
 				jrec, rerr := jobfmt.DecodeJobRecord(put.Value)
 				if rerr != nil {
-					continue
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode active_dml_job (0x2a) value for %s: %w", cm.LSN, jid, rerr)
 				}
 				tid, hasTn := tn.ID()
-				h := jobHintFromRecord(cm.LSN, jid, tn, jrec)
-				_, seen := jobByID[jid]
-				recordJob(h)
-				if !seen {
-					entryJobs = append(entryJobs, entryJobRef{jobID: jid, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid})
+				h, herr := jobHintFromRecord(cm.LSN, jid, tn, jrec)
+				if herr != nil {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: active_dml_job (0x2a) %s: %w", cm.LSN, jid, herr)
+				}
+				entryHints = append(entryHints, h)
+				if _, seenBefore := jobByID[jid]; !seenBefore {
+					entryNewJobs[jid] = entryJobRef{jobID: jid, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid}
 				}
 			case keys.JobData.Tag()[0]:
-				if tn, jid, derr := keyspace.DecodeJobStatementKey(put.Key); derr == nil {
-					if js, jerr := jobfmt.DecodeJobStatement(put.Value); jerr == nil {
-						tid, hasTn := tn.ID()
-						recordJob(walJobHint{lsn: cm.LSN, jobID: jid, stmt: js.Statement, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid})
-					}
-					continue
+				_, rest, perr := keyspace.DecodeJobDataPrefix(put.Key)
+				if perr != nil {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b) key %x: %w", cm.LSN, put.Key, perr)
 				}
-				if tn, jid, derr := keyspace.DecodeJobPayloadKey(put.Key); derr == nil {
-					if ep, eerr := jobfmt.DecodeDMLExecPayload(put.Value); eerr == nil {
-						tid, hasTn := tn.ID()
-						recordJob(walJobHint{lsn: cm.LSN, jobID: jid, rawSQL: ep.RawSQL, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid})
+				if len(rest) == 0 {
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: job_data (0x2b) key %x missing subkey", cm.LSN, put.Key)
+				}
+				switch rest[0] {
+				case 0x01:
+					tn, jid, derr := keyspace.DecodeJobPayloadKey(put.Key)
+					if derr != nil {
+						return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b/01) key %x: %w", cm.LSN, put.Key, derr)
 					}
+					ep, eerr := jobfmt.DecodeDMLExecPayload(put.Value)
+					if eerr != nil {
+						return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b/01) value for %s: %w", cm.LSN, jid, eerr)
+					}
+					tid, hasTn := tn.ID()
+					entryHints = append(entryHints, walJobHint{lsn: cm.LSN, jobID: jid, rawSQL: ep.RawSQL, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid})
+				case 0x02:
+					_, jid, derr := keyspace.DecodeJobRowCursorKey(put.Key)
+					if derr != nil {
+						return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b/02) key %x: %w", cm.LSN, put.Key, derr)
+					}
+					if _, cerr := jobfmt.DecodeJobRowCursor(put.Value); cerr != nil {
+						return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b/02) value for %s: %w", cm.LSN, jid, cerr)
+					}
+				case 0x03:
+					tn, jid, derr := keyspace.DecodeJobStatementKey(put.Key)
+					if derr != nil {
+						return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b/03) key %x: %w", cm.LSN, put.Key, derr)
+					}
+					js, jerr := jobfmt.DecodeJobStatement(put.Value)
+					if jerr != nil {
+						return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: decode job_data (0x2b/03) value for %s: %w", cm.LSN, jid, jerr)
+					}
+					tid, hasTn := tn.ID()
+					entryHints = append(entryHints, walJobHint{lsn: cm.LSN, jobID: jid, stmt: js.Statement, hasTenant: hasTn, tenantType: tn.TypeID(), tenantID: tid})
+				default:
+					return RecoveredJobHistory{}, fmt.Errorf("commit LSN %d: job_data (0x2b) key %x has unknown subkey %#02x", cm.LSN, put.Key, rest[0])
 				}
 			case keys.IdempotencyKey.Tag()[0]:
 				tn, rest, derr := keyspace.DecodeIdempotencyKeyPrefix(put.Key)
@@ -910,10 +1174,17 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 				}
 			}
 		}
-		// If the entry carries one newly seen job put and one idempotency put in
-		// the same tenant scope and no custom decoder matched, link them directly.
-		if len(entryJobs) == 1 && len(entryIdems) == 1 {
-			ej, ei := entryJobs[0], entryIdems[0]
+		for _, h := range entryHints {
+			recordJob(h)
+		}
+		// Link one newly seen job record and one idempotency put in the same
+		// tenant scope regardless of mutation order inside the entry.
+		if len(entryNewJobs) == 1 && len(entryIdems) == 1 {
+			var ej entryJobRef
+			for _, ref := range entryNewJobs {
+				ej = ref
+			}
+			ei := entryIdems[0]
 			if ej.hasTenant == ei.hasTenant && ej.tenantType == ei.tenantType && ej.tenantID == ei.tenantID {
 				if _, exists := idemHits[ei]; !exists {
 					addIdem(ei, walIdemHit{jobID: ej.jobID, lsn: cm.LSN})
@@ -1010,17 +1281,18 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 		}
 	}
 
-	// Third pass: recover unkeyed missing reply job_ids from uniquely matching
-	// unclaimed 0x06/0x28/0x2a WAL records. Never infer failure when unmatched.
+	// Third pass: recover unkeyed missing reply job_ids from unclaimed
+	// 0x06/0x28/0x2a WAL records only when attribution is unique in both
+	// directions (one matching call <-> one matching job).
+	var eligible []int
+	callMatches := map[int][]ids.JobID{}
+	jobCallers := map[ids.JobID][]int{}
 	for i := range out.Starts {
 		r := &out.Starts[i]
-		if r.Outcome != JobCallOutcomeUnknown || r.JobID.IsSome() || r.Invoke.DryRun {
+		if r.Outcome != JobCallOutcomeUnknown || r.JobID.IsSome() || r.Invoke.DryRun || r.Invoke.IdempotencyKey.IsSome() {
 			continue
 		}
-		if r.Invoke.IdempotencyKey.IsSome() {
-			continue
-		}
-		var matches []*walJobHint
+		eligible = append(eligible, i)
 		for _, jid := range jobOrder {
 			if claimed[jid] {
 				continue
@@ -1029,21 +1301,24 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 			if !jobHintMatchesInvoke(r.Invoke, *h, tenantMatches, matchStmt) {
 				continue
 			}
-			matches = append(matches, h)
+			callMatches[i] = append(callMatches[i], jid)
+			jobCallers[jid] = append(jobCallers[jid], i)
 		}
-		switch len(matches) {
-		case 1:
-			r.JobID = opt.Some(matches[0].jobID)
-			r.CommittedJobID = opt.Some(matches[0].jobID)
+	}
+	for _, i := range eligible {
+		r := &out.Starts[i]
+		matches := callMatches[i]
+		if len(matches) == 1 && len(jobCallers[matches[0]]) == 1 {
+			jid := matches[0]
+			r.JobID = opt.Some(jid)
+			r.CommittedJobID = opt.Some(jid)
 			r.Source = JobRecoveryJobRecordWAL
-			r.CommitLSN = opt.Some(matches[0].lsn)
+			r.CommitLSN = opt.Some(jobByID[jid].lsn)
 			r.Outcome = JobCallOutcomeOK
-			claimed[matches[0].jobID] = true
-		default:
-			for _, m := range matches {
-				r.Candidates = append(r.Candidates, m.jobID)
-			}
+			claimed[jid] = true
+			continue
 		}
+		r.Candidates = slices.Clone(matches)
 	}
 
 	for _, callID := range controlOrder {
@@ -1066,7 +1341,7 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 	return out, nil
 }
 
-func jobHintFromRecord(lsn logentry.LSN, jid ids.JobID, tn keyspace.Tenant, rec jobfmt.JobRecord) walJobHint {
+func jobHintFromRecord(lsn logentry.LSN, jid ids.JobID, tn keyspace.Tenant, rec jobfmt.JobRecord) (walJobHint, error) {
 	tid, hasTn := tn.ID()
 	h := walJobHint{
 		lsn:        lsn,
@@ -1078,29 +1353,97 @@ func jobHintFromRecord(lsn logentry.LSN, jid ids.JobID, tn keyspace.Tenant, rec 
 	}
 	dml, ok := rec.Spec.(jobfmt.DMLJobSpec)
 	if !ok {
-		return h
+		return h, nil
 	}
-	h.isDML = true
 	switch sc := dml.Scope.(type) {
 	case jobfmt.DMLSingleTenant:
-		h.dmlScope = JobDMLScopeSingleTenant
-		if bound, isBound := sc.Registration.(jobfmt.DMLRegistrationBoundTenant); isBound {
-			h.boundDigest = opt.Some(bound.FenceTokenSHA256)
+		var reg opt.Val[JobRegistrationScope]
+		switch r := sc.Registration.(type) {
+		case jobfmt.DMLRegistrationUnbound:
+			reg = opt.Some[JobRegistrationScope](JobRegistrationUnbound{})
+		case jobfmt.DMLRegistrationBoundTenant:
+			d, err := FenceTokenDigestFromSHA256(r.FenceTokenSHA256)
+			if err != nil {
+				return walJobHint{}, fmt.Errorf("invalid bound fence digest: %w", err)
+			}
+			reg = opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: d})
+		default:
+			return walJobHint{}, fmt.Errorf("unknown DML registration scope %T", sc.Registration)
 		}
+		h.dmlScope = JobDMLSingleTenant{Registration: reg}
 	case jobfmt.DMLGlobal:
-		h.dmlScope = JobDMLScopeGlobal
+		h.dmlScope = JobDMLGlobal{}
 	case jobfmt.DMLCrossTenant:
-		h.dmlScope = JobDMLScopeCrossTenant
+		h.dmlScope = JobDMLCrossTenant{}
+	default:
+		return walJobHint{}, fmt.Errorf("unknown DML scope %T", dml.Scope)
 	}
 	switch dml.Statement.(type) {
 	case jobfmt.DMLUpdate:
-		h.dmlKind = JobDMLUpdate
+		h.dmlStmt = JobDMLUpdate{}
 	case jobfmt.DMLDelete:
-		h.dmlKind = JobDMLDelete
+		h.dmlStmt = JobDMLDelete{}
 	case jobfmt.DMLInsertSelect:
-		h.dmlKind = JobDMLInsertSelect
+		h.dmlStmt = JobDMLInsertSelect{}
+	default:
+		return walJobHint{}, fmt.Errorf("unknown DML statement %T", dml.Statement)
 	}
-	return h
+	return h, nil
+}
+
+func sameDMLScopeAndStatement(want JobDMLSpec, gotScope JobDMLScope, gotStmt JobDMLStatement) bool {
+	if gotScope == nil || gotStmt == nil {
+		return false
+	}
+	switch ws := want.Scope.(type) {
+	case JobDMLSingleTenant:
+		gs, ok := gotScope.(JobDMLSingleTenant)
+		if !ok {
+			return false
+		}
+		if wreg, hasWReg := ws.Registration.Get(); hasWReg {
+			greg, hasGReg := gs.Registration.Get()
+			if !hasGReg {
+				return false
+			}
+			switch wr := wreg.(type) {
+			case JobRegistrationUnbound:
+				if _, ok := greg.(JobRegistrationUnbound); !ok {
+					return false
+				}
+			case JobRegistrationBoundTenant:
+				gr, ok := greg.(JobRegistrationBoundTenant)
+				if !ok || gr.Digest != wr.Digest {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	case JobDMLGlobal:
+		if _, ok := gotScope.(JobDMLGlobal); !ok {
+			return false
+		}
+	case JobDMLCrossTenant:
+		if _, ok := gotScope.(JobDMLCrossTenant); !ok {
+			return false
+		}
+	default:
+		return false
+	}
+	switch want.Statement.(type) {
+	case JobDMLUpdate:
+		_, ok := gotStmt.(JobDMLUpdate)
+		return ok
+	case JobDMLDelete:
+		_, ok := gotStmt.(JobDMLDelete)
+		return ok
+	case JobDMLInsertSelect:
+		_, ok := gotStmt.(JobDMLInsertSelect)
+		return ok
+	default:
+		return false
+	}
 }
 
 func jobHintMatchesInvoke(
@@ -1113,26 +1456,8 @@ func jobHintMatchesInvoke(
 		return false
 	}
 	if spec, hasSpec := inv.DMLSpec.Get(); hasSpec {
-		if !h.isDML || h.dmlScope != spec.Scope || h.dmlKind != spec.Kind {
+		if !sameDMLScopeAndStatement(spec, h.dmlScope, h.dmlStmt) {
 			return false
-		}
-	}
-	if reg, hasReg := inv.RegistrationScope.Get(); hasReg {
-		switch reg {
-		case JobRegistrationBoundTenant:
-			digest, hasDigest := inv.BoundFenceDigest.Get()
-			gotDigest, gotBound := h.boundDigest.Get()
-			if !hasDigest || !gotBound {
-				return false
-			}
-			wantSum, err := digest.SHA256()
-			if err != nil || gotDigest != wantSum {
-				return false
-			}
-		case JobRegistrationUnbound:
-			if h.boundDigest.IsSome() {
-				return false
-			}
 		}
 	}
 	return (h.stmt != "" && matchStmt(inv.SQL, h.stmt)) || (h.rawSQL != "" && matchStmt(inv.SQL, h.rawSQL))

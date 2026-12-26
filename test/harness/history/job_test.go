@@ -284,11 +284,20 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 	if _, err := FenceTokenDigestFromSHA256([sha256.Size]byte{}); err == nil {
 		t.Fatal("expected zero digest error")
 	}
-	if _, err := FenceTokenDigest("not-a-hex-digest").SHA256(); err == nil {
+	if _, err := ParseFenceTokenDigest("not-a-hex-digest"); err == nil {
 		t.Fatal("expected invalid hex digest error")
 	}
-	if _, err := FenceTokenDigest(strings.ToUpper(string(digA))).SHA256(); err == nil {
+	if _, err := ParseFenceTokenDigest(strings.ToUpper(digA.String())); err == nil {
 		t.Fatal("expected uppercase hex digest error")
+	}
+	if _, err := ParseFenceTokenDigest(strings.Repeat("0", sha256.Size*2)); err == nil {
+		t.Fatal("expected all-zero hex digest error")
+	}
+	if parsed, err := ParseFenceTokenDigest(digA.String()); err != nil || parsed != digA || parsed.SHA256() != sumA || parsed.IsZero() {
+		t.Fatalf("ParseFenceTokenDigest = (%+v, %v), want %+v", parsed, err, digA)
+	}
+	if !(FenceTokenDigest{}).IsZero() {
+		t.Fatal("zero-value FenceTokenDigest must report IsZero")
 	}
 
 	j1, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000301")
@@ -300,28 +309,34 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 	tn1 := keyspace.ForTenant(tt, "t1")
 	tn2 := keyspace.ForTenant(tt, "t2")
 
-	// Round-trip DML StartInvoke and StopEvent records.
+	// Round-trip every sealed DML scope, statement, and registration variant.
 	recs := []JobRecord{
 		{
 			Seq: 0, PrefixMark: 1,
 			Kind: JobStartInvokeRecord{
 				CallID: 1, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
-				Tenant:            opt.Some(TenantRef{Type: "public.ws", ID: "t1"}),
-				DMLSpec:           opt.Some(JobDMLSpec{Scope: JobDMLScopeSingleTenant, Kind: JobDMLUpdate, TargetTable: "public.items"}),
-				RegistrationScope: opt.Some(JobRegistrationBoundTenant),
-				BoundFenceDigest:  opt.Some(digA),
-				SQL:               "START JOB UPDATE items SET v = $1",
-				Params:            []Value{Int64Value(99)},
-				IdempotencyKey:    opt.Some("shared-key"),
-				SentAt:            opt.Some(now),
+				Tenant: opt.Some(TenantRef{Type: "public.ws", ID: "t1"}),
+				DMLSpec: opt.Some(JobDMLSpec{
+					Scope:       JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: digA})},
+					Statement:   JobDMLUpdate{},
+					TargetTable: "public.items",
+				}),
+				SQL:            "START JOB UPDATE items SET v = $1",
+				Params:         []Value{Int64Value(99)},
+				IdempotencyKey: opt.Some("shared-key"),
+				SentAt:         opt.Some(now),
 			},
 		},
 		{
 			Seq: 1, PrefixMark: 2,
 			Kind: JobStartInvokeRecord{
 				CallID: 2, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
-				Tenant:         opt.Some(TenantRef{Type: "public.ws", ID: "t2"}),
-				DMLSpec:        opt.Some(JobDMLSpec{Scope: JobDMLScopeSingleTenant, Kind: JobDMLInsertSelect, TargetTable: "public.dst", SourceTable: opt.Some("public.src")}),
+				Tenant: opt.Some(TenantRef{Type: "public.ws", ID: "t2"}),
+				DMLSpec: opt.Some(JobDMLSpec{
+					Scope:       JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationUnbound{})},
+					Statement:   JobDMLInsertSelect{SourceTable: "public.src"},
+					TargetTable: "public.dst",
+				}),
 				SQL:            "START JOB INSERT INTO dst SELECT * FROM src",
 				IdempotencyKey: opt.Some("shared-key"),
 			},
@@ -330,19 +345,25 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 			Seq: 2, PrefixMark: 3,
 			Kind: JobStartInvokeRecord{
 				CallID: 3, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
-				Tenant:            opt.Some(TenantRef{Type: "public.ws", ID: "t1"}),
-				DMLSpec:           opt.Some(JobDMLSpec{Scope: JobDMLScopeSingleTenant, Kind: JobDMLDelete, TargetTable: "public.items"}),
-				RegistrationScope: opt.Some(JobRegistrationBoundTenant),
-				BoundFenceDigest:  opt.Some(digA),
-				SQL:               "START JOB DELETE FROM items WHERE v < 0",
+				Tenant: opt.Some(TenantRef{Type: "public.ws", ID: "t1"}),
+				DMLSpec: opt.Some(JobDMLSpec{
+					Scope:       JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: digA})},
+					Statement:   JobDMLDelete{},
+					TargetTable: "public.items",
+				}),
+				SQL: "START JOB DELETE FROM items WHERE v < 0",
 			},
 		},
 		{
 			Seq: 3, PrefixMark: 4,
 			Kind: JobStartInvokeRecord{
 				CallID: 4, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
-				DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLScopeGlobal, Kind: JobDMLDelete, TargetTable: "public.gitems"}),
-				SQL:     "START JOB DELETE FROM gitems",
+				DMLSpec: opt.Some(JobDMLSpec{
+					Scope:       JobDMLGlobal{},
+					Statement:   JobDMLDelete{},
+					TargetTable: "public.gitems",
+				}),
+				SQL: "START JOB DELETE FROM gitems",
 			},
 		},
 		{
@@ -372,22 +393,59 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 		t.Fatalf("ReadJobHistory len = %d, want %d", len(decoded), len(recs))
 	}
 
-	// Reject invalid DML / registration-scope / stop-event shapes.
+	// Cross-tenant sealed roundtrip.
+	ctRec := JobRecord{
+		Seq: 0, PrefixMark: 1,
+		Kind: JobStartInvokeRecord{
+			CallID: 9, Protocol: JobProtocolGRPC,
+			DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLCrossTenant{}, Statement: JobDMLUpdate{}, TargetTable: "public.items"}),
+			SQL:     "START JOB UPDATE items SET v = 1",
+		},
+	}
+	ctJSON, err := json.Marshal(ctRec)
+	if err != nil {
+		t.Fatalf("marshal cross-tenant: %v", err)
+	}
+	var ctOut JobRecord
+	if err := json.Unmarshal(ctJSON, &ctOut); err != nil {
+		t.Fatalf("unmarshal cross-tenant: %v", err)
+	}
+
+	// Reject invalid sealed shapes on MarshalJSON.
 	invalid := []JobRecord{
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", RegistrationScope: opt.Some(JobRegistrationBoundTenant)}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", RegistrationScope: opt.Some(JobRegistrationUnbound), BoundFenceDigest: opt.Some(digA)}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", BoundFenceDigest: opt.Some(digA)}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLScopeGlobal, Kind: JobDMLUpdate, TargetTable: "t"}), RegistrationScope: opt.Some(JobRegistrationBoundTenant), BoundFenceDigest: opt.Some(digA)}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB INSERT INTO t SELECT * FROM s", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLScopeGlobal, Kind: JobDMLInsertSelect, TargetTable: "t"})}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLScopeKind("BAD_SCOPE"), Kind: JobDMLUpdate, TargetTable: "t"})}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLScopeSingleTenant, Kind: JobDMLUpdate, TargetTable: "t"})}},
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", Tenant: opt.Some(TenantRef{Type: "ws", ID: "t1"}), DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLScopeGlobal, Kind: JobDMLUpdate, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", Tenant: opt.Some(TenantRef{Type: "ws", ID: "t1"}), DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: FenceTokenDigest{}})}, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB INSERT INTO t SELECT * FROM s", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLGlobal{}, Statement: JobDMLInsertSelect{SourceTable: ""}, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: nil, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLGlobal{}, Statement: nil, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLSingleTenant{}, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", Tenant: opt.Some(TenantRef{Type: "ws", ID: "t1"}), DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLGlobal{}, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
 		{Seq: 0, PrefixMark: 1, Kind: JobStopEventRecord{TargetJobID: j1.String(), Cause: JobStopCause("NOPE")}},
 		{Seq: 0, PrefixMark: 1, Kind: JobStopEventRecord{TargetJobID: j1.String(), Cause: JobStopDrop, CommitLSN: opt.Some(uint64(0))}},
 	}
 	for i, bad := range invalid {
 		if _, err := json.Marshal(bad); err == nil {
 			t.Errorf("invalid case %d unexpectedly marshaled", i)
+		}
+	}
+
+	// Reject malformed flat wire JSON payloads on UnmarshalJSON.
+	badWire := []string{
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","registration_scope":"BOUND_TENANT","bound_fence_digest":"` + digA.String() + `"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","tenant":{"type":"ws","id":"t1"},"dml_spec":{"scope":"SINGLE_TENANT","kind":"UPDATE","target_table":"t"},"registration_scope":"BOUND_TENANT"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","tenant":{"type":"ws","id":"t1"},"dml_spec":{"scope":"SINGLE_TENANT","kind":"UPDATE","target_table":"t"},"registration_scope":"UNBOUND","bound_fence_digest":"` + digA.String() + `"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","tenant":{"type":"ws","id":"t1"},"dml_spec":{"scope":"SINGLE_TENANT","kind":"UPDATE","target_table":"t"},"bound_fence_digest":"` + digA.String() + `"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","tenant":{"type":"ws","id":"t1"},"dml_spec":{"scope":"SINGLE_TENANT","kind":"UPDATE","target_table":"t"},"registration_scope":"BOUND_TENANT","bound_fence_digest":"` + strings.ToUpper(digA.String()) + `"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","tenant":{"type":"ws","id":"t1"},"dml_spec":{"scope":"SINGLE_TENANT","kind":"UPDATE","target_table":"t"},"registration_scope":"BOUND_TENANT","bound_fence_digest":"` + strings.Repeat("0", 64) + `"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","tenant":{"type":"ws","id":"t1"},"dml_spec":{"scope":"SINGLE_TENANT","kind":"UPDATE","target_table":"t"},"registration_scope":"BOUND_TENANT","bound_fence_digest":"not-hex"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","dml_spec":{"scope":"GLOBAL","kind":"UPDATE","target_table":"t"},"registration_scope":"BOUND_TENANT","bound_fence_digest":"` + digA.String() + `"}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","dml_spec":{"scope":"GLOBAL","kind":"UPDATE","target_table":"t","source_table":"src"}}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","dml_spec":{"scope":"GLOBAL","kind":"INSERT_SELECT","target_table":"t"}}`,
+		`{"seq":0,"prefix_mark":1,"kind":"job_start_invoke","call_id":1,"protocol":"grpc","sql":"s","dml_spec":{"scope":"BAD_SCOPE","kind":"UPDATE","target_table":"t"}}`,
+	}
+	for i, raw := range badWire {
+		var r JobRecord
+		if err := json.Unmarshal([]byte(raw), &r, json.RejectUnknownMembers(true)); err == nil {
+			t.Errorf("bad wire JSON %d unexpectedly unmarshaled: %s", i, raw)
 		}
 	}
 
@@ -503,4 +561,150 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 	if len(rec.StopEvents) != 1 || rec.StopEvents[0].Cause != JobStopFence || rec.StopEvents[0].StopSeq != 1 || rec.StopEvents[0].CommitLSN != opt.Some(uint64(42)) {
 		t.Fatalf("StopEvents = %+v, want 1 FENCE event at stop_seq 1 LSN 42", rec.StopEvents)
 	}
+}
+
+func TestRecoverJobHistoryCorruptRecordsOrderAndAmbiguity(t *testing.T) {
+	const tt ids.TenantTypeID = 100
+	tn := keyspace.ForTenant(tt, "t1")
+	mustKey := func(k []byte, err error) []byte {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	encodeCommit := func(lsn logentry.LSN, muts ...logentry.Mutation) Commit {
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(100, 0).UTC(), Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Commit{LSN: lsn, Data: data}
+	}
+	makeRec := func(jid ids.JobID) []byte {
+		b, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+			ID:        jid,
+			Status:    jobfmt.StatusRunning{},
+			StartedAt: 1,
+			Owner:     jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Credential: jobfmt.NoCredential{}},
+			Spec:      jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLDelete{}, TargetTableID: 10, FrozenNow: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	makeStmt := func(jid ids.JobID, sql string) logentry.Mutation {
+		v, err := jobfmt.EncodeJobStatement(jobfmt.JobStatement{Statement: sql})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: mustKey(keyspace.JobStatementKey(keyspace.NoTenant(), jid)), Value: v}
+	}
+
+	t.Run("corrupt_records_return_lsn_and_kind", func(t *testing.T) {
+		jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000903")
+		cases := []struct {
+			name     string
+			key      []byte
+			wantKind string
+		}{
+			{"0x06", keyspace.JobKey(jid), "0x06"},
+			{"0x28", mustKey(keyspace.TenantJobKey(tn, jid)), "0x28"},
+			{"0x2a", mustKey(keyspace.ActiveDmlJobKey(tn, jid)), "0x2a"},
+			{"0x2b/01", mustKey(keyspace.JobPayloadKey(tn, jid)), "0x2b/01"},
+			{"0x2b/02", mustKey(keyspace.JobRowCursorKey(tn, jid)), "0x2b/02"},
+			{"0x2b/03", mustKey(keyspace.JobStatementKey(tn, jid)), "0x2b/03"},
+			{"0x2b_unknown_subkey", append(mustKey(keyspace.JobDataPrefix(tn)), 0x99), "0x2b"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := RecoverJobHistory(nil, []Commit{encodeCommit(42, logentry.TablePut{Key: tc.key, Value: []byte("corrupt")})}, RecoverJobOptions{})
+				if err == nil {
+					t.Fatalf("%s: expected error for corrupt record", tc.name)
+				}
+				if !strings.Contains(err.Error(), "42") || !strings.Contains(err.Error(), tc.wantKind) {
+					t.Fatalf("%s: error %q must name LSN 42 and kind %s", tc.name, err.Error(), tc.wantKind)
+				}
+			})
+		}
+	})
+
+	t.Run("idem_link_order_independent", func(t *testing.T) {
+		jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000902")
+		const sql = "START JOB DELETE FROM g"
+		pre := mustKey(keyspace.IdempotencyKeyPrefix(keyspace.NoTenant()))
+		idem := logentry.TablePut{Key: append(pre, "k"...), Value: []byte{1}}
+		job := logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeRec(jid)}
+		stmt := makeStmt(jid, sql)
+		for name, muts := range map[string][]logentry.Mutation{
+			"record_first":    {idem, job, stmt},
+			"statement_first": {idem, stmt, job},
+		} {
+			t.Run(name, func(t *testing.T) {
+				out, err := RecoverJobHistory(
+					[]JobRecord{{Seq: 1, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: sql, IdempotencyKey: opt.Some("k")}}},
+					[]Commit{encodeCommit(5, muts...)},
+					RecoverJobOptions{},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out.Starts[0].CommittedJobID != opt.Some(jid) || out.Starts[0].Source != JobRecoveryIdempotencyWAL {
+					t.Fatalf("%s: got %+v, want CommittedJobID=%s via idempotency WAL", name, out.Starts[0], jid)
+				}
+			})
+		}
+	})
+
+	t.Run("two_identical_calls_one_job_ambiguous", func(t *testing.T) {
+		jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000901")
+		const sql = "START JOB DELETE FROM g"
+		c := encodeCommit(5, logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeRec(jid)}, makeStmt(jid, sql))
+		out, err := RecoverJobHistory(
+			[]JobRecord{
+				{Seq: 1, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: sql}},
+				{Seq: 2, PrefixMark: 2, Kind: JobStartInvokeRecord{CallID: 2, Protocol: JobProtocolGRPC, SQL: sql}},
+			},
+			[]Commit{c},
+			RecoverJobOptions{},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range out.Starts {
+			if s.CommittedJobID.IsSome() || s.JobID.IsSome() || s.Outcome != JobCallOutcomeUnknown {
+				t.Errorf("call %d claimed job ambiguously: %+v", s.Invoke.CallID, s)
+			}
+			if len(s.Candidates) != 1 || s.Candidates[0] != jid {
+				t.Errorf("call %d candidates = %v, want [%s]", s.Invoke.CallID, s.Candidates, jid)
+			}
+		}
+	})
+
+	t.Run("bipartite_asymmetric_ambiguity", func(t *testing.T) {
+		j1, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000911")
+		j2, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000912")
+		c1 := encodeCommit(5, logentry.TablePut{Key: keyspace.JobKey(j1), Value: makeRec(j1)}, makeStmt(j1, "START JOB DELETE FROM a"))
+		c2 := encodeCommit(6, logentry.TablePut{Key: keyspace.JobKey(j2), Value: makeRec(j2)}, makeStmt(j2, "START JOB DELETE FROM b"))
+		out, err := RecoverJobHistory(
+			[]JobRecord{
+				{Seq: 1, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "ANY"}},
+				{Seq: 2, PrefixMark: 2, Kind: JobStartInvokeRecord{CallID: 2, Protocol: JobProtocolGRPC, SQL: "START JOB DELETE FROM a"}},
+			},
+			[]Commit{c1, c2},
+			RecoverJobOptions{MatchStatement: func(wireSQL, storedStmt string) bool {
+				return wireSQL == "ANY" || wireSQL == storedStmt
+			}},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range out.Starts {
+			if s.CommittedJobID.IsSome() || s.JobID.IsSome() {
+				t.Errorf("call %d should not claim uniquely: %+v", s.Invoke.CallID, s)
+			}
+		}
+		if len(out.Starts[0].Candidates) != 2 || len(out.Starts[1].Candidates) != 1 || out.Starts[1].Candidates[0] != j1 {
+			t.Errorf("candidates = (%v, %v), want (len 2, [%s])", out.Starts[0].Candidates, out.Starts[1].Candidates, j1)
+		}
+	})
 }

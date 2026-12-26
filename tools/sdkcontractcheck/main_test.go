@@ -832,6 +832,26 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 			want: `headers.matches_slot "newer" expects x-osmia-catalog-version "8" from interaction "i0", but latest emitted value before first bind is "7"`,
 		},
 		{
+			name: "matches_slot_unplayed_optional_before_later_bind_invalid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,`+ddlInteraction("i1", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i2","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`+
+					`,`+ddlInteraction("i3", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,{"interaction_id":"i4","procedure":"RPC_PROCEDURE_CONTROL","headers":{"matches_slot":"newer"},"unary":{"request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"outcome":{"ok_unary":{"control":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,` + ddlCall("s1", "") + `,` + ddlCall("s3", "") + `,{"step_id":"s4","unary_call":{"procedure":"RPC_PROCEDURE_CONTROL","request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"expect":{"ok_message":{"control":{}}}}}]}`),
+			want: `headers.matches_slot "newer" expects x-osmia-catalog-version "8" from interaction "i0", but latest emitted value before first bind is "7"`,
+		},
+		{
+			name: "matches_slot_unplayed_optional_after_prior_bind_valid",
+			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
+				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"8"}`)+
+					`,{"interaction_id":"i1","procedure":"RPC_PROCEDURE_CONTROL","headers":{"matches_slot":"newer"},"unary":{"request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"outcome":{"ok_unary":{"control":{}}}}}`+
+					`,`+ddlInteraction("i2", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+
+					`,{"interaction_id":"i3","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"headers":{"matches_slot":"newer"},"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`,
+			) + `,"client_transcript":[` + ddlCall("s0", "newer") + `,{"step_id":"s1","unary_call":{"procedure":"RPC_PROCEDURE_CONTROL","request":{"control":{"sql":"PAUSE CONSUMER public.w"}},"expect":{"ok_message":{"control":{}}}}},` + ddlCall("s2", "") + `]}`),
+		},
+		{
 			name: "matches_slot_prior_interaction_strict_valid",
 			suite: wrapSuite(`{"id":"sc","description":"d","server_script":` + surStrict(
 				ddlInteraction("i0", `,"response_headers":{"x-osmia-catalog-version":"7"}`)+

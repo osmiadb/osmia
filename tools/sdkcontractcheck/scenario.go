@@ -470,17 +470,17 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 	}
 
 	var latest opt.Val[string]
-	boundSlots := map[slotName]string{}
+	firstBind := map[slotName]interactionIdx{}
 	for _, m := range matchedOrder {
 		if vm, ok := validMatched[m.idx]; ok {
-			if _, bound := boundSlots[vm.slot]; !bound {
+			if _, bound := firstBind[vm.slot]; !bound {
 				wantVal, _ := catalogValues[vm.capIdx].Get()
 				if curLatest, hasLatest := latest.Get(); hasLatest {
 					if curLatest != wantVal {
 						c.addf("%s.headers.matches_slot %q expects %s %q from interaction %q, but latest emitted value before first bind is %q",
 							vm.where, vm.slot, catalogVersionHeader, wantVal, interactions[vm.capIdx].GetInteractionId(), curLatest)
 					} else {
-						boundSlots[vm.slot] = curLatest
+						firstBind[vm.slot] = m.idx
 					}
 				}
 			}
@@ -491,7 +491,7 @@ func (c *scenarioChecker) checkCatalogSlotMatches(script *contractv1.SurrogateSc
 	}
 
 	for _, uo := range unplayedOptional {
-		if _, bound := boundSlots[uo.match.slot]; bound {
+		if bindIdx, ok := firstBind[uo.match.slot]; ok && bindIdx < uo.idx {
 			continue
 		}
 		wantVal, _ := catalogValues[uo.match.capIdx].Get()

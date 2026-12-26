@@ -39,7 +39,6 @@ type (
 	interactionID string
 	slotName      string
 	interactionIx int
-	scriptGen     uint64
 )
 
 type procKind uint8
@@ -458,7 +457,6 @@ func (h requestHeaders) headerValues(lowerKey string) []string {
 // newer run's exchanges, violations, or slots. Accesses are guarded by the
 // owning scriptEngine's mu.
 type scriptRun struct {
-	gen                  scriptGen
 	script               *contractv1.SurrogateScript
 	consumed             []bool
 	nextStrict           interactionIx
@@ -469,13 +467,12 @@ type scriptRun struct {
 	violations           []*contractv1.ScriptViolation
 }
 
-func newScriptRun(gen scriptGen, script *contractv1.SurrogateScript) *scriptRun {
+func newScriptRun(script *contractv1.SurrogateScript) *scriptRun {
 	var consumed []bool
 	if script != nil {
 		consumed = make([]bool, len(script.GetInteractions()))
 	}
 	return &scriptRun{
-		gen:          gen,
 		script:       script,
 		consumed:     consumed,
 		keySlots:     map[slotName]string{},
@@ -487,14 +484,13 @@ func newScriptRun(gen scriptGen, script *contractv1.SurrogateScript) *scriptRun 
 // generations. All fields are guarded by mu.
 type scriptEngine struct {
 	mu            sync.Mutex
-	nextGen       scriptGen
 	active        *scriptRun
 	activeStreams int
 }
 
 func newScriptEngine() *scriptEngine {
 	return &scriptEngine{
-		active: newScriptRun(0, nil),
+		active: newScriptRun(nil),
 	}
 }
 
@@ -505,16 +501,14 @@ func (e *scriptEngine) load(script *contractv1.SurrogateScript) error {
 	cloned := proto.Clone(script).(*contractv1.SurrogateScript)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.nextGen++
-	e.active = newScriptRun(e.nextGen, cloned)
+	e.active = newScriptRun(cloned)
 	return nil
 }
 
 func (e *scriptEngine) reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.nextGen++
-	e.active = newScriptRun(e.nextGen, nil)
+	e.active = newScriptRun(nil)
 }
 
 func (e *scriptEngine) acquireStream() bool {
@@ -564,9 +558,6 @@ func (e *scriptEngine) finish() ([]*contractv1.RecordedExchange, []*contractv1.S
 func (e *scriptEngine) recordViolation(run *scriptRun, iid interactionID, proc contractv1.RpcProcedure, detail string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.active.gen != run.gen {
-		return
-	}
 	run.violations = append(run.violations, &contractv1.ScriptViolation{
 		InteractionId: string(iid),
 		Procedure:     proc,

@@ -1,8 +1,10 @@
 package sdkcontract
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -12,7 +14,17 @@ import (
 
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 )
+
+type failOpenTransport struct {
+	err error
+}
+
+func (f failOpenTransport) NewClientStream(context.Context, connect.Spec) (connect.ClientStream, error) {
+	return nil, f.err
+}
 
 func TestPlayerAuthBootstrapAndBoundaryRules(t *testing.T) {
 	dependOnSources(t)
@@ -660,4 +672,214 @@ func TestPlayerOpenBidiCatalogCaptureAndRecvError(t *testing.T) {
 		},
 	}
 	playScenario(t, pool, scRecvErr)
+}
+
+func TestPlayerPendingCatalogCaptureAndErrorCaptureGuards(t *testing.T) {
+	t.Run("unresolved_open_bidi_pending_catalog", func(t *testing.T) {
+		player := &scenarioPlayer{
+			streams: map[streamID]*bidiHandle{
+				"s1": {pendingCatalog: opt.Some(pendingCatalogCapture{where: "step open_tx", slot: "cv1"})},
+			},
+		}
+		err := player.checkPendingCatalogCaptures()
+		if err == nil {
+			t.Fatal("expected error for unresolved pendingCatalog capture")
+		}
+		if !strings.Contains(err.Error(), "cv1") || !strings.Contains(err.Error(), "never resolved") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		clean := &scenarioPlayer{
+			streams: map[streamID]*bidiHandle{
+				"s1": {pendingCatalog: opt.None[pendingCatalogCapture]()},
+			},
+		}
+		if err := clean.checkPendingCatalogCaptures(); err != nil {
+			t.Fatalf("unexpected error for resolved pendingCatalog capture: %v", err)
+		}
+	})
+
+	errSpec := &contractv1.RpcErrorSpec{Code: code.Code_ABORTED, Reason: "TX_CONFLICT"}
+	detail, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: "TX_CONFLICT", Domain: "osmiadb"})
+	if err != nil {
+		t.Fatalf("NewErrorDetail: %v", err)
+	}
+	openFailDB := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(failOpenTransport{
+		err: connect.NewError(connect.CodeAborted, "open failed").WithDetail(detail),
+	}))
+	for _, tc := range []struct {
+		name string
+		call *contractv1.TranscriptServerStreamCall
+	}{
+		{
+			name: "query_open_error_without_header",
+			call: &contractv1.TranscriptServerStreamCall{
+				Procedure:      contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+				Request:        &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_Query{Query: &osmiav1.QueryRequest{Sql: "SELECT 1"}}},
+				ExpectTerminal: &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+			},
+		},
+		{
+			name: "watch_open_error_without_header",
+			call: &contractv1.TranscriptServerStreamCall{
+				Procedure:      contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+				Request:        &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_Watch{Watch: &osmiav1.WatchRequest{Sql: "SELECT 1"}}},
+				ExpectTerminal: &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			player := &scenarioPlayer{
+				t:       t,
+				clients: rpcClients{db: openFailDB},
+				slots:   map[slotName]string{},
+				streams: map[streamID]*bidiHandle{},
+			}
+			ctx, info := connect.NewClientContext(t.Context())
+			ev := &contractv1.TranscriptEvent{
+				StepId:                    tc.name,
+				CaptureCatalogVersionSlot: "cv_open",
+			}
+			player.execServerStream("step "+tc.name, ev, contextHolder{ctx: ctx, info: info}, tc.call)
+		})
+	}
+
+	dependOnSources(t)
+	pool := newSuitePool(t)
+	sc := &contractv1.Scenario{
+		Id: "player_error_path_catalog_capture_guards",
+		ServerScript: &contractv1.ServerScript{
+			Backend: &contractv1.ServerScript_Surrogate{
+				Surrogate: &contractv1.SurrogateScript{
+					MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+					Interactions: []*contractv1.SurrogateInteraction{
+						{
+							InteractionId: "unary_err",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+							Exchange: &contractv1.SurrogateInteraction_Unary{
+								Unary: &contractv1.UnaryExchange{
+									Outcome: &contractv1.SurrogateTerminal{
+										Result: &contractv1.SurrogateTerminal_RpcError{RpcError: errSpec},
+									},
+								},
+							},
+						},
+						{
+							InteractionId: "query_no_frame_err",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+							Exchange: &contractv1.SurrogateInteraction_ServerStream{
+								ServerStream: &contractv1.ServerStreamExchange{
+									Terminal: &contractv1.SurrogateTerminal{
+										Result: &contractv1.SurrogateTerminal_RpcError{RpcError: errSpec},
+									},
+								},
+							},
+						},
+						{
+							InteractionId: "query_term_err",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+							Exchange: &contractv1.SurrogateInteraction_ServerStream{
+								ServerStream: &contractv1.ServerStreamExchange{
+									Frames: []*contractv1.SurrogateResponseMessage{
+										{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{Watermark: "wm-q"}}},
+									},
+									Terminal: &contractv1.SurrogateTerminal{
+										Result: &contractv1.SurrogateTerminal_RpcError{RpcError: errSpec},
+									},
+								},
+							},
+						},
+						{
+							InteractionId: "watch_no_frame_err",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+							Exchange: &contractv1.SurrogateInteraction_ServerStream{
+								ServerStream: &contractv1.ServerStreamExchange{
+									Terminal: &contractv1.SurrogateTerminal{
+										Result: &contractv1.SurrogateTerminal_RpcError{RpcError: errSpec},
+									},
+								},
+							},
+						},
+						{
+							InteractionId: "watch_term_err",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+							Exchange: &contractv1.SurrogateInteraction_ServerStream{
+								ServerStream: &contractv1.ServerStreamExchange{
+									Frames: []*contractv1.SurrogateResponseMessage{
+										{Message: &contractv1.SurrogateResponseMessage_Watch{Watch: &osmiav1.WatchResponse{State: osmiav1.WatchState_WATCH_STATE_WATCHING, Watermark: "wm-w"}}},
+									},
+									Terminal: &contractv1.SurrogateTerminal{
+										Result: &contractv1.SurrogateTerminal_RpcError{RpcError: errSpec},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		ClientTranscript: []*contractv1.TranscriptEvent{
+			{
+				StepId:                    "unary_err",
+				CaptureCatalogVersionSlot: "cv_unary",
+				Action: &contractv1.TranscriptEvent_UnaryCall{
+					UnaryCall: &contractv1.TranscriptUnaryCall{
+						Procedure: contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+						Request:   &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoRequest{}}},
+						Expect:    &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+					},
+				},
+			},
+			{
+				StepId:                    "query_no_frame_err",
+				CaptureCatalogVersionSlot: "cv_q_no_frame",
+				Action: &contractv1.TranscriptEvent_ServerStreamCall{
+					ServerStreamCall: &contractv1.TranscriptServerStreamCall{
+						Procedure:      contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+						Request:        &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_Query{Query: &osmiav1.QueryRequest{Sql: "SELECT 1"}}},
+						ExpectTerminal: &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+					},
+				},
+			},
+			{
+				StepId:                    "query_term_err",
+				CaptureCatalogVersionSlot: "cv_q_term",
+				Action: &contractv1.TranscriptEvent_ServerStreamCall{
+					ServerStreamCall: &contractv1.TranscriptServerStreamCall{
+						Procedure: contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+						Request:   &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_Query{Query: &osmiav1.QueryRequest{Sql: "SELECT 1"}}},
+						ExpectFrames: []*contractv1.SurrogateResponseMessage{
+							{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{Watermark: "wm-q"}}},
+						},
+						ExpectTerminal: &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+					},
+				},
+			},
+			{
+				StepId:                    "watch_no_frame_err",
+				CaptureCatalogVersionSlot: "cv_w_no_frame",
+				Action: &contractv1.TranscriptEvent_ServerStreamCall{
+					ServerStreamCall: &contractv1.TranscriptServerStreamCall{
+						Procedure:      contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+						Request:        &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_Watch{Watch: &osmiav1.WatchRequest{Sql: "SELECT 1"}}},
+						ExpectTerminal: &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+					},
+				},
+			},
+			{
+				StepId:                    "watch_term_err",
+				CaptureCatalogVersionSlot: "cv_w_term",
+				Action: &contractv1.TranscriptEvent_ServerStreamCall{
+					ServerStreamCall: &contractv1.TranscriptServerStreamCall{
+						Procedure: contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+						Request:   &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_Watch{Watch: &osmiav1.WatchRequest{Sql: "SELECT 1"}}},
+						ExpectFrames: []*contractv1.SurrogateResponseMessage{
+							{Message: &contractv1.SurrogateResponseMessage_Watch{Watch: &osmiav1.WatchResponse{State: osmiav1.WatchState_WATCH_STATE_WATCHING, Watermark: "wm-w"}}},
+						},
+						ExpectTerminal: &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec}},
+					},
+				},
+			},
+		},
+	}
+	playScenario(t, pool, sc)
 }

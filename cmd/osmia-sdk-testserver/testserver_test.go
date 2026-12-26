@@ -1175,6 +1175,17 @@ func TestOperationalBounds(t *testing.T) {
 	} else if ce, _, _ := errorInfoOf(t, err); ce.Code() != connect.CodeResourceExhausted {
 		t.Fatalf("257th Query open code = %v, want RESOURCE_EXHAUSTED", ce.Code())
 	}
+	if cs, err := http1Cl.db.Clone(t.Context(), &osmiav1.CloneRequest{}); err == nil {
+		_, err = cs.Receive()
+		_ = cs.Close()
+		if err == nil {
+			t.Fatal("expected 257th Clone RPC to return RESOURCE_EXHAUSTED")
+		} else if ce, _, _ := errorInfoOf(t, err); ce.Code() != connect.CodeResourceExhausted {
+			t.Fatalf("257th Clone code = %v, want RESOURCE_EXHAUSTED", ce.Code())
+		}
+	} else if ce, _, _ := errorInfoOf(t, err); ce.Code() != connect.CodeResourceExhausted {
+		t.Fatalf("257th Clone open code = %v, want RESOURCE_EXHAUSTED", ce.Code())
+	}
 	// Use a second h2c transport so the 257th bidi stream hits handleBidiStream acquireStream.
 	h2Cl2 := newTestClients(t, cl.addr, connecthttp.WithGRPC())
 	if s, err := h2Cl2.db.Transaction(t.Context()); err == nil {
@@ -1191,6 +1202,11 @@ func TestOperationalBounds(t *testing.T) {
 		}
 	} else if ce, _, _ := errorInfoOf(t, err); ce.Code() != connect.CodeResourceExhausted {
 		t.Fatalf("257th Transaction open code = %v, want RESOURCE_EXHAUSTED", ce.Code())
+	}
+	if fin, err := cl.ctrl.FinishScript(t.Context(), &contractv1.FinishScriptRequest{}); err != nil {
+		t.Fatalf("FinishScript at stream cap: %v", err)
+	} else if len(fin.GetViolations()) != 0 {
+		t.Fatalf("stream-cap rejections recorded violations: %+v", fin.GetViolations())
 	}
 	for _, s := range held {
 		_ = s.Close()

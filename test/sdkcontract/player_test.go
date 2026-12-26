@@ -150,10 +150,8 @@ func playScenario(t *testing.T, pool *suitePool, sc *contractv1.Scenario) {
 	}
 	player.closeStreams()
 
-	for _, id := range slices.Sorted(maps.Keys(player.streams)) {
-		if pending, ok := player.streams[id].pendingCatalog.Get(); ok {
-			t.Fatalf("%s: capture_catalog_version_slot %q on open_bidi was never resolved by a recv_bidi", pending.where, pending.slot)
-		}
+	if err := player.checkPendingCatalogCaptures(); err != nil {
+		t.Fatal(err)
 	}
 
 	switch b := player.backend.(type) {
@@ -167,6 +165,15 @@ func playScenario(t *testing.T, pool *suitePool, sc *contractv1.Scenario) {
 		}
 	case realBackend:
 	}
+}
+
+func (p *scenarioPlayer) checkPendingCatalogCaptures() error {
+	for _, id := range slices.Sorted(maps.Keys(p.streams)) {
+		if pending, ok := p.streams[id].pendingCatalog.Get(); ok {
+			return fmt.Errorf("%s: capture_catalog_version_slot %q on open_bidi was never resolved by a recv_bidi", pending.where, pending.slot)
+		}
+	}
+	return nil
 }
 
 func (p *scenarioPlayer) closeStreams() {
@@ -371,35 +378,35 @@ func (p *scenarioPlayer) execServerStream(where string, ev *contractv1.Transcrip
 
 	var recv func() (proto.Message, error)
 	var closeStream func() error
+	var openErr error
 	switch payload := call.GetRequest().GetPayload().(type) {
 	case *contractv1.UnaryRequestMatch_Query:
 		req := cloneMessage(payload.Query)
 		interpolateMessageSlots(p.t, where+".query", req.ProtoReflect(), p.slots)
 		st, err := p.clients.db.Query(h.ctx, req)
-		if err != nil {
-			if len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
-				p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
-			}
-			verifyOutcome(p.t, where+".terminal", proc, call.GetExpectTerminal(), nil, err, p.slots)
-			return
+		openErr = err
+		if err == nil {
+			recv = func() (proto.Message, error) { return st.Receive() }
+			closeStream = st.Close
 		}
-		recv = func() (proto.Message, error) { return st.Receive() }
-		closeStream = st.Close
 	case *contractv1.UnaryRequestMatch_Watch:
 		req := cloneMessage(payload.Watch)
 		interpolateMessageSlots(p.t, where+".watch", req.ProtoReflect(), p.slots)
 		st, err := p.clients.db.Watch(h.ctx, req)
-		if err != nil {
-			if len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
-				p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
-			}
-			verifyOutcome(p.t, where+".terminal", proc, call.GetExpectTerminal(), nil, err, p.slots)
-			return
+		openErr = err
+		if err == nil {
+			recv = func() (proto.Message, error) { return st.Receive() }
+			closeStream = st.Close
 		}
-		recv = func() (proto.Message, error) { return st.Receive() }
-		closeStream = st.Close
 	default:
 		p.t.Fatalf("%s: unsupported server-stream payload %T for %s", where, payload, proc)
+	}
+	if openErr != nil {
+		if len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
+			p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
+		}
+		verifyOutcome(p.t, where+".terminal", proc, call.GetExpectTerminal(), nil, openErr, p.slots)
+		return
 	}
 	defer func() { _ = closeStream() }()
 

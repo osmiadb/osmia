@@ -335,6 +335,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		var tx *txn.Tx
 		if shared != nil {
 			tx = deps.NewTxCustomShared(s, shared, req)
+			shared.yield = tx.Account().Yield
 		} else {
 			tx = deps.NewTx(s, nil, req)
 		}

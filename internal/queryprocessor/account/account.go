@@ -196,8 +196,10 @@ func (t *Transaction) ReleaseTurn() {
 	t.turn.Release()
 }
 
-// FinishStatement releases any held seat and records the statement's wait
-// duration on the pool's observer if the statement waited for a seat.
+// FinishStatement releases any held seat, records the statement's wait
+// duration on the pool's observer if the statement waited for a seat, and
+// detaches t from its Pool and Statement while preserving WaitDuration. A
+// caller starting another statement re-attaches with EnableSeats.
 func (t *Transaction) FinishStatement() {
 	t.turn.FinishStatement()
 }

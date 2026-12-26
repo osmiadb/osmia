@@ -750,6 +750,9 @@ func writtenRowsOf[R any](
 			if err := fn(c.item.row, c.item.size); err != nil {
 				return err
 			}
+			if err := d.acct.Pass(0); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

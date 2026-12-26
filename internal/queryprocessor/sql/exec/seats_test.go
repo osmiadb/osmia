@@ -393,3 +393,79 @@ func TestTopShardsYieldsHeldSeatBeforeForkJoin(t *testing.T) {
 		t.Fatalf("len(out) = %d, want 2", len(out))
 	}
 }
+
+func TestRowPipelineSkipStagedReseatsAfterYield(t *testing.T) {
+	_, txData := memTable(t, []catalog.Column{{Name: "s", Type: types.Of(types.String)}}, nil)
+	ins := planSQL(t, txData, "INSERT INTO t (id, s) VALUES (1, 'a'), (2, 'b')", nil, false).(*plan.Insert)
+
+	pool := seats.NewPool(clock.Real{}, 1)
+	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+	tx.EnableSeats(pool, seats.NewStatement())
+	if err := tx.PassRows(int(seats.HeavyAfter), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer tx.FinishStatement()
+
+	st := tx.Statement()
+	rr := rowRunner{acct: st, runNode: nil}
+	calls := 0
+	runningOnSecond := -1
+	pipe := rowPipeline{
+		input:  valuesRowSource{rows: ins.Rows},
+		errors: rowErrorSkipStaged{},
+	}
+	if _, err := pipe.run(rr, &bind.Env{Work: st}, func(int, []types.Value) error {
+		calls++
+		if calls == 1 {
+			tx.Yield()
+			return nil
+		}
+		runningOnSecond = pool.Snapshot().Running
+		return nil
+	}); err != nil {
+		t.Fatalf("runSkipStaged: %v", err)
+	}
+	if calls != 2 || runningOnSecond != 1 {
+		t.Fatalf("calls=%d runningOnSecond=%d, want calls=2 runningOnSecond=1", calls, runningOnSecond)
+	}
+}
+
+func TestWrittenRowsSortedReseatsAfterYield(t *testing.T) {
+	rows := [][]types.Value{
+		{types.Int64Value(1), types.StringValue("b")},
+		{types.Int64Value(2), types.StringValue("a")},
+	}
+	_, txData := memTable(t, []catalog.Column{{Name: "s", Type: types.Of(types.String)}}, rows)
+	upd := planSQL(t, txData, "UPDATE t SET s = 'x' ORDER BY id + 0", nil, false).(*plan.Update)
+	if upd.Sort == nil {
+		t.Fatal("expected sorted writtenRows plan")
+	}
+
+	pool := seats.NewPool(clock.Real{}, 1)
+	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+	tx.EnableSeats(pool, seats.NewStatement())
+	if err := tx.PassRows(int(seats.HeavyAfter), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer tx.FinishStatement()
+
+	st := tx.Statement()
+	r := newIsolatedRun(Transactional(txData), st, &pageTestLeader{}, nil, nil, newTableCache(txData.Tenant()), false)
+	d := newTableDML(txData, r)
+	calls := 0
+	runningOnSecond := -1
+	if err := d.writtenRows(&upd.Scan, upd.Where, upd.Written, &bind.Env{Work: st}, func(codec.Row, int) error {
+		calls++
+		if calls == 1 {
+			tx.Yield()
+			return nil
+		}
+		runningOnSecond = pool.Snapshot().Running
+		return nil
+	}); err != nil {
+		t.Fatalf("writtenRows: %v", err)
+	}
+	if calls != 2 || runningOnSecond != 1 {
+		t.Fatalf("calls=%d runningOnSecond=%d, want calls=2 runningOnSecond=1", calls, runningOnSecond)
+	}
+}

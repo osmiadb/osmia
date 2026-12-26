@@ -238,6 +238,7 @@ type flusher func(marks []commitrequest.Mark) error
 // It fails with the error of ctx when ctx ends before the token.
 func (a *Adjudicator) locked(ctx context.Context) flusher {
 	return func(marks []commitrequest.Mark) error {
+		commitrequest.RunWaitHook(ctx)
 		if err := a.lock(ctx); err != nil {
 			return err
 		}

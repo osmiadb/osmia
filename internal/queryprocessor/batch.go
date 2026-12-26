@@ -30,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -461,7 +462,10 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 			return nil, 0, abort(tx, err)
 		}
 		b.tenant.beginAdmitted(s.LSN(), s.Taken())
-		results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
+		results, err := func() ([]exec.Result, error) {
+			defer enableBatchSeats(ctx, p.seats, tx, b.hasDDL)()
+			return runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
+		}()
 		if err = abort(tx, err); err != nil {
 			return nil, 0, err
 		}
@@ -549,11 +553,13 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		}
 		b.tenant.beginAdmitted(sLSN, s.Taken())
 		b.runs++
-		waitStart := tx.Account().WaitDuration()
 		start := p.wall.Now()
-		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
+		results, err := func() ([]exec.Result, error) {
+			defer enableBatchSeats(ctx, p.seats, tx, b.hasDDL)()
+			return run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
+		}()
 		b.took = p.wall.Now().Sub(start)
-		b.seatWait = tx.Account().WaitDuration() - waitStart
+		b.seatWait = tx.Account().WaitDuration()
 		if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 			// The run took a number of a counter that an entry after its
 			// snapshot deleted, so it cannot commit: it conflicts with that
@@ -784,6 +790,24 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			b.watermark = wm
 		}
 		return results, nil
+	}
+}
+
+func enableBatchSeats(ctx context.Context, pool *seats.Pool, tx *txn.Tx, hasDDL bool) func() {
+	if hasDDL {
+		return tx.Account().FinishStatement
+	}
+	stmt := seats.NewStatement()
+	tx.Account().EnableSeats(pool, stmt)
+	h, hasHandle := inflight.LookupHandle(ctx)
+	if hasHandle {
+		h.SetWaiting(stmt.IsWaiting)
+	}
+	return func() {
+		tx.Account().FinishStatement()
+		if hasHandle {
+			h.SetWaiting(nil)
+		}
 	}
 }
 

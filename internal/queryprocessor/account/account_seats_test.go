@@ -183,6 +183,7 @@ func TestForkJoinTurnInheritanceAggregationAndReset(t *testing.T) {
 
 			// Starting a second statement resets work units and heavy state but keeps WaitDuration.
 			parent.ResetTurn()
+			parent.EnableSeats(pool, seats.NewStatement())
 			if got := parent.WorkUnits(); got != 0 {
 				t.Fatalf("WorkUnits after ResetTurn = %d, want 0", got)
 			}

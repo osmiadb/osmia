@@ -32,6 +32,7 @@ type lazyShared struct {
 	pinned   *snapshots.Handle
 	verified map[ids.ObjectID]struct{}
 	expire   func(error)
+	yield    func()
 }
 
 var _ txn.Snapshot = (*lazyShared)(nil)
@@ -45,6 +46,9 @@ func errSharedMoved() error {
 func (l *lazyShared) verify(key []byte) error {
 	id, ok := keyroute.RowDataTable(key)
 	if l.pinned == nil {
+		if l.yield != nil {
+			l.yield()
+		}
 		if err := l.ref.Ref().Wait(l.ctx, l.floor); err != nil {
 			return err
 		}

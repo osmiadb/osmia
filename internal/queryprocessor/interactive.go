@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -199,6 +200,14 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 		FenceError: p.fenceError,
 		DiskFull:   p.diskFull,
 		RunStep: func(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, hooks interactive.StepHooks) (exec.Result, error) {
+			tx.Account().ResetTurn()
+			seatStmt := seats.NewStatement()
+			tx.Account().EnableSeats(p.seats, seatStmt)
+			h.SetWaiting(seatStmt.IsWaiting)
+			defer func() {
+				tx.Account().FinishStatement()
+				h.SetWaiting(nil)
+			}()
 			return p.runInteractiveStep(tx, absStmtNum, s, readOnly, hooks, ta)
 		},
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },

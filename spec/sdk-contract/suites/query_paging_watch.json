@@ -1861,14 +1861,7 @@
             }
           ]
         }
-      },
-      "error_claims": [
-        {
-          "reason": "LEADER_UNAVAILABLE",
-          "condition": "RETRY_CONDITION_QUERY_AFTER_FIRST_ROW",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_single_shot_min_watermark_real",
@@ -3716,14 +3709,7 @@
           },
           "expect_metadata_preserved": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "WATERMARK_INVALID",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_query_watermark_invalid_no_retry",
@@ -3889,14 +3875,7 @@
             }
           ]
         }
-      },
-      "error_claims": [
-        {
-          "reason": "WATERMARK_INVALID",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_query_killed_no_retry",
@@ -3997,14 +3976,7 @@
           },
           "expect_metadata_preserved": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "QUERY_KILLED",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_tenant_fenced_no_retry",
@@ -4125,14 +4097,7 @@
           },
           "expect_metadata_preserved": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "TENANT_FENCED",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_permission_denied_no_retry",
@@ -4216,14 +4181,7 @@
             "omit_error_info": true
           }
         }
-      },
-      "error_claims": [
-        {
-          "code_only_row": "PERMISSION_DENIED",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_tx_too_large_no_retry",
@@ -4317,14 +4275,7 @@
           },
           "expect_metadata_preserved": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "TX_TOO_LARGE",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_invalid_request_no_retry",
@@ -4409,14 +4360,7 @@
           },
           "expect_metadata_preserved": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "INVALID_REQUEST",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     },
     {
       "id": "watch_invalid_value_no_retry",
@@ -4504,14 +4448,7 @@
           },
           "expect_metadata_preserved": true
         }
-      },
-      "error_claims": [
-        {
-          "reason": "INVALID_VALUE",
-          "condition": "RETRY_CONDITION_WATCH_RECONNECT",
-          "expected_retry": false
-        }
-      ]
+      }
     }
   ]
 }

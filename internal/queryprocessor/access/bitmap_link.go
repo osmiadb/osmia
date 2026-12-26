@@ -469,11 +469,7 @@ func hopKeys(tx source.ScanSource, acct, scope *account.Statement, hop scanplan.
 		if err != nil {
 			return nil, err
 		}
-		n := len(rk) + len(val)
-		if scannedBytes != nil {
-			*scannedBytes += int64(n)
-		}
-		if err := acct.Pass(n); err != nil {
+		if err := chargeRowRead(acct, scannedBytes, rk, val); err != nil {
 			return nil, err
 		}
 		if !found {
@@ -711,11 +707,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
 		for _, sp := range spans {
 			err := tx.Scan(hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
-				n := len(key) + len(value)
-				if scannedBytes != nil {
-					*scannedBytes += int64(n)
-				}
-				if err := acct.Pass(n); err != nil {
+				if err := chargeRowRead(acct, scannedBytes, key, value); err != nil {
 					return err
 				}
 				rowID, _, err := codec.DecodeRowIDPrefix(origin.Def.ID, value)
@@ -786,11 +778,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 				out.Release()
 				return nil, err
 			}
-			n := len(pr.rowKey) + len(val)
-			if scannedBytes != nil {
-				*scannedBytes += int64(n)
-			}
-			if err := acct.Pass(n); err != nil {
+			if err := chargeRowRead(acct, scannedBytes, pr.rowKey, val); err != nil {
 				out.Release()
 				return nil, err
 			}
@@ -1132,11 +1120,7 @@ func pullBackHopToPKs(tx source.ScanSource, acct, scope *account.Statement, hop 
 	var out [][]types.Value
 	for _, ps := range spans {
 		err := tx.Scan(hop.PKSource, ps.Start, ps.End, func(key, value []byte) error {
-			n := len(key) + len(value)
-			if scannedBytes != nil {
-				*scannedBytes += int64(n)
-			}
-			if err := acct.Pass(n); err != nil {
+			if err := chargeRowRead(acct, scannedBytes, key, value); err != nil {
 				return err
 			}
 			fullRow, err := origin.DecodeKey(key)
@@ -1381,11 +1365,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 			if err != nil {
 				return false, err
 			}
-			n := len(tKey) + len(rawVal)
-			if scannedBytes != nil {
-				*scannedBytes += int64(n)
-			}
-			if err := acct.Pass(n); err != nil {
+			if err := chargeRowRead(acct, scannedBytes, tKey, rawVal); err != nil {
 				return false, err
 			}
 			if !found {
@@ -1440,11 +1420,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 		if err != nil {
 			return false, err
 		}
-		n := len(tKey) + len(rawVal)
-		if scannedBytes != nil {
-			*scannedBytes += int64(n)
-		}
-		if err := acct.Pass(n); err != nil {
+		if err := chargeRowRead(acct, scannedBytes, tKey, rawVal); err != nil {
 			return false, err
 		}
 		if found {

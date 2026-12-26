@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -100,7 +101,7 @@ func CheckRefKV(dir string, global history.Model, globalLSN logentry.LSN) (vs []
 		}
 		want[k] = global.Tables[k]
 		if kind, _ := keys.KindOf([]byte(k)); !kind.Catalog() {
-			dataBytes += int64(len(k) + len(want[k]))
+			dataBytes += rowvalue.CountedSize([]byte(k), []byte(want[k]))
 		}
 	}
 	got := map[string]string{}

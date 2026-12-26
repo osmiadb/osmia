@@ -198,6 +198,19 @@ func (tableKeyFates) RowIdMap() keyFate {
 
 func (tableKeyFates) ColumnarMark() keyFate { return shardOnlyFate{} }
 
+func (tableKeyFates) RowCell() keyFate {
+	return rowDataFate{
+		groupSpan: tablekey.RowCellGroupSpan,
+		tenantSpan: func(t *catalog.Table, scope keyspace.Scope) ([]keyspace.Span, error) {
+			s, err := tablekey.RowCellSpan(t.ID, scope)
+			if err != nil {
+				return nil, err
+			}
+			return []keyspace.Span{s}, nil
+		},
+	}
+}
+
 // InProjection reports whether the projection of the SHARED tables holds the
 // keys of kind k of a SHARED table.
 func InProjection(k keys.Kind) bool {

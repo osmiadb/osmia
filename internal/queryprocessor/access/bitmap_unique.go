@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -186,9 +187,8 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *codec.EntryKeys, dst *trackedbm.B
 		if !found {
 			return fmt.Errorf("UniquePred on table %d: the entry %x of the key %+v has no row at %x", ev.t.Def.ID, key, ent.Key(), rowKey)
 		}
-		n := len(key) + len(value) + len(rowKey) + len(row)
-		ev.scannedBytes += int64(n)
-		if err := ev.acct.Pass(n); err != nil {
+		ev.scannedBytes += int64(len(key)+len(value)) + rowvalue.CountedSize(rowKey, row)
+		if err := ev.acct.Pass(len(key) + len(value) + len(rowKey) + len(row)); err != nil {
 			return err
 		}
 		rowID, _, err := codec.DecodeRowIDPrefix(ev.t.Def.ID, row)

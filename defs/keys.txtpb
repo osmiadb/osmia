@@ -448,6 +448,21 @@ kinds {
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "row_cell"
+  tag: "2c"
+  parts: "table ID"
+  parts: "tenant ID"
+  parts: "primary key"
+  parts: "column ID"
+  value: "The encoded value of a table column of 16 KiB or more"
+  description: "A large column value of one table row, stored outside the row value"
+  encodings: "uint"
+  encodings: "table_tenant"
+  encodings: "opaque"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

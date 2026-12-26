@@ -2,6 +2,7 @@ package codec
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -256,9 +258,17 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 	}
 }
 
+type fuzzCellMap map[string][]byte
+
+func (m fuzzCellMap) Lookup(key []byte) ([]byte, bool, error) {
+	v, ok := m[string(key)]
+	return v, ok, nil
+}
+
 // FuzzDecodeRow decodes the bytes as a key and a value of a row of a table
-// whose columns have every column ID up to the highest. A row that it takes,
-// with its row ID, encodes to the same bytes.
+// whose columns have every column ID up to the highest, including external
+// cell marks backed by a Lookup map. A row that it takes, with its row ID,
+// encodes to the same bytes when stored inline.
 func FuzzDecodeRow(f *testing.F) {
 	tbl := accounts(f, 5)
 	r := rand.New(rand.NewPCG(seed, 4))
@@ -268,21 +278,62 @@ func FuzzDecodeRow(f *testing.F) {
 		if err != nil {
 			f.Fatalf("encodeRowWithID: %v", err)
 		}
-		f.Add(key, value)
+		f.Add(key, value, []byte(nil))
 	}
-	f.Fuzz(func(t *testing.T, key, value []byte) {
+	// Seed with an external cell mark on column 2 (STRING).
+	bigRow := []types.Value{types.Int64Value(42), types.StringValue(string(bytes.Repeat([]byte("a"), 80))), types.Int64Value(9), types.BoolValue(true), types.Null()}
+	bigKey, bigVal, err := tbl.encodeRowWithID(bigRow, 7)
+	if err != nil {
+		f.Fatalf("encodeRowWithID: %v", err)
+	}
+	stBig, err := tbl.DecodeStored(bigKey, bigVal)
+	if err != nil {
+		f.Fatalf("DecodeStored: %v", err)
+	}
+	_ = stBig
+	payload := append(binary.AppendUvarint(nil, 81), bytes.Repeat([]byte("a"), 80)...)
+	m := rowvalue.Mark{EncodedLength: uint64(len(payload)), MemorySize: uint64(valueSlotBytes + len(payload)), SHA256: sha256.Sum256(payload), HasPrefix: true}
+	copy(m.StringPrefix[:], payload[:rowvalue.MarkStringPrefixBytes])
+	markVal := rowvalue.AppendRowIDPrefix(nil, 7)
+	markVal = rowvalue.EncodeMarkField(markVal, 2, m)
+	markVal = appendField(markVal, tbl.Def.Columns[2], bigRow[2])
+	markVal = appendField(markVal, tbl.Def.Columns[3], bigRow[3])
+	markVal = appendField(markVal, tbl.Def.Columns[4], bigRow[4])
+	f.Add(bigKey, markVal, payload)
+
+	f.Fuzz(func(t *testing.T, key, value, cellPayload []byte) {
 		st, err := tbl.DecodeStored(key, value)
 		if err != nil {
 			return
 		}
-		kv, err := st.Row(nil, Every())
+		var look Lookup
+		if len(st.Marks()) > 0 && len(cellPayload) > 0 {
+			entries := map[string][]byte{}
+			for _, cm := range st.Marks() {
+				if ck, kerr := rowvalue.CellKey(key, uint32(cm.ColumnID)); kerr == nil {
+					entries[string(ck)] = cellPayload
+				}
+			}
+			look = fuzzCellMap(entries)
+		}
+		kv, err := st.Row(look, Every())
 		if err != nil {
 			return
 		}
 		row, rowID := kv.Values(), kv.RowID()
 		gotKey, gotValue, err := tbl.encodeRowWithID(row, rowID)
-		if err != nil || !bytes.Equal(gotKey, key) || !bytes.Equal(gotValue, value) {
+		if err != nil || !bytes.Equal(gotKey, key) {
+			t.Errorf("the row %#v of the key %x and the value %x encodes key %x, %v", row, key, value, gotKey, err)
+			return
+		}
+		if len(st.Marks()) == 0 && !bytes.Equal(gotValue, value) {
 			t.Errorf("the row %#v of the key %x and the value %x encodes to %x, %x, %v", row, key, value, gotKey, gotValue, err)
+		}
+		if len(st.Marks()) > 0 {
+			if gotCount, inlineLen := rowvalue.CountedValueSize(value), int64(len(gotValue)); gotCount != inlineLen {
+				// Only check when marks match the decoded payload length (always true here).
+				t.Errorf("marked row CountedValueSize = %d, inline len = %d", gotCount, inlineLen)
+			}
 		}
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -641,16 +642,17 @@ func (s *orderScan) lookaheadAt(g *orderGroup, rid ids.RowID) error {
 	return s.lookahead(h)
 }
 
-// take counts one unit of the bytes n, and the bytes extra of the probes,
-// with the bytes of the 0x00 entries of g for its first unit. It stops the
-// scan through errPageStop when the unit would pass ScanLimit after another
-// unit.
-func (s *orderScan) take(g *orderGroup, n, extra int64) error {
+// take accounts one unit of scanBytes (counted toward ScanLimit), passBytes
+// (physical work due to acct.Pass), and extra (probe scan bytes already passed
+// to acct.Pass), with the bytes of the 0x00 entries of g for its first unit.
+// It stops the scan through errPageStop when the unit would pass ScanLimit
+// after another unit.
+func (s *orderScan) take(g *orderGroup, scanBytes, passBytes, extra int64) error {
 	var h *groupHeader
 	if g != nil {
 		h = g.groupHeader
 	}
-	return s.GroupOrderWalker.take(h, n+extra, n)
+	return s.GroupOrderWalker.take(h, scanBytes+extra, passBytes)
 }
 
 // emptyGroup accounts a value group with zero rows past the boundary as one
@@ -707,12 +709,15 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			// The row counts its bytes toward ScanLimit, and a scan with no
 			// limit does not read it.
 			var rowKey, rowVal []byte
+			var rowSize, rowPass int64
 			if s.scanLimit.IsSome() {
 				if rowKey, rowVal, err = s.tableRow(rid, pk); err != nil {
 					return err
 				}
+				rowSize = rowvalue.CountedSize(rowKey, rowVal)
+				rowPass = int64(len(rowKey) + len(rowVal))
 			}
-			if err := s.take(g, mapBytes+int64(len(rowKey)+len(rowVal)), probeBytes); err != nil {
+			if err := s.take(g, mapBytes+rowSize, mapBytes+rowPass, probeBytes); err != nil {
 				return err
 			}
 			if err := s.tx.RecordReadKey(s.opts.RowSource, mapKey); err != nil {
@@ -735,7 +740,7 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 		if err != nil {
 			return err
 		}
-		if err := s.take(g, mapBytes+int64(size), probeBytes); err != nil {
+		if err := s.take(g, mapBytes+int64(size), mapBytes+int64(size), probeBytes); err != nil {
 			return err
 		}
 		if mapKey != nil {
@@ -749,8 +754,8 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 	if err != nil {
 		return err
 	}
-	size := len(key) + len(value)
-	if err := s.take(g, mapBytes+int64(size), probeBytes); err != nil {
+	size := int(rowvalue.CountedSize(key, value))
+	if err := s.take(g, mapBytes+int64(size), mapBytes+int64(len(key)+len(value)), probeBytes); err != nil {
 		return err
 	}
 	if mapKey != nil {
@@ -935,9 +940,10 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 			}
 			return s.lookaheadAt(g, rid)
 		}
-		size := int64(len(key) + len(value))
+		size := rowvalue.CountedSize(key, value)
+		phys := int64(len(key) + len(value))
 		if !member {
-			if err := s.take(g, size, 0); err != nil {
+			if err := s.take(g, size, phys, 0); err != nil {
 				return err
 			}
 			s.setLast(nil, g)
@@ -951,7 +957,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		if err != nil {
 			return err
 		}
-		if err := s.take(g, size, probeBytes); err != nil {
+		if err := s.take(g, size, phys, probeBytes); err != nil {
 			return err
 		}
 		if err := s.tx.RecordReadKey(s.opts.RowSource, key); err != nil {

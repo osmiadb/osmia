@@ -699,7 +699,7 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 			return true, nil
 		}
 		kept++
-		if err := colscan.Materialize(source.TransactionalScan(tx, tx), w.tbl, row.Values, []int{colNote, colDoc}); err != nil {
+		if err := colscan.Materialize(source.TransactionalScan(tx, tx), stmt, w.tbl, row.Values, []int{colNote, colDoc}); err != nil {
 			return false, err
 		}
 		fetched += points[keys.TableRow] - before

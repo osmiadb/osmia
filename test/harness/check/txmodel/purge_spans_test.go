@@ -66,6 +66,7 @@ func TestPurgeSpansIncludeJobKeySpansInOrder(t *testing.T) {
 		mustSpan(keyspace.JobDataSpan(scope)),
 		mustSpan(tablekey.TableRowSpan(tbl.ID, scope)),
 		mustSpan(tablekey.RowIdMapSpan(tbl.ID, scope)),
+		mustSpan(tablekey.RowCellSpan(tbl.ID, scope)),
 		mustSpan(tablekey.AutoIncrementSpan(tbl.ID, idCol, scope)),
 		mustSpan(tablekey.RowIdCounterSpan(tbl.ID, scope)),
 	}

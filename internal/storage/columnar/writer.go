@@ -266,7 +266,7 @@ func (rg *rowGroupBuilder) addRow(r *colpart.Row, newTenant bool) error {
 			switch {
 			case v.Null:
 				appendStr(b, nil)
-			case len(v.String) > MaxStringBytes:
+			case v.Oversized || len(v.String) > colpart.MaxStringBytes:
 				b.oversized.set(row)
 				b.oversizedCount++
 				appendStr(b, nil)

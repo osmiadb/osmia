@@ -195,7 +195,7 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want []logentry.Mutation
-	for _, s := range spans[:4] {
+	for _, s := range spans[:5] {
 		want = append(want, logentry.TableDeleteRange{Lower: s.Start, Upper: s.End})
 	}
 	want = append(want, logentry.TablePut{Key: key, Value: value}, logentry.TablePut{Key: mapKey, Value: pk}, logentry.TablePut{Key: counterKey, Value: counter})

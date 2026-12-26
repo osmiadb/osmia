@@ -28,12 +28,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
+
+// Compile-time check: every external row_cell STRING exceeds the columnar
+// inline string limit, so sealed files store only its ZoneMap prefix.
+const _ = uint(codec.CellMinimum - (colpart.MaxStringBytes + 1))
 
 // State is the state of a shard at one point, which the functions of the
 // package read.
@@ -131,18 +136,27 @@ func (p *Projection) Fill(r *colpart.Row, key, value []byte) (bool, error) {
 	if rowID != r.RowID {
 		return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 	}
-	r.KVBytes = uint32(account.RowMemorySize(len(key)+len(value), row))
-	return true, p.values(r, row)
+	r.KVBytes = uint32(account.RowMemorySize(int(rowvalue.CountedSize(key, value)), row))
+	return true, p.values(r, st, row)
 }
 
 // values sets the values of r for the columns of p from the values of a
-// row of the table.
-func (p *Projection) values(r *colpart.Row, row []types.Value) error {
+// row of the table, using external cell marks for oversized STRING columns
+// without loading their payloads.
+func (p *Projection) values(r *colpart.Row, st codec.Stored, row []types.Value) error {
 	r.Values = slices.Grow(r.Values[:0], len(p.cols))[:len(p.cols)]
 	for j, c := range p.cols {
-		v := row[p.pos[j]]
 		out := &r.Values[j]
 		*out = colpart.Value{}
+		if m, isMark := st.Mark(ids.ColumnID(c.ID)); isMark {
+			if c.Kind != colpart.KindString || !m.HasPrefix {
+				return fmt.Errorf("the column %d of kind %d carries an external row_cell mark without a STRING prefix", c.ID, c.Kind)
+			}
+			out.Oversized = true
+			out.String = slices.Clone(m.StringPrefix[:])
+			continue
+		}
+		v := row[p.pos[j]]
 		if v.IsNull() {
 			out.Null = true
 			continue

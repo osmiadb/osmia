@@ -375,7 +375,7 @@ func (sc *tableScanner) materialize(n *plan.Materialize, env *bind.Env, left []t
 	t := sc.tables.table(n.Scan.Table.TableRef)
 	return runNode(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		if sc.lacksLate[n.Scan] {
-			if err := colscan.Materialize(sc.tx.scanSource(), t, row, n.Late); err != nil {
+			if err := colscan.Materialize(sc.tx.scanSource(), sc.acct, t, row, n.Late); err != nil {
 				return false, err
 			}
 		}

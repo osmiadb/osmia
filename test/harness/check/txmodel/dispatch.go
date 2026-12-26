@@ -376,6 +376,10 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 		_, tn, rest, err := tablekey.DecodeTableRowPrefix(lower, tt)
 		return err == nil && tn.HasTenant() && len(rest) == 0
 	}),
+	RowCell: tableTenantRange(func(lower []byte, tt ids.TenantTypeID) bool {
+		_, tn, rest, err := tablekey.DecodeRowCellPrefix(lower, tt)
+		return err == nil && tn.HasTenant() && len(rest) == 0
+	}),
 	IndexEntry: tableTenantRange(func(lower []byte, tt ids.TenantTypeID) bool {
 		_, _, tn, rest, err := tablekey.DecodeIndexEntryPrefix(lower, tt)
 		return err == nil && tn.HasTenant() && len(rest) == 0

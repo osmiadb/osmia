@@ -1,10 +1,9 @@
-//go:build osmiatest
-
 package types
 
-// holeKind marks a Value slot that Stored.Row left undecoded because its
-// column was outside codec.Need. Stored as uint8 so SQL Kind switches stay
-// exhaustive over actual SQL type kinds; carries ValueMemorySize in i.
+// holeKind marks a Value slot left undecoded because its column was outside
+// codec.Need (in osmiatest builds) or carries an unloaded external cell mark
+// (in every build). Stored as uint8 so SQL Kind switches stay exhaustive over
+// actual SQL type kinds; carries ValueMemorySize in i.
 const holeKind uint8 = 255
 
 // HoleValue returns a hole Value carrying memSize bytes for account.ValueMemorySize.

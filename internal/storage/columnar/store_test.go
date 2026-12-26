@@ -159,7 +159,7 @@ type genOptions struct {
 	perTenant int
 	// distinct is the number of distinct short STRING values.
 	distinct int
-	// longEvery puts a STRING value of more than MaxStringBytes bytes in
+	// longEvery puts a STRING value of more than colpart.MaxStringBytes bytes in
 	// one row of this many, or none when 0.
 	longEvery int
 }
@@ -212,7 +212,7 @@ func genRows(r *rand.Rand, o genOptions) []colpart.Row {
 					}
 					v.String = []byte(fmt.Sprintf("s%d", r.IntN(n)))
 					if o.longEvery > 0 && r.IntN(o.longEvery) == 0 {
-						v.String = bytes.Repeat([]byte{byte('a' + r.IntN(26))}, MaxStringBytes+1+r.IntN(200))
+						v.String = bytes.Repeat([]byte{byte('a' + r.IntN(26))}, colpart.MaxStringBytes+1+r.IntN(200))
 					}
 				case colpart.KindInvalid:
 				}
@@ -348,9 +348,9 @@ func sameValue(want, got colpart.Value, oversized bool) bool {
 		return want.Null == got.Null
 	}
 	if oversized {
-		return len(want.String) > MaxStringBytes && len(got.String) == 0
+		return len(want.String) > colpart.MaxStringBytes && len(got.String) == 0
 	}
-	if len(want.String) > MaxStringBytes {
+	if len(want.String) > colpart.MaxStringBytes {
 		return false
 	}
 	return want.Bool == got.Bool && want.Int64 == got.Int64 && want.Uint64 == got.Uint64 &&
@@ -483,7 +483,7 @@ func expectedZone(rows []colpart.Row, j int, k colpart.Kind) colpart.ZoneMap {
 			z.NullCount++
 			continue
 		}
-		if k == colpart.KindString && len(v.String) > MaxStringBytes {
+		if k == colpart.KindString && len(v.String) > colpart.MaxStringBytes {
 			z.OversizedCount++
 		}
 		lo, hi := boundOf(v, k), boundOf(v, k)
@@ -731,7 +731,7 @@ func TestRewriteFillsAndChangesRows(t *testing.T) {
 				}
 				r.Values[j] = colpart.Value{Int64: int64(r.RowID)}
 			case !present[j]:
-				if len(src.Values[srcIdx].String) <= MaxStringBytes {
+				if len(src.Values[srcIdx].String) <= colpart.MaxStringBytes {
 					return false, fmt.Errorf("the column %d of a row is not present", c.ID)
 				}
 				r.Values[j] = src.Values[srcIdx]

@@ -62,6 +62,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
@@ -332,10 +333,17 @@ func (t *Transaction) Writes() int64 { return t.writes }
 // ReadRecord returns the count of the record of the reads of t.
 func (t *Transaction) ReadRecord() int64 { return t.reads }
 
-// WriteSize returns the size of the last write of a transaction at key: the
-// bytes of key and of value. value is nil for a delete, which counts its key
-// alone.
-func WriteSize(key, value []byte) int64 { return int64(len(key) + len(value)) }
+// WriteSize returns the counted size of the last write of a transaction at
+// key: value is nil for a delete, which counts len(key) (including row_cell
+// deletes so the log entry stays bounded); a put counts
+// rowvalue.CountedSize(key, value), which is 0 for row_cell puts and the
+// inline-equivalent size for table_row puts.
+func WriteSize(key, value []byte) int64 {
+	if value == nil {
+		return int64(len(key))
+	}
+	return rowvalue.CountedSize(key, value)
+}
 
 // Write counts the write of value at key, the first write of t at key. value
 // is nil for a delete. It refuses the write with TX_TOO_LARGE when the writes

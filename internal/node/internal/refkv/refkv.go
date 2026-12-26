@@ -43,6 +43,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
@@ -256,7 +257,7 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 		shared[id] = struct{}{}
 		for _, span := range catalog.SharedSpans(id) {
 			err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-				total += int64(len(key) + len(value))
+				total += rowvalue.CountedSize(key, value)
 				return put(key, value)
 			})
 			if err != nil {
@@ -509,7 +510,7 @@ func (s *Store) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 		if err != nil || !found {
 			return 0, err
 		}
-		return int64(len(key) + len(v)), nil
+		return rowvalue.CountedSize(key, v), nil
 	}
 	for _, m := range mutations {
 		if logentry.ChangesCatalog(m) {
@@ -521,7 +522,7 @@ func (s *Store) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 			if err != nil {
 				return 0, err
 			}
-			size := int64(len(m.Key) + len(m.Value))
+			size := rowvalue.CountedSize(m.Key, m.Value)
 			delta += size - n
 			sizes[string(m.Key)] = size
 		case logentry.TableDelete:
@@ -535,7 +536,7 @@ func (s *Store) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 			span := keyspace.Span{Start: m.Lower, End: m.Upper}
 			err := s.store.Scan(m.Lower, m.Upper, func(key, value []byte) error {
 				if _, ok := sizes[string(key)]; !ok && !inDeleted(key) {
-					delta -= int64(len(key) + len(value))
+					delta -= rowvalue.CountedSize(key, value)
 				}
 				return nil
 			})

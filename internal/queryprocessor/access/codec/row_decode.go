@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"math/bits"
 	"slices"
 	"sync/atomic"
 	"unicode/utf8"
@@ -13,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -309,14 +309,11 @@ func decodeInt128(b []byte) (hi int64, lo uint64, err error) {
 // [0x00, uvarint(rowID)] (with rowID >= 1 in shortest varint form) and returns
 // the decoded row ID and remaining user-column bytes.
 func DecodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID ids.RowID, rest []byte, err error) {
-	if len(value) == 0 || value[0] != 0x00 {
-		return 0, value, nil
+	id, rest, err := rowvalue.DecodeRowIDPrefix(value)
+	if err != nil {
+		return 0, nil, fmt.Errorf("decode the value of a row of the table %d: %w", tableID, err)
 	}
-	id, n := uvarint(value[1:])
-	if n == 0 || id == 0 {
-		return 0, nil, fmt.Errorf("decode the value of a row of the table %d: the row ID prefix after tag 0 is not a positive varint in its shortest form", tableID)
-	}
-	return ids.RowID(id), value[1+n:], nil
+	return ids.RowID(id), rest, nil
 }
 
 // RowFieldIDs returns the ascending column IDs physically encoded in value
@@ -329,12 +326,12 @@ func RowFieldIDs(tableID catalog.ObjectID, value []byte) ([]catalog.ColumnID, er
 	var out []catalog.ColumnID
 	var last uint64
 	for len(rest) > 0 {
-		f, after, err := cutField(value, rest, last)
+		f, after, err := rowvalue.CutField(value, rest, last)
 		if err != nil {
 			return nil, fmt.Errorf("decode the value of a row of the table %d: %w", tableID, err)
 		}
-		last, rest = f.id, after
-		out = append(out, catalog.ColumnID(f.id))
+		last, rest = f.ID, after
+		out = append(out, catalog.ColumnID(f.ID))
 	}
 	return out, nil
 }
@@ -369,27 +366,42 @@ func (tbl Table) DecodeStored(key, value []byte) (Stored, error) {
 		seen = make([]bool, len(t.Columns))
 	}
 	fieldCnt := 0
+	var marks []ColumnMark
 	var last uint64
 	next := 0
 	for rest := userRest; len(rest) > 0; {
 		at := len(value) - len(rest)
-		f, after, err := cutField(value, rest, last)
+		f, after, err := rowvalue.CutField(value, rest, last)
 		if err != nil {
 			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
 		}
-		if f.id > uint64(t.MaxColumnID) {
-			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, f.id, t.MaxColumnID)
+		if f.ID > uint64(t.MaxColumnID) {
+			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, f.ID, t.MaxColumnID)
 		}
-		last, rest = f.id, after
+		var m rowvalue.Mark
+		if f.IsMark() {
+			m, err = rowvalue.DecodeMark(f.Payload)
+			if err != nil {
+				return Stored{}, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
+			}
+			marks = append(marks, ColumnMark{ColumnID: catalog.ColumnID(f.ID), Mark: m})
+		}
+		last, rest = f.ID, after
 		fieldCnt++
-		for next < len(d.byID) && uint64(d.byID[next].id) < f.id {
+		for next < len(d.byID) && uint64(d.byID[next].id) < f.ID {
 			next++
 		}
-		if next < len(d.byID) && uint64(d.byID[next].id) == f.id {
+		if next < len(d.byID) && uint64(d.byID[next].id) == f.ID {
 			pos := d.byID[next].pos
 			c := t.Columns[pos]
 			if d.inKey[pos] {
 				return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
+			}
+			if f.IsMark() {
+				isString := c.Type.ValueType().Kind() == types.String
+				if m.HasPrefix != isString {
+					return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the mark of column %q has prefix=%t, want %t", t.ID, c.Name, m.HasPrefix, isString)
+				}
 			}
 			seen[pos] = true
 		}
@@ -414,6 +426,7 @@ func (tbl Table) DecodeStored(key, value []byte) (Stored, error) {
 		rest:     userRest,
 		rowID:    rowID,
 		missing:  missing,
+		marks:    marks,
 		fieldCnt: fieldCnt,
 	}, nil
 }
@@ -428,39 +441,6 @@ func originDefault(c catalog.Column) (types.Value, error) {
 		return types.Value{}, fmt.Errorf("the bytes are not the header and the payload of a field")
 	}
 	return decodeField(c, false, b[n:])
-}
-
-type rowField struct {
-	id      uint64
-	header  uint64
-	payload []byte
-}
-
-func cutField(value, rest []byte, last uint64) (rowField, []byte, error) {
-	at := len(value) - len(rest)
-	id, n := uvarint(rest)
-	switch {
-	case n == 0:
-		return rowField{}, nil, fmt.Errorf("the column ID of the field at the position %d is not a varint in its shortest form", at)
-	case id == 0:
-		return rowField{}, nil, fmt.Errorf("the field at the position %d has the column ID 0", at)
-	case id <= last:
-		return rowField{}, nil, fmt.Errorf("the field at the position %d has the column ID %d after the column ID %d", at, id, last)
-	}
-	rest = rest[n:]
-	header, n := uvarint(rest)
-	if n == 0 {
-		return rowField{}, nil, fmt.Errorf("the header of the field of the column ID %d is not a varint in its shortest form", id)
-	}
-	rest = rest[n:]
-	var payload []byte
-	if header > 0 {
-		if header-1 > uint64(len(rest)) {
-			return rowField{}, nil, fmt.Errorf("the field of the column ID %d has %d bytes, and the value has %d bytes after its header", id, header-1, len(rest))
-		}
-		payload, rest = rest[:header-1], rest[header-1:]
-	}
-	return rowField{id: id, header: header, payload: payload}, rest, nil
 }
 
 func decodeField(c catalog.Column, null bool, payload []byte) (types.Value, error) {
@@ -657,21 +637,7 @@ func sized(b []byte) (payload, rest []byte, err error) {
 	return b[size : size+int(n)], b[size+int(n):], nil
 }
 
-func varint(b []byte) (int64, error) {
-	v, n := binary.Varint(b)
-	if n <= 0 || n != len(b) || n != varintLen(v) {
-		return 0, fmt.Errorf("the %d bytes are not a varint in its shortest form", len(b))
-	}
-	return v, nil
-}
-
-func uvarint(b []byte) (v uint64, n int) {
-	v, n = binary.Uvarint(b)
-	if n <= 0 || n != uvarintLen(v) {
-		return 0, 0
-	}
-	return v, n
-}
-
-func uvarintLen(v uint64) int { return (bits.Len64(v|1) + 6) / 7 }
-func varintLen(v int64) int   { return uvarintLen(uint64(v)<<1 ^ uint64(v>>63)) }
+func varint(b []byte) (int64, error) { return rowvalue.Varint(b) }
+func uvarint(b []byte) (uint64, int) { return rowvalue.Uvarint(b) }
+func uvarintLen(v uint64) int        { return rowvalue.UvarintLen(v) }
+func varintLen(v int64) int          { return rowvalue.VarintLen(v) }

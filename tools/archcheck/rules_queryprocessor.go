@@ -37,6 +37,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/jobfmt",
 			"format/keyspace",
 			"format/logentry",
+			"format/rowvalue",
 			"format/shardmap",
 			"format/watermark",
 			"queryprocessor/types/tenant",
@@ -80,6 +81,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace/streamkey",
 			"format/keyspace/tablekey",
 			"format/logentry",
+			"format/rowvalue",
 			"queryprocessor/types/decimal",
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/timeval",
@@ -90,6 +92,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/access/cells": {
 		MayUse: []string{
+			"format/rowvalue",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/source",
 			"queryprocessor/account",
@@ -110,6 +113,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace",
 			"format/keyspace/tablekey",
 			"format/logentry",
+			"format/rowvalue",
 			"queryprocessor/types/decimal",
 			"queryprocessor/types/jsonvalue",
 			"queryprocessor/types/tenant",
@@ -148,6 +152,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/tablekey",
+			"format/rowvalue",
 		},
 	},
 	"queryprocessor/access/rowwrite": {
@@ -163,6 +168,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace",
 			"format/keyspace/tablekey",
 			"format/logentry",
+			"format/rowvalue",
 		},
 		MayTestUse: []string{
 			"format/keyspace/bitmap",
@@ -178,6 +184,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/colpart",
 			"format/keyspace",
 			"format/keyspace/tablekey",
+			"format/rowvalue",
 		},
 		MayTestUse: []string{
 			"queryprocessor/types/decimal",
@@ -373,6 +380,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace/streamkey",
 			"format/keyspace/tablekey",
 			"format/logentry",
+			"format/rowvalue",
 			"queryprocessor/types/tenant",
 		},
 		MayTestUse: []string{
@@ -452,6 +460,7 @@ var queryprocessorComponents = map[string]Component{
 	"queryprocessor/seats":     {},
 	"queryprocessor/account": {
 		MayUse: []string{
+			"format/rowvalue",
 			"queryprocessor/seats",
 			"queryprocessor/types",
 			"queryprocessor/types/tenant",

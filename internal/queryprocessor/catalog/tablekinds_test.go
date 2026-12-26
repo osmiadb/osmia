@@ -98,6 +98,7 @@ func TestCatalogTableKindsAgreeWithKeyrouteAndExactSpans(t *testing.T) {
 		tablekey.IndexEntryGroupSpan(tblID),
 		tablekey.UniqueEntryGroupSpan(tblID),
 		tablekey.RowIdMapGroupSpan(tblID),
+		tablekey.RowCellGroupSpan(tblID),
 	}
 	wantSecondaryGroup := wantRowDataGroup[1:]
 	wantCounterGroup := []keyspace.Span{
@@ -110,6 +111,7 @@ func TestCatalogTableKindsAgreeWithKeyrouteAndExactSpans(t *testing.T) {
 		mustSpan(tablekey.IndexEntrySpan(tblID, ixID, scope)),
 		mustSpan(tablekey.UniqueEntrySpan(tblID, uID, scope)),
 		mustSpan(tablekey.RowIdMapSpan(tblID, scope)),
+		mustSpan(tablekey.RowCellSpan(tblID, scope)),
 	}
 	wantTenantCounter := []keyspace.Span{
 		mustSpan(tablekey.AutoIncrementSpan(tblID, idCol, scope)),

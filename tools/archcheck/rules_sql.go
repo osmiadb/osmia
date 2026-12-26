@@ -27,6 +27,7 @@ var sqlComponents = map[string]Component{
 			"format/keyspace/streamkey",
 			"format/keyspace/tablekey",
 			"format/logentry",
+			"format/rowvalue",
 			"queryprocessor/types/decimal",
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/timeval",

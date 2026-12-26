@@ -41,8 +41,12 @@ type Value struct {
 	Float64 float64
 	Decimal Decimal128
 	Bytes16 [16]byte
-	// String holds a STRING value. A value longer than the projection
-	// holds is oversized: the file marks its row, and keeps only its
-	// bounds in the ZoneMap.
+	// String holds a STRING value (or its leading ZoneStringBoundBytes prefix
+	// when Oversized is true). A value longer than the projection holds is
+	// oversized: the file marks its row, and keeps only its bounds in the
+	// ZoneMap.
 	String []byte
+	// Oversized marks a STRING value known to exceed MaxStringBytes without
+	// loading the full payload (for example from an external row_cell mark).
+	Oversized bool
 }

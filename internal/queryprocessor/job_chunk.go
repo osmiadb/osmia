@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -234,7 +235,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	)
 	if bytes.Compare(startKey, rowSpan.End) < 0 {
 		scanErr := s.Scan(startKey, rowSpan.End, func(key, value []byte) error {
-			rowSize := len(key) + len(value)
+			rowSize := int(rowvalue.CountedSize(key, value))
 			if chunkRows >= maxRows || (chunkRows > 0 && (readBytes+rowSize > BackfillTargetReadBytes || writeBytes >= BackfillTargetWriteBytes)) {
 				reachedEnd = false
 				return errBackfillChunkDone
@@ -252,7 +253,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 			if derr != nil {
 				return derr
 			}
-			row, derr := st.Row(nil, backfill.need())
+			row, derr := st.Row(txCellLookup{tx: tx}, backfill.need())
 			if derr != nil {
 				return derr
 			}

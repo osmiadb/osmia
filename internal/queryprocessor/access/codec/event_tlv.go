@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -63,22 +64,22 @@ func DecodeEventColumnsInto(cols []catalog.Column, project []int, data []byte, o
 	next := 0
 	var last uint64
 	for rest := data; len(rest) > 0; {
-		f, after, err := cutField(data, rest, last)
+		f, after, err := rowvalue.CutField(data, rest, last)
 		if err != nil {
 			return fmt.Errorf("decode the columns of an event: %w", err)
 		}
-		last, rest = f.id, after
-		for next < len(order) && uint64(cols[order[next]].ID) < f.id {
+		last, rest = f.ID, after
+		for next < len(order) && uint64(cols[order[next]].ID) < f.ID {
 			next++
 		}
-		if next == len(order) || uint64(cols[order[next]].ID) != f.id {
+		if next == len(order) || uint64(cols[order[next]].ID) != f.ID {
 			continue
 		}
 		pos := order[next]
 		if !want[pos] {
 			continue
 		}
-		v, err := decodeField(cols[pos], f.header == 0, f.payload)
+		v, err := decodeField(cols[pos], f.IsNull(), f.Payload)
 		if err != nil {
 			return fmt.Errorf("decode the columns of an event: the column %q: %w", cols[pos].Name, err)
 		}

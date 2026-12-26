@@ -809,6 +809,14 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 		span, err := tablekey.TableRowSpan(id, kt.Scope())
 		return kt, span, err == nil
 	},
+	RowCell: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		id, kt, _, err := tablekey.DecodeRowCellPrefix(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := tablekey.RowCellSpan(id, kt.Scope())
+		return kt, span, err == nil
+	},
 	IndexEntry: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
 		tableID, indexID, kt, _, err := tablekey.DecodeIndexEntryPrefix(lower, typeID)
 		if err != nil || !kt.HasTenant() {

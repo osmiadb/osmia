@@ -236,7 +236,7 @@ func toBytes(vs []string) [][]byte {
 // 257 bytes, and checks that the file holds the first and marks the second,
 // whose 64-byte prefix still bounds the ZoneMap.
 func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
-	at256 := bytes.Repeat([]byte("m"), MaxStringBytes)
+	at256 := bytes.Repeat([]byte("m"), colpart.MaxStringBytes)
 	low := append(bytes.Repeat([]byte("a"), 100), bytes.Repeat([]byte("z"), 157)...)
 	high := append(bytes.Repeat([]byte("y"), 100), bytes.Repeat([]byte("b"), 157)...)
 	cols := []colpart.Column{{ID: 7, Kind: colpart.KindString}}

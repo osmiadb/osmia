@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -695,7 +696,7 @@ func (c *Scan) kvRow(key, value []byte, fn func(row codec.Row, size int) (bool, 
 	if err != nil {
 		return false, err
 	}
-	size := len(key) + len(value)
+	size := int(rowvalue.CountedSize(key, value))
 	c.acct.AddScanBytes(uint64(size))
 	return fn(row, size)
 }
@@ -968,7 +969,7 @@ func (cb *ColBatch) kv(key []byte, i int) (codec.Row, int, error) {
 	if row.RowID() != cb.RowIDs[i] {
 		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, row.RowID())
 	}
-	return row, len(key) + len(value), nil
+	return row, int(rowvalue.CountedSize(key, value)), nil
 }
 
 // Value returns the value of the column at pos for the row i of the batch,

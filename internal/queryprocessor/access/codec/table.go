@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -77,6 +78,9 @@ type Row struct {
 	// kept marks column positions whose raw field bytes (or absence) were
 	// copied verbatim from a KVRow by EncodeFrom.
 	kept []bool
+	// cells holds out-of-line column payloads produced by Encode or EncodeFrom
+	// when cell splitting is enabled.
+	cells []Cell
 }
 
 func newRow(values []types.Value, key []byte, rowID ids.RowID, lacksLate bool, cursor []types.Value) Row {
@@ -161,6 +165,24 @@ func (r Row) LacksLate() bool { return r.lacksLate }
 // r.Values matches the scanned key.
 func (r Row) CursorValues() []types.Value { return r.cursor }
 
-// Size returns the size of the row r from Encode as the table stores it: the
-// bytes of its key and of its value.
-func (r Row) Size() int { return len(r.key) + len(r.value) }
+// Size returns the counted size of the row r from Encode as the table stores
+// it: the bytes of its key and the inline-equivalent bytes of its value.
+func (r Row) Size() int { return int(rowvalue.CountedSize(r.key, r.value)) }
+
+// Cells returns the out-of-line column payloads produced by Encode or
+// EncodeFrom in ascending column ID order. The caller does not change it.
+func (r Row) Cells() []Cell { return r.cells }
+
+// Mark returns the decoded external cell mark of column id stored in r.value,
+// or false when column id is inline, NULL, or absent.
+func (r Row) Mark(id catalog.ColumnID) (rowvalue.Mark, bool) {
+	var found rowvalue.Mark
+	var ok bool
+	_ = rowvalue.WalkMarks(r.value, func(cid uint32, m rowvalue.Mark) error {
+		if catalog.ColumnID(cid) == id {
+			found, ok = m, true
+		}
+		return nil
+	})
+	return found, ok
+}

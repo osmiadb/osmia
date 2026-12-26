@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -687,7 +688,7 @@ func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 	}
 	reader := cells.New(tx, acct)
 	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {
-		size := len(key) + len(value)
+		size := int(rowvalue.CountedSize(key, value))
 		acct.AddScanBytes(uint64(size))
 		return decodeSendRow(out, reader, t, bytes.Clone(key), value, need, size, nil)
 	})

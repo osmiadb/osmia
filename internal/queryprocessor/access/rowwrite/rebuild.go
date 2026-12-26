@@ -2,7 +2,6 @@ package rowwrite
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -82,147 +81,7 @@ const rebuiltRow = "a row that the transaction wrote"
 // so the first failure and the recorded RebuildReads follow the order of the
 // statements and not the order of the keys.
 func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, before func([]byte) ([]byte, bool, error), w txn.RowWriter) error {
-	rw, ok := r.(*rows)
-	if !ok {
-		return fmt.Errorf("build the rows again: the rows are of the type %T, which package access does not build", r)
-	}
-	old := rw.t.Def
-	if def == nil {
-		return fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", old.ID)
-	}
-	t := codec.Prepare(catalog.TableRef{Def: def, Name: rw.t.Name, NameIdent: rw.t.NameIdent})
-	t.Tenant = rw.t.Tenant
-	changes = slices.SortedStableFunc(slices.Values(changes), func(a, b txn.RowChange) int {
-		return txn.CompareSteps(a.Step, b.Step)
-	})
-	prevNeed, err := rebuildNeed(old, def, rw.t.Name, b, true)
-	if err != nil {
-		return err
-	}
-	var chNeed codec.Need
-	if slices.ContainsFunc(changes, func(ch txn.RowChange) bool { return !ch.Deleted }) {
-		if chNeed, err = rebuildNeed(old, def, rw.t.Name, b, false); err != nil {
-			return err
-		}
-	}
-	removed := map[string]codec.KVRow{}
-	removedRaw := map[string][]byte{}
-	for _, ch := range changes {
-		value, found, err := before(ch.Key)
-		if err != nil {
-			return err
-		}
-		if !found {
-			continue
-		}
-		st, err := t.DecodeStored(ch.Key, value)
-		if err != nil {
-			return err
-		}
-		oldRow, err := st.Row(nil, prevNeed)
-		if err != nil {
-			return err
-		}
-		removed[string(ch.Key)] = oldRow
-		removedRaw[string(ch.Key)] = value
-	}
-	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return wasHiddenInOld(old, c.ID) })
-	var out []Change
-	var outSteps []opt.Val[int]
-	for _, ch := range changes {
-		if ch.Deleted {
-			if _, had := removed[string(ch.Key)]; !had {
-				// The transaction inserted the row and removed it. The
-				// delete of its key stays a write.
-				if err := w.DeleteRow(ch.Key, &rows{t: &t, from: ch.Origin}); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		var prev opt.Val[codec.KVRow]
-		var prevRaw []byte
-		prevInRemoved := false
-		if ch.Origin != nil {
-			if p, ok := removed[string(ch.Origin)]; ok {
-				prev = opt.Some(p)
-				prevRaw = removedRaw[string(ch.Origin)]
-				prevInRemoved = true
-			} else {
-				val, found, err := before(ch.Origin)
-				if err != nil {
-					return err
-				}
-				if found {
-					st, err := t.DecodeStored(ch.Origin, val)
-					if err != nil {
-						return err
-					}
-					decoded, err := st.Row(nil, prevNeed)
-					if err != nil {
-						return err
-					}
-					prev = opt.Some(decoded)
-					prevRaw = val
-				}
-			}
-		}
-		next, err := b.row(&t, old, ch, prev, prevRaw, hasHidden, chNeed)
-		if err != nil {
-			return withStepIndex(err, ch.Step)
-		}
-		c := Change{New: next, N: -1}
-		if prevRow, ok := prev.Get(); prevInRemoved && ok && (!catalog.HasRowIDs(def) || prevRow.RowID() == next.RowID() || (def.Shared && prevRow.RowID() == 0)) {
-			c.Old = opt.Some(prevRow)
-			delete(removed, string(ch.Origin))
-		}
-		out = append(out, c)
-		outSteps = append(outSteps, ch.Step)
-	}
-	for _, ch := range changes {
-		if prev, ok := removed[string(ch.Key)]; ok {
-			out = append(out, Change{Old: opt.Some(prev), N: -1})
-			outSteps = append(outSteps, ch.Step)
-		}
-	}
-	if err := b.checkNewChecks(def, rw.t.Name, rw.t.NameIdent, old, out, outSteps); err != nil {
-		return err
-	}
-	reader := &rebuildReader{before: before, scan: b.Scan, w: w}
-	probeAcct := account.NewRequest(context.Background(), rw.t.Tenant, account.User).Transaction(func() error { return nil }).Statement()
-	if err := b.probeNewIncomingLinks(t, old, def, out, outSteps, reader, probeAcct); err != nil {
-		return err
-	}
-	sets, err := uniqueEntrySets(def)
-	if err != nil {
-		return err
-	}
-	cw, err := newChangeWriter(w, nil, &t, sets)
-	if err != nil {
-		return err
-	}
-	prep, err := cw.prepare(out)
-	if err != nil {
-		return err
-	}
-	for i, c := range out {
-		if err := cw.remove(c, prep[i]); err != nil {
-			return err
-		}
-	}
-	written := make([][]writtenEntry, len(sets))
-	for i, c := range out {
-		if c.New == nil {
-			continue
-		}
-		if err := cw.rebuilt(c, prep[i], written); err != nil {
-			return withStepIndex(err, outSteps[i])
-		}
-	}
-	if err := b.probeNewUniques(t, old, def, sets, out, outSteps, reader, probeAcct); err != nil {
-		return err
-	}
-	return b.probeNewOutgoingLinks(t, old, def, out, outSteps, reader, probeAcct)
+	return b.rowsStreaming(r, def, changes, before, w)
 }
 
 func withStepIndex(err error, step opt.Val[int]) error {
@@ -286,7 +145,7 @@ func rebuildNeed(old, def *catalog.Table, name string, b Builder, forPrev bool) 
 // inserted has the DEFAULT of each column that old does not have. For an
 // update or move of a pre-existing row, any backfilled row ID and any
 // physically present non-PUBLIC column field from prevRaw at L1 is merged in.
-func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev opt.Val[codec.KVRow], prevRaw []byte, hasHidden bool, chNeed codec.Need) (*codec.Row, error) {
+func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev opt.Val[codec.KVRow], prevRaw []byte, hasHidden bool, chNeed codec.Need, look codec.Lookup) (*codec.Row, error) {
 	var chPresent []catalog.ColumnID
 	if hasHidden {
 		var err error
@@ -302,7 +161,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 	if err != nil {
 		return nil, err
 	}
-	chRow, err := chStored.Row(nil, chNeed)
+	chRow, err := chStored.Row(look, chNeed)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +270,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 			written[pos] = true
 		}
 	}
-	next, err := codec.EncodeFrom(*t, chRow, values, written, omit)
+	next, err := codec.EncodeFrom(*t, chRow, values, written, omit, look)
 	if err != nil {
 		return nil, err
 	}
@@ -457,36 +316,6 @@ func activeStage(s catalog.SchemaStage) bool {
 func wasHiddenInOld(old *catalog.Table, id catalog.ColumnID) bool {
 	pos, found := old.ColumnIndex(id)
 	return !found || old.Columns[pos].Stage != catalog.StagePublic
-}
-
-func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr.Ident, old *catalog.Table, out []Change, outSteps []opt.Val[int]) error {
-	var added []catalog.Check
-	for _, ck := range def.Checks {
-		if !activeStage(ck.Stage) {
-			continue
-		}
-		if slices.ContainsFunc(old.Checks, func(o catalog.Check) bool { return o.ID == ck.ID && activeStage(o.Stage) }) {
-			continue
-		}
-		added = append(added, ck)
-	}
-	if len(added) == 0 {
-		return nil
-	}
-	for i, c := range out {
-		if c.New == nil {
-			continue
-		}
-		if b.Check == nil {
-			return txn.ErrNewRule
-		}
-		for _, ck := range added {
-			if err := b.Check(def, name, nameIdent, ck, c.New.Values); err != nil {
-				return withStepIndex(err, outSteps[i])
-			}
-		}
-	}
-	return nil
 }
 
 func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
@@ -1153,6 +982,7 @@ var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []b
 	TableJobLease:     keepOtherCounter,
 	ActiveDmlJob:      keepOtherCounter,
 	JobData:           keepOtherCounter,
+	RowCell:           keepOtherCounter,
 })
 
 // Counter reports whether the table def keeps the counter at key: a counter

@@ -99,7 +99,11 @@ func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, row
 	})
 }
 
-func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, rowKey []byte, row codec.KVRow, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
+type txCellLookup struct{ tx *txn.Tx }
+
+func (l txCellLookup) Lookup(key []byte) ([]byte, bool, error) { return l.tx.Get(nil, key) }
+
+func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, _ []byte, row codec.KVRow, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
 	if !row.IsMissing(colID) {
 		return false, 0, nil
 	}
@@ -112,18 +116,15 @@ func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, rowKey []byte, row codec.K
 	values[colPos] = val
 	written := make([]bool, len(ct.Def.Columns))
 	written[colPos] = true
-	encoded, err := codec.EncodeFrom(*ct, row, values, written, nil)
+	encoded, err := codec.EncodeFrom(*ct, row, values, written, nil, txCellLookup{tx: tx})
 	if err != nil {
 		return false, 0, err
 	}
-	raw := encoded.Value()
-	if catalog.HasRowIDs(ct.Def) {
-		raw = codec.PrependRowID(raw, row.RowID())
-	}
-	if err := tx.PutRow(rowKey, raw, rowwrite.RowRef(ct, rowKey)); err != nil {
+	wb, err := rowwrite.WriteBackfillColumnRow(tx, ct, row, &encoded)
+	if err != nil {
 		return false, 0, err
 	}
-	return true, len(rowKey) + len(raw), nil
+	return true, wb, nil
 }
 
 var errLinkTargetFound = errors.New("link target row found")

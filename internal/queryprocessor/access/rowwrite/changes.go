@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -119,45 +120,26 @@ type preparedChange struct {
 	oldEnc  []codec.BitmapEncodedValue
 	newEnc  []codec.BitmapEncodedValue
 	sameTen bool
+	cells   cellOps
 }
 
-// prepare returns the prepared change of each change, which a table without
-// row IDs does not need.
-func (cw *changeWriter) prepare(changes []Change) ([]preparedChange, error) {
+// prepare returns the prepared change of each change, loading untouched moved
+// cells through oldLook into held so PK swaps see pre-remove payloads.
+func (cw *changeWriter) prepare(changes []Change, oldLook codec.Lookup, held heldScope) ([]preparedChange, error) {
 	prep := make([]preparedChange, len(changes))
-	if !cw.ids {
-		return prep, nil
+	charge := func(n int) error {
+		if held.acct != nil {
+			if err := held.acct.Hold(n); err != nil {
+				return err
+			}
+		}
+		return cw.pass(n)
 	}
 	for i, ch := range changes {
-		var pc preparedChange
-		old, hasOld := ch.Old.Get()
-		if hasOld {
-			oldRow := old.Row()
-			if old.RowID() == 0 && !cw.t.Def.Shared {
-				return nil, fmt.Errorf("change a row of the table %d, which has row IDs: the old row has no row ID", cw.t.Def.ID)
-			}
-			kt, _, err := codec.RowKeyTenantAndPK(cw.t.Def, &oldRow)
-			if err != nil {
-				return nil, err
-			}
-			pc.oldKt = kt
-			if old.RowID() != 0 {
-				if pc.oldEnc, err = cw.encode(&oldRow); err != nil {
-					return nil, err
-				}
-			}
+		pc, err := cw.prepareOne(ch, oldLook, nil, charge)
+		if err != nil {
+			return nil, err
 		}
-		if ch.New != nil {
-			kt, pkBytes, err := codec.RowKeyTenantAndPK(cw.t.Def, ch.New)
-			if err != nil {
-				return nil, err
-			}
-			pc.newKt, pc.newPK = kt, pkBytes
-			if pc.newEnc, err = cw.encode(ch.New); err != nil {
-				return nil, err
-			}
-		}
-		pc.sameTen = hasOld && ch.New != nil && pc.oldKt == pc.newKt
 		prep[i] = pc
 	}
 	return prep, nil
@@ -188,6 +170,13 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 			return err
 		}
 	}
+	if err := cw.removeCellOps(pc.cells); err != nil {
+		return err
+	}
+	return cw.removeSecondary(c, pc)
+}
+
+func (cw *changeWriter) removeSecondary(c Change, pc preparedChange) error {
 	if err := cw.removeEntries(c); err != nil {
 		return err
 	}
@@ -354,6 +343,9 @@ func (cw *changeWriter) add(c Change, pc preparedChange, ec []entryChange, writt
 	if err := cw.pass(len(put.Key()) + len(value)); err != nil {
 		return err
 	}
+	if err := cw.addCellOps(pc.cells); err != nil {
+		return err
+	}
 	if cw.ids {
 		if err := cw.addRowID(c, pc, put.RowID()); err != nil {
 			return err
@@ -445,7 +437,9 @@ func apply(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.Con
 	if err != nil {
 		return err
 	}
-	prep, err := cw.prepare(changes)
+	cellHeld := cw.scope()
+	defer cellHeld.release()
+	prep, err := cw.prepare(changes, tableWriterLookup{w: tx, src: codec.KeyOf(*t, catalog.PKKey())}, cellHeld)
 	if err != nil {
 		return err
 	}
@@ -503,7 +497,7 @@ func (cw *changeWriter) free(tx TableWriter, c Change, which dberr.Msg) error {
 	if err := cw.pass(len(key) + len(value)); err != nil {
 		return err
 	}
-	cw.acct.AddScanBytes(uint64(len(key) + len(value)))
+	cw.acct.AddScanBytes(uint64(rowvalue.CountedSize(key, value)))
 	return duplicateKey(*cw.t, which)
 }
 
@@ -533,7 +527,9 @@ func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.
 	if err != nil {
 		return err
 	}
-	prep, err := cw.prepare([]Change{ch})
+	cellHeld := cw.scope()
+	defer cellHeld.release()
+	prep, err := cw.prepare([]Change{ch}, tableWriterLookup{w: tx, src: codec.KeyOf(*t, catalog.PKKey())}, cellHeld)
 	if err != nil {
 		return err
 	}

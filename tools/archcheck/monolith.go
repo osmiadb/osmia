@@ -30,7 +30,7 @@ var legacyFileLOC = map[string]int{
 	"internal/adjudicator/streams.go":                   1584,
 	"internal/outbox/outbox.go":                         1365,
 	"internal/queryprocessor/access/bitmap_eval.go":     1355,
-	"internal/queryprocessor/access/bitmap_link.go":     1861,
+	"internal/queryprocessor/access/bitmap_link.go":     1837,
 	"test/harness/check/consumercheck/consumercheck.go": 3135,
 	"test/harness/check/sharedcheck/sharedcheck.go":     1624,
 	"test/harness/check/streamcheck/streamcheck.go":     1375,

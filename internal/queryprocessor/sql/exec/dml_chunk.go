@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -125,8 +126,9 @@ func (d *tableDML) scanChunkRows(
 		return writeBytes >= opts.MaxWriteBytes || heldBytes >= account.MemoryMax/2
 	}
 	type candidateRow struct {
-		key  []byte
-		size int64
+		key      []byte
+		size     int64
+		physSize int64
 	}
 	curStart := startKey
 	for {
@@ -138,12 +140,16 @@ func (d *tableDML) scanChunkRows(
 		}
 		batchFull := false
 		scanErr := lookupRange(curStart, endKey, func(key, value []byte) error {
-			rowSize := int64(len(key) + len(value))
+			rowSize := rowvalue.CountedSize(key, value)
 			if len(batch) >= batchLimit || ((scannedRows+len(batch)) > 0 && readBytes+rowSize > opts.MaxReadBytes) {
 				batchFull = true
 				return errDMLChunkDone
 			}
-			batch = append(batch, candidateRow{key: bytes.Clone(key), size: rowSize})
+			batch = append(batch, candidateRow{
+				key:      bytes.Clone(key),
+				size:     rowSize,
+				physSize: int64(len(key) + len(value)),
+			})
 			readBytes += rowSize
 			return nil
 		})
@@ -163,7 +169,7 @@ func (d *tableDML) scanChunkRows(
 				hitWriteLimit = true
 				break
 			}
-			if err := d.acct.Pass(int(cand.size)); err != nil {
+			if err := d.acct.Pass(int(cand.physSize)); err != nil {
 				return opt.None[[]byte](), false, err
 			}
 			// Record a point read on each visited row so concurrent writes inside
@@ -238,8 +244,9 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		changed uint64
 	)
 	need := updateNeed(p, set, t, env)
+	look := access.CellLookup(src, d.acct)
 	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, error) {
-		rw, err := rewriteRow(p, set, t, old, env)
+		rw, err := rewriteRow(p, set, t, old, env, look)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -264,7 +271,7 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		if publicChanged {
 			changed++
 		}
-		return int64(size + len(next.Key()) + len(next.Value())), int64(held), nil
+		return int64(size + next.Size()), int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err

@@ -80,6 +80,7 @@ var droppedKindOf = keys.NewTable(keys.Cases[droppedKind]{
 	TableJobLease:     droppedNone,
 	ActiveDmlJob:      droppedNone,
 	JobData:           droppedNone,
+	RowCell:           droppedNone,
 })
 
 func droppedTargetFor(kind keys.Kind, id ids.ObjectID) (droppedTarget, bool) {

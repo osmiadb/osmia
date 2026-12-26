@@ -424,7 +424,7 @@ func (r *cmRun) countShapes(f *cmFile) {
 				switch {
 				case v.Null:
 					nulls++
-				case len(v.String) > MaxStringBytes:
+				case len(v.String) > colpart.MaxStringBytes:
 					oversized++
 				default:
 					distinct[string(v.String)] = true
@@ -656,7 +656,7 @@ func (t *cmTable) expected(cols []colpart.Column) []cmRead {
 					v = cmValue{kind: colpart.KindInvalid, full: t.defaults[c.ID]}
 				} else {
 					fv := row.Values[j]
-					v = cmValue{kind: f.cols[j].Kind, full: fv, v: fv, oversized: f.cols[j].Kind == colpart.KindString && !fv.Null && len(fv.String) > MaxStringBytes}
+					v = cmValue{kind: f.cols[j].Kind, full: fv, v: fv, oversized: f.cols[j].Kind == colpart.KindString && !fv.Null && len(fv.String) > colpart.MaxStringBytes}
 					if v.oversized {
 						v.v = colpart.Value{}
 					}
@@ -1074,7 +1074,7 @@ func (p pattern) value(k colpart.Kind, rowID uint64) colpart.Value {
 		case p.mode == 1:
 			v.String = fmt.Appendf(nil, "u%x-%d", h, p.base)
 		case h%5 == 0:
-			v.String = bytes.Repeat([]byte{byte('a' + h%26)}, MaxStringBytes+1+int(h%100))
+			v.String = bytes.Repeat([]byte{byte('a' + h%26)}, colpart.MaxStringBytes+1+int(h%100))
 		default:
 			v.String = fmt.Appendf(nil, "s%d", h%1000)
 		}

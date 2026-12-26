@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -100,7 +101,8 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 		if !found {
 			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 		}
-		acct.AddScanBytes(uint64(len(key) + len(rowKey) + len(value)))
-		return decodeSendRow(out, reader, t, rowKey, value, need, len(rowKey)+len(value), nil)
+		rowSize := int(rowvalue.CountedSize(rowKey, value))
+		acct.AddScanBytes(uint64(len(key) + rowSize))
+		return decodeSendRow(out, reader, t, rowKey, value, need, rowSize, nil)
 	})
 }

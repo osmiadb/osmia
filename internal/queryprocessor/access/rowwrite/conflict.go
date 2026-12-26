@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -39,12 +40,12 @@ func Conflict(tx TableWriter, acct *account.Statement, t codec.Table, k catalog.
 	if err := acct.Pass(len(key) + len(value)); err != nil {
 		return codec.KVRow{}, false, err
 	}
-	acct.AddScanBytes(uint64(len(key) + len(value)))
+	acct.AddScanBytes(uint64(rowvalue.CountedSize(key, value)))
 	st, err := t.DecodeStored(bytes.Clone(key), value)
 	if err != nil {
 		return codec.KVRow{}, false, err
 	}
-	kv, err := st.Row(nil, need)
+	kv, err := st.Row(tableWriterLookup{w: tx, src: codec.KeyOf(t, k)}, need)
 	if err != nil {
 		return codec.KVRow{}, false, err
 	}

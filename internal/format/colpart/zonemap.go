@@ -30,6 +30,11 @@ import (
 // of a STRING column.
 const ZoneStringBoundBytes = 64
 
+// MaxStringBytes is the longest STRING value that a column chunk holds. A
+// longer value is oversized: the chunk marks its row, and a reader reads the
+// value from the KV Store.
+const MaxStringBytes = 256
+
 // BoolBound returns the encoding of v in a ZoneMap.
 func BoolBound(v bool) []byte {
 	if v {

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -1249,9 +1250,8 @@ func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEva
 					covered = append(covered, span)
 				}
 				return ev.tx.Scan(e.Source, span.Start, span.End, func(key, value []byte) error {
-					n := len(key) + len(value)
-					ev.scannedBytes += int64(n)
-					if err := ev.acct.Pass(n); err != nil {
+					ev.scannedBytes += rowvalue.CountedSize(key, value)
+					if err := ev.acct.Pass(len(key) + len(value)); err != nil {
 						return err
 					}
 					rowID, _, err := codec.DecodeRowIDPrefix(ev.t.Def.ID, value)

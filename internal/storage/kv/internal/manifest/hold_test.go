@@ -3,6 +3,7 @@ package manifest
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -404,6 +405,45 @@ func TestAnErrorOfOnRemoveKeepsTheFile(t *testing.T) {
 	for _, f := range files {
 		if _, err := mem.Stat(d.Path(f.Name)); err != nil {
 			t.Errorf("the file %s left the disk after the failure: %v", f.Name, err)
+		}
+	}
+	if err := d.Close(); !errors.Is(err, failure) {
+		t.Errorf("Close after the break = %v, want the first error", err)
+	}
+}
+
+// TestABreakBetweenTwoFilesNamesNoMoreFiles breaks the FS after the Dir
+// removes the first of two files, as another operation can. The Dir does not
+// name the second file to the function of SetOnRemove, and keeps it.
+func TestABreakBetweenTwoFilesNamesNoMoreFiles(t *testing.T) {
+	mem := vfs.NewMem()
+	fsys, _ := newDisk(mem)
+	d, err := Open(fsys, "kv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEngine(d, 16)
+	e.mustStep(t, change{data: 2})
+	files := e.state.Files()
+	h := mustHold(t, d, e.state)
+	e.mustStep(t, change{drop: dataNames(e.state)})
+	var named []base.FileName
+	d.SetOnRemove(func(n base.FileName) error {
+		named = append(named, n)
+		return nil
+	})
+	failure := diskerr.Corrupted(errors.New("a bad checksum"))
+	d.afterRemove = func() { _ = fsys.Fail(failure) }
+	if err := h.Release(); !errors.Is(err, failure) {
+		t.Errorf("Release = %v, want the failure", err)
+	}
+	if len(named) != 1 {
+		t.Fatalf("the Dir named %v, want only the file that it removed before the break", named)
+	}
+	for _, f := range files {
+		_, err := mem.Stat(d.Path(f.Name))
+		if removed := errors.Is(err, fs.ErrNotExist); removed != (f.Name == named[0]) {
+			t.Errorf("the file %s: Stat = %v, want only %s gone", f.Name, err, named[0])
 		}
 	}
 	if err := d.Close(); !errors.Is(err, failure) {

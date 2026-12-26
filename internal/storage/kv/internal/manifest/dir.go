@@ -78,6 +78,10 @@ type Dir struct {
 	// onRemove, when it is not nil, is called without mu directly before the
 	// Dir removes a data file or a value file that no state keeps.
 	onRemove func(base.FileName) error
+	// afterRemove, when it is not nil, is called without mu after the Dir
+	// handles each data file or value file that it removes. Only a test of
+	// this package sets it, to act between two files.
+	afterRemove func()
 }
 
 // NewFile is a new data file or value file of a switch: the path of the
@@ -511,7 +515,7 @@ func (d *Dir) Switch(next *State, files []NewFile, swap func()) error {
 	if err := d.checkSwitch(cur, next, files, swap); err != nil {
 		return err
 	}
-	if err := d.waitForNames(next.gen, files); err != nil {
+	if err := d.waitForNames(files); err != nil {
 		return err
 	}
 	for _, f := range files {
@@ -599,17 +603,10 @@ func (d *Dir) waitRemoving(match func() bool) {
 
 // waitForNames waits until none of the final names of a switch is still in
 // removing, and returns the first error if the FS broke while waiting.
-func (d *Dir) waitForNames(gen uint64, files []NewFile) error {
-	var manifestName string
+func (d *Dir) waitForNames(files []NewFile) error {
 	d.waitRemoving(func() bool {
 		if len(d.removing) == 0 {
 			return false
-		}
-		if manifestName == "" {
-			manifestName = Name(gen)
-		}
-		if _, ok := d.removing[manifestName]; ok {
-			return true
 		}
 		for _, f := range files {
 			if _, ok := d.removing[f.Name.String()]; ok {
@@ -642,12 +639,12 @@ func (d *Dir) removeClaimed(manifestName opt.Val[string], files []base.FileName,
 			if err = onRemove(f); err != nil {
 				break
 			}
-			if err = d.fs.Err(); err != nil {
-				break
-			}
 		}
 		if !testport.Defect(defectFilesStay) {
 			err = d.fs.Remove(d.Path(f))
+		}
+		if d.afterRemove != nil {
+			d.afterRemove()
 		}
 	}
 	return err

@@ -718,12 +718,14 @@
 //
 // # Files
 //
-// A file leaves the disk once, under the lock of the manifest: at the end of
-// the switch of a step, when no snapshot holds it, or at the Close of the
-// last snapshot that holds it. Close of the engine and Close of a snapshot
-// may run at the same time. Before a data file or a value file leaves the
-// disk, the engine forgets its Reader and closes it in the cache of open
-// files. A value file leaves when the state no longer names its name: the
+// A file leaves the disk once: at the end of the switch of a step, when no
+// snapshot holds it, or at the Close of the last snapshot that holds it. The
+// manifest claims the name of each obsolete file once, under its lock. Then,
+// without that lock, it has the engine forget and close the file, and it
+// removes the file. Close of the engine and Close of a snapshot may run at
+// the same time. Before a data file or a value file leaves the disk, the
+// engine forgets its Reader and closes it in the cache of open files. A value
+// file leaves when the state no longer names its name: the
 // rewrite of a value file gives a new name to the same ID, and the old name
 // leaves.
 //

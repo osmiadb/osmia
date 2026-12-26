@@ -62,6 +62,10 @@ var keyPackages = map[string]string{
 	"tenant_stats":       sharedKeys,
 	"completed_event":    consumerKeys,
 	"job_progress":       sharedKeys,
+	"tenant_job":         sharedKeys,
+	"table_job_lease":    sharedKeys,
+	"active_dml_job":     sharedKeys,
+	"job_data":           sharedKeys,
 }
 
 func checkKeyPackages(k model.KeyList) error {
@@ -142,6 +146,9 @@ func (c codecPkg) partType(p model.KeyPart) string {
 	case model.EncUUID:
 		return uuidGoType(p.UUIDType())
 	case model.EncString:
+		if p.StringType() == model.KeyStringShardID {
+			return "ids.ShardID"
+		}
 		return "string"
 	case model.EncTenant, model.EncTableTenant:
 		return c.q + "Tenant"
@@ -180,7 +187,11 @@ func appendPart(b *bytes.Buffer, kind string, p model.KeyPart, fail string) {
 	case model.EncUUID:
 		fmt.Fprintf(b, "\tkey = keyenc.AppendBytes16(key, %s.Bytes())\n", p.Param())
 	case model.EncString:
-		fmt.Fprintf(b, "\tkey = keyenc.AppendString(key, %s)\n", p.Param())
+		appender := "AppendString"
+		if p.StringType() == model.KeyStringShardID {
+			appender = "AppendShardID"
+		}
+		fmt.Fprintf(b, "\tkey = keyenc.%s(key, %s)\n", appender, p.Param())
 	case model.EncTenant:
 		fmt.Fprintf(b, "\tkey, err := keyenc.AppendTenant(key, tenant)\n\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n", fail, kind)
 	case model.EncTableTenant:
@@ -361,7 +372,11 @@ func (c codecPkg) decoder(b *bytes.Buffer, kk model.KeyKind, suffix string) {
 			fmt.Fprintf(b, "\traw16, rest, err = keyenc.DecodeBytes16(rest)\n%s", wrap)
 			fmt.Fprintf(b, "\t%s, err = %s(raw16[:])\n%s", v, uuidConstructor(p.UUIDType()), wrap)
 		case model.EncString:
-			fmt.Fprintf(b, "\t%s, rest, err = keyenc.DecodeString(rest)\n%s", v, wrap)
+			decoder := "DecodeString"
+			if p.StringType() == model.KeyStringShardID {
+				decoder = "DecodeShardID"
+			}
+			fmt.Fprintf(b, "\t%s, rest, err = keyenc.%s(rest)\n%s", v, decoder, wrap)
 		case model.EncTenant:
 			fmt.Fprintf(b, "\ttenant, rest, err = keyenc.DecodeTenant(rest)\n%s", wrap)
 		case model.EncTableTenant:

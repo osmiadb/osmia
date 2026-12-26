@@ -2,10 +2,11 @@ syntax = "proto3";
 
 package internal.v1;
 
-// The messages of this file are the values of job keys (0x06) and job_progress
-// keys (0x27) in the KV Store. The keys themselves are not Protobuf. Each
-// message is encoded deterministically so identical records produce identical
-// bytes on every replica.
+// The messages of this file are the values of job keys (0x06), job_progress
+// keys (0x27), tenant_job keys (0x28), active_dml_job keys (0x2a), and
+// job_data keys (0x2b) in the KV Store. The keys themselves are not Protobuf.
+// Each message is encoded deterministically so identical records produce
+// identical bytes on every replica.
 
 // JobState is the lifecycle state of a registered job.
 enum JobState {
@@ -70,7 +71,110 @@ message DDLJobSpec {
   uint64 catalog_version = 3;
 }
 
-// JobRecord is the value of a job key (0x06).
+// DMLJobScope classifies the partition ownership of a DML job.
+enum DMLJobScope {
+  DML_JOB_SCOPE_UNSPECIFIED = 0;
+  DML_JOB_SCOPE_SINGLE_TENANT = 1;
+  DML_JOB_SCOPE_GLOBAL = 2;
+  DML_JOB_SCOPE_CROSS_TENANT = 3;
+}
+
+// DMLRegistrationScope records whether a DML job was registered bound to a
+// tenant fence token.
+enum DMLRegistrationScope {
+  DML_REGISTRATION_SCOPE_UNSPECIFIED = 0;
+  DML_REGISTRATION_SCOPE_UNBOUND = 1;
+  DML_REGISTRATION_SCOPE_BOUND_TENANT = 2;
+}
+
+// DMLStatementKind identifies the SQL statement executed by a DML job.
+enum DMLStatementKind {
+  DML_STATEMENT_KIND_UNSPECIFIED = 0;
+  DML_STATEMENT_KIND_UPDATE = 1;
+  DML_STATEMENT_KIND_DELETE = 2;
+  DML_STATEMENT_KIND_INSERT_SELECT = 3;
+}
+
+// TenantScope identifies one tenant by type ID and canonical tenant ID.
+message TenantScope {
+  // Skip: new message unread by old binaries.
+  uint64 tenant_type_id = 1;
+  // Skip: new message unread by old binaries.
+  string tenant_id = 2;
+}
+
+// FailedTenantRef identifies the tenant chunk where a cross-tenant DML job
+// failed.
+message FailedTenantRef {
+  // Skip: new message unread by old binaries.
+  uint64 tenant_type_id = 1;
+  // Skip: new message unread by old binaries.
+  string tenant_id = 2;
+}
+
+// DMLJobSpec identifies the scope, target objects, fence binding, frozen time,
+// and table lease epoch of a DML job.
+message DMLJobSpec {
+  // Skip: new message unread by old binaries.
+  DMLJobScope scope = 1;
+  // Skip: new message unread by old binaries.
+  DMLRegistrationScope registration_scope = 2;
+  // Skip: new message unread by old binaries.
+  DMLStatementKind kind = 3;
+  // Skip: new message unread by old binaries.
+  uint64 target_table_id = 4;
+  // Skip: new message unread by old binaries.
+  optional uint64 source_table_id = 5;
+  TenantScope tenant = 6;
+  // SHA-256 digest (32 bytes) of the bound fence token when
+  // registration_scope is BOUND_TENANT. Never stores raw token bytes.
+  //
+  // Skip: new message unread by old binaries.
+  optional bytes bound_fence_token_sha256 = 7;
+  // Skip: new message unread by old binaries.
+  int64 frozen_now_unix_micros = 8;
+  // Meta table_job_lease epoch for single-partition DML jobs; 0 for
+  // cross-tenant DML jobs.
+  //
+  // Skip: new message unread by old binaries.
+  uint64 lease_epoch = 9;
+}
+
+// NamedParamValue stores one named parameter bound to a DML job.
+message NamedParamValue {
+  // Skip: new message unread by old binaries.
+  string name = 1;
+  // Skip: new message unread by old binaries.
+  bytes value_bytes = 2;
+}
+
+// DMLExecPayload is the value of a job_data key (0x2b) with subkey 0x01.
+// Parameters are stored sorted by name for deterministic encoding.
+message DMLExecPayload {
+  // Skip: new message unread by old binaries.
+  string raw_sql = 1;
+  repeated NamedParamValue params = 2;
+}
+
+// JobRowCursor is the value of a job_data key (0x2b) with subkey 0x02.
+message JobRowCursor {
+  // Skip: new message unread by old binaries.
+  uint64 stop_seq = 1;
+  // Skip: new message unread by old binaries.
+  uint64 processed_rows = 2;
+  // Skip: new message unread by old binaries.
+  bytes primary_key = 3;
+}
+
+// JobStatement is the value of a job_data key (0x2b) with subkey 0x03.
+message JobStatement {
+  // Skip: new message unread by old binaries.
+  string statement = 1;
+}
+
+// JobRecord is the value of a job key (0x06), tenant_job key (0x28), or
+// active_dml_job key (0x2a). statement is empty for DML jobs, which store
+// their normalized statement in job_data (0x2b) subkey 0x03.
 message JobRecord {
   bytes job_id = 1;
   string statement = 2;
@@ -83,9 +187,20 @@ message JobRecord {
   JobFailure failure = 9;
   oneof spec {
     DDLJobSpec ddl = 10;
+    // Skip: the State Machine never reads job records; an old binary skips
+    // this oneof arm and sees a record with no spec it knows, refusing to
+    // misread a DML job as a DDL job.
+    DMLJobSpec dml_spec = 12;
   }
   reserved 11;
   reserved "dml";
+  // Present only on FAILED cross-tenant DML jobs when failure occurred inside
+  // a tenant chunk.
+  //
+  // Skip: the State Machine never reads job records; an old binary skipping
+  // this field applies identical mutations and only omits diagnostic metadata
+  // for cross-tenant DML failures.
+  FailedTenantRef failed_tenant = 13;
 }
 
 // JobProgressRecord is the value of a job_progress key (0x27).

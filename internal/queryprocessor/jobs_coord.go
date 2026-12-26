@@ -689,8 +689,9 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 		safeMsg = "job failed"
 	}
 	rec.Status = jobfmt.StatusFailed{
-		FinishedAt: opt.Some(ids.EpochMicros(math.MaxInt64)),
-		Failure:    jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
+		FinishedAt:   opt.Some(ids.EpochMicros(math.MaxInt64)),
+		Failure:      jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
+		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}
 	jobKey := keyspace.JobKey(jobID)
 	placeholder, err := jobfmt.EncodeJobRecord(rec)
@@ -704,8 +705,9 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	cr, err := c.meta.commitCatalog(ctx, tx, stampJobSend(c.meta.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
 		r := rec
 		r.Status = jobfmt.StatusFailed{
-			FinishedAt: opt.Some(at),
-			Failure:    jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
+			FinishedAt:   opt.Some(at),
+			Failure:      jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
+			FailedTenant: opt.None[jobfmt.JobTenantRef](),
 		}
 		return r, nil
 	}), commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: jobID, kind: rec.Spec.Kind()})

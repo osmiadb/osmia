@@ -99,6 +99,8 @@ type Registry struct {
 	// jobs gives the leader-only values of osmia_jobs and
 	// osmia_job_records_bytes.
 	jobs atomic.Pointer[func() ([]JobShardStats, error)]
+	// tableTTL gives the leader-only values of osmia_table_ttl_*.
+	tableTTL atomic.Pointer[func() ([]TableTTLStats, error)]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -253,6 +255,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := registerJobs(r); err != nil {
+		return nil, err
+	}
+	if err := registerTableTTL(r); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

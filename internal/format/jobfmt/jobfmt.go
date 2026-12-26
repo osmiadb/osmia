@@ -263,12 +263,14 @@ func (StatusSucceeded) jobStatus() {}
 func (StatusSucceeded) State() JobState { return JobStateSucceeded }
 
 // StatusFailed represents a job stopped by an error. FinishedAt is present if
-// and only if the job kind is terminal on FAILED (DDL).
+// and only if the job kind is terminal on FAILED (DDL). FailedTenant is
+// allowed only for cross-tenant DML jobs that failed inside a tenant chunk.
 //
 //exhaustruct:enforce
 type StatusFailed struct {
-	FinishedAt opt.Val[ids.EpochMicros]
-	Failure    JobFailure
+	FinishedAt   opt.Val[ids.EpochMicros]
+	Failure      JobFailure
+	FailedTenant opt.Val[JobTenantRef]
 }
 
 func (StatusFailed) jobStatus() {}
@@ -309,7 +311,10 @@ func (DDLJobSpec) jobSpec() {}
 // Kind returns JobKindDDL.
 func (DDLJobSpec) Kind() JobKind { return JobKindDDL }
 
-// JobRecord is the decoded value of a job key (0x06).
+// JobRecord is the decoded value of a job key (0x06), tenant_job key (0x28),
+// or active_dml_job key (0x2a). Statement is non-empty for DDL jobs and empty
+// for DML jobs, which store their normalized statement in job_data (0x2b)
+// subkey 0x03.
 //
 //exhaustruct:enforce
 type JobRecord struct {
@@ -337,17 +342,22 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 	if rec.ID.IsZero() {
 		return nil, errors.New("encode job record: job ID is zero")
 	}
-	if err := validateText("statement", rec.Statement, MaxStatementBytes); err != nil {
-		return nil, fmt.Errorf("encode job record: %w", err)
-	}
 	if rec.Spec == nil {
 		return nil, errors.New("encode job record: spec is nil")
 	}
 	kind := rec.Spec.Kind()
+	if kind == JobKindDDL {
+		if err := validateText("statement", rec.Statement, MaxStatementBytes); err != nil {
+			return nil, fmt.Errorf("encode job record: %w", err)
+		}
+	} else if rec.Statement != "" {
+		return nil, errors.New("encode job record: DML job record must have empty statement")
+	}
 
 	var pbState internalv1.JobState
 	var pbFinishedAt *int64
 	var pbFailure *internalv1.JobFailure
+	var pbFailedTenant *internalv1.FailedTenantRef
 	var err error
 	switch st := rec.Status.(type) {
 	case StatusRunning:
@@ -365,6 +375,18 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 		pbFailure, err = failureToProto(st.Failure)
 		if err != nil {
 			return nil, fmt.Errorf("encode job record: %w", err)
+		}
+		if ft, hasFT := st.FailedTenant.Get(); hasFT {
+			if !isCrossTenantDML(rec.Spec) {
+				return nil, errors.New("encode job record: failed_tenant is allowed only for FAILED cross-tenant DML jobs")
+			}
+			if err := validateJobTenantRef(ft); err != nil {
+				return nil, fmt.Errorf("encode job record: %w", err)
+			}
+			pbFailedTenant = &internalv1.FailedTenantRef{
+				TenantTypeId: uint64(ft.TypeID),
+				TenantId:     ft.ID,
+			}
 		}
 		pbState = internalv1.JobState_JOB_STATE_FAILED
 		if hasFinished {
@@ -395,6 +417,7 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 		StopSeq:          rec.StopSeq,
 		Owner:            pbOwner,
 		Failure:          pbFailure,
+		FailedTenant:     pbFailedTenant,
 	}
 	switch sp := rec.Spec.(type) {
 	case DDLJobSpec:
@@ -411,6 +434,12 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 				CatalogVersion: uint64(sp.CatalogVersion),
 			},
 		}
+	case DMLJobSpec:
+		pbDML, err := dmlSpecToProto(sp)
+		if err != nil {
+			return nil, fmt.Errorf("encode job record: %w", err)
+		}
+		msg.Spec = &internalv1.JobRecord_DmlSpec{DmlSpec: pbDML}
 	default:
 		return nil, fmt.Errorf("encode job record: unsupported spec %T", rec.Spec)
 	}
@@ -439,9 +468,6 @@ func DecodeJobRecord(data []byte) (JobRecord, error) {
 	if err != nil {
 		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
 	}
-	if err := validateText("statement", msg.GetStatement(), MaxStatementBytes); err != nil {
-		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
-	}
 	state, err := jobStateFromProto(msg.GetState())
 	if err != nil {
 		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
@@ -449,6 +475,13 @@ func DecodeJobRecord(data []byte) (JobRecord, error) {
 	spec, err := jobSpecFromProto(msg.GetSpec())
 	if err != nil {
 		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
+	}
+	if spec.Kind() == JobKindDDL {
+		if err := validateText("statement", msg.GetStatement(), MaxStatementBytes); err != nil {
+			return JobRecord{}, fmt.Errorf("decode job record: %w", err)
+		}
+	} else if msg.GetStatement() != "" {
+		return JobRecord{}, errors.New("decode job record: DML job record must have empty statement")
 	}
 	owner, err := ownerFromProto(msg.GetOwner())
 	if err != nil {
@@ -464,6 +497,9 @@ func DecodeJobRecord(data []byte) (JobRecord, error) {
 	if err != nil {
 		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
 	}
+	if state != JobStateFailed && msg.GetFailedTenant() != nil {
+		return JobRecord{}, fmt.Errorf("decode job record: state %s must not set failed_tenant", state)
+	}
 	var status JobStatus
 	switch state {
 	case JobStateRunning:
@@ -477,7 +513,18 @@ func DecodeJobRecord(data []byte) (JobRecord, error) {
 		if err != nil {
 			return JobRecord{}, fmt.Errorf("decode job record: %w", err)
 		}
-		status = StatusFailed{FinishedAt: finOpt, Failure: f}
+		var failedTenant opt.Val[JobTenantRef]
+		if msg.GetFailedTenant() != nil {
+			if !isCrossTenantDML(spec) {
+				return JobRecord{}, errors.New("decode job record: failed_tenant is allowed only for FAILED cross-tenant DML jobs")
+			}
+			ft, err := failedTenantFromProto(msg.GetFailedTenant())
+			if err != nil {
+				return JobRecord{}, fmt.Errorf("decode job record: %w", err)
+			}
+			failedTenant = opt.Some(ft)
+		}
+		status = StatusFailed{FinishedAt: finOpt, Failure: f, FailedTenant: failedTenant}
 	case JobStateKilled:
 		status = StatusKilled{FinishedAt: rawFinished}
 	}
@@ -530,6 +577,8 @@ func jobSpecFromProto(spec any) (JobSpec, error) {
 			TableID:        ids.ObjectID(s.Ddl.GetTableId()),
 			CatalogVersion: ids.CatalogVersion(s.Ddl.GetCatalogVersion()),
 		}, nil
+	case *internalv1.JobRecord_DmlSpec:
+		return dmlSpecFromProto(s.DmlSpec)
 	case nil:
 		return nil, errors.New("job spec is missing")
 	default:

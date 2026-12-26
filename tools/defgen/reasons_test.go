@@ -98,12 +98,12 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 		},
 		{
 			name: "a reason that gives an identifier of the Go code",
-			edit: edit(reasonsPath, `name: "DIVISION_BY_ZERO"`, `name: "ERROR"`),
+			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "ERROR"`),
 			want: "defs/reasons.txtpb: the reason ERROR gives the Go identifier Error, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives the identifier of an error with no reason",
-			edit: edit(reasonsPath, `name: "DIVISION_BY_ZERO"`, `name: "INTERNAL"`),
+			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "INTERNAL"`),
 			want: "defs/reasons.txtpb: the error with the gRPC code INTERNAL and no reason gives the Go identifier Internal, which the reason INTERNAL also gives",
 		},
 		{

@@ -162,6 +162,11 @@ func (t *Table) Clone() *Table {
 	c.Links = slices.Clone(t.Links)
 	c.IncomingTableLinks = slices.Clone(t.IncomingTableLinks)
 	c.PendingDDL = clonePendingDDLs(t.PendingDDL)
+	c.RowTTL = cloneTableTTL(t.RowTTL)
+	c.OnDeleteEmits = cloneOnDeleteEmits(t.OnDeleteEmits)
+	for i := range c.Columns {
+		c.Columns[i].TTL = cloneColumnTTL(c.Columns[i].TTL)
+	}
 	return &c
 }
 

@@ -188,6 +188,7 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 			Scope:           types.StringValue(scopeName(t)),
 			TenantType:      types.Null(),
 			TenantKeyColumn: types.Null(),
+			TtlExpr:         types.Null(),
 		}
 		if t.HasTenant() {
 			col, typeName, err := tenantKey(t)
@@ -289,6 +290,8 @@ func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value])
 				DefaultExpr:     expression(col.Default),
 				GeneratedExpr:   expression(col.Generated),
 				AutoIncrement:   types.BoolValue(col.AutoIncrement),
+				TtlExpr:         types.Null(),
+				TtlSetExpr:      types.Null(),
 			})
 			if err != nil {
 				return err
@@ -452,6 +455,12 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 		}
 		return nil
 	})
+}
+
+// readOnDeleteEmits returns zero rows while ON DELETE EMIT INTO statements
+// remain unimplemented.
+func readOnDeleteEmits(*Context, func(row systemviews.OnDeleteEmitsRow[types.Value]) error) error {
+	return nil
 }
 
 // columnList returns the names of the columns ids of o, in their order.

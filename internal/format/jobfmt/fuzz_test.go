@@ -20,8 +20,9 @@ func FuzzDecodeJobRecord(f *testing.F) {
 		ID:        mustJobID(f, "019512ef-0000-7000-8000-000000000044"),
 		Statement: "START JOB ALTER TABLE public.t ADD INDEX (c)",
 		Status: jobfmt.StatusFailed{
-			FinishedAt: opt.Some(ids.EpochMicros(200)),
-			Failure:    jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FinishedAt:   opt.Some(ids.EpochMicros(200)),
+			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FailedTenant: opt.None[jobfmt.JobTenantRef](),
 		},
 		ProcessedRows: 12,
 		StartedAt:     ids.EpochMicros(100),
@@ -38,6 +39,38 @@ func FuzzDecodeJobRecord(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(seed)
+	dmlRec := jobfmt.JobRecord{
+		ID:        mustJobID(f, "019512ef-0000-7000-8000-000000000045"),
+		Statement: "",
+		Status: jobfmt.StatusFailed{
+			FinishedAt:   opt.None[ids.EpochMicros](),
+			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 1, ID: "tenant-a"}),
+		},
+		ProcessedRows: 5,
+		StartedAt:     ids.EpochMicros(100),
+		StopSeq:       2,
+		Owner: jobfmt.JobOwner{
+			Origin:     jobfmt.OriginUser{},
+			Roles:      []jobfmt.JobRole{{ID: opt.Some(ids.ObjectID(1)), Name: "admin"}},
+			Credential: jobfmt.NoCredential{},
+		},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:             jobfmt.DMLScopeCrossTenant,
+			RegistrationScope: jobfmt.DMLRegistrationUnbound{},
+			StatementKind:     jobfmt.DMLStmtDelete,
+			TargetTableID:     10,
+			SourceTableID:     opt.None[ids.ObjectID](),
+			Tenant:            opt.None[jobfmt.JobTenantRef](),
+			FrozenNow:         ids.EpochMicros(100),
+			LeaseEpoch:        0,
+		},
+	}
+	dmlSeed, err := jobfmt.EncodeJobRecord(dmlRec)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(dmlSeed)
 	f.Add([]byte{})
 	f.Add([]byte{0x0a, 0x10})
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -115,8 +148,9 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 		ID:        mustJobID(f, "019512ef-0000-7000-8000-000000000044"),
 		Statement: "START JOB ALTER TABLE public.t ADD INDEX (c)",
 		Status: jobfmt.StatusFailed{
-			FinishedAt: opt.Some(ids.EpochMicros(200)),
-			Failure:    jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FinishedAt:   opt.Some(ids.EpochMicros(200)),
+			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FailedTenant: opt.None[jobfmt.JobTenantRef](),
 		},
 		ProcessedRows: 12,
 		StartedAt:     ids.EpochMicros(100),
@@ -136,6 +170,38 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 	for _, tc := range wireCases(seed) {
 		f.Add(tc.data)
 	}
+	dmlRec := jobfmt.JobRecord{
+		ID:        mustJobID(f, "019512ef-0000-7000-8000-000000000045"),
+		Statement: "",
+		Status: jobfmt.StatusFailed{
+			FinishedAt:   opt.None[ids.EpochMicros](),
+			Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+			FailedTenant: opt.Some(jobfmt.JobTenantRef{TypeID: 1, ID: "tenant-a"}),
+		},
+		ProcessedRows: 5,
+		StartedAt:     ids.EpochMicros(100),
+		StopSeq:       2,
+		Owner: jobfmt.JobOwner{
+			Origin:     jobfmt.OriginUser{},
+			Roles:      []jobfmt.JobRole{{ID: opt.Some(ids.ObjectID(1)), Name: "admin"}},
+			Credential: jobfmt.NoCredential{},
+		},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:             jobfmt.DMLScopeCrossTenant,
+			RegistrationScope: jobfmt.DMLRegistrationUnbound{},
+			StatementKind:     jobfmt.DMLStmtDelete,
+			TargetTableID:     10,
+			SourceTableID:     opt.None[ids.ObjectID](),
+			Tenant:            opt.None[jobfmt.JobTenantRef](),
+			FrozenNow:         ids.EpochMicros(100),
+			LeaseEpoch:        0,
+		},
+	}
+	dmlSeed, err := jobfmt.EncodeJobRecord(dmlRec)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(dmlSeed)
 	f.Add([]byte{})
 	f.Add([]byte{0x0a, 0x10})
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -191,7 +257,7 @@ func wireCases(seed []byte) []wireCase {
 	tooLarge := protowire.AppendVarint(protowire.AppendVarint(nil, uint64(protowire.MaxValidNumber+1)<<3), 0)
 
 	var cases []wireCase
-	for num := protowire.Number(1); num <= 10; num++ {
+	for num := protowire.Number(1); num <= 13; num++ {
 		cases = append(cases, wireCase{fmt.Sprintf("field %d with fixed32 type", num), with(fixed32(num)), true})
 	}
 	for num := protowire.Number(1); num <= 3; num++ {
@@ -232,4 +298,103 @@ func TestDecodeJobRecordSummaryAgreesOnWireCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzDecodeDMLExecPayload(f *testing.F) {
+	seed, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
+		RawSQL: "START JOB UPDATE public.t SET a = $a WHERE id = $b",
+		Params: []jobfmt.NamedParamValue{
+			{Name: "a", ValueBytes: []byte{0x08, 0x00}},
+			{Name: "b", ValueBytes: []byte{0x18, 0x2a}},
+		},
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(seed)
+	f.Add([]byte{})
+	f.Add([]byte{0x0a, 0x01, 'x'})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var got jobfmt.DMLExecPayload
+		var decErr error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			got, decErr = jobfmt.DecodeDMLExecPayload(data)
+		})
+		if decErr != nil {
+			return
+		}
+		again, err := jobfmt.EncodeDMLExecPayload(got)
+		if err != nil {
+			t.Fatalf("EncodeDMLExecPayload of decoded value failed: %v", err)
+		}
+		rt, err := jobfmt.DecodeDMLExecPayload(again)
+		if err != nil {
+			t.Fatalf("re-DecodeDMLExecPayload failed: %v", err)
+		}
+		again2, err := jobfmt.EncodeDMLExecPayload(rt)
+		if err != nil || !bytes.Equal(again, again2) {
+			t.Fatalf("re-encode not deterministic: err=%v len=%d vs %d", err, len(again), len(again2))
+		}
+	})
+}
+
+func FuzzDecodeJobRowCursor(f *testing.F) {
+	for _, c := range []jobfmt.JobRowCursor{
+		{StopSeq: 0, ProcessedRows: 0, PrimaryKey: nil},
+		{StopSeq: 3, ProcessedRows: 100, PrimaryKey: []byte{1, 2, 3}},
+	} {
+		b, err := jobfmt.EncodeJobRowCursor(c)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var got jobfmt.JobRowCursor
+		var decErr error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			got, decErr = jobfmt.DecodeJobRowCursor(data)
+		})
+		if decErr != nil {
+			return
+		}
+		again, err := jobfmt.EncodeJobRowCursor(got)
+		if err != nil {
+			t.Fatalf("EncodeJobRowCursor of decoded value failed: %v", err)
+		}
+		again2, err := jobfmt.EncodeJobRowCursor(got)
+		if err != nil || !bytes.Equal(again, again2) {
+			t.Fatalf("re-encode not deterministic: err=%v len=%d vs %d", err, len(again), len(again2))
+		}
+	})
+}
+
+func FuzzDecodeJobStatement(f *testing.F) {
+	seed, err := jobfmt.EncodeJobStatement(jobfmt.JobStatement{
+		Statement: "START JOB DELETE FROM public.t WHERE id = ?",
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(seed)
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var got jobfmt.JobStatement
+		var decErr error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			got, decErr = jobfmt.DecodeJobStatement(data)
+		})
+		if decErr != nil {
+			return
+		}
+		again, err := jobfmt.EncodeJobStatement(got)
+		if err != nil {
+			t.Fatalf("EncodeJobStatement of decoded value failed: %v", err)
+		}
+		again2, err := jobfmt.EncodeJobStatement(got)
+		if err != nil || !bytes.Equal(again, again2) {
+			t.Fatalf("re-encode not deterministic: err=%v len=%d vs %d", err, len(again), len(again2))
+		}
+	})
 }

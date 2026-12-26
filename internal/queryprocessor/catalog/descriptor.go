@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -188,6 +189,12 @@ type Table struct {
 	IncomingTableLinks []IncomingTableLink
 	// PendingDDL holds active staged ALTER TABLE operations attached to t.
 	PendingDDL []PendingDDL
+	// RowTTL holds the row-level TTL specification of t, when declared.
+	RowTTL opt.Val[TableTTLSpec]
+	// OnDeleteEmits holds ID-only ON DELETE EMIT INTO hooks declared on t.
+	OnDeleteEmits []OnDeleteEmit
+	// DMLReservation holds an active Meta-owned DML job slot reservation on t.
+	DMLReservation opt.Val[DMLSlotReservation]
 }
 
 // Column is the definition of one column of a table.
@@ -222,6 +229,8 @@ type Column struct {
 	// Stage is the online schema transition stage of the column. Its zero
 	// value is StagePublic.
 	Stage SchemaStage
+	// TTL holds the column-level TTL specification, when declared.
+	TTL opt.Val[ColumnTTLSpec]
 }
 
 // NewColumn returns a Column with ID id, validated name, and type typ.
@@ -371,6 +380,9 @@ func (t *Table) validate() error {
 		return err
 	}
 	if err := t.validateLinks(); err != nil {
+		return err
+	}
+	if err := t.validateTTLAndHooks(); err != nil {
 		return err
 	}
 	return t.validateConstraints(own.rebuildUniques)
@@ -566,6 +578,9 @@ func tableMessage(t *Table) (*internalv1.TableDescriptor, error) {
 		return nil, err
 	}
 	msg.PendingDdl = pending
+	msg.RowTtl = tableTTLMessage(t.RowTTL)
+	msg.OnDeleteEmits = onDeleteEmitMessages(t.OnDeleteEmits)
+	msg.DmlReservation = dmlReservationMessage(t.DMLReservation)
 	return msg, nil
 }
 
@@ -592,6 +607,7 @@ func columnMessages(cols []Column) ([]*internalv1.ColumnDescriptor, error) {
 			HasOriginDefault:     c.HasOriginDefault,
 			OriginDefaultPayload: c.OriginDefault,
 			Stage:                schemaStageMessage(c.Stage),
+			Ttl:                  columnTTLMessage(c.TTL),
 		}
 	}
 	return out, nil
@@ -969,6 +985,13 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	if t.PendingDDL, err = pendingDDLsOf(msg.GetPendingDdl()); err != nil {
 		return nil, err
 	}
+	t.RowTTL = tableTTLOf(msg.GetRowTtl())
+	if t.OnDeleteEmits, err = onDeleteEmitsOf(msg.GetOnDeleteEmits()); err != nil {
+		return nil, err
+	}
+	if t.DMLReservation, err = dmlReservationOf(msg.GetDmlReservation()); err != nil {
+		return nil, err
+	}
 	return t, nil
 }
 
@@ -1007,6 +1030,7 @@ func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, err
 			HasOriginDefault: c.GetHasOriginDefault(),
 			OriginDefault:    c.GetOriginDefaultPayload(),
 			Stage:            stage,
+			TTL:              columnTTLOf(c.GetTtl()),
 		}
 	}
 	return out, nil

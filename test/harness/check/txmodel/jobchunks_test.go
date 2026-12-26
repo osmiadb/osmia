@@ -536,8 +536,9 @@ func TestJobRecordImmutableFields(t *testing.T) {
 		},
 		"fail": func(edit func(*jobfmt.JobRecord)) []logentry.Mutation {
 			return []logentry.Mutation{descPut(aborted), jobPut(jobfmt.StatusFailed{
-				FinishedAt: opt.Some(ids.EpochMicros(500)),
-				Failure:    jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check"},
+				FinishedAt:   opt.Some(ids.EpochMicros(500)),
+				Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check"},
+				FailedTenant: opt.None[jobfmt.JobTenantRef](),
 			}, 0, edit)}
 		},
 	}

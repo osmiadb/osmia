@@ -329,6 +329,10 @@ var keyClasses = keys.NewTable(keys.Cases[keyKindClass]{
 	TenantStats:       keyKindNonResult,
 	CompletedEvent:    keyKindNonResult,
 	JobProgress:       keyKindNonResult,
+	TenantJob:         keyKindNonResult,
+	TableJobLease:     keyKindNonResult,
+	ActiveDmlJob:      keyKindNonResult,
+	JobData:           keyKindNonResult,
 })
 
 var rowObjectIDKinds = keys.NewTable(keys.Cases[uint8]{
@@ -369,6 +373,10 @@ var rowObjectIDKinds = keys.NewTable(keys.Cases[uint8]{
 	TenantStats:       0,
 	CompletedEvent:    0,
 	JobProgress:       0,
+	TenantJob:         0,
+	TableJobLease:     0,
+	ActiveDmlJob:      0,
+	JobData:           0,
 })
 
 func isNonResultKind(key []byte) bool {

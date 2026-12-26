@@ -136,6 +136,115 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   repeated PendingDdl pending_ddl = 21;
+  // Row TTL specification for this table, when declared.
+  //
+  // Skip: as tenant_column_id.
+  optional TableTtlSpec row_ttl = 22;
+  // ID-only ON DELETE EMIT INTO hook definitions on this table.
+  //
+  // Skip: as tenant_column_id.
+  repeated OnDeleteEmitDescriptor on_delete_emits = 23;
+  // Active cross-tenant or migration DML slot reservation on this table.
+  //
+  // Skip: as tenant_column_id.
+  optional DmlSlotReservation dml_reservation = 24;
+}
+
+// LinkedTableColumnRef records a link hop and optional target column ID
+// referenced by a row or column TTL expression.
+message LinkedTableColumnRef {
+  // Object ID of the table that owns link_id.
+  //
+  // Skip: new message unread by old binaries.
+  uint64 owner_table_id = 1;
+  // Link ID on owner_table_id traversed by the TTL expression.
+  //
+  // Skip: new message unread by old binaries.
+  uint32 link_id = 2;
+  // Object ID of the target table referenced by link_id.
+  //
+  // Skip: new message unread by old binaries.
+  uint64 target_table_id = 3;
+  // Column ID read on target_table_id, or 0 for an intermediate hop.
+  //
+  // Skip: new message unread by old binaries.
+  uint32 target_column_id = 4;
+}
+
+// TableTtlSpec defines row-level TTL expiration on a table.
+message TableTtlSpec {
+  Expression expr = 1;
+  // Skip: new message unread by old binaries.
+  repeated uint32 referenced_column_ids = 2;
+  repeated LinkedTableColumnRef linked_refs = 3;
+}
+
+// ColumnTtlSpec defines column-level TTL expiration and replacement on a
+// table column.
+message ColumnTtlSpec {
+  Expression expr = 1;
+  Expression set_expr = 2;
+  // Skip: new message unread by old binaries.
+  repeated uint32 referenced_column_ids = 3;
+  repeated LinkedTableColumnRef linked_refs = 4;
+}
+
+// EmitTargetKind identifies whether an ON DELETE EMIT INTO hook targets a
+// Stream or a Queue.
+enum EmitTargetKind {
+  EMIT_TARGET_KIND_UNSPECIFIED = 0;
+  EMIT_TARGET_KIND_STREAM = 1;
+  EMIT_TARGET_KIND_QUEUE = 2;
+}
+
+// OnDeleteEmitDescriptor defines one ID-only ON DELETE EMIT INTO hook on a
+// table. Names of schemas, tables, targets, and columns are resolved through
+// catalog.Reader.
+message OnDeleteEmitDescriptor {
+  // Skip: new message unread by old binaries.
+  uint32 hook_id = 1;
+  // Skip: new message unread by old binaries.
+  string name = 2;
+  // Skip: new message unread by old binaries.
+  bool system_named = 3;
+  // Skip: new message unread by old binaries.
+  EmitTargetKind target_kind = 4;
+  // Skip: new message unread by old binaries.
+  uint64 target_id = 5;
+  // Skip: new message unread by old binaries.
+  repeated uint32 target_column_ids = 6;
+  repeated Expression values = 7;
+  optional Expression ordering_key = 8;
+  optional Expression headers = 9;
+  optional Expression where = 10;
+  // Skip: new message unread by old binaries.
+  repeated uint32 referenced_column_ids = 11;
+  // Skip: new message unread by old binaries.
+  SchemaStage stage = 12;
+}
+
+// IncomingDeleteHook records one ID-only ON DELETE EMIT INTO hook targeting a
+// Stream or Queue.
+message IncomingDeleteHook {
+  // Skip: new message unread by old binaries.
+  uint64 table_id = 1;
+  // Skip: new message unread by old binaries.
+  uint32 hook_id = 2;
+  // Skip: new message unread by old binaries.
+  SchemaStage stage = 3;
+}
+
+// DmlSlotReservation records an active Meta-owned DML job slot reservation on
+// a table descriptor.
+message DmlSlotReservation {
+  // The 16-byte non-zero UUID of the DML job holding the slot.
+  //
+  // Skip: new message unread by old binaries.
+  bytes job_id = 1;
+  // Skip: new message unread by old binaries.
+  uint64 stop_seq = 2;
+  // Skip: new message unread by old binaries.
+  bool paused = 3;
 }
 
 // SchemaStage is the online schema transition stage of a table member or
@@ -167,7 +276,17 @@ message PendingDdl {
     PendingSetColumnTenantType set_column_tenant_type = 10;
     PendingBackfillColumn backfill_column = 11;
     PendingRebuildKey rebuild_key = 12;
+    // Skip: the State Machine never reads a descriptor; an old binary skips
+    // this oneof arm and refuses the pending DDL entry as an unknown op.
+    PendingAddOnDelete add_on_delete = 13;
   }
+}
+
+// PendingAddOnDelete identifies the ON DELETE EMIT INTO hook being validated
+// by a DDL job.
+message PendingAddOnDelete {
+  // Skip: new message unread by old binaries.
+  uint32 hook_id = 1;
 }
 
 // PendingAddIndex identifies the index being added by a DDL job.
@@ -340,6 +459,10 @@ message StreamDescriptor {
   //
   // Skip: as consumers.
   EventSchemaDescriptor schema = 10;
+  // ID-only ON DELETE EMIT INTO hooks targeting this Stream.
+  //
+  // Skip: as consumers.
+  repeated IncomingDeleteHook incoming_delete_hooks = 11;
 }
 
 // EventSchemaDescriptor is the definition of the events of a Stream or a
@@ -418,6 +541,10 @@ message QueueDescriptor {
   //
   // Skip: as paused.
   optional uint64 completed_max_size_bytes = 22;
+  // ID-only ON DELETE EMIT INTO hooks targeting this Queue.
+  //
+  // Skip: as paused.
+  repeated IncomingDeleteHook incoming_delete_hooks = 23;
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -608,6 +735,10 @@ message ColumnDescriptor {
   //
   // Skip: as max_field_id.
   SchemaStage stage = 10;
+  // Column TTL specification, when declared.
+  //
+  // Skip: as max_field_id.
+  optional ColumnTtlSpec ttl = 11;
 }
 
 // Expression is an expression of the definition of a table: a DEFAULT, the

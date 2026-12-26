@@ -38,6 +38,21 @@ func TestEachKindHasAPlacementThatAgreesWithItsFacts(t *testing.T) {
 	if r := keyroute.Of(keys.CompletedEvent); r.Placement != keyroute.Stream {
 		t.Errorf("CompletedEvent placement = %d, want Stream (%d)", r.Placement, keyroute.Stream)
 	}
+	if r := keyroute.Of(keys.Job); r.Placement != keyroute.Meta {
+		t.Errorf("Job placement = %d, want Meta (%d)", r.Placement, keyroute.Meta)
+	}
+	if r := keyroute.Of(keys.TableJobLease); r.Placement != keyroute.Meta {
+		t.Errorf("TableJobLease placement = %d, want Meta (%d)", r.Placement, keyroute.Meta)
+	}
+	if r := keyroute.Of(keys.TenantJob); r.Placement != keyroute.TenantOnly {
+		t.Errorf("TenantJob placement = %d, want TenantOnly (%d)", r.Placement, keyroute.TenantOnly)
+	}
+	if r := keyroute.Of(keys.ActiveDmlJob); r.Placement != keyroute.TenantOrGlobal {
+		t.Errorf("ActiveDmlJob placement = %d, want TenantOrGlobal (%d)", r.Placement, keyroute.TenantOrGlobal)
+	}
+	if r := keyroute.Of(keys.JobData); r.Placement != keyroute.TenantOrGlobal {
+		t.Errorf("JobData placement = %d, want TenantOrGlobal (%d)", r.Placement, keyroute.TenantOrGlobal)
+	}
 }
 
 // Object gives the ID at the start of a key whose kind begins with the ID of

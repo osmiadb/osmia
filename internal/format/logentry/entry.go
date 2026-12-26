@@ -32,6 +32,9 @@ type Entry struct {
 	// RefLSN is the highest RefKV LSN referenced by a Data Shard entry, or
 	// missing when the entry referenced no SHARED snapshot.
 	RefLSN opt.Val[LSN]
+	// TTLOrigin reports whether the entry holds row or column deletions
+	// performed by table TTL.
+	TTLOrigin bool
 	// Mutations are the absolute writes of the entry, in the order in which the
 	// State Machine applies them.
 	Mutations []Mutation

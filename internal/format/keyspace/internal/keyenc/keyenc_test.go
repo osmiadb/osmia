@@ -29,6 +29,7 @@ var (
 	int64Part        = part[int64]{"INT64", keyenc.AppendInt64, keyenc.DecodeInt64, cmp.Compare[int64]}
 	boolPart         = part[bool]{"BOOL", keyenc.AppendBool, keyenc.DecodeBool, compareBool}
 	stringPart       = part[string]{"string", keyenc.AppendString, keyenc.DecodeString, strings.Compare}
+	shardIDPart      = part[ids.ShardID]{"shard ID", keyenc.AppendShardID, keyenc.DecodeShardID, cmp.Compare[ids.ShardID]}
 	tenantPart       = part[string]{"tenant ID", appendTenantID, keyenc.DecodeTenantID, strings.Compare}
 	floatPart        = part[float64]{"FLOAT64", keyenc.AppendFloat64, keyenc.DecodeFloat64, cmp.Compare[float64]}
 	int128Part       = part[int128]{"128-bit integer", appendInt128, decodeInt128Part, compareInt128}

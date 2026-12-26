@@ -110,6 +110,8 @@ var (
 	MetadataPendingCount    = MetadataField{19} // pendingCount
 	MetadataMatchedCount    = MetadataField{20} // matchedCount
 	MetadataChangedCount    = MetadataField{21} // changedCount
+	MetadataOnDelete        = MetadataField{22} // onDelete
+	MetadataTarget          = MetadataField{23} // target
 )
 
 // All returns every error of the list, in the order of the list.
@@ -256,13 +258,13 @@ var errorTable = [...]errorEntry{
 		name:     "CHECK_VIOLATION",
 		reason:   "CHECK_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "NOT_NULL_VIOLATION",
 		reason:   "NOT_NULL_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "REFERENCE_VIOLATION",
@@ -347,19 +349,22 @@ var errorTable = [...]errorEntry{
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
-		name:   "INVALID_VALUE",
-		reason: "INVALID_VALUE",
-		code:   3, // INVALID_ARGUMENT
+		name:     "INVALID_VALUE",
+		reason:   "INVALID_VALUE",
+		code:     3, // INVALID_ARGUMENT
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
 	},
 	{
-		name:   "VALUE_OUT_OF_RANGE",
-		reason: "VALUE_OUT_OF_RANGE",
-		code:   11, // OUT_OF_RANGE
+		name:     "VALUE_OUT_OF_RANGE",
+		reason:   "VALUE_OUT_OF_RANGE",
+		code:     11, // OUT_OF_RANGE
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
 	},
 	{
-		name:   "DIVISION_BY_ZERO",
-		reason: "DIVISION_BY_ZERO",
-		code:   11, // OUT_OF_RANGE
+		name:     "DIVISION_BY_ZERO",
+		reason:   "DIVISION_BY_ZERO",
+		code:     11, // OUT_OF_RANGE
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "BUFFER_FULL",
@@ -393,7 +398,7 @@ var errorTable = [...]errorEntry{
 		name:     "SIZE_LIMIT_EXCEEDED",
 		reason:   "SIZE_LIMIT_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
-		metadata: []MetadataField{MetadataLimit},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "SERVER_BUSY",
@@ -655,7 +660,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "constraint"},
 	{name: "column"},
 	{name: "link"},
-	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "unfinished_jobs", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress"}},
+	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "unfinished_jobs", "job_params", "row_delete_writes", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
 	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME", "EVENT_SEQ", "VISIBLE_AT", "DEAD_LETTERED_AT"}},
@@ -669,4 +674,6 @@ var fieldTable = [...]fieldEntry{
 	{name: "pendingCount"},
 	{name: "matchedCount"},
 	{name: "changedCount"},
+	{name: "onDelete"},
+	{name: "target"},
 }

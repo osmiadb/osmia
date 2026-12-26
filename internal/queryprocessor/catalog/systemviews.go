@@ -121,6 +121,7 @@ var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
 	Indexes:          withCategory(metaOnly, authz.Category1A),
 	Links:            withCategory(metaOnly, authz.Category1A),
 	Constraints:      withCategory(metaOnly, authz.Category1A),
+	OnDeleteEmits:    withCategory(metaOnly, authz.Category1A),
 	Streams:          withCategory(metaOnly, authz.Category1A),
 	StreamStats:      withCategory(totals, authz.Category2),
 	StreamTenants:    withCategory(tenantRows, authz.Category3A),

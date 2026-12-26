@@ -1059,6 +1059,10 @@ var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []b
 	TenantStats:       keepOtherCounter,
 	CompletedEvent:    keepOtherCounter,
 	JobProgress:       keepOtherCounter,
+	TenantJob:         keepOtherCounter,
+	TableJobLease:     keepOtherCounter,
+	ActiveDmlJob:      keepOtherCounter,
+	JobData:           keepOtherCounter,
 })
 
 // Counter reports whether the table def keeps the counter at key: a counter

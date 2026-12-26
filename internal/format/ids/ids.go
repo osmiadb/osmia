@@ -16,12 +16,13 @@
 //     is a table with no tenant type.
 //   - ColumnID, IndexID, ConstraintID, LinkID: a column, an index, a
 //     constraint, and a table-level LINK, each in its table.
+//   - DeleteHookID: an ON DELETE EMIT INTO hook in its table.
 //   - RowID: the internal ID of a row in its table. ChunkID: the bitmap
 //     chunk that holds a row ID.
 //   - StreamPos: the position of an event in a stream of the Stream layer.
 //     StreamSeq: the sequence number of an event in its Stream on its shard.
 //   - CatalogVersion: a version of the catalog. ShardMapEpoch: a version of
-//     the shard map.
+//     the shard map. LeaseEpoch: a generation of a table DML job lease.
 //   - ShardID: a shard. TraceID: the trace of a request.
 //   - JobID: a job (non-zero 16-byte UUID).
 //   - DatabaseID: a database instance (non-zero 16-byte UUID).
@@ -66,6 +67,10 @@ type ConstraintID uint32
 // ColumnID.
 type LinkID uint32
 
+// DeleteHookID is the ID of an ON DELETE EMIT INTO hook in its table, given
+// like a ColumnID.
+type DeleteHookID uint32
+
 // RowID is the internal ID of a row in its table.
 type RowID uint64
 
@@ -87,6 +92,10 @@ type CatalogVersion uint64
 // ShardMapEpoch is a version of the shard map. It increases with each
 // change of the placement.
 type ShardMapEpoch uint64
+
+// LeaseEpoch is the monotonic generation of a shard-scoped table DML job
+// lease. 0 means unset or no lease (for example on a cross-tenant DML job).
+type LeaseEpoch uint64
 
 // ShardID is the ID of a shard.
 type ShardID string

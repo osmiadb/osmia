@@ -543,3 +543,20 @@ func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerNam
 	}
 	return r
 }
+
+// TableTtlRowSkipped returns a record of the event table_ttl_row_skipped, at the level warn.
+//
+// When: Table TTL could not delete or update a row. Logged once per `(shard_id, schema_name, table_name, reason)` episode until the condition clears.
+//
+// Message: "table TTL skipped a row".
+//
+// Field shard_id (string).
+//
+// Field schema_name (string).
+//
+// Field table_name (string).
+//
+// Field reason (string).
+func TableTtlRowSkipped(shardID, schemaName, tableName, reason dberr.Msg) Record {
+	return Record{event: "table_ttl_row_skipped", level: slog.LevelWarn, message: "table TTL skipped a row", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}, {Key: "schema_name", Value: slog.StringValue(dberr.Msg.String(schemaName))}, {Key: "table_name", Value: slog.StringValue(dberr.Msg.String(tableName))}, {Key: "reason", Value: slog.StringValue(dberr.Msg.String(reason))}}}
+}

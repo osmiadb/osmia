@@ -130,6 +130,163 @@ func (JobOwnerKind) EnumDescriptor() ([]byte, []int) {
 	return file_internal_v1_job_proto_rawDescGZIP(), []int{1}
 }
 
+// DMLJobScope classifies the partition ownership of a DML job.
+type DMLJobScope int32
+
+const (
+	DMLJobScope_DML_JOB_SCOPE_UNSPECIFIED   DMLJobScope = 0
+	DMLJobScope_DML_JOB_SCOPE_SINGLE_TENANT DMLJobScope = 1
+	DMLJobScope_DML_JOB_SCOPE_GLOBAL        DMLJobScope = 2
+	DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT  DMLJobScope = 3
+)
+
+// Enum value maps for DMLJobScope.
+var (
+	DMLJobScope_name = map[int32]string{
+		0: "DML_JOB_SCOPE_UNSPECIFIED",
+		1: "DML_JOB_SCOPE_SINGLE_TENANT",
+		2: "DML_JOB_SCOPE_GLOBAL",
+		3: "DML_JOB_SCOPE_CROSS_TENANT",
+	}
+	DMLJobScope_value = map[string]int32{
+		"DML_JOB_SCOPE_UNSPECIFIED":   0,
+		"DML_JOB_SCOPE_SINGLE_TENANT": 1,
+		"DML_JOB_SCOPE_GLOBAL":        2,
+		"DML_JOB_SCOPE_CROSS_TENANT":  3,
+	}
+)
+
+func (x DMLJobScope) Enum() *DMLJobScope {
+	p := new(DMLJobScope)
+	*p = x
+	return p
+}
+
+func (x DMLJobScope) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DMLJobScope) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_v1_job_proto_enumTypes[2].Descriptor()
+}
+
+func (DMLJobScope) Type() protoreflect.EnumType {
+	return &file_internal_v1_job_proto_enumTypes[2]
+}
+
+func (x DMLJobScope) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DMLJobScope.Descriptor instead.
+func (DMLJobScope) EnumDescriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{2}
+}
+
+// DMLRegistrationScope records whether a DML job was registered bound to a
+// tenant fence token.
+type DMLRegistrationScope int32
+
+const (
+	DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNSPECIFIED  DMLRegistrationScope = 0
+	DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND      DMLRegistrationScope = 1
+	DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT DMLRegistrationScope = 2
+)
+
+// Enum value maps for DMLRegistrationScope.
+var (
+	DMLRegistrationScope_name = map[int32]string{
+		0: "DML_REGISTRATION_SCOPE_UNSPECIFIED",
+		1: "DML_REGISTRATION_SCOPE_UNBOUND",
+		2: "DML_REGISTRATION_SCOPE_BOUND_TENANT",
+	}
+	DMLRegistrationScope_value = map[string]int32{
+		"DML_REGISTRATION_SCOPE_UNSPECIFIED":  0,
+		"DML_REGISTRATION_SCOPE_UNBOUND":      1,
+		"DML_REGISTRATION_SCOPE_BOUND_TENANT": 2,
+	}
+)
+
+func (x DMLRegistrationScope) Enum() *DMLRegistrationScope {
+	p := new(DMLRegistrationScope)
+	*p = x
+	return p
+}
+
+func (x DMLRegistrationScope) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DMLRegistrationScope) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_v1_job_proto_enumTypes[3].Descriptor()
+}
+
+func (DMLRegistrationScope) Type() protoreflect.EnumType {
+	return &file_internal_v1_job_proto_enumTypes[3]
+}
+
+func (x DMLRegistrationScope) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DMLRegistrationScope.Descriptor instead.
+func (DMLRegistrationScope) EnumDescriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{3}
+}
+
+// DMLStatementKind identifies the SQL statement executed by a DML job.
+type DMLStatementKind int32
+
+const (
+	DMLStatementKind_DML_STATEMENT_KIND_UNSPECIFIED   DMLStatementKind = 0
+	DMLStatementKind_DML_STATEMENT_KIND_UPDATE        DMLStatementKind = 1
+	DMLStatementKind_DML_STATEMENT_KIND_DELETE        DMLStatementKind = 2
+	DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT DMLStatementKind = 3
+)
+
+// Enum value maps for DMLStatementKind.
+var (
+	DMLStatementKind_name = map[int32]string{
+		0: "DML_STATEMENT_KIND_UNSPECIFIED",
+		1: "DML_STATEMENT_KIND_UPDATE",
+		2: "DML_STATEMENT_KIND_DELETE",
+		3: "DML_STATEMENT_KIND_INSERT_SELECT",
+	}
+	DMLStatementKind_value = map[string]int32{
+		"DML_STATEMENT_KIND_UNSPECIFIED":   0,
+		"DML_STATEMENT_KIND_UPDATE":        1,
+		"DML_STATEMENT_KIND_DELETE":        2,
+		"DML_STATEMENT_KIND_INSERT_SELECT": 3,
+	}
+)
+
+func (x DMLStatementKind) Enum() *DMLStatementKind {
+	p := new(DMLStatementKind)
+	*p = x
+	return p
+}
+
+func (x DMLStatementKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DMLStatementKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_v1_job_proto_enumTypes[4].Descriptor()
+}
+
+func (DMLStatementKind) Type() protoreflect.EnumType {
+	return &file_internal_v1_job_proto_enumTypes[4]
+}
+
+func (x DMLStatementKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DMLStatementKind.Descriptor instead.
+func (DMLStatementKind) EnumDescriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{4}
+}
+
 // JobRole identifies one role held by the credential that registered a job.
 // role_id is 0 when unset (for built-in or legacy roles).
 type JobRole struct {
@@ -507,7 +664,464 @@ func (x *DDLJobSpec) GetCatalogVersion() uint64 {
 	return 0
 }
 
-// JobRecord is the value of a job key (0x06).
+// TenantScope identifies one tenant by type ID and canonical tenant ID.
+type TenantScope struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	TenantTypeId uint64 `protobuf:"varint,1,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
+	// Skip: new message unread by old binaries.
+	TenantId      string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TenantScope) Reset() {
+	*x = TenantScope{}
+	mi := &file_internal_v1_job_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TenantScope) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TenantScope) ProtoMessage() {}
+
+func (x *TenantScope) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TenantScope.ProtoReflect.Descriptor instead.
+func (*TenantScope) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *TenantScope) GetTenantTypeId() uint64 {
+	if x != nil {
+		return x.TenantTypeId
+	}
+	return 0
+}
+
+func (x *TenantScope) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+// FailedTenantRef identifies the tenant chunk where a cross-tenant DML job
+// failed.
+type FailedTenantRef struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	TenantTypeId uint64 `protobuf:"varint,1,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
+	// Skip: new message unread by old binaries.
+	TenantId      string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FailedTenantRef) Reset() {
+	*x = FailedTenantRef{}
+	mi := &file_internal_v1_job_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FailedTenantRef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FailedTenantRef) ProtoMessage() {}
+
+func (x *FailedTenantRef) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FailedTenantRef.ProtoReflect.Descriptor instead.
+func (*FailedTenantRef) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *FailedTenantRef) GetTenantTypeId() uint64 {
+	if x != nil {
+		return x.TenantTypeId
+	}
+	return 0
+}
+
+func (x *FailedTenantRef) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+// DMLJobSpec identifies the scope, target objects, fence binding, frozen time,
+// and table lease epoch of a DML job.
+type DMLJobSpec struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	Scope DMLJobScope `protobuf:"varint,1,opt,name=scope,proto3,enum=internal.v1.DMLJobScope" json:"scope,omitempty"`
+	// Skip: new message unread by old binaries.
+	RegistrationScope DMLRegistrationScope `protobuf:"varint,2,opt,name=registration_scope,json=registrationScope,proto3,enum=internal.v1.DMLRegistrationScope" json:"registration_scope,omitempty"`
+	// Skip: new message unread by old binaries.
+	Kind DMLStatementKind `protobuf:"varint,3,opt,name=kind,proto3,enum=internal.v1.DMLStatementKind" json:"kind,omitempty"`
+	// Skip: new message unread by old binaries.
+	TargetTableId uint64 `protobuf:"varint,4,opt,name=target_table_id,json=targetTableId,proto3" json:"target_table_id,omitempty"`
+	// Skip: new message unread by old binaries.
+	SourceTableId *uint64      `protobuf:"varint,5,opt,name=source_table_id,json=sourceTableId,proto3,oneof" json:"source_table_id,omitempty"`
+	Tenant        *TenantScope `protobuf:"bytes,6,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	// SHA-256 digest (32 bytes) of the bound fence token when
+	// registration_scope is BOUND_TENANT. Never stores raw token bytes.
+	//
+	// Skip: new message unread by old binaries.
+	BoundFenceTokenSha256 []byte `protobuf:"bytes,7,opt,name=bound_fence_token_sha256,json=boundFenceTokenSha256,proto3,oneof" json:"bound_fence_token_sha256,omitempty"`
+	// Skip: new message unread by old binaries.
+	FrozenNowUnixMicros int64 `protobuf:"varint,8,opt,name=frozen_now_unix_micros,json=frozenNowUnixMicros,proto3" json:"frozen_now_unix_micros,omitempty"`
+	// Meta table_job_lease epoch for single-partition DML jobs; 0 for
+	// cross-tenant DML jobs.
+	//
+	// Skip: new message unread by old binaries.
+	LeaseEpoch    uint64 `protobuf:"varint,9,opt,name=lease_epoch,json=leaseEpoch,proto3" json:"lease_epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DMLJobSpec) Reset() {
+	*x = DMLJobSpec{}
+	mi := &file_internal_v1_job_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DMLJobSpec) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DMLJobSpec) ProtoMessage() {}
+
+func (x *DMLJobSpec) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DMLJobSpec.ProtoReflect.Descriptor instead.
+func (*DMLJobSpec) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *DMLJobSpec) GetScope() DMLJobScope {
+	if x != nil {
+		return x.Scope
+	}
+	return DMLJobScope_DML_JOB_SCOPE_UNSPECIFIED
+}
+
+func (x *DMLJobSpec) GetRegistrationScope() DMLRegistrationScope {
+	if x != nil {
+		return x.RegistrationScope
+	}
+	return DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNSPECIFIED
+}
+
+func (x *DMLJobSpec) GetKind() DMLStatementKind {
+	if x != nil {
+		return x.Kind
+	}
+	return DMLStatementKind_DML_STATEMENT_KIND_UNSPECIFIED
+}
+
+func (x *DMLJobSpec) GetTargetTableId() uint64 {
+	if x != nil {
+		return x.TargetTableId
+	}
+	return 0
+}
+
+func (x *DMLJobSpec) GetSourceTableId() uint64 {
+	if x != nil && x.SourceTableId != nil {
+		return *x.SourceTableId
+	}
+	return 0
+}
+
+func (x *DMLJobSpec) GetTenant() *TenantScope {
+	if x != nil {
+		return x.Tenant
+	}
+	return nil
+}
+
+func (x *DMLJobSpec) GetBoundFenceTokenSha256() []byte {
+	if x != nil {
+		return x.BoundFenceTokenSha256
+	}
+	return nil
+}
+
+func (x *DMLJobSpec) GetFrozenNowUnixMicros() int64 {
+	if x != nil {
+		return x.FrozenNowUnixMicros
+	}
+	return 0
+}
+
+func (x *DMLJobSpec) GetLeaseEpoch() uint64 {
+	if x != nil {
+		return x.LeaseEpoch
+	}
+	return 0
+}
+
+// NamedParamValue stores one named parameter bound to a DML job.
+type NamedParamValue struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Skip: new message unread by old binaries.
+	ValueBytes    []byte `protobuf:"bytes,2,opt,name=value_bytes,json=valueBytes,proto3" json:"value_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NamedParamValue) Reset() {
+	*x = NamedParamValue{}
+	mi := &file_internal_v1_job_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NamedParamValue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NamedParamValue) ProtoMessage() {}
+
+func (x *NamedParamValue) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NamedParamValue.ProtoReflect.Descriptor instead.
+func (*NamedParamValue) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *NamedParamValue) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *NamedParamValue) GetValueBytes() []byte {
+	if x != nil {
+		return x.ValueBytes
+	}
+	return nil
+}
+
+// DMLExecPayload is the value of a job_data key (0x2b) with subkey 0x01.
+// Parameters are stored sorted by name for deterministic encoding.
+type DMLExecPayload struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	RawSql        string             `protobuf:"bytes,1,opt,name=raw_sql,json=rawSql,proto3" json:"raw_sql,omitempty"`
+	Params        []*NamedParamValue `protobuf:"bytes,2,rep,name=params,proto3" json:"params,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DMLExecPayload) Reset() {
+	*x = DMLExecPayload{}
+	mi := &file_internal_v1_job_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DMLExecPayload) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DMLExecPayload) ProtoMessage() {}
+
+func (x *DMLExecPayload) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DMLExecPayload.ProtoReflect.Descriptor instead.
+func (*DMLExecPayload) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *DMLExecPayload) GetRawSql() string {
+	if x != nil {
+		return x.RawSql
+	}
+	return ""
+}
+
+func (x *DMLExecPayload) GetParams() []*NamedParamValue {
+	if x != nil {
+		return x.Params
+	}
+	return nil
+}
+
+// JobRowCursor is the value of a job_data key (0x2b) with subkey 0x02.
+type JobRowCursor struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	StopSeq uint64 `protobuf:"varint,1,opt,name=stop_seq,json=stopSeq,proto3" json:"stop_seq,omitempty"`
+	// Skip: new message unread by old binaries.
+	ProcessedRows uint64 `protobuf:"varint,2,opt,name=processed_rows,json=processedRows,proto3" json:"processed_rows,omitempty"`
+	// Skip: new message unread by old binaries.
+	PrimaryKey    []byte `protobuf:"bytes,3,opt,name=primary_key,json=primaryKey,proto3" json:"primary_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *JobRowCursor) Reset() {
+	*x = JobRowCursor{}
+	mi := &file_internal_v1_job_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *JobRowCursor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*JobRowCursor) ProtoMessage() {}
+
+func (x *JobRowCursor) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use JobRowCursor.ProtoReflect.Descriptor instead.
+func (*JobRowCursor) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *JobRowCursor) GetStopSeq() uint64 {
+	if x != nil {
+		return x.StopSeq
+	}
+	return 0
+}
+
+func (x *JobRowCursor) GetProcessedRows() uint64 {
+	if x != nil {
+		return x.ProcessedRows
+	}
+	return 0
+}
+
+func (x *JobRowCursor) GetPrimaryKey() []byte {
+	if x != nil {
+		return x.PrimaryKey
+	}
+	return nil
+}
+
+// JobStatement is the value of a job_data key (0x2b) with subkey 0x03.
+type JobStatement struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Skip: new message unread by old binaries.
+	Statement     string `protobuf:"bytes,1,opt,name=statement,proto3" json:"statement,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *JobStatement) Reset() {
+	*x = JobStatement{}
+	mi := &file_internal_v1_job_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *JobStatement) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*JobStatement) ProtoMessage() {}
+
+func (x *JobStatement) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_job_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use JobStatement.ProtoReflect.Descriptor instead.
+func (*JobStatement) Descriptor() ([]byte, []int) {
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *JobStatement) GetStatement() string {
+	if x != nil {
+		return x.Statement
+	}
+	return ""
+}
+
+// JobRecord is the value of a job key (0x06), tenant_job key (0x28), or
+// active_dml_job key (0x2a). statement is empty for DML jobs, which store
+// their normalized statement in job_data (0x2b) subkey 0x03.
 type JobRecord struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	JobId            []byte                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
@@ -522,14 +1136,22 @@ type JobRecord struct {
 	// Types that are valid to be assigned to Spec:
 	//
 	//	*JobRecord_Ddl
-	Spec          isJobRecord_Spec `protobuf_oneof:"spec"`
+	//	*JobRecord_DmlSpec
+	Spec isJobRecord_Spec `protobuf_oneof:"spec"`
+	// Present only on FAILED cross-tenant DML jobs when failure occurred inside
+	// a tenant chunk.
+	//
+	// Skip: the State Machine never reads job records; an old binary skipping
+	// this field applies identical mutations and only omits diagnostic metadata
+	// for cross-tenant DML failures.
+	FailedTenant  *FailedTenantRef `protobuf:"bytes,13,opt,name=failed_tenant,json=failedTenant,proto3" json:"failed_tenant,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *JobRecord) Reset() {
 	*x = JobRecord{}
-	mi := &file_internal_v1_job_proto_msgTypes[6]
+	mi := &file_internal_v1_job_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -541,7 +1163,7 @@ func (x *JobRecord) String() string {
 func (*JobRecord) ProtoMessage() {}
 
 func (x *JobRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_job_proto_msgTypes[6]
+	mi := &file_internal_v1_job_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -554,7 +1176,7 @@ func (x *JobRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobRecord.ProtoReflect.Descriptor instead.
 func (*JobRecord) Descriptor() ([]byte, []int) {
-	return file_internal_v1_job_proto_rawDescGZIP(), []int{6}
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *JobRecord) GetJobId() []byte {
@@ -636,6 +1258,22 @@ func (x *JobRecord) GetDdl() *DDLJobSpec {
 	return nil
 }
 
+func (x *JobRecord) GetDmlSpec() *DMLJobSpec {
+	if x != nil {
+		if x, ok := x.Spec.(*JobRecord_DmlSpec); ok {
+			return x.DmlSpec
+		}
+	}
+	return nil
+}
+
+func (x *JobRecord) GetFailedTenant() *FailedTenantRef {
+	if x != nil {
+		return x.FailedTenant
+	}
+	return nil
+}
+
 type isJobRecord_Spec interface {
 	isJobRecord_Spec()
 }
@@ -644,7 +1282,16 @@ type JobRecord_Ddl struct {
 	Ddl *DDLJobSpec `protobuf:"bytes,10,opt,name=ddl,proto3,oneof"`
 }
 
+type JobRecord_DmlSpec struct {
+	// Skip: the State Machine never reads job records; an old binary skips
+	// this oneof arm and sees a record with no spec it knows, refusing to
+	// misread a DML job as a DDL job.
+	DmlSpec *DMLJobSpec `protobuf:"bytes,12,opt,name=dml_spec,json=dmlSpec,proto3,oneof"`
+}
+
 func (*JobRecord_Ddl) isJobRecord_Spec() {}
+
+func (*JobRecord_DmlSpec) isJobRecord_Spec() {}
 
 // JobProgressRecord is the value of a job_progress key (0x27).
 type JobProgressRecord struct {
@@ -665,7 +1312,7 @@ type JobProgressRecord struct {
 
 func (x *JobProgressRecord) Reset() {
 	*x = JobProgressRecord{}
-	mi := &file_internal_v1_job_proto_msgTypes[7]
+	mi := &file_internal_v1_job_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -677,7 +1324,7 @@ func (x *JobProgressRecord) String() string {
 func (*JobProgressRecord) ProtoMessage() {}
 
 func (x *JobProgressRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_job_proto_msgTypes[7]
+	mi := &file_internal_v1_job_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -690,7 +1337,7 @@ func (x *JobProgressRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobProgressRecord.ProtoReflect.Descriptor instead.
 func (*JobProgressRecord) Descriptor() ([]byte, []int) {
-	return file_internal_v1_job_proto_rawDescGZIP(), []int{7}
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *JobProgressRecord) GetJobId() []byte {
@@ -794,7 +1441,7 @@ type CursorNotStarted struct {
 
 func (x *CursorNotStarted) Reset() {
 	*x = CursorNotStarted{}
-	mi := &file_internal_v1_job_proto_msgTypes[8]
+	mi := &file_internal_v1_job_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -806,7 +1453,7 @@ func (x *CursorNotStarted) String() string {
 func (*CursorNotStarted) ProtoMessage() {}
 
 func (x *CursorNotStarted) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_job_proto_msgTypes[8]
+	mi := &file_internal_v1_job_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -819,7 +1466,7 @@ func (x *CursorNotStarted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CursorNotStarted.ProtoReflect.Descriptor instead.
 func (*CursorNotStarted) Descriptor() ([]byte, []int) {
-	return file_internal_v1_job_proto_rawDescGZIP(), []int{8}
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{15}
 }
 
 // CursorAfterRow marks progress immediately after a row primary key.
@@ -835,7 +1482,7 @@ type CursorAfterRow struct {
 
 func (x *CursorAfterRow) Reset() {
 	*x = CursorAfterRow{}
-	mi := &file_internal_v1_job_proto_msgTypes[9]
+	mi := &file_internal_v1_job_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -847,7 +1494,7 @@ func (x *CursorAfterRow) String() string {
 func (*CursorAfterRow) ProtoMessage() {}
 
 func (x *CursorAfterRow) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_job_proto_msgTypes[9]
+	mi := &file_internal_v1_job_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -860,7 +1507,7 @@ func (x *CursorAfterRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CursorAfterRow.ProtoReflect.Descriptor instead.
 func (*CursorAfterRow) Descriptor() ([]byte, []int) {
-	return file_internal_v1_job_proto_rawDescGZIP(), []int{9}
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CursorAfterRow) GetTenantId() string {
@@ -887,7 +1534,7 @@ type CursorAfterTenant struct {
 
 func (x *CursorAfterTenant) Reset() {
 	*x = CursorAfterTenant{}
-	mi := &file_internal_v1_job_proto_msgTypes[10]
+	mi := &file_internal_v1_job_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -899,7 +1546,7 @@ func (x *CursorAfterTenant) String() string {
 func (*CursorAfterTenant) ProtoMessage() {}
 
 func (x *CursorAfterTenant) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_job_proto_msgTypes[10]
+	mi := &file_internal_v1_job_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -912,7 +1559,7 @@ func (x *CursorAfterTenant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CursorAfterTenant.ProtoReflect.Descriptor instead.
 func (*CursorAfterTenant) Descriptor() ([]byte, []int) {
-	return file_internal_v1_job_proto_rawDescGZIP(), []int{10}
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *CursorAfterTenant) GetTenantId() string {
@@ -932,7 +1579,7 @@ type CursorBucketDone struct {
 
 func (x *CursorBucketDone) Reset() {
 	*x = CursorBucketDone{}
-	mi := &file_internal_v1_job_proto_msgTypes[11]
+	mi := &file_internal_v1_job_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -944,7 +1591,7 @@ func (x *CursorBucketDone) String() string {
 func (*CursorBucketDone) ProtoMessage() {}
 
 func (x *CursorBucketDone) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_job_proto_msgTypes[11]
+	mi := &file_internal_v1_job_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -957,7 +1604,7 @@ func (x *CursorBucketDone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CursorBucketDone.ProtoReflect.Descriptor instead.
 func (*CursorBucketDone) Descriptor() ([]byte, []int) {
-	return file_internal_v1_job_proto_rawDescGZIP(), []int{11}
+	return file_internal_v1_job_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *CursorBucketDone) GetThroughBucket() uint32 {
@@ -1000,7 +1647,41 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"DDLJobSpec\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\x04R\vnamespaceId\x12\x19\n" +
 	"\btable_id\x18\x02 \x01(\x04R\atableId\x12'\n" +
-	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\"\xc5\x03\n" +
+	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\"P\n" +
+	"\vTenantScope\x12$\n" +
+	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
+	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"T\n" +
+	"\x0fFailedTenantRef\x12$\n" +
+	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
+	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"\x8d\x04\n" +
+	"\n" +
+	"DMLJobSpec\x12.\n" +
+	"\x05scope\x18\x01 \x01(\x0e2\x18.internal.v1.DMLJobScopeR\x05scope\x12P\n" +
+	"\x12registration_scope\x18\x02 \x01(\x0e2!.internal.v1.DMLRegistrationScopeR\x11registrationScope\x121\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x1d.internal.v1.DMLStatementKindR\x04kind\x12&\n" +
+	"\x0ftarget_table_id\x18\x04 \x01(\x04R\rtargetTableId\x12+\n" +
+	"\x0fsource_table_id\x18\x05 \x01(\x04H\x00R\rsourceTableId\x88\x01\x01\x120\n" +
+	"\x06tenant\x18\x06 \x01(\v2\x18.internal.v1.TenantScopeR\x06tenant\x12<\n" +
+	"\x18bound_fence_token_sha256\x18\a \x01(\fH\x01R\x15boundFenceTokenSha256\x88\x01\x01\x123\n" +
+	"\x16frozen_now_unix_micros\x18\b \x01(\x03R\x13frozenNowUnixMicros\x12\x1f\n" +
+	"\vlease_epoch\x18\t \x01(\x04R\n" +
+	"leaseEpochB\x12\n" +
+	"\x10_source_table_idB\x1b\n" +
+	"\x19_bound_fence_token_sha256\"F\n" +
+	"\x0fNamedParamValue\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
+	"\vvalue_bytes\x18\x02 \x01(\fR\n" +
+	"valueBytes\"_\n" +
+	"\x0eDMLExecPayload\x12\x17\n" +
+	"\araw_sql\x18\x01 \x01(\tR\x06rawSql\x124\n" +
+	"\x06params\x18\x02 \x03(\v2\x1c.internal.v1.NamedParamValueR\x06params\"q\n" +
+	"\fJobRowCursor\x12\x19\n" +
+	"\bstop_seq\x18\x01 \x01(\x04R\astopSeq\x12%\n" +
+	"\x0eprocessed_rows\x18\x02 \x01(\x04R\rprocessedRows\x12\x1f\n" +
+	"\vprimary_key\x18\x03 \x01(\fR\n" +
+	"primaryKey\",\n" +
+	"\fJobStatement\x12\x1c\n" +
+	"\tstatement\x18\x01 \x01(\tR\tstatement\"\xbe\x04\n" +
 	"\tJobRecord\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\fR\x05jobId\x12\x1c\n" +
 	"\tstatement\x18\x02 \x01(\tR\tstatement\x12+\n" +
@@ -1012,7 +1693,9 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\x05owner\x18\b \x01(\v2\x15.internal.v1.JobOwnerR\x05owner\x121\n" +
 	"\afailure\x18\t \x01(\v2\x17.internal.v1.JobFailureR\afailure\x12+\n" +
 	"\x03ddl\x18\n" +
-	" \x01(\v2\x17.internal.v1.DDLJobSpecH\x00R\x03ddlB\x06\n" +
+	" \x01(\v2\x17.internal.v1.DDLJobSpecH\x00R\x03ddl\x124\n" +
+	"\bdml_spec\x18\f \x01(\v2\x17.internal.v1.DMLJobSpecH\x00R\admlSpec\x12A\n" +
+	"\rfailed_tenant\x18\r \x01(\v2\x1c.internal.v1.FailedTenantRefR\ffailedTenantB\x06\n" +
 	"\x04specB\x15\n" +
 	"\x13_finished_at_microsJ\x04\b\v\x10\fR\x03dml\"\xfb\x02\n" +
 	"\x11JobProgressRecord\x12\x15\n" +
@@ -1047,7 +1730,21 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\fJobOwnerKind\x12\x1e\n" +
 	"\x1aJOB_OWNER_KIND_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13JOB_OWNER_KIND_USER\x10\x01\x12\x1c\n" +
-	"\x18JOB_OWNER_KIND_MIGRATION\x10\x02B\x9a\x01\n" +
+	"\x18JOB_OWNER_KIND_MIGRATION\x10\x02*\x87\x01\n" +
+	"\vDMLJobScope\x12\x1d\n" +
+	"\x19DML_JOB_SCOPE_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bDML_JOB_SCOPE_SINGLE_TENANT\x10\x01\x12\x18\n" +
+	"\x14DML_JOB_SCOPE_GLOBAL\x10\x02\x12\x1e\n" +
+	"\x1aDML_JOB_SCOPE_CROSS_TENANT\x10\x03*\x8b\x01\n" +
+	"\x14DMLRegistrationScope\x12&\n" +
+	"\"DML_REGISTRATION_SCOPE_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eDML_REGISTRATION_SCOPE_UNBOUND\x10\x01\x12'\n" +
+	"#DML_REGISTRATION_SCOPE_BOUND_TENANT\x10\x02*\x9a\x01\n" +
+	"\x10DMLStatementKind\x12\"\n" +
+	"\x1eDML_STATEMENT_KIND_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19DML_STATEMENT_KIND_UPDATE\x10\x01\x12\x1d\n" +
+	"\x19DML_STATEMENT_KIND_DELETE\x10\x02\x12$\n" +
+	" DML_STATEMENT_KIND_INSERT_SELECT\x10\x03B\x9a\x01\n" +
 	"\x0fcom.internal.v1B\bJobProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 
 var (
@@ -1062,42 +1759,59 @@ func file_internal_v1_job_proto_rawDescGZIP() []byte {
 	return file_internal_v1_job_proto_rawDescData
 }
 
-var file_internal_v1_job_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_internal_v1_job_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_internal_v1_job_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_internal_v1_job_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_internal_v1_job_proto_goTypes = []any{
 	(JobState)(0),             // 0: internal.v1.JobState
 	(JobOwnerKind)(0),         // 1: internal.v1.JobOwnerKind
-	(*JobRole)(nil),           // 2: internal.v1.JobRole
-	(*JobJWTCredential)(nil),  // 3: internal.v1.JobJWTCredential
-	(*JobCredential)(nil),     // 4: internal.v1.JobCredential
-	(*JobOwner)(nil),          // 5: internal.v1.JobOwner
-	(*JobFailure)(nil),        // 6: internal.v1.JobFailure
-	(*DDLJobSpec)(nil),        // 7: internal.v1.DDLJobSpec
-	(*JobRecord)(nil),         // 8: internal.v1.JobRecord
-	(*JobProgressRecord)(nil), // 9: internal.v1.JobProgressRecord
-	(*CursorNotStarted)(nil),  // 10: internal.v1.CursorNotStarted
-	(*CursorAfterRow)(nil),    // 11: internal.v1.CursorAfterRow
-	(*CursorAfterTenant)(nil), // 12: internal.v1.CursorAfterTenant
-	(*CursorBucketDone)(nil),  // 13: internal.v1.CursorBucketDone
+	(DMLJobScope)(0),          // 2: internal.v1.DMLJobScope
+	(DMLRegistrationScope)(0), // 3: internal.v1.DMLRegistrationScope
+	(DMLStatementKind)(0),     // 4: internal.v1.DMLStatementKind
+	(*JobRole)(nil),           // 5: internal.v1.JobRole
+	(*JobJWTCredential)(nil),  // 6: internal.v1.JobJWTCredential
+	(*JobCredential)(nil),     // 7: internal.v1.JobCredential
+	(*JobOwner)(nil),          // 8: internal.v1.JobOwner
+	(*JobFailure)(nil),        // 9: internal.v1.JobFailure
+	(*DDLJobSpec)(nil),        // 10: internal.v1.DDLJobSpec
+	(*TenantScope)(nil),       // 11: internal.v1.TenantScope
+	(*FailedTenantRef)(nil),   // 12: internal.v1.FailedTenantRef
+	(*DMLJobSpec)(nil),        // 13: internal.v1.DMLJobSpec
+	(*NamedParamValue)(nil),   // 14: internal.v1.NamedParamValue
+	(*DMLExecPayload)(nil),    // 15: internal.v1.DMLExecPayload
+	(*JobRowCursor)(nil),      // 16: internal.v1.JobRowCursor
+	(*JobStatement)(nil),      // 17: internal.v1.JobStatement
+	(*JobRecord)(nil),         // 18: internal.v1.JobRecord
+	(*JobProgressRecord)(nil), // 19: internal.v1.JobProgressRecord
+	(*CursorNotStarted)(nil),  // 20: internal.v1.CursorNotStarted
+	(*CursorAfterRow)(nil),    // 21: internal.v1.CursorAfterRow
+	(*CursorAfterTenant)(nil), // 22: internal.v1.CursorAfterTenant
+	(*CursorBucketDone)(nil),  // 23: internal.v1.CursorBucketDone
 }
 var file_internal_v1_job_proto_depIdxs = []int32{
-	3,  // 0: internal.v1.JobCredential.jwt:type_name -> internal.v1.JobJWTCredential
+	6,  // 0: internal.v1.JobCredential.jwt:type_name -> internal.v1.JobJWTCredential
 	1,  // 1: internal.v1.JobOwner.kind:type_name -> internal.v1.JobOwnerKind
-	2,  // 2: internal.v1.JobOwner.roles:type_name -> internal.v1.JobRole
-	4,  // 3: internal.v1.JobOwner.credential:type_name -> internal.v1.JobCredential
-	0,  // 4: internal.v1.JobRecord.state:type_name -> internal.v1.JobState
-	5,  // 5: internal.v1.JobRecord.owner:type_name -> internal.v1.JobOwner
-	6,  // 6: internal.v1.JobRecord.failure:type_name -> internal.v1.JobFailure
-	7,  // 7: internal.v1.JobRecord.ddl:type_name -> internal.v1.DDLJobSpec
-	10, // 8: internal.v1.JobProgressRecord.not_started:type_name -> internal.v1.CursorNotStarted
-	11, // 9: internal.v1.JobProgressRecord.after_row:type_name -> internal.v1.CursorAfterRow
-	12, // 10: internal.v1.JobProgressRecord.after_tenant:type_name -> internal.v1.CursorAfterTenant
-	13, // 11: internal.v1.JobProgressRecord.bucket_done:type_name -> internal.v1.CursorBucketDone
-	12, // [12:12] is the sub-list for method output_type
-	12, // [12:12] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	5,  // 2: internal.v1.JobOwner.roles:type_name -> internal.v1.JobRole
+	7,  // 3: internal.v1.JobOwner.credential:type_name -> internal.v1.JobCredential
+	2,  // 4: internal.v1.DMLJobSpec.scope:type_name -> internal.v1.DMLJobScope
+	3,  // 5: internal.v1.DMLJobSpec.registration_scope:type_name -> internal.v1.DMLRegistrationScope
+	4,  // 6: internal.v1.DMLJobSpec.kind:type_name -> internal.v1.DMLStatementKind
+	11, // 7: internal.v1.DMLJobSpec.tenant:type_name -> internal.v1.TenantScope
+	14, // 8: internal.v1.DMLExecPayload.params:type_name -> internal.v1.NamedParamValue
+	0,  // 9: internal.v1.JobRecord.state:type_name -> internal.v1.JobState
+	8,  // 10: internal.v1.JobRecord.owner:type_name -> internal.v1.JobOwner
+	9,  // 11: internal.v1.JobRecord.failure:type_name -> internal.v1.JobFailure
+	10, // 12: internal.v1.JobRecord.ddl:type_name -> internal.v1.DDLJobSpec
+	13, // 13: internal.v1.JobRecord.dml_spec:type_name -> internal.v1.DMLJobSpec
+	12, // 14: internal.v1.JobRecord.failed_tenant:type_name -> internal.v1.FailedTenantRef
+	20, // 15: internal.v1.JobProgressRecord.not_started:type_name -> internal.v1.CursorNotStarted
+	21, // 16: internal.v1.JobProgressRecord.after_row:type_name -> internal.v1.CursorAfterRow
+	22, // 17: internal.v1.JobProgressRecord.after_tenant:type_name -> internal.v1.CursorAfterTenant
+	23, // 18: internal.v1.JobProgressRecord.bucket_done:type_name -> internal.v1.CursorBucketDone
+	19, // [19:19] is the sub-list for method output_type
+	19, // [19:19] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_job_proto_init() }
@@ -1110,23 +1824,25 @@ func file_internal_v1_job_proto_init() {
 		(*JobCredential_Jwt)(nil),
 	}
 	file_internal_v1_job_proto_msgTypes[3].OneofWrappers = []any{}
-	file_internal_v1_job_proto_msgTypes[6].OneofWrappers = []any{
+	file_internal_v1_job_proto_msgTypes[8].OneofWrappers = []any{}
+	file_internal_v1_job_proto_msgTypes[13].OneofWrappers = []any{
 		(*JobRecord_Ddl)(nil),
+		(*JobRecord_DmlSpec)(nil),
 	}
-	file_internal_v1_job_proto_msgTypes[7].OneofWrappers = []any{
+	file_internal_v1_job_proto_msgTypes[14].OneofWrappers = []any{
 		(*JobProgressRecord_NotStarted)(nil),
 		(*JobProgressRecord_AfterRow)(nil),
 		(*JobProgressRecord_AfterTenant)(nil),
 		(*JobProgressRecord_BucketDone)(nil),
 	}
-	file_internal_v1_job_proto_msgTypes[9].OneofWrappers = []any{}
+	file_internal_v1_job_proto_msgTypes[16].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_job_proto_rawDesc), len(file_internal_v1_job_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   12,
+			NumEnums:      5,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

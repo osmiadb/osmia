@@ -145,14 +145,33 @@ func keyUUIDTypeOf(name string) (KeyUUIDType, bool) {
 	return t, ok
 }
 
+// KeyStringType identifies the domain string type of an EncString key part.
+type KeyStringType int
+
+const (
+	// KeyStringRaw is a plain string part (for example an object name).
+	KeyStringRaw KeyStringType = iota
+	// KeyStringShardID is a shard ID string part.
+	KeyStringShardID
+)
+
+var keyStringTypes = map[string]KeyStringType{
+	"shard ID": KeyStringShardID,
+}
+
+func keyStringTypeOf(name string) KeyStringType {
+	return keyStringTypes[strings.Join(partWords(name), " ")]
+}
+
 // KeyPart is one validated part of a key kind.
 type KeyPart struct {
-	name     string
-	encoding KeyEncoding
-	uintType KeyUintType
-	uuidType KeyUUIDType
-	param    string
-	text     string
+	name       string
+	encoding   KeyEncoding
+	uintType   KeyUintType
+	uuidType   KeyUUIDType
+	stringType KeyStringType
+	param      string
+	text       string
 }
 
 // Encoding returns the encoding of the part.
@@ -163,6 +182,9 @@ func (p KeyPart) UintType() KeyUintType { return p.uintType }
 
 // UUIDType returns the domain UUID type for EncUUID parts, or 0 otherwise.
 func (p KeyPart) UUIDType() KeyUUIDType { return p.uuidType }
+
+// StringType returns the domain string type for EncString parts.
+func (p KeyPart) StringType() KeyStringType { return p.stringType }
 
 // Param returns the Go parameter name of the part.
 func (p KeyPart) Param() string { return p.param }
@@ -280,13 +302,18 @@ func readKeys(root fs.FS, p string, files *protoregistry.Files) (*KeyList, Sourc
 			if enc == EncUUID {
 				uuidType, _ = keyUUIDTypeOf(part)
 			}
+			var stringType KeyStringType
+			if enc == EncString {
+				stringType = keyStringTypeOf(part)
+			}
 			kk.parts = append(kk.parts, KeyPart{
-				name:     part,
-				encoding: enc,
-				uintType: uintType,
-				uuidType: uuidType,
-				param:    partParam(part, enc),
-				text:     strings.Join(partWords(part), " "),
+				name:       part,
+				encoding:   enc,
+				uintType:   uintType,
+				uuidType:   uuidType,
+				stringType: stringType,
+				param:      partParam(part, enc),
+				text:       strings.Join(partWords(part), " "),
 			})
 		}
 		kl.kinds = append(kl.kinds, kk)

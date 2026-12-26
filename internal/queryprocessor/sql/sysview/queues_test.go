@@ -94,11 +94,11 @@ func TestTheViewsOfTheDefinitionsListTheStreamsAndTheQueues(t *testing.T) {
 		want []string
 	}{
 		{systemviews.Columns, []string{
-			"'public' | 'QUEUE' | 'jobs' | 'tn' | 1 | 'public.tk_string' | FALSE | NULL | NULL | FALSE",
-			"'public' | 'QUEUE' | 'jobs' | 'n' | 2 | 'INT64' | FALSE | '1' | NULL | FALSE",
-			"'public' | 'QUEUE' | 'jobs' | 'd' | 3 | 'INT64' | FALSE | NULL | 'n * 2' | FALSE",
-			"'public' | 'STREAM' | 'audit' | 'note' | 1 | 'STRING' | FALSE | NULL | NULL | FALSE",
-			"'public' | 'TABLE' | 'accounts' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'QUEUE' | 'jobs' | 'tn' | 1 | 'public.tk_string' | FALSE | NULL | NULL | FALSE | NULL | NULL",
+			"'public' | 'QUEUE' | 'jobs' | 'n' | 2 | 'INT64' | FALSE | '1' | NULL | FALSE | NULL | NULL",
+			"'public' | 'QUEUE' | 'jobs' | 'd' | 3 | 'INT64' | FALSE | NULL | 'n * 2' | FALSE | NULL | NULL",
+			"'public' | 'STREAM' | 'audit' | 'note' | 1 | 'STRING' | FALSE | NULL | NULL | FALSE | NULL | NULL",
+			"'public' | 'TABLE' | 'accounts' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE | NULL | NULL",
 		}},
 		{systemviews.Links, []string{
 			"'public' | 'QUEUE' | 'jobs' | 'acct' | ['n'] | 'public' | 'accounts' | FALSE | ['id']",

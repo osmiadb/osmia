@@ -79,10 +79,14 @@ var (
 	TenantStats       = Kind{35} // tenant_stats
 	CompletedEvent    = Kind{36} // completed_event
 	JobProgress       = Kind{37} // job_progress
+	TenantJob         = Kind{38} // tenant_job
+	TableJobLease     = Kind{39} // table_job_lease
+	ActiveDmlJob      = Kind{40} // active_dml_job
+	JobData           = Kind{41} // job_data
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData}
 
 type kindEntry struct {
 	name, tag, end string
@@ -129,10 +133,14 @@ var kindTable = [...]kindEntry{
 	{name: "tenant_stats", tag: "%", end: "&", catalog: false},
 	{name: "completed_event", tag: "&", end: "'", catalog: false},
 	{name: "job_progress", tag: "'", end: "(", catalog: false},
+	{name: "tenant_job", tag: "(", end: ")", catalog: false},
+	{name: "table_job_lease", tag: ")", end: "*", catalog: false},
+	{name: "active_dml_job", tag: "*", end: "+", catalog: false},
+	{name: "job_data", tag: "+", end: ",", catalog: false},
 }
 
 // Count is the number of the kinds of the list.
-const Count = 37
+const Count = 41
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -184,6 +192,10 @@ type Cases[V any] struct {
 	TenantStats       V
 	CompletedEvent    V
 	JobProgress       V
+	TenantJob         V
+	TableJobLease     V
+	ActiveDmlJob      V
+	JobData           V
 }
 
 // Table holds one value of V for each kind of the list.
@@ -231,6 +243,10 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		35: c.TenantStats,
 		36: c.CompletedEvent,
 		37: c.JobProgress,
+		38: c.TenantJob,
+		39: c.TableJobLease,
+		40: c.ActiveDmlJob,
+		41: c.JobData,
 	}}
 }
 
@@ -315,6 +331,14 @@ func (k Kind) Match[R any](c Cases[R]) R {
 		return c.CompletedEvent
 	case 37:
 		return c.JobProgress
+	case 38:
+		return c.TenantJob
+	case 39:
+		return c.TableJobLease
+	case 40:
+		return c.ActiveDmlJob
+	case 41:
+		return c.JobData
 	}
 	var zero R
 	return zero

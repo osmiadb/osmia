@@ -3644,12 +3644,44 @@ func (x *TranscriptAssertQuiescent) GetForbiddenProcedures() []RpcProcedure {
 	return nil
 }
 
+// Connect handshake rule:
+//   - Ordinary case (client_options.required_feature_level is 0 and the first
+//     operation kind is neither "Connect" nor "GetServerInfo"): the SDK runner
+//     connects its session before loading the scenario script. On a surrogate
+//     backend, it loads a one-interaction GetServerInfo script, calls
+//     FinishScript, and then loads the scenario's SurrogateScript. On surrogate
+//     scenarios in this ordinary case, server_script.surrogate omits
+//     GetServerInfo or marks it optional = true.
+//   - Handshake-in-script case (client_options.required_feature_level > 0, or
+//     the first operation kind is "Connect" or "GetServerInfo"): the SDK runner
+//     connects directly against the scenario backend. On surrogate scenarios,
+//     server_script.surrogate must include a GetServerInfo interaction. On
+//     real_in_memory scenarios, the server answers GetServerInfo natively.
+//
+// Execution and outcome rules:
+//   - operation and operations are mutually exclusive. In operations, calls run
+//     in order on the same session, or on the named logical handle client_id
+//     when set. An operation with background = true starts asynchronously
+//     before the next operation begins.
+//   - If a later operation references "$slot:<name>" captured by an earlier
+//     background = true operation, the runner waits for that background
+//     operation to produce the slot value before sending the referencing
+//     operation.
+//   - driver_steps run concurrently alongside operation or operations once the
+//     scenario begins. They advance virtual SDK clocks, coordinate handler
+//     gates, and assert quiescence.
+//   - All background = true operations are joined, and their per-operation
+//     expect assertions are evaluated, before sdk_expectations.outcome is
+//     checked. sdk_expectations.outcome asserts the result of the single
+//     operation or the last element of operations. Do not set both
+//     operations[len-1].expect and sdk_expectations.outcome.
 type SdkExpectations struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ClientOptions *SdkClientOptions      `protobuf:"bytes,1,opt,name=client_options,json=clientOptions,proto3" json:"client_options,omitempty"`
 	Operation     *SdkOperation          `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	DriverSteps   []*SdkDriverStep       `protobuf:"bytes,3,rep,name=driver_steps,json=driverSteps,proto3" json:"driver_steps,omitempty"`
 	Outcome       *SdkOutcomeAssertion   `protobuf:"bytes,4,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	Operations    []*SdkOperation        `protobuf:"bytes,5,rep,name=operations,proto3" json:"operations,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3708,6 +3740,13 @@ func (x *SdkExpectations) GetDriverSteps() []*SdkDriverStep {
 func (x *SdkExpectations) GetOutcome() *SdkOutcomeAssertion {
 	if x != nil {
 		return x.Outcome
+	}
+	return nil
+}
+
+func (x *SdkExpectations) GetOperations() []*SdkOperation {
+	if x != nil {
+		return x.Operations
 	}
 	return nil
 }
@@ -4035,7 +4074,28 @@ type SdkOperation struct {
 	ConsumerHandlerMode             string                 `protobuf:"bytes,17,opt,name=consumer_handler_mode,json=consumerHandlerMode,proto3" json:"consumer_handler_mode,omitempty"` // e.g. "ack_tx", "ack_idempotent_tx", "ack_batch", "scope_manual", "return_ok", "return_err_reason", "hang_until_gate", "last_attempt_compensate".
 	SettlementReason                string                 `protobuf:"bytes,18,opt,name=settlement_reason,json=settlementReason,proto3" json:"settlement_reason,omitempty"`
 	Steps                           []*v1.SqlStep          `protobuf:"bytes,19,rep,name=steps,proto3" json:"steps,omitempty"`
-	OperationName                   string                 `protobuf:"bytes,20,opt,name=operation_name,json=operationName,proto3" json:"operation_name,omitempty"` // The operation name of a generic idempotent consumer call.
+	OperationName                   string                 `protobuf:"bytes,20,opt,name=operation_name,json=operationName,proto3" json:"operation_name,omitempty"`                                                                                // The operation name of a generic idempotent consumer call.
+	AfterWatermark                  string                 `protobuf:"bytes,21,opt,name=after_watermark,json=afterWatermark,proto3" json:"after_watermark,omitempty"`                                                                             // Literal watermark or "$slot:<name>" (Watch / WatchQuery).
+	MinWatermark                    string                 `protobuf:"bytes,22,opt,name=min_watermark,json=minWatermark,proto3" json:"min_watermark,omitempty"`                                                                                   // Literal watermark or "$slot:<name>" (Query* / ExecuteTx / Transaction).
+	PageSize                        uint32                 `protobuf:"varint,23,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`                                                                                              // Optional page size (QueryPage / QueryAll / Watch / WatchQuery / Transaction execute).
+	PageToken                       string                 `protobuf:"bytes,24,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`                                                                                            // Literal page token or "$slot:<name>" (QueryPage / Transaction execute).
+	JobId                           string                 `protobuf:"bytes,25,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`                                                                                                        // Literal job ID or "$slot:<name>" (WaitJob / ControlJob).
+	Receipt                         string                 `protobuf:"bytes,26,opt,name=receipt,proto3" json:"receipt,omitempty"`                                                                                                                 // Literal receipt or "$slot:<name>" (ExtendScheduled / standalone settlement).
+	ScheduledTarget                 string                 `protobuf:"bytes,27,opt,name=scheduled_target,json=scheduledTarget,proto3" json:"scheduled_target,omitempty"`                                                                          // Target Stream or Queue name for ExtendScheduled (ExtendRequest.scheduled).
+	Entropy                         []byte                 `protobuf:"bytes,28,opt,name=entropy,proto3" json:"entropy,omitempty"`                                                                                                                 // Deterministic 32-byte entropy for golden GenerateStaticToken / GenerateFenceToken vectors.
+	CaptureWatermarkSlot            string                 `protobuf:"bytes,29,opt,name=capture_watermark_slot,json=captureWatermarkSlot,proto3" json:"capture_watermark_slot,omitempty"`                                                         // Captures returned watermark into an SDK-expectation slot.
+	CaptureJobIdSlot                string                 `protobuf:"bytes,30,opt,name=capture_job_id_slot,json=captureJobIdSlot,proto3" json:"capture_job_id_slot,omitempty"`                                                                   // Captures StartJob returned job_id into an SDK-expectation slot.
+	CapturePageTokenSlot            string                 `protobuf:"bytes,31,opt,name=capture_page_token_slot,json=capturePageTokenSlot,proto3" json:"capture_page_token_slot,omitempty"`                                                       // Captures returned next_page_token into an SDK-expectation slot.
+	CaptureReceiptSlot              string                 `protobuf:"bytes,32,opt,name=capture_receipt_slot,json=captureReceiptSlot,proto3" json:"capture_receipt_slot,omitempty"`                                                               // Captures returned receipt into an SDK-expectation slot.
+	Expect                          *SdkOutcomeAssertion   `protobuf:"bytes,33,opt,name=expect,proto3" json:"expect,omitempty"`                                                                                                                   // Optional per-operation expected outcome inside operations.
+	LeaseDuration                   *durationpb.Duration   `protobuf:"bytes,34,opt,name=lease_duration,json=leaseDuration,proto3" json:"lease_duration,omitempty"`                                                                                // Lease duration for ExtendScheduled (VISIBLE AFTER).
+	ShutdownGrace                   *durationpb.Duration   `protobuf:"bytes,35,opt,name=shutdown_grace,json=shutdownGrace,proto3" json:"shutdown_grace,omitempty"`                                                                                // Graceful Shutdown deadline for Consume.
+	CallbackReturnsAppError         bool                   `protobuf:"varint,36,opt,name=callback_returns_app_error,json=callbackReturnsAppError,proto3" json:"callback_returns_app_error,omitempty"`                                             // Interactive Transaction callback inspects RowErrors and returns a non-retryable app error.
+	UseStepParams                   bool                   `protobuf:"varint,37,opt,name=use_step_params,json=useStepParams,proto3" json:"use_step_params,omitempty"`                                                                             // Batch ExecuteTx binds step_params (Col / Cols).
+	RawParamInputs                  map[string]string      `protobuf:"bytes,38,rep,name=raw_param_inputs,json=rawParamInputs,proto3" json:"raw_param_inputs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // Pre-normalization raw SDK inputs keyed by param name or "tenant_id".
+	ClockAdvance                    *durationpb.Duration   `protobuf:"bytes,39,opt,name=clock_advance,json=clockAdvance,proto3" json:"clock_advance,omitempty"`                                                                                   // Duration for TestService AdvanceClock helper operations.
+	ClientId                        string                 `protobuf:"bytes,40,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`                                                                                               // Optional logical client/worker handle inside operations.
+	Background                      bool                   `protobuf:"varint,41,opt,name=background,proto3" json:"background,omitempty"`                                                                                                          // Starts this operation concurrently before the next operation in operations.
 	unknownFields                   protoimpl.UnknownFields
 	sizeCache                       protoimpl.SizeCache
 }
@@ -4210,16 +4270,206 @@ func (x *SdkOperation) GetOperationName() string {
 	return ""
 }
 
+func (x *SdkOperation) GetAfterWatermark() string {
+	if x != nil {
+		return x.AfterWatermark
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetMinWatermark() string {
+	if x != nil {
+		return x.MinWatermark
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *SdkOperation) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetReceipt() string {
+	if x != nil {
+		return x.Receipt
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetScheduledTarget() string {
+	if x != nil {
+		return x.ScheduledTarget
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetEntropy() []byte {
+	if x != nil {
+		return x.Entropy
+	}
+	return nil
+}
+
+func (x *SdkOperation) GetCaptureWatermarkSlot() string {
+	if x != nil {
+		return x.CaptureWatermarkSlot
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetCaptureJobIdSlot() string {
+	if x != nil {
+		return x.CaptureJobIdSlot
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetCapturePageTokenSlot() string {
+	if x != nil {
+		return x.CapturePageTokenSlot
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetCaptureReceiptSlot() string {
+	if x != nil {
+		return x.CaptureReceiptSlot
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetExpect() *SdkOutcomeAssertion {
+	if x != nil {
+		return x.Expect
+	}
+	return nil
+}
+
+func (x *SdkOperation) GetLeaseDuration() *durationpb.Duration {
+	if x != nil {
+		return x.LeaseDuration
+	}
+	return nil
+}
+
+func (x *SdkOperation) GetShutdownGrace() *durationpb.Duration {
+	if x != nil {
+		return x.ShutdownGrace
+	}
+	return nil
+}
+
+func (x *SdkOperation) GetCallbackReturnsAppError() bool {
+	if x != nil {
+		return x.CallbackReturnsAppError
+	}
+	return false
+}
+
+func (x *SdkOperation) GetUseStepParams() bool {
+	if x != nil {
+		return x.UseStepParams
+	}
+	return false
+}
+
+func (x *SdkOperation) GetRawParamInputs() map[string]string {
+	if x != nil {
+		return x.RawParamInputs
+	}
+	return nil
+}
+
+func (x *SdkOperation) GetClockAdvance() *durationpb.Duration {
+	if x != nil {
+		return x.ClockAdvance
+	}
+	return nil
+}
+
+func (x *SdkOperation) GetClientId() string {
+	if x != nil {
+		return x.ClientId
+	}
+	return ""
+}
+
+func (x *SdkOperation) GetBackground() bool {
+	if x != nil {
+		return x.Background
+	}
+	return false
+}
+
+// Existing non-zero or non-empty values of expected_rows,
+// expected_callback_runs, and expected_replayed remain checked even when
+// check_rows, check_callback_runs, or check_replayed is false, preserving
+// schema_version = 1 compatibility with existing scenarios.
+//
+// expected_matched_count, expected_changed_count,
+// expected_returned_row_indices, and expected_row_errors apply to the last
+// StepResult returned to the caller (after any SDK-stripped trailing ACK result
+// in AckBatch).
 type SdkOutcomeAssertion struct {
-	state                   protoimpl.MessageState `protogen:"open.v1"`
-	PreSendClientError      bool                   `protobuf:"varint,1,opt,name=pre_send_client_error,json=preSendClientError,proto3" json:"pre_send_client_error,omitempty"` // Rejected before opening/sending any RPC after connect.
-	ExpectedError           *RpcErrorSpec          `protobuf:"bytes,2,opt,name=expected_error,json=expectedError,proto3" json:"expected_error,omitempty"`
-	ExpectMetadataPreserved bool                   `protobuf:"varint,3,opt,name=expect_metadata_preserved,json=expectMetadataPreserved,proto3" json:"expect_metadata_preserved,omitempty"`
-	ExpectedCallbackRuns    uint32                 `protobuf:"varint,4,opt,name=expected_callback_runs,json=expectedCallbackRuns,proto3" json:"expected_callback_runs,omitempty"`
-	ExpectedReplayed        bool                   `protobuf:"varint,5,opt,name=expected_replayed,json=expectedReplayed,proto3" json:"expected_replayed,omitempty"`
-	ExpectedRows            []*v1.Row              `protobuf:"bytes,6,rep,name=expected_rows,json=expectedRows,proto3" json:"expected_rows,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	state                          protoimpl.MessageState `protogen:"open.v1"`
+	PreSendClientError             bool                   `protobuf:"varint,1,opt,name=pre_send_client_error,json=preSendClientError,proto3" json:"pre_send_client_error,omitempty"` // Rejected before opening/sending any RPC after connect.
+	ExpectedError                  *RpcErrorSpec          `protobuf:"bytes,2,opt,name=expected_error,json=expectedError,proto3" json:"expected_error,omitempty"`
+	ExpectMetadataPreserved        bool                   `protobuf:"varint,3,opt,name=expect_metadata_preserved,json=expectMetadataPreserved,proto3" json:"expect_metadata_preserved,omitempty"`
+	ExpectedCallbackRuns           uint32                 `protobuf:"varint,4,opt,name=expected_callback_runs,json=expectedCallbackRuns,proto3" json:"expected_callback_runs,omitempty"`
+	ExpectedReplayed               bool                   `protobuf:"varint,5,opt,name=expected_replayed,json=expectedReplayed,proto3" json:"expected_replayed,omitempty"`
+	ExpectedRows                   []*v1.Row              `protobuf:"bytes,6,rep,name=expected_rows,json=expectedRows,proto3" json:"expected_rows,omitempty"`
+	ExpectedNextPageToken          string                 `protobuf:"bytes,7,opt,name=expected_next_page_token,json=expectedNextPageToken,proto3" json:"expected_next_page_token,omitempty"`
+	ExpectedPrevPageToken          string                 `protobuf:"bytes,8,opt,name=expected_prev_page_token,json=expectedPrevPageToken,proto3" json:"expected_prev_page_token,omitempty"`
+	ExpectEmptyNextPageToken       bool                   `protobuf:"varint,9,opt,name=expect_empty_next_page_token,json=expectEmptyNextPageToken,proto3" json:"expect_empty_next_page_token,omitempty"`
+	ExpectEmptyPrevPageToken       bool                   `protobuf:"varint,10,opt,name=expect_empty_prev_page_token,json=expectEmptyPrevPageToken,proto3" json:"expect_empty_prev_page_token,omitempty"`
+	ExpectedWatermark              string                 `protobuf:"bytes,11,opt,name=expected_watermark,json=expectedWatermark,proto3" json:"expected_watermark,omitempty"` // Literal watermark or "$slot:<name>".
+	ExpectNonEmptyWatermark        bool                   `protobuf:"varint,12,opt,name=expect_non_empty_watermark,json=expectNonEmptyWatermark,proto3" json:"expect_non_empty_watermark,omitempty"`
+	ExpectedServerVersion          string                 `protobuf:"bytes,13,opt,name=expected_server_version,json=expectedServerVersion,proto3" json:"expected_server_version,omitempty"`
+	ExpectedFeatureLevel           uint32                 `protobuf:"varint,14,opt,name=expected_feature_level,json=expectedFeatureLevel,proto3" json:"expected_feature_level,omitempty"`
+	CheckFeatureLevel              bool                   `protobuf:"varint,15,opt,name=check_feature_level,json=checkFeatureLevel,proto3" json:"check_feature_level,omitempty"` // Distinguishes asserting feature_level == 0 from omitting assertion.
+	ExpectedGeneratedToken         string                 `protobuf:"bytes,16,opt,name=expected_generated_token,json=expectedGeneratedToken,proto3" json:"expected_generated_token,omitempty"`
+	ExpectedTokenSha256            string                 `protobuf:"bytes,17,opt,name=expected_token_sha256,json=expectedTokenSha256,proto3" json:"expected_token_sha256,omitempty"` // 64 lowercase hex characters.
+	ExpectedMatchedCount           uint64                 `protobuf:"varint,18,opt,name=expected_matched_count,json=expectedMatchedCount,proto3" json:"expected_matched_count,omitempty"`
+	ExpectedChangedCount           uint64                 `protobuf:"varint,19,opt,name=expected_changed_count,json=expectedChangedCount,proto3" json:"expected_changed_count,omitempty"`
+	CheckCounts                    bool                   `protobuf:"varint,20,opt,name=check_counts,json=checkCounts,proto3" json:"check_counts,omitempty"` // Distinguishes asserting matched/changed == 0 from omitting assertion.
+	ExpectedReturnedRowIndices     []uint32               `protobuf:"varint,21,rep,packed,name=expected_returned_row_indices,json=expectedReturnedRowIndices,proto3" json:"expected_returned_row_indices,omitempty"`
+	ExpectedRowErrors              []*v1.RowError         `protobuf:"bytes,22,rep,name=expected_row_errors,json=expectedRowErrors,proto3" json:"expected_row_errors,omitempty"`
+	ExpectedJobState               string                 `protobuf:"bytes,23,opt,name=expected_job_state,json=expectedJobState,proto3" json:"expected_job_state,omitempty"`
+	ExpectedChanged                bool                   `protobuf:"varint,24,opt,name=expected_changed,json=expectedChanged,proto3" json:"expected_changed,omitempty"`
+	CheckChanged                   bool                   `protobuf:"varint,25,opt,name=check_changed,json=checkChanged,proto3" json:"check_changed,omitempty"`
+	ExpectedControlCount           uint64                 `protobuf:"varint,26,opt,name=expected_control_count,json=expectedControlCount,proto3" json:"expected_control_count,omitempty"`
+	CheckControlCount              bool                   `protobuf:"varint,27,opt,name=check_control_count,json=checkControlCount,proto3" json:"check_control_count,omitempty"`
+	ExpectNonEmptyJobId            bool                   `protobuf:"varint,28,opt,name=expect_non_empty_job_id,json=expectNonEmptyJobId,proto3" json:"expect_non_empty_job_id,omitempty"`
+	ExpectedIdempotencyFingerprint []byte                 `protobuf:"bytes,29,opt,name=expected_idempotency_fingerprint,json=expectedIdempotencyFingerprint,proto3" json:"expected_idempotency_fingerprint,omitempty"` // Golden BeginTx.idempotency_fingerprint (1..64 bytes).
+	ExpectedDeliverCount           uint32                 `protobuf:"varint,30,opt,name=expected_deliver_count,json=expectedDeliverCount,proto3" json:"expected_deliver_count,omitempty"`
+	ExpectedMaxDeliver             uint32                 `protobuf:"varint,31,opt,name=expected_max_deliver,json=expectedMaxDeliver,proto3" json:"expected_max_deliver,omitempty"`
+	ExpectedIsLastAttempt          bool                   `protobuf:"varint,32,opt,name=expected_is_last_attempt,json=expectedIsLastAttempt,proto3" json:"expected_is_last_attempt,omitempty"`
+	CheckIsLastAttempt             bool                   `protobuf:"varint,33,opt,name=check_is_last_attempt,json=checkIsLastAttempt,proto3" json:"check_is_last_attempt,omitempty"`
+	ExpectedColumnTypes            []string               `protobuf:"bytes,34,rep,name=expected_column_types,json=expectedColumnTypes,proto3" json:"expected_column_types,omitempty"`                                 // Nominal Column.type values ("<schema>.<type>").
+	ExpectNonNilEmptyCollections   bool                   `protobuf:"varint,35,opt,name=expect_non_nil_empty_collections,json=expectNonNilEmptyCollections,proto3" json:"expect_non_nil_empty_collections,omitempty"` // Non-Nullable empty Array/Map decodes as non-nil empty collection.
+	CheckRows                      bool                   `protobuf:"varint,36,opt,name=check_rows,json=checkRows,proto3" json:"check_rows,omitempty"`                                                                // When true with empty expected_rows, asserts zero rows were returned.
+	CheckCallbackRuns              bool                   `protobuf:"varint,37,opt,name=check_callback_runs,json=checkCallbackRuns,proto3" json:"check_callback_runs,omitempty"`                                      // When true with expected_callback_runs == 0, asserts zero callback invocations.
+	CheckReplayed                  bool                   `protobuf:"varint,38,opt,name=check_replayed,json=checkReplayed,proto3" json:"check_replayed,omitempty"`                                                    // When true with expected_replayed == false, asserts replayed == false.
+	ExpectedResultCount            uint32                 `protobuf:"varint,39,opt,name=expected_result_count,json=expectedResultCount,proto3" json:"expected_result_count,omitempty"`                                // Expected number of StepResults returned to the caller.
+	CheckResultCount               bool                   `protobuf:"varint,40,opt,name=check_result_count,json=checkResultCount,proto3" json:"check_result_count,omitempty"`                                         // Required true when expected_result_count > 0; allows asserting 0 results.
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *SdkOutcomeAssertion) Reset() {
@@ -4292,6 +4542,244 @@ func (x *SdkOutcomeAssertion) GetExpectedRows() []*v1.Row {
 		return x.ExpectedRows
 	}
 	return nil
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedNextPageToken() string {
+	if x != nil {
+		return x.ExpectedNextPageToken
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedPrevPageToken() string {
+	if x != nil {
+		return x.ExpectedPrevPageToken
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectEmptyNextPageToken() bool {
+	if x != nil {
+		return x.ExpectEmptyNextPageToken
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectEmptyPrevPageToken() bool {
+	if x != nil {
+		return x.ExpectEmptyPrevPageToken
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedWatermark() string {
+	if x != nil {
+		return x.ExpectedWatermark
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectNonEmptyWatermark() bool {
+	if x != nil {
+		return x.ExpectNonEmptyWatermark
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedServerVersion() string {
+	if x != nil {
+		return x.ExpectedServerVersion
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedFeatureLevel() uint32 {
+	if x != nil {
+		return x.ExpectedFeatureLevel
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetCheckFeatureLevel() bool {
+	if x != nil {
+		return x.CheckFeatureLevel
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedGeneratedToken() string {
+	if x != nil {
+		return x.ExpectedGeneratedToken
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedTokenSha256() string {
+	if x != nil {
+		return x.ExpectedTokenSha256
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedMatchedCount() uint64 {
+	if x != nil {
+		return x.ExpectedMatchedCount
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedChangedCount() uint64 {
+	if x != nil {
+		return x.ExpectedChangedCount
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetCheckCounts() bool {
+	if x != nil {
+		return x.CheckCounts
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedReturnedRowIndices() []uint32 {
+	if x != nil {
+		return x.ExpectedReturnedRowIndices
+	}
+	return nil
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedRowErrors() []*v1.RowError {
+	if x != nil {
+		return x.ExpectedRowErrors
+	}
+	return nil
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedJobState() string {
+	if x != nil {
+		return x.ExpectedJobState
+	}
+	return ""
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedChanged() bool {
+	if x != nil {
+		return x.ExpectedChanged
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckChanged() bool {
+	if x != nil {
+		return x.CheckChanged
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedControlCount() uint64 {
+	if x != nil {
+		return x.ExpectedControlCount
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetCheckControlCount() bool {
+	if x != nil {
+		return x.CheckControlCount
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectNonEmptyJobId() bool {
+	if x != nil {
+		return x.ExpectNonEmptyJobId
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedIdempotencyFingerprint() []byte {
+	if x != nil {
+		return x.ExpectedIdempotencyFingerprint
+	}
+	return nil
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedDeliverCount() uint32 {
+	if x != nil {
+		return x.ExpectedDeliverCount
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedMaxDeliver() uint32 {
+	if x != nil {
+		return x.ExpectedMaxDeliver
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedIsLastAttempt() bool {
+	if x != nil {
+		return x.ExpectedIsLastAttempt
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckIsLastAttempt() bool {
+	if x != nil {
+		return x.CheckIsLastAttempt
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedColumnTypes() []string {
+	if x != nil {
+		return x.ExpectedColumnTypes
+	}
+	return nil
+}
+
+func (x *SdkOutcomeAssertion) GetExpectNonNilEmptyCollections() bool {
+	if x != nil {
+		return x.ExpectNonNilEmptyCollections
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckRows() bool {
+	if x != nil {
+		return x.CheckRows
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckCallbackRuns() bool {
+	if x != nil {
+		return x.CheckCallbackRuns
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetCheckReplayed() bool {
+	if x != nil {
+		return x.CheckReplayed
+	}
+	return false
+}
+
+func (x *SdkOutcomeAssertion) GetExpectedResultCount() uint32 {
+	if x != nil {
+		return x.ExpectedResultCount
+	}
+	return 0
+}
+
+func (x *SdkOutcomeAssertion) GetCheckResultCount() bool {
+	if x != nil {
+		return x.CheckResultCount
+	}
+	return false
 }
 
 type ErrorCoverageClaim struct {
@@ -5040,12 +5528,15 @@ const file_osmia_sdkcontract_v1_contract_proto_rawDesc = "" +
 	"\rmatched_count\x18\x03 \x01(\x04R\fmatchedCount\x12\x1c\n" +
 	"\texhausted\x18\x04 \x01(\bR\texhausted\"r\n" +
 	"\x19TranscriptAssertQuiescent\x12U\n" +
-	"\x14forbidden_procedures\x18\x01 \x03(\x0e2\".osmia.sdkcontract.v1.RpcProcedureR\x13forbiddenProcedures\"\xaf\x02\n" +
+	"\x14forbidden_procedures\x18\x01 \x03(\x0e2\".osmia.sdkcontract.v1.RpcProcedureR\x13forbiddenProcedures\"\xf3\x02\n" +
 	"\x0fSdkExpectations\x12M\n" +
 	"\x0eclient_options\x18\x01 \x01(\v2&.osmia.sdkcontract.v1.SdkClientOptionsR\rclientOptions\x12@\n" +
 	"\toperation\x18\x02 \x01(\v2\".osmia.sdkcontract.v1.SdkOperationR\toperation\x12F\n" +
 	"\fdriver_steps\x18\x03 \x03(\v2#.osmia.sdkcontract.v1.SdkDriverStepR\vdriverSteps\x12C\n" +
-	"\aoutcome\x18\x04 \x01(\v2).osmia.sdkcontract.v1.SdkOutcomeAssertionR\aoutcome\"o\n" +
+	"\aoutcome\x18\x04 \x01(\v2).osmia.sdkcontract.v1.SdkOutcomeAssertionR\aoutcome\x12B\n" +
+	"\n" +
+	"operations\x18\x05 \x03(\v2\".osmia.sdkcontract.v1.SdkOperationR\n" +
+	"operations\"o\n" +
 	"\x10SdkClientOptions\x12%\n" +
 	"\x0etoken_sequence\x18\x01 \x03(\tR\rtokenSequence\x124\n" +
 	"\x16required_feature_level\x18\x02 \x01(\rR\x14requiredFeatureLevel\"\xc8\x03\n" +
@@ -5062,7 +5553,7 @@ const file_osmia_sdkcontract_v1_contract_proto_rawDesc = "" +
 	"\tmax_total\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\bmaxTotal\"\xb2\x01\n" +
 	"\x12SdkQuiescenceCheck\x12E\n" +
 	"\x11advance_sdk_clock\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\x0fadvanceSdkClock\x12U\n" +
-	"\x14forbidden_procedures\x18\x02 \x03(\x0e2\".osmia.sdkcontract.v1.RpcProcedureR\x13forbiddenProcedures\"\xc7\a\n" +
+	"\x14forbidden_procedures\x18\x02 \x03(\x0e2\".osmia.sdkcontract.v1.RpcProcedureR\x13forbiddenProcedures\"\xe3\x0f\n" +
 	"\fSdkOperation\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12+\n" +
 	"\x06tenant\x18\x02 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x1f\n" +
@@ -5085,14 +5576,77 @@ const file_osmia_sdkcontract_v1_contract_proto_rawDesc = "" +
 	"\x15consumer_handler_mode\x18\x11 \x01(\tR\x13consumerHandlerMode\x12+\n" +
 	"\x11settlement_reason\x18\x12 \x01(\tR\x10settlementReason\x12'\n" +
 	"\x05steps\x18\x13 \x03(\v2\x11.osmia.v1.SqlStepR\x05steps\x12%\n" +
-	"\x0eoperation_name\x18\x14 \x01(\tR\roperationName\"\xe6\x02\n" +
+	"\x0eoperation_name\x18\x14 \x01(\tR\roperationName\x12'\n" +
+	"\x0fafter_watermark\x18\x15 \x01(\tR\x0eafterWatermark\x12#\n" +
+	"\rmin_watermark\x18\x16 \x01(\tR\fminWatermark\x12\x1b\n" +
+	"\tpage_size\x18\x17 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x18 \x01(\tR\tpageToken\x12\x15\n" +
+	"\x06job_id\x18\x19 \x01(\tR\x05jobId\x12\x18\n" +
+	"\areceipt\x18\x1a \x01(\tR\areceipt\x12)\n" +
+	"\x10scheduled_target\x18\x1b \x01(\tR\x0fscheduledTarget\x12\x18\n" +
+	"\aentropy\x18\x1c \x01(\fR\aentropy\x124\n" +
+	"\x16capture_watermark_slot\x18\x1d \x01(\tR\x14captureWatermarkSlot\x12-\n" +
+	"\x13capture_job_id_slot\x18\x1e \x01(\tR\x10captureJobIdSlot\x125\n" +
+	"\x17capture_page_token_slot\x18\x1f \x01(\tR\x14capturePageTokenSlot\x120\n" +
+	"\x14capture_receipt_slot\x18  \x01(\tR\x12captureReceiptSlot\x12A\n" +
+	"\x06expect\x18! \x01(\v2).osmia.sdkcontract.v1.SdkOutcomeAssertionR\x06expect\x12@\n" +
+	"\x0elease_duration\x18\" \x01(\v2\x19.google.protobuf.DurationR\rleaseDuration\x12@\n" +
+	"\x0eshutdown_grace\x18# \x01(\v2\x19.google.protobuf.DurationR\rshutdownGrace\x12;\n" +
+	"\x1acallback_returns_app_error\x18$ \x01(\bR\x17callbackReturnsAppError\x12&\n" +
+	"\x0fuse_step_params\x18% \x01(\bR\ruseStepParams\x12`\n" +
+	"\x10raw_param_inputs\x18& \x03(\v26.osmia.sdkcontract.v1.SdkOperation.RawParamInputsEntryR\x0erawParamInputs\x12>\n" +
+	"\rclock_advance\x18' \x01(\v2\x19.google.protobuf.DurationR\fclockAdvance\x12\x1b\n" +
+	"\tclient_id\x18( \x01(\tR\bclientId\x12\x1e\n" +
+	"\n" +
+	"background\x18) \x01(\bR\n" +
+	"background\x1aA\n" +
+	"\x13RawParamInputsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf2\x10\n" +
 	"\x13SdkOutcomeAssertion\x121\n" +
 	"\x15pre_send_client_error\x18\x01 \x01(\bR\x12preSendClientError\x12I\n" +
 	"\x0eexpected_error\x18\x02 \x01(\v2\".osmia.sdkcontract.v1.RpcErrorSpecR\rexpectedError\x12:\n" +
 	"\x19expect_metadata_preserved\x18\x03 \x01(\bR\x17expectMetadataPreserved\x124\n" +
 	"\x16expected_callback_runs\x18\x04 \x01(\rR\x14expectedCallbackRuns\x12+\n" +
 	"\x11expected_replayed\x18\x05 \x01(\bR\x10expectedReplayed\x122\n" +
-	"\rexpected_rows\x18\x06 \x03(\v2\r.osmia.v1.RowR\fexpectedRows\"\xcf\x02\n" +
+	"\rexpected_rows\x18\x06 \x03(\v2\r.osmia.v1.RowR\fexpectedRows\x127\n" +
+	"\x18expected_next_page_token\x18\a \x01(\tR\x15expectedNextPageToken\x127\n" +
+	"\x18expected_prev_page_token\x18\b \x01(\tR\x15expectedPrevPageToken\x12>\n" +
+	"\x1cexpect_empty_next_page_token\x18\t \x01(\bR\x18expectEmptyNextPageToken\x12>\n" +
+	"\x1cexpect_empty_prev_page_token\x18\n" +
+	" \x01(\bR\x18expectEmptyPrevPageToken\x12-\n" +
+	"\x12expected_watermark\x18\v \x01(\tR\x11expectedWatermark\x12;\n" +
+	"\x1aexpect_non_empty_watermark\x18\f \x01(\bR\x17expectNonEmptyWatermark\x126\n" +
+	"\x17expected_server_version\x18\r \x01(\tR\x15expectedServerVersion\x124\n" +
+	"\x16expected_feature_level\x18\x0e \x01(\rR\x14expectedFeatureLevel\x12.\n" +
+	"\x13check_feature_level\x18\x0f \x01(\bR\x11checkFeatureLevel\x128\n" +
+	"\x18expected_generated_token\x18\x10 \x01(\tR\x16expectedGeneratedToken\x122\n" +
+	"\x15expected_token_sha256\x18\x11 \x01(\tR\x13expectedTokenSha256\x124\n" +
+	"\x16expected_matched_count\x18\x12 \x01(\x04R\x14expectedMatchedCount\x124\n" +
+	"\x16expected_changed_count\x18\x13 \x01(\x04R\x14expectedChangedCount\x12!\n" +
+	"\fcheck_counts\x18\x14 \x01(\bR\vcheckCounts\x12A\n" +
+	"\x1dexpected_returned_row_indices\x18\x15 \x03(\rR\x1aexpectedReturnedRowIndices\x12B\n" +
+	"\x13expected_row_errors\x18\x16 \x03(\v2\x12.osmia.v1.RowErrorR\x11expectedRowErrors\x12,\n" +
+	"\x12expected_job_state\x18\x17 \x01(\tR\x10expectedJobState\x12)\n" +
+	"\x10expected_changed\x18\x18 \x01(\bR\x0fexpectedChanged\x12#\n" +
+	"\rcheck_changed\x18\x19 \x01(\bR\fcheckChanged\x124\n" +
+	"\x16expected_control_count\x18\x1a \x01(\x04R\x14expectedControlCount\x12.\n" +
+	"\x13check_control_count\x18\x1b \x01(\bR\x11checkControlCount\x124\n" +
+	"\x17expect_non_empty_job_id\x18\x1c \x01(\bR\x13expectNonEmptyJobId\x12H\n" +
+	" expected_idempotency_fingerprint\x18\x1d \x01(\fR\x1eexpectedIdempotencyFingerprint\x124\n" +
+	"\x16expected_deliver_count\x18\x1e \x01(\rR\x14expectedDeliverCount\x120\n" +
+	"\x14expected_max_deliver\x18\x1f \x01(\rR\x12expectedMaxDeliver\x127\n" +
+	"\x18expected_is_last_attempt\x18  \x01(\bR\x15expectedIsLastAttempt\x121\n" +
+	"\x15check_is_last_attempt\x18! \x01(\bR\x12checkIsLastAttempt\x122\n" +
+	"\x15expected_column_types\x18\" \x03(\tR\x13expectedColumnTypes\x12F\n" +
+	" expect_non_nil_empty_collections\x18# \x01(\bR\x1cexpectNonNilEmptyCollections\x12\x1d\n" +
+	"\n" +
+	"check_rows\x18$ \x01(\bR\tcheckRows\x12.\n" +
+	"\x13check_callback_runs\x18% \x01(\bR\x11checkCallbackRuns\x12%\n" +
+	"\x0echeck_replayed\x18& \x01(\bR\rcheckReplayed\x122\n" +
+	"\x15expected_result_count\x18' \x01(\rR\x13expectedResultCount\x12,\n" +
+	"\x12check_result_count\x18( \x01(\bR\x10checkResultCount\"\xcf\x02\n" +
 	"\x12ErrorCoverageClaim\x12\x18\n" +
 	"\x06reason\x18\x01 \x01(\tH\x00R\x06reason\x126\n" +
 	"\rcode_only_row\x18\x02 \x01(\x0e2\x10.google.rpc.CodeH\x00R\vcodeOnlyRow\x127\n" +
@@ -5185,7 +5739,7 @@ func file_osmia_sdkcontract_v1_contract_proto_rawDescGZIP() []byte {
 }
 
 var file_osmia_sdkcontract_v1_contract_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_osmia_sdkcontract_v1_contract_proto_msgTypes = make([]protoimpl.MessageInfo, 56)
+var file_osmia_sdkcontract_v1_contract_proto_msgTypes = make([]protoimpl.MessageInfo, 57)
 var file_osmia_sdkcontract_v1_contract_proto_goTypes = []any{
 	(CompanionFileKind)(0),               // 0: osmia.sdkcontract.v1.CompanionFileKind
 	(RpcProcedure)(0),                    // 1: osmia.sdkcontract.v1.RpcProcedure
@@ -5247,42 +5801,44 @@ var file_osmia_sdkcontract_v1_contract_proto_goTypes = []any{
 	nil,                                  // 57: osmia.sdkcontract.v1.ServerStreamExchange.ResponseHeadersEntry
 	nil,                                  // 58: osmia.sdkcontract.v1.BidiStreamExchange.ResponseHeadersEntry
 	nil,                                  // 59: osmia.sdkcontract.v1.TranscriptEvent.RequestHeadersEntry
-	nil,                                  // 60: osmia.sdkcontract.v1.RecordedExchange.RequestHeadersEntry
-	(*v1.SqlStep)(nil),                   // 61: osmia.v1.SqlStep
-	(*v1.BoundaryRuleSpec)(nil),          // 62: osmia.v1.BoundaryRuleSpec
-	(*v1.TenantKey)(nil),                 // 63: osmia.v1.TenantKey
-	(*v1.QueryRequest)(nil),              // 64: osmia.v1.QueryRequest
-	(*v1.WatchRequest)(nil),              // 65: osmia.v1.WatchRequest
-	(*v1.ExecuteTxRequest)(nil),          // 66: osmia.v1.ExecuteTxRequest
-	(*v1.ExtendRequest)(nil),             // 67: osmia.v1.ExtendRequest
-	(*v1.ControlRequest)(nil),            // 68: osmia.v1.ControlRequest
-	(*v1.ExecuteCatalogTxRequest)(nil),   // 69: osmia.v1.ExecuteCatalogTxRequest
-	(*v1.StartJobRequest)(nil),           // 70: osmia.v1.StartJobRequest
-	(*v1.ControlJobRequest)(nil),         // 71: osmia.v1.ControlJobRequest
-	(*v1.GetServerInfoRequest)(nil),      // 72: osmia.v1.GetServerInfoRequest
-	(code.Code)(0),                       // 73: google.rpc.Code
-	(*v1.QueryResponse)(nil),             // 74: osmia.v1.QueryResponse
-	(*v1.WatchResponse)(nil),             // 75: osmia.v1.WatchResponse
-	(*v1.ExecuteTxResponse)(nil),         // 76: osmia.v1.ExecuteTxResponse
-	(*v1.TransactionResponse)(nil),       // 77: osmia.v1.TransactionResponse
-	(*v1.ConsumeResponse)(nil),           // 78: osmia.v1.ConsumeResponse
-	(*v1.ExtendResponse)(nil),            // 79: osmia.v1.ExtendResponse
-	(*v1.ControlResponse)(nil),           // 80: osmia.v1.ControlResponse
-	(*v1.ExecuteCatalogTxResponse)(nil),  // 81: osmia.v1.ExecuteCatalogTxResponse
-	(*v1.StartJobResponse)(nil),          // 82: osmia.v1.StartJobResponse
-	(*v1.ControlJobResponse)(nil),        // 83: osmia.v1.ControlJobResponse
-	(*v1.GetServerInfoResponse)(nil),     // 84: osmia.v1.GetServerInfoResponse
-	(*durationpb.Duration)(nil),          // 85: google.protobuf.Duration
-	(*v1.TransactionRequest)(nil),        // 86: osmia.v1.TransactionRequest
-	(*v1.ConsumeRequest)(nil),            // 87: osmia.v1.ConsumeRequest
-	(*v1.FreezeClockRequest)(nil),        // 88: osmia.v1.FreezeClockRequest
-	(*v1.UnfreezeClockRequest)(nil),      // 89: osmia.v1.UnfreezeClockRequest
-	(*v1.GetClockRequest)(nil),           // 90: osmia.v1.GetClockRequest
-	(*v1.AdvanceClockRequest)(nil),       // 91: osmia.v1.AdvanceClockRequest
-	(*v1.AddBoundaryRuleRequest)(nil),    // 92: osmia.v1.AddBoundaryRuleRequest
-	(*v1.RemoveBoundaryRuleRequest)(nil), // 93: osmia.v1.RemoveBoundaryRuleRequest
-	(*v1.ClearBoundaryRulesRequest)(nil), // 94: osmia.v1.ClearBoundaryRulesRequest
-	(*v1.Row)(nil),                       // 95: osmia.v1.Row
+	nil,                                  // 60: osmia.sdkcontract.v1.SdkOperation.RawParamInputsEntry
+	nil,                                  // 61: osmia.sdkcontract.v1.RecordedExchange.RequestHeadersEntry
+	(*v1.SqlStep)(nil),                   // 62: osmia.v1.SqlStep
+	(*v1.BoundaryRuleSpec)(nil),          // 63: osmia.v1.BoundaryRuleSpec
+	(*v1.TenantKey)(nil),                 // 64: osmia.v1.TenantKey
+	(*v1.QueryRequest)(nil),              // 65: osmia.v1.QueryRequest
+	(*v1.WatchRequest)(nil),              // 66: osmia.v1.WatchRequest
+	(*v1.ExecuteTxRequest)(nil),          // 67: osmia.v1.ExecuteTxRequest
+	(*v1.ExtendRequest)(nil),             // 68: osmia.v1.ExtendRequest
+	(*v1.ControlRequest)(nil),            // 69: osmia.v1.ControlRequest
+	(*v1.ExecuteCatalogTxRequest)(nil),   // 70: osmia.v1.ExecuteCatalogTxRequest
+	(*v1.StartJobRequest)(nil),           // 71: osmia.v1.StartJobRequest
+	(*v1.ControlJobRequest)(nil),         // 72: osmia.v1.ControlJobRequest
+	(*v1.GetServerInfoRequest)(nil),      // 73: osmia.v1.GetServerInfoRequest
+	(code.Code)(0),                       // 74: google.rpc.Code
+	(*v1.QueryResponse)(nil),             // 75: osmia.v1.QueryResponse
+	(*v1.WatchResponse)(nil),             // 76: osmia.v1.WatchResponse
+	(*v1.ExecuteTxResponse)(nil),         // 77: osmia.v1.ExecuteTxResponse
+	(*v1.TransactionResponse)(nil),       // 78: osmia.v1.TransactionResponse
+	(*v1.ConsumeResponse)(nil),           // 79: osmia.v1.ConsumeResponse
+	(*v1.ExtendResponse)(nil),            // 80: osmia.v1.ExtendResponse
+	(*v1.ControlResponse)(nil),           // 81: osmia.v1.ControlResponse
+	(*v1.ExecuteCatalogTxResponse)(nil),  // 82: osmia.v1.ExecuteCatalogTxResponse
+	(*v1.StartJobResponse)(nil),          // 83: osmia.v1.StartJobResponse
+	(*v1.ControlJobResponse)(nil),        // 84: osmia.v1.ControlJobResponse
+	(*v1.GetServerInfoResponse)(nil),     // 85: osmia.v1.GetServerInfoResponse
+	(*durationpb.Duration)(nil),          // 86: google.protobuf.Duration
+	(*v1.TransactionRequest)(nil),        // 87: osmia.v1.TransactionRequest
+	(*v1.ConsumeRequest)(nil),            // 88: osmia.v1.ConsumeRequest
+	(*v1.FreezeClockRequest)(nil),        // 89: osmia.v1.FreezeClockRequest
+	(*v1.UnfreezeClockRequest)(nil),      // 90: osmia.v1.UnfreezeClockRequest
+	(*v1.GetClockRequest)(nil),           // 91: osmia.v1.GetClockRequest
+	(*v1.AdvanceClockRequest)(nil),       // 92: osmia.v1.AdvanceClockRequest
+	(*v1.AddBoundaryRuleRequest)(nil),    // 93: osmia.v1.AddBoundaryRuleRequest
+	(*v1.RemoveBoundaryRuleRequest)(nil), // 94: osmia.v1.RemoveBoundaryRuleRequest
+	(*v1.ClearBoundaryRulesRequest)(nil), // 95: osmia.v1.ClearBoundaryRulesRequest
+	(*v1.Row)(nil),                       // 96: osmia.v1.Row
+	(*v1.RowError)(nil),                  // 97: osmia.v1.RowError
 }
 var file_osmia_sdkcontract_v1_contract_proto_depIdxs = []int32{
 	6,   // 0: osmia.sdkcontract.v1.ContractManifest.companion_files:type_name -> osmia.sdkcontract.v1.CompanionFile
@@ -5295,11 +5851,11 @@ var file_osmia_sdkcontract_v1_contract_proto_depIdxs = []int32{
 	11,  // 7: osmia.sdkcontract.v1.ServerScript.real_in_memory:type_name -> osmia.sdkcontract.v1.RealServerSetup
 	13,  // 8: osmia.sdkcontract.v1.ServerScript.surrogate:type_name -> osmia.sdkcontract.v1.SurrogateScript
 	10,  // 9: osmia.sdkcontract.v1.RealServerSetup.startup:type_name -> osmia.sdkcontract.v1.ServerStartupConfig
-	61,  // 10: osmia.sdkcontract.v1.RealServerSetup.catalog_setup:type_name -> osmia.v1.SqlStep
+	62,  // 10: osmia.sdkcontract.v1.RealServerSetup.catalog_setup:type_name -> osmia.v1.SqlStep
 	12,  // 11: osmia.sdkcontract.v1.RealServerSetup.seed_batches:type_name -> osmia.sdkcontract.v1.SeedBatch
-	62,  // 12: osmia.sdkcontract.v1.RealServerSetup.initial_boundary_rules:type_name -> osmia.v1.BoundaryRuleSpec
-	63,  // 13: osmia.sdkcontract.v1.SeedBatch.tenant:type_name -> osmia.v1.TenantKey
-	61,  // 14: osmia.sdkcontract.v1.SeedBatch.steps:type_name -> osmia.v1.SqlStep
+	63,  // 12: osmia.sdkcontract.v1.RealServerSetup.initial_boundary_rules:type_name -> osmia.v1.BoundaryRuleSpec
+	64,  // 13: osmia.sdkcontract.v1.SeedBatch.tenant:type_name -> osmia.v1.TenantKey
+	62,  // 14: osmia.sdkcontract.v1.SeedBatch.steps:type_name -> osmia.v1.SqlStep
 	2,   // 15: osmia.sdkcontract.v1.SurrogateScript.match_mode:type_name -> osmia.sdkcontract.v1.SurrogateMatchMode
 	14,  // 16: osmia.sdkcontract.v1.SurrogateScript.interactions:type_name -> osmia.sdkcontract.v1.SurrogateInteraction
 	1,   // 17: osmia.sdkcontract.v1.SurrogateInteraction.procedure:type_name -> osmia.sdkcontract.v1.RpcProcedure
@@ -5308,32 +5864,32 @@ var file_osmia_sdkcontract_v1_contract_proto_depIdxs = []int32{
 	24,  // 20: osmia.sdkcontract.v1.SurrogateInteraction.server_stream:type_name -> osmia.sdkcontract.v1.ServerStreamExchange
 	27,  // 21: osmia.sdkcontract.v1.SurrogateInteraction.bidi_stream:type_name -> osmia.sdkcontract.v1.BidiStreamExchange
 	16,  // 22: osmia.sdkcontract.v1.UnaryRequestMatch.idempotency_key:type_name -> osmia.sdkcontract.v1.KeyExpectation
-	63,  // 23: osmia.sdkcontract.v1.UnaryRequestMatch.tenant:type_name -> osmia.v1.TenantKey
-	64,  // 24: osmia.sdkcontract.v1.UnaryRequestMatch.query:type_name -> osmia.v1.QueryRequest
-	65,  // 25: osmia.sdkcontract.v1.UnaryRequestMatch.watch:type_name -> osmia.v1.WatchRequest
-	66,  // 26: osmia.sdkcontract.v1.UnaryRequestMatch.execute_tx:type_name -> osmia.v1.ExecuteTxRequest
-	67,  // 27: osmia.sdkcontract.v1.UnaryRequestMatch.extend:type_name -> osmia.v1.ExtendRequest
-	68,  // 28: osmia.sdkcontract.v1.UnaryRequestMatch.control:type_name -> osmia.v1.ControlRequest
-	69,  // 29: osmia.sdkcontract.v1.UnaryRequestMatch.execute_catalog_tx:type_name -> osmia.v1.ExecuteCatalogTxRequest
-	70,  // 30: osmia.sdkcontract.v1.UnaryRequestMatch.start_job:type_name -> osmia.v1.StartJobRequest
-	71,  // 31: osmia.sdkcontract.v1.UnaryRequestMatch.control_job:type_name -> osmia.v1.ControlJobRequest
-	72,  // 32: osmia.sdkcontract.v1.UnaryRequestMatch.get_server_info:type_name -> osmia.v1.GetServerInfoRequest
-	73,  // 33: osmia.sdkcontract.v1.RpcErrorSpec.code:type_name -> google.rpc.Code
+	64,  // 23: osmia.sdkcontract.v1.UnaryRequestMatch.tenant:type_name -> osmia.v1.TenantKey
+	65,  // 24: osmia.sdkcontract.v1.UnaryRequestMatch.query:type_name -> osmia.v1.QueryRequest
+	66,  // 25: osmia.sdkcontract.v1.UnaryRequestMatch.watch:type_name -> osmia.v1.WatchRequest
+	67,  // 26: osmia.sdkcontract.v1.UnaryRequestMatch.execute_tx:type_name -> osmia.v1.ExecuteTxRequest
+	68,  // 27: osmia.sdkcontract.v1.UnaryRequestMatch.extend:type_name -> osmia.v1.ExtendRequest
+	69,  // 28: osmia.sdkcontract.v1.UnaryRequestMatch.control:type_name -> osmia.v1.ControlRequest
+	70,  // 29: osmia.sdkcontract.v1.UnaryRequestMatch.execute_catalog_tx:type_name -> osmia.v1.ExecuteCatalogTxRequest
+	71,  // 30: osmia.sdkcontract.v1.UnaryRequestMatch.start_job:type_name -> osmia.v1.StartJobRequest
+	72,  // 31: osmia.sdkcontract.v1.UnaryRequestMatch.control_job:type_name -> osmia.v1.ControlJobRequest
+	73,  // 32: osmia.sdkcontract.v1.UnaryRequestMatch.get_server_info:type_name -> osmia.v1.GetServerInfoRequest
+	74,  // 33: osmia.sdkcontract.v1.RpcErrorSpec.code:type_name -> google.rpc.Code
 	55,  // 34: osmia.sdkcontract.v1.RpcErrorSpec.metadata:type_name -> osmia.sdkcontract.v1.RpcErrorSpec.MetadataEntry
 	3,   // 35: osmia.sdkcontract.v1.TransportDisconnectSpec.mode:type_name -> osmia.sdkcontract.v1.DisconnectMode
 	18,  // 36: osmia.sdkcontract.v1.SurrogateResponseMessage.unknown_fields:type_name -> osmia.sdkcontract.v1.UnknownField
-	74,  // 37: osmia.sdkcontract.v1.SurrogateResponseMessage.query:type_name -> osmia.v1.QueryResponse
-	75,  // 38: osmia.sdkcontract.v1.SurrogateResponseMessage.watch:type_name -> osmia.v1.WatchResponse
-	76,  // 39: osmia.sdkcontract.v1.SurrogateResponseMessage.execute_tx:type_name -> osmia.v1.ExecuteTxResponse
-	77,  // 40: osmia.sdkcontract.v1.SurrogateResponseMessage.transaction:type_name -> osmia.v1.TransactionResponse
-	78,  // 41: osmia.sdkcontract.v1.SurrogateResponseMessage.consume:type_name -> osmia.v1.ConsumeResponse
-	79,  // 42: osmia.sdkcontract.v1.SurrogateResponseMessage.extend:type_name -> osmia.v1.ExtendResponse
-	80,  // 43: osmia.sdkcontract.v1.SurrogateResponseMessage.control:type_name -> osmia.v1.ControlResponse
-	81,  // 44: osmia.sdkcontract.v1.SurrogateResponseMessage.execute_catalog_tx:type_name -> osmia.v1.ExecuteCatalogTxResponse
-	82,  // 45: osmia.sdkcontract.v1.SurrogateResponseMessage.start_job:type_name -> osmia.v1.StartJobResponse
-	83,  // 46: osmia.sdkcontract.v1.SurrogateResponseMessage.control_job:type_name -> osmia.v1.ControlJobResponse
-	84,  // 47: osmia.sdkcontract.v1.SurrogateResponseMessage.get_server_info:type_name -> osmia.v1.GetServerInfoResponse
-	85,  // 48: osmia.sdkcontract.v1.SurrogateTerminal.delay:type_name -> google.protobuf.Duration
+	75,  // 37: osmia.sdkcontract.v1.SurrogateResponseMessage.query:type_name -> osmia.v1.QueryResponse
+	76,  // 38: osmia.sdkcontract.v1.SurrogateResponseMessage.watch:type_name -> osmia.v1.WatchResponse
+	77,  // 39: osmia.sdkcontract.v1.SurrogateResponseMessage.execute_tx:type_name -> osmia.v1.ExecuteTxResponse
+	78,  // 40: osmia.sdkcontract.v1.SurrogateResponseMessage.transaction:type_name -> osmia.v1.TransactionResponse
+	79,  // 41: osmia.sdkcontract.v1.SurrogateResponseMessage.consume:type_name -> osmia.v1.ConsumeResponse
+	80,  // 42: osmia.sdkcontract.v1.SurrogateResponseMessage.extend:type_name -> osmia.v1.ExtendResponse
+	81,  // 43: osmia.sdkcontract.v1.SurrogateResponseMessage.control:type_name -> osmia.v1.ControlResponse
+	82,  // 44: osmia.sdkcontract.v1.SurrogateResponseMessage.execute_catalog_tx:type_name -> osmia.v1.ExecuteCatalogTxResponse
+	83,  // 45: osmia.sdkcontract.v1.SurrogateResponseMessage.start_job:type_name -> osmia.v1.StartJobResponse
+	84,  // 46: osmia.sdkcontract.v1.SurrogateResponseMessage.control_job:type_name -> osmia.v1.ControlJobResponse
+	85,  // 47: osmia.sdkcontract.v1.SurrogateResponseMessage.get_server_info:type_name -> osmia.v1.GetServerInfoResponse
+	86,  // 48: osmia.sdkcontract.v1.SurrogateTerminal.delay:type_name -> google.protobuf.Duration
 	21,  // 49: osmia.sdkcontract.v1.SurrogateTerminal.ok_unary:type_name -> osmia.sdkcontract.v1.SurrogateResponseMessage
 	19,  // 50: osmia.sdkcontract.v1.SurrogateTerminal.rpc_error:type_name -> osmia.sdkcontract.v1.RpcErrorSpec
 	20,  // 51: osmia.sdkcontract.v1.SurrogateTerminal.disconnect:type_name -> osmia.sdkcontract.v1.TransportDisconnectSpec
@@ -5345,9 +5901,9 @@ var file_osmia_sdkcontract_v1_contract_proto_depIdxs = []int32{
 	21,  // 57: osmia.sdkcontract.v1.ServerStreamExchange.frames:type_name -> osmia.sdkcontract.v1.SurrogateResponseMessage
 	22,  // 58: osmia.sdkcontract.v1.ServerStreamExchange.terminal:type_name -> osmia.sdkcontract.v1.SurrogateTerminal
 	16,  // 59: osmia.sdkcontract.v1.BidiClientFrameMatch.begin_idempotency_key:type_name -> osmia.sdkcontract.v1.KeyExpectation
-	86,  // 60: osmia.sdkcontract.v1.BidiClientFrameMatch.transaction:type_name -> osmia.v1.TransactionRequest
-	87,  // 61: osmia.sdkcontract.v1.BidiClientFrameMatch.consume:type_name -> osmia.v1.ConsumeRequest
-	85,  // 62: osmia.sdkcontract.v1.BidiStreamStep.delay:type_name -> google.protobuf.Duration
+	87,  // 60: osmia.sdkcontract.v1.BidiClientFrameMatch.transaction:type_name -> osmia.v1.TransactionRequest
+	88,  // 61: osmia.sdkcontract.v1.BidiClientFrameMatch.consume:type_name -> osmia.v1.ConsumeRequest
+	86,  // 62: osmia.sdkcontract.v1.BidiStreamStep.delay:type_name -> google.protobuf.Duration
 	25,  // 63: osmia.sdkcontract.v1.BidiStreamStep.expect_client:type_name -> osmia.sdkcontract.v1.BidiClientFrameMatch
 	21,  // 64: osmia.sdkcontract.v1.BidiStreamStep.send_server:type_name -> osmia.sdkcontract.v1.SurrogateResponseMessage
 	22,  // 65: osmia.sdkcontract.v1.BidiStreamStep.terminate:type_name -> osmia.sdkcontract.v1.SurrogateTerminal
@@ -5372,58 +5928,65 @@ var file_osmia_sdkcontract_v1_contract_proto_depIdxs = []int32{
 	21,  // 84: osmia.sdkcontract.v1.TranscriptServerStreamCall.expect_frames:type_name -> osmia.sdkcontract.v1.SurrogateResponseMessage
 	29,  // 85: osmia.sdkcontract.v1.TranscriptServerStreamCall.expect_terminal:type_name -> osmia.sdkcontract.v1.ExpectedWireOutcome
 	1,   // 86: osmia.sdkcontract.v1.TranscriptOpenBidi.procedure:type_name -> osmia.sdkcontract.v1.RpcProcedure
-	86,  // 87: osmia.sdkcontract.v1.TranscriptSendBidi.transaction:type_name -> osmia.v1.TransactionRequest
-	87,  // 88: osmia.sdkcontract.v1.TranscriptSendBidi.consume:type_name -> osmia.v1.ConsumeRequest
+	87,  // 87: osmia.sdkcontract.v1.TranscriptSendBidi.transaction:type_name -> osmia.v1.TransactionRequest
+	88,  // 88: osmia.sdkcontract.v1.TranscriptSendBidi.consume:type_name -> osmia.v1.ConsumeRequest
 	29,  // 89: osmia.sdkcontract.v1.TranscriptRecvBidi.expect:type_name -> osmia.sdkcontract.v1.ExpectedWireOutcome
-	88,  // 90: osmia.sdkcontract.v1.TranscriptTestServiceCall.freeze_clock:type_name -> osmia.v1.FreezeClockRequest
-	89,  // 91: osmia.sdkcontract.v1.TranscriptTestServiceCall.unfreeze_clock:type_name -> osmia.v1.UnfreezeClockRequest
-	90,  // 92: osmia.sdkcontract.v1.TranscriptTestServiceCall.get_clock:type_name -> osmia.v1.GetClockRequest
-	91,  // 93: osmia.sdkcontract.v1.TranscriptTestServiceCall.advance_clock:type_name -> osmia.v1.AdvanceClockRequest
-	92,  // 94: osmia.sdkcontract.v1.TranscriptTestServiceCall.add_boundary_rule:type_name -> osmia.v1.AddBoundaryRuleRequest
-	93,  // 95: osmia.sdkcontract.v1.TranscriptTestServiceCall.remove_boundary_rule:type_name -> osmia.v1.RemoveBoundaryRuleRequest
-	94,  // 96: osmia.sdkcontract.v1.TranscriptTestServiceCall.clear_boundary_rules:type_name -> osmia.v1.ClearBoundaryRulesRequest
+	89,  // 90: osmia.sdkcontract.v1.TranscriptTestServiceCall.freeze_clock:type_name -> osmia.v1.FreezeClockRequest
+	90,  // 91: osmia.sdkcontract.v1.TranscriptTestServiceCall.unfreeze_clock:type_name -> osmia.v1.UnfreezeClockRequest
+	91,  // 92: osmia.sdkcontract.v1.TranscriptTestServiceCall.get_clock:type_name -> osmia.v1.GetClockRequest
+	92,  // 93: osmia.sdkcontract.v1.TranscriptTestServiceCall.advance_clock:type_name -> osmia.v1.AdvanceClockRequest
+	93,  // 94: osmia.sdkcontract.v1.TranscriptTestServiceCall.add_boundary_rule:type_name -> osmia.v1.AddBoundaryRuleRequest
+	94,  // 95: osmia.sdkcontract.v1.TranscriptTestServiceCall.remove_boundary_rule:type_name -> osmia.v1.RemoveBoundaryRuleRequest
+	95,  // 96: osmia.sdkcontract.v1.TranscriptTestServiceCall.clear_boundary_rules:type_name -> osmia.v1.ClearBoundaryRulesRequest
 	37,  // 97: osmia.sdkcontract.v1.TranscriptTestServiceCall.assert_boundary_rule:type_name -> osmia.sdkcontract.v1.BoundaryRuleAssertion
 	1,   // 98: osmia.sdkcontract.v1.TranscriptAssertQuiescent.forbidden_procedures:type_name -> osmia.sdkcontract.v1.RpcProcedure
 	40,  // 99: osmia.sdkcontract.v1.SdkExpectations.client_options:type_name -> osmia.sdkcontract.v1.SdkClientOptions
 	44,  // 100: osmia.sdkcontract.v1.SdkExpectations.operation:type_name -> osmia.sdkcontract.v1.SdkOperation
 	41,  // 101: osmia.sdkcontract.v1.SdkExpectations.driver_steps:type_name -> osmia.sdkcontract.v1.SdkDriverStep
 	45,  // 102: osmia.sdkcontract.v1.SdkExpectations.outcome:type_name -> osmia.sdkcontract.v1.SdkOutcomeAssertion
-	85,  // 103: osmia.sdkcontract.v1.SdkDriverStep.advance_sdk_clock:type_name -> google.protobuf.Duration
-	42,  // 104: osmia.sdkcontract.v1.SdkDriverStep.advance_until_next_rpc:type_name -> osmia.sdkcontract.v1.AdvanceSdkClockUntilNextRpc
-	43,  // 105: osmia.sdkcontract.v1.SdkDriverStep.assert_quiescent:type_name -> osmia.sdkcontract.v1.SdkQuiescenceCheck
-	85,  // 106: osmia.sdkcontract.v1.AdvanceSdkClockUntilNextRpc.step:type_name -> google.protobuf.Duration
-	85,  // 107: osmia.sdkcontract.v1.AdvanceSdkClockUntilNextRpc.max_total:type_name -> google.protobuf.Duration
-	85,  // 108: osmia.sdkcontract.v1.SdkQuiescenceCheck.advance_sdk_clock:type_name -> google.protobuf.Duration
-	1,   // 109: osmia.sdkcontract.v1.SdkQuiescenceCheck.forbidden_procedures:type_name -> osmia.sdkcontract.v1.RpcProcedure
-	63,  // 110: osmia.sdkcontract.v1.SdkOperation.tenant:type_name -> osmia.v1.TenantKey
-	85,  // 111: osmia.sdkcontract.v1.SdkOperation.idempotency_ttl:type_name -> google.protobuf.Duration
-	85,  // 112: osmia.sdkcontract.v1.SdkOperation.caller_deadline:type_name -> google.protobuf.Duration
-	85,  // 113: osmia.sdkcontract.v1.SdkOperation.watch_debounce:type_name -> google.protobuf.Duration
-	85,  // 114: osmia.sdkcontract.v1.SdkOperation.consumer_handler_timeout:type_name -> google.protobuf.Duration
-	61,  // 115: osmia.sdkcontract.v1.SdkOperation.steps:type_name -> osmia.v1.SqlStep
-	19,  // 116: osmia.sdkcontract.v1.SdkOutcomeAssertion.expected_error:type_name -> osmia.sdkcontract.v1.RpcErrorSpec
-	95,  // 117: osmia.sdkcontract.v1.SdkOutcomeAssertion.expected_rows:type_name -> osmia.v1.Row
-	73,  // 118: osmia.sdkcontract.v1.ErrorCoverageClaim.code_only_row:type_name -> google.rpc.Code
-	73,  // 119: osmia.sdkcontract.v1.ErrorCoverageClaim.code_fallback:type_name -> google.rpc.Code
-	73,  // 120: osmia.sdkcontract.v1.ErrorCoverageClaim.other_fallback:type_name -> google.rpc.Code
-	4,   // 121: osmia.sdkcontract.v1.ErrorCoverageClaim.condition:type_name -> osmia.sdkcontract.v1.RetryCondition
-	13,  // 122: osmia.sdkcontract.v1.LoadScriptRequest.script:type_name -> osmia.sdkcontract.v1.SurrogateScript
-	51,  // 123: osmia.sdkcontract.v1.FinishScriptResponse.exchanges:type_name -> osmia.sdkcontract.v1.RecordedExchange
-	52,  // 124: osmia.sdkcontract.v1.FinishScriptResponse.violations:type_name -> osmia.sdkcontract.v1.ScriptViolation
-	1,   // 125: osmia.sdkcontract.v1.RecordedExchange.procedure:type_name -> osmia.sdkcontract.v1.RpcProcedure
-	60,  // 126: osmia.sdkcontract.v1.RecordedExchange.request_headers:type_name -> osmia.sdkcontract.v1.RecordedExchange.RequestHeadersEntry
-	1,   // 127: osmia.sdkcontract.v1.ScriptViolation.procedure:type_name -> osmia.sdkcontract.v1.RpcProcedure
-	47,  // 128: osmia.sdkcontract.v1.SurrogateControlService.LoadScript:input_type -> osmia.sdkcontract.v1.LoadScriptRequest
-	49,  // 129: osmia.sdkcontract.v1.SurrogateControlService.FinishScript:input_type -> osmia.sdkcontract.v1.FinishScriptRequest
-	53,  // 130: osmia.sdkcontract.v1.SurrogateControlService.Reset:input_type -> osmia.sdkcontract.v1.ResetRequest
-	48,  // 131: osmia.sdkcontract.v1.SurrogateControlService.LoadScript:output_type -> osmia.sdkcontract.v1.LoadScriptResponse
-	50,  // 132: osmia.sdkcontract.v1.SurrogateControlService.FinishScript:output_type -> osmia.sdkcontract.v1.FinishScriptResponse
-	54,  // 133: osmia.sdkcontract.v1.SurrogateControlService.Reset:output_type -> osmia.sdkcontract.v1.ResetResponse
-	131, // [131:134] is the sub-list for method output_type
-	128, // [128:131] is the sub-list for method input_type
-	128, // [128:128] is the sub-list for extension type_name
-	128, // [128:128] is the sub-list for extension extendee
-	0,   // [0:128] is the sub-list for field type_name
+	44,  // 103: osmia.sdkcontract.v1.SdkExpectations.operations:type_name -> osmia.sdkcontract.v1.SdkOperation
+	86,  // 104: osmia.sdkcontract.v1.SdkDriverStep.advance_sdk_clock:type_name -> google.protobuf.Duration
+	42,  // 105: osmia.sdkcontract.v1.SdkDriverStep.advance_until_next_rpc:type_name -> osmia.sdkcontract.v1.AdvanceSdkClockUntilNextRpc
+	43,  // 106: osmia.sdkcontract.v1.SdkDriverStep.assert_quiescent:type_name -> osmia.sdkcontract.v1.SdkQuiescenceCheck
+	86,  // 107: osmia.sdkcontract.v1.AdvanceSdkClockUntilNextRpc.step:type_name -> google.protobuf.Duration
+	86,  // 108: osmia.sdkcontract.v1.AdvanceSdkClockUntilNextRpc.max_total:type_name -> google.protobuf.Duration
+	86,  // 109: osmia.sdkcontract.v1.SdkQuiescenceCheck.advance_sdk_clock:type_name -> google.protobuf.Duration
+	1,   // 110: osmia.sdkcontract.v1.SdkQuiescenceCheck.forbidden_procedures:type_name -> osmia.sdkcontract.v1.RpcProcedure
+	64,  // 111: osmia.sdkcontract.v1.SdkOperation.tenant:type_name -> osmia.v1.TenantKey
+	86,  // 112: osmia.sdkcontract.v1.SdkOperation.idempotency_ttl:type_name -> google.protobuf.Duration
+	86,  // 113: osmia.sdkcontract.v1.SdkOperation.caller_deadline:type_name -> google.protobuf.Duration
+	86,  // 114: osmia.sdkcontract.v1.SdkOperation.watch_debounce:type_name -> google.protobuf.Duration
+	86,  // 115: osmia.sdkcontract.v1.SdkOperation.consumer_handler_timeout:type_name -> google.protobuf.Duration
+	62,  // 116: osmia.sdkcontract.v1.SdkOperation.steps:type_name -> osmia.v1.SqlStep
+	45,  // 117: osmia.sdkcontract.v1.SdkOperation.expect:type_name -> osmia.sdkcontract.v1.SdkOutcomeAssertion
+	86,  // 118: osmia.sdkcontract.v1.SdkOperation.lease_duration:type_name -> google.protobuf.Duration
+	86,  // 119: osmia.sdkcontract.v1.SdkOperation.shutdown_grace:type_name -> google.protobuf.Duration
+	60,  // 120: osmia.sdkcontract.v1.SdkOperation.raw_param_inputs:type_name -> osmia.sdkcontract.v1.SdkOperation.RawParamInputsEntry
+	86,  // 121: osmia.sdkcontract.v1.SdkOperation.clock_advance:type_name -> google.protobuf.Duration
+	19,  // 122: osmia.sdkcontract.v1.SdkOutcomeAssertion.expected_error:type_name -> osmia.sdkcontract.v1.RpcErrorSpec
+	96,  // 123: osmia.sdkcontract.v1.SdkOutcomeAssertion.expected_rows:type_name -> osmia.v1.Row
+	97,  // 124: osmia.sdkcontract.v1.SdkOutcomeAssertion.expected_row_errors:type_name -> osmia.v1.RowError
+	74,  // 125: osmia.sdkcontract.v1.ErrorCoverageClaim.code_only_row:type_name -> google.rpc.Code
+	74,  // 126: osmia.sdkcontract.v1.ErrorCoverageClaim.code_fallback:type_name -> google.rpc.Code
+	74,  // 127: osmia.sdkcontract.v1.ErrorCoverageClaim.other_fallback:type_name -> google.rpc.Code
+	4,   // 128: osmia.sdkcontract.v1.ErrorCoverageClaim.condition:type_name -> osmia.sdkcontract.v1.RetryCondition
+	13,  // 129: osmia.sdkcontract.v1.LoadScriptRequest.script:type_name -> osmia.sdkcontract.v1.SurrogateScript
+	51,  // 130: osmia.sdkcontract.v1.FinishScriptResponse.exchanges:type_name -> osmia.sdkcontract.v1.RecordedExchange
+	52,  // 131: osmia.sdkcontract.v1.FinishScriptResponse.violations:type_name -> osmia.sdkcontract.v1.ScriptViolation
+	1,   // 132: osmia.sdkcontract.v1.RecordedExchange.procedure:type_name -> osmia.sdkcontract.v1.RpcProcedure
+	61,  // 133: osmia.sdkcontract.v1.RecordedExchange.request_headers:type_name -> osmia.sdkcontract.v1.RecordedExchange.RequestHeadersEntry
+	1,   // 134: osmia.sdkcontract.v1.ScriptViolation.procedure:type_name -> osmia.sdkcontract.v1.RpcProcedure
+	47,  // 135: osmia.sdkcontract.v1.SurrogateControlService.LoadScript:input_type -> osmia.sdkcontract.v1.LoadScriptRequest
+	49,  // 136: osmia.sdkcontract.v1.SurrogateControlService.FinishScript:input_type -> osmia.sdkcontract.v1.FinishScriptRequest
+	53,  // 137: osmia.sdkcontract.v1.SurrogateControlService.Reset:input_type -> osmia.sdkcontract.v1.ResetRequest
+	48,  // 138: osmia.sdkcontract.v1.SurrogateControlService.LoadScript:output_type -> osmia.sdkcontract.v1.LoadScriptResponse
+	50,  // 139: osmia.sdkcontract.v1.SurrogateControlService.FinishScript:output_type -> osmia.sdkcontract.v1.FinishScriptResponse
+	54,  // 140: osmia.sdkcontract.v1.SurrogateControlService.Reset:output_type -> osmia.sdkcontract.v1.ResetResponse
+	138, // [138:141] is the sub-list for method output_type
+	135, // [135:138] is the sub-list for method input_type
+	135, // [135:135] is the sub-list for extension type_name
+	135, // [135:135] is the sub-list for extension extendee
+	0,   // [0:135] is the sub-list for field type_name
 }
 
 func init() { file_osmia_sdkcontract_v1_contract_proto_init() }
@@ -5548,7 +6111,7 @@ func file_osmia_sdkcontract_v1_contract_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_sdkcontract_v1_contract_proto_rawDesc), len(file_osmia_sdkcontract_v1_contract_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   56,
+			NumMessages:   57,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

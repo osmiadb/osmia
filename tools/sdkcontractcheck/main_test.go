@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func writeFile(t *testing.T, root, rel, content string) {
@@ -1231,5 +1235,651 @@ func TestRunRepoSpecAndExitCodes(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{badDir}, &stdout, &stderr); code != exitBroken {
 		t.Fatalf("run(badDir) = %d, want %d", code, exitBroken)
+	}
+}
+
+func TestCheckDirSdkExpectationsValidationTable(t *testing.T) {
+	t.Parallel()
+	wrapSuite := func(sdkExp string) string {
+		return `{"schema_version":1,"suite_id":"s","description":"d","scenarios":[{"id":"sc","description":"d","server_script":{"real_in_memory":{}},"sdk_expectations":` + sdkExp + `}]}`
+	}
+	validSHA := strings.Repeat("0a", 32)
+	upperSHA := strings.Repeat("A", 64)
+	shortSHA := strings.Repeat("0", 63)
+	longSHA := strings.Repeat("0", 65)
+	nonHexSHA := "g" + strings.Repeat("0", 63)
+	entropy32 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	entropy31 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 31))
+	entropy33 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 33))
+	fp64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 64))
+	fp65 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 65))
+
+	cases := []struct {
+		name   string
+		sdkExp string
+		want   string
+	}{
+		// Positive cases.
+		{
+			name: "multi_op_slots_background_and_full_assertions_valid",
+			sdkExp: `{
+				"operations": [
+					{
+						"kind": "ExecuteTx",
+						"background": true,
+						"capture_watermark_slot": "wm1",
+						"capture_job_id_slot": "job1",
+						"capture_page_token_slot": "tok1",
+						"capture_receipt_slot": "rec1",
+						"entropy": "` + entropy32 + `",
+						"lease_duration": "10s",
+						"shutdown_grace": "5s",
+						"clock_advance": "1s",
+						"raw_param_inputs": { "tenant_id": " t1 ", "x": "42" },
+						"client_id": "worker_1",
+						"expect": {
+							"expected_next_page_token": "p2",
+							"expected_prev_page_token": "p0",
+							"expected_watermark": "literal_wm",
+							"expected_server_version": "1.2.3",
+							"expected_feature_level": 2,
+							"check_feature_level": true,
+							"expected_generated_token": "tok_abc",
+							"expected_token_sha256": "` + validSHA + `",
+							"expected_matched_count": 3,
+							"expected_changed_count": 2,
+							"check_counts": true,
+							"expected_returned_row_indices": [0, 2],
+							"expected_row_errors": [{ "row_index": 1, "reason": "UNIQUE_VIOLATION" }],
+							"expected_job_state": "SUCCEEDED",
+							"expected_changed": true,
+							"check_changed": true,
+							"expected_control_count": 1,
+							"check_control_count": true,
+							"expect_non_empty_job_id": true,
+							"expected_idempotency_fingerprint": "` + fp64 + `",
+							"expected_deliver_count": 2,
+							"expected_max_deliver": 5,
+							"expected_is_last_attempt": true,
+							"check_is_last_attempt": true,
+							"expected_column_types": ["public.money"],
+							"expect_non_nil_empty_collections": true,
+							"check_rows": true,
+							"check_callback_runs": true,
+							"check_replayed": true,
+							"expected_result_count": 2,
+							"check_result_count": true
+						}
+					},
+					{
+						"kind": "Watch",
+						"after_watermark": "$slot:wm1",
+						"min_watermark": "$slot:wm1",
+						"page_token": "$slot:tok1",
+						"job_id": "$slot:job1",
+						"receipt": "$slot:rec1",
+						"expect": {
+							"expected_watermark": "$slot:wm1",
+							"expect_empty_next_page_token": true,
+							"expect_empty_prev_page_token": true,
+							"check_feature_level": true,
+							"check_counts": true,
+							"check_changed": true,
+							"check_control_count": true,
+							"check_is_last_attempt": true,
+							"check_result_count": true
+						}
+					}
+				]
+			}`,
+		},
+		{
+			name: "multi_op_non_final_expect_with_outcome_referencing_slot_valid",
+			sdkExp: `{
+				"operations": [
+					{
+						"kind": "ExecuteTx",
+						"capture_watermark_slot": "wm1",
+						"expect": { "expected_callback_runs": 2, "expected_replayed": true, "expected_rows": [{}] }
+					},
+					{
+						"kind": "Watch",
+						"after_watermark": "$slot:wm1"
+					}
+				],
+				"outcome": {
+					"expected_watermark": "$slot:wm1",
+					"expect_non_empty_watermark": false
+				}
+			}`,
+		},
+		{
+			name: "single_op_capture_referenced_by_outcome_valid",
+			sdkExp: `{
+				"operation": {
+					"kind": "ExecuteTx",
+					"capture_watermark_slot": "wm1"
+				},
+				"outcome": {
+					"expected_watermark": "$slot:wm1"
+				}
+			}`,
+		},
+		{
+			name: "literal_inputs_and_non_empty_watermark_valid",
+			sdkExp: `{
+				"operation": {
+					"kind": "Watch",
+					"after_watermark": "wm_literal",
+					"min_watermark": "wm_literal",
+					"page_token": "pt_literal",
+					"job_id": "job_literal",
+					"receipt": "rec_literal"
+				},
+				"outcome": {
+					"expect_non_empty_watermark": true
+				}
+			}`,
+		},
+		{
+			name:   "real_server_connect_op_valid",
+			sdkExp: `{"operation":{"kind":"Connect"}}`,
+		},
+
+		// Driver step invariants.
+		{
+			name:   "driver_step_unset",
+			sdkExp: `{"driver_steps":[{}]}`,
+			want:   "sdk_expectations.driver_steps[0].step must be set",
+		},
+		{
+			name:   "driver_step_advance_sdk_clock_zero",
+			sdkExp: `{"driver_steps":[{"advance_sdk_clock":"0s"}]}`,
+			want:   "advance_sdk_clock must be positive",
+		},
+		{
+			name:   "driver_step_advance_until_step_zero",
+			sdkExp: `{"driver_steps":[{"advance_until_next_rpc":{"step":"0s","max_total":"1s"}}]}`,
+			want:   "advance_until_next_rpc requires step > 0 and max_total >= step",
+		},
+		{
+			name:   "driver_step_advance_until_max_lt_step",
+			sdkExp: `{"driver_steps":[{"advance_until_next_rpc":{"step":"2s","max_total":"1s"}}]}`,
+			want:   "advance_until_next_rpc requires step > 0 and max_total >= step",
+		},
+		{
+			name:   "driver_step_advance_until_equal_valid",
+			sdkExp: `{"driver_steps":[{"advance_until_next_rpc":{"step":"1s","max_total":"1s"}}]}`,
+		},
+		{
+			name:   "driver_step_await_empty_gate",
+			sdkExp: `{"driver_steps":[{"await_handler_gate":""}]}`,
+			want:   "await_handler_gate must not be empty",
+		},
+		{
+			name:   "driver_step_assert_quiescent_negative",
+			sdkExp: `{"driver_steps":[{"assert_quiescent":{"advance_sdk_clock":"-1s"}}]}`,
+			want:   "assert_quiescent.advance_sdk_clock must not be negative",
+		},
+		{
+			name:   "driver_step_assert_quiescent_zero_valid",
+			sdkExp: `{"driver_steps":[{"assert_quiescent":{"advance_sdk_clock":"0s"}}]}`,
+		},
+		{
+			name:   "driver_step_assert_quiescent_unspecified_proc",
+			sdkExp: `{"driver_steps":[{"assert_quiescent":{"forbidden_procedures":["RPC_PROCEDURE_UNSPECIFIED"]}}]}`,
+			want:   "forbidden_procedures[0] must not be RPC_PROCEDURE_UNSPECIFIED",
+		},
+
+		// Mutual exclusion and operation structure.
+		{
+			name:   "operation_and_operations_mutually_exclusive",
+			sdkExp: `{"operation":{"kind":"ExecuteTx"},"operations":[{"kind":"QueryPage"}]}`,
+			want:   "sdk_expectations.operation and sdk_expectations.operations are mutually exclusive",
+		},
+		{
+			name:   "single_operation_empty_kind",
+			sdkExp: `{"operation":{}}`,
+			want:   "sdk_expectations.operation.kind must not be empty",
+		},
+		{
+			name:   "operations_empty_kind",
+			sdkExp: `{"operations":[{"kind":"   "}]}`,
+			want:   "sdk_expectations.operations[0].kind must not be empty",
+		},
+		{
+			name:   "single_operation_background_forbidden",
+			sdkExp: `{"operation":{"kind":"Consume","background":true}}`,
+			want:   "sdk_expectations.operation.background must be false on a single operation",
+		},
+		{
+			name:   "last_operation_background_forbidden",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx"},{"kind":"Consume","background":true}]}`,
+			want:   "sdk_expectations.operations[1].background must be false on the last operation",
+		},
+		{
+			name:   "last_operation_expect_and_outcome_forbidden",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx"},{"kind":"Watch","expect":{"check_counts":true}}],"outcome":{"check_counts":true}}`,
+			want:   "sdk_expectations.operations[1].expect must not be set on the last operation when sdk_expectations.outcome is set",
+		},
+		{
+			name:   "single_operation_expect_forbidden",
+			sdkExp: `{"operation":{"kind":"ExecuteTx","expect":{"check_counts":true}}}`,
+			want:   "sdk_expectations.operation.expect must not be set on a single operation; use sdk_expectations.outcome",
+		},
+
+		// SDK-expectation slot capture validation.
+		{
+			name:   "capture_whitespace_slot_name",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_watermark_slot":"   "}]}`,
+			want:   `capture_watermark_slot: invalid slot name "   "`,
+		},
+		{
+			name:   "capture_slot_prefix_in_name",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_job_id_slot":"$slot:job1"}]}`,
+			want:   `capture_job_id_slot: invalid slot name "$slot:job1"`,
+		},
+		{
+			name:   "capture_duplicate_same_kind",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_watermark_slot":"wm1"},{"kind":"ExecuteTx","capture_watermark_slot":"wm1"}]}`,
+			want:   `capture_watermark_slot: duplicate capture for slot "wm1"`,
+		},
+		{
+			name:   "capture_redefined_conflicting_kind",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_watermark_slot":"s1","capture_page_token_slot":"s1"}]}`,
+			want:   `capture_page_token_slot: slot "s1" redefined with kind page_token (previously watermark)`,
+		},
+		{
+			name:   "capture_receipt_slot_invalid_name",
+			sdkExp: `{"operations":[{"kind":"Consume","capture_receipt_slot":"bad name"}]}`,
+			want:   `capture_receipt_slot: invalid slot name "bad name"`,
+		},
+
+		// SDK-expectation slot reference validation (define-before-use + kind).
+		{
+			name:   "ref_empty_slot_name",
+			sdkExp: `{"operations":[{"kind":"Watch","after_watermark":"$slot:"}]}`,
+			want:   "after_watermark: empty slot reference",
+		},
+		{
+			name:   "ref_after_watermark_undefined",
+			sdkExp: `{"operations":[{"kind":"Watch","after_watermark":"$slot:wm1"}]}`,
+			want:   `after_watermark: slot "wm1" is used before it is defined`,
+		},
+		{
+			name:   "ref_after_watermark_wrong_kind",
+			sdkExp: `{"operations":[{"kind":"StartJob","capture_job_id_slot":"j1"},{"kind":"Watch","after_watermark":"$slot:j1"}]}`,
+			want:   `after_watermark: slot "j1" has kind job_id, want watermark`,
+		},
+		{
+			name:   "ref_min_watermark_wrong_kind",
+			sdkExp: `{"operations":[{"kind":"StartJob","capture_job_id_slot":"j1"},{"kind":"QueryPage","min_watermark":"$slot:j1"}]}`,
+			want:   `min_watermark: slot "j1" has kind job_id, want watermark`,
+		},
+		{
+			name:   "ref_page_token_wrong_kind",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_watermark_slot":"wm1"},{"kind":"QueryPage","page_token":"$slot:wm1"}]}`,
+			want:   `page_token: slot "wm1" has kind watermark, want page_token`,
+		},
+		{
+			name:   "ref_job_id_wrong_kind",
+			sdkExp: `{"operations":[{"kind":"QueryPage","capture_page_token_slot":"p1"},{"kind":"WaitJob","job_id":"$slot:p1"}]}`,
+			want:   `job_id: slot "p1" has kind page_token, want job_id`,
+		},
+		{
+			name:   "ref_receipt_wrong_kind",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_watermark_slot":"wm1"},{"kind":"ExtendScheduled","receipt":"$slot:wm1"}]}`,
+			want:   `receipt: slot "wm1" has kind watermark, want receipt`,
+		},
+		{
+			name:   "ref_op_expect_cannot_reference_same_op_capture",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","capture_watermark_slot":"wm1","expect":{"expected_watermark":"$slot:wm1"}}]}`,
+			want:   `sdk_expectations.operations[0].expect.expected_watermark: slot "wm1" is used before it is defined`,
+		},
+		{
+			name:   "ref_outcome_expected_watermark_undefined",
+			sdkExp: `{"outcome":{"expected_watermark":"$slot:missing"}}`,
+			want:   `sdk_expectations.outcome.expected_watermark: slot "missing" is used before it is defined`,
+		},
+		{
+			name:   "ref_outcome_expected_watermark_wrong_kind",
+			sdkExp: `{"operation":{"kind":"StartJob","capture_job_id_slot":"j1"},"outcome":{"expected_watermark":"$slot:j1"}}`,
+			want:   `sdk_expectations.outcome.expected_watermark: slot "j1" has kind job_id, want watermark`,
+		},
+
+		// Field-level invariants on SdkOperation.
+		{
+			name:   "entropy_wrong_length_short",
+			sdkExp: `{"operation":{"kind":"GenerateStaticToken","entropy":"` + entropy31 + `"}}`,
+			want:   "entropy must be 32 bytes when set, got 31",
+		},
+		{
+			name:   "entropy_wrong_length_long",
+			sdkExp: `{"operation":{"kind":"GenerateStaticToken","entropy":"` + entropy33 + `"}}`,
+			want:   "entropy must be 32 bytes when set, got 33",
+		},
+		{
+			name:   "lease_duration_zero",
+			sdkExp: `{"operation":{"kind":"ExtendScheduled","lease_duration":"0s"}}`,
+			want:   "lease_duration must be positive",
+		},
+		{
+			name:   "shutdown_grace_negative",
+			sdkExp: `{"operation":{"kind":"Consume","shutdown_grace":"-1s"}}`,
+			want:   "shutdown_grace must be positive",
+		},
+		{
+			name:   "clock_advance_zero",
+			sdkExp: `{"operation":{"kind":"AdvanceClock","clock_advance":"0s"}}`,
+			want:   "clock_advance must be positive",
+		},
+		{
+			name:   "raw_param_inputs_empty_key",
+			sdkExp: `{"operation":{"kind":"QueryPage","raw_param_inputs":{"":"v"}}}`,
+			want:   "raw_param_inputs must not contain an empty key",
+		},
+
+		// Field-level invariants on SdkOutcomeAssertion (both outcome and per-op expect).
+		{
+			name:   "per_op_expect_validated_via_shared_helper",
+			sdkExp: `{"operations":[{"kind":"QueryPage","expect":{"expect_empty_next_page_token":true,"expected_next_page_token":"p2"}}]}`,
+			want:   "sdk_expectations.operations[0].expect.expect_empty_next_page_token cannot be true when expected_next_page_token is set",
+		},
+		{
+			name:   "per_op_expect_expected_error_ok",
+			sdkExp: `{"operations":[{"kind":"ExecuteTx","expect":{"expected_error":{"code":"OK"}}}]}`,
+			want:   "sdk_expectations.operations[0].expect.expected_error.code must not be OK",
+		},
+		{
+			name:   "expect_empty_next_page_token_conflict",
+			sdkExp: `{"outcome":{"expect_empty_next_page_token":true,"expected_next_page_token":"tok"}}`,
+			want:   "expect_empty_next_page_token cannot be true when expected_next_page_token is set",
+		},
+		{
+			name:   "expect_empty_prev_page_token_conflict",
+			sdkExp: `{"outcome":{"expect_empty_prev_page_token":true,"expected_prev_page_token":"tok"}}`,
+			want:   "expect_empty_prev_page_token cannot be true when expected_prev_page_token is set",
+		},
+		{
+			name:   "expect_non_empty_watermark_conflict",
+			sdkExp: `{"outcome":{"expect_non_empty_watermark":true,"expected_watermark":"wm"}}`,
+			want:   "expect_non_empty_watermark cannot be true when expected_watermark is set",
+		},
+		{
+			name:   "expected_feature_level_without_check_flag",
+			sdkExp: `{"outcome":{"expected_feature_level":1}}`,
+			want:   "expected_feature_level requires check_feature_level = true",
+		},
+		{
+			name:   "expected_matched_count_without_check_flag",
+			sdkExp: `{"outcome":{"expected_matched_count":1}}`,
+			want:   "expected_matched_count and expected_changed_count require check_counts = true",
+		},
+		{
+			name:   "expected_changed_count_without_check_flag",
+			sdkExp: `{"outcome":{"expected_changed_count":1}}`,
+			want:   "expected_matched_count and expected_changed_count require check_counts = true",
+		},
+		{
+			name:   "expected_changed_without_check_flag",
+			sdkExp: `{"outcome":{"expected_changed":true}}`,
+			want:   "expected_changed requires check_changed = true",
+		},
+		{
+			name:   "expected_control_count_without_check_flag",
+			sdkExp: `{"outcome":{"expected_control_count":1}}`,
+			want:   "expected_control_count requires check_control_count = true",
+		},
+		{
+			name:   "expected_is_last_attempt_without_check_flag",
+			sdkExp: `{"outcome":{"expected_is_last_attempt":true}}`,
+			want:   "expected_is_last_attempt requires check_is_last_attempt = true",
+		},
+		{
+			name:   "expected_result_count_without_check_flag",
+			sdkExp: `{"outcome":{"expected_result_count":1}}`,
+			want:   "expected_result_count requires check_result_count = true",
+		},
+		{
+			name:   "expected_token_sha256_uppercase",
+			sdkExp: `{"outcome":{"expected_token_sha256":"` + upperSHA + `"}}`,
+			want:   "expected_token_sha256 must be 64 lowercase hexadecimal characters",
+		},
+		{
+			name:   "expected_token_sha256_short",
+			sdkExp: `{"outcome":{"expected_token_sha256":"` + shortSHA + `"}}`,
+			want:   "expected_token_sha256 must be 64 lowercase hexadecimal characters",
+		},
+		{
+			name:   "expected_token_sha256_long",
+			sdkExp: `{"outcome":{"expected_token_sha256":"` + longSHA + `"}}`,
+			want:   "expected_token_sha256 must be 64 lowercase hexadecimal characters",
+		},
+		{
+			name:   "expected_token_sha256_non_hex",
+			sdkExp: `{"outcome":{"expected_token_sha256":"` + nonHexSHA + `"}}`,
+			want:   "expected_token_sha256 must be 64 lowercase hexadecimal characters",
+		},
+		{
+			name:   "expected_idempotency_fingerprint_too_long",
+			sdkExp: `{"outcome":{"expected_idempotency_fingerprint":"` + fp65 + `"}}`,
+			want:   "expected_idempotency_fingerprint must be at most 64 bytes, got 65",
+		},
+		{
+			name:   "expected_row_errors_empty_reason",
+			sdkExp: `{"outcome":{"expected_row_errors":[{"row_index":0,"reason":"  "}]}}`,
+			want:   "expected_row_errors[0].reason must not be empty",
+		},
+		{
+			name:   "expected_column_types_empty_element",
+			sdkExp: `{"outcome":{"expected_column_types":["public.money",""]}}`,
+			want:   "expected_column_types[1] must not be empty",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
+			writeFile(t, dir, "suites/s.json", wrapSuite(tc.sdkExp))
+			problems, err := checkDir(dir)
+			if err != nil {
+				t.Fatalf("checkDir: %v", err)
+			}
+			if tc.want == "" {
+				if len(problems) != 0 {
+					t.Fatalf("unexpected problems: %+v", problems)
+				}
+				return
+			}
+			assertHasProblem(t, problems, tc.want)
+		})
+	}
+}
+
+func TestCheckScenarioSdkExpectationsStructInvariants(t *testing.T) {
+	t.Parallel()
+	t.Run("nil_operation_in_operations", func(t *testing.T) {
+		t.Parallel()
+		sc := &contractv1.Scenario{
+			Id:           "nil_op",
+			Description:  "d",
+			ServerScript: &contractv1.ServerScript{Backend: &contractv1.ServerScript_RealInMemory{RealInMemory: &contractv1.RealServerSetup{}}},
+			SdkExpectations: &contractv1.SdkExpectations{
+				Operations: []*contractv1.SdkOperation{nil},
+			},
+		}
+		problems := checkScenario("suites/s.json", 0, sc, map[scenarioID]relPath{})
+		assertHasProblem(t, problems, "sdk_expectations.operations[0] must not be nil")
+	})
+
+	t.Run("invalid_protobuf_duration", func(t *testing.T) {
+		t.Parallel()
+		sc := &contractv1.Scenario{
+			Id:           "bad_dur",
+			Description:  "d",
+			ServerScript: &contractv1.ServerScript{Backend: &contractv1.ServerScript_RealInMemory{RealInMemory: &contractv1.RealServerSetup{}}},
+			SdkExpectations: &contractv1.SdkExpectations{
+				Operation: &contractv1.SdkOperation{
+					Kind:          "ExtendScheduled",
+					LeaseDuration: &durationpb.Duration{Seconds: 1, Nanos: -1},
+				},
+			},
+		}
+		problems := checkScenario("suites/s.json", 0, sc, map[scenarioID]relPath{})
+		assertHasProblem(t, problems, "sdk_expectations.operation.lease_duration must be a valid positive duration")
+	})
+
+	t.Run("transcript_slot_isolated_from_sdk_slot", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
+		writeFile(t, dir, "suites/s.json", `{
+			"schema_version": 1,
+			"suite_id": "s",
+			"description": "d",
+			"scenarios": [{
+				"id": "isolated_slots",
+				"description": "d",
+				"server_script": { "real_in_memory": {} },
+				"client_transcript": [{
+					"step_id": "tx",
+					"unary_call": {
+						"procedure": "RPC_PROCEDURE_EXECUTE_TX",
+						"request": { "execute_tx": {} },
+						"expect": { "ok_message": { "execute_tx": {} }, "capture_watermark_slot": "wm_tx" }
+					}
+				}],
+				"sdk_expectations": {
+					"operations": [{
+						"kind": "Watch",
+						"after_watermark": "$slot:wm_tx"
+					}]
+				}
+			}]
+		}`)
+		problems, err := checkDir(dir)
+		if err != nil {
+			t.Fatalf("checkDir: %v", err)
+		}
+		assertHasProblem(t, problems, `after_watermark: slot "wm_tx" is used before it is defined`)
+	})
+}
+
+func TestCheckDirSurrogateHandshakeRule(t *testing.T) {
+	t.Parallel()
+	execInteraction := `{"interaction_id":"tx1","procedure":"RPC_PROCEDURE_EXECUTE_TX","unary":{"request":{"execute_tx":{}},"outcome":{"ok_unary":{"execute_tx":{}}}}}`
+	infoRequired := `{"interaction_id":"info1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`
+	infoOptional := `{"interaction_id":"info1","procedure":"RPC_PROCEDURE_GET_SERVER_INFO","optional":true,"unary":{"request":{"get_server_info":{}},"outcome":{"ok_unary":{"get_server_info":{}}}}}`
+	wrapSurrogate := func(interactions, sdkExp string) string {
+		expField := ""
+		if sdkExp != "" {
+			expField = `,"sdk_expectations":` + sdkExp
+		}
+		return `{"schema_version":1,"suite_id":"s","description":"d","scenarios":[{"id":"sc","description":"d","server_script":{"surrogate":{"match_mode":"SURROGATE_MATCH_MODE_STRICT_ORDER","interactions":[` + interactions + `]}}` + expField + `}]}`
+	}
+
+	const (
+		wantMissing  = "surrogate.interactions must include RPC_PROCEDURE_GET_SERVER_INFO"
+		wantOptional = "RPC_PROCEDURE_GET_SERVER_INFO must be omitted or optional = true for ordinary operations"
+	)
+
+	cases := []struct {
+		name         string
+		interactions string
+		sdkExp       string
+		want         string
+	}{
+		{
+			name:         "ordinary_single_op_optional_get_server_info_valid",
+			interactions: infoOptional + `,` + execInteraction,
+			sdkExp:       `{"operation":{"kind":"ExecuteTx"}}`,
+		},
+		{
+			name:         "ordinary_single_op_omitted_get_server_info_valid",
+			interactions: execInteraction,
+			sdkExp:       `{"operation":{"kind":"ExecuteTx"}}`,
+		},
+		{
+			name:         "required_feature_level_with_get_server_info_valid",
+			interactions: infoRequired + `,` + execInteraction,
+			sdkExp:       `{"client_options":{"required_feature_level":2},"operation":{"kind":"ExecuteTx"}}`,
+		},
+		{
+			name:         "connect_op_with_get_server_info_valid",
+			interactions: infoRequired,
+			sdkExp:       `{"operation":{"kind":"Connect"}}`,
+		},
+		{
+			name:         "get_server_info_op_with_get_server_info_valid",
+			interactions: infoRequired,
+			sdkExp:       `{"operation":{"kind":"GetServerInfo"}}`,
+		},
+		{
+			name:         "transcript_only_surrogate_mandatory_get_server_info_valid",
+			interactions: infoRequired,
+		},
+		{
+			name:         "driver_steps_only_surrogate_mandatory_get_server_info_valid",
+			interactions: infoRequired,
+			sdkExp:       `{"driver_steps":[{"await_handler_gate":"g1"}]}`,
+		},
+		{
+			name:         "required_feature_level_missing_get_server_info_invalid",
+			interactions: execInteraction,
+			sdkExp:       `{"client_options":{"required_feature_level":1},"operation":{"kind":"ExecuteTx"}}`,
+			want:         wantMissing,
+		},
+		{
+			name:         "connect_op_missing_get_server_info_invalid",
+			interactions: execInteraction,
+			sdkExp:       `{"operation":{"kind":"Connect"}}`,
+			want:         wantMissing,
+		},
+		{
+			name:         "get_server_info_op_missing_get_server_info_invalid",
+			interactions: execInteraction,
+			sdkExp:       `{"operation":{"kind":"GetServerInfo"}}`,
+			want:         wantMissing,
+		},
+		{
+			name:         "operations_first_get_server_info_missing_invalid",
+			interactions: execInteraction,
+			sdkExp:       `{"operations":[{"kind":"GetServerInfo"},{"kind":"ExecuteTx"}]}`,
+			want:         wantMissing,
+		},
+		{
+			name:         "ordinary_single_op_mandatory_get_server_info_invalid",
+			interactions: infoRequired + `,` + execInteraction,
+			sdkExp:       `{"operation":{"kind":"ExecuteTx"}}`,
+			want:         wantOptional,
+		},
+		{
+			name:         "ordinary_operations_first_exec_mandatory_get_server_info_invalid",
+			interactions: infoRequired + `,` + execInteraction,
+			sdkExp:       `{"operations":[{"kind":"ExecuteTx"},{"kind":"GetServerInfo"}]}`,
+			want:         wantOptional,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
+			writeFile(t, dir, "suites/s.json", wrapSurrogate(tc.interactions, tc.sdkExp))
+			problems, err := checkDir(dir)
+			if err != nil {
+				t.Fatalf("checkDir: %v", err)
+			}
+			if tc.want == "" {
+				if len(problems) != 0 {
+					t.Fatalf("unexpected problems: %+v", problems)
+				}
+				return
+			}
+			assertHasProblem(t, problems, tc.want)
+		})
 	}
 }

@@ -513,7 +513,9 @@ func validTTLTargetNames(target *syntax.ObjectName) (schema, name string, ok boo
 
 func recordCreateTableTTLSelects(out *stmtOutput, uses catalog.Reader, s *syntax.CreateTable) error {
 	var exprs []syntax.Expr
-	exprs = append(exprs, s.InTupleTTLs...)
+	for _, ttl := range s.InTupleTTLs {
+		exprs = append(exprs, ttl.Expr)
+	}
 	for _, c := range s.Columns {
 		if c.TTL != nil {
 			exprs = append(exprs, c.TTL)

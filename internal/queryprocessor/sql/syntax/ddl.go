@@ -53,13 +53,7 @@ func (p *parser) tableElements(c *SchemaElements) {
 		case p.startsLink():
 			c.Links = append(c.Links, p.linkDef())
 		case isWord(t, "TTL") && p.peekAt(1).kind == tLParen:
-			p.advance()
-			p.expect(tLParen)
-			p.enter()
-			e := p.expr()
-			p.leave()
-			p.expect(tRParen)
-			c.InTupleTTLs = append(c.InTupleTTLs, e)
+			parseTableTTL(p, c)
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}
@@ -102,7 +96,7 @@ func (p *parser) constraint(at int, name *Ident) *Constraint {
 }
 
 // columnDef parses <column> <type> [DEFAULT <expression> | AUTO_INCREMENT |
-// AS (<expression>) STORED] [TTL <expression> SET <expression>].
+// AS (<expression>) STORED] [TTL (<expression>) SET <expression>].
 func (p *parser) columnDef() *ColumnDef {
 	c := &ColumnDef{Name: p.ident("the name of a column or a constraint")}
 	c.Type = p.typ()
@@ -119,13 +113,7 @@ func (p *parser) columnDef() *ColumnDef {
 		p.expect(tRParen)
 		p.expectKeyword("STORED")
 	}
-	if t := p.peek(); isWord(t, "TTL") {
-		c.TTLAt = t.pos
-		p.acceptKeyword("TTL")
-		c.TTL = p.expr()
-		p.expectKeyword("SET")
-		c.TTLSet = p.expr()
-	}
+	parseColumnTTL(p, c)
 	return c
 }
 

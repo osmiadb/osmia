@@ -361,7 +361,7 @@ func dumpTo(b *strings.Builder, n any) {
 		case ScopeDefault:
 		}
 		for _, ttl := range n.InTupleTTLs {
-			items = append(items, "(ttl "+dump(ttl)+")")
+			items = append(items, "(ttl "+dump(ttl.Expr)+")")
 		}
 		list("create-table", items...)
 	case *DropTable:
@@ -1026,7 +1026,7 @@ func eventItems(ifNotExists bool, name *ObjectName, n *EventDef) []any {
 		items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
 	}
 	for _, ttl := range n.InTupleTTLs {
-		items = append(items, "(ttl "+dump(ttl)+")")
+		items = append(items, "(ttl "+dump(ttl.Expr)+")")
 	}
 	if n.Settings != nil {
 		items = append(items, "(with "+settings(n.Settings)+")")

@@ -535,7 +535,9 @@ func (w *walker) schemaElements(se SchemaElements) {
 	for _, c := range se.Constraints {
 		w.expr(c.Check)
 	}
-	w.exprs(se.InTupleTTLs)
+	for _, ttl := range se.InTupleTTLs {
+		w.expr(ttl.Expr)
+	}
 }
 
 func (w *walker) columnDef(c *ColumnDef) {

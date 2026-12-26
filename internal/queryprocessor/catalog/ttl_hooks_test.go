@@ -340,3 +340,46 @@ func TestStreamAndQueueRejectColumnTTL(t *testing.T) {
 		t.Error("DecodeDescriptor accepted Queue column with TTL")
 	}
 }
+
+func TestSetIDRewritesZeroTTLTableIDs(t *testing.T) {
+	tbl := accounts(t, 0)
+	tbl.RowTTL = opt.Some(TableTTLSpec{
+		Expr:                Expression{SQL: "p.id"},
+		ReferencedColumnIDs: []ColumnID{1},
+		LinkedRefs: []LinkedTableColumnRef{
+			{OwnerTable: 0, Link: 1, TargetTable: 0, TargetColumn: opt.Some(ColumnID(1))},
+			{OwnerTable: 0, Link: 2, TargetTable: 99, TargetColumn: opt.Some(ColumnID(2))},
+		},
+	})
+	tbl.Columns[1].TTL = opt.Some(ColumnTTLSpec{
+		Expr:                Expression{SQL: "p.id"},
+		SetExpr:             Expression{SQL: "0"},
+		ReferencedColumnIDs: []ColumnID{1},
+		LinkedRefs: []LinkedTableColumnRef{
+			{OwnerTable: 0, Link: 1, TargetTable: 0, TargetColumn: opt.None[ColumnID]()},
+		},
+	})
+	tbl.SetID(42)
+	rowSpec, ok := tbl.RowTTL.Get()
+	if !ok {
+		t.Fatal("RowTTL missing after SetID")
+	}
+	rowRefs := rowSpec.LinkedRefs
+	if rowRefs[0].OwnerTable != 42 || rowRefs[0].TargetTable != 42 {
+		t.Fatalf("row TTL self-link refs = %+v, want owner=42 target=42", rowRefs[0])
+	}
+	if rowRefs[1].OwnerTable != 42 || rowRefs[1].TargetTable != 99 {
+		t.Fatalf("row TTL external ref = %+v, want owner=42 target=99", rowRefs[1])
+	}
+	colSpec, ok := tbl.Columns[1].TTL.Get()
+	if !ok {
+		t.Fatal("column TTL missing after SetID")
+	}
+	colRefs := colSpec.LinkedRefs
+	if colRefs[0].OwnerTable != 42 || colRefs[0].TargetTable != 42 {
+		t.Fatalf("column TTL self-link refs = %+v, want owner=42 target=42", colRefs[0])
+	}
+	if _, err := EncodeDescriptor(tbl); err != nil {
+		t.Fatalf("EncodeDescriptor after SetID: %v", err)
+	}
+}

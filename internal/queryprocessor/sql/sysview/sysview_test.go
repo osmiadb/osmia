@@ -794,6 +794,52 @@ func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 	}
 }
 
+func TestSystemViewsProjectTTLExpressions(t *testing.T) {
+	s := newState()
+	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
+	tbl := catalog.NewTable(10)
+	id, err := tbl.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := tbl.AddColumn("expires_at", types.Of(types.Timestamp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	memo, err := tbl.AddColumn("memo", nullable(t, types.Of(types.String)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
+		t.Fatal(err)
+	}
+	tbl.RowTTL = opt.Some(catalog.TableTTLSpec{
+		Expr:                catalog.Expression{SQL: "expires_at + INTERVAL '1 day'"},
+		ReferencedColumnIDs: []catalog.ColumnID{exp},
+	})
+	memoPos, _ := tbl.ColumnIndex(memo)
+	tbl.Columns[memoPos].TTL = opt.Some(catalog.ColumnTTLSpec{
+		Expr:                catalog.Expression{SQL: "expires_at"},
+		SetExpr:             catalog.Expression{SQL: "NULL"},
+		ReferencedColumnIDs: []catalog.ColumnID{exp},
+	})
+	s.object(t, catalog.PublicID, "sessions", tbl)
+
+	c := s.context(t, "")
+	wantTables := []string{"'public' | 'sessions' | 'GLOBAL' | NULL | NULL | 'expires_at + INTERVAL ''1 day'''"}
+	if got := read(t, systemviews.Tables, c); !slices.Equal(got, wantTables) {
+		t.Errorf("system.tables =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantTables, "\n"))
+	}
+	wantCols := []string{
+		"'public' | 'TABLE' | 'sessions' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE | NULL | NULL",
+		"'public' | 'TABLE' | 'sessions' | 'expires_at' | 2 | 'TIMESTAMP' | FALSE | NULL | NULL | FALSE | NULL | NULL",
+		"'public' | 'TABLE' | 'sessions' | 'memo' | 3 | 'Nullable(STRING)' | TRUE | NULL | NULL | FALSE | 'expires_at' | 'NULL'",
+	}
+	if got := read(t, systemviews.Columns, c); !slices.Equal(got, wantCols) {
+		t.Errorf("system.columns =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantCols, "\n"))
+	}
+}
+
 // The views of the definitions show the nominal types with whether each is
 // a tenant type, the scope of a SHARED table, the columns of the nominal
 // types, the indexes, and the links with whether each is ENFORCED.

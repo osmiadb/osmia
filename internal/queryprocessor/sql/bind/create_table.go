@@ -108,8 +108,10 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 	if err := checkTenantKeyColumnDef(s.Columns, s.TenantKey, full); err != nil {
 		return nil, err
 	}
-	if err := checkUnbuilt(s); err != nil {
-		return nil, err
+	if !b.s.cfg.allowTTLDDL {
+		if err := checkUnbuilt(s); err != nil {
+			return nil, err
+		}
 	}
 	t.Shared = s.Scope == syntax.ScopeShared
 	if err := b.declaredColumns(&t.ColumnSchema, s.Columns, full); err != nil {
@@ -254,7 +256,13 @@ func (b ddlBinder) tableSteps() []tableStep {
 	checks := func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 		return b.checkConstraints(tableDef{t}, s.Constraints, full)
 	}
-	return []tableStep{uniqueConstraints, b.links, expressions, autoIncrementColumns, indexes, linkIndexes, checks}
+	steps := []tableStep{uniqueConstraints, b.links, expressions, autoIncrementColumns, indexes, linkIndexes, checks}
+	if b.s.cfg.allowTTLDDL {
+		steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
+			return bindCreateTableTTL(b, t, s, full)
+		})
+	}
+	return steps
 }
 
 // maxEntrySets is the limit of the indexes and unique constraints of a table,

@@ -181,6 +181,11 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
 	}
 	for _, d := range tables {
+		if err := checkDropTableTTLDependents(tx, d, tables, dropped, what); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range tables {
 		for _, l := range d.def.IncomingTableLinks {
 			if !dropped(l.Table) {
 				return nil, tableLinkedTable(d.full, l, what)
@@ -246,6 +251,30 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 		}
 	}
 	return killed, nil
+}
+
+// checkDropTableTTLDependents fails with DEPENDENTS_EXIST (objectType =
+// "TABLE") when a surviving table transitively linked to d.def references
+// d.def in its row or column TTL LinkedRefs. Tables in dropped are skipped so
+// DROP SCHEMA ... CASCADE co-drops a TTL table with its in-schema targets.
+func checkDropTableTTLDependents(tx Txn, d droppedTable, tables []droppedTable, dropped func(catalog.ObjectID) bool, what dberr.ConstMsg) error {
+	targetID := d.def.ID
+	refsTarget := func(r catalog.LinkedTableColumnRef) bool { return r.TargetTable == targetID }
+	lookup := func(id catalog.ObjectID) (*catalog.Table, error) {
+		if idx := slices.IndexFunc(tables, func(dt droppedTable) bool { return dt.def.ID == id }); idx >= 0 {
+			return tables[idx].def, nil
+		}
+		return tableDef(tx, id)
+	}
+	return catalog.WalkIncomingTables(d.def, lookup, func(in catalog.IncomingTableLink, childDef *catalog.Table) (bool, error) {
+		if !dropped(in.Table) && childDef.HasTTLLinkedRef(refsTarget) {
+			ownerID := qualifiedIdent(in.TableName)
+			return false, dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the table %s, which the TTL of the table %s references; drop or change that TTL first, or in the same transaction", dberr.Const(what), qualifiedIdent(d.full), ownerID),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
+				dberr.FieldIdent(reasons.MetadataObjectName, ownerID))
+		}
+		return true, nil
+	})
 }
 
 // tableLinkedTable returns the DEPENDENTS_EXIST error of the statement what

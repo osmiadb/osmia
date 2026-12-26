@@ -23,7 +23,7 @@ var alterActions = []string{
 	"ALTER TABLE t ALTER COLUMN name ADD FIELD a Nullable(INT64)",
 	"ALTER TABLE t ALTER COLUMN name RENAME FIELD a TO b",
 	"ALTER TABLE t ALTER COLUMN name DROP FIELD a",
-	"ALTER TABLE t ALTER COLUMN name SET TTL NOW() SET ''",
+	"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''",
 	"ALTER TABLE t ALTER COLUMN name DROP TTL",
 	"START JOB ALTER TABLE t ADD INDEX (name)",
 	"ALTER TABLE t DROP INDEX (name)",
@@ -34,7 +34,7 @@ var alterActions = []string{
 	"START JOB ALTER TABLE t ADD CHECK (id > 0)",
 	"ALTER TABLE t DROP CONSTRAINT u",
 	"START JOB ALTER TABLE t REBUILD CONSTRAINT u",
-	"ALTER TABLE t SET TTL NOW()",
+	"ALTER TABLE t SET TTL (NOW())",
 	"ALTER TABLE t DROP TTL",
 }
 
@@ -69,9 +69,9 @@ func TestAlterTableOfTheTTLOfAStandardTableIsNotBuilt(t *testing.T) {
 	tbl := items(t)
 	var uses, reads, snap int
 	for _, sql := range []string{
-		"ALTER TABLE t SET TTL NOW()",
+		"ALTER TABLE t SET TTL (NOW())",
 		"ALTER TABLE t DROP TTL",
-		"ALTER TABLE t ALTER COLUMN name SET TTL NOW() SET ''",
+		"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''",
 		"ALTER TABLE t ALTER COLUMN name DROP TTL",
 	} {
 		_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})

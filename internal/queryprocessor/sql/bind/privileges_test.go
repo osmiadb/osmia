@@ -303,7 +303,7 @@ func TestPreExistenceDDLAndCascadePrivileges(t *testing.T) {
 	}
 
 	// Unbuilt TTL returns privilege alongside UNIMPLEMENTED.
-	b, err = bindPriv(t, pc, "ALTER TABLE public.child SET TTL NOW()", Request{})
+	b, err = bindPriv(t, pc, "ALTER TABLE public.child SET TTL (NOW())", Request{})
 	if reasonOf(err) != reasons.Unimplemented || !hasPriv(b, authz.PrivAlter, authz.SchemaTarget(pub)) {
 		t.Fatalf("ALTER TABLE SET TTL = (%+v, %v), want ALTER(public) + UNIMPLEMENTED", b.Privileges, err)
 	}
@@ -657,32 +657,32 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 		},
 		{
 			name: "CREATE TABLE column TTL",
-			sql:  "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL p.label SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
+			sql:  "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL (p.label) SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
 			want: authz.PrivCreate,
 		},
 		{
 			name: "ALTER TABLE SET TTL",
-			sql:  "ALTER TABLE public.child SET TTL p.label",
+			sql:  "ALTER TABLE public.child SET TTL (p.label)",
 			want: authz.PrivAlter,
 		},
 		{
 			name: "ALTER TABLE SET TTL addition RHS link",
-			sql:  "ALTER TABLE public.child SET TTL id + p.id",
+			sql:  "ALTER TABLE public.child SET TTL (id + p.id)",
 			want: authz.PrivAlter,
 		},
 		{
 			name: "ALTER TABLE SET TTL schema.table qualifier",
-			sql:  "ALTER TABLE public.child SET TTL public.child.p.label",
+			sql:  "ALTER TABLE public.child SET TTL (public.child.p.label)",
 			want: authz.PrivAlter,
 		},
 		{
 			name: "ALTER TABLE ALTER COLUMN SET TTL",
-			sql:  "ALTER TABLE public.child ALTER COLUMN note SET TTL p.label SET ''",
+			sql:  "ALTER TABLE public.child ALTER COLUMN note SET TTL (p.label) SET ''",
 			want: authz.PrivAlter,
 		},
 		{
 			name: "ALTER TABLE ADD COLUMN TTL",
-			sql:  "ALTER TABLE public.child ADD COLUMN memo STRING TTL p.label SET ''",
+			sql:  "ALTER TABLE public.child ADD COLUMN memo STRING TTL (p.label) SET ''",
 			want: authz.PrivAlter,
 		},
 	}

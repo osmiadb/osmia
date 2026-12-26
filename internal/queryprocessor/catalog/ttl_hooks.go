@@ -87,6 +87,81 @@ type DMLSlotReservation struct {
 	Paused  bool
 }
 
+// HasTTLLinkedRef reports whether any LinkedTableColumnRef in t's row TTL or
+// any column TTL satisfies pred.
+func (t *Table) HasTTLLinkedRef(pred func(LinkedTableColumnRef) bool) bool {
+	if spec, ok := t.RowTTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
+		return true
+	}
+	for _, c := range t.Columns {
+		if spec, ok := c.TTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
+			return true
+		}
+	}
+	return false
+}
+
+// WalkIncomingTables visits every table reachable from root (excluding root
+// itself) by walking IncomingTableLinks backwards through KindTable edges.
+// lookup loads each child table definition by its ObjectID. If visit returns
+// false or a non-nil error, the walk stops immediately and returns that error.
+func WalkIncomingTables(root *Table, lookup func(ObjectID) (*Table, error), visit func(IncomingTableLink, *Table) (bool, error)) error {
+	if len(root.IncomingTableLinks) == 0 {
+		return nil
+	}
+	visited := map[ObjectID]bool{root.ID: true}
+	queue := []*Table{root}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, in := range cur.IncomingTableLinks {
+			if in.ChildKind != KindTable || visited[in.Table] {
+				continue
+			}
+			visited[in.Table] = true
+			child, err := lookup(in.Table)
+			if err != nil {
+				return err
+			}
+			cont, err := visit(in, child)
+			if err != nil || !cont {
+				return err
+			}
+			queue = append(queue, child)
+		}
+	}
+	return nil
+}
+
+func fixTTLTableIDs(t *Table, id ObjectID) {
+	if spec, ok := t.RowTTL.Get(); ok {
+		for i := range spec.LinkedRefs {
+			if spec.LinkedRefs[i].OwnerTable == 0 {
+				spec.LinkedRefs[i].OwnerTable = id
+			}
+			if spec.LinkedRefs[i].TargetTable == 0 {
+				spec.LinkedRefs[i].TargetTable = id
+			}
+		}
+		t.RowTTL = opt.Some(spec)
+	}
+	for ci := range t.Columns {
+		spec, ok := t.Columns[ci].TTL.Get()
+		if !ok {
+			continue
+		}
+		for i := range spec.LinkedRefs {
+			if spec.LinkedRefs[i].OwnerTable == 0 {
+				spec.LinkedRefs[i].OwnerTable = id
+			}
+			if spec.LinkedRefs[i].TargetTable == 0 {
+				spec.LinkedRefs[i].TargetTable = id
+			}
+		}
+		t.Columns[ci].TTL = opt.Some(spec)
+	}
+}
+
 func cloneTableTTL(src opt.Val[TableTTLSpec]) opt.Val[TableTTLSpec] {
 	v, ok := src.Get()
 	if !ok {

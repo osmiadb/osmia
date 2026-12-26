@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reservedwords"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -49,30 +50,64 @@ func (r *exprRule) columnNames(parts []*syntax.Ident, x *Expr) {
 	}
 }
 
-// keptText is an expression of a definition that reads names:
-// the expression of the generated column at the position col, or else the
-// condition of the CHECK constraint at the position check.
-type keptText struct {
-	col, check int
+// keptText is the sealed set of expressions of a definition that read names:
+// the expression of a generated column, the condition of a CHECK constraint,
+// the row TTL expression, or a column TTL expiration expression.
+type keptText interface {
+	sql(d schemaDef) string
+	set(d schemaDef, text string)
 }
 
-// sql returns the text of k in the definition def.
-func (k keptText) sql(def *catalog.ColumnSchema) string {
-	if k.check >= 0 {
-		return def.Checks[k.check].Condition.SQL
-	}
-	return def.Columns[k.col].Generated.SQL
+type keptGenerated struct{ col int }
+type keptCheck struct{ check int }
+type keptRowTTL struct{}
+type keptColumnTTL struct{ col int }
+
+func (k keptGenerated) sql(d schemaDef) string {
+	return d.columns().Columns[k.col].Generated.SQL
 }
 
-// set writes text as the text of k in the definition def. The definition
-// shares the expressions with the catalog, so set gives the column a new
-// one.
-func (k keptText) set(def *catalog.ColumnSchema, text string) {
-	if k.check >= 0 {
-		def.Checks[k.check].Condition = catalog.Expression{SQL: text}
-		return
+// set writes text as the expression text of the generated column. The
+// definition shares the expressions with the catalog, so set gives the
+// column a new one.
+func (k keptGenerated) set(d schemaDef, text string) {
+	d.columns().Columns[k.col].Generated = &catalog.Expression{SQL: text}
+}
+
+func (k keptCheck) sql(d schemaDef) string {
+	return d.columns().Checks[k.check].Condition.SQL
+}
+
+func (k keptCheck) set(d schemaDef, text string) {
+	d.columns().Checks[k.check].Condition = catalog.Expression{SQL: text}
+}
+
+func (keptRowTTL) sql(d schemaDef) string {
+	t, _ := d.table()
+	spec, _ := t.RowTTL.Get()
+	return spec.Expr.SQL
+}
+
+func (keptRowTTL) set(d schemaDef, text string) {
+	if t, ok := d.table(); ok {
+		if spec, has := t.RowTTL.Get(); has {
+			spec.Expr = catalog.Expression{SQL: text}
+			t.RowTTL = opt.Some(spec)
+		}
 	}
-	def.Columns[k.col].Generated = &catalog.Expression{SQL: text}
+}
+
+func (k keptColumnTTL) sql(d schemaDef) string {
+	spec, _ := d.columns().Columns[k.col].TTL.Get()
+	return spec.Expr.SQL
+}
+
+func (k keptColumnTTL) set(d schemaDef, text string) {
+	def := d.columns()
+	if spec, ok := def.Columns[k.col].TTL.Get(); ok {
+		spec.Expr = catalog.Expression{SQL: text}
+		def.Columns[k.col].TTL = opt.Some(spec)
+	}
 }
 
 // namedAt is a name of the text of a kept expression, and what it names.
@@ -105,7 +140,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 		if _, err := ddlBinder(cb).kept(rule, full, func(eb exprBinder, sc *scope) (*Expr, error) { return eb.assigned(e, c, sc) }); err != nil {
 			return err
 		}
-		if err := f(keptText{col: i, check: -1}, names); err != nil {
+		if err := f(keptGenerated{col: i}, names); err != nil {
 			return err
 		}
 	}
@@ -120,8 +155,41 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 		if _, err := exprBinder(cb).condition(e, checkScope(d, full, nil), "CHECK"); err != nil {
 			return err
 		}
-		if err := f(keptText{col: -1, check: i}, names); err != nil {
+		if err := f(keptCheck{check: i}, names); err != nil {
 			return err
+		}
+	}
+	if t, isTable := d.table(); isTable {
+		cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
+		if spec, ok := t.RowTTL.Get(); ok {
+			e, err := parseKept(d, spec.Expr.SQL)
+			if err != nil {
+				return err
+			}
+			names = nil
+			if _, _, err := bindTTLExpr(ddlBinder(cb), t, full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), nil, record); err != nil {
+				return err
+			}
+			if err := f(keptRowTTL{}, names); err != nil {
+				return err
+			}
+		}
+		for i, c := range t.Columns {
+			spec, ok := c.TTL.Get()
+			if !ok {
+				continue
+			}
+			e, err := parseKept(d, spec.Expr.SQL)
+			if err != nil {
+				return err
+			}
+			names = nil
+			if _, _, err := bindTTLExpr(ddlBinder(cb), t, full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(full)), nil, record); err != nil {
+				return err
+			}
+			if err := f(keptColumnTTL{col: i}, names); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

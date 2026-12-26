@@ -87,6 +87,9 @@ type linkItemEval func(keyVals, targetRow, row []types.Value, env *Env) (types.V
 // compileLinkProject compiles items against linkHandle h. The returned eval
 // function expects keyVals to be non-NULL values matching h.keys.
 func (b pathBinder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
+	if r := b.s.ec.rule; r != nil && r.allowLinks {
+		return compiledLinkProject{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s uses a multi-field projection at the offset %d, which a TTL expression does not allow", r.what, at))
+	}
 	if len(items) > types.MaxFields {
 		return compiledLinkProject{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("a Struct has %d fields, more than the limit of %d", len(items), types.MaxFields))
 	}
@@ -515,6 +518,9 @@ func (b pathBinder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog
 // come from the item: it has hops row-reading steps before its target, and
 // can be NULL when nullable or when lnk is not ENFORCED.
 func (b pathBinder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
+	if r := b.s.ec.rule; r != nil && r.allowLinks {
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s uses a multi-field projection at the offset %d, which a TTL expression does not allow", r.what, at))
+	}
 	if err := b.s.ec.rule.path(at); err != nil {
 		return nil, err
 	}

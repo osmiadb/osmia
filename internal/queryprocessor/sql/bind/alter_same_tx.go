@@ -33,14 +33,25 @@ func (b alterBinder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
 // the transaction created.
 func (b alterBinder) addTableConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 	if s.Constraint.Kind == syntax.ConstraintCheck {
-		return ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full)
+		if err := ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
+			return err
+		}
+		t, err := alteredTable(a)
+		if err != nil {
+			return err
+		}
+		return checkTTLForAddedCheck(b, t, t.Checks[len(t.Checks)-1], a.full)
 	}
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name, Constraints: []*syntax.Constraint{s.Constraint}}
-	return uniqueConstraints(t, decl, a.full)
+	if err := uniqueConstraints(t, decl, a.full); err != nil {
+		return err
+	}
+	added := t.Uniques[len(t.Uniques)-1]
+	return checkTTLForColumns(b, t, added.Columns, a.full, "ADD UNIQUE")
 }
 
 // rebuildIndex binds REBUILD INDEX (<column>) into the table of a: the

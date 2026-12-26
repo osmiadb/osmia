@@ -190,6 +190,9 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 			TenantKeyColumn: types.Null(),
 			TtlExpr:         types.Null(),
 		}
+		if spec, ok := t.RowTTL.Get(); ok {
+			row.TtlExpr = types.StringValue(spec.Expr.SQL)
+		}
 		if t.HasTenant() {
 			col, typeName, err := tenantKey(t)
 			if err != nil {
@@ -279,6 +282,11 @@ func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value])
 				continue
 			}
 			ordinal++
+			ttlExpr, ttlSetExpr := types.Null(), types.Null()
+			if spec, ok := col.TTL.Get(); ok {
+				ttlExpr = types.StringValue(spec.Expr.SQL)
+				ttlSetExpr = types.StringValue(spec.SetExpr.SQL)
+			}
 			err := yield(systemviews.ColumnsRow[types.Value]{
 				SchemaName:      types.StringValue(schema),
 				ObjectType:      types.StringValue(kind.ObjectType()),
@@ -290,8 +298,8 @@ func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value])
 				DefaultExpr:     expression(col.Default),
 				GeneratedExpr:   expression(col.Generated),
 				AutoIncrement:   types.BoolValue(col.AutoIncrement),
-				TtlExpr:         types.Null(),
-				TtlSetExpr:      types.Null(),
+				TtlExpr:         ttlExpr,
+				TtlSetExpr:      ttlSetExpr,
 			})
 			if err != nil {
 				return err

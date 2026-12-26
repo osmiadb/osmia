@@ -823,6 +823,13 @@ type CreateTable struct {
 	TenantKey *Ident
 }
 
+// TTLClause holds a table-level TTL (<expression>) clause and its raw SQL
+// text inside the parentheses.
+type TTLClause struct {
+	Expr Expr
+	Text string
+}
+
 // SchemaElements are the elements in the parentheses of CREATE TABLE,
 // CREATE STREAM, and CREATE QUEUE, each kind in the order of the statement.
 type SchemaElements struct {
@@ -830,9 +837,8 @@ type SchemaElements struct {
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
-	// InTupleTTLs holds the expressions of TTL (<expression>) elements, in
-	// their order.
-	InTupleTTLs []Expr
+	// InTupleTTLs holds the TTL (<expression>) elements, in their order.
+	InTupleTTLs []TTLClause
 }
 
 // ObjectScope is the scope clause that follows the elements of CREATE
@@ -881,11 +887,13 @@ type ColumnDef struct {
 	// Generated in the statement, from the start of their first token to
 	// the end of their last token.
 	DefaultText, GeneratedText string
-	// TTL and TTLSet are the expressions of TTL <expression> SET
-	// <expression> of the column, and nil when the column has none. TTLAt
-	// is the offset of the word TTL.
-	TTL, TTLSet Expr
-	TTLAt       int
+	// TTL and TTLSet are the expressions of TTL (<expression>) SET
+	// <expression> of the column, and nil when the column has none. TTLText
+	// and TTLSetText hold their SQL text (without the outer parentheses of
+	// TTL). TTLAt is the offset of the word TTL.
+	TTL, TTLSet         Expr
+	TTLText, TTLSetText string
+	TTLAt               int
 }
 
 // ConstraintKind is the kind of a constraint.

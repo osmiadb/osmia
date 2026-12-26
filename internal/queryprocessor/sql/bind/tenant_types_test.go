@@ -53,7 +53,7 @@ func TestTheColumnOfTenantKeyHasNoComputedValue(t *testing.T) {
 		"tn tk_string DEFAULT 'a'",
 		"tn tk_int64 AUTO_INCREMENT",
 		"tn tk_string AS (name) STORED",
-		"tn tk_string TTL NOW() SET 'a'",
+		"tn tk_string TTL (NOW()) SET 'a'",
 	} {
 		sql := "CREATE TABLE t (" + def + ", name STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"
 		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidRequest {

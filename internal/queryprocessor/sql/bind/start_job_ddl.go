@@ -205,6 +205,9 @@ func bindStartJobAddCheck(b alterBinder, s *syntax.SchemaAlteration, a *alterati
 		return nil, err
 	}
 	added := def.Checks[len(def.Checks)-1]
+	if err := checkTTLForAddedCheck(b, def, added, a.full); err != nil {
+		return nil, err
+	}
 	return &DDLJobPlan{
 		NamespaceID: ns,
 		TableID:     oldTbl.ID,
@@ -330,6 +333,9 @@ func bindStartJobAddUnique(b alterBinder, s *syntax.SchemaAlteration, a *alterat
 		return nil, err
 	}
 	added := def.Uniques[len(def.Uniques)-1]
+	if err := checkTTLForColumns(b, def, added.Columns, a.full, "ADD UNIQUE"); err != nil {
+		return nil, err
+	}
 	return &DDLJobPlan{
 		NamespaceID: ns,
 		TableID:     oldTbl.ID,

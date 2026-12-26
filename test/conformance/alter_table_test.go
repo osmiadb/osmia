@@ -162,7 +162,7 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 				{"ALTER TABLE items ADD COLUMN note STRING DEFAULT NULL", invalidRequest},
 				{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", existsAlready("COLUMN", "public.items.name")},
 				{"ALTER TABLE items ADD COLUMN _note Nullable(STRING)", invalidValue},
-				{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL now() SET NULL", unbuilt},
+				{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL (now()) SET NULL", unbuilt},
 				{"START JOB ALTER TABLE items ADD COLUMN note Nullable(STRING)", invalidRequest},
 				{"START JOB ALTER TABLE items DROP COLUMN qty", invalidRequest},
 				{"ALTER TABLE items ADD COLUMN twice INT64 AS (id * 2) STORED", invalidRequest},

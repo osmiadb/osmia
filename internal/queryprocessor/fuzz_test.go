@@ -1143,7 +1143,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		Router:        router,
 		Catalogs:      catalogs,
 		ShardID:       shardmap.MetaID,
-		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
+		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }},
 		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
@@ -1262,7 +1262,7 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		Router:        router,
 		Catalogs:      catalogs,
 		ShardID:       shardmap.MetaID,
-		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
+		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }},
 		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {

@@ -38,6 +38,13 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+// HoldMax is the longest leader time for which a transaction or a query holds
+// its snapshot: from the leader time at which the leader took the snapshot, to
+// the last read of a query, or to the commit of a transaction. It lives here
+// so snapshot expiry and commit-history retention share one bound without
+// importing each other.
+const HoldMax = 5 * time.Minute
+
 // Request is a commit request: what a transaction read, what it wrote, and
 // its outcome.
 type Request struct {

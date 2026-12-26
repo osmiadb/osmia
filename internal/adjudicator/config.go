@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -43,7 +44,7 @@ type Config struct {
 	// History, when non-nil, is the shard-lifetime two-lane CommitHistory
 	// shared with post-apply Watch invalidation. When nil, Start allocates a
 	// term-local CommitHistory and reserves its memory in Memory.
-	History *CommitHistory
+	History *commithistory.CommitHistory
 	// CatalogVersion is the catalog version already applied before the term,
 	// or 0 before any catalog update.
 	CatalogVersion logentry.LSN

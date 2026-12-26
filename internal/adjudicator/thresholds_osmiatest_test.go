@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -32,8 +33,8 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	if a.counters.flush != smallFlushCounters {
 		t.Fatalf("counters.flush = %d, want %d", a.counters.flush, smallFlushCounters)
 	}
-	if a.hist.max != maxHistoryBytes {
-		t.Fatalf("history.max = %d, want %d", a.hist.max, maxHistoryBytes)
+	if a.hist.MaxBytes() != commithistory.MaxHistoryBytes {
+		t.Fatalf("history.max = %d, want %d", a.hist.MaxBytes(), commithistory.MaxHistoryBytes)
 	}
 	if a.counters.deleteBudget != maxDeleteBytes {
 		t.Fatalf("counters.deleteBudget = %d, want %d", a.counters.deleteBudget, maxDeleteBytes)

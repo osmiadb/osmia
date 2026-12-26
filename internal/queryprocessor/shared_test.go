@@ -224,12 +224,11 @@ func (a ticketAdjudicator) WaitAllRefTickets(ctx context.Context) error {
 }
 
 // testRef is the projection of the SHARED tables of startTwoShards and of
-// newMultiEnv: the state of the Global Shard itself, with a history of its
-// writes that stays empty, so a SHARED read of the tests conflicts with no
-// write of the Global Shard.
+// newMultiEnv: the state of the Global Shard itself, whose Check reports no
+// conflict, so a SHARED read of the tests conflicts with no write of the
+// Global Shard.
 type testRef struct {
-	global  func() *Processor
-	history *adjudicator.CommitHistory
+	global func() *Processor
 	// down, when it is not nil and holds true, makes each ReadIndex fail
 	// with errGlobalDown, as when the Global Shard has lost its quorum.
 	down *atomic.Bool
@@ -260,8 +259,8 @@ func (r testRef) Wait(ctx context.Context, lsn logentry.LSN) error {
 	return r.global().waitApplied(ctx, lsn)
 }
 
-func (r testRef) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
-	return r.history.Check(snapshot, reads)
+func (r testRef) Check(logentry.LSN, []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	return 0, 0, false
 }
 
 // startTwoShards starts the Query Processors of the Global Shard and of the
@@ -333,7 +332,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 
 	gProc := makeShard(string(shardmap.GlobalID), twoShards{}, nil)
-	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0), down: c.refDown})
+	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, down: c.refDown})
 	router.global = twoShardEntry{id: string(shardmap.GlobalID), proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 

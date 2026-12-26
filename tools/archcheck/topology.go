@@ -14,6 +14,7 @@ import (
 var nodeExternalEnvelope = []string{
 	"adjudicator",
 	"backup",
+	"commithistory",
 	"commitrequest",
 	"delivery",
 	"format/colpart",
@@ -51,6 +52,7 @@ var nodeExternalEnvelope = []string{
 // adjudicatorExternalEnvelope is the allowed set of external MayUse entries
 // across internal/adjudicator and internal/adjudicator/internal/....
 var adjudicatorExternalEnvelope = []string{
+	"commithistory",
 	"commitrequest",
 	"format/keyspace",
 	"format/keyspace/bitmap",
@@ -59,6 +61,7 @@ var adjudicatorExternalEnvelope = []string{
 	"format/keyspace/streamkey",
 	"format/keyspace/tablekey",
 	"format/logentry",
+	"keyrange",
 }
 
 // serverExternalEnvelope is the allowed set of external MayUse entries across

@@ -970,7 +970,7 @@ func TestBitmapCacheGivesTheCommittedChunks(t *testing.T) {
 					deleted := deletedInBatch(mutations)
 					for _, u := range updates {
 						var base []byte
-						if deleted == nil || !deleted.holds(commitrequest.Point(u.key)) {
+						if deleted == nil || !deleted.Holds(commitrequest.Point(u.key)) {
 							base = m.at(string(u.key), m.lsn)
 						}
 						ch, err := bitmap.DecodeChunk(base)

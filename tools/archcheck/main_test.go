@@ -26,13 +26,13 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 		t.Fatalf("duplicate component rules: %v", dups)
 	}
 
-	// Only Query Processor, Adjudicator, node, delivery, and outbox may depend on commitrequest.
+	// Only Query Processor, Adjudicator, node, delivery, outbox, commithistory, and keyrange may depend on commitrequest.
 	for name, comp := range defaultRules.Components {
 		if !slices.Contains(comp.MayUse, "commitrequest") {
 			continue
 		}
-		if root(name) != "node" && name != "delivery" && name != "outbox" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
-			t.Errorf("component %q may use commitrequest; only node, delivery, outbox, Query Processor, and Adjudicator may use it", name)
+		if root(name) != "node" && name != "delivery" && name != "outbox" && name != "commithistory" && name != "keyrange" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
+			t.Errorf("component %q may use commitrequest; only node, delivery, outbox, commithistory, keyrange, Query Processor, and Adjudicator may use it", name)
 		}
 	}
 

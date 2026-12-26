@@ -29,15 +29,7 @@
 // LEADER_UNAVAILABLE. An entry whose fate the Journal cannot tell answers
 // Unknown with COMMIT_RESULT_UNKNOWN.
 //
-// The history pairs a bounded FIFO eviction queue with two maxLSN-augmented
-// Interval B-Trees: one for single-key writes and one for general ranges. Each
-// tree deduplicates identical ranges by storing the highest live LSN, prunes
-// subtrees by maxLSN and interval bounds in O(1), and validates request reads
-// in index order with zero heap allocations. A write of a range that a tree
-// holds supersedes the older write: the history counts each range once, in
-// the last entry that wrote it, so a hot key does not fill the budget, and
-// the queue drops the entries whose ranges are all superseded without moving
-// the limit of the history.
+// The Adjudicator keeps its commit history in internal/commithistory.
 //
 // The history holds its memory in the budget of the node as a reservation:
 // it raises the pressure on the pools of the node, and the memory of the
@@ -454,6 +446,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
+	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -571,7 +564,7 @@ type Adjudicator struct {
 	// term-local CommitHistory; only the holder of serial records pending
 	// writes against it, while concurrent callers may read or apply entries.
 	term logentry.Term
-	hist *CommitHistory
+	hist *commithistory.CommitHistory
 	// ids gives the object IDs.
 	ids objectIDs
 	// counters holds the counters of the AUTO_INCREMENT columns and internal
@@ -615,7 +608,6 @@ func Start(c Config) *Adjudicator {
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
 	}
-	histMax := cmp.Or(c.MaxHistoryBytes, int64(maxHistoryBytes))
 	delBudget := cmp.Or(c.MaxCounterDeleteBytes, int64(maxDeleteBytes))
 	heldMax := cmp.Or(c.MaxHeldCounters, int(testport.Threshold(maxHeldCounters, smallHeldCounters)))
 	flushMax := cmp.Or(c.FlushCounters, int(testport.Threshold(flushCounters, smallFlushCounters)))
@@ -624,7 +616,7 @@ func Start(c Config) *Adjudicator {
 	ownHistory := c.History == nil
 	hist := c.History
 	if ownHistory {
-		hist = NewCommitHistoryWithBudget(c.Floor, histMax)
+		hist = commithistory.NewCommitHistoryWithBudget(c.Floor, c.MaxHistoryBytes)
 	}
 	a := &Adjudicator{
 		journal:         c.Journal,
@@ -1192,7 +1184,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 // conflict, history limit, floor violation, or backfill overlap on
 // RowOriginWrites. The caller holds the token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	return a.hist.decideConflict(a.floor, a.appended, a.CatalogLSN(), req)
+	return a.hist.DecideConflict(a.floor, a.appended, a.CatalogLSN(), req)
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of

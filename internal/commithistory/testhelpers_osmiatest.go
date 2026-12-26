@@ -1,6 +1,6 @@
 //go:build osmiatest
 
-package adjudicator
+package commithistory
 
 // PendingCount returns the number of queued entries in the pending lane.
 func (c *CommitHistory) PendingCount() int {

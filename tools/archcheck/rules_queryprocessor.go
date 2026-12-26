@@ -291,6 +291,7 @@ var queryprocessorComponents = map[string]Component{
 	"queryprocessor/internal/slotgate": {},
 	"queryprocessor/internal/snapshots": {
 		MayUse: []string{
+			"commitrequest",
 			"format/colpart",
 			"format/logentry",
 			"queryprocessor/catalog",

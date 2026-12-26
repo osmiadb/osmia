@@ -229,7 +229,9 @@ var defaultRules = func() Rules {
 	return Rules{
 		Roots: map[string]Kind{
 			"format":         Format,
+			"commithistory":  Boundary,
 			"commitrequest":  Boundary,
+			"keyrange":       Boundary,
 			"queryprocessor": Engine,
 			"adjudicator":    Engine,
 			"journal":        Engine,

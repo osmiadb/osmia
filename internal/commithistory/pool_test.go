@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
@@ -157,7 +158,7 @@ func TestPoolMemberScaledSegmentLimit(t *testing.T) {
 		if got := p.segBytes.Load(); got != tc.want {
 			t.Fatalf("budget %d members %d: pool segBytes = %d, want %d", tc.budget, tc.members, got, tc.want)
 		}
-		if got := first.pool.effectiveSegBytes(first.segBytes); got != tc.want {
+		if got := first.mu.pool.effectiveSegBytes(first.segBytes); got != tc.want {
 			t.Fatalf("budget %d members %d: effective segBytes = %d, want %d", tc.budget, tc.members, got, tc.want)
 		}
 		_ = p.Close()
@@ -169,7 +170,7 @@ func TestPoolMemberScaledSegmentLimit(t *testing.T) {
 	p := NewPool(clock.Real{}, nil, WithPoolLimit(64*mib))
 	small := NewCommitHistory(0, WithBudget(1024))
 	p.Add(small)
-	if got := small.pool.effectiveSegBytes(small.segBytes); got != 64 {
+	if got := small.mu.pool.effectiveSegBytes(small.segBytes); got != 64 {
 		t.Fatalf("small shard effective segBytes = %d, want 64", got)
 	}
 	_ = p.Close()
@@ -685,10 +686,10 @@ func TestPoolConcurrentStress(t *testing.T) {
 	if err := workers.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	// Quiesce any relief skipped due to concurrent TryLock contention.
-	pool.Trim()
+	// Every relief blocked by contention runs on the release that unblocks it,
+	// so the cap holds as soon as the workers return.
 	if got := pool.Used(); got > poolCap {
-		t.Fatalf("pool.Used() = %d > poolCap %d after quiescing", got, poolCap)
+		t.Fatalf("pool.Used() = %d > poolCap %d after the workers returned", got, poolCap)
 	}
 	if got := b.Reserved(); got != pool.Used() {
 		t.Fatalf("budget.Reserved() = %d != pool.Used() = %d", got, pool.Used())
@@ -701,5 +702,219 @@ func TestPoolConcurrentStress(t *testing.T) {
 	}
 	if got := b.Reserved(); got != 0 {
 		t.Fatalf("budget.Reserved() after Close = %d, want 0", got)
+	}
+}
+
+// A relief that finds the largest member locked, while the holder of that
+// member finds Pool.mu busy, must leave no excess once both are done.
+func TestPoolRelievesAfterContendedVictimReleases(t *testing.T) {
+	const limit = int64(72 << 10)
+	for _, tc := range []struct {
+		name string
+		// hold makes victim hold its lock: it calls pause while locked.
+		hold func(pool *Pool, victim *CommitHistory, pause func())
+	}{
+		{name: "writer", hold: func(_ *Pool, victim *CommitHistory, pause func()) {
+			var armed atomic.Bool
+			victim.SetSizeObserver(func(int64) {
+				if armed.CompareAndSwap(true, false) {
+					pause()
+				}
+			})
+			armed.Store(true)
+			victim.Add(2, []Range{makeSpan('\x03', 100)})
+		}},
+		{name: "check_conflict", hold: func(pool *Pool, victim *CommitHistory, pause func()) {
+			pauseNextRead(pool, pause)
+			victim.CheckConflict(0, 1, []Range{Point([]byte("\x01z"))})
+		}},
+		{name: "decide_conflict", hold: func(pool *Pool, victim *CommitHistory, pause func()) {
+			pauseNextRead(pool, pause)
+			victim.DecideConflict(0, 2, 0, commitrequest.Request{Snapshot: 1, Reads: []Range{Point([]byte("\x01z"))}})
+		}},
+		{name: "check_watch", hold: func(pool *Pool, victim *CommitHistory, pause func()) {
+			pauseNextRead(pool, pause)
+			victim.CheckWatch(1, []Range{Point([]byte("\x01z"))})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+				t.Cleanup(func() { _ = pool.Close() })
+				other := NewCommitHistory(0)
+				victim := NewCommitHistory(0)
+				pool.Add(other)
+				pool.Add(victim)
+				victim.Add(1, []Range{makeSpan('\x01', 40<<10)})
+
+				paused := make(chan struct{})
+				release := make(chan struct{})
+				done := make(chan struct{})
+				go func() {
+					tc.hold(pool, victim, func() {
+						close(paused)
+						<-release
+					})
+					close(done)
+				}()
+				<-paused
+
+				// The relief of other finds victim locked. Before it unlocks
+				// Pool.mu, victim releases and finds Pool.mu busy.
+				var forced atomic.Bool
+				pool.beforeRelieveUnlock = func() {
+					if !forced.CompareAndSwap(false, true) {
+						return
+					}
+					if got := pool.Used(); got <= limit {
+						t.Errorf("pool.Used() = %d with the victim locked, want > %d", got, limit)
+					}
+					close(release)
+					<-done
+				}
+				other.RecordPending(logentry.NewTicket(1, 1), []Range{makeSpan('\x02', 12<<10)})
+
+				if !forced.Load() {
+					t.Fatal("the relief did not run")
+				}
+				if got := pool.Used(); got > limit {
+					t.Fatalf("pool.Used() = %d > %d with no lock held", got, limit)
+				}
+				if err := pool.CheckInvariants(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+// pauseNextRead makes the next read release of a member of pool call pause
+// while the read lock is still held.
+func pauseNextRead(pool *Pool, pause func()) {
+	var fired atomic.Bool
+	pool.beforeReadRelease = func() {
+		if fired.CompareAndSwap(false, true) {
+			pause()
+		}
+	}
+}
+
+// A mutation of a history that runs as soon as Add releases it must find the
+// history's bytes already charged.
+func TestPoolAddChargesBeforeReleasingMember(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := memlimit.NewBudget(128 << 20)
+		pool := NewPool(clock.Real{}, nil, WithPoolBudget(b))
+		t.Cleanup(func() { _ = pool.Close() })
+		h := NewCommitHistory(0)
+		h.Add(1, []Range{makeSpan('\x01', 16<<10)})
+
+		var ran bool
+		pool.afterMemberRelease = func() {
+			ran = true
+			h.ResetFloor(2)
+			if used, reserved := pool.Used(), b.Reserved(); used < 0 || reserved < 0 {
+				t.Errorf("after ResetFloor inside Add: Used() = %d, Reserved() = %d, want >= 0", used, reserved)
+			}
+		}
+		pool.Add(h)
+
+		if !ran {
+			t.Fatal("hook did not run")
+		}
+		if got, want := pool.Used(), h.Memory(); got != want || b.Reserved() != want {
+			t.Fatalf("Used() = %d, Reserved() = %d, want %d", got, b.Reserved(), want)
+		}
+		if err := pool.CheckInvariants(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPoolAddChargesAndRelievesPopulatedHistory(t *testing.T) {
+	const limit = int64(64 << 10)
+	b := memlimit.NewBudget(128 << 20)
+	pool := NewPool(clock.Real{}, nil, WithPoolBudget(b), WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+	t.Cleanup(func() { _ = pool.Close() })
+
+	small := NewCommitHistory(0)
+	small.Add(1, []Range{makeSpan('\x01', 1<<10)})
+	pool.Add(small)
+	if got, want := pool.Used(), small.Memory(); got != want || b.Reserved() != want {
+		t.Fatalf("under the cap: Used() = %d, Reserved() = %d, want %d", got, b.Reserved(), want)
+	}
+
+	big := NewCommitHistory(0)
+	big.Add(1, []Range{makeSpan('\x02', 100<<10)})
+	if big.Memory() <= limit {
+		t.Fatalf("setup: big.Memory() = %d, want > %d", big.Memory(), limit)
+	}
+	pool.Add(big)
+	if got := pool.Used(); got > limit || b.Reserved() != got {
+		t.Fatalf("over the cap: Used() = %d, Reserved() = %d, want equal and <= %d", got, b.Reserved(), limit)
+	}
+	if _, _, abort := big.CheckConflict(0, 0, []Range{Point([]byte("\x01z"))}); !abort {
+		t.Fatal("big history kept its segment over the cap")
+	}
+	if err := pool.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPoolTrimRelievesExcess(t *testing.T) {
+	const limit = int64(72 << 10)
+	pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+	t.Cleanup(func() { _ = pool.Close() })
+	other := NewCommitHistory(0)
+	victim := NewCommitHistory(0)
+	pool.Add(other)
+	pool.Add(victim)
+	victim.Add(1, []Range{makeSpan('\x01', 40<<10)})
+
+	// Release the victim without its relief, which leaves the excess that only
+	// Trim can still find.
+	victim.mu.Lock()
+	other.RecordPending(logentry.NewTicket(1, 1), []Range{makeSpan('\x02', 12<<10)})
+	victim.mu.unlockUnderPool()
+	if got := pool.Used(); got <= limit {
+		t.Fatalf("setup: pool.Used() = %d, want > %d", got, limit)
+	}
+
+	pool.Trim()
+	if got := pool.Used(); got > limit {
+		t.Fatalf("pool.Used() = %d > %d after Trim", got, limit)
+	}
+	if err := pool.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Pending segments split at the member-scaled limit, so each relief drops only
+// the oldest pending writes and the newest ones always stay.
+func TestPoolPendingSegmentsSplitAtMemberScaledLimit(t *testing.T) {
+	const (
+		entries = 40
+		newest  = 8
+	)
+	pool := NewPool(clock.Real{}, nil, WithPoolLimit(64<<10), WithPoolSegmentFloor(4<<10))
+	t.Cleanup(func() { _ = pool.Close() })
+	quiet := NewCommitHistory(0)
+	leader := NewCommitHistory(0)
+	pool.Add(quiet)
+	pool.Add(leader)
+
+	disjoint := []Range{Point([]byte("\xffz"))}
+	for i := 1; i <= entries; i++ {
+		leader.RecordPending(logentry.NewTicket(1, logentry.LSN(i)), []Range{makeSpan(byte(i), 2<<10)})
+		snapshot := logentry.LSN(max(0, i-newest))
+		if r, _, abort := leader.CheckConflict(0, snapshot, disjoint); abort && i > newest {
+			t.Fatalf("after %d records: CheckConflict(%d) = %v, want the newest %d kept", i, snapshot, r, newest)
+		}
+	}
+	if r, _, abort := leader.CheckConflict(0, 0, disjoint); !abort || r != HistoryLimit {
+		t.Fatalf("CheckConflict(0) = (%v, %t), want HistoryLimit: nothing was dropped", r, abort)
+	}
+	if err := pool.CheckInvariants(); err != nil {
+		t.Fatal(err)
 	}
 }

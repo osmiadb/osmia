@@ -68,16 +68,21 @@ func WithPoolSegmentFloor(floor int64) PoolOption {
 //
 // Invariants:
 //   - Lock order is Pool.mu -> CommitHistory.mu -> memlimit.Account.mu.
-//   - relieve never blocks on Pool.mu or on any member's CommitHistory.mu:
-//     CommitHistory mutators invoke relieve only after releasing their own
-//     CommitHistory.mu, and relieve acquires both locks with TryLock. If
-//     Pool.mu is busy, the holder re-checks used before returning.
+//   - relieve never blocks: it acquires Pool.mu and each member's lock with
+//     TryLock. So whoever makes a TryLock fail runs relieve after it releases
+//     the lock, and no excess stays behind once all locks are free.
+//     A member's lock is a historyMutex, whose read and write release run
+//     relieve. A holder of Pool.mu other than relieve releases it with
+//     unlock. relieve itself repeats when a caller found Pool.mu busy
+//     (relieveWanted) since it acquired it.
 //   - Victim selection under Pool.mu reads only each member's atomic
 //     countedBytes and hasDroppable fields (zero member locks during scan) and
 //     breaks ties by lowest registration index.
 //   - used equals the sum of countedBytes across all registered members, and
 //     mem (when non-nil) tracks the same total via matching Add deltas under
-//     each member's CommitHistory.mu (and during Add).
+//     each member's CommitHistory.mu (and during Add). A member's current
+//     bytes are charged before its lock is released in Add, so no later delta
+//     of that member can make used negative.
 //   - When limit is Some(cap), segBytes holds max(segFloor, cap/(16*members))
 //     so dropping one segment removes a small fraction of one member's share.
 //   - Members are stored in a slice and trimmed in registration order so
@@ -92,12 +97,51 @@ type Pool struct {
 	segFloor int64
 	mem      *memlimit.Account
 
-	used     atomic.Int64
-	segBytes atomic.Int64
+	used          atomic.Int64
+	segBytes      atomic.Int64
+	relieveWanted atomic.Bool
 
-	// beforeRelieveUnlock runs in tests right before relieve releases mu.
+	// The hooks are nil outside the package tests, which set them before any
+	// concurrent use. beforeRelieveUnlock runs right before relieve releases
+	// mu, beforeReadRelease right before a member's read lock is released, and
+	// afterMemberRelease right after Add releases the new member's lock.
 	beforeRelieveUnlock func()
+	beforeReadRelease   func()
+	afterMemberRelease  func()
 }
+
+// historyMutex guards one CommitHistory. A Pool never waits for it, so each
+// release runs the relief that holding it may have blocked.
+type historyMutex struct {
+	rw sync.RWMutex
+	// pool is written once, under rw.
+	pool *Pool
+}
+
+func (m *historyMutex) Lock() { m.rw.Lock() }
+
+func (m *historyMutex) TryLock() bool { return m.rw.TryLock() }
+
+func (m *historyMutex) RLock() { m.rw.RLock() }
+
+func (m *historyMutex) Unlock() {
+	p := m.pool
+	m.rw.Unlock()
+	p.relieve()
+}
+
+func (m *historyMutex) RUnlock() {
+	p := m.pool
+	if p != nil && p.beforeReadRelease != nil {
+		p.beforeReadRelease()
+	}
+	m.rw.RUnlock()
+	p.relieve()
+}
+
+// unlockUnderPool releases the write lock for a caller that holds Pool.mu and
+// relieves or re-reads used itself.
+func (m *historyMutex) unlockUnderPool() { m.rw.Unlock() }
 
 // NewPool returns a Pool that schedules trim runs on clk and reports task
 // errors through onFail.
@@ -133,23 +177,24 @@ func (p *Pool) Add(h *CommitHistory) {
 		return
 	}
 	p.mu.Lock()
+	defer p.unlock()
 	if slices.Contains(p.members, h) {
-		p.mu.Unlock()
 		return
 	}
-	h.mu.Lock()
-	h.pool = p
-	cur := h.memoryLocked()
-	h.countedBytes.Store(cur)
-	h.hasDroppable.Store(len(h.segments) > 0 || len(h.pending) > 0)
-	h.mu.Unlock()
 	p.members = append(p.members, h)
 	if limit, ok := p.limit.Get(); ok {
 		p.segBytes.Store(max(p.segFloor, limit/(16*int64(len(p.members)))))
 	}
+	h.mu.Lock()
+	h.mu.pool = p
+	cur := h.memoryLocked()
+	h.countedBytes.Store(cur)
+	h.hasDroppable.Store(len(h.segments) > 0 || len(h.pending) > 0)
 	p.addUsed(cur)
-	p.mu.Unlock()
-	p.relieve()
+	h.mu.unlockUnderPool()
+	if p.afterMemberRelease != nil {
+		p.afterMemberRelease()
+	}
 }
 
 // Start registers the 30 s Maintenance trim task on ex and schedules its first
@@ -161,7 +206,7 @@ func (p *Pool) Start(ex *background.Executor) {
 	t := ex.Register(trimTaskName, background.Maintenance, p.step, p.onFail)
 	p.mu.Lock()
 	p.task = t
-	p.mu.Unlock()
+	p.unlock()
 	t.Schedule(p.clk.Now().Add(SegmentSpan))
 }
 
@@ -172,7 +217,7 @@ func (p *Pool) Close() error {
 	t := p.task
 	p.task = nil
 	mem := p.mem
-	p.mu.Unlock()
+	p.unlock()
 	var err error
 	if t != nil {
 		if terr := t.Close(); terr != nil && !errors.Is(terr, context.Canceled) {
@@ -200,25 +245,27 @@ func (p *Pool) Limit() opt.Val[int64] {
 }
 
 // Trim drops expired segments from every registered CommitHistory in order and
-// then relieves any remaining node-wide memory excess.
+// then relieves any remaining node-wide memory excess. No member loses a live
+// segment before every member has lost its expired ones.
 func (p *Pool) Trim() {
 	p.mu.Lock()
-	members := slices.Clone(p.members)
-	p.mu.Unlock()
-	for _, h := range members {
-		h.Trim()
+	defer p.unlock()
+	for _, h := range p.members {
+		h.mu.Lock()
+		prev := h.totalSizeLocked()
+		h.trimExpiredLocked(h.nowLocked())
+		h.finishMutationLocked(prev)
+		h.mu.unlockUnderPool()
 	}
-	p.relieve()
 }
 
 // CheckInvariants verifies each registered member's invariants and that used
 // equals the sum of all members' counted heap bytes.
 func (p *Pool) CheckInvariants() error {
 	p.mu.Lock()
-	members := slices.Clone(p.members)
-	p.mu.Unlock()
+	defer p.unlock()
 	var total int64
-	for i, h := range members {
+	for i, h := range p.members {
 		if err := h.CheckInvariants(); err != nil {
 			return fmt.Errorf("member %d: %w", i, err)
 		}
@@ -245,28 +292,37 @@ func (p *Pool) overLimit() bool {
 	return ok && p.used.Load() > limit
 }
 
+// unlock releases mu and runs the relief that holding it may have blocked.
+func (p *Pool) unlock() {
+	p.mu.Unlock()
+	p.relieve()
+}
+
 // relieve drops segments from the largest members without ever blocking on
-// Pool.mu or any CommitHistory.mu. Re-checking overLimit after unlocking
-// closes the window where another caller pushed used over limit while Pool.mu
-// was busy.
+// Pool.mu or any CommitHistory.mu. relieveWanted is set before TryLock and
+// cleared after it succeeds, so a caller that finds mu busy either is seen by
+// the holder after it unlocks or changed the state before the holder's scan.
+// The holder repeats only for such a caller, so a member that stays locked
+// does not make it spin.
 func (p *Pool) relieve() {
 	if p == nil {
 		return
 	}
 	for p.overLimit() {
+		p.relieveWanted.Store(true)
 		if !p.mu.TryLock() {
 			return
 		}
-		for p.overLimit() {
-			if !p.dropOneLocked() {
-				p.mu.Unlock()
-				return
-			}
+		p.relieveWanted.Store(false)
+		for p.overLimit() && p.dropOneLocked() {
 		}
 		if p.beforeRelieveUnlock != nil {
 			p.beforeRelieveUnlock()
 		}
 		p.mu.Unlock()
+		if !p.relieveWanted.Load() {
+			return
+		}
 	}
 }
 
@@ -325,7 +381,7 @@ func (p *Pool) effectiveSegBytes(shardSeg int64) int64 {
 
 // tryDropOneForPool attempts to acquire c.mu without blocking and drop c's
 // oldest applied segment, or oldest pending segment if no applied segment
-// exists. Caller holds c.pool.mu.
+// exists. Caller holds the Pool.mu of c.
 func (c *CommitHistory) tryDropOneForPool() (locked, dropped bool) {
 	if !c.mu.TryLock() {
 		return false, false
@@ -342,6 +398,6 @@ func (c *CommitHistory) tryDropOneForPool() (locked, dropped bool) {
 	if dropped {
 		c.finishMutationLocked(prev)
 	}
-	c.mu.Unlock()
+	c.mu.unlockUnderPool()
 	return true, dropped
 }

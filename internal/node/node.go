@@ -698,7 +698,7 @@ func open(o Options) (*Node, error) {
 	}
 	refOpts := opts.Tables
 	refOpts.OwnStepSlot = true
-	ref, err := refkv.Open(refFS, refDir, refOpts, globalView, nil)
+	ref, err := refkv.Open(refFS, refDir, refOpts, globalView)
 	if cerr := globalView.Close(); cerr != nil {
 		if err == nil {
 			err = errors.Join(cerr, ref.Close())

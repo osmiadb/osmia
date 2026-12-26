@@ -51,7 +51,6 @@ package commithistory
 import (
 	"fmt"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -154,7 +153,7 @@ func WithClock(now func() time.Time) Option {
 // leader OCC validation, post-apply Watch invalidation, and non-conflicting
 // backfill overlap detection.
 type CommitHistory struct {
-	mu                 sync.RWMutex
+	mu                 historyMutex
 	segments           []segment
 	pending            []pendingSegment
 	conflict           laneBounds
@@ -177,7 +176,6 @@ type CommitHistory struct {
 	appliedHead        int
 	endedTerm          logentry.Term
 	mem                *memlimit.Account
-	pool               *Pool
 	countedBytes       atomic.Int64
 	hasDroppable       atomic.Bool
 	onSize             func(int64)
@@ -248,13 +246,12 @@ func (c *CommitHistory) memoryLocked() int64 {
 		c.pendingHeapBytes
 }
 
-func (c *CommitHistory) finishMutationLocked(prev int64) *Pool {
+func (c *CommitHistory) finishMutationLocked(prev int64) {
 	mem := c.memoryLocked()
 	delta := mem - c.countedBytes.Swap(mem)
 	c.hasDroppable.Store(len(c.segments) > 0 || len(c.pending) > 0)
 	c.mem.Set(mem)
-	p := c.pool
-	if p != nil && delta != 0 {
+	if p := c.mu.pool; p != nil && delta != 0 {
 		p.addUsed(delta)
 	}
 	if c.onSize != nil {
@@ -262,24 +259,16 @@ func (c *CommitHistory) finishMutationLocked(prev int64) *Pool {
 			c.onSize(sz)
 		}
 	}
-	if p != nil && p.overLimit() {
-		return p
-	}
-	return nil
 }
 
 func (c *CommitHistory) mutate(fn func()) {
-	var relieve *Pool
 	c.mu.Lock()
 	prev := c.totalSizeLocked()
-	func() {
-		defer func() {
-			relieve = c.finishMutationLocked(prev)
-			c.mu.Unlock()
-		}()
-		fn()
+	defer func() {
+		c.finishMutationLocked(prev)
+		c.mu.Unlock()
 	}()
-	relieve.relieve()
+	fn()
 }
 
 func (c *CommitHistory) dropAppliedPrefixLocked(n int) {
@@ -427,7 +416,7 @@ func (c *CommitHistory) appliedTargetLocked(lsn logentry.LSN, term logentry.Term
 	if n := len(c.segments); n > 0 {
 		last := &c.segments[n-1]
 		spanOK := now.Sub(last.firstAt) < c.segSpan
-		sizeOK := last.empty() || estBytes == 0 || last.keyBytes+estBytes <= c.pool.effectiveSegBytes(c.segBytes)
+		sizeOK := last.empty() || estBytes == 0 || last.keyBytes+estBytes <= c.mu.pool.effectiveSegBytes(c.segBytes)
 		if spanOK && sizeOK {
 			return n - 1
 		}
@@ -563,7 +552,7 @@ func (c *CommitHistory) pendingTargetLocked(term logentry.Term, lsn logentry.LSN
 			last.maxLSN <= lsn &&
 			now.Sub(last.firstAt) < c.segSpan &&
 			(last.rangeCount == 0 || last.rangeCount+addRanges <= maxPendingRanges) &&
-			(last.keyBytes == 0 || last.keyBytes+addBytes <= c.pool.effectiveSegBytes(c.segBytes)) {
+			(last.keyBytes == 0 || last.keyBytes+addBytes <= c.mu.pool.effectiveSegBytes(c.segBytes)) {
 			return last
 		}
 	}

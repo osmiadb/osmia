@@ -49,7 +49,12 @@ func TestNodeCommitHistoryPoolCapAt128MiB(t *testing.T) {
 	for i := 1; i < len(n.shards); i++ {
 		n.shards[i].history.Add(1, makeRange('\x01', 16<<10))
 	}
+	before := n.histPool.Used()
 	n.ref.History().Add(1, makeRange('\x01', 16<<10))
+	if got := n.histPool.Used(); got <= before || n.memory.Reserved() != got {
+		_ = n.Close(context.Background(), false)
+		t.Fatalf("after a RefKV write: histPool.Used() = %d (before %d), memory.Reserved() = %d, want a charged increase", got, before, n.memory.Reserved())
+	}
 
 	heavy := n.shards[0].history
 	heavy.RecordPending(logentry.NewTicket(1, 1), makeRange('\x02', int(wantCap)+(2<<20)))
@@ -79,6 +84,27 @@ func TestNodeCommitHistoryPoolCapAt128MiB(t *testing.T) {
 	if _, _, abort := n.ref.History().CheckConflict(0, 0, []commitrequest.Range{commitrequest.Point([]byte("\x01z"))}); abort {
 		_ = n.Close(context.Background(), false)
 		t.Fatal("quiet RefKV history was evicted")
+	}
+
+	// The node cap, not only the shard cap of 128 MiB, evicts RefKV.
+	n.ref.History().RecordPending(logentry.NewTicket(1, 2), makeRange('\x03', int(wantCap)+(2<<20)))
+	if got := n.histPool.Used(); got > wantCap || n.memory.Reserved() != got {
+		_ = n.Close(context.Background(), false)
+		t.Fatalf("after a large RefKV write: histPool.Used() = %d, memory.Reserved() = %d, want equal and <= %d", got, n.memory.Reserved(), wantCap)
+	}
+	if r, _, abort := n.ref.History().CheckConflict(0, 0, []commitrequest.Range{commitrequest.Point([]byte("\x01z"))}); !abort || r != commitrequest.HistoryLimit {
+		_ = n.Close(context.Background(), false)
+		t.Fatalf("large RefKV CheckConflict(0) = (%v, %t), want HistoryLimit", r, abort)
+	}
+	for i := 1; i < len(n.shards); i++ {
+		if _, _, abort := n.shards[i].history.CheckConflict(0, 0, []commitrequest.Range{commitrequest.Point([]byte("\x01z"))}); abort {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("quiet shard %s was evicted by RefKV", n.shards[i].id)
+		}
+	}
+	if err := n.histPool.CheckInvariants(); err != nil {
+		_ = n.Close(context.Background(), false)
+		t.Fatal(err)
 	}
 
 	if err := n.Close(context.Background(), false); err != nil {

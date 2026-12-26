@@ -62,8 +62,7 @@ func TestRootEncodeDecodeRoundTrip(t *testing.T) {
 
 func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		budget := memlimit.NewBudget(0)
-		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 2}, budget.Reservation())
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 2})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -144,8 +143,7 @@ func (f *fakeTicketLeader) Stopped() <-chan struct{}  { return f.stopped }
 
 func TestSourceCommitSharedReleasesTicketAndOrdersConflicts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		budget := memlimit.NewBudget(0)
-		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 1, catalog: 1}, budget.Reservation())
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 1, catalog: 1})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -226,8 +224,7 @@ func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
 			Now:    func() time.Duration { return 15*time.Hour + max(0, vc.Now().Sub(start)) },
 			WakeAt: func(rem time.Duration) time.Time { return vc.Now().Add(max(0, rem)) },
 		}
-		budget := memlimit.NewBudget(0)
-		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: vc, Timeline: tl, Executor: ex}, fakeGlobal{lsn: 1, catalog: 1}, budget.Reservation())
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: vc, Timeline: tl, Executor: ex}, fakeGlobal{lsn: 1, catalog: 1})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -292,8 +289,7 @@ func TestChangeOfTracksDescriptorAndNameAndSkipsOtherCatalogKinds(t *testing.T) 
 	}
 
 	// Failed ApplyEntry (out-of-order LSN) must not record writes in s.history.
-	budget := memlimit.NewBudget(0)
-	store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 1}, budget.Reservation())
+	store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 1})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -357,7 +353,7 @@ func TestOpenRebuildBoundsMemtableMemory(t *testing.T) {
 			rows: rows,
 			val:  bytes.Repeat([]byte("v"), (64<<10)-64),
 		}
-		s, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}, Pool: pool, MemoryBudget: memBudget}, g, budget.Reservation())
+		s, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}, Pool: pool, MemoryBudget: memBudget}, g)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}

@@ -334,7 +334,8 @@ func RecoverJobHistory(recs []JobRecord, commits []Commit, opts RecoverJobOption
 		// Link one newly seen job record and one idempotency put in the same
 		// tenant scope regardless of mutation order inside the entry.
 		if len(entryNewJobs) == 1 && len(entryIdems) == 1 {
-			ej := entryNewJobs[slices.Collect(maps.Keys(entryNewJobs))[0]]
+			onlyID := slices.SortedFunc(maps.Keys(entryNewJobs), func(a, b ids.JobID) int { return a.Compare(b) })[0]
+			ej := entryNewJobs[onlyID]
 			ei := entryIdems[0]
 			if ej.hasTenant == ei.hasTenant && ej.tenantType == ei.tenantType && ej.tenantID == ei.tenantID {
 				if _, exists := idemHits[ei]; !exists {

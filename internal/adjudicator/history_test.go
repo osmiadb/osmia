@@ -39,10 +39,10 @@ func checkConflictLimited(t *testing.T, h *commithistory.CommitHistory, floor, w
 }
 
 // The history keeps its size within its budget: after each entry, it drops
-// the oldest entries while the size is over the budget, and reports the size
-// to its metric. A snapshot before an entry that the budget dropped aborts
-// with HistoryLimit, also when no kept entry wrote into its reads. A
-// snapshot at the dropped entry does not.
+// the oldest segments while the size is over the budget, and reports the size
+// to its metric. A snapshot before a segment that the budget dropped aborts
+// with HistoryLimit, also when no kept entry wrote into its reads. A snapshot
+// at the dropped segment's maxLSN does not.
 func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 	m := &historyMetrics{}
 	j := newJournal(0)
@@ -65,10 +65,10 @@ func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 	commit(t, a, write(2, "\x01g"))
 	check("12 bytes, over the budget", 8, 1)
 	if ans := commit(t, a, Request{Snapshot: 0, Reads: reads}); ans.Kind != Aborted || ans.Reason != HistoryLimit || ans.LSN != 3 {
-		t.Errorf("a snapshot before the entry that the budget dropped got %+v, want HistoryLimit that reads from LSN 3", ans)
+		t.Errorf("a snapshot before the segment that the budget dropped got %+v, want HistoryLimit that reads from LSN 3", ans)
 	}
 	if ans := commit(t, a, Request{Snapshot: 1, Reads: reads}); ans.Kind != Committed {
-		t.Errorf("a snapshot at the entry that the budget dropped got %+v, want Committed", ans)
+		t.Errorf("a snapshot at the segment that the budget dropped got %+v, want Committed", ans)
 	}
 	commit(t, a, write(3, "\x01hijklmnopq"))
 	check("an entry of 11 bytes", 0, 4)
@@ -179,6 +179,8 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 	}
 
 	var firstKey Range
+	const segBytes = commithistory.MaxHistoryBytes / 16
+	const segCommits = segBytes / commitBytes // 8 commits per 8 MiB segment
 	for batch := 1; batch <= 135; batch++ {
 		ws := makeBatch(batch)
 		if batch == 1 {
@@ -193,10 +195,22 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 		if ans.Kind != Committed {
 			t.Fatalf("batch %d got %+v, want Committed", batch, ans)
 		}
-		wantSize := int64(min(batch, 128)) * commitBytes
-		wantLimited := logentry.LSN(max(0, batch-128))
+		a.hist.AddApplied(ans.Ticket, ws)
+		var wantSize int64
+		var wantLimited logentry.LSN
+		if batch <= 128 {
+			wantSize = int64(batch) * commitBytes
+			wantLimited = 0
+		} else {
+			// Crossing 128 MiB drops segment 0 (8 MiB = 8 commits, maxLSN=8).
+			wantSize = int64(batch-segCommits) * commitBytes
+			wantLimited = segCommits
+		}
 		if a.hist.Size() != wantSize || m.size != wantSize {
 			t.Fatalf("batch %d: size=%d metric=%d, want %d", batch, a.hist.Size(), m.size, wantSize)
+		}
+		if batch > 128 && (wantSize < 15*segBytes || wantSize > commithistory.MaxHistoryBytes) {
+			t.Fatalf("batch %d: retained size=%d outside [%d, %d]", batch, wantSize, 15*segBytes, commithistory.MaxHistoryBytes)
 		}
 		checkConflictLimited(t, a.hist, 0, wantLimited)
 	}
@@ -204,11 +218,11 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ans := commit(t, a, Request{Snapshot: 6, Reads: []Range{firstKey}}); ans.Kind != Aborted || ans.Reason != HistoryLimit {
-		t.Fatalf("snapshot before evicted LSN 7 got %+v, want HistoryLimit", ans)
+	if ans := commit(t, a, Request{Snapshot: segCommits - 1, Reads: []Range{firstKey}}); ans.Kind != Aborted || ans.Reason != HistoryLimit {
+		t.Fatalf("snapshot before evicted segment maxLSN %d got %+v, want HistoryLimit", segCommits, ans)
 	}
-	if ans := commit(t, a, Request{Snapshot: 7, Reads: []Range{firstKey}}); ans.Kind != Committed {
-		t.Fatalf("snapshot at evicted LSN 7 reading evicted key got %+v, want Committed", ans)
+	if ans := commit(t, a, Request{Snapshot: segCommits, Reads: []Range{firstKey}}); ans.Kind != Committed {
+		t.Fatalf("snapshot at evicted segment maxLSN %d reading evicted key got %+v, want Committed", segCommits, ans)
 	}
 }
 

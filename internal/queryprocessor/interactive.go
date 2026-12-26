@@ -366,7 +366,7 @@ func (p *Processor) conflicted(ctx context.Context, preconditions []txn.Required
 func interactiveConflict(c conflictError) error {
 	switch c.reason {
 	case commitrequest.HistoryLimit:
-		return dberr.New(reasons.TxConflict, "the transaction committed nothing, because the history of the committed writes dropped an entry after its snapshot at its budget, so its conflicts cannot be checked; run the transaction again from its begin")
+		return dberr.New(reasons.TxConflict, "the transaction committed nothing, because the history of the committed writes no longer reaches its snapshot, so its conflicts cannot be checked; run the transaction again from its begin")
 	case commitrequest.BeforeFloor:
 		return dberr.New(reasons.TxConflict, "the transaction committed nothing, because its snapshot is before the history of the committed writes of the leader, which begins at the start of its term, so its conflicts cannot be checked; run the transaction again from its begin")
 	case commitrequest.Conflict:

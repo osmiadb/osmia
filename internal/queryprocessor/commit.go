@@ -48,9 +48,10 @@ type commitAuth struct {
 var errConflict = errors.New("a transaction that committed after the snapshot of the transaction wrote into a range that the transaction read")
 
 // errHistoryLimit is the failure of the commit of a transaction whose
-// snapshot is before an entry that the history of the Adjudicator dropped at
-// its budget. It is a conflict, so errors.Is reports errConflict for it too.
-var errHistoryLimit = errors.Join(errConflict, errors.New("the history of the committed writes dropped an entry after the snapshot at its budget"))
+// snapshot is before an entry that the history of the committed writes no
+// longer reaches. It is a conflict, so errors.Is reports errConflict for it
+// too.
+var errHistoryLimit = errors.Join(errConflict, errors.New("the history of the committed writes no longer reaches the snapshot"))
 
 // conflictError is the failure of the commit of a transaction that the
 // Adjudicator aborted. It is errConflict.
@@ -200,8 +201,8 @@ func conflictRead(r txn.Conflicted) (dberr.Msg, bool) {
 
 func (e conflictError) Error() string { return e.Unwrap().Error() }
 
-// Unwrap returns errHistoryLimit for an abort at the budget of the history,
-// and errConflict for the other aborts.
+// Unwrap returns errHistoryLimit when the history of the committed writes no
+// longer reaches the snapshot, and errConflict for the other aborts.
 func (e conflictError) Unwrap() error {
 	if e.reason == commitrequest.HistoryLimit {
 		return errHistoryLimit

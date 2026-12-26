@@ -408,6 +408,7 @@ type Node struct {
 	// ref is the projection of the SHARED tables of the Global Shard.
 	ref            *refkv.Store
 	refSrc         refkv.Source
+	histPool       *commithistory.Pool
 	uptime         *uptime.Tracker
 	catObservers   *catobserver.Registry
 	jwks           *jwks.Manager
@@ -1076,7 +1077,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.diskMon.Close(), n.uptime.Close(), n.tokenUsage.Close(), n.jwks.Close())
+	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.diskMon.Close(), n.histPool.Close(), n.uptime.Close(), n.tokenUsage.Close(), n.jwks.Close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr

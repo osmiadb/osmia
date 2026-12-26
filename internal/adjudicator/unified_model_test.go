@@ -15,7 +15,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/adjtest"
-	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -41,8 +40,7 @@ type unifiedAdjModel struct {
 	a   *Adjudicator
 
 	// History ground truth.
-	histLog  []modelEntry
-	histKept budgetModel
+	histLog []modelEntry
 
 	// Bitmap chunk ground truth: chunkKey -> live bit offsets.
 	bitmaps map[string]map[uint16]bool
@@ -162,14 +160,10 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 		cs:        cs,
 		clk:       clk,
 		set:       set,
-		histKept:  budgetModel{max: cfg.MaxHistoryBytes},
 		bitmaps:   map[string]map[uint16]bool{},
 		counters:  map[string]*uCounter{},
 		streams:   map[logentry.StreamID]*uStream{},
 		consumers: map[uint64]*uConsumer{},
-	}
-	if m.histKept.max == 0 {
-		m.histKept.max = commithistory.MaxHistoryBytes
 	}
 	cfg.Journal = j
 	cfg.Clock = clk
@@ -236,7 +230,6 @@ func (m *unifiedAdjModel) recordHistory(lsn logentry.LSN, writes []Range) {
 		return
 	}
 	m.histLog = append(m.histLog, modelEntry{lsn: lsn, writes: writes})
-	m.histKept.add(lsn, writes)
 }
 
 func (m *unifiedAdjModel) readCounterFn(key []byte) commitrequest.ReadCounter {

@@ -99,10 +99,18 @@ func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 				s, control := startControlledIn(t, c.configuration)
 				cl := newClient(t, s, c.entryPoint)
 				cl.execDDL(t, sqlStep(createHistoryKeys), sqlStep("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
-				ids := keysOfSize(t, sz, maxHistoryBytes+over)
-				first, _ := sz.rowBytes(ids[0])
-				dropped := first * min(historyRowsPerBatch, len(ids))
+				// Insert one probe row of y larger than Meta's DDL history so
+				// osmia_tx_history_bytes reports the Global Shard's exact
+				// starting size (including the two CREATE TABLE entries that
+				// share the initial segment with y's first batch).
+				probeID := "p" + strings.Repeat("p", 1024)
 				got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO x (id) VALUES (1)"), func() {
+					if res := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO y (id) VALUES ("+marks(0, 1)+")", stringValue(probeID))}}); res.code != 0 {
+						t.Errorf("probe insert into y = %v, want its results", res)
+						return
+					}
+					used, _ := historyCounts(t, s)
+					ids := keysOfSize(t, sz, maxHistoryBytes-int(used)+over)
 					for start := 0; start < len(ids); start += historyRowsPerBatch {
 						chunk := ids[start:min(start+historyRowsPerBatch, len(ids))]
 						var sql strings.Builder
@@ -122,12 +130,16 @@ func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 							return
 						}
 					}
-					want := float64(maxHistoryBytes)
-					if over == 1 {
-						want = float64(maxHistoryBytes + 1 - dropped)
-					}
-					if size, _ := historyCounts(t, s); size != want {
-						t.Errorf("osmia_tx_history_bytes = %v after keys of %d bytes, want %v", size, maxHistoryBytes+over, want)
+					size, _ := historyCounts(t, s)
+					if over == 0 {
+						if size != float64(maxHistoryBytes) {
+							t.Errorf("osmia_tx_history_bytes = %v at exactly %d bytes, want %d", size, maxHistoryBytes, maxHistoryBytes)
+						}
+					} else {
+						const minRetained = float64(maxHistoryBytes) * 15 / 16
+						if size < minRetained || size > float64(maxHistoryBytes) {
+							t.Errorf("osmia_tx_history_bytes = %v after crossing %d bytes, want in [%v, %d]", size, maxHistoryBytes, minRetained, maxHistoryBytes)
+						}
 					}
 				})
 				if got.code != 0 {

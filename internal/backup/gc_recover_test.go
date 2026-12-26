@@ -893,3 +893,59 @@ func TestGCKeepsForeignAndTruncatedAndSweepsSupersededAndExpired(t *testing.T) {
 		}
 	}
 }
+
+func TestGCFileStoreRemovesEmptyRetiredBaseDirs(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0.Add(48 * time.Hour))
+	myID := mustDBID(t)
+	dir := t.TempDir()
+	st, err := objstore.Open(t.Context(), "file://"+dir, objstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Expired base (1-0), superseded gen (5-0), retained anchor (5-1), and
+	// retained recent base inside retention (6-0).
+	writeTestManifest(t, st, myID, "meta", 1, 0, t0, map[string][]byte{"kv/old.sst": []byte("old")})
+	writeTestManifest(t, st, myID, "meta", 5, 0, t0.Add(24*time.Hour), map[string][]byte{"kv/sup.sst": []byte("sup")})
+	anchorKey := writeTestManifest(t, st, myID, "meta", 5, 1, t0.Add(24*time.Hour), map[string][]byte{"kv/anc.sst": []byte("anc")})
+	recentKey := writeTestManifest(t, st, myID, "meta", 6, 0, clk.Now().Add(-10*time.Minute), map[string][]byte{"kv/new.sst": []byte("new")})
+
+	s, err := New(Config{
+		Store:     st,
+		Retention: time.Hour,
+		Host:      newFakeHost(myID, clk, "meta"),
+		Clock:     clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.recovered = true
+	s.pendingBaseChecked["meta"] = true
+	s.gcDue = true
+	s.nextWALMono = clock.Monotonic().Add(time.Hour)
+	s.mu.Unlock()
+	driveUntilIdle(t, s, 64)
+
+	entries, err := os.ReadDir(filepath.Join(dir, "shards", "meta", "bases"))
+	if err != nil {
+		t.Fatalf("ReadDir(bases): %v", err)
+	}
+	got := make([]string, len(entries))
+	for i, e := range entries {
+		got[i] = e.Name()
+	}
+	want := []string{
+		filepath.Base(filepath.Dir(anchorKey.String())),
+		filepath.Base(filepath.Dir(recentKey.String())),
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("bases/ directories after GC = %q, want %q", got, want)
+	}
+}

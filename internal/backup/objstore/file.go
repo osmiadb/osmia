@@ -104,9 +104,6 @@ func (f *fileStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, d
 	if err := f.writeSyncedFile(OpPutExclusive, key, tmpRel, data); err != nil {
 		return err
 	}
-	if err := f.ensureParent(OpPutExclusive, key); err != nil {
-		return f.cleanupTmp(err, tmpRel)
-	}
 	if lerr := f.names.link(tmpRel, key.String()); lerr != nil {
 		return f.cleanupTmp(storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), lerr), tmpRel)
 	}
@@ -139,9 +136,6 @@ func (f *fileStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byt
 	tmpRel := path.Join(tmpDirName, string(tmpName))
 	if err := f.writeSyncedFile(OpPut, key, tmpRel, data); err != nil {
 		return err
-	}
-	if err := f.ensureParent(OpPut, key); err != nil {
-		return f.cleanupTmp(err, tmpRel)
 	}
 	if rerr := f.names.publish(tmpRel, key.String()); rerr != nil {
 		return f.cleanupTmp(storeErr(OpPut, opt.Some(key), opt.None[int](), rerr), tmpRel)
@@ -501,9 +495,6 @@ func (f *fileStore) CompleteMultipart(ctx context.Context, upload MultipartUploa
 	if err := f.assembleParts(upload.Key, dirRel, stagingRel, sorted); err != nil {
 		return f.cleanupTmp(err, stagingRel)
 	}
-	if err := f.ensureParent(OpCompleteUpload, upload.Key); err != nil {
-		return f.cleanupTmp(err, stagingRel)
-	}
 	if err := f.names.publish(stagingRel, upload.Key.String()); err != nil {
 		return f.cleanupTmp(storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), err), stagingRel)
 	}
@@ -788,10 +779,6 @@ func (f *fileStore) copyVerifiedPart(key backupfmt.ObjectKey, partRel string, wa
 		return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
 	}
 	return written, nil
-}
-
-func (f *fileStore) ensureParent(op Op, key backupfmt.ObjectKey) error {
-	return f.ensureDir(op, key, path.Dir(key.String()))
 }
 
 func (f *fileStore) ensureDir(op Op, key backupfmt.ObjectKey, dirRel string) error {

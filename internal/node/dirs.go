@@ -148,7 +148,9 @@ func makeShardDirs(fsys vfs.FS, dir string, shardIDs []ids.ShardID) error {
 // power then takes the directory away with all that is in it.
 func makeDataDir(fsys vfs.FS, dir string) error {
 	dir = filepath.Clean(dir)
-	parent := filepath.Dir(dir)
+	// Join with ".." so relative spellings such as "." and ".." resolve to
+	// their real filesystem parent instead of lexical Dir results.
+	parent := filepath.Join(dir, "..")
 	info, err := fsys.Stat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):

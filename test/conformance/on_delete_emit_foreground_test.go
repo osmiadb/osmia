@@ -146,6 +146,15 @@ func TestOnDeleteEmitForegroundCreateAlterAndGates(t *testing.T) {
 	} {
 		queryOK(t, cl, q)
 	}
+	for _, q := range []string{
+		"EXPLAIN INSERT INTO t_items (id) VALUES (20)",
+		"EXPLAIN DELETE FROM t_items WHERE id = 20",
+	} {
+		got, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("ws_id/t1"), Sql: q})
+		if got.code != 0 {
+			t.Fatalf("Query %q in tenant ws_id/t1 = %v, want OK", q, got)
+		}
+	}
 
 	// SHARED and TENANT KEY tables actually emit on DELETE.
 	cl.batch(t, sqlStep("INSERT INTO s_items (id) VALUES (10)"), sqlStep("DELETE FROM s_items WHERE id = 10"))
@@ -616,6 +625,148 @@ func TestOnDeleteEmitForegroundHookSetConflict(t *testing.T) {
 				t.Errorf("non-deleting conflicts = %v, want 0", after.conflicts-before.conflicts)
 			}
 			teardown()
+
+			// Interactive: INSERT, UPDATE, and 0-row DELETE succeed across DROP ON DELETE
+			// followed by dropping hook-only columns, hook cast types, or target types;
+			// a row-removing DELETE conflicts on hook-only columns or target defaults.
+			setupRich := func() {
+				cl.execDDL(t,
+					sqlStep("CREATE TYPE hook_ty AS INT64"),
+					sqlStep("CREATE TYPE tgt_ty AS INT64"),
+					sqlStep("CREATE TABLE other_t (id INT64, PRIMARY KEY (id))"),
+					sqlStep("CREATE QUEUE rq (id INT64, note Nullable(STRING), tag Nullable(STRING), g tgt_ty DEFAULT CAST(1 AS tgt_ty))"),
+					sqlStep("CREATE TABLE rt (id INT64, note Nullable(STRING), extra STRING, PRIMARY KEY (id), ON DELETE h EMIT INTO rq (id, note) VALUES (id, note) WHERE (CAST(1 AS hook_ty) = CAST(1 AS hook_ty)))"),
+				)
+				cl.batch(t, sqlStep("INSERT INTO rt (id, note, extra) VALUES (1, 'a', 'e')"))
+			}
+			teardownRich := func(droppedQueue, droppedHookTy, droppedTgtTy bool) {
+				var st []*osmiav1.SqlStep
+				st = append(st, sqlStep("DROP TABLE rt"), sqlStep("DROP TABLE other_t"))
+				if !droppedQueue {
+					st = append(st, sqlStep("DROP QUEUE rq"))
+				}
+				if !droppedHookTy {
+					st = append(st, sqlStep("DROP TYPE hook_ty"))
+				}
+				if !droppedTgtTy {
+					st = append(st, sqlStep("DROP TYPE tgt_ty"))
+				}
+				cl.execDDL(t, st...)
+			}
+			for _, tc := range []struct {
+				name          string
+				body          []string
+				ddl           []string
+				droppedQueue  bool
+				droppedHookTy bool
+				droppedTgtTy  bool
+			}{
+				{
+					name: "INSERT/drop hook-only col",
+					body: []string{"INSERT INTO rt (id, extra) VALUES (2, 'b')"},
+					ddl:  []string{"ALTER TABLE rt DROP ON DELETE h", "ALTER TABLE rt DROP COLUMN note"},
+				},
+				{
+					name: "UPDATE/drop hook-only col",
+					body: []string{"UPDATE rt SET extra = 'z' WHERE id = 1"},
+					ddl:  []string{"ALTER TABLE rt DROP ON DELETE h", "ALTER TABLE rt DROP COLUMN note"},
+				},
+				{
+					name: "0-row DELETE/drop hook-only col",
+					body: []string{"DELETE FROM rt WHERE id = 99", "INSERT INTO other_t (id) VALUES (1)"},
+					ddl:  []string{"ALTER TABLE rt DROP ON DELETE h", "ALTER TABLE rt DROP COLUMN note"},
+				},
+				{
+					name:          "INSERT/drop hook cast type",
+					body:          []string{"INSERT INTO rt (id, extra) VALUES (2, 'b')"},
+					ddl:           []string{"ALTER TABLE rt DROP ON DELETE h", "DROP TYPE hook_ty"},
+					droppedHookTy: true,
+				},
+				{
+					name:          "UPDATE/drop hook cast type",
+					body:          []string{"UPDATE rt SET extra = 'z' WHERE id = 1"},
+					ddl:           []string{"ALTER TABLE rt DROP ON DELETE h", "DROP TYPE hook_ty"},
+					droppedHookTy: true,
+				},
+				{
+					name:          "0-row DELETE/drop hook cast type",
+					body:          []string{"DELETE FROM rt WHERE id = 99", "INSERT INTO other_t (id) VALUES (1)"},
+					ddl:           []string{"ALTER TABLE rt DROP ON DELETE h", "DROP TYPE hook_ty"},
+					droppedHookTy: true,
+				},
+				{
+					name:         "INSERT/drop target col type",
+					body:         []string{"INSERT INTO rt (id, extra) VALUES (2, 'b')"},
+					ddl:          []string{"ALTER TABLE rt DROP ON DELETE h", "DROP QUEUE rq", "DROP TYPE tgt_ty"},
+					droppedQueue: true,
+					droppedTgtTy: true,
+				},
+				{
+					name:         "UPDATE/drop target col type",
+					body:         []string{"UPDATE rt SET extra = 'z' WHERE id = 1"},
+					ddl:          []string{"ALTER TABLE rt DROP ON DELETE h", "DROP QUEUE rq", "DROP TYPE tgt_ty"},
+					droppedQueue: true,
+					droppedTgtTy: true,
+				},
+				{
+					name:         "0-row DELETE/drop target col type",
+					body:         []string{"DELETE FROM rt WHERE id = 99", "INSERT INTO other_t (id) VALUES (1)"},
+					ddl:          []string{"ALTER TABLE rt DROP ON DELETE h", "DROP QUEUE rq", "DROP TYPE tgt_ty"},
+					droppedQueue: true,
+					droppedTgtTy: true,
+				},
+			} {
+				setupRich()
+				txOK := cl.begin(t, &osmiav1.BeginTx{})
+				for _, b := range tc.body {
+					txOK.run(t, sqlStep(b))
+				}
+				var ddlSteps []*osmiav1.SqlStep
+				for _, d := range tc.ddl {
+					ddlSteps = append(ddlSteps, sqlStep(d))
+				}
+				cl.execDDL(t, ddlSteps...)
+				if gotOK := txOK.commit(t); gotOK.code != 0 {
+					t.Errorf("interactive %s = %v, want commit", tc.name, gotOK)
+				}
+				teardownRich(tc.droppedQueue, tc.droppedHookTy, tc.droppedTgtTy)
+			}
+
+			for _, tc := range []struct {
+				name       string
+				ddl        []string
+				wantObject string
+			}{
+				{
+					name:       "DELETE across drop hook + drop hook-only col",
+					ddl:        []string{"ALTER TABLE rt DROP ON DELETE h", "ALTER TABLE rt DROP COLUMN note"},
+					wantObject: "public.rt",
+				},
+				{
+					name:       "DELETE across target SET DEFAULT",
+					ddl:        []string{"ALTER QUEUE rq ALTER COLUMN tag SET DEFAULT 'v2'"},
+					wantObject: "public.rq",
+				},
+			} {
+				setupRich()
+				txC := cl.begin(t, &osmiav1.BeginTx{})
+				txC.run(t, sqlStep("DELETE FROM rt WHERE id = 1"))
+				var ddlSteps []*osmiav1.SqlStep
+				for _, d := range tc.ddl {
+					ddlSteps = append(ddlSteps, sqlStep(d))
+				}
+				cl.execDDL(t, ddlSteps...)
+				wantType := "TABLE"
+				if tc.wantObject == "public.rq" {
+					wantType = "QUEUE"
+				}
+				checkFailure(t, "interactive "+tc.name, txC.commit(t), failure{
+					code:     connect.CodeAborted,
+					reason:   "TX_CONFLICT",
+					metadata: map[string]string{"objectType": wantType, "objectName": tc.wantObject},
+				})
+				teardownRich(false, false, false)
+			}
 		},
 	})
 }

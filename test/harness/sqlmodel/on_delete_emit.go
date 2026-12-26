@@ -17,12 +17,16 @@ import (
 )
 
 const (
-	hookOrderingKeyMaxBytes = 255
-	hookEventMaxBytes       = 1 << 20
-	hookHeadersMax          = 64
-	hookHeaderNameMaxBytes  = 64
-	hookHeadersMaxBytes     = 16 << 10
-	hookRowDeleteWritesMax  = 64 << 20
+	hookOrderingKeyMaxBytes   = 255
+	hookEventMaxBytes         = 1 << 20
+	hookEventNotRunMargin     = 64 << 10
+	hookEventNotRunBytes      = hookEventMaxBytes - hookEventNotRunMargin
+	hookHeadersMax            = 64
+	hookHeaderNameMaxBytes    = 64
+	hookHeadersMaxBytes       = 16 << 10
+	hookRowDeleteWritesMax    = 64 << 20
+	hookRowDeleteWritesMargin = 8 << 20
+	hookRowDeleteWritesNotRun = hookRowDeleteWritesMax - hookRowDeleteWritesMargin
 )
 
 func bindTableDeleteHooks(cat *Catalog, t *catalog.Table, mode deleteHookMode) (*Bound, []boundDeleteHook, error) {
@@ -346,12 +350,12 @@ func evalDeleteHooksFor(b *Bound, table *catalog.Table, hooks []boundDeleteHook,
 			hdrVal = opt.Some(v)
 		}
 		evBytes := modelValuesBytes(dst) + int64(headerBytes)
-		if evBytes > hookEventMaxBytes {
-			return nil, 0, nil, NotRunForm("ON DELETE hook %q event size %d exceeds 1 MiB cap, which sqlmodel does not compute", bh.hook.Name, evBytes)
+		if evBytes > hookEventNotRunBytes {
+			return nil, 0, nil, NotRunForm("ON DELETE hook %q event size %d is within %d bytes of the 1 MiB cap, which sqlmodel does not compute exactly", bh.hook.Name, evBytes, hookEventNotRunMargin)
 		}
 		totalWriteBytes += evBytes
-		if totalWriteBytes > hookRowDeleteWritesMax {
-			return nil, 0, nil, NotRunForm("ON DELETE hook %q cumulative row delete writes %d exceed 64 MiB cap, which sqlmodel does not compute", bh.hook.Name, totalWriteBytes)
+		if totalWriteBytes > hookRowDeleteWritesNotRun {
+			return nil, 0, nil, NotRunForm("ON DELETE hook %q cumulative row delete writes %d are within %d bytes of the 64 MiB cap, which sqlmodel does not compute exactly", bh.hook.Name, totalWriteBytes, hookRowDeleteWritesMargin)
 		}
 		if mode == deleteHookEmitPublic {
 			emits = append(emits, TTLEmittedEvent{

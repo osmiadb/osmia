@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 type hookExecCatalog struct {
@@ -345,6 +346,9 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tgtDefCast := &catalog.NominalType{ID: 33, Base: types.Of(types.Int64)}
+	cat.objs[33] = tgtDefCast
+	cat.names[33] = "public.tgt_def_cast"
 	nullStr, err := types.NullableOf(types.Of(types.String))
 	if err != nil {
 		t.Fatal(err)
@@ -353,13 +357,14 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 		ID: 20,
 		Schema: catalog.EventSchema{
 			ColumnSchema: catalog.ColumnSchema{
-				MaxColumnID: 5,
+				MaxColumnID: 6,
 				Columns: []catalog.Column{
 					{ID: 1, Name: "id", Type: nomType, Stage: catalog.StagePublic},
 					{ID: 2, Name: "tag", Type: nullStr, Stage: catalog.StagePublic},
 					{ID: 3, Name: "g", Type: types.Of(types.Int64), Generated: &catalog.Expression{SQL: "1"}, Stage: catalog.StagePublic},
 					{ID: 4, Name: "opt_t", Type: nullStr, Stage: catalog.StagePublic},
 					{ID: 5, Name: "t_only", Type: tgtNullType, Default: &catalog.Expression{SQL: "NULL"}, Stage: catalog.StagePublic},
+					{ID: 6, Name: "t_def_cast", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "CASE WHEN CAST(1 AS tgt_def_cast) = CAST(1 AS tgt_def_cast) THEN 1 ELSE 0 END"}, Stage: catalog.StagePublic},
 				},
 			},
 		},
@@ -385,6 +390,13 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 	cat.names[10] = "public.items"
 
 	tx := &recordingHookTxn{hookExecTxn: hookExecTxn{pageTestTxn: pageTestTxn{keys: map[string][]byte{}, cat: cat}, cat: cat}}
+	readColsOf := func() []catalog.ColumnID {
+		var cols []catalog.ColumnID
+		for _, tu := range tx.tableUses {
+			cols = append(cols, tu.Read...)
+		}
+		return cols
+	}
 	run := func(sql string) {
 		t.Helper()
 		tx.resetUses()
@@ -393,7 +405,7 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
 		bc := bind.Catalog{Uses: cat, Reads: cat, Snapshot: cat, Scan: cat.scan}
-		bound, err := bind.Bind(parsed, bc, bind.Request{})
+		bound, err := bind.Bind(parsed, bc, bind.Request{Scope: bind.ScopeOf(tx.tenant)})
 		if err != nil {
 			t.Fatalf("bind %q: %v", sql, err)
 		}
@@ -402,19 +414,29 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 		}
 	}
 
-	// INSERT, UPDATE, and 0-row DELETE record no target queue/stream uses.
+	assertNoHookUses := func(label string) {
+		t.Helper()
+		if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
+			t.Fatalf("%s recorded target uses: queues=%v streamUses=%+v", label, tx.usedQueues, tx.streamUses)
+		}
+		if cols := readColsOf(); slices.Contains(cols, 2) {
+			t.Errorf("%s source Reads = %v, must not contain hook-only column 2 (note)", label, cols)
+		}
+		for _, tid := range []catalog.ObjectID{31, 32, 33} {
+			if slices.Contains(tx.usedTypes, tid) {
+				t.Errorf("%s usedTypes = %v, must not contain hook/target nominal type %d", label, tx.usedTypes, tid)
+			}
+		}
+	}
+
+	// INSERT, UPDATE, and 0-row DELETE record no target queue/stream uses,
+	// no hook-only source columns, and no hook-only or target-only nominal types.
 	run("INSERT INTO items (id, note, extra) VALUES (1, 'hi', 'x')")
-	if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
-		t.Fatalf("INSERT recorded target uses: queues=%v streamUses=%+v", tx.usedQueues, tx.streamUses)
-	}
+	assertNoHookUses("INSERT")
 	run("UPDATE items SET extra = 'y' WHERE id = 1")
-	if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
-		t.Fatalf("UPDATE recorded target uses: queues=%v streamUses=%+v", tx.usedQueues, tx.streamUses)
-	}
+	assertNoHookUses("UPDATE")
 	run("DELETE FROM items WHERE id = 999")
-	if len(tx.usedQueues) != 0 || len(tx.streamUses) != 0 {
-		t.Fatalf("0-row DELETE recorded target uses: queues=%v streamUses=%+v", tx.usedQueues, tx.streamUses)
-	}
+	assertNoHookUses("0-row DELETE")
 
 	// Non-empty DELETE records target queue, Written, Defaults (including nil-default omitted columns), Generated, nominal types, and source Reads (including hook-only column note).
 	run("DELETE FROM items WHERE id = 1")
@@ -428,8 +450,8 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 	if !slices.Equal(su.Written, []catalog.ColumnID{1}) {
 		t.Errorf("DELETE target Written = %v, want [1]", su.Written)
 	}
-	if !slices.Equal(su.Defaults, []catalog.ColumnID{2, 4, 5}) {
-		t.Errorf("DELETE target Defaults = %v, want [2, 4, 5]", su.Defaults)
+	if !slices.Equal(su.Defaults, []catalog.ColumnID{2, 4, 5, 6}) {
+		t.Errorf("DELETE target Defaults = %v, want [2, 4, 5, 6]", su.Defaults)
 	}
 	if !slices.Equal(su.Generated, []catalog.ColumnID{3}) {
 		t.Errorf("DELETE target Generated = %v, want [3]", su.Generated)
@@ -441,13 +463,62 @@ func TestOnDeleteHookUsesAndSourceReads(t *testing.T) {
 		t.Errorf("DELETE usedTypes = %v, want hook-expression nominal type 31", tx.usedTypes)
 	}
 	if !slices.Contains(tx.usedTypes, 32) {
-		t.Errorf("DELETE usedTypes = %v, want target default nominal type 32", tx.usedTypes)
+		t.Errorf("DELETE usedTypes = %v, want target column nominal type 32", tx.usedTypes)
 	}
-	var readCols []catalog.ColumnID
-	for _, tu := range tx.tableUses {
-		readCols = append(readCols, tu.Read...)
+	if !slices.Contains(tx.usedTypes, 33) {
+		t.Errorf("DELETE usedTypes = %v, want target DEFAULT CAST nominal type 33", tx.usedTypes)
 	}
+	readCols := readColsOf()
 	if !slices.Contains(readCols, 1) || !slices.Contains(readCols, 2) {
 		t.Errorf("DELETE source Reads = %v, want both 1 (id) and 2 (note referenced by hook)", readCols)
+	}
+
+	// Tenant table + target: auto-filled target tenant column must be in Written and not in Defaults.
+	tenantColType := typestest.Tenant(types.Of(types.String))
+	tq := &catalog.Queue{
+		ID: 21,
+		Schema: catalog.EventSchema{
+			MaxColumnID: 2,
+			Columns: []catalog.Column{
+				{ID: 1, Name: "ws", Type: tenantColType, Stage: catalog.StagePublic},
+				{ID: 2, Name: "id", Type: types.Of(types.Int64), Stage: catalog.StagePublic},
+			},
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+		},
+	}
+	cat.objs[21] = tq
+	cat.names[21] = "public.tenant_q"
+	ttbl := catalog.NewTable(11)
+	_, _ = ttbl.AddColumn("ws", tenantColType)
+	_, _ = ttbl.AddColumn("id", types.Of(types.Int64))
+	ttbl.TenantColumn, ttbl.TenantType = 1, typestest.TenantTypeID
+	_ = ttbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2})
+	_, _ = catalog.AddOnDeleteEmit(ttbl, catalog.OnDeleteEmit{
+		Name:                "h_tenant",
+		Target:              catalog.QueueTarget{ID: 21},
+		TargetColumnIDs:     []catalog.ColumnID{2},
+		Values:              []catalog.Expression{{SQL: "id"}},
+		ReferencedColumnIDs: []catalog.ColumnID{2},
+		Stage:               catalog.StagePublic,
+	})
+	cat.objs[11] = ttbl
+	cat.names[11] = "public.tenant_items"
+
+	tx.tenant = tenantKey(t, "t1")
+	run("INSERT INTO tenant_items (id) VALUES (10)")
+	run("DELETE FROM tenant_items WHERE id = 10")
+	if !slices.Equal(tx.usedQueues, []catalog.ObjectID{21}) {
+		t.Fatalf("tenant DELETE usedQueues = %v, want [21]", tx.usedQueues)
+	}
+	if len(tx.streamUses) != 1 {
+		t.Fatalf("tenant DELETE streamUses = %+v, want 1 entry", tx.streamUses)
+	}
+	tsu := tx.streamUses[0]
+	if !slices.Contains(tsu.Written, 1) {
+		t.Errorf("tenant DELETE target Written = %v, want auto-filled tenant column 1", tsu.Written)
+	}
+	if slices.Contains(tsu.Defaults, 1) {
+		t.Errorf("tenant DELETE target Defaults = %v, must not contain auto-filled tenant column 1", tsu.Defaults)
 	}
 }

@@ -62,12 +62,20 @@ var deleteHookMetaReasons = reasons.NewTable(reasons.Cases[bool]{
 	Internal:              false,
 })
 
-// recordDeleteHookUses records descriptor, column-part, and nominal type uses
-// for every StagePublic target Stream or Queue referenced by hooks.
-func recordDeleteHookUses(uses SchemaUseRecorder, hooks []bind.DeleteHook) {
-	for _, h := range hooks {
+// recordDeleteHookUses records source reads, hook and target nominal types,
+// and descriptor and column-part uses for every StagePublic target Stream or
+// Queue referenced by table.DeleteHooks.
+func recordDeleteHookUses(uses SchemaUseRecorder, table bind.Table) {
+	for _, h := range table.DeleteHooks {
 		if h.Stage != catalog.StagePublic {
 			continue
+		}
+		if len(h.SourceReads) > 0 {
+			uses.UseColumns(table.Def, table.Schema, table.Object, table.NameIdent, txn.ColumnUse{Read: h.SourceReads})
+			useColumnNominalTypes(uses, table.Def.Columns, h.SourceReads)
+		}
+		for _, ut := range h.UsedTypes {
+			uses.UseType(ut.ID, ut.Schema, ut.Name, ut.NameIdent)
 		}
 		if h.Target.Kind == catalog.KindQueue {
 			uses.UseQueue(h.Target.ID, h.TargetSchema, h.TargetObject, h.Target.NameIdent)

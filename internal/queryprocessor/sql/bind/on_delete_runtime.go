@@ -37,6 +37,8 @@ type DeleteHook struct {
 	OrderingKey  opt.Val[EvalExpr]
 	Headers      opt.Val[EvalExpr]
 	Where        opt.Val[EvalExpr]
+	SourceReads  []catalog.ColumnID
+	UsedTypes    []UsedType
 }
 
 // deleteHooks compiles the ON DELETE EMIT INTO hooks attached to t. When
@@ -104,6 +106,8 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	}
 	hookIdent := nameIdent("delete hook", h.Name)
 	what := dberr.Sprintf("the delete hook %s of the table %s", hookIdent, t.NameIdent)
+	hookReads := newColumnSet(len(t.Def.Columns))
+	var hookTypes stmtOutput
 	targetPos := make([]catalog.ColPos, len(h.TargetColumnIDs))
 	vals := make([]EvalExpr, len(h.Values))
 	for i, colID := range h.TargetColumnIDs {
@@ -112,7 +116,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 			return DeleteHook{}, dberr.Internal(fmt.Errorf("target column %d of delete hook %q of table %s is missing or not public", colID, h.Name, t.Name))
 		}
 		targetPos[i] = pos
-		x, err := b.compileDeleteHookSlot(t, what, deleteHookValueSlot{col: events.Columns[pos]}, h.Values[i].SQL)
+		x, err := b.compileDeleteHookSlot(t, what, deleteHookValueSlot{col: events.Columns[pos]}, h.Values[i].SQL, hookReads, &hookTypes)
 		if err != nil {
 			return DeleteHook{}, err
 		}
@@ -123,7 +127,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 		if !ok {
 			return opt.None[EvalExpr](), nil
 		}
-		x, err := b.compileDeleteHookSlot(t, what, slot, expr.SQL)
+		x, err := b.compileDeleteHookSlot(t, what, slot, expr.SQL, hookReads, &hookTypes)
 		if err != nil {
 			return opt.None[EvalExpr](), err
 		}
@@ -177,7 +181,12 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 		return DeleteHook{}, err
 	}
 	for _, ut := range cb.s.out.usedTypes {
-		b.s.out.recordUsedType(ut.ID, ut.Schema, ut.Name)
+		hookTypes.recordUsedType(ut.ID, ut.Schema, ut.Name)
+	}
+	readPos := hookReads.Positions()
+	sourceReads := make([]catalog.ColumnID, len(readPos))
+	for i, pos := range readPos {
+		sourceReads[i] = t.Def.Columns[pos].ID
 	}
 	return DeleteHook{
 		ID:           h.ID,
@@ -196,23 +205,25 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 		OrderingKey:  ord,
 		Headers:      hdr,
 		Where:        where,
+		SourceReads:  sourceReads,
+		UsedTypes:    hookTypes.usedTypes,
 	}, nil
 }
 
-func (b dmlBinder) compileDeleteHookSlot(t Table, hookWhat dberr.Msg, slot deleteHookSlot, sql string) (EvalExpr, error) {
+func (b dmlBinder) compileDeleteHookSlot(t Table, hookWhat dberr.Msg, slot deleteHookSlot, sql string, reads *ColumnSet, usedTypes *stmtOutput) (EvalExpr, error) {
 	e, perr := syntax.ParseExpression(sql)
 	if perr != nil {
 		return EvalExpr{}, dberr.Internal(fmt.Errorf("parse delete hook expression on table %s: %w", t.Name, perr))
 	}
 	cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
 	cb.s.ec.rule = onDeleteExprRule(t.Def, slot.what(hookWhat), nil, nil)
-	sc := checkScope(tableDef{t.Def}, t.Name, t.Reads)
+	sc := checkScope(tableDef{t.Def}, t.Name, reads)
 	x, err := slot.compile(cb, e, sc)
 	if err != nil {
 		return EvalExpr{}, dberr.Internal(fmt.Errorf("bind delete hook expression on table %s: %w", t.Name, err))
 	}
 	for _, ut := range cb.s.out.usedTypes {
-		b.s.out.recordUsedType(ut.ID, ut.Schema, ut.Name)
+		usedTypes.recordUsedType(ut.ID, ut.Schema, ut.Name)
 	}
 	return x.AsEval(), nil
 }

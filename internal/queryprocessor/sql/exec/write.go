@@ -654,7 +654,7 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if len(p.Scan.Table.DeleteHooks) > 0 && len(removed) > 0 {
-		recordDeleteHookUses(d.uses, p.Scan.Table.DeleteHooks)
+		recordDeleteHookUses(d.uses, p.Scan.Table)
 		if err := d.emitDeleteHooks(p.Scan.Table, t, removed, env); err != nil {
 			return Result{}, err
 		}

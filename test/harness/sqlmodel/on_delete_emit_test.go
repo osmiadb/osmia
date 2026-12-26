@@ -344,11 +344,24 @@ func TestModelOnDeleteEmitParityRulesAndPrecedence(t *testing.T) {
 			Columns:     []catalog.Column{{ID: 1, Name: "pad", Type: types.Of(types.String), Stage: catalog.StagePublic}},
 		}))
 		tx := NewTx(NewState(cat), "", DefaultTenantLayout(), TxOptions{})
-		if _, err := execModelSQL(t, tx, cat, "INSERT INTO big (id, pad) VALUES (1, $p1)", history.StringValue(strings.Repeat("x", (1<<20)+10))); !NotRun(err) {
-			t.Errorf("1 MiB event = %v, want NotRun(err)", err)
+		if _, err := execModelSQL(t, tx, cat, "INSERT INTO big (id, pad) VALUES (1, 'ok')"); err != nil {
+			t.Errorf("small normal event = %v, want nil", err)
+		}
+		for _, tc := range []struct {
+			name string
+			size int
+		}{
+			{"exact_1MiB", 1 << 20},
+			{"over_1MiB", (1 << 20) + 10},
+		} {
+			tx := NewTx(NewState(cat), "", DefaultTenantLayout(), TxOptions{})
+			if _, err := execModelSQL(t, tx, cat, "INSERT INTO big (id, pad) VALUES (1, $p1)", history.StringValue(strings.Repeat("x", tc.size))); !NotRun(err) || !strings.Contains(err.Error(), "1 MiB") {
+				t.Errorf("%s event = %v, want NotRun(err) for 1 MiB cap", tc.name, err)
+			}
 		}
 
-		// 64 hooks × 1 MiB exceeds 64 MiB without triggering the 1 MiB single-event cap.
+		// 64 hooks × 950 KiB stays below the per-event NotRun threshold while
+		// crossing the conservative 64 MiB row_delete_writes NotRun threshold.
 		cat64 := NewCatalog(DefaultTenantLayout())
 		tbl64 := &catalog.Table{
 			ID: 1, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1,
@@ -358,7 +371,7 @@ func TestModelOnDeleteEmitParityRulesAndPrecedence(t *testing.T) {
 			},
 			PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "_pkey", Columns: []catalog.ColumnID{1}},
 		}
-		for i := range 65 {
+		for i := range 64 {
 			tbl64.OnDeleteEmits = append(tbl64.OnDeleteEmits, catalog.OnDeleteEmit{
 				ID: ids.DeleteHookID(i + 1), Name: fmt.Sprintf("h%d", i), Target: catalog.QueueTarget{ID: 2},
 				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "pad"}},
@@ -371,8 +384,8 @@ func TestModelOnDeleteEmitParityRulesAndPrecedence(t *testing.T) {
 			Columns:     []catalog.Column{{ID: 1, Name: "pad", Type: types.Of(types.String), Stage: catalog.StagePublic}},
 		}))
 		tx64 := NewTx(NewState(cat64), "", DefaultTenantLayout(), TxOptions{})
-		if _, err := execModelSQL(t, tx64, cat64, "INSERT INTO big64 (id, pad) VALUES (1, $p1)", history.StringValue(strings.Repeat("x", (1<<20)-32))); !NotRun(err) {
-			t.Errorf("64 MiB row_delete_writes = %v, want NotRun(err)", err)
+		if _, err := execModelSQL(t, tx64, cat64, "INSERT INTO big64 (id, pad) VALUES (1, $p1)", history.StringValue(strings.Repeat("x", 950<<10))); !NotRun(err) || !strings.Contains(err.Error(), "64 MiB") {
+			t.Errorf("near-cap 64 MiB row_delete_writes = %v, want NotRun(err) for 64 MiB cap", err)
 		}
 	})
 }

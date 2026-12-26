@@ -1034,68 +1034,6 @@ func hasWatermarkFrame(proc contractv1.RpcProcedure, frames []*contractv1.Surrog
 	return false
 }
 
-func (c *scenarioChecker) checkSDKExpectations(exp *contractv1.SdkExpectations) {
-	gates := map[gateName]gateState{}
-	for i, ds := range exp.GetDriverSteps() {
-		where := fmt.Sprintf("sdk_expectations.driver_steps[%d]", i)
-		switch st := ds.GetStep().(type) {
-		case *contractv1.SdkDriverStep_AdvanceSdkClock:
-			if st.AdvanceSdkClock == nil || st.AdvanceSdkClock.AsDuration() <= 0 {
-				c.addf("%s.advance_sdk_clock must be positive", where)
-			}
-		case *contractv1.SdkDriverStep_AdvanceUntilNextRpc:
-			step := st.AdvanceUntilNextRpc.GetStep().AsDuration()
-			maxTotal := st.AdvanceUntilNextRpc.GetMaxTotal().AsDuration()
-			if step <= 0 || maxTotal < step {
-				c.addf("%s.advance_until_next_rpc requires step > 0 and max_total >= step", where)
-			}
-		case *contractv1.SdkDriverStep_AwaitHandlerGate:
-			g := gateName(st.AwaitHandlerGate)
-			if g == "" {
-				c.addf("%s.await_handler_gate must not be empty", where)
-			} else if _, exists := gates[g]; exists {
-				c.addf("%s.await_handler_gate: duplicate gate %q", where, g)
-			} else {
-				gates[g] = gateAwaited
-			}
-		case *contractv1.SdkDriverStep_ReleaseHandlerGate:
-			g := gateName(st.ReleaseHandlerGate)
-			gs, ok := gates[g]
-			switch {
-			case g == "":
-				c.addf("%s.release_handler_gate must not be empty", where)
-			case !ok:
-				c.addf("%s.release_handler_gate: gate %q is used before await_handler_gate", where, g)
-			case gs == gateReleased:
-				c.addf("%s.release_handler_gate: gate %q is already released", where, g)
-			default:
-				gates[g] = gateReleased
-			}
-		case *contractv1.SdkDriverStep_AssertHandlerCtxCancelled:
-			g := gateName(st.AssertHandlerCtxCancelled)
-			gs, ok := gates[g]
-			switch {
-			case g == "":
-				c.addf("%s.assert_handler_ctx_cancelled must not be empty", where)
-			case !ok:
-				c.addf("%s.assert_handler_ctx_cancelled: gate %q is used before await_handler_gate", where, g)
-			case gs == gateReleased:
-				c.addf("%s.assert_handler_ctx_cancelled: gate %q is already released", where, g)
-			}
-		case *contractv1.SdkDriverStep_AssertQuiescent:
-			if st.AssertQuiescent.GetAdvanceSdkClock() != nil && st.AssertQuiescent.GetAdvanceSdkClock().AsDuration() < 0 {
-				c.addf("%s.assert_quiescent.advance_sdk_clock must not be negative", where)
-			}
-			c.checkForbiddenProcedures(where+".assert_quiescent", st.AssertQuiescent.GetForbiddenProcedures())
-		case nil:
-			c.addf("%s.step must be set", where)
-		}
-	}
-	if out := exp.GetOutcome(); out != nil && out.GetExpectedError() != nil {
-		c.checkRpcErrorSpec("sdk_expectations.outcome.expected_error", out.GetExpectedError())
-	}
-}
-
 func (c *scenarioChecker) checkForbiddenProcedures(where string, procs []contractv1.RpcProcedure) {
 	for i, p := range procs {
 		if classifyProcedure(p) == procInvalid {

@@ -14,6 +14,19 @@
 //     terminate, accept no client frame or duplicate half-close after
 //     expect_client_half_close, and end with terminate.
 //   - SDK handler gates move strictly from unseen to awaited to released.
+//   - Within sdk_expectations, operation and operations are mutually exclusive.
+//     Single operation forbids background and expect; operations entries must
+//     be non-nil with non-empty trimmed kind, and only non-final entries may
+//     set background. SDK-expectation slots use a separate namespace from
+//     client_transcript slots, require valid slot-name characters, cannot be
+//     redefined, and every "$slot:<name>" input or expect.expected_watermark
+//     reference must match a slot captured by a strictly earlier operation
+//     with the same kind (sdk_expectations.outcome.expected_watermark may
+//     also reference a watermark slot captured by the scenario's operation or
+//     operations).
+//   - SDK-expectation duration, entropy, raw_param_inputs, and outcome
+//     assertion fields enforce their presence flags, lengths, formats, and
+//     non-empty element rules.
 //   - capture_catalog_version_slot appears only on client_transcript actions
 //     that receive DatabaseService response headers (unary_call,
 //     server_stream_call, open_bidi, recv_bidi). In surrogate scenarios,

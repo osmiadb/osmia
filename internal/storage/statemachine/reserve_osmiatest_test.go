@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // fillRanges returns the range deletions of the rows of a table with no
@@ -32,13 +31,12 @@ func fillRanges() []logentry.Mutation {
 	return muts
 }
 
-// TestAViewDoesNotWaitWhileAWriteWaitsForRoom fills the memtables of the
+// TestAViewDoesNotWaitWhileFlushIsBlocked fills the memtables of the
 // Table / State layer while its flush waits at the disk, and applies an
-// entry that retires a .cpart file: the write waits for room with no lock
-// that a View takes, so a View of the state before the entry opens at once.
-// After the flush, the write goes in, and the retired file stays on the
-// disk until the flush of its batch.
-func TestAViewDoesNotWaitWhileAWriteWaitsForRoom(t *testing.T) {
+// entry that retires a .cpart file: Apply completes immediately without
+// waiting for the flush or holding the Views store lock, a View opens
+// immediately, and the retired file stays on disk until the flush of its batch.
+func TestAViewDoesNotWaitWhileFlushIsBlocked(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var armed atomic.Bool
 		entered, release := make(chan struct{}), make(chan struct{})
@@ -71,28 +69,24 @@ func TestAViewDoesNotWaitWhileAWriteWaitsForRoom(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		workers := testworkers.Start(1, func(int) error { return it.m.Apply(before+1, data) })
-		synctest.Wait()
-
+		if err := it.m.Apply(before+1, data); err != nil {
+			t.Fatalf("Apply blocked or failed while flush was held: %v", err)
+		}
 		views := it.m.views
 		if !views.storeMu.TryRLock() {
-			t.Error("the write that waits for room holds the store lock of the Views")
+			t.Error("Apply held the store lock of the Views after returning")
 		} else {
 			views.storeMu.RUnlock()
 			v, err := it.m.Views().View()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if v.LSN() != before {
-				t.Errorf("the View while the write waits reads LSN %d, want %d", v.LSN(), before)
+			if v.LSN() != before+1 {
+				t.Errorf("View reads LSN %d, want %d", v.LSN(), before+1)
 			}
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
 			}
-		}
-		close(release)
-		if err := workers.Wait(); err != nil {
-			t.Fatal(err)
 		}
 		if len(it.m.ColumnarParts()) != 0 {
 			t.Fatal("the entry that deleted the rows of the table kept its files")
@@ -100,6 +94,7 @@ func TestAViewDoesNotWaitWhileAWriteWaitsForRoom(t *testing.T) {
 		if !onDisk(t, disk, cpartPath(old)) {
 			t.Error("the retired file left the disk before a flush made its batch durable")
 		}
+		close(release)
 		if err := it.m.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}

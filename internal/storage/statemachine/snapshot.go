@@ -339,10 +339,21 @@ type HoldArmed struct {
 func (HoldArmed) isFlushBusyResult() {}
 
 // HoldRetry reports that the in-flight flush completed without arming a hold
-// for the caller, so the caller should retry BeginHold.
-type HoldRetry struct{}
+// for the caller, so the caller should retry BeginHold and then call Release
+// (or call Release on give-up) so deferred freezes stay off until then.
+type HoldRetry struct {
+	release func()
+}
 
 func (HoldRetry) isFlushBusyResult() {}
+
+// Release ends the hold-slot reservation carried by HoldRetry. It is safe to
+// call multiple times or on a zero HoldRetry.
+func (r HoldRetry) Release() {
+	if r.release != nil {
+		r.release()
+	}
+}
 
 // Wait blocks outside caller locks until either the in-flight KV flush
 // completes (returning HoldRetry so the caller retries BeginHold), Apply arms
@@ -358,25 +369,27 @@ func (b FlushBusy) Wait(ctx context.Context) (FlushBusyResult, error) {
 	if err := b.m.views.addHoldWaiter(hw); err != nil {
 		return nil, err
 	}
-	err := b.b.Wait(waitCtx)
+	rel, err := b.b.Wait(waitCtx)
 	if errors.Is(err, kv.ErrClosed) {
 		err = ErrClosed
 	}
-	return b.m.views.finishHoldWaiter(hw, ctx.Err(), err)
+	res, ferr := b.m.views.finishHoldWaiter(hw, ctx.Err(), err)
+	if _, retry := res.(HoldRetry); retry && ferr == nil {
+		return HoldRetry{release: rel}, nil
+	}
+	if rel != nil {
+		rel()
+	}
+	return res, ferr
 }
 
 // serviceHoldWaiter lets a waiting FlushBusy caller claim the next KV freeze
-// slot before Apply mutates the layers or calls ReserveWrite. It does not
-// stall when the active memtable is not full while a frozen memtable awaits
-// flush.
+// slot without waiting when no frozen memtable awaits flush.
 func (m *Machine) serviceHoldWaiter() error {
 	for m.views.hasHoldWaiters() {
-		canArm, err := m.tables.WaitForHoldSlot()
-		if err != nil {
+		canArm, err := m.tables.HoldSlotFree()
+		if err != nil || !canArm {
 			return err
-		}
-		if !canArm {
-			return nil
 		}
 		hw := m.views.claimHoldWaiter()
 		if hw == nil {
@@ -691,8 +704,12 @@ func (p *PendingHold) Wait(ctx context.Context) (*HeldSnapshot, error) {
 // TakeSnapshot fails as Checkpoint does, and when it cannot read a file of
 // the state.
 func (m *Machine) TakeSnapshot() (*Snapshot, error) {
+	var retry HoldRetry
+	defer func() { retry.Release() }()
 	for {
 		attempt, err := m.BeginHold()
+		retry.Release()
+		retry = HoldRetry{}
 		if err != nil {
 			return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 		}
@@ -709,6 +726,7 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 			case HoldArmed:
 				pending = r.Hold
 			case HoldRetry:
+				retry = r
 				continue
 			default:
 				return nil, fmt.Errorf("take a snapshot at LSN %d: unexpected flush busy result %T", m.applied, res)

@@ -1,17 +1,21 @@
-// Package gate tracks node-wide WAL and unapplied entry byte counts in front
-// of Journal.Append.
+// Package gate tracks node-wide WAL, unapplied entry, and memtable pool byte
+// pressure in front of Journal.Append, and bounds memory during startup replay.
 //
 // Invariants:
-//   - Gate.mu is a leaf mutex. No method holds Gate.mu while calling OnPress.
+//   - Gate.mu is acquired before Memory.HasRoom (which acquires only Pool.mu).
+//     No method holds Gate.mu while calling OnPress or Memory.MakeRoom.
 //   - wal equals seeded bytes plus accepted Take deltas minus Free deltas, and
 //     never goes negative.
 //   - unapplied equals accepted Take deltas minus Applied deltas, and never
 //     goes negative.
 //   - opened is created lazily only when Take is rejected while the gate is
-//     open. It is closed once when neither configured limit is reached after
-//     Free or Applied, or when Close runs.
+//     open. Applied, Free, and Memory.OnFreed close opened once when WAL has
+//     room and either memory has room or unapplied is 0. Press closes opened
+//     only when Memory.MakeRoom reports room and WAL and memory both have room
+//     under Gate.mu. Close closes opened unconditionally.
 //   - After Close, Take charges no bytes and returns an already-closed Opened
-//     channel, Close is a no-op, and Press skips OnPress.
+//     channel, Close is a no-op, memoryFreed is a no-op, and Press skips
+//     OnPress and Memory.MakeRoom.
 package gate
 
 import (
@@ -50,11 +54,32 @@ func EntryBytes(data []byte) int64 {
 	return entryHeaderSize + int64(len(data))
 }
 
-// Config configures optional limits and pressure notification for a Gate. A
-// None limit disables that limit. When present, a limit must be positive.
+// Memory exposes node-wide memtable pool capacity, flush initiation, and
+// flush/close/break notifications to Gate and Replay.
+//
+// Invariants:
+//   - HasRoom is a pure comparison safe to call under Gate.mu; it must not
+//     acquire Gate.mu or block.
+//   - MakeRoom is called outside Gate.mu and logstate.mu; it reads the limit
+//     once, freezes the largest active memtable without a frozen memtable when
+//     active memtables hold at least half the limit, and reports whether room
+//     now exists for waiting bytes.
+//   - OnFreed registers fn to be invoked outside all locks after every flush
+//     and when a store closes or breaks (after which HasRoom returns true on
+//     any store break).
+type Memory interface {
+	HasRoom(waiting int64) bool
+	MakeRoom(waiting int64) bool
+	OnFreed(fn func())
+}
+
+// Config configures optional limits, memory pool integration, and pressure
+// notification for a Gate. A None limit disables that limit. When present, a
+// limit must be positive.
 type Config struct {
 	WALLimit opt.Val[int64]
 	MemLimit opt.Val[int64]
+	Memory   Memory
 	OnPress  func()
 }
 
@@ -69,6 +94,7 @@ var closedChan = func() chan struct{} {
 type Gate struct {
 	walLimit opt.Val[int64]
 	memLimit opt.Val[int64]
+	mem      Memory
 	onPress  func()
 
 	mu        sync.Mutex
@@ -78,7 +104,7 @@ type Gate struct {
 	opened    chan struct{}
 }
 
-// New constructs a Gate with the limits and callback in cfg.
+// New constructs a Gate with the limits, memory pool, and callback in cfg.
 func New(cfg Config) *Gate {
 	if lim, ok := cfg.WALLimit.Get(); ok && lim <= 0 {
 		panic(fmt.Sprintf("gate.New: WAL limit must be positive, got %d", lim))
@@ -86,11 +112,16 @@ func New(cfg Config) *Gate {
 	if lim, ok := cfg.MemLimit.Get(); ok && lim <= 0 {
 		panic(fmt.Sprintf("gate.New: memory limit must be positive, got %d", lim))
 	}
-	return &Gate{
+	g := &Gate{
 		walLimit: cfg.WALLimit,
 		memLimit: cfg.MemLimit,
+		mem:      cfg.Memory,
 		onPress:  cfg.OnPress,
 	}
+	if cfg.Memory != nil {
+		cfg.Memory.OnFreed(g.memoryFreed)
+	}
+	return g
 }
 
 // Seed adds recovered pending WAL bytes to wal without adding to unapplied.
@@ -104,10 +135,11 @@ func (g *Gate) Seed(n int64) {
 }
 
 // Take reserves n bytes if no active limit is reached. While wal is below
-// WALLimit and unapplied is below MemLimit, Take accepts one entry regardless
-// of n so an entry larger than the limit cannot starve. When full or closed,
-// Take charges no bytes and returns Full with a channel that closes when room
-// may be available or the gate closes.
+// WALLimit, unapplied is below MemLimit, and Memory.HasRoom(unapplied) reports
+// room, Take accepts one entry regardless of n so an entry larger than the
+// limit cannot starve. When full or closed, Take charges no bytes and returns
+// Full with a channel that closes when room may be available or the gate
+// closes.
 func (g *Gate) Take(n int64) opt.Val[logentry.Full] {
 	if n < 0 {
 		panic(fmt.Sprintf("gate.Take: negative byte count %d", n))
@@ -129,7 +161,7 @@ func (g *Gate) Take(n int64) opt.Val[logentry.Full] {
 }
 
 // Applied releases n bytes of unapplied accepted entries and closes Opened if
-// no active limit remains reached.
+// WAL has room and either memory has room or unapplied reached 0.
 func (g *Gate) Applied(n int64) {
 	if n < 0 {
 		panic(fmt.Sprintf("gate.Applied: negative byte count %d", n))
@@ -140,11 +172,11 @@ func (g *Gate) Applied(n int64) {
 		panic(fmt.Sprintf("gate.Applied: releasing %d bytes exceeds unapplied %d", n, g.unapplied))
 	}
 	g.unapplied -= n
-	g.maybeOpenLocked()
+	g.maybeOpenOnProgressLocked()
 }
 
-// Free releases n bytes of pending WAL entries and closes Opened if no active
-// limit remains reached.
+// Free releases n bytes of pending WAL entries and closes Opened if WAL has
+// room and either memory has room or unapplied reached 0.
 func (g *Gate) Free(n int64) {
 	if n < 0 {
 		panic(fmt.Sprintf("gate.Free: negative byte count %d", n))
@@ -155,7 +187,15 @@ func (g *Gate) Free(n int64) {
 		panic(fmt.Sprintf("gate.Free: freeing %d bytes exceeds wal %d", n, g.wal))
 	}
 	g.wal -= n
-	g.maybeOpenLocked()
+	g.maybeOpenOnProgressLocked()
+}
+
+func (g *Gate) memoryFreed() {
+	g.mu.Lock()
+	if !g.closed {
+		g.maybeOpenOnProgressLocked()
+	}
+	g.mu.Unlock()
 }
 
 // SetOnPress sets the callback invoked by Press outside Gate.mu.
@@ -165,7 +205,9 @@ func (g *Gate) SetOnPress(fn func()) {
 	g.mu.Unlock()
 }
 
-// Press invokes OnPress outside Gate.mu unless Close has already run.
+// Press invokes OnPress and Memory.MakeRoom outside Gate.mu unless Close has
+// already run. It closes Opened only when MakeRoom reports room and both WAL
+// and memory still have room under Gate.mu.
 func (g *Gate) Press() {
 	g.mu.Lock()
 	if g.closed {
@@ -173,9 +215,18 @@ func (g *Gate) Press() {
 		return
 	}
 	fn := g.onPress
+	mem := g.mem
+	unapplied := g.unapplied
 	g.mu.Unlock()
 	if fn != nil {
 		fn()
+	}
+	if mem != nil && mem.MakeRoom(unapplied) {
+		g.mu.Lock()
+		if !g.closed && g.opened != nil && !g.walFullLocked() && g.memHasRoomLocked() {
+			g.openLocked()
+		}
+		g.mu.Unlock()
 	}
 }
 
@@ -188,10 +239,7 @@ func (g *Gate) Close() {
 		return
 	}
 	g.closed = true
-	if g.opened != nil {
-		close(g.opened)
-		g.opened = nil
-	}
+	g.openLocked()
 }
 
 // WALBytes returns the current pending WAL byte count.
@@ -208,19 +256,36 @@ func (g *Gate) UnappliedBytes() int64 {
 	return g.unapplied
 }
 
-func (g *Gate) fullLocked() bool {
+func (g *Gate) walFullLocked() bool {
 	if lim, ok := g.walLimit.Get(); ok && g.wal >= lim {
-		return true
-	}
-	if lim, ok := g.memLimit.Get(); ok && g.unapplied >= lim {
 		return true
 	}
 	return false
 }
 
-func (g *Gate) maybeOpenLocked() {
-	if g.opened != nil && !g.fullLocked() {
+func (g *Gate) memHasRoomLocked() bool {
+	if lim, ok := g.memLimit.Get(); ok && g.unapplied >= lim {
+		return false
+	}
+	if g.mem != nil && !g.mem.HasRoom(g.unapplied) {
+		return false
+	}
+	return true
+}
+
+func (g *Gate) fullLocked() bool {
+	return g.walFullLocked() || !g.memHasRoomLocked()
+}
+
+func (g *Gate) openLocked() {
+	if g.opened != nil {
 		close(g.opened)
 		g.opened = nil
+	}
+}
+
+func (g *Gate) maybeOpenOnProgressLocked() {
+	if g.opened != nil && !g.walFullLocked() && (g.memHasRoomLocked() || g.unapplied == 0) {
+		g.openLocked()
 	}
 }

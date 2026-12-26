@@ -4,7 +4,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 )
 
@@ -40,27 +39,4 @@ func (p *urgentPace) record(now time.Duration, r engine.Result, held bool) {
 	case !held:
 		p.pool.charge(now, r.Read+r.Written)
 	}
-}
-
-// storeMetrics owns the write-stall duration of one EngineStore.
-type storeMetrics struct {
-	clock clock.Clock
-	// stalled is the time in nanoseconds for which Writes waited for a flush.
-	stalled atomic.Int64
-}
-
-func newStoreMetrics(clk clock.Clock) storeMetrics {
-	return storeMetrics{clock: clk}
-}
-
-// startStall captures the start time of a write stall and returns a callback
-// that records its elapsed duration.
-func (m *storeMetrics) startStall() func() {
-	start := m.clock.Now()
-	return func() { m.stalled.Add(int64(m.clock.Now().Sub(start))) }
-}
-
-// applyTo populates the stall metric in out.
-func (m *storeMetrics) applyTo(out *EngineStats) {
-	out.WriteStall = time.Duration(m.stalled.Load())
 }

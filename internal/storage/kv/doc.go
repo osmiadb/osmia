@@ -46,8 +46,9 @@
 // owner removed that data when Flush returns.
 //
 // ReserveWrite and Insert of its Reservation split a Write in two.
-// ReserveWrite holds every wait of the write: the wait for a flush while the
-// memtables are full. Insert never waits. So an owner that holds a lock of
+// ReserveWrite acquires the write lock and freezes a full active memtable when
+// no frozen memtable or FlushBusy hold slot blocks freezing, without waiting
+// for a flush. Insert never waits. So an owner that holds a lock of
 // its own around Insert, which its readers take, takes that lock only after
 // ReserveWrite returned. Insert can take a function that the flush that
 // makes its batch durable calls, after the durable state holds the batch,
@@ -77,7 +78,7 @@
 // task calls OnBroken once, with no lock held: in the free mode of the
 // executor at once, and in the stepped mode at the next step that the test
 // asks for, or at Close. OnBroken may call the store, also Close. Each call
-// after the break returns the first error, and a Write or a Flush that waits
+// after the break returns the first error, and a Flush that waits
 // returns it. No write reaches the disk after the break, and the store
 // starts no step.
 //

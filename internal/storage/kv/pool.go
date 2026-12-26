@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -22,8 +23,8 @@ type PoolOptions struct {
 	MemoryBudget int64
 	// Memtables, when it is not nil, is the pool of the node budget that
 	// bounds the memory of the active and frozen memtables of all the
-	// stores on the Pool. When it is nil, that memory has no limit but the
-	// memtables of each store.
+	// stores on the Pool. When it is nil, the Pool enforces a fixed 256 MiB
+	// internal bound.
 	Memtables *memlimit.Class
 	// Files, when it is not nil, is the pool of the open files that the
 	// stores of the Pool share with the other stores of the node, such as
@@ -50,8 +51,7 @@ type PoolStats struct {
 	// snapshots across all stores on the Pool.
 	PinnedMemoryBytes int64
 	// MemtableBytes is the memory of the active and frozen memtables across
-	// all stores on the Pool, and MemtableLimit its limit now, or
-	// math.MaxInt64 for no limit.
+	// all stores on the Pool, and MemtableLimit its limit now.
 	MemtableBytes, MemtableLimit int64
 	// BlockHits counts the reads of a block that found it in the shared
 	// block cache, BlockMisses the reads that read it from its file, and
@@ -80,17 +80,20 @@ func NewPool(o PoolOptions) *Pool {
 	var limit func() int64
 	if o.Memtables != nil {
 		limit = func() int64 { return testport.Threshold(o.Memtables.Limit(), smallMemtablesMax) }
+	} else {
+		limit = func() int64 { return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax) }
 	}
 	return newPool(f, limit, o.Files)
 }
 
+// memtablesWithoutMemoryLimit bounds the combined active and frozen memtables
+// of a Pool opened with no memory budget (256 MiB).
+const memtablesWithoutMemoryLimit = storagefixed.BlockCacheSizeWithoutMemoryLimit
+
 // smallMemtablesMax is the limit of the memory of the memtables of a Pool
 // with the small thresholds of the test-only build: about ten small
-// memtables, so that the loads of the tests of the harness, whose memtables
-// of all the stores of a server hold at most about 200 KiB, make some
-// Writes flush the memtables of other stores. A smaller limit makes many
-// Writes flush, and slows the lives of the harness: with 64 KiB, the
-// longest life with the race detector took 1.7 times as long.
+// memtables, so that the loads of the tests of the harness exercise node-wide
+// memtable backpressure without excessive flushing.
 const smallMemtablesMax = 128 << 10
 
 func newPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
@@ -115,6 +118,19 @@ func (p *Pool) Files() *filepool.Pool { return p.ep.Files() }
 
 // PinnedMemoryBytes returns the in-memory pinned memtable bytes across the Pool.
 func (p *Pool) PinnedMemoryBytes() int64 { return p.ep.PinnedMemoryBytes() }
+
+// HasRoom reports whether memtable bytes plus waiting bytes are strictly below
+// the current pool limit (or true after any store break or pool close).
+func (p *Pool) HasRoom(waiting int64) bool { return p.ep.HasRoom(waiting) }
+
+// MakeRoom reads the pool limit once and, when room is absent and active
+// memtables hold at least half of the limit, freezes the largest active
+// memtable without a frozen memtable. It reports whether room exists now.
+func (p *Pool) MakeRoom(waiting int64) bool { return p.ep.MakeRoom(waiting) }
+
+// OnFreed registers fn to run outside all locks after every flush and when a
+// store of the Pool closes or breaks.
+func (p *Pool) OnFreed(fn func()) { p.ep.OnFreed(fn) }
 
 // Stats returns the shared resource gauges of the Pool.
 func (p *Pool) Stats() PoolStats {

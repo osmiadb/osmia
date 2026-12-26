@@ -193,25 +193,15 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 		t.Fatalf("memPool entries after open = %d, want 3", nEntries)
 	}
 
-	// Tie-break between e2 and e3 by smaller storeID (e2 < e3); writer e1 excluded.
-	mp.set(e1, 50)
-	mp.set(e2, 40)
-	mp.set(e3, 40)
+	mp.set(e1, 50, 0, false)
+	mp.set(e2, 40, 0, false)
+	mp.set(e3, 40, 0, false)
 	if got := mp.bytes(); got != 130 {
 		t.Fatalf("memPool bytes = %d, want 130", got)
 	}
-	if v := mp.victim(e1, nil); v != e2 {
-		t.Fatalf("victim = %p, want e2 (%p) on tie by storeID", v, e2)
-	}
-	if v := mp.victim(e1, []*Engine{e2}); v != e3 {
-		t.Fatalf("victim skipping e2 = %p, want e3 (%p)", v, e3)
-	}
-	mp.set(e3, 80)
+	mp.set(e3, 80, 0, false)
 	if got := mp.bytes(); got != 170 {
 		t.Fatalf("memPool bytes after update = %d, want 170", got)
-	}
-	if v := mp.victim(e1, nil); v != e3 {
-		t.Fatalf("victim after e3 grew = %p, want e3 (%p)", v, e3)
 	}
 
 	// Leave removes entry and subtracts its held bytes cleanly.
@@ -323,4 +313,95 @@ func TestSpillGateEnsuresTempOnce(t *testing.T) {
 	if stats != 1 || mkdirs != 1 || syncs != 1 {
 		t.Fatalf("second ensureTemp calls: stat=%d mkdir=%d sync=%d, want still 1, 1, 1", stats, mkdirs, syncs)
 	}
+}
+
+func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
+	openIn := func(t *testing.T, pool *Pool, dir string) *Engine {
+		t.Helper()
+		o := options(vfs.NewMem(), testFixed(), nil)
+		o.Dir, o.Pool = dir, pool
+		return mustOpen(t, o)
+	}
+
+	t.Run("largest_active_memtable", func(t *testing.T) {
+		limit := int64(1 << 40)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		small := openIn(t, pool, "small")
+		large := openIn(t, pool, "large")
+		mustWrite(t, small, "", set("k", string(make([]byte, 1000))))
+		mustWrite(t, large, "", set("k", string(make([]byte, 9000))))
+		limit = pool.MemtableBytes()
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if large.versions.frozen == nil || small.versions.frozen != nil {
+			t.Fatalf("large frozen=%t small frozen=%t, want true, false", large.versions.frozen != nil, small.versions.frozen != nil)
+		}
+	})
+
+	t.Run("tie_break_by_store_id", func(t *testing.T) {
+		limit := int64(1 << 40)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		first := openIn(t, pool, "first")
+		second := openIn(t, pool, "second")
+		if first.storeID >= second.storeID {
+			t.Fatalf("expected first.storeID (%d) < second.storeID (%d)", first.storeID, second.storeID)
+		}
+		payload := string(make([]byte, 4000))
+		mustWrite(t, first, "", set("k", payload))
+		mustWrite(t, second, "", set("k", payload))
+		limit = pool.MemtableBytes()
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if first.versions.frozen == nil || second.versions.frozen != nil {
+			t.Fatalf("first frozen=%t second frozen=%t, want true, false", first.versions.frozen != nil, second.versions.frozen != nil)
+		}
+	})
+
+	t.Run("half_limit_threshold", func(t *testing.T) {
+		limit := int64(1400)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		eActive := openIn(t, pool, "active")
+		eFrozen := openIn(t, pool, "frozen")
+		// Seed a real batch so Freeze actually freezes if MakeRoom selects eActive.
+		mustWrite(t, eActive, "", set("k", "v"))
+		pool.mem.set(eActive, 699, 0, false)
+		pool.mem.set(eFrozen, 0, 701, true)
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if eActive.versions.frozen != nil {
+			t.Fatal("MakeRoom froze active memtable when active total was below half of the limit")
+		}
+		// At exactly half of the limit (700/1400), MakeRoom freezes the active victim.
+		pool.mem.set(eActive, 700, 0, false)
+		pool.mem.set(eFrozen, 0, 700, true)
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if eActive.versions.frozen == nil {
+			t.Fatal("MakeRoom did not freeze active memtable when active total reached half of the limit")
+		}
+	})
+
+	t.Run("skip_store_with_frozen_memtable", func(t *testing.T) {
+		limit := int64(1 << 40)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		withFrozen := openIn(t, pool, "with_frozen")
+		withoutFrozen := openIn(t, pool, "without_frozen")
+		mustWrite(t, withFrozen, "", set("k0", "seed"))
+		if err := withFrozen.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, withFrozen, "", set("k1", string(make([]byte, 9000))))
+		mustWrite(t, withoutFrozen, "", set("k1", string(make([]byte, 2000))))
+		limit = pool.MemtableBytes()
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if withoutFrozen.versions.frozen == nil {
+			t.Fatal("MakeRoom did not freeze eligible store without a frozen memtable")
+		}
+	})
 }

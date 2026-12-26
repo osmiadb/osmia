@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -39,12 +40,16 @@ type Snapshot struct {
 // View takes the number of the last batch, the memtables, the state, and the
 // applied record under the lock that the switch of a flush takes, so they
 // are of one moment. It does not wait for a step.
-func (e *Engine) View() (*Snapshot, error) { return e.versions.takeView(e.dir) }
+func (e *Engine) View() (*Snapshot, error) {
+	return e.versions.takeView(e.dir)
+}
 
 // HoldCopy returns a hold of the durable state, as manifest.Dir.HoldCopy
 // does: its manifest, and the data files and the value files that it names,
 // which stay on the disk until the caller releases the copy.
-func (e *Engine) HoldCopy() (*manifest.Copy, error) { return e.versions.holdCopy(e.dir) }
+func (e *Engine) HoldCopy() (*manifest.Copy, error) {
+	return e.versions.holdCopy(e.dir)
+}
 
 // ErrHoldCanceled is returned by FlushHold.Wait after Cancel ends the hold
 // before its flush completes.
@@ -77,21 +82,21 @@ type FlushBusy struct {
 func (FlushBusy) isHoldAttempt() {}
 
 // Wait blocks until the in-flight frozen memtable finishes flushing, the
-// engine closes or breaks, or ctx is canceled. While Wait is blocked,
-// freezeIfWantedLocked defers queued freeze requests so the waiting hold can
-// claim the next freeze slot first.
-func (b FlushBusy) Wait(ctx context.Context) error {
+// engine closes or breaks, or ctx is canceled. While Wait is blocked, and
+// after a nil error until the caller invokes the returned release function
+// (after retrying ArmHoldAtFlush under its lock or giving up),
+// freezeIfWantedLocked and ReserveWrite defer freezing so the waiting hold can
+// claim the next freeze slot first. When err is non-nil, the slot is already
+// released and release is nil.
+func (b FlushBusy) Wait(ctx context.Context) (release func(), err error) {
 	return b.e.versions.holds.waitBusy(b.e.versions, ctx, b.seq, b.e.tell)
 }
 
-// WaitForHoldSlot blocks until either no frozen memtable awaits flush
-// (returning true, so a waiting hold can arm before the caller writes or
-// freezes) or the active memtable is not full (returning false, so a write can
-// proceed without extra stall). Waiting on a full active memtable records the
-// full wait via Engine.onStall. It returns an error only when the engine
-// closes or breaks.
-func WaitForHoldSlot(e *Engine) (canArm bool, err error) {
-	return e.versions.holds.waitSlot(e.versions, e.onStall)
+// HoldSlotFree reports without waiting whether no frozen memtable awaits
+// flush, so a waiting hold can arm immediately. It returns an error when the
+// engine closes or breaks.
+func HoldSlotFree(e *Engine) (bool, error) {
+	return e.versions.holds.slotFree(e.versions)
 }
 
 // ArmHoldAtFlush freezes the active memtable and arms a manifest hold captured
@@ -147,10 +152,10 @@ type holdWaiter struct {
 	state  engineHoldState
 }
 
-// flushHolds owns flush-completion hold waiters, the active FlushBusy.Wait
+// flushHolds owns flush-completion hold waiters, the active FlushBusy hold-slot
 // count, and hold arm/wait/cancel/slot transitions. All waiter state is
-// guarded by versionState.mu; onStall, tell, and manifest.Copy.Release run
-// outside versionState.mu.
+// guarded by versionState.mu; tell and manifest.Copy.Release run outside
+// versionState.mu.
 type flushHolds struct {
 	waiters []*holdWaiter
 	busy    int
@@ -160,20 +165,27 @@ func (fh *flushHolds) hasBusyLocked() bool {
 	return fh.busy > 0
 }
 
-func (fh *flushHolds) waitBusy(v *versionState, ctx context.Context, seq uint64, tell func()) error {
+func (fh *flushHolds) waitBusy(v *versionState, ctx context.Context, seq uint64, tell func()) (release func(), err error) {
 	v.mu.Lock()
 	fh.busy++
 	v.mu.Unlock()
-	defer func() {
-		v.mu.Lock()
-		fh.busy--
-		wake := fh.busy == 0 && v.usable() == nil && v.freezeIfWantedLocked()
-		v.mu.Unlock()
-		if wake {
-			tell()
-		}
-	}()
-	return v.waitFlushed(ctx, seq)
+	var once sync.Once
+	rel := func() {
+		once.Do(func() {
+			v.mu.Lock()
+			fh.busy--
+			wake := fh.busy == 0 && v.usable() == nil && v.freezeIfWantedLocked()
+			v.mu.Unlock()
+			if wake {
+				tell()
+			}
+		})
+	}
+	if err := v.waitFlushed(ctx, seq); err != nil {
+		rel()
+		return nil, err
+	}
+	return rel, nil
 }
 
 func (fh *flushHolds) addLocked(seq uint64) *holdWaiter {
@@ -322,37 +334,13 @@ func (fh *flushHolds) cancel(v *versionState, w *holdWaiter) error {
 	return nil
 }
 
-func (fh *flushHolds) waitSlot(v *versionState, onStall func() func()) (canArm bool, err error) {
-	var endStall func()
-	defer func() {
-		if endStall != nil {
-			endStall()
-		}
-	}()
+func (fh *flushHolds) slotFree(v *versionState) (bool, error) {
 	v.mu.Lock()
-	for {
-		if err := v.usable(); err != nil {
-			v.mu.Unlock()
-			return false, err
-		}
-		if v.frozen == nil {
-			v.mu.Unlock()
-			return true, nil
-		}
-		if !v.active.m.Full() {
-			v.mu.Unlock()
-			return false, nil
-		}
-		if endStall == nil && onStall != nil {
-			// The state can change while onStall runs with no lock held, so the
-			// loop checks versionState again.
-			v.mu.Unlock()
-			endStall = onStall()
-			v.mu.Lock()
-			continue
-		}
-		v.waitLocked()
+	defer v.mu.Unlock()
+	if err := v.usable(); err != nil {
+		return false, err
 	}
+	return v.frozen == nil, nil
 }
 
 // readSeq returns the number of the last batch that the snapshot reads from
@@ -392,8 +380,11 @@ func (s *Snapshot) Get(key []byte) (value []byte, found bool, err error) {
 	}
 	defer s.e.readEnds(s.e.readStarts())
 	it, ok, err := s.e.get(s, key)
-	if err != nil || !ok || it.Kind == base.KindDelete {
+	if err != nil {
 		return nil, false, err
+	}
+	if !ok || it.Kind == base.KindDelete {
+		return nil, false, nil
 	}
 	value, err = s.e.valueOf(s.state, it, []byte{})
 	if err != nil {

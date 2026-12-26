@@ -8,9 +8,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -368,4 +370,134 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 			}
 		})
 	})
+}
+
+type recordingMetrics struct {
+	noMetrics
+	mu     sync.Mutex
+	stalls []time.Duration
+}
+
+func (m *recordingMetrics) WriteStalled(d time.Duration) {
+	m.mu.Lock()
+	m.stalls = append(m.stalls, d)
+	m.mu.Unlock()
+}
+
+func (m *recordingMetrics) recorded() []time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]time.Duration, len(m.stalls))
+	copy(out, m.stalls)
+	return out
+}
+
+func TestWriteStalledRecordsWaitDuration(t *testing.T) {
+	for _, path := range []string{"append", "waitRoom"} {
+		for _, tc := range []struct {
+			name string
+			wait time.Duration
+		}{
+			{"success", 250 * time.Millisecond},
+			{"cancel", 120 * time.Millisecond},
+			{"term_end", 180 * time.Millisecond},
+			{"disk_full", 90 * time.Millisecond},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					clk := clock.NewVirtual(clock.Real{})
+					clk.Freeze()
+					var (
+						diskFull atomic.Bool
+						mu       sync.Mutex
+						diskCh   = make(chan struct{})
+					)
+					setDiskFull := func(v bool) {
+						mu.Lock()
+						diskFull.Store(v)
+						close(diskCh)
+						diskCh = make(chan struct{})
+						mu.Unlock()
+					}
+					diskChanged := func() <-chan struct{} {
+						mu.Lock()
+						defer mu.Unlock()
+						return diskCh
+					}
+					j := newGatedJournal()
+					metrics := &recordingMetrics{}
+					a := Start(Config{
+						Journal:     j,
+						Clock:       clk,
+						Metrics:     metrics,
+						IsDiskFull:  diskFull.Load,
+						DiskChanged: diskChanged,
+					})
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					j.setFull(true)
+					errCh := make(chan error, 1)
+					var w *testworkers.Calls
+					if path == "append" {
+						w = testworkers.Start(1, func(int) error {
+							req := write(0, "stalled")
+							req.DiskFullPolicy = commitrequest.DiskFullRejectClient
+							_, err := a.Commit(ctx, req)
+							errCh <- err
+							return nil
+						})
+						<-j.entered
+					} else {
+						j.mu.Lock()
+						opened := j.opened
+						j.mu.Unlock()
+						w = testworkers.Start(1, func(int) error {
+							errCh <- a.appender.waitRoom(ctx, commitrequest.DiskFullRejectClient, opened, 1)
+							return nil
+						})
+					}
+					synctest.Wait()
+					if _, err := clk.Advance(tc.wait); err != nil {
+						t.Fatal(err)
+					}
+					switch tc.name {
+					case "success":
+						j.setFull(false)
+					case "cancel":
+						cancel()
+					case "term_end":
+						a.StopWaiting()
+					case "disk_full":
+						setDiskFull(true)
+					}
+					if err := w.Wait(); err != nil {
+						t.Fatal(err)
+					}
+					err := <-errCh
+					switch tc.name {
+					case "success":
+						if err != nil {
+							t.Fatalf("%s success err = %v, want nil", path, err)
+						}
+					case "cancel":
+						if !errors.Is(err, context.Canceled) {
+							t.Fatalf("%s cancel err = %v, want context.Canceled", path, err)
+						}
+					case "term_end":
+						if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.LeaderUnavailable {
+							t.Fatalf("%s term_end err = %v, want LEADER_UNAVAILABLE", path, err)
+						}
+					case "disk_full":
+						if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.DiskFull {
+							t.Fatalf("%s disk_full err = %v, want DISK_FULL", path, err)
+						}
+					}
+					got := metrics.recorded()
+					if len(got) != 1 || got[0] != tc.wait {
+						t.Fatalf("%s/%s WriteStalled = %v, want [%v]", path, tc.name, got, tc.wait)
+					}
+				})
+			})
+		}
+	}
 }

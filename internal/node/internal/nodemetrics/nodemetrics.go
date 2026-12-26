@@ -48,6 +48,7 @@ type Aggregator struct {
 
 	mu             sync.Mutex
 	historyBytes   map[ids.ShardID]int64
+	writeStall     time.Duration
 	inProgress     map[ids.ShardID]map[string]int
 	idemRecords    map[ids.ShardID]int64
 	idemRecordByte map[ids.ShardID]int64
@@ -97,6 +98,25 @@ func (m *ShardSink) TxConflicted(kind string)     { m.agg.reg.TxConflicted(kind)
 func (m *ShardSink) TxCommitTook(d time.Duration) { m.agg.reg.TxCommitTook(d) }
 func (m *ShardSink) TxHistoryLimitConflicted(kind string) {
 	m.agg.reg.TxHistoryLimitConflicted(kind)
+}
+
+func (m *ShardSink) WriteStalled(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	a := m.agg
+	a.mu.Lock()
+	a.writeStall += d
+	a.mu.Unlock()
+}
+
+func (a *Aggregator) writeStallTotal() time.Duration {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.writeStall
 }
 
 func (m *ShardSink) TxHistorySize(bytes int64) {
@@ -371,7 +391,6 @@ func (c *Collector) Storage() (metrics.Storage, error) {
 	add := func(st kv.EngineStats) {
 		agg.WriteBufferBytes += st.WriteBufferBytes
 		agg.WriteBufferRangeDeletions = max(agg.WriteBufferRangeDeletions, st.WriteBufferRangeDeletions)
-		agg.WriteStall += st.WriteStall
 		agg.Level0Runs = max(agg.Level0Runs, st.Level0Runs)
 		agg.MergePendingBytes += st.MergePendingBytes
 		agg.ExtraSlices += st.ExtraSlices
@@ -405,6 +424,7 @@ func (c *Collector) Storage() (metrics.Storage, error) {
 		add(st)
 	}
 	poolStats := c.pool.Stats()
+	agg.WriteStall = c.agg.writeStallTotal()
 	agg.CacheBytes = poolStats.CacheBytes
 	agg.OpenFiles = poolStats.OpenFiles
 	agg.PinnedMemoryBytes = poolStats.PinnedMemoryBytes

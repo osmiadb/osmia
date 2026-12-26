@@ -2784,7 +2784,7 @@ type OsmiaStorageWriteStallSecondsTotalMetric struct {
 // RegisterOsmiaStorageWriteStallSecondsTotal registers the counter osmia_storage_write_stall_seconds_total in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaStorageWriteStallSecondsTotal() (*OsmiaStorageWriteStallSecondsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_storage_write_stall_seconds_total", Help: "The time for which the writes of the KV Store waited for the flush of a memtable"}, nil)
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_storage_write_stall_seconds_total", Help: "The time for which writes waited in front of the log for a checkpoint or for the flush of a memtable"}, nil)
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -2802,7 +2802,7 @@ func (m *OsmiaStorageWriteStallSecondsTotalMetric) Add(n float64) { m.v.WithLabe
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaStorageWriteStallSecondsTotalFunc(f func() (float64, error)) error {
-	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_storage_write_stall_seconds_total", "The time for which the writes of the KV Store waited for the flush of a memtable", nil, nil), typ: prometheus.CounterValue, f: f})
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_storage_write_stall_seconds_total", "The time for which writes waited in front of the log for a checkpoint or for the flush of a memtable", nil, nil), typ: prometheus.CounterValue, f: f})
 }
 
 // OsmiaStorageWriteBufferRangeDeletionsMetric is the gauge osmia_storage_write_buffer_range_deletions in a Registry.

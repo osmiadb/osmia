@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"context"
 	"math"
 	"slices"
 	"sync"
@@ -10,15 +9,19 @@ import (
 // memPoolEntry holds one Engine's memtable accounting under memPool.mu so that
 // Engine stores no field guarded by memPool.mu.
 type memPoolEntry struct {
-	engine  *Engine
-	storeID uint32
-	held    int64
+	engine    *Engine
+	storeID   uint32
+	active    int64
+	frozen    int64
+	hasFrozen bool
 }
 
-// memPool holds the bytes of the active and the frozen memtables of each
-// engine of a Pool, and the limit of their sum. A Write that finds the sum
-// over the limit flushes the largest memtables of the other engines itself,
-// before it inserts its batch (Engine.relieve).
+func (en *memPoolEntry) held() int64 { return en.active + en.frozen }
+
+// memPool tracks the active and frozen memtable bytes across all engines of a
+// Pool, enforces room queries and flush initiation for the node gate and
+// startup replay, and invokes OnFreed callbacks outside all locks after every
+// flush and when a store closes or breaks.
 //
 // Lock order: versionState.mu -> memPool.mu. The pool reads no Engine field
 // and acquires no Engine lock while it holds mu.
@@ -31,15 +34,21 @@ type memPool struct {
 	// their held bytes.
 	entries []*memPoolEntry
 	used    int64
+	// broken becomes true when any store of the pool breaks or the pool
+	// closes, after which hasRoom always returns true. notifyPending stays
+	// true between setBroken and the single OnFreed call of notifyBroken.
+	broken        bool
+	notifyPending bool
+	onFreed       []func()
 }
 
 func newMemPool(limit func() int64) *memPool {
 	return &memPool{limit: limit}
 }
 
-// set sets the bytes of the memtables of e to n. The caller holds e's
+// set sets the active and frozen memtable bytes of e. The caller holds e's
 // versionState.mu.
-func (p *memPool) set(e *Engine, n int64) {
+func (p *memPool) set(e *Engine, active, frozen int64, hasFrozen bool) {
 	p.mu.Lock()
 	idx := slices.IndexFunc(p.entries, func(en *memPoolEntry) bool {
 		return en.storeID == e.storeID
@@ -51,20 +60,23 @@ func (p *memPool) set(e *Engine, n int64) {
 		en = &memPoolEntry{engine: e, storeID: e.storeID}
 		p.entries = append(p.entries, en)
 	}
-	p.used += n - en.held
-	en.held = n
+	prev := en.held()
+	en.active = active
+	en.frozen = frozen
+	en.hasFrozen = hasFrozen
+	p.used += en.held() - prev
 	p.mu.Unlock()
 }
 
 // leave takes e out of the pool, with its bytes. The caller holds e's
-// versionState.mu.
+// versionState.mu, and calls notifyFreed after releasing its locks.
 func (p *memPool) leave(e *Engine) {
 	p.mu.Lock()
 	p.entries = slices.DeleteFunc(p.entries, func(en *memPoolEntry) bool {
 		if en.storeID != e.storeID {
 			return false
 		}
-		p.used -= en.held
+		p.used -= en.held()
 		return true
 	})
 	p.mu.Unlock()
@@ -85,151 +97,126 @@ func (p *memPool) max() int64 {
 	return p.limit()
 }
 
-// victim returns the engine with the most bytes of memtables of the pool,
-// other than writer and the engines of skip, when the sum is over the limit.
-// It returns nil when the sum is not over the limit, or no such engine holds
-// a byte.
-func (p *memPool) victim(writer *Engine, skip []*Engine) *Engine {
-	limit := p.max()
+func (p *memPool) hasRoomLocked(limit, waiting int64) bool {
+	if p.broken || limit == math.MaxInt64 {
+		return true
+	}
+	if waiting < 0 {
+		return p.used < limit
+	}
+	return p.used < limit && waiting < limit-p.used
+}
+
+// hasRoom reports whether memtable bytes plus waiting bytes are strictly below
+// the current pool limit, or whether the pool is broken or unlimited.
+func (p *memPool) hasRoom(waiting int64) bool {
+	_, _, ok := p.checkRoom(waiting)
+	return ok
+}
+
+// checkRoom returns a consistent (used, limit, ok) snapshot evaluated against
+// the same limit reading under p.mu.
+func (p *memPool) checkRoom(waiting int64) (used, limit int64, ok bool) {
+	limit = p.max()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.used <= limit {
-		return nil
+	return p.used, limit, p.hasRoomLocked(limit, waiting)
+}
+
+// makeRoom reads the limit once and, if room is absent and active memtables
+// hold at least half of the limit, freezes the largest active memtable that
+// has no frozen memtable. It reports whether room exists now.
+func (p *memPool) makeRoom(waiting int64) bool {
+	limit := p.max()
+	p.mu.Lock()
+	if p.hasRoomLocked(limit, waiting) {
+		p.mu.Unlock()
+		return true
 	}
+	var activeTotal int64
 	var best *memPoolEntry
 	for _, en := range p.entries {
-		if en.engine == writer || en.held == 0 || slices.Contains(skip, en.engine) {
+		activeTotal += en.active
+		if en.hasFrozen || en.active == 0 {
 			continue
 		}
-		if best == nil || en.held > best.held || (en.held == best.held && en.storeID < best.storeID) {
+		if best == nil || en.active > best.active || (en.active == best.active && en.storeID < best.storeID) {
 			best = en
 		}
 	}
-	if best == nil {
-		return nil
+	var victim *Engine
+	if activeTotal >= limit-limit/2 && best != nil {
+		victim = best.engine
 	}
-	return best.engine
+	p.mu.Unlock()
+	if victim != nil {
+		if err := victim.Freeze(); err != nil {
+			return p.hasRoom(waiting)
+		}
+	}
+	return false
 }
 
-type helpOutcome uint8
-
-const (
-	helpSkipped helpOutcome = iota
-	helpRan
-	helpSlotBusy
-	helpDone
-)
-
-// relieve flushes the memtables of the other engines of the pool, on the
-// goroutine of a Write of e, while the memtables of the pool hold more than
-// their limit: it takes the engine with the largest memtables, freezes its
-// active memtable, and runs a step of its flush. When a victim's step slot is
-// busy and no other victim can run without waiting, it waits on that slot
-// with flush priority (canceling if e breaks) so concurrent writers cannot
-// bypass the pool memtable limit. The caller holds writeMu, and no other lock
-// of e. The time that it takes counts as a stall of the Write.
-func (e *Engine) relieve() {
-	p := e.pool.mem
-	var skip []*Engine
-	var busy *Engine
-	var endStall func()
-	for {
-		v := p.victim(e, skip)
-		if v == nil {
-			if busy == nil {
-				break
-			}
-			v, busy = busy, nil
-			if endStall == nil && e.onStall != nil {
-				endStall = e.onStall()
-			}
-			switch v.help(true, e.brokenCtx) {
-			case helpDone:
-				skip = nil
-			case helpRan:
-				skip = nil
-			case helpSkipped, helpSlotBusy:
-				if e.fs.Err() != nil {
-					if endStall != nil {
-						endStall()
-					}
-					return
-				}
-				skip = append(skip, v)
-			}
-			continue
-		}
-		if endStall == nil && e.onStall != nil {
-			endStall = e.onStall()
-		}
-		switch v.help(false, e.brokenCtx) {
-		case helpRan:
-			busy = nil
-		case helpDone:
-			busy = nil
-		case helpSlotBusy:
-			if busy == nil {
-				busy = v
-			}
-			skip = append(skip, v)
-		case helpSkipped:
-			skip = append(skip, v)
-		}
+// addOnFreed registers fn to run outside all locks after every flush and when
+// a store closes or breaks.
+func (p *memPool) addOnFreed(fn func()) {
+	if fn == nil {
+		return
 	}
-	if endStall != nil {
-		endStall()
+	p.mu.Lock()
+	p.onFreed = append(p.onFreed, fn)
+	p.mu.Unlock()
+}
+
+// notifyFreed invokes all registered OnFreed callbacks outside p.mu.
+func (p *memPool) notifyFreed() {
+	p.mu.Lock()
+	cbs := slices.Clone(p.onFreed)
+	p.mu.Unlock()
+	for _, fn := range cbs {
+		fn()
 	}
 }
 
-// help freezes the active memtable of e, and runs the next step while a
-// frozen memtable waits: a flush, or a step that the order puts before it.
-// The Write of another engine of the pool calls it, on its goroutine. When
-// wait is false, it skips e immediately if its step slot is busy; when wait
-// is true, it waits for the step slot with flush priority until granted or
-// writerBroken is canceled. It holds the step slot while it takes e.steps, and
-// only tries to take it: Close takes the two in the other order.
-func (e *Engine) help(wait bool, writerBroken context.Context) helpOutcome {
-	var release func()
-	if e.acquireStep != nil {
-		release = e.acquireStep(wait, writerBroken)
-		if release == nil {
-			if wait {
-				return helpSkipped
-			}
-			return helpSlotBusy
-		}
+// setBroken disables further memory gating without invoking OnFreed
+// callbacks, because a break can happen under an Engine lock.
+func (p *memPool) setBroken() {
+	p.mu.Lock()
+	if !p.broken {
+		p.broken = true
+		p.notifyPending = true
 	}
-	releaseOnce := func() {
-		if release != nil {
-			release()
-		}
-	}
-	if wait && e.pool.mem.bytes() <= e.pool.mem.max() {
-		releaseOnce()
-		return helpDone
-	}
-	if !e.steps.tryLock() {
-		releaseOnce()
-		return helpSkipped
-	}
-	var r Result
-	var err error
-	if !e.closed.Load() {
-		e.versions.freezeForHelp()
-		r, err = e.step(true, whileFrozen, false, release)
-	}
-	releaseOnce()
-	e.steps.unlock()
-	ran := err == nil && r.Ran()
-	if ran && e.helped != nil {
-		e.helped(r)
-	}
-	e.tell()
-	if ran {
-		return helpRan
-	}
-	return helpSkipped
+	p.mu.Unlock()
 }
+
+// notifyBroken invokes all registered OnFreed callbacks once after setBroken,
+// outside p.mu. Callers must hold no Engine locks.
+func (p *memPool) notifyBroken() {
+	p.mu.Lock()
+	if !p.notifyPending {
+		p.mu.Unlock()
+		return
+	}
+	p.notifyPending = false
+	cbs := slices.Clone(p.onFreed)
+	p.mu.Unlock()
+	for _, fn := range cbs {
+		fn()
+	}
+}
+
+// HasRoom reports whether memtable bytes plus waiting bytes are strictly below
+// the current pool limit (or true after any store break or pool close).
+func (p *Pool) HasRoom(waiting int64) bool { return p.mem.hasRoom(waiting) }
+
+// MakeRoom reads the pool limit once and, when room is absent and active
+// memtables hold at least half of the limit, freezes the largest active
+// memtable without a frozen memtable. It reports whether room exists now.
+func (p *Pool) MakeRoom(waiting int64) bool { return p.mem.makeRoom(waiting) }
+
+// OnFreed registers fn to run outside all locks after every flush and when a
+// store of the Pool closes or breaks.
+func (p *Pool) OnFreed(fn func()) { p.mem.addOnFreed(fn) }
 
 // MemtableBytes returns the bytes of the active and the frozen memtables of
 // all the engines of the Pool.

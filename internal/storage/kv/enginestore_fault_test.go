@@ -434,10 +434,11 @@ func TestAFailedReadOnAnIdleStoreReachesTheTask(t *testing.T) {
 	})
 }
 
-// TestAWaitingWriteAndFlushReturnTheFirstError makes a Write and a Flush
-// wait for a flush that has no room, and breaks the store with a failed read.
-// Both return the first error.
-func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
+// TestAWaitingFlushAndWriteAfterBreakReturnTheFirstError makes a Flush wait
+// for a flush that has no room (while a Write returns immediately), and breaks
+// the store with a failed read. The waiting Flush and a Write after the break
+// both return the first error.
+func TestAWaitingFlushAndWriteAfterBreakReturnTheFirstError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		inj := &nth{class: vfs.ClassRead, n: 1}
 		space := newSpaceFS(1 << 40)
@@ -457,12 +458,12 @@ func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
 			writeKeys(t, s, i, 1)
 			i++
 		}
-		wrote, flushed := make(chan error, 1), make(chan error, 1)
-		go func() {
-			var b kv.Batch
-			b.Set([]byte("waits"), nil)
-			wrote <- s.Write(&b)
-		}()
+		var b kv.Batch
+		b.Set([]byte("nowait"), nil)
+		if err := s.Write(&b); err != nil {
+			t.Fatalf("Write while flush has no room returned %v, want nil", err)
+		}
+		flushed := make(chan error, 1)
 		go func() { flushed <- s.Flush() }()
 		synctest.Wait()
 		inj.set(true)
@@ -470,11 +471,11 @@ func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
 		if !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("the Get with a failed read returned %v, want corrupted data", err)
 		}
-		if werr := <-wrote; !errors.Is(werr, err) {
-			t.Errorf("the waiting Write returned %v, want the first error %v", werr, err)
-		}
 		if ferr := <-flushed; !errors.Is(ferr, err) {
 			t.Errorf("the waiting Flush returned %v, want the first error %v", ferr, err)
+		}
+		if werr := s.Write(&b); !errors.Is(werr, err) {
+			t.Errorf("Write after break returned %v, want the first error %v", werr, err)
 		}
 		if cerr := s.Close(); !errors.Is(cerr, err) {
 			t.Errorf("Close returned %v, want the first error", cerr)

@@ -123,7 +123,7 @@ func fill(t *testing.T, e *Engine, prefix string) {
 	}
 }
 
-func TestAWriteWaitsWhileAMemtableWaitsForItsFlush(t *testing.T) {
+func TestAWriteDoesNotWaitWhileAMemtableWaitsForItsFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		o := newOwner()
 		f := testFixed()
@@ -139,23 +139,21 @@ func TestAWriteWaitsWhileAMemtableWaitsForItsFlush(t *testing.T) {
 		mustWrite(t, e, "", set("b", "1")) // freezes the full memtable
 		fill(t, e, "c")
 		full := e.versions.active
-		var writeErr error
-		written := make(chan struct{})
-		go func() {
-			writeErr = e.Write(nil, []byte("last"))
-			close(written)
-		}()
-		synctest.Wait()
-		if returned(written) {
-			t.Fatal("a Write on a full memtable returned while a memtable waited for its flush")
+		// Write on a full active memtable returns immediately while a frozen
+		// memtable awaits flush, and records a deferred freeze.
+		if err := e.Write(nil, []byte("last")); err != nil {
+			t.Fatalf("Write failed while frozen memtable waited: %v", err)
+		}
+		e.versions.mu.Lock()
+		wanted := e.versions.freezeWanted
+		e.versions.mu.Unlock()
+		if !wanted {
+			t.Fatal("expected deferred freezeWanted = true")
 		}
 		o.open()
 		synctest.Wait()
-		if !returned(written) || writeErr != nil {
-			t.Fatalf("after the flush, the Write returned: %t, with %v", returned(written), writeErr)
-		}
 		if e.versions.frozen != nil && e.versions.frozen != full {
-			t.Fatal("the Write froze another memtable than the full one")
+			t.Fatal("the deferred freeze froze another memtable than the full one")
 		}
 		if rec, _ := e.Applied(); string(rec) != "last" {
 			t.Fatalf("the applied record is %q, want last", rec)
@@ -167,14 +165,11 @@ func TestAWriteWaitsWhileAMemtableWaitsForItsFlush(t *testing.T) {
 	})
 }
 
-// TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite writes a
-// batch with a delete of a range, which does not freeze its memtable, and
-// freezes it. It holds that frozen memtable, which waits for its flush, and
-// writes one batch with more
-// range deletions than MemtableRangeDeletionsMax into the active memtable:
-// the batch goes in whole. The next Write waits for the flush, and goes into
-// a new memtable after the freeze at its end.
-func TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite(t *testing.T) {
+// TestAMemtableWithTheMostRangeDeletionsDoesNotWaitWhileFrozenFlushes writes a
+// batch with a delete of a range, freezes it, holds the flush, and writes two
+// batches past MemtableRangeDeletionsMax: both return immediately, and the
+// grown active memtable flushes once the first flush finishes.
+func TestAMemtableWithTheMostRangeDeletionsDoesNotWaitWhileFrozenFlushes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		o := newOwner()
 		f := testFixed()
@@ -202,26 +197,16 @@ func TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite(t *testing.
 		if second.m.RangeDeletions() != 5 || e.versions.frozen != first {
 			t.Fatalf("the batch of 5 range deletions left %d in the active memtable, and the frozen memtable changed: %t", second.m.RangeDeletions(), e.versions.frozen != first)
 		}
-		var writeErr error
-		written := make(chan struct{})
-		go func() {
-			writeErr = e.Write([]memtable.Op{set("z", "3")}, []byte("r3"))
-			close(written)
-		}()
-		synctest.Wait()
-		if returned(written) {
-			t.Fatal("a Write on a memtable with the most range deletions returned while a memtable waited for its flush")
+		if err := e.Write([]memtable.Op{set("z", "3")}, []byte("r3")); err != nil {
+			t.Fatalf("Write on memtable past range-deletion limit failed: %v", err)
+		}
+		if e.versions.active != second {
+			t.Fatal("Write swapped active memtable while frozen memtable still waited")
 		}
 		o.open()
 		synctest.Wait()
-		if !returned(written) || writeErr != nil {
-			t.Fatalf("after the flush, the Write returned: %t, with %v", returned(written), writeErr)
-		}
-		if e.versions.active == second || e.versions.active.m.Last() != 3 {
-			t.Fatal("the Write did not go into a new memtable")
-		}
-		if rec, _ := e.DurableApplied(); string(rec) != "r2" {
-			t.Fatalf("the durable applied record is %q, want r2: the memtable with the most range deletions was not flushed", rec)
+		if rec, _ := e.DurableApplied(); string(rec) != "r3" {
+			t.Fatalf("the durable applied record is %q, want r3 after deferred freeze flushed", rec)
 		}
 		mustContain(t, e, map[string]string{"a": "1", "z": "3"})
 		o.end()

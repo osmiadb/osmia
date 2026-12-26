@@ -421,7 +421,7 @@ LIMIT 20;
   * `tx_commit_count`（`UINT64`）：このノードがリーダーを務めるシャードで、区切りの中でコミットしたトランザクションの数。
   * `tx_conflict_count`（`UINT64`）：このノードがリーダーを務めるシャードで、区切りの中で検出した競合の数（一括トランザクションの自動やり直しを含む）。
   * `commitlog_fsync_max_us`（`UINT64`）：区切りの中のノード共有 CommitLog の 1 回の `fsync` の最大時間（マイクロ秒。`fsync` がなかった区切りと `--in-memory` では `0`）。
-  * `storage_write_stall_us`（`UINT64`）：区切りの中で KV Store と Columnar Store の書き込みがフラッシュや併合を待った時間の合計（マイクロ秒）。
+  * `storage_write_stall_us`（`UINT64`）：区切りの中で、書き込みが、Journal に入る前に、チェックポイントかフラッシュを待った時間の合計（マイクロ秒）。
   * `backup_pending_wal_bytes`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の未送信 WAL の合計の最大値（バイト）。
   * `backup_lag`（`Nullable(INTERVAL)`）：このノードがリーダーを務めるシャードの、区切りの中のバックアップ送信遅延の最大値。バックアップを設定していない場合は `NULL`。
   * `delivery_pending_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の Consumer および Queue の待機イベント数（`pending_count`）の合計の最大値。

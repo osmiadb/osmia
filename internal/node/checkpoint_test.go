@@ -848,3 +848,182 @@ func TestHoldShardCheckpointCancelAndFlushBusy(t *testing.T) {
 		})
 	})
 }
+
+type cancelAfterCallsCtx struct {
+	context.Context
+	remaining atomic.Int64
+	canceled  atomic.Bool
+}
+
+func (c *cancelAfterCallsCtx) Err() error {
+	if c.remaining.Add(-1) <= 0 {
+		c.canceled.Store(true)
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func TestHoldShardCheckpointAndTakeSnapshotReleaseHoldRetry(t *testing.T) {
+	assertFreezeClaimsSlot := func(t *testing.T, s *slowCheckpoint, nextEntry []byte) {
+		t.Helper()
+		if err := s.apply(t.Context(), nextEntry); err != nil {
+			t.Fatal(err)
+		}
+		tables, _ := s.n.global.machine.Layers()
+		fl, err := s.n.global.machine.Freeze()
+		if err != nil {
+			t.Fatalf("Freeze: %v", err)
+		}
+		// If HoldRetry leaked its slot reservation, Freeze stays deferred and
+		// HoldSlotFree remains true.
+		canArm, err := tables.HoldSlotFree()
+		if err != nil {
+			t.Fatalf("HoldSlotFree: %v", err)
+		}
+		if canArm {
+			t.Fatal("HoldSlotFree remained true after Freeze; HoldRetry slot leaked")
+		}
+		if err := fl.Wait(); err != nil {
+			t.Fatalf("fl.Wait: %v", err)
+		}
+	}
+
+	t.Run("hold_shard_checkpoint_retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := openSlowCheckpoint(t)
+			entries, _ := sizedEntries(t, 6)
+			if err := s.apply(t.Context(), entries[2]); err != nil {
+				t.Fatal(err)
+			}
+			s.hold()
+			fl, err := s.n.global.machine.Freeze()
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-s.holding
+			if err := s.apply(t.Context(), entries[3]); err != nil {
+				t.Fatal(err)
+			}
+			var holdErr error
+			w := testworkers.Start(1, func(int) error {
+				h, err := s.n.HoldShardCheckpoint(t.Context(), shardmap.GlobalID)
+				if err != nil {
+					holdErr = err
+					return nil
+				}
+				return h.Close()
+			})
+			synctest.Wait()
+			s.open()
+			if err := fl.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if holdErr != nil {
+				t.Fatalf("HoldShardCheckpoint: %v", holdErr)
+			}
+			assertFreezeClaimsSlot(t, s, entries[4])
+			if err := s.n.Close(t.Context(), true); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	})
+
+	t.Run("hold_shard_checkpoint_cancel_after_retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var sawPostRetryCancel bool
+			for n := int64(1); n <= 12; n++ {
+				s := openSlowCheckpoint(t)
+				entries, _ := sizedEntries(t, 6)
+				if err := s.apply(t.Context(), entries[2]); err != nil {
+					t.Fatal(err)
+				}
+				s.hold()
+				fl, err := s.n.global.machine.Freeze()
+				if err != nil {
+					t.Fatal(err)
+				}
+				<-s.holding
+				if err := s.apply(t.Context(), entries[3]); err != nil {
+					t.Fatal(err)
+				}
+				ctx := &cancelAfterCallsCtx{Context: t.Context()}
+				ctx.remaining.Store(n)
+				var holdErr error
+				w := testworkers.Start(1, func(int) error {
+					h, err := s.n.HoldShardCheckpoint(ctx, shardmap.GlobalID)
+					if err != nil {
+						holdErr = err
+						return nil
+					}
+					return h.Close()
+				})
+				synctest.Wait()
+				s.open()
+				if err := fl.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				// Bare (unwrapped) context.Canceled on n > 1 proves cancellation
+				// occurred at the top of the retry loop after HoldRetry returned.
+				if n > 1 && errors.Is(holdErr, context.Canceled) && errors.Unwrap(holdErr) == nil {
+					sawPostRetryCancel = true
+				}
+				assertFreezeClaimsSlot(t, s, entries[4])
+				if err := s.n.Close(t.Context(), true); err != nil {
+					t.Fatalf("Close (n=%d): %v", n, err)
+				}
+			}
+			if !sawPostRetryCancel {
+				t.Fatal("did not exercise post-HoldRetry cancel return at top of HoldShardCheckpoint loop")
+			}
+		})
+	})
+
+	t.Run("take_snapshot_retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := openSlowCheckpoint(t)
+			entries, _ := sizedEntries(t, 6)
+			if err := s.apply(t.Context(), entries[2]); err != nil {
+				t.Fatal(err)
+			}
+			s.hold()
+			fl, err := s.n.global.machine.Freeze()
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-s.holding
+			if err := s.apply(t.Context(), entries[3]); err != nil {
+				t.Fatal(err)
+			}
+			var snapErr error
+			w := testworkers.Start(1, func(int) error {
+				snap, err := s.n.global.run.TakeSnapshot()
+				if err != nil {
+					snapErr = err
+					return nil
+				}
+				return snap.Close()
+			})
+			synctest.Wait()
+			s.open()
+			if err := fl.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if snapErr != nil {
+				t.Fatalf("TakeSnapshot: %v", snapErr)
+			}
+			assertFreezeClaimsSlot(t, s, entries[4])
+			if err := s.n.Close(t.Context(), true); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	})
+}

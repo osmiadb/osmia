@@ -220,10 +220,15 @@ type oneScan struct {
 	runs       map[int]int
 }
 
-func (r *oneScan) Run(q SubqueryRef, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) error {
+func (r *oneScan) Run(q SubqueryRef, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) (err error) {
 	r.runs[q.Index]++
-	inner := *env
+	inner := env.CopyForChild()
 	inner.Outer = &Frame{Row: row, Outer: env.Outer}
+	defer func() {
+		if aerr := env.Absorb(&inner); err == nil {
+			err = aerr
+		}
+	}()
 	sq := r.subqueries[q.Index]
 	for _, in := range r.rows {
 		if sq.Query.Where != nil {

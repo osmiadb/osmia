@@ -471,18 +471,25 @@ func TestCorrelatedScalarSubqueryPreservesSmallWork(t *testing.T) {
 	}
 }
 
-func TestWithScanAndPullAbsorbSmallWork(t *testing.T) {
-	stepNode := &callbackNode{fn: func(_ *run, env *bind.Env) error {
-		return env.Step(600)
-	}}
-	for _, tc := range []struct {
+// Each nested query level returns its small steps to the level that encloses
+// it, when the nested level fails too, and returns the error of the flush that
+// this causes unless the nested level has an error of its own.
+func TestNestedLevelsAbsorbSmallWork(t *testing.T) {
+	discard := func([]types.Value, int) (bool, error) { return true, nil }
+	for _, level := range []struct {
 		name string
 		run  func(r *run, env *bind.Env) error
 	}{
 		{
+			name: "Run",
+			run: func(r *run, env *bind.Env) error {
+				return r.sub.Run(bind.SubqueryRef{Index: 0}, nil, env, discard)
+			},
+		},
+		{
 			name: "withScan",
 			run: func(r *run, env *bind.Env) error {
-				return r.withScan(&plan.WithScan{Query: 0}, env, nil, func([]types.Value, int) (bool, error) { return true, nil })
+				return r.withScan(&plan.WithScan{Query: 0}, env, nil, discard)
 			},
 		},
 		{
@@ -490,28 +497,38 @@ func TestWithScanAndPullAbsorbSmallWork(t *testing.T) {
 			run: func(r *run, env *bind.Env) error {
 				scope := r.acct.Scope()
 				defer scope.Release()
-				return r.semis.pull(0, env, scope, func([]types.Value, int) (bool, error) { return true, nil })
+				return r.semis.pull(0, env, scope, discard)
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			spy := &countingWork{}
-			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-			r := newIsolatedRun(Transactional(newPageTestTxn(oneTable{t: catalog.NewTable(1)})), acct, nil, []plan.Node{stepNode}, nil, newTableCache(tenant.Key{}), false)
-			env := &bind.Env{Work: spy, Queries: testQueriesOf(r)}
-			if err := tc.run(r, env); err != nil {
-				t.Fatal(err)
-			}
-			if spy.passes != 0 {
-				t.Fatalf("first %s flushed %d times, want 0", tc.name, spy.passes)
-			}
-			// Second call accumulates 664 + 664 = 1328 >= 1024 and flushes via Absorb.
-			if err := tc.run(r, env); err != nil {
-				t.Fatal(err)
-			}
-			if spy.passes != 1 {
-				t.Fatalf("second %s flushed %d times, want 1", tc.name, spy.passes)
-			}
-		})
+		passErr, childErr := errors.New("pass"), errors.New("child")
+		for _, tc := range []struct {
+			name          string
+			child         error
+			first, second error
+		}{
+			{name: "flush error", child: nil, first: nil, second: passErr},
+			{name: "child error", child: childErr, first: childErr, second: childErr},
+		} {
+			t.Run(level.name+"/"+tc.name, func(t *testing.T) {
+				node := &callbackNode{fn: func(_ *run, env *bind.Env) error {
+					if err := env.Step(600); err != nil {
+						return err
+					}
+					return tc.child
+				}}
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+				r := newIsolatedRun(Transactional(newPageTestTxn(oneTable{t: catalog.NewTable(1)})), acct, nil, []plan.Node{node}, nil, newTableCache(tenant.Key{}), false)
+				spy := &countingWork{at: 1, err: passErr}
+				env := &bind.Env{Work: spy, Queries: testQueriesOf(r)}
+				if err := level.run(r, env); !errors.Is(err, tc.first) || spy.passes != 0 {
+					t.Fatalf("first call = (%v, passes=%d), want (%v, 0)", err, spy.passes, tc.first)
+				}
+				// The second call reaches the small step through Absorb.
+				if err := level.run(r, env); !errors.Is(err, tc.second) || spy.passes != 1 {
+					t.Fatalf("second call = (%v, passes=%d), want (%v, 1)", err, spy.passes, tc.second)
+				}
+			})
+		}
 	}
 }

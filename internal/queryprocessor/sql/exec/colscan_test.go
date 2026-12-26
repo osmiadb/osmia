@@ -1070,7 +1070,7 @@ type countingWork struct {
 
 func (w *countingWork) Pass(int) error {
 	w.passes++
-	if w.at > 0 && w.passes >= w.at {
+	if w.passes == w.at {
 		return w.err
 	}
 	return nil

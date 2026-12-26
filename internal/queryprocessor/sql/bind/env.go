@@ -14,7 +14,8 @@ import (
 // levels that enclose the query, and what runs its subqueries. The executor
 // builds one Env for each run of a statement, and passes it to every
 // evaluation of the run, with the row of each. A run of a subquery has its
-// own Env, which differs in Outer and Queries alone.
+// own Env, which differs in Outer, in Queries, and in its empty small-step
+// accumulator.
 //
 // The row and the Env are two arguments of an evaluation: the row changes at
 // each row, and the Env stays for the run. So the executor builds no value

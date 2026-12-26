@@ -23,6 +23,110 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// TxTarget selects which write transaction RPC shapes a boundary rule matches.
+type TxTarget int32
+
+const (
+	TxTarget_TX_TARGET_UNSPECIFIED TxTarget = 0
+	TxTarget_TX_TARGET_ANY         TxTarget = 1 // Matches both interactive and batch write transactions.
+	TxTarget_TX_TARGET_INTERACTIVE TxTarget = 2 // Matches only interactive Transaction streams.
+	TxTarget_TX_TARGET_BATCH       TxTarget = 3 // Matches only batch ExecuteTx calls.
+)
+
+// Enum value maps for TxTarget.
+var (
+	TxTarget_name = map[int32]string{
+		0: "TX_TARGET_UNSPECIFIED",
+		1: "TX_TARGET_ANY",
+		2: "TX_TARGET_INTERACTIVE",
+		3: "TX_TARGET_BATCH",
+	}
+	TxTarget_value = map[string]int32{
+		"TX_TARGET_UNSPECIFIED": 0,
+		"TX_TARGET_ANY":         1,
+		"TX_TARGET_INTERACTIVE": 2,
+		"TX_TARGET_BATCH":       3,
+	}
+)
+
+func (x TxTarget) Enum() *TxTarget {
+	p := new(TxTarget)
+	*p = x
+	return p
+}
+
+func (x TxTarget) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxTarget) Descriptor() protoreflect.EnumDescriptor {
+	return file_osmia_v1_test_service_proto_enumTypes[0].Descriptor()
+}
+
+func (TxTarget) Type() protoreflect.EnumType {
+	return &file_osmia_v1_test_service_proto_enumTypes[0]
+}
+
+func (x TxTarget) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxTarget.Descriptor instead.
+func (TxTarget) EnumDescriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{0}
+}
+
+// CommitBoundaryStage selects when COMMIT_RESULT_UNKNOWN is injected relative
+// to durable commit.
+type CommitBoundaryStage int32
+
+const (
+	CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_UNSPECIFIED   CommitBoundaryStage = 0
+	CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT CommitBoundaryStage = 1 // Fails before commit; idempotency_key is not recorded.
+	CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_AFTER_COMMIT  CommitBoundaryStage = 2 // Fails after durable commit; idempotency_key is recorded.
+)
+
+// Enum value maps for CommitBoundaryStage.
+var (
+	CommitBoundaryStage_name = map[int32]string{
+		0: "COMMIT_BOUNDARY_STAGE_UNSPECIFIED",
+		1: "COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT",
+		2: "COMMIT_BOUNDARY_STAGE_AFTER_COMMIT",
+	}
+	CommitBoundaryStage_value = map[string]int32{
+		"COMMIT_BOUNDARY_STAGE_UNSPECIFIED":   0,
+		"COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT": 1,
+		"COMMIT_BOUNDARY_STAGE_AFTER_COMMIT":  2,
+	}
+)
+
+func (x CommitBoundaryStage) Enum() *CommitBoundaryStage {
+	p := new(CommitBoundaryStage)
+	*p = x
+	return p
+}
+
+func (x CommitBoundaryStage) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CommitBoundaryStage) Descriptor() protoreflect.EnumDescriptor {
+	return file_osmia_v1_test_service_proto_enumTypes[1].Descriptor()
+}
+
+func (CommitBoundaryStage) Type() protoreflect.EnumType {
+	return &file_osmia_v1_test_service_proto_enumTypes[1]
+}
+
+func (x CommitBoundaryStage) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CommitBoundaryStage.Descriptor instead.
+func (CommitBoundaryStage) EnumDescriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{1}
+}
+
 type AdvanceClockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Delta         *durationpb.Duration   `protobuf:"bytes,1,opt,name=delta,proto3" json:"delta,omitempty"` // A positive duration.
@@ -383,11 +487,498 @@ func (x *GetClockResponse) GetFrozen() bool {
 	return false
 }
 
+// TxConflictInjection aborts a matching write transaction before commit with
+// TX_CONFLICT. Read-only and dry_run transactions never match.
+type TxConflictInjection struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Target        TxTarget               `protobuf:"varint,1,opt,name=target,proto3,enum=osmia.v1.TxTarget" json:"target,omitempty"`
+	Tag           string                 `protobuf:"bytes,2,opt,name=tag,proto3" json:"tag,omitempty"` // Optional exact tag filter; empty matches any tag.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxConflictInjection) Reset() {
+	*x = TxConflictInjection{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxConflictInjection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxConflictInjection) ProtoMessage() {}
+
+func (x *TxConflictInjection) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxConflictInjection.ProtoReflect.Descriptor instead.
+func (*TxConflictInjection) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *TxConflictInjection) GetTarget() TxTarget {
+	if x != nil {
+		return x.Target
+	}
+	return TxTarget_TX_TARGET_UNSPECIFIED
+}
+
+func (x *TxConflictInjection) GetTag() string {
+	if x != nil {
+		return x.Tag
+	}
+	return ""
+}
+
+// CommitUnknownInjection fails a matching write transaction with
+// COMMIT_RESULT_UNKNOWN at stage. Read-only and dry_run transactions never
+// match.
+type CommitUnknownInjection struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Target        TxTarget               `protobuf:"varint,1,opt,name=target,proto3,enum=osmia.v1.TxTarget" json:"target,omitempty"`
+	Stage         CommitBoundaryStage    `protobuf:"varint,2,opt,name=stage,proto3,enum=osmia.v1.CommitBoundaryStage" json:"stage,omitempty"`
+	Tag           string                 `protobuf:"bytes,3,opt,name=tag,proto3" json:"tag,omitempty"` // Optional exact tag filter; empty matches any tag.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CommitUnknownInjection) Reset() {
+	*x = CommitUnknownInjection{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommitUnknownInjection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommitUnknownInjection) ProtoMessage() {}
+
+func (x *CommitUnknownInjection) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommitUnknownInjection.ProtoReflect.Descriptor instead.
+func (*CommitUnknownInjection) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *CommitUnknownInjection) GetTarget() TxTarget {
+	if x != nil {
+		return x.Target
+	}
+	return TxTarget_TX_TARGET_UNSPECIFIED
+}
+
+func (x *CommitUnknownInjection) GetStage() CommitBoundaryStage {
+	if x != nil {
+		return x.Stage
+	}
+	return CommitBoundaryStage_COMMIT_BOUNDARY_STAGE_UNSPECIFIED
+}
+
+func (x *CommitUnknownInjection) GetTag() string {
+	if x != nil {
+		return x.Tag
+	}
+	return ""
+}
+
+// ExtendBlockInjection refuses matching Extend requests with
+// LEADER_UNAVAILABLE after syntax and tenant-scope authorization and before
+// target existence, per-object privilege, or fence checks.
+type ExtendBlockInjection struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Target:
+	//
+	//	*ExtendBlockInjection_Delivery
+	//	*ExtendBlockInjection_Scheduled
+	Target        isExtendBlockInjection_Target `protobuf_oneof:"target"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExtendBlockInjection) Reset() {
+	*x = ExtendBlockInjection{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExtendBlockInjection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExtendBlockInjection) ProtoMessage() {}
+
+func (x *ExtendBlockInjection) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExtendBlockInjection.ProtoReflect.Descriptor instead.
+func (*ExtendBlockInjection) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ExtendBlockInjection) GetTarget() isExtendBlockInjection_Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *ExtendBlockInjection) GetDelivery() string {
+	if x != nil {
+		if x, ok := x.Target.(*ExtendBlockInjection_Delivery); ok {
+			return x.Delivery
+		}
+	}
+	return ""
+}
+
+func (x *ExtendBlockInjection) GetScheduled() string {
+	if x != nil {
+		if x, ok := x.Target.(*ExtendBlockInjection_Scheduled); ok {
+			return x.Scheduled
+		}
+	}
+	return ""
+}
+
+type isExtendBlockInjection_Target interface {
+	isExtendBlockInjection_Target()
+}
+
+type ExtendBlockInjection_Delivery struct {
+	Delivery string `protobuf:"bytes,1,opt,name=delivery,proto3,oneof"` // Consumer, Queue, or Schedule name (unqualified defaults to public).
+}
+
+type ExtendBlockInjection_Scheduled struct {
+	Scheduled string `protobuf:"bytes,2,opt,name=scheduled,proto3,oneof"` // Stream or Queue name (unqualified defaults to public).
+}
+
+func (*ExtendBlockInjection_Delivery) isExtendBlockInjection_Target() {}
+
+func (*ExtendBlockInjection_Scheduled) isExtendBlockInjection_Target() {}
+
+// BoundaryRuleSpec defines one deterministic boundary injection rule.
+type BoundaryRuleSpec struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Tenant *TenantKey             `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"` // Optional tenant filter; omitted matches any tenant and global requests.
+	Skip   uint32                 `protobuf:"varint,2,opt,name=skip,proto3" json:"skip,omitempty"`    // Number of initial matching evaluations to let pass before firing.
+	// Types that are valid to be assigned to Count:
+	//
+	//	*BoundaryRuleSpec_Times
+	//	*BoundaryRuleSpec_Unlimited
+	Count isBoundaryRuleSpec_Count `protobuf_oneof:"count"`
+	// Types that are valid to be assigned to Effect:
+	//
+	//	*BoundaryRuleSpec_TxConflict
+	//	*BoundaryRuleSpec_CommitUnknown
+	//	*BoundaryRuleSpec_ExtendBlock
+	Effect        isBoundaryRuleSpec_Effect `protobuf_oneof:"effect"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BoundaryRuleSpec) Reset() {
+	*x = BoundaryRuleSpec{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BoundaryRuleSpec) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BoundaryRuleSpec) ProtoMessage() {}
+
+func (x *BoundaryRuleSpec) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BoundaryRuleSpec.ProtoReflect.Descriptor instead.
+func (*BoundaryRuleSpec) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *BoundaryRuleSpec) GetTenant() *TenantKey {
+	if x != nil {
+		return x.Tenant
+	}
+	return nil
+}
+
+func (x *BoundaryRuleSpec) GetSkip() uint32 {
+	if x != nil {
+		return x.Skip
+	}
+	return 0
+}
+
+func (x *BoundaryRuleSpec) GetCount() isBoundaryRuleSpec_Count {
+	if x != nil {
+		return x.Count
+	}
+	return nil
+}
+
+func (x *BoundaryRuleSpec) GetTimes() uint32 {
+	if x != nil {
+		if x, ok := x.Count.(*BoundaryRuleSpec_Times); ok {
+			return x.Times
+		}
+	}
+	return 0
+}
+
+func (x *BoundaryRuleSpec) GetUnlimited() bool {
+	if x != nil {
+		if x, ok := x.Count.(*BoundaryRuleSpec_Unlimited); ok {
+			return x.Unlimited
+		}
+	}
+	return false
+}
+
+func (x *BoundaryRuleSpec) GetEffect() isBoundaryRuleSpec_Effect {
+	if x != nil {
+		return x.Effect
+	}
+	return nil
+}
+
+func (x *BoundaryRuleSpec) GetTxConflict() *TxConflictInjection {
+	if x != nil {
+		if x, ok := x.Effect.(*BoundaryRuleSpec_TxConflict); ok {
+			return x.TxConflict
+		}
+	}
+	return nil
+}
+
+func (x *BoundaryRuleSpec) GetCommitUnknown() *CommitUnknownInjection {
+	if x != nil {
+		if x, ok := x.Effect.(*BoundaryRuleSpec_CommitUnknown); ok {
+			return x.CommitUnknown
+		}
+	}
+	return nil
+}
+
+func (x *BoundaryRuleSpec) GetExtendBlock() *ExtendBlockInjection {
+	if x != nil {
+		if x, ok := x.Effect.(*BoundaryRuleSpec_ExtendBlock); ok {
+			return x.ExtendBlock
+		}
+	}
+	return nil
+}
+
+type isBoundaryRuleSpec_Count interface {
+	isBoundaryRuleSpec_Count()
+}
+
+type BoundaryRuleSpec_Times struct {
+	Times uint32 `protobuf:"varint,3,opt,name=times,proto3,oneof"` // Fires exactly this many times (must be > 0), then marks the rule exhausted.
+}
+
+type BoundaryRuleSpec_Unlimited struct {
+	Unlimited bool `protobuf:"varint,4,opt,name=unlimited,proto3,oneof"` // Must be true when set; keeps firing until removed or cleared.
+}
+
+func (*BoundaryRuleSpec_Times) isBoundaryRuleSpec_Count() {}
+
+func (*BoundaryRuleSpec_Unlimited) isBoundaryRuleSpec_Count() {}
+
+type isBoundaryRuleSpec_Effect interface {
+	isBoundaryRuleSpec_Effect()
+}
+
+type BoundaryRuleSpec_TxConflict struct {
+	TxConflict *TxConflictInjection `protobuf:"bytes,5,opt,name=tx_conflict,json=txConflict,proto3,oneof"`
+}
+
+type BoundaryRuleSpec_CommitUnknown struct {
+	CommitUnknown *CommitUnknownInjection `protobuf:"bytes,6,opt,name=commit_unknown,json=commitUnknown,proto3,oneof"`
+}
+
+type BoundaryRuleSpec_ExtendBlock struct {
+	ExtendBlock *ExtendBlockInjection `protobuf:"bytes,7,opt,name=extend_block,json=extendBlock,proto3,oneof"`
+}
+
+func (*BoundaryRuleSpec_TxConflict) isBoundaryRuleSpec_Effect() {}
+
+func (*BoundaryRuleSpec_CommitUnknown) isBoundaryRuleSpec_Effect() {}
+
+func (*BoundaryRuleSpec_ExtendBlock) isBoundaryRuleSpec_Effect() {}
+
+type AddBoundaryRuleRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Spec          *BoundaryRuleSpec      `protobuf:"bytes,1,opt,name=spec,proto3" json:"spec,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddBoundaryRuleRequest) Reset() {
+	*x = AddBoundaryRuleRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddBoundaryRuleRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddBoundaryRuleRequest) ProtoMessage() {}
+
+func (x *AddBoundaryRuleRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddBoundaryRuleRequest.ProtoReflect.Descriptor instead.
+func (*AddBoundaryRuleRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *AddBoundaryRuleRequest) GetSpec() *BoundaryRuleSpec {
+	if x != nil {
+		return x.Spec
+	}
+	return nil
+}
+
+type RemoveBoundaryRuleRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RuleId        uint64                 `protobuf:"varint,1,opt,name=rule_id,json=ruleId,proto3" json:"rule_id,omitempty"` // Must be non-zero.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveBoundaryRuleRequest) Reset() {
+	*x = RemoveBoundaryRuleRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveBoundaryRuleRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveBoundaryRuleRequest) ProtoMessage() {}
+
+func (x *RemoveBoundaryRuleRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveBoundaryRuleRequest.ProtoReflect.Descriptor instead.
+func (*RemoveBoundaryRuleRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *RemoveBoundaryRuleRequest) GetRuleId() uint64 {
+	if x != nil {
+		return x.RuleId
+	}
+	return 0
+}
+
+type ClearBoundaryRulesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClearBoundaryRulesRequest) Reset() {
+	*x = ClearBoundaryRulesRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClearBoundaryRulesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClearBoundaryRulesRequest) ProtoMessage() {}
+
+func (x *ClearBoundaryRulesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClearBoundaryRulesRequest.ProtoReflect.Descriptor instead.
+func (*ClearBoundaryRulesRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{14}
+}
+
 var File_osmia_v1_test_service_proto protoreflect.FileDescriptor
 
 const file_osmia_v1_test_service_proto_rawDesc = "" +
 	"\n" +
-	"\x1bosmia/v1/test_service.proto\x12\bosmia.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"F\n" +
+	"\x1bosmia/v1/test_service.proto\x12\bosmia.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1fosmia/v1/database_service.proto\"F\n" +
 	"\x13AdvanceClockRequest\x12/\n" +
 	"\x05delta\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\x05delta\"\\\n" +
 	"\x14AdvanceClockResponse\x12,\n" +
@@ -404,7 +995,43 @@ const file_osmia_v1_test_service_proto_rawDesc = "" +
 	"\x0fGetClockRequest\"X\n" +
 	"\x10GetClockResponse\x12,\n" +
 	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\x12\x16\n" +
-	"\x06frozen\x18\x02 \x01(\bR\x06frozen2\xbd\x02\n" +
+	"\x06frozen\x18\x02 \x01(\bR\x06frozen\"S\n" +
+	"\x13TxConflictInjection\x12*\n" +
+	"\x06target\x18\x01 \x01(\x0e2\x12.osmia.v1.TxTargetR\x06target\x12\x10\n" +
+	"\x03tag\x18\x02 \x01(\tR\x03tag\"\x8b\x01\n" +
+	"\x16CommitUnknownInjection\x12*\n" +
+	"\x06target\x18\x01 \x01(\x0e2\x12.osmia.v1.TxTargetR\x06target\x123\n" +
+	"\x05stage\x18\x02 \x01(\x0e2\x1d.osmia.v1.CommitBoundaryStageR\x05stage\x12\x10\n" +
+	"\x03tag\x18\x03 \x01(\tR\x03tag\"^\n" +
+	"\x14ExtendBlockInjection\x12\x1c\n" +
+	"\bdelivery\x18\x01 \x01(\tH\x00R\bdelivery\x12\x1e\n" +
+	"\tscheduled\x18\x02 \x01(\tH\x00R\tscheduledB\b\n" +
+	"\x06target\"\xf0\x02\n" +
+	"\x10BoundaryRuleSpec\x12+\n" +
+	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x12\n" +
+	"\x04skip\x18\x02 \x01(\rR\x04skip\x12\x16\n" +
+	"\x05times\x18\x03 \x01(\rH\x00R\x05times\x12\x1e\n" +
+	"\tunlimited\x18\x04 \x01(\bH\x00R\tunlimited\x12@\n" +
+	"\vtx_conflict\x18\x05 \x01(\v2\x1d.osmia.v1.TxConflictInjectionH\x01R\n" +
+	"txConflict\x12I\n" +
+	"\x0ecommit_unknown\x18\x06 \x01(\v2 .osmia.v1.CommitUnknownInjectionH\x01R\rcommitUnknown\x12C\n" +
+	"\fextend_block\x18\a \x01(\v2\x1e.osmia.v1.ExtendBlockInjectionH\x01R\vextendBlockB\a\n" +
+	"\x05countB\b\n" +
+	"\x06effect\"H\n" +
+	"\x16AddBoundaryRuleRequest\x12.\n" +
+	"\x04spec\x18\x01 \x01(\v2\x1a.osmia.v1.BoundaryRuleSpecR\x04spec\"4\n" +
+	"\x19RemoveBoundaryRuleRequest\x12\x17\n" +
+	"\arule_id\x18\x01 \x01(\x04R\x06ruleId\"\x1b\n" +
+	"\x19ClearBoundaryRulesRequest*h\n" +
+	"\bTxTarget\x12\x19\n" +
+	"\x15TX_TARGET_UNSPECIFIED\x10\x00\x12\x11\n" +
+	"\rTX_TARGET_ANY\x10\x01\x12\x19\n" +
+	"\x15TX_TARGET_INTERACTIVE\x10\x02\x12\x13\n" +
+	"\x0fTX_TARGET_BATCH\x10\x03*\x8d\x01\n" +
+	"\x13CommitBoundaryStage\x12%\n" +
+	"!COMMIT_BOUNDARY_STAGE_UNSPECIFIED\x10\x00\x12'\n" +
+	"#COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT\x10\x01\x12&\n" +
+	"\"COMMIT_BOUNDARY_STAGE_AFTER_COMMIT\x10\x022\xbd\x02\n" +
 	"\vTestService\x12M\n" +
 	"\fAdvanceClock\x12\x1d.osmia.v1.AdvanceClockRequest\x1a\x1e.osmia.v1.AdvanceClockResponse\x12J\n" +
 	"\vFreezeClock\x12\x1c.osmia.v1.FreezeClockRequest\x1a\x1d.osmia.v1.FreezeClockResponse\x12P\n" +
@@ -424,38 +1051,57 @@ func file_osmia_v1_test_service_proto_rawDescGZIP() []byte {
 	return file_osmia_v1_test_service_proto_rawDescData
 }
 
-var file_osmia_v1_test_service_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_osmia_v1_test_service_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_osmia_v1_test_service_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_osmia_v1_test_service_proto_goTypes = []any{
-	(*AdvanceClockRequest)(nil),   // 0: osmia.v1.AdvanceClockRequest
-	(*AdvanceClockResponse)(nil),  // 1: osmia.v1.AdvanceClockResponse
-	(*FreezeClockRequest)(nil),    // 2: osmia.v1.FreezeClockRequest
-	(*FreezeClockResponse)(nil),   // 3: osmia.v1.FreezeClockResponse
-	(*UnfreezeClockRequest)(nil),  // 4: osmia.v1.UnfreezeClockRequest
-	(*UnfreezeClockResponse)(nil), // 5: osmia.v1.UnfreezeClockResponse
-	(*GetClockRequest)(nil),       // 6: osmia.v1.GetClockRequest
-	(*GetClockResponse)(nil),      // 7: osmia.v1.GetClockResponse
-	(*durationpb.Duration)(nil),   // 8: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
+	(TxTarget)(0),                     // 0: osmia.v1.TxTarget
+	(CommitBoundaryStage)(0),          // 1: osmia.v1.CommitBoundaryStage
+	(*AdvanceClockRequest)(nil),       // 2: osmia.v1.AdvanceClockRequest
+	(*AdvanceClockResponse)(nil),      // 3: osmia.v1.AdvanceClockResponse
+	(*FreezeClockRequest)(nil),        // 4: osmia.v1.FreezeClockRequest
+	(*FreezeClockResponse)(nil),       // 5: osmia.v1.FreezeClockResponse
+	(*UnfreezeClockRequest)(nil),      // 6: osmia.v1.UnfreezeClockRequest
+	(*UnfreezeClockResponse)(nil),     // 7: osmia.v1.UnfreezeClockResponse
+	(*GetClockRequest)(nil),           // 8: osmia.v1.GetClockRequest
+	(*GetClockResponse)(nil),          // 9: osmia.v1.GetClockResponse
+	(*TxConflictInjection)(nil),       // 10: osmia.v1.TxConflictInjection
+	(*CommitUnknownInjection)(nil),    // 11: osmia.v1.CommitUnknownInjection
+	(*ExtendBlockInjection)(nil),      // 12: osmia.v1.ExtendBlockInjection
+	(*BoundaryRuleSpec)(nil),          // 13: osmia.v1.BoundaryRuleSpec
+	(*AddBoundaryRuleRequest)(nil),    // 14: osmia.v1.AddBoundaryRuleRequest
+	(*RemoveBoundaryRuleRequest)(nil), // 15: osmia.v1.RemoveBoundaryRuleRequest
+	(*ClearBoundaryRulesRequest)(nil), // 16: osmia.v1.ClearBoundaryRulesRequest
+	(*durationpb.Duration)(nil),       // 17: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),     // 18: google.protobuf.Timestamp
+	(*TenantKey)(nil),                 // 19: osmia.v1.TenantKey
 }
 var file_osmia_v1_test_service_proto_depIdxs = []int32{
-	8, // 0: osmia.v1.AdvanceClockRequest.delta:type_name -> google.protobuf.Duration
-	9, // 1: osmia.v1.AdvanceClockResponse.now:type_name -> google.protobuf.Timestamp
-	9, // 2: osmia.v1.FreezeClockResponse.now:type_name -> google.protobuf.Timestamp
-	9, // 3: osmia.v1.UnfreezeClockResponse.now:type_name -> google.protobuf.Timestamp
-	9, // 4: osmia.v1.GetClockResponse.now:type_name -> google.protobuf.Timestamp
-	0, // 5: osmia.v1.TestService.AdvanceClock:input_type -> osmia.v1.AdvanceClockRequest
-	2, // 6: osmia.v1.TestService.FreezeClock:input_type -> osmia.v1.FreezeClockRequest
-	4, // 7: osmia.v1.TestService.UnfreezeClock:input_type -> osmia.v1.UnfreezeClockRequest
-	6, // 8: osmia.v1.TestService.GetClock:input_type -> osmia.v1.GetClockRequest
-	1, // 9: osmia.v1.TestService.AdvanceClock:output_type -> osmia.v1.AdvanceClockResponse
-	3, // 10: osmia.v1.TestService.FreezeClock:output_type -> osmia.v1.FreezeClockResponse
-	5, // 11: osmia.v1.TestService.UnfreezeClock:output_type -> osmia.v1.UnfreezeClockResponse
-	7, // 12: osmia.v1.TestService.GetClock:output_type -> osmia.v1.GetClockResponse
-	9, // [9:13] is the sub-list for method output_type
-	5, // [5:9] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	17, // 0: osmia.v1.AdvanceClockRequest.delta:type_name -> google.protobuf.Duration
+	18, // 1: osmia.v1.AdvanceClockResponse.now:type_name -> google.protobuf.Timestamp
+	18, // 2: osmia.v1.FreezeClockResponse.now:type_name -> google.protobuf.Timestamp
+	18, // 3: osmia.v1.UnfreezeClockResponse.now:type_name -> google.protobuf.Timestamp
+	18, // 4: osmia.v1.GetClockResponse.now:type_name -> google.protobuf.Timestamp
+	0,  // 5: osmia.v1.TxConflictInjection.target:type_name -> osmia.v1.TxTarget
+	0,  // 6: osmia.v1.CommitUnknownInjection.target:type_name -> osmia.v1.TxTarget
+	1,  // 7: osmia.v1.CommitUnknownInjection.stage:type_name -> osmia.v1.CommitBoundaryStage
+	19, // 8: osmia.v1.BoundaryRuleSpec.tenant:type_name -> osmia.v1.TenantKey
+	10, // 9: osmia.v1.BoundaryRuleSpec.tx_conflict:type_name -> osmia.v1.TxConflictInjection
+	11, // 10: osmia.v1.BoundaryRuleSpec.commit_unknown:type_name -> osmia.v1.CommitUnknownInjection
+	12, // 11: osmia.v1.BoundaryRuleSpec.extend_block:type_name -> osmia.v1.ExtendBlockInjection
+	13, // 12: osmia.v1.AddBoundaryRuleRequest.spec:type_name -> osmia.v1.BoundaryRuleSpec
+	2,  // 13: osmia.v1.TestService.AdvanceClock:input_type -> osmia.v1.AdvanceClockRequest
+	4,  // 14: osmia.v1.TestService.FreezeClock:input_type -> osmia.v1.FreezeClockRequest
+	6,  // 15: osmia.v1.TestService.UnfreezeClock:input_type -> osmia.v1.UnfreezeClockRequest
+	8,  // 16: osmia.v1.TestService.GetClock:input_type -> osmia.v1.GetClockRequest
+	3,  // 17: osmia.v1.TestService.AdvanceClock:output_type -> osmia.v1.AdvanceClockResponse
+	5,  // 18: osmia.v1.TestService.FreezeClock:output_type -> osmia.v1.FreezeClockResponse
+	7,  // 19: osmia.v1.TestService.UnfreezeClock:output_type -> osmia.v1.UnfreezeClockResponse
+	9,  // 20: osmia.v1.TestService.GetClock:output_type -> osmia.v1.GetClockResponse
+	17, // [17:21] is the sub-list for method output_type
+	13, // [13:17] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_test_service_proto_init() }
@@ -463,18 +1109,31 @@ func file_osmia_v1_test_service_proto_init() {
 	if File_osmia_v1_test_service_proto != nil {
 		return
 	}
+	file_osmia_v1_database_service_proto_init()
+	file_osmia_v1_test_service_proto_msgTypes[10].OneofWrappers = []any{
+		(*ExtendBlockInjection_Delivery)(nil),
+		(*ExtendBlockInjection_Scheduled)(nil),
+	}
+	file_osmia_v1_test_service_proto_msgTypes[11].OneofWrappers = []any{
+		(*BoundaryRuleSpec_Times)(nil),
+		(*BoundaryRuleSpec_Unlimited)(nil),
+		(*BoundaryRuleSpec_TxConflict)(nil),
+		(*BoundaryRuleSpec_CommitUnknown)(nil),
+		(*BoundaryRuleSpec_ExtendBlock)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_v1_test_service_proto_rawDesc), len(file_osmia_v1_test_service_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   8,
+			NumEnums:      2,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_osmia_v1_test_service_proto_goTypes,
 		DependencyIndexes: file_osmia_v1_test_service_proto_depIdxs,
+		EnumInfos:         file_osmia_v1_test_service_proto_enumTypes,
 		MessageInfos:      file_osmia_v1_test_service_proto_msgTypes,
 	}.Build()
 	File_osmia_v1_test_service_proto = out.File

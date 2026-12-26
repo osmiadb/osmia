@@ -3,6 +3,7 @@ package osmia.v1;
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "osmia/v1/database_service.proto";
 
 service TestService {
   // Advances the virtual clock by the given duration.
@@ -44,3 +45,70 @@ message GetClockResponse {
   google.protobuf.Timestamp now = 1;  // The virtual time.
   bool frozen = 2;                    // Whether the virtual clock is stopped.
 }
+
+// TxTarget selects which write transaction RPC shapes a boundary rule matches.
+enum TxTarget {
+  TX_TARGET_UNSPECIFIED = 0;
+  TX_TARGET_ANY = 1;         // Matches both interactive and batch write transactions.
+  TX_TARGET_INTERACTIVE = 2; // Matches only interactive Transaction streams.
+  TX_TARGET_BATCH = 3;       // Matches only batch ExecuteTx calls.
+}
+
+// CommitBoundaryStage selects when COMMIT_RESULT_UNKNOWN is injected relative
+// to durable commit.
+enum CommitBoundaryStage {
+  COMMIT_BOUNDARY_STAGE_UNSPECIFIED = 0;
+  COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT = 1; // Fails before commit; idempotency_key is not recorded.
+  COMMIT_BOUNDARY_STAGE_AFTER_COMMIT = 2;  // Fails after durable commit; idempotency_key is recorded.
+}
+
+// TxConflictInjection aborts a matching write transaction before commit with
+// TX_CONFLICT. Read-only and dry_run transactions never match.
+message TxConflictInjection {
+  TxTarget target = 1;
+  string tag = 2; // Optional exact tag filter; empty matches any tag.
+}
+
+// CommitUnknownInjection fails a matching write transaction with
+// COMMIT_RESULT_UNKNOWN at stage. Read-only and dry_run transactions never
+// match.
+message CommitUnknownInjection {
+  TxTarget target = 1;
+  CommitBoundaryStage stage = 2;
+  string tag = 3; // Optional exact tag filter; empty matches any tag.
+}
+
+// ExtendBlockInjection refuses matching Extend requests with
+// LEADER_UNAVAILABLE after syntax and tenant-scope authorization and before
+// target existence, per-object privilege, or fence checks.
+message ExtendBlockInjection {
+  oneof target {
+    string delivery = 1;  // Consumer, Queue, or Schedule name (unqualified defaults to public).
+    string scheduled = 2; // Stream or Queue name (unqualified defaults to public).
+  }
+}
+
+// BoundaryRuleSpec defines one deterministic boundary injection rule.
+message BoundaryRuleSpec {
+  TenantKey tenant = 1; // Optional tenant filter; omitted matches any tenant and global requests.
+  uint32 skip = 2;      // Number of initial matching evaluations to let pass before firing.
+  oneof count {
+    uint32 times = 3;   // Fires exactly this many times (must be > 0), then marks the rule exhausted.
+    bool unlimited = 4; // Must be true when set; keeps firing until removed or cleared.
+  }
+  oneof effect {
+    TxConflictInjection tx_conflict = 5;
+    CommitUnknownInjection commit_unknown = 6;
+    ExtendBlockInjection extend_block = 7;
+  }
+}
+
+message AddBoundaryRuleRequest {
+  BoundaryRuleSpec spec = 1;
+}
+
+message RemoveBoundaryRuleRequest {
+  uint64 rule_id = 1; // Must be non-zero.
+}
+
+message ClearBoundaryRulesRequest {}

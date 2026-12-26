@@ -1,0 +1,877 @@
+{
+  "schema_version": 1,
+  "suite_id": "proof_foundation",
+  "description": "Representative contract scenarios exercising bidi Consume handshake, real-server AFTER_COMMIT replay, blocked Extend lease expiry, and bare UNAVAILABLE no-retry.",
+  "scenarios": [
+    {
+      "id": "consume_zero_credit_handshake",
+      "description": "Consume sends SubscribeInit with zero credit, waits for SubscribeResult, sends PullCredit before receiving DeliveredMessage, then settles with ExecuteTx ACK and refills PullCredit.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
+          "interactions": [
+            {
+              "interaction_id": "consume_handshake",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "public.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 2
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "message": {
+                          "receipt": "rcpt-1",
+                          "event_id": "01950000-0000-7000-8000-000000000001",
+                          "seq": "1",
+                          "deliver_count": "1",
+                          "max_deliver": "5",
+                          "ack_wait": "10s",
+                          "columns": [
+                            {
+                              "name": "kind",
+                              "type": "STRING"
+                            }
+                          ],
+                          "values": [
+                            {
+                              "string_value": "created"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "ack_delivery_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ack_key_1"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "ACK ON public.w $receipt",
+                        "params": {
+                          "receipt": {
+                            "string_value": "rcpt-1"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_consume",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "s1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "s1",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_subscribed",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "s1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "s1",
+            "consume": {
+              "credit": {
+                "count": 2
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_message",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "s1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "event_id": "01950000-0000-7000-8000-000000000001",
+                    "deliver_count": "1",
+                    "max_deliver": "5"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "ack_delivery",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_key_1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "refill_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "s1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_consume",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "s1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "s1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "public.w",
+          "consumer_concurrency": 2,
+          "consumer_handler_mode": "hang_until_gate"
+        },
+        "driver_steps": [
+          {
+            "await_handler_gate": "msg_1"
+          },
+          {
+            "release_handler_gate": "msg_1"
+          }
+        ],
+        "outcome": {
+          "expected_callback_runs": 1
+        }
+      }
+    },
+    {
+      "id": "tx_interactive_commit_unknown_after_commit_replay",
+      "description": "Interactive Transaction fails on CommitTx with COMMIT_RESULT_UNKNOWN after durable commit, then reconnects with the same idempotency_key and receives replayed CommitTxResult.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE TABLE public.orders (id INT64, state STRING, PRIMARY KEY (id))"
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "times": 1,
+              "commit_unknown": {
+                "target": "TX_TARGET_INTERACTIVE",
+                "stage": "COMMIT_BOUNDARY_STAGE_AFTER_COMMIT",
+                "tag": "place_order"
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_tx_1",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_1",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "place_order"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun_1",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_insert",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO public.orders (id, state) VALUES (1, 'PLACED')"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_insert_result",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_commit_unknown",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "rpc_error": {
+                "code": "UNKNOWN",
+                "reason": "COMMIT_RESULT_UNKNOWN"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_1",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "open_tx_2",
+          "client_id": "client_1",
+          "open_bidi": {
+            "stream_id": "tx2",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx_2_replay",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx2",
+            "idempotency_key_slot": "tx_key",
+            "transaction": {
+              "begin": {
+                "tag": "place_order"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_replayed_commit",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx2",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "replayed": true
+                  }
+                }
+              },
+              "capture_watermark_slot": "wm1"
+            }
+          }
+        },
+        {
+          "step_id": "close_tx_2",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx2"
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "tag": "place_order",
+          "steps": [
+            {
+              "sql": "INSERT INTO public.orders (id, state) VALUES (1, 'PLACED')"
+            }
+          ]
+        },
+        "outcome": {
+          "expected_callback_runs": 1,
+          "expected_replayed": true
+        }
+      },
+      "error_claims": [
+        {
+          "reason": "COMMIT_RESULT_UNKNOWN",
+          "condition": "RETRY_CONDITION_WITH_IDEMPOTENCY_KEY",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "consume_extend_block_lease_expiry_redelivery",
+      "description": "Blocked Extend plus virtual clock advances expire worker_1's delivery lease into RETRY_WAITING and past backoff into worker_2 redelivery, so worker_1's stale ACK fails with RECEIPT_INVALID.",
+      "server_script": {
+        "real_in_memory": {
+          "isolated_process": true,
+          "freeze_clock_at_start": true,
+          "catalog_setup": [
+            {
+              "sql": "CREATE STREAM public.ev (kind STRING)"
+            },
+            {
+              "sql": "CREATE CONSUMER public.w ON public.ev WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', retry_delay_max = '1 second', max_deliver = 5)"
+            }
+          ],
+          "seed_batches": [
+            {
+              "steps": [
+                {
+                  "sql": "EMIT INTO public.ev (kind) VALUES ('job')"
+                }
+              ]
+            }
+          ],
+          "initial_boundary_rules": [
+            {
+              "unlimited": true,
+              "extend_block": {
+                "delivery": "public.w"
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "worker_1_open",
+          "client_id": "worker_1",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "worker_1_init",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_1_subscribed",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_1_credit",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_1_delivery",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "deliver_count": "1",
+                    "max_deliver": "5"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "worker_1_extend_blocked",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXTEND",
+            "request": {
+              "extend": {
+                "delivery": "public.w",
+                "receipt": "$slot:r1"
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNAVAILABLE",
+                "reason": "LEADER_UNAVAILABLE"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "advance_into_retry_waiting",
+          "client_id": "admin",
+          "test_service_call": {
+            "advance_clock": {
+              "delta": "11s"
+            }
+          }
+        },
+        {
+          "step_id": "advance_past_backoff",
+          "client_id": "admin",
+          "test_service_call": {
+            "advance_clock": {
+              "delta": "2s"
+            }
+          }
+        },
+        {
+          "step_id": "worker_2_open",
+          "client_id": "worker_2",
+          "open_bidi": {
+            "stream_id": "c2",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "worker_2_init",
+          "client_id": "worker_2",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_2_subscribed",
+          "client_id": "worker_2",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_2_credit",
+          "client_id": "worker_2",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_2_delivery",
+          "client_id": "worker_2",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "deliver_count": "2",
+                    "max_deliver": "5"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r2"
+            }
+          }
+        },
+        {
+          "step_id": "worker_2_ack",
+          "client_id": "worker_2",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_key_2",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r2"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_1_stale_ack",
+          "client_id": "worker_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_key_1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON public.w $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "RECEIPT_INVALID"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "worker_1_close",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1"
+          }
+        },
+        {
+          "step_id": "worker_2_close",
+          "client_id": "worker_2",
+          "close_bidi": {
+            "stream_id": "c2"
+          }
+        },
+        {
+          "step_id": "assert_no_extra_extend",
+          "client_id": "admin",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_EXTEND"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "public.w",
+          "consumer_concurrency": 1,
+          "consumer_handler_mode": "hang_until_gate"
+        },
+        "driver_steps": [
+          {
+            "await_handler_gate": "worker_1_delivery"
+          },
+          {
+            "advance_sdk_clock": "11s"
+          },
+          {
+            "assert_handler_ctx_cancelled": "worker_1_delivery"
+          },
+          {
+            "release_handler_gate": "worker_1_delivery"
+          },
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_EXTEND"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_callback_runs": 1
+        }
+      }
+    },
+    {
+      "id": "control_unlisted_unavailable_no_retry",
+      "description": "Control RPC receiving bare UNAVAILABLE without ErrorInfo makes exactly one attempt and does not retry.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "control_bare_unavailable",
+              "procedure": "RPC_PROCEDURE_CONTROL",
+              "unary": {
+                "request": {
+                  "control": {
+                    "sql": "PAUSE CONSUMER public.w"
+                  }
+                },
+                "outcome": {
+                  "rpc_error": {
+                    "code": "UNAVAILABLE",
+                    "omit_error_info": true,
+                    "message": "upstream unavailable"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "control_attempt",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE CONSUMER public.w"
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNAVAILABLE",
+                "omit_error_info": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_CONTROL"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Control",
+          "steps": [
+            {
+              "sql": "PAUSE CONSUMER public.w"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_CONTROL"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "UNAVAILABLE",
+            "omit_error_info": true
+          }
+        }
+      },
+      "error_claims": [
+        {
+          "code_fallback": "UNAVAILABLE",
+          "condition": "RETRY_CONDITION_CONTROL_RPC",
+          "expected_retry": false
+        }
+      ]
+    }
+  ]
+}

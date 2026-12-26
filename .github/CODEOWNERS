@@ -1,3 +1,4 @@
 # A change to a definition file is a change to the specification.
 /defs/ @jinford
 /proto/ @jinford
+/spec/ @jinford

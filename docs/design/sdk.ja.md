@@ -98,3 +98,10 @@ OsmiaDB の公式 SDK（言語ごとの専用リポジトリ `osmiadb/osmia-<言
 
 * `--in-memory` で起動したテスト用サーバーに対して、`TestService` で仮想時計を進め、止め、読むヘルパー（[テスト用サービス](api.ja.md#テスト用サービス)）と、テスト中に `EMIT` されたイベントを検証するヘルパーを提供する（[開発とテスト](operations.ja.md#開発とテスト)）。
   * 止めた仮想時計を、指定した時刻まで進めるヘルパーも提供する。止まっている時刻から指定した時刻までの差を、`AdvanceClock` に渡す。
+* **代役サーバー（`osmia-sdk-testserver`）：** 言語中立の契約シナリオ（[`spec/sdk-contract/`](../../spec/sdk-contract)）を台本どおりに再生する単体バイナリを提供する。
+  * CLI フラグは、`--listen <addr>`（例：`--listen 127.0.0.1:0`）と任意の `--script <path>`（事前読み込みする `SurrogateScript` の JSON ファイル）とする。
+  * 待ち受けを開始したら、標準出力に `{"event":"testserver_started","addr":"<host:port>"}` の 1 行 JSON を書く。
+  * 制御 API として `osmia.sdkcontract.v1.SurrogateControlService`（`LoadScript`、`FinishScript`、`Reset`）を公開する。台本の一致規則（`STRICT_ORDER`、`BY_PROCEDURE_FIFO`、`SCRIPT_MISMATCH`、`optional == false` の未消費報告）の正本は [`proto/osmia/sdkcontract/v1/contract.proto`](../../proto/osmia/sdkcontract/v1/contract.proto) とする。
+  * 終了コードは、正常終了が `0`、引数・読み込み・実行エラーが `2` とする。
+* **仕様バンドル（`osmia-sdk-spec`）：** 外部の公式 SDK リポジトリ向けに、`osmia-spec.json`（`"schema_version": 1` と `"version"` を持つ）、`proto/osmia/v1/`、`proto/osmia/sdkcontract/v1/contract.proto`、推移依存の `google/type/date.proto` と `google/rpc/{code,error_details,status}.proto`、依存順に並べた `FileDescriptorSet`、および `spec/sdk-contract/` を束ねる。
+  * SDK の契約実行器は、同じバンドルに含まれる `contract.proto` で `spec/sdk-contract/` を解釈する。既存のフィールドやステップの意味を変えるときは `schema_version` を上げる（[互換性](operations.ja.md#互換性)）。

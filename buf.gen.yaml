@@ -13,6 +13,9 @@ managed:
       path: osmia/v1
       value: github.com/osmiadb/osmia/internal/gen
     - file_option: go_package_prefix
+      path: osmia/sdkcontract/v1
+      value: github.com/osmiadb/osmia/internal/gen
+    - file_option: go_package_prefix
       path: osmia/defs/v1
       value: github.com/osmiadb/osmia/internal/gen
     - file_option: go_package
@@ -31,5 +34,6 @@ inputs:
   - directory: proto
     paths:
       - proto/osmia/v1
+      - proto/osmia/sdkcontract/v1
       - proto/osmia/defs/v1
       - proto/internal/v1

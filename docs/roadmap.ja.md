@@ -112,6 +112,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 | 一覧 | 定義ファイル | 設計書の場所 |
 | --- | --- | --- |
 | `osmia.v1` の Protobuf の定義 | [`proto/osmia/v1/`](../proto/osmia/v1) | [gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[テスト用サービス](design/api.ja.md#テスト用サービス) |
+| SDK 契約スキーマと契約シナリオ | [`proto/osmia/sdkcontract/v1/`](../proto/osmia/sdkcontract/v1)、[`spec/sdk-contract/`](../spec/sdk-contract) | [テスト支援](design/sdk.ja.md#テスト支援) |
 | `reason`、gRPC コードとの対応、公式 SDK のやり直し、`metadata` の項目 | [`defs/reasons.txtpb`](../defs/reasons.txtpb) | [エラー](design/api.ja.md#エラー) |
 | ログの `event` と、そのレベルとフィールド | [`defs/events.txtpb`](../defs/events.txtpb) | [`event` の一覧](design/errors-and-logs.ja.md#event-の一覧) |
 | 監視指標と、その種類とラベル | [`defs/metrics.txtpb`](../defs/metrics.txtpb) | [監視指標](design/operations.ja.md#監視指標) |
@@ -1673,6 +1674,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * `osmia export` と `osmia import`（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 * `osmia fmt`、`osmia lint`、および `osmia auth check`（[`osmia fmt`](design/cli.ja.md#osmia-fmt)、[`osmia lint`](design/cli.ja.md#osmia-lint)、[`osmia auth`](design/cli.ja.md#osmia-auth)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 * 書き出しの形式：`osmia export` の Parquet・JSONL・CSV 形式と、バックアップの送り先から、動いているサーバーに負荷をかけずに Parquet を書き出す、オフラインの書き出し。型の対応は、この Milestone を計画するときに仕様に書く（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)、[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
+* `ApplyMigration` の `spec/sdk-contract/` 契約シナリオ。
 
 **後に回すもの**
 
@@ -1707,6 +1709,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * [互換性の検査](#互換性の検査)。
 * 公式コンテナイメージ。固定の `HEALTHCHECK` は埋め込まない（[エンドポイントと認証](design/operations.ja.md#エンドポイントと認証)）。配布の手順は、[Milestone 43](#milestone-43配布の手順) で作る。
 * 全文検索のための、決定論的なトークン化のスカラー関数。`STORED` 生成列と `Array(STRING)` の単一列ビットマップ索引と `has_all` で使う。分け方は、組み込みのデータの版に固定する。仕様は、この Milestone を計画するときに書く（[組み込みのデータ](design/operations.ja.md#組み込みのデータ)、[文字列とバイト列](design/expressions.ja.md#文字列とバイト列)、[索引](design/tables.ja.md#索引)）。
+* 0 より大きい機能レベルができた後の、`feature_level` 拒否の `spec/sdk-contract/` 契約シナリオ。
 
 **完了の条件**
 
@@ -1726,15 +1729,15 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直し、`64 MiB` 走査打ち切りの短ページ・0 行ページをそのまま返す 1 ページ 1 RPC の取得と、`next_page_token` が空でない限り次ページへ進む自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`ApplyMigration`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`Scope()` および明示的に `ACK` を添付する `AckTransaction` / `AckIdempotentTransaction` / `AckBatch`・自動リース延長・ハンドラ実行時間上限・各配信の最終試行判定・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
+* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直し、`64 MiB` 走査打ち切りの短ページ・0 行ページをそのまま返す 1 ページ 1 RPC の取得と、`next_page_token` が空でない限り次ページへ進む自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`Scope()` および明示的に `ACK` を添付する `AckTransaction` / `AckIdempotentTransaction` / `AckBatch`・自動リース延長・ハンドラ実行時間上限・各配信の最終試行判定・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
 * `--in-memory` 用の `osmia.v1.TestService` 境界注入拡張と、独立した代役サーバー（`osmia-sdk-testserver`）：本物の `osmia --in-memory` 上で任意の配信リース失効を決定論的に起こす `TestService` RPC、および `ErrorInfo` なしトランスポート切断・任意の gRPC コード／`reason` 列・ストリーム途中切断・未知フィールド付き応答・短ページ／0 行打ち切りページを台本どおりに返す単体バイナリ。
-* 外部 SDK リポジトリ向けのリリース仕様バンドル（`osmia-sdk-spec`）：`tools/defgen -export` が出力する `osmia-spec.json`、`proto/osmia/v1`、`spec/sdk-contract/`、および各 OS/Arch 向けの `osmia` と `osmia-sdk-testserver` バイナリを束ねてリリース成果物として配布する仕組み。
+* 外部 SDK リポジトリ向けのリリース仕様バンドル（`osmia-sdk-spec`）：`tools/defgen -export` が出力する `osmia-spec.json`、`proto/osmia/v1`、`proto/osmia/sdkcontract/v1`、`spec/sdk-contract/`、および各 OS/Arch 向けの `osmia` と `osmia-sdk-testserver` バイナリを束ねてリリース成果物として配布する仕組み。
 
 **完了の条件**
 
 * `spec/sdk-contract/` の全ケースのスキーマ検証と参照検査が通り、[エラー](design/api.ja.md#エラー)の表のすべての行およびコード単独フォールバック規則について、やり直す場合とやり直さない場合の契約ケースが漏れなく揃っていることを自動検査で確かめる。
 * 本物の `osmia --in-memory`（`TestService` 境界注入を含む）と代役サーバー `osmia-sdk-testserver` に対してリファレンス検証ハーネスで `spec/sdk-contract/` のサーバー側台本をすべて実行し、期待どおりの応答列・切断・リース失効（短ページ／0 行ページは代役サーバーの台本）が再現されることを確かめる。
-* リリース仕様バンドルが単一コマンドで決定論的に生成でき、`osmia-spec.json`・`proto/osmia/v1`・`spec/sdk-contract/` だけで外部ディレクトリからサーバー内部パッケージを一切参照せずに契約ケースを解釈できることを確かめる。
+* リリース仕様バンドルが単一コマンドで決定論的に生成でき、`osmia-spec.json`・`proto/osmia/v1`・`proto/osmia/sdkcontract/v1`・`spec/sdk-contract/` だけで外部ディレクトリからサーバー内部パッケージを一切参照せずに契約ケースを解釈できることを確かめる。
 * 同じ失敗が、gRPC、HTTP/JSON、CLI で、同じ `reason` に見える（[どの入り口でも同じに見せる](design/errors-and-logs.ja.md#どの入り口でも同じに見せる)）。
 
 ### Milestone 40：静的クエリ検証と型付きコード生成

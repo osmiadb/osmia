@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "connection_auth",
+  "description": "Connection handshake, catalog version propagation, authentication, and feature-level contract scenarios.",
+  "scenarios": []
+}

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "transactions_params",
+  "description": "Batch, interactive, and catalog transactions, assertions, and three-state parameter contract scenarios.",
+  "scenarios": []
+}

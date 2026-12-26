@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "retry_matrix",
+  "description": "Automatic retry and non-retry scenarios covering every error reason row and fallback policy.",
+  "scenarios": []
+}

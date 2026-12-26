@@ -121,10 +121,10 @@ func checkParamKeys(m ParamMap, names map[string]dberr.Ident) error {
 // breaks the rule of the names of objects fails with INVALID_VALUE, as bind
 // fails. Each parameter of such a statement is required.
 func checkParamNames(m ParamMap, params []*syntax.Param) error {
-	return checkParamNamesWithStep(m, nil, params)
+	return checkParamNamesWithStep(m, nil, params, false)
 }
 
-func checkParamNamesWithStep(m ParamMap, stepParams map[string]StepRef, params []*syntax.Param) error {
+func checkParamNamesWithStep(m ParamMap, stepParams map[string]StepRef, params []*syntax.Param, allowOmitted bool) error {
 	set := make(map[string]dberr.Ident, len(params))
 	for _, p := range params {
 		if err := types.CheckName("parameter", p.Name); err != nil {
@@ -148,9 +148,11 @@ func checkParamNamesWithStep(m ParamMap, stepParams map[string]StepRef, params [
 			}
 		}
 	}
-	for _, p := range params {
-		if _, bound := stepParams[p.Name]; !bound && m[p.Name].State == bind.ParamOmitted {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send the parameter %s, which the statement requires", dberr.IdentOf(p)))
+	if !allowOmitted {
+		for _, p := range params {
+			if _, bound := stepParams[p.Name]; !bound && m[p.Name].State == bind.ParamOmitted {
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send the parameter %s, which the statement requires", dberr.IdentOf(p)))
+			}
 		}
 	}
 	return nil

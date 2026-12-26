@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -180,10 +181,11 @@ func TestNodeDropCascadeKillsDualTableActiveDMLAndReleasesPartnerLease(t *testin
 			StopSeq:       1,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 			Spec: jobfmt.DMLJobSpec{
-				Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: max(epSrc, epDst)},
-				Statement:     jobfmt.DMLInsertSelect{Source: srcID},
-				TargetTableID: dstID,
-				FrozenNow:     10,
+				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: max(epSrc, epDst), CredentialTenantBound: false},
+				Statement:         jobfmt.DMLInsertSelect{Source: srcID},
+				TargetNamespaceID: opt.None[ids.ObjectID](),
+				TargetTableID:     dstID,
+				FrozenNow:         10,
 			},
 		})
 		if err != nil {
@@ -366,10 +368,11 @@ func TestNodeTermResetProtectsLiveJobAndCancelsRegistration(t *testing.T) {
 				StopSeq:       0,
 				Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 				Spec: jobfmt.DMLJobSpec{
-					Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep1},
-					Statement:     jobfmt.DMLUpdate{},
-					TargetTableID: tblID,
-					FrozenNow:     10,
+					Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep1, CredentialTenantBound: false},
+					Statement:         jobfmt.DMLUpdate{},
+					TargetNamespaceID: opt.None[ids.ObjectID](),
+					TargetTableID:     tblID,
+					FrozenNow:         10,
 				},
 			})
 			if err != nil {

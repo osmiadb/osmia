@@ -52,6 +52,8 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		ReadShardJobSnapshot:      coord.ReadShardJobSnapshot,
 		ReadShardJobSnapshotChunk: coord.ReadShardJobSnapshotChunk,
 		DeleteShardJobs:           coord.DeleteShardJobs,
+		ListShardActiveDMLJobs:    coord.ListShardActiveDMLJobs,
+		ExecuteDMLChunk:           coord.ExecuteDMLChunk,
 	}
 }
 
@@ -124,7 +126,10 @@ func touchesJobOrControl(m logentry.Mutation) bool {
 	default:
 		return false
 	}
-	return bytes.HasPrefix(key, keys.Job.Tag()) || bytes.HasPrefix(key, keys.ControlState.Tag())
+	return bytes.HasPrefix(key, keys.Job.Tag()) ||
+		bytes.HasPrefix(key, keys.ActiveDmlJob.Tag()) ||
+		bytes.HasPrefix(key, keys.TenantJob.Tag()) ||
+		bytes.HasPrefix(key, keys.ControlState.Tag())
 }
 
 func touchesControlState(m logentry.Mutation) bool {

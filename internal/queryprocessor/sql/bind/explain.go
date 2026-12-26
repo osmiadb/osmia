@@ -80,6 +80,13 @@ func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if plan, ok := st.(*DDLJobPlan); ok {
 		return plan, nil
 	}
+	if err := validateDMLJob(st, b.s.out); err != nil {
+		return nil, err
+	}
+	switch st.(type) {
+	case *Update, *Delete:
+		return st, nil
+	}
 	return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", dberr.IdentOf(s.Statement.Kind())))
 }
 

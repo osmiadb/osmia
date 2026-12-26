@@ -63,10 +63,11 @@ func makeTestDMLJobRecord(
 			Credential: jobfmt.NoCredential{},
 		},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         scope,
-			Statement:     stmt,
-			TargetTableID: targetTableID,
-			FrozenNow:     startedAt,
+			Scope:             scope,
+			Statement:         stmt,
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     targetTableID,
+			FrozenNow:         startedAt,
 		},
 	}
 	enc, err := jobfmt.EncodeJobRecord(rec)
@@ -98,9 +99,9 @@ func encodeTestTableWithReservation(t *testing.T, tableID ids.ObjectID, pending 
 func mustEncodePayload(t *testing.T, sql string) []byte {
 	t.Helper()
 	b, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
-		RawSQL: sql,
-		Params: []jobfmt.NamedParamValue{{Name: "p", ValueBytes: []byte{0x01, 0x02}}},
-	})
+		RawSQL:             sql,
+		Params:             []jobfmt.NamedParamValue{{Name: "p", ValueBytes: []byte{0x01, 0x02}}},
+		ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,8 +225,8 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 		tblOrphanPartner    = ids.ObjectID(20)
 		tblDropped          = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	tn2 := keyspace.ForTenant(1, "t2")
 	noTn := keyspace.NoTenant()
@@ -261,28 +262,28 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	gKillReserved, rawGKillReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000002004", jobfmt.DMLGlobal{LeaseEpoch: 66}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusRunning{}, 44, 230, 3)
 
 	// Tenant shard 1 0x2a jobs.
-	t1RunLive, rawT1RunLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 5, 300, 0)
-	t2PausedLive, rawT2PausedLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003002", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLDelete{}, tblLiveA, jobfmt.StatusPaused{}, 6, 310, 4)
-	t1FailDual, rawT1FailDual := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003003", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
+	t1RunLive, rawT1RunLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 5, 300, 0)
+	t2PausedLive, rawT2PausedLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003002", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLDelete{}, tblLiveA, jobfmt.StatusPaused{}, 6, 310, 4)
+	t1FailDual, rawT1FailDual := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003003", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
 		FinishedAt:   opt.None[ids.EpochMicros](),
 		Failure:      jobfmt.JobFailure{Reason: reasons.Error{}, Message: "revoked"},
 		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 7, 320, 1)
-	t2KillSrcDropped, rawT2KillSrcDropped := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003004", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblLiveA, jobfmt.StatusRunning{}, 8, 330, 2)
-	t1KillSrcReserved, rawT1KillSrcReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003005", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88}, jobfmt.DMLInsertSelect{Source: tblReserved}, tblLiveB, jobfmt.StatusRunning{}, 9, 340, 3)
-	t1KillNonTable, rawT1KillNonTable := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003006", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 77}, jobfmt.DMLUpdate{}, nsOnlyID, jobfmt.StatusRunning{}, 10, 350, 0)
-	t2FailKillReserved, rawT2FailKillReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003007", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 44}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusFailed{
+	t2KillSrcDropped, rawT2KillSrcDropped := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003004", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblLiveA, jobfmt.StatusRunning{}, 8, 330, 2)
+	t1KillSrcReserved, rawT1KillSrcReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003005", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblReserved}, tblLiveB, jobfmt.StatusRunning{}, 9, 340, 3)
+	t1KillNonTable, rawT1KillNonTable := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003006", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 77, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, nsOnlyID, jobfmt.StatusRunning{}, 10, 350, 0)
+	t2FailKillReserved, rawT2FailKillReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003007", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 44, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusFailed{
 		FinishedAt:   opt.None[ids.EpochMicros](),
 		Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "skew"},
 		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 11, 360, 5)
-	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003008", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 12, 370, 1)
+	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003008", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 12, 370, 1)
 	// Same tenant as t1FailDual (3003, epoch 7) with a higher job ID so epoch 7 is scanned before epoch 3.
-	t1PausedLowEpoch, rawT1PausedLowEpoch := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003009", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 13, 380, 2)
-	t1KillOrphanReserved, rawT1KillOrphanReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003010", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 14, 390, 1)
+	t1PausedLowEpoch, rawT1PausedLowEpoch := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003009", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 13, 380, 2)
+	t1KillOrphanReserved, rawT1KillOrphanReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003010", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 14, 390, 1)
 
 	// Tenant shard 2 0x2a job: PAUSED only, so FixupRestore writes zero entries to shard 2.
-	s2PausedOnly, rawS2PausedOnly := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000004001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 12, 400, 1)
+	s2PausedOnly, rawS2PausedOnly := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000004001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 12, 400, 1)
 
 	nsBytes, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: nsOnlyID})
 	if err != nil {
@@ -645,8 +646,8 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		tblLive    = ids.ObjectID(20)
 		tblDropped = ids.ObjectID(999)
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
-	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
+	tn2Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t2", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	noTn := keyspace.NoTenant()
 	s1 := shardmap.DataShardID(1)
@@ -663,7 +664,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		{
 			name: "active_dml_terminal_state",
 			byShard: func() map[ids.ShardID][]logentry.Mutation {
-				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusSucceeded{FinishedAt: 10}, 0, 1, 0)
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusSucceeded{FinishedAt: 10}, 0, 1, 0)
 				return map[ids.ShardID][]logentry.Mutation{
 					shardmap.MetaID: {liveTablePut},
 					s1:              {logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, rec.ID) }), Value: raw}},
@@ -674,7 +675,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		{
 			name: "active_dml_tenant_mismatch",
 			byShard: func() map[ids.ShardID][]logentry.Mutation {
-				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005002", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusRunning{}, 0, 1, 0)
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005002", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusRunning{}, 0, 1, 0)
 				return map[ids.ShardID][]logentry.Mutation{
 					shardmap.MetaID: {liveTablePut},
 					s1:              {logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, rec.ID) }), Value: raw}},
@@ -707,7 +708,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		{
 			name: "active_dml_stop_seq_exhausted_kill",
 			byShard: func() map[ids.ShardID][]logentry.Mutation {
-				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005005", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusRunning{}, 0, 1, math.MaxUint64)
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005005", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusRunning{}, 0, 1, math.MaxUint64)
 				return map[ids.ShardID][]logentry.Mutation{
 					shardmap.MetaID: {liveTablePut},
 					s1:              {logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, rec.ID) }), Value: raw}},
@@ -718,7 +719,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		{
 			name: "active_dml_stop_seq_exhausted_pause",
 			byShard: func() map[ids.ShardID][]logentry.Mutation {
-				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005006", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusRunning{}, 0, 1, math.MaxUint64)
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005006", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusRunning{}, 0, 1, math.MaxUint64)
 				return map[ids.ShardID][]logentry.Mutation{
 					shardmap.MetaID: {liveTablePut},
 					s1:              {logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, rec.ID) }), Value: raw}},
@@ -729,7 +730,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 		{
 			name: "active_dml_corrupt_cursor",
 			byShard: func() map[ids.ShardID][]logentry.Mutation {
-				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005007", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusRunning{}, 0, 1, 0)
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005007", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusRunning{}, 0, 1, 0)
 				return map[ids.ShardID][]logentry.Mutation{
 					shardmap.MetaID: {liveTablePut},
 					s1: {
@@ -807,7 +808,7 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 		tblLive = ids.ObjectID(30)
 		numJobs = 1000
 	)
-	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
+	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
 	tn1 := keyspace.ForTenant(1, "t1")
 	s1 := shardmap.DataShardID(1)
 	bigPayload := mustEncodePayload(t, "UPDATE t SET v = '"+strings.Repeat("a", 8192)+"'")
@@ -818,9 +819,10 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 	for i := range numJobs {
 		idHex := fmt.Sprintf("019512ef-0000-7000-8000-%012x", i+1)
 		rec, raw := makeTestDMLJobRecord(t, idHex, jobfmt.DMLSingleTenant{
-			Tenant:       tn1Ref,
-			Registration: jobfmt.DMLRegistrationUnbound{},
-			LeaseEpoch:   ids.LeaseEpoch(i + 1),
+			Tenant:                tn1Ref,
+			Registration:          jobfmt.DMLRegistrationUnbound{},
+			LeaseEpoch:            ids.LeaseEpoch(i + 1),
+			CredentialTenantBound: false,
 		}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusRunning{}, uint64(i), ids.EpochMicros(1000+i), 1)
 		s1Muts = append(s1Muts,
 			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, rec.ID) }), Value: raw},

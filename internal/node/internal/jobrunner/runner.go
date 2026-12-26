@@ -1,17 +1,29 @@
 // Package jobrunner drives background DDL job stage transitions on the Meta
-// Shard and executes one round-robin backfill worker per Data Shard.
+// Shard and executes one round-robin worker per Data Shard for DDL backfill
+// and single-partition DML job chunks.
 //
 // Invariants:
 //   - Every pacing, backoff, and yield delay uses background.Next.After
 //     (monotonic clock in free mode, executor clock in stepped mode), never
 //     wall-clock deadlines.
-//   - Each Data Shard runs at most one backfill worker task at a time,
-//     selecting runnable jobs round-robin by sorted (TableID, JobID).
+//   - Each Data Shard runs at most one worker task at a time, alternating
+//     between DDL backfill and single-partition DML chunks and selecting
+//     runnable jobs round-robin by sorted (TableID, JobID).
+//   - DML chunks advance the round-robin cursor on Advanced, Conflict,
+//     TooLarge, Stopped, and Failed, halve maxRows on Conflict and TooLarge,
+//     and grow maxRows gradually after successful chunks.
+//   - Single-tenant DML chunks register task.Tenant with chunkTracker so
+//     StopTenantJobs cancels and drains them on FENCE/PURGE.
+//   - When Meta acquires leadership (WakeShard(meta, true)), every Data Shard
+//     worker is woken so DML workers stalled on Meta unavailability resume
+//     immediately; when a Data Shard still leads and receives NotLeader from a
+//     Meta dependency, it retries with retryInterval backoff.
 //   - While ControlState.BackgroundPaused is true, both the Meta stage driver
 //     and every Data Shard worker quiesce silently without errors, logs, or
 //     orphan progress deletes.
 //   - While DISK_FULL holds, DDL stage transitions and backfill chunks wait
-//     without failing or aborting the job.
+//     without failing or aborting the job; single-partition DML jobs run their
+//     chunk entrypoint so they transition to FAILED with DISK_FULL.
 //   - Every Data Shard worker checks its orphan 0x27 sweep flag on startup and
 //     after every leadership acquisition.
 //   - When a job ends, every shard that owns its table is asked to sweep, as
@@ -101,6 +113,8 @@ type Config struct {
 	ReadShardJobSnapshot      func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
 	ReadShardJobSnapshotChunk func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (queryprocessor.JobShardSnapshotChunk, error)
 	DeleteShardJobs           func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
+	ListShardActiveDMLJobs    func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.ActiveDMLTask, error)
+	ExecuteDMLChunk           func(ctx context.Context, shardID ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error)
 }
 
 type taskCursor struct {
@@ -116,7 +130,10 @@ type shardWorker struct {
 
 	mu                sync.Mutex
 	last              taskCursor
+	lastDML           taskCursor
+	turnDML           bool
 	chunkSizes        map[ids.JobID]int
+	dmlChunkSizes     map[ids.JobID]int
 	singleConflicts   map[ids.JobID]int
 	consecutiveYields int
 }
@@ -148,6 +165,7 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 			shardID:         sid,
 			retention:       newRetentionWorker(sid),
 			chunkSizes:      map[ids.JobID]int{},
+			dmlChunkSizes:   map[ids.JobID]int{},
 			singleConflicts: map[ids.JobID]int{},
 		}
 		w.sweepNeeded.Store(true)
@@ -199,7 +217,9 @@ func (r *Runner) WakeMeta() {
 // WakeShard wakes the backfill worker of shardID (or the Meta stage driver if
 // shardID is not a Data Shard). When sweepOrphans is true, the worker sweeps
 // orphan 0x27 progress keys before processing backfill chunks and the shard's
-// retention task is invalidated and woken (covering leadership start).
+// retention task is invalidated and woken (covering leadership start); for the
+// Meta Shard, every Data Shard worker is also woken without setting its sweep
+// flag so DML workers stalled on Meta unavailability resume immediately.
 func (r *Runner) WakeShard(shardID ids.ShardID, sweepOrphans bool) {
 	if r == nil {
 		return
@@ -210,6 +230,13 @@ func (r *Runner) WakeShard(shardID ids.ShardID, sweepOrphans bool) {
 			r.metaRetention.invalidate()
 		}
 		r.WakeMeta()
+		if sweepOrphans {
+			for _, dw := range r.workers {
+				if t := dw.task.Load(); t != nil {
+					t.Wake()
+				}
+			}
+		}
 		return
 	}
 	if sweepOrphans {

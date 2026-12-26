@@ -32,7 +32,7 @@ func baseDMLRecord(t *testing.T, spec jobfmt.DMLJobSpec) jobfmt.JobRecord {
 
 func TestDMLJobRecordRoundTripAndSummaryParity(t *testing.T) {
 	digest := sha256.Sum256([]byte("fence-secret"))
-	tn := jobfmt.JobTenantRef{TypeID: 1, ID: "acme"}
+	tn := jobfmt.JobTenantRef{TypeID: 1, ID: "acme", TypeName: opt.None[string]()}
 
 	cases := []struct {
 		name string
@@ -42,23 +42,26 @@ func TestDMLJobRecordRoundTripAndSummaryParity(t *testing.T) {
 			name: "single tenant bound running",
 			rec: baseDMLRecord(t, jobfmt.DMLJobSpec{
 				Scope: jobfmt.DMLSingleTenant{
-					Tenant:       tn,
-					Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: digest},
-					LeaseEpoch:   ids.LeaseEpoch(3),
+					Tenant:                tn,
+					Registration:          jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: digest},
+					LeaseEpoch:            ids.LeaseEpoch(3),
+					CredentialTenantBound: true,
 				},
-				Statement:     jobfmt.DMLUpdate{},
-				TargetTableID: 10,
-				FrozenNow:     ids.EpochMicros(999),
+				Statement:         jobfmt.DMLUpdate{},
+				TargetNamespaceID: opt.Some(ids.ObjectID(1)),
+				TargetTableID:     10,
+				FrozenNow:         ids.EpochMicros(999),
 			}),
 		},
 		{
 			name: "global insert select failed without finished_at",
 			rec: func() jobfmt.JobRecord {
 				r := baseDMLRecord(t, jobfmt.DMLJobSpec{
-					Scope:         jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(4)},
-					Statement:     jobfmt.DMLInsertSelect{Source: ids.ObjectID(11)},
-					TargetTableID: 10,
-					FrozenNow:     ids.EpochMicros(500),
+					Scope:             jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(4)},
+					Statement:         jobfmt.DMLInsertSelect{Source: ids.ObjectID(11)},
+					TargetNamespaceID: opt.Some(ids.ObjectID(1)),
+					TargetTableID:     10,
+					FrozenNow:         ids.EpochMicros(500),
 				})
 				r.Status = jobfmt.StatusFailed{
 					FinishedAt:   opt.None[ids.EpochMicros](),
@@ -72,10 +75,11 @@ func TestDMLJobRecordRoundTripAndSummaryParity(t *testing.T) {
 			name: "cross tenant delete failed with failed_tenant",
 			rec: func() jobfmt.JobRecord {
 				r := baseDMLRecord(t, jobfmt.DMLJobSpec{
-					Scope:         jobfmt.DMLCrossTenant{},
-					Statement:     jobfmt.DMLDelete{},
-					TargetTableID: 20,
-					FrozenNow:     ids.EpochMicros(700),
+					Scope:             jobfmt.DMLCrossTenant{},
+					Statement:         jobfmt.DMLDelete{},
+					TargetNamespaceID: opt.None[ids.ObjectID](),
+					TargetTableID:     20,
+					FrozenNow:         ids.EpochMicros(700),
 				})
 				r.Status = jobfmt.StatusFailed{
 					FinishedAt:   opt.None[ids.EpochMicros](),
@@ -112,28 +116,32 @@ func TestDMLJobRecordRoundTripAndSummaryParity(t *testing.T) {
 
 func TestDMLJobRecordRejections(t *testing.T) {
 	digest := sha256.Sum256([]byte("fence"))
-	tn := jobfmt.JobTenantRef{TypeID: 1, ID: "acme"}
+	tn := jobfmt.JobTenantRef{TypeID: 1, ID: "acme", TypeName: opt.None[string]()}
 	validCross := jobfmt.DMLJobSpec{
-		Scope:         jobfmt.DMLCrossTenant{},
-		Statement:     jobfmt.DMLDelete{},
-		TargetTableID: 20,
-		FrozenNow:     1,
+		Scope:             jobfmt.DMLCrossTenant{},
+		Statement:         jobfmt.DMLDelete{},
+		TargetNamespaceID: opt.None[ids.ObjectID](),
+		TargetTableID:     20,
+		FrozenNow:         1,
 	}
 	validSingle := jobfmt.DMLJobSpec{
 		Scope: jobfmt.DMLSingleTenant{
-			Tenant:       tn,
-			Registration: jobfmt.DMLRegistrationUnbound{},
-			LeaseEpoch:   ids.LeaseEpoch(1),
+			Tenant:                tn,
+			Registration:          jobfmt.DMLRegistrationUnbound{},
+			LeaseEpoch:            ids.LeaseEpoch(1),
+			CredentialTenantBound: false,
 		},
-		Statement:     jobfmt.DMLDelete{},
-		TargetTableID: 1,
-		FrozenNow:     0,
+		Statement:         jobfmt.DMLDelete{},
+		TargetNamespaceID: opt.None[ids.ObjectID](),
+		TargetTableID:     1,
+		FrozenNow:         0,
 	}
 	validGlobal := jobfmt.DMLJobSpec{
-		Scope:         jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)},
-		Statement:     jobfmt.DMLDelete{},
-		TargetTableID: 1,
-		FrozenNow:     0,
+		Scope:             jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)},
+		Statement:         jobfmt.DMLDelete{},
+		TargetNamespaceID: opt.None[ids.ObjectID](),
+		TargetTableID:     1,
+		FrozenNow:         0,
 	}
 	cases := []struct {
 		name string
@@ -145,72 +153,83 @@ func TestDMLJobRecordRejections(t *testing.T) {
 			return r
 		}()},
 		{"nil scope", baseDMLRecord(t, jobfmt.DMLJobSpec{
-			Scope: nil, Statement: jobfmt.DMLDelete{}, TargetTableID: 1, FrozenNow: 0,
+			Scope: nil, Statement: jobfmt.DMLDelete{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 1, FrozenNow: 0,
 		})},
 		{"nil statement", baseDMLRecord(t, jobfmt.DMLJobSpec{
-			Scope: jobfmt.DMLCrossTenant{}, Statement: nil, TargetTableID: 1, FrozenNow: 0,
+			Scope: jobfmt.DMLCrossTenant{}, Statement: nil, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 1, FrozenNow: 0,
 		})},
 		{"zero target table ID", baseDMLRecord(t, jobfmt.DMLJobSpec{
-			Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLDelete{}, TargetTableID: 0, FrozenNow: 0,
+			Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLDelete{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 0, FrozenNow: 0,
 		})},
 		{"insert select zero source", baseDMLRecord(t, jobfmt.DMLJobSpec{
-			Scope: jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)}, Statement: jobfmt.DMLInsertSelect{Source: 0}, TargetTableID: 1, FrozenNow: 0,
+			Scope: jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)}, Statement: jobfmt.DMLInsertSelect{Source: 0}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 1, FrozenNow: 0,
 		})},
 		{"single tenant zero type ID", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       jobfmt.JobTenantRef{TypeID: 0, ID: "acme"},
-				Registration: jobfmt.DMLRegistrationUnbound{},
-				LeaseEpoch:   ids.LeaseEpoch(1),
+				Tenant:                jobfmt.JobTenantRef{TypeID: 0, ID: "acme", TypeName: opt.None[string]()},
+				Registration:          jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:            ids.LeaseEpoch(1),
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 1,
-			FrozenNow:     0,
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     1,
+			FrozenNow:         0,
 		})},
 		{"single tenant empty tenant ID", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       jobfmt.JobTenantRef{TypeID: 1, ID: ""},
-				Registration: jobfmt.DMLRegistrationUnbound{},
-				LeaseEpoch:   ids.LeaseEpoch(1),
+				Tenant:                jobfmt.JobTenantRef{TypeID: 1, ID: "", TypeName: opt.None[string]()},
+				Registration:          jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:            ids.LeaseEpoch(1),
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 1,
-			FrozenNow:     0,
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     1,
+			FrozenNow:         0,
 		})},
 		{"single tenant zero lease epoch", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       tn,
-				Registration: jobfmt.DMLRegistrationUnbound{},
-				LeaseEpoch:   0,
+				Tenant:                tn,
+				Registration:          jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:            0,
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 1,
-			FrozenNow:     0,
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     1,
+			FrozenNow:         0,
 		})},
 		{"global zero lease epoch", baseDMLRecord(t, jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLGlobal{LeaseEpoch: 0},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 1,
-			FrozenNow:     0,
+			Scope:             jobfmt.DMLGlobal{LeaseEpoch: 0},
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     1,
+			FrozenNow:         0,
 		})},
 		{"single tenant nil registration", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       tn,
-				Registration: nil,
-				LeaseEpoch:   ids.LeaseEpoch(1),
+				Tenant:                tn,
+				Registration:          nil,
+				LeaseEpoch:            ids.LeaseEpoch(1),
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 1,
-			FrozenNow:     0,
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     1,
+			FrozenNow:         0,
 		})},
 		{"bound tenant zero digest", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       tn,
-				Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: [32]byte{}},
-				LeaseEpoch:   ids.LeaseEpoch(1),
+				Tenant:                tn,
+				Registration:          jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: [32]byte{}},
+				LeaseEpoch:            ids.LeaseEpoch(1),
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 1,
-			FrozenNow:     0,
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     1,
+			FrozenNow:         0,
 		})},
 		{"dml failed with finished_at", func() jobfmt.JobRecord {
 			r := baseDMLRecord(t, validCross)
@@ -305,8 +324,14 @@ func TestDMLJobRecordRejections(t *testing.T) {
 			m.GetDmlSpec().RegistrationScope = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT
 			m.GetDmlSpec().BoundFenceTokenSha256 = bytes.Clone(digest[:])
 		}},
+		{"global credential_tenant_bound", validGlobal, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().CredentialTenantBound = true
+		}},
 		{"cross tenant with tenant", validCross, func(m *internalv1.JobRecord) {
 			m.GetDmlSpec().Tenant = pbTenant
+		}},
+		{"cross tenant credential_tenant_bound", validCross, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().CredentialTenantBound = true
 		}},
 		{"cross tenant bound tenant", validCross, func(m *internalv1.JobRecord) {
 			m.GetDmlSpec().RegistrationScope = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT
@@ -363,7 +388,7 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 			{Name: "x", ValueBytes: []byte{0x08, 0x00}},
 			{Name: "y", ValueBytes: []byte{0x18, 0x07}},
 		},
-	}
+		ReferencedTableIDs: nil}
 	encP, err := jobfmt.EncodeDMLExecPayload(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -373,9 +398,9 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 		t.Fatalf("DMLExecPayload round-trip = (%#v, %v), want %#v", gotP, err, payload)
 	}
 	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
-		RawSQL: "SELECT 1",
-		Params: []jobfmt.NamedParamValue{{Name: "b", ValueBytes: []byte{1}}, {Name: "a", ValueBytes: []byte{1}}},
-	}); err == nil {
+		RawSQL:             "SELECT 1",
+		Params:             []jobfmt.NamedParamValue{{Name: "b", ValueBytes: []byte{1}}, {Name: "a", ValueBytes: []byte{1}}},
+		ReferencedTableIDs: nil}); err == nil {
 		t.Error("EncodeDMLExecPayload accepted unsorted params")
 	}
 	unsortedParamsRaw, err := proto.Marshal(&internalv1.DMLExecPayload{
@@ -389,9 +414,9 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 		t.Error("DecodeDMLExecPayload accepted unsorted params")
 	}
 	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
-		RawSQL: "SELECT 1",
-		Params: []jobfmt.NamedParamValue{{Name: "a", ValueBytes: nil}},
-	}); err == nil {
+		RawSQL:             "SELECT 1",
+		Params:             []jobfmt.NamedParamValue{{Name: "a", ValueBytes: nil}},
+		ReferencedTableIDs: nil}); err == nil {
 		t.Error("EncodeDMLExecPayload accepted empty param value bytes")
 	}
 	emptyParamValRaw, err := proto.Marshal(&internalv1.DMLExecPayload{
@@ -405,9 +430,9 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 		t.Error("DecodeDMLExecPayload accepted empty param value bytes")
 	}
 	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
-		RawSQL: "SELECT 1",
-		Params: []jobfmt.NamedParamValue{{Name: "big", ValueBytes: bytes.Repeat([]byte{1}, jobfmt.MaxParamsBytes+1)}},
-	}); err == nil {
+		RawSQL:             "SELECT 1",
+		Params:             []jobfmt.NamedParamValue{{Name: "big", ValueBytes: bytes.Repeat([]byte{1}, jobfmt.MaxParamsBytes+1)}},
+		ReferencedTableIDs: nil}); err == nil {
 		t.Error("EncodeDMLExecPayload accepted params exceeding MaxParamsBytes")
 	}
 
@@ -416,9 +441,9 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 		t.Fatalf("MaxParamNameBytes = %d, want 63", jobfmt.MaxParamNameBytes)
 	}
 	okName := jobfmt.DMLExecPayload{
-		RawSQL: "SELECT 1",
-		Params: []jobfmt.NamedParamValue{{Name: strings.Repeat("a", 63), ValueBytes: []byte{1}}},
-	}
+		RawSQL:             "SELECT 1",
+		Params:             []jobfmt.NamedParamValue{{Name: strings.Repeat("a", 63), ValueBytes: []byte{1}}},
+		ReferencedTableIDs: nil}
 	okNameRaw, err := jobfmt.EncodeDMLExecPayload(okName)
 	if err != nil {
 		t.Fatalf("EncodeDMLExecPayload rejected 63-byte param name: %v", err)
@@ -427,9 +452,9 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 		t.Fatalf("DecodeDMLExecPayload rejected 63-byte param name: %v", err)
 	}
 	badName := jobfmt.DMLExecPayload{
-		RawSQL: "SELECT 1",
-		Params: []jobfmt.NamedParamValue{{Name: strings.Repeat("a", 64), ValueBytes: []byte{1}}},
-	}
+		RawSQL:             "SELECT 1",
+		Params:             []jobfmt.NamedParamValue{{Name: strings.Repeat("a", 64), ValueBytes: []byte{1}}},
+		ReferencedTableIDs: nil}
 	if _, err := jobfmt.EncodeDMLExecPayload(badName); err == nil {
 		t.Error("EncodeDMLExecPayload accepted 64-byte param name")
 	}
@@ -463,7 +488,7 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 	// Pad the last entry by the exact remainder (4 bytes) so total wire size == MaxParamsBytes.
 	rem := jobfmt.MaxParamsBytes - fitCount*12
 	fitParams[fitCount-1].ValueBytes = bytes.Repeat([]byte{1}, 2+rem)
-	fitRaw, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: fullSQL, Params: fitParams})
+	fitRaw, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: fullSQL, Params: fitParams, ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatalf("EncodeDMLExecPayload rejected 1 MiB raw_sql + exact MaxParamsBytes params: %v", err)
 	}
@@ -472,7 +497,7 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 	}
 	overParams := makeSmallParams(fitCount)
 	overParams[fitCount-1].ValueBytes = bytes.Repeat([]byte{1}, 2+rem+1)
-	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: fullSQL, Params: overParams}); err == nil || !strings.Contains(err.Error(), "params wire size") {
+	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: fullSQL, Params: overParams, ReferencedTableIDs: nil}); err == nil || !strings.Contains(err.Error(), "params wire size") {
 		t.Fatalf("EncodeDMLExecPayload(MaxParamsBytes+1) err = %v, want params wire size error", err)
 	}
 	overPB := &internalv1.DMLExecPayload{RawSql: fullSQL, Params: make([]*internalv1.NamedParamValue, len(overParams))}
@@ -487,7 +512,7 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 		t.Fatalf("DecodeDMLExecPayload(MaxParamsBytes+1) err = %v, want params wire size error", err)
 	}
 	manyOver := makeSmallParams(fitCount + 1)
-	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: fullSQL, Params: manyOver}); err == nil || !strings.Contains(err.Error(), "params wire size") {
+	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: fullSQL, Params: manyOver, ReferencedTableIDs: nil}); err == nil || !strings.Contains(err.Error(), "params wire size") {
 		t.Fatalf("EncodeDMLExecPayload(fitCount+1 params) err = %v, want params wire size error", err)
 	}
 
@@ -537,5 +562,106 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 	}
 	if _, err := jobfmt.EncodeJobStatement(jobfmt.JobStatement{Statement: strings.Repeat("a", jobfmt.MaxStatementBytes+1)}); err == nil {
 		t.Error("EncodeJobStatement accepted oversized statement")
+	}
+}
+
+func TestDMLJobSpecCredentialTenantBoundAndNamespaceIDRoundTrip(t *testing.T) {
+	tn := jobfmt.JobTenantRef{TypeID: 1, ID: "acme", TypeName: opt.None[string]()}
+	rec := baseDMLRecord(t, jobfmt.DMLJobSpec{
+		Scope: jobfmt.DMLSingleTenant{
+			Tenant:                tn,
+			Registration:          jobfmt.DMLRegistrationUnbound{},
+			LeaseEpoch:            ids.LeaseEpoch(2),
+			CredentialTenantBound: true,
+		},
+		Statement:         jobfmt.DMLUpdate{},
+		TargetNamespaceID: opt.Some(ids.ObjectID(42)),
+		TargetTableID:     ids.ObjectID(10),
+		FrozenNow:         ids.EpochMicros(12345),
+	})
+	raw, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		t.Fatalf("EncodeJobRecord: %v", err)
+	}
+	got, err := jobfmt.DecodeJobRecord(raw)
+	if err != nil {
+		t.Fatalf("DecodeJobRecord: %v", err)
+	}
+	if !reflect.DeepEqual(got, rec) {
+		t.Fatalf("round-trip mismatch:\ngot:  %#v\nwant: %#v", got, rec)
+	}
+	sp := got.Spec.(jobfmt.DMLJobSpec)
+	sc := sp.Scope.(jobfmt.DMLSingleTenant)
+	if !sc.CredentialTenantBound || sp.TargetNamespaceID != opt.Some(ids.ObjectID(42)) {
+		t.Fatalf("decoded fields = (CredentialTenantBound=%t, TargetNamespaceID=%v), want (true, Some(42))", sc.CredentialTenantBound, sp.TargetNamespaceID)
+	}
+	if _, err := jobfmt.DecodeJobRecordSummary(raw); err != nil {
+		t.Fatalf("DecodeJobRecordSummary: %v", err)
+	}
+
+	// Reject Some(0) TargetNamespaceID and Some("") TypeName.
+	zeroNS := rec
+	zsp := zeroNS.Spec.(jobfmt.DMLJobSpec)
+	zsp.TargetNamespaceID = opt.Some(ids.ObjectID(0))
+	zeroNS.Spec = zsp
+	if _, err := jobfmt.EncodeJobRecord(zeroNS); err == nil {
+		t.Error("EncodeJobRecord accepted TargetNamespaceID=Some(0)")
+	}
+	namedTN := jobfmt.JobTenantRef{TypeID: 1, ID: "acme", TypeName: opt.Some("public.tk_string")}
+	withName := rec
+	wnsp := withName.Spec.(jobfmt.DMLJobSpec)
+	wnsc := wnsp.Scope.(jobfmt.DMLSingleTenant)
+	wnsc.Tenant = namedTN
+	wnsp.Scope = wnsc
+	withName.Spec = wnsp
+	wnRaw, err := jobfmt.EncodeJobRecord(withName)
+	if err != nil {
+		t.Fatalf("EncodeJobRecord with TypeName: %v", err)
+	}
+	wnGot, err := jobfmt.DecodeJobRecord(wnRaw)
+	if err != nil || !reflect.DeepEqual(wnGot, withName) {
+		t.Fatalf("TypeName round-trip = (%#v, %v), want %#v", wnGot, err, withName)
+	}
+	emptyName := withName
+	ensp := emptyName.Spec.(jobfmt.DMLJobSpec)
+	ensc := ensp.Scope.(jobfmt.DMLSingleTenant)
+	ensc.Tenant.TypeName = opt.Some("")
+	ensp.Scope = ensc
+	emptyName.Spec = ensp
+	if _, err := jobfmt.EncodeJobRecord(emptyName); err == nil {
+		t.Error("EncodeJobRecord accepted empty TypeName Some(\"\")")
+	}
+
+	// ReferencedTableIDs round-trip and validation (reject zero, duplicate, unsorted).
+	refPayload := jobfmt.DMLExecPayload{RawSQL: "DELETE FROM g", Params: nil, ReferencedTableIDs: []ids.ObjectID{3, 7, 19}}
+	refRaw, err := jobfmt.EncodeDMLExecPayload(refPayload)
+	if err != nil {
+		t.Fatalf("EncodeDMLExecPayload(ReferencedTableIDs): %v", err)
+	}
+	refGot, err := jobfmt.DecodeDMLExecPayload(refRaw)
+	if err != nil || !reflect.DeepEqual(refGot, refPayload) {
+		t.Fatalf("ReferencedTableIDs round-trip = (%#v, %v), want %#v", refGot, err, refPayload)
+	}
+	for name, badIDs := range map[string][]ids.ObjectID{
+		"zero":      {0, 1},
+		"duplicate": {5, 5},
+		"unsorted":  {9, 4},
+	} {
+		if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "DELETE FROM g", Params: nil, ReferencedTableIDs: badIDs}); err == nil {
+			t.Errorf("EncodeDMLExecPayload accepted %s referenced_table_ids %v", name, badIDs)
+		}
+		badPB, merr := proto.Marshal(&internalv1.DMLExecPayload{RawSql: "DELETE FROM g", ReferencedTableIds: func() []uint64 {
+			out := make([]uint64, len(badIDs))
+			for i, id := range badIDs {
+				out[i] = uint64(id)
+			}
+			return out
+		}()})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if _, err := jobfmt.DecodeDMLExecPayload(badPB); err == nil {
+			t.Errorf("DecodeDMLExecPayload accepted %s referenced_table_ids %v", name, badIDs)
+		}
 	}
 }

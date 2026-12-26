@@ -265,8 +265,14 @@ func (sp stmtStartJobSpec) run(t *testing.T, e *authMatrixEnv, kind statements.K
 		t.Run(tc.name, func(t *testing.T) {
 			okRole := fmt.Sprintf("r_ok_%d", e.roleSeq+1)
 			okClient := e.newRoleClient(t, "ok", renderGrants(okRole, tc.grants)...)
-			_, oerr := okClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: tc.sql})
+			res, oerr := okClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: tc.sql})
 			assertCode(t, kind.Name()+" "+tc.name+" min-grant", oerr, tc.wantOK)
+			if oerr == nil && res.GetJobId() != "" {
+				_, kerr := e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("KILL JOB '%s'", res.GetJobId())})
+				if kerr != nil && outcomeOf(t, "cleanup KILL JOB", nil, kerr).reason != "INVALID_STATE" {
+					t.Fatalf("%s %s cleanup KILL JOB %s: %v", kind.Name(), tc.name, res.GetJobId(), kerr)
+				}
+			}
 			for i := range tc.grants {
 				dropRole := fmt.Sprintf("r_dr_%d", e.roleSeq+1)
 				dropClient := e.newRoleClient(t, "dr", renderGrants(dropRole, dropGrant(tc.grants, i))...)
@@ -711,7 +717,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 			},
 			{
 				name:   "update",
-				wantOK: connect.CodeUnimplemented,
+				wantOK: 0,
 				grants: []string{
 					"GRANT UPDATE ON TABLE s1.job_dst TO %s",
 					"GRANT JOB ON TABLE s1.job_dst TO %s",
@@ -720,7 +726,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 			},
 			{
 				name:   "delete",
-				wantOK: connect.CodeUnimplemented,
+				wantOK: 0,
 				grants: []string{
 					"GRANT DELETE ON TABLE s1.job_dst TO %s",
 					"GRANT JOB ON TABLE s1.job_dst TO %s",

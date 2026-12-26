@@ -262,12 +262,14 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		t.Fatalf("unnest preserving Nullable(STRING) = %v", err)
 	}
 
-	// 10. EXPLAIN START JOB passes step_params keys into checkJobRequest so it reaches UNIMPLEMENTED.
+	// 10. EXPLAIN START JOB passes step_params keys into checkJobRequest and binds cleanly.
 	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{
 		step("SELECT id FROM items WHERE id = 1"),
 		{SQL: "EXPLAIN START JOB DELETE FROM items WHERE id = $x", StepParams: map[string]StepRef{"x": refCol(0, "id")}},
 	}, nil, nil)
-	wantReason(t, "EXPLAIN START JOB with step_params", err, reasons.Unimplemented)
+	if err != nil {
+		t.Fatalf("EXPLAIN START JOB with step_params = %v, want nil", err)
+	}
 
 	// 11. CountBound param_len over step_params with 0 projected rows -> INVALID_VALUE.
 	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{

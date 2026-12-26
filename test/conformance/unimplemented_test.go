@@ -81,8 +81,8 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			}
 		}
 
-		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
-		check("StartJobRequest (START JOB DELETE)", record(t, "StartJob", job, err))
+		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT DELETE FROM t", DryRun: true})
+		check("StartJobRequest (START JOB CROSS TENANT DELETE)", record(t, "StartJob", job, err))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

@@ -771,19 +771,19 @@ func TestDispatchDataShardCommitDisjointClasses(t *testing.T) {
 			StartedAt:     100,
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetTableID: tblID, FrozenNow: 100},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: tblID, FrozenNow: 100},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return b
 	}
-	tnScope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1}
+	tnScope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}
 	cursorVal, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 0, ProcessedRows: 0, PrimaryKey: []byte{1}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	payloadVal, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "START JOB UPDATE items SET id = id", Params: nil})
+	payloadVal, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "START JOB UPDATE items SET id = id", Params: nil, ReferencedTableIDs: nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1194,10 +1194,11 @@ func TestCheckRowWritesRejectsForegroundJobKeys(t *testing.T) {
 		StopSeq:       0,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1},
-			Statement:     jobfmt.DMLUpdate{},
-			TargetTableID: tblID,
-			FrozenNow:     1,
+			Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     tblID,
+			FrozenNow:         1,
 		},
 	})
 	if err != nil {

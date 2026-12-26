@@ -77,8 +77,8 @@ func yieldJobsLookup(fn sysview.JobsLookupFunc, yield func()) sysview.JobsLookup
 	if fn == nil {
 		return nil
 	}
-	return func(mode catalog.QueryMode, lower, upper []byte, each func(shardID ids.ShardID, key, value []byte) error) error {
+	return func(mode catalog.QueryMode, each func(shardID ids.ShardID, scan catalog.Scan) error) error {
 		yield()
-		return fn(mode, lower, upper, each)
+		return fn(mode, each)
 	}
 }

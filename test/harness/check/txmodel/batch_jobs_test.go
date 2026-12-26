@@ -210,7 +210,7 @@ func TestCheckRowWritesDropTableCascadeLeaseAndDMLReservation(t *testing.T) {
 		ProcessedRows: 0,
 		StopSeq:       1,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Credential: jobfmt.NoCredential{}, Roles: nil},
-		Spec:          jobfmt.DMLJobSpec{Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLUpdate{}, TargetTableID: 10, FrozenNow: 1},
+		Spec:          jobfmt.DMLJobSpec{Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLUpdate{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 10, FrozenNow: 1},
 	})
 	if err != nil {
 		t.Fatal(err)

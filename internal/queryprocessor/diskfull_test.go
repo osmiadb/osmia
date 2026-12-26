@@ -522,9 +522,12 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		t.Fatalf("[PURGE TENANT, UNFENCE TENANT] while full failed: %v", err)
 	}
 
-	// 6. Unimplemented & CLI-local statements keep their own errors ahead of DISK_FULL.
+	// 6. Unimplemented & CLI-local statements keep their own errors ahead of DISK_FULL,
+	// while supported single-partition DML StartJob is rejected with DISK_FULL.
+	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB CROSS TENANT DELETE FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
+	wantDiskFullReason(t, "StartJob cross-tenant", err, reasons.Unimplemented)
 	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
-	wantDiskFullReason(t, "StartJob", err, reasons.Unimplemented)
+	wantDiskFullReason(t, "StartJob single-partition", err, reasons.DiskFull)
 	_, err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
 	wantDiskFullReason(t, "ControlJob PAUSE JOB missing", err, reasons.ObjectNotFound)
 	for _, sql := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {

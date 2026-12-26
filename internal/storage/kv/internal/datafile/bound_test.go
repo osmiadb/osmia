@@ -289,7 +289,7 @@ func checkCuts(r *Reader) error {
 		for i := range n {
 			h := x.Handle(i)
 			if level == r.tail.Height {
-				d, blk, err := r.readData(h, uint64(r.f.Size()), FillCache{})
+				d, err := r.readData(h, uint64(r.f.Size()), FillCache{})
 				if err != nil {
 					errs = append(errs, err)
 					return
@@ -297,16 +297,14 @@ func checkCuts(r *Reader) error {
 				k := d.Len()
 				p := prefixLen(d.AppendKey(nil, 0), d.AppendKey(nil, k-1), k)
 				levels[0] = append(levels[0], cut{sep: x.AppendSeparator(nil, i), n: k, save: (k - 1) * p})
-				blk.Release()
 				continue
 			}
-			child, blk, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
+			child, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
 			if err != nil {
 				errs = append(errs, err)
 				return
 			}
 			walk(child, level+1, x.AppendSeparator(nil, i))
-			blk.Release()
 		}
 	}
 	walk(r.root, 1, nil)

@@ -232,9 +232,9 @@
 // block that many readers miss at the same time is read once. On a hit, the
 // Reader uses the bytes of the cache, with no copy and no second check: it
 // reads only the header of the block, so a hit takes the same time for a
-// block of any size. An Iter holds the
-// blocks on its path in the cache until it moves off them or closes, so the
-// caller closes each Iter.
+// block of any size. An Iter retains the immutable block slices on its path
+// until it moves off them or closes, so closing each Iter lets the garbage
+// collector reclaim evicted blocks.
 //
 // BlockCache selects how a read uses the block cache: FillCache inserts misses
 // into the Reader's shared cache, PeekCache takes hits from the shared cache

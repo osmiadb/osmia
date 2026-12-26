@@ -3,6 +3,7 @@ package cache
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
@@ -44,19 +45,30 @@ const (
 // noSlot is the slot of no entry.
 const noSlot int32 = -1
 
-// entry is a block or a key in the list of recent keys. A block that a
-// Handle holds (refs > 0) is in no list, but keeps the queue it goes back to.
+// entry is a block or a key in the list of recent keys. Entries are stored
+// by pointer so freq is never copied when the entries slice grows.
 type entry struct {
-	key    Key
-	data   []byte
-	charge int64
-	// gen changes each time the slot is freed, so that a Handle of an old
-	// entry does not match a new one.
-	gen        uint32
+	key        Key
+	data       []byte
+	charge     int64
 	prev, next int32
 	q          queue
-	freq       uint8
-	refs       int32
+	// freq counts hits recorded under RLock, capped at maxFreq.
+	freq atomic.Uint32
+}
+
+// recordHit raises e.freq up to maxFreq. When e.freq is already maxFreq it
+// only loads, avoiding shared writes on hot blocks.
+func (e *entry) recordHit() {
+	for {
+		cur := e.freq.Load()
+		if cur >= maxFreq {
+			return
+		}
+		if e.freq.CompareAndSwap(cur, cur+1) {
+			return
+		}
+	}
 }
 
 // list is a list of entries by slot, from the newest (head) to the oldest
@@ -69,47 +81,52 @@ type list struct {
 // load is a read of a block that runs. Readers that miss the same Key wait
 // for done.
 type load struct {
-	done    chan struct{}
-	waiters int32
+	done chan struct{}
 	// The result, which the reader that reads sets before it closes done.
 	data []byte
 	err  error
-	slot int32
-	gen  uint32
 }
 
-// Cache holds blocks within a budget of bytes. It is safe for concurrent
-// use.
+// Cache holds immutable blocks within a budget of bytes. It is safe for
+// concurrent use. Hits on Get and Peek take only a shared read lock and do not
+// allocate.
 type Cache struct {
 	budget int64
 	// smallTarget is the size of the first queue at which the cache drops
 	// from it, and the largest charge of a block that the cache keeps.
 	smallTarget int64
 
-	mu      sync.Mutex
+	// mu guards slots, entries, free, the three lists, bytes, smallBytes,
+	// blocks, loads, misses, and drops. Get and Peek hits hold RLock and
+	// update only atomic fields (hits and entry.freq).
+	mu      sync.RWMutex
 	slots   map[Key]int32
-	entries []entry
+	entries []*entry
 	free    []int32
 	small   list
 	main    list
 	ghost   list
 	// bytes is the charge of all blocks; smallBytes of the blocks of the
-	// first queue, and pinnedBytes of the blocks that Handles hold.
-	bytes       int64
-	smallBytes  int64
-	pinnedBytes int64
+	// first queue.
+	bytes      int64
+	smallBytes int64
 	// blocks is the number of blocks.
 	blocks int
 	loads  map[Key]*load
-	// hits counts the Gets that found the block, misses the Gets that read
-	// it, and drops the blocks that the cache dropped.
-	hits, misses, drops uint64
+	// hits counts the Gets that found the block (updated under RLock via
+	// atomic add), misses the Gets that read it, and drops the blocks that
+	// the cache dropped.
+	hits          atomic.Uint64
+	misses, drops uint64
 
-	// onDrop, when set, is called with the lock held for each block that
-	// the cache drops. onWait, when set, is called when a reader starts to
-	// wait for the read of another reader. Only tests set them.
+	// onDrop, when set, is called with the write lock held for each block
+	// that the cache drops. onWait, when set, is called when a reader starts
+	// to wait for the read of another reader. onMiss, when set, is called with
+	// no lock held after Get found no block under the read lock, and before it
+	// takes the write lock. Only tests set them.
 	onDrop func(Key)
 	onWait func(Key)
+	onMiss func(Key)
 }
 
 // New returns an empty Cache with the budget in bytes. A budget of 0 keeps
@@ -130,9 +147,10 @@ func New(budget int64) *Cache {
 // Bytes returns the count of the bytes in the cache: the bytes of each block
 // and BlockCharge for each block. It is never more than the budget.
 func (c *Cache) Bytes() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.bytes
+	c.mu.RLock()
+	b := c.bytes
+	c.mu.RUnlock()
+	return b
 }
 
 // Counts returns the number of the Gets that found their block in the
@@ -140,63 +158,50 @@ func (c *Cache) Bytes() int64 {
 // dropped, since New.
 func (c *Cache) Counts() (hits, misses, drops uint64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.hits, c.misses, c.drops
-}
-
-// Handle holds a block that Get returned. The zero Handle holds no block.
-type Handle struct {
-	c    *Cache
-	slot int32
-	gen  uint32
-	data []byte
-}
-
-// Bytes returns the bytes of the block. The caller must not change them, and
-// must not use them after Release. Their capacity is their length, so an
-// append of a reader writes into an array of its own.
-func (h *Handle) Bytes() []byte { return h.data[:len(h.data):len(h.data)] }
-
-// Release tells the cache that the reader no longer reads the block, and
-// makes h the zero Handle. Release of the zero Handle does nothing.
-func (h *Handle) Release() {
-	c, slot, gen := h.c, h.slot, h.gen
-	*h = Handle{}
-	if c == nil || slot == noSlot {
-		return
-	}
-	c.mu.Lock()
-	e := &c.entries[slot]
-	if e.gen != gen || e.refs <= 0 || e.q == inGhost {
-		c.mu.Unlock()
-		// Precondition: callers must not copy a Handle by value or release it twice.
-		panic("cache: Release of a block that the Handle no longer holds")
-	}
-	e.refs--
-	if e.refs == 0 {
-		c.pinnedBytes -= e.charge
-		c.pushHead(e.q, slot)
-	}
+	hits, misses, drops = c.hits.Load(), c.misses, c.drops
 	c.mu.Unlock()
+	return hits, misses, drops
 }
 
-// Get returns the block of key. On a miss, Get calls read in the goroutine
-// of the caller, and keeps the bytes that read returns when they fit. The
-// cache owns those bytes after read returns them: read must not keep them.
-// When another reader reads the same key, Get waits for that read, and
-// returns its bytes or its error. An error of read is not kept: the next Get
-// of the key calls read again.
-func (c *Cache) Get(key Key, read func() ([]byte, error)) (Handle, error) {
+// Get returns the immutable bytes of the block of key. The caller must not
+// change them. Their capacity equals their length, so an append writes into
+// an array of its own. Eviction may remove the block from the cache while a
+// caller still holds the returned slice; the slice stays valid until the
+// caller drops it, and its memory is no longer counted in Bytes.
+//
+// On a miss, Get calls read in the goroutine of the caller, and keeps the
+// bytes that read returns when they fit. The cache owns those bytes after
+// read returns them: read must not keep them. When another reader reads the
+// same key, Get waits for that read, and returns its bytes or its error. An
+// error of read is not kept: the next Get of the key calls read again.
+func (c *Cache) Get(key Key, read func() ([]byte, error)) ([]byte, error) {
+	c.mu.RLock()
+	if s, ok := c.slots[key]; ok {
+		if e := c.entries[s]; e.q != inGhost {
+			e.recordHit()
+			c.hits.Add(1)
+			data := e.data
+			c.mu.RUnlock()
+			return data, nil
+		}
+	}
+	c.mu.RUnlock()
+	if c.onMiss != nil {
+		c.onMiss(key)
+	}
+
 	c.mu.Lock()
-	if s, ok := c.slots[key]; ok && c.entries[s].q != inGhost {
-		c.hits++
-		h := c.hit(s)
-		c.mu.Unlock()
-		return h, nil
+	if s, ok := c.slots[key]; ok {
+		if e := c.entries[s]; e.q != inGhost {
+			e.recordHit()
+			c.hits.Add(1)
+			data := e.data
+			c.mu.Unlock()
+			return data, nil
+		}
 	}
 	c.misses++
 	if l := c.loads[key]; l != nil {
-		l.waiters++
 		onWait := c.onWait
 		c.mu.Unlock()
 		if onWait != nil {
@@ -204,9 +209,9 @@ func (c *Cache) Get(key Key, read func() ([]byte, error)) (Handle, error) {
 		}
 		<-l.done
 		if l.err != nil {
-			return Handle{}, l.err
+			return nil, l.err
 		}
-		return Handle{c: c, slot: l.slot, gen: l.gen, data: l.data}, nil
+		return l.data, nil
 	}
 	l := &load{done: make(chan struct{})}
 	c.loads[key] = l
@@ -234,63 +239,48 @@ func (c *Cache) Get(key Key, read func() ([]byte, error)) (Handle, error) {
 		l.err = err
 		c.mu.Unlock()
 		close(l.done)
-		return Handle{}, err
+		return nil, err
 	}
+	data = data[:len(data):len(data)]
 	l.data = data
-	l.slot, l.gen = c.insert(key, data, 1+l.waiters)
+	c.insert(key, data)
 	c.mu.Unlock()
 	close(l.done)
-	return Handle{c: c, slot: l.slot, gen: l.gen, data: data}, nil
+	return data, nil
 }
 
-// Peek returns the block of key without a change of the cache. On a hit, it
-// returns a copy of the block. On a miss, it calls read in the goroutine of
-// the caller, and returns the bytes that read returns. It keeps no block,
-// drops no block, moves no block between the queues, waits for no read of
-// another reader, and counts neither a hit nor a miss. The Handle holds no
-// room in the cache.
-func (c *Cache) Peek(key Key, read func() ([]byte, error)) (Handle, error) {
-	c.mu.Lock()
-	if s, ok := c.slots[key]; ok && c.entries[s].q != inGhost {
-		data := append([]byte(nil), c.entries[s].data...)
-		c.mu.Unlock()
-		return Handle{slot: noSlot, data: data}, nil
+// Peek returns the immutable bytes of the block of key without a change of
+// the cache. The caller must not change them. Their capacity equals their
+// length, so an append writes into an array of its own. On a hit, Peek
+// returns the cached slice without copying it. On a miss, it calls read in
+// the goroutine of the caller, and returns the bytes that read returns. It
+// keeps no block, drops no block, moves no block between the queues, waits
+// for no read of another reader, and counts neither a hit nor a miss.
+func (c *Cache) Peek(key Key, read func() ([]byte, error)) ([]byte, error) {
+	c.mu.RLock()
+	if s, ok := c.slots[key]; ok {
+		if e := c.entries[s]; e.q != inGhost {
+			data := e.data
+			c.mu.RUnlock()
+			return data, nil
+		}
 	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	data, err := read()
 	if err != nil {
-		return Handle{}, err
+		return nil, err
 	}
-	return Handle{slot: noSlot, data: data}, nil
+	return data[:len(data):len(data)], nil
 }
 
-// hit returns a Handle of the block in slot s.
-func (c *Cache) hit(s int32) Handle {
-	e := &c.entries[s]
-	if e.refs == 0 {
-		c.unlink(e.q, s)
-		c.pinnedBytes += e.charge
-	}
-	e.refs++
-	if e.freq < maxFreq {
-		e.freq++
-	}
-	if e.q == inSmall {
-		// The second use moves the block to the main queue.
-		e.q = inMain
-		c.smallBytes -= e.charge
-	}
-	return Handle{c: c, slot: s, gen: e.gen, data: e.data}
-}
-
-// insert keeps data as the block of key, which refs Handles hold, and
-// returns its slot and generation. It returns noSlot when the block is not
-// kept.
-func (c *Cache) insert(key Key, data []byte, refs int32) (int32, uint32) {
+// insert keeps data (already clamped so cap equals len) as the block of key.
+// A block whose charge exceeds smallTarget is not kept.
+func (c *Cache) insert(key Key, data []byte) {
 	charge := int64(len(data)) + BlockCharge
-	if charge > c.smallTarget || !c.makeRoom(charge) {
-		return noSlot, 0
+	if charge > c.smallTarget {
+		return
 	}
+	c.makeRoom(charge)
 	s, ok := c.slots[key]
 	q := inSmall
 	if ok {
@@ -302,39 +292,43 @@ func (c *Cache) insert(key Key, data []byte, refs int32) (int32, uint32) {
 		s = c.alloc()
 		c.slots[key] = s
 	}
-	e := &c.entries[s]
-	e.key, e.data, e.charge, e.q, e.freq, e.refs = key, data, charge, q, 0, refs
+	e := c.entries[s]
+	e.key, e.data, e.charge, e.q = key, data, charge, q
+	e.freq.Store(0)
+	c.pushHead(q, s)
 	if q == inSmall {
 		c.smallBytes += charge
 	}
 	c.bytes += charge
-	c.pinnedBytes += charge
 	c.blocks++
-	return s, e.gen
 }
 
-// makeRoom drops blocks until a block with the charge fits, and reports
-// whether it fits. It drops nothing when the blocks that Handles hold leave
-// too little room.
-func (c *Cache) makeRoom(charge int64) bool {
-	if c.budget-c.pinnedBytes < charge {
-		return false
-	}
-	// The blocks that no Handle holds are in the two queues, and they free
-	// enough room. Each round drops a block, or takes one round from a block
-	// of the main queue, so the loop ends.
+// makeRoom drops blocks (or promotes hit blocks from the first queue to the
+// main queue) until a block with the charge fits. Because charge <=
+// smallTarget <= budget and every cached block lives in small or main, each
+// round strictly decreases (blocks, small.n, sum of freq) and the loop ends.
+func (c *Cache) makeRoom(charge int64) {
 	for c.bytes+charge > c.budget {
 		if c.small.n > 0 && (c.smallBytes >= c.smallTarget || c.main.n == 0) {
 			s := c.small.tail
+			e := c.entries[s]
 			c.unlink(inSmall, s)
+			if f := e.freq.Load(); f > 0 {
+				// A block hit while in the first queue moves to the main queue.
+				c.smallBytes -= e.charge
+				e.freq.Store(f - 1)
+				e.q = inMain
+				c.pushHead(inMain, s)
+				continue
+			}
 			c.dropToGhost(s)
 			continue
 		}
 		s := c.main.tail
-		e := &c.entries[s]
+		e := c.entries[s]
 		c.unlink(inMain, s)
-		if e.freq > 0 {
-			e.freq--
+		if f := e.freq.Load(); f > 0 {
+			e.freq.Store(f - 1)
 			c.pushHead(inMain, s)
 			continue
 		}
@@ -343,13 +337,12 @@ func (c *Cache) makeRoom(charge int64) bool {
 		c.release(s)
 		c.trimGhost()
 	}
-	return true
 }
 
 // dropToGhost drops the block in slot s, which left the first queue, and
 // keeps its key in the list of recent keys.
 func (c *Cache) dropToGhost(s int32) {
-	e := &c.entries[s]
+	e := c.entries[s]
 	c.smallBytes -= e.charge
 	c.dropBlock(e)
 	e.q = inGhost
@@ -362,7 +355,8 @@ func (c *Cache) dropBlock(e *entry) {
 	c.bytes -= e.charge
 	c.blocks--
 	c.drops++
-	e.data, e.charge, e.freq = nil, 0, 0
+	e.data, e.charge = nil, 0
+	e.freq.Store(0)
 	if c.onDrop != nil {
 		c.onDrop(e.key)
 	}
@@ -386,14 +380,19 @@ func (c *Cache) alloc() int32 {
 		c.free = c.free[:n-1]
 		return s
 	}
-	c.entries = append(c.entries, entry{})
+	c.entries = append(c.entries, &entry{prev: noSlot, next: noSlot})
 	return int32(len(c.entries) - 1)
 }
 
 // release frees the slot s, which is in no list and in no map.
 func (c *Cache) release(s int32) {
-	e := &c.entries[s]
-	*e = entry{gen: e.gen + 1}
+	e := c.entries[s]
+	e.key = Key{}
+	e.data = nil
+	e.charge = 0
+	e.prev, e.next = noSlot, noSlot
+	e.q = 0
+	e.freq.Store(0)
 	c.free = append(c.free, s)
 }
 
@@ -413,7 +412,7 @@ func (c *Cache) listOf(q queue) *list {
 // pushHead puts the entry in slot s at the head of the list of q.
 func (c *Cache) pushHead(q queue, s int32) {
 	l := c.listOf(q)
-	e := &c.entries[s]
+	e := c.entries[s]
 	e.prev, e.next = noSlot, l.head
 	if l.head != noSlot {
 		c.entries[l.head].prev = s
@@ -427,7 +426,7 @@ func (c *Cache) pushHead(q queue, s int32) {
 // unlink takes the entry in slot s out of the list of q.
 func (c *Cache) unlink(q queue, s int32) {
 	l := c.listOf(q)
-	e := &c.entries[s]
+	e := c.entries[s]
 	if e.prev != noSlot {
 		c.entries[e.prev].next = e.next
 	} else {

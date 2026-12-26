@@ -580,7 +580,7 @@ A を選ぶ。理由は、次のとおりである。
 | ステップが書くバイト数 | [ステップの大きさ](#ステップの大きさ) | — | `osmia_storage_step_bytes_total`（`kind` は、ステップの種類） |
 | スナップショットが保持する memtable のメモリ | [決まった値](#決まった値) | 古いものから、一時の領域へ退避する | `osmia_storage_pinned_bytes`（`kind` は `memory`） |
 | スナップショットと写しが保持する、状態から外れたファイルと、退避のファイルの量 | ディスクの空き | 持ち主が、空きの足りないステップを始めない | `osmia_storage_pinned_bytes`（`kind` は `disk`） |
-| ブロックのキャッシュ | [決まった値](#決まった値) | 使っていないブロックを追い出す | `osmia_storage_cache_bytes` |
+| ブロックのキャッシュ | [決まった値](#決まった値) | 古いブロックを追い出す。読んでいる途中のブロックも追い出す。そのメモリは、読み手が手放すまで残り、キャッシュの量に含まない | `osmia_storage_cache_bytes` |
 | 開いているファイルの数 | [決まった値](#決まった値) | 使っていないファイルを閉じる。使っているファイルは、上限を超えても閉じない | `osmia_storage_open_files` |
 | 範囲の削除を受けて、書き直しを待つファイル | [消したデータが残る時間](operations.ja.md#消したデータが残る時間) | 急ぐ時間がたったら、併合より先に書き直す | `osmia_storage_deleted_data_oldest_age_seconds`、`osmia_storage_deleted_data_files` |
 | 確かめた時刻からの経過時間 | [消したデータが残る時間](operations.ja.md#消したデータが残る時間) | 古い版の急ぐ時間がたったら、併合より先に書き直す | `osmia_storage_unverified_oldest_age_seconds`（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える） |

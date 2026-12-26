@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -155,16 +154,27 @@ func setResponseHeaders(ctx context.Context, hdrs map[string]string) {
 	}
 }
 
-func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode) error {
+func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode, responseStarted bool) error {
 	switch mode {
 	case contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE:
 		conn, ok := connFromContext(ctx)
 		if !ok {
 			return connect.NewError(connect.CodeInternal, "missing underlying connection for TCP close")
 		}
-		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			return connect.NewError(connect.CodeInternal, "close underlying connection for TCP close")
+		if conn.isHTTP2Connection() {
+			if !responseStarted || ctx.Err() != nil {
+				if err := conn.shutdownWriteOnce(); err != nil {
+					return connect.NewError(connect.CodeInternal, "shut down HTTP/2 connection for TCP close")
+				}
+				panic(http.ErrAbortHandler)
+			}
+			if err := conn.armTCPClose(); err != nil {
+				return connect.NewError(connect.CodeInternal, "set read deadline for TCP close")
+			}
+			panic(http.ErrAbortHandler)
 		}
+		// On HTTP/1.1, net/http closes the TCP connection after ErrAbortHandler
+		// without writing the terminating chunk.
 		panic(http.ErrAbortHandler)
 	case contractv1.DisconnectMode_DISCONNECT_MODE_HTTP2_RST_STREAM:
 		panic(http.ErrAbortHandler)
@@ -218,7 +228,7 @@ func (h *surrogateHandler) handleUnary(
 	case *contractv1.SurrogateTerminal_RpcError:
 		return nil, rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return nil, executeDisconnect(ctx, res.Disconnect.GetMode())
+		return nil, executeDisconnect(ctx, res.Disconnect.GetMode(), false)
 	default:
 		return nil, connect.NewError(connect.CodeInternal, "unsupported unary outcome")
 	}

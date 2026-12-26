@@ -51,6 +51,12 @@
 //     interaction emitting a different value before first bind).
 //   - client_transcript assert_quiescent is allowed only in surrogate
 //     scenarios because it inspects recorded surrogate exchanges.
+//   - Every ErrorCoverageClaim targets a valid entry of
+//     internal/gen/defs/reasons (or an unlisted fallback pair), cross-checks
+//     the actual server_script, client_transcript, and sdk_expectations (never
+//     allowing TransportDisconnectSpec to back fallback claims), and covers
+//     100% of defs/reasons.txtpb rows, code_fallbacks, and
+//     other_code_fallback across all required RPC-kind conditions.
 //   - Every protobuf enum value in manifest and suite messages is defined,
 //     and presence-bearing boolean oneof flags must be true when set.
 //   - Every RpcProcedure matches its exchange, request payload, response
@@ -222,17 +228,38 @@ const (
 )
 
 func checkDir(root string) ([]problem, error) {
+	problems, suites, canCheckCoverage, err := checkDirStructure(root)
+	if err != nil {
+		return nil, err
+	}
+	if canCheckCoverage {
+		problems = append(problems, checkCoverage(suites)...)
+	}
+	sortProblems(problems)
+	return problems, nil
+}
+
+func sortProblems(problems []problem) {
+	slices.SortFunc(problems, func(a, b problem) int {
+		if c := cmp.Compare(a.file, b.file); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.msg, b.msg)
+	})
+}
+
+func checkDirStructure(root string) ([]problem, []loadedSuite, bool, error) {
 	manifestPath := filepath.Join(root, manifestFileName)
 	rawManifest, err := os.ReadFile(manifestPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return []problem{{file: manifestFileName, msg: "manifest file does not exist"}}, nil
+			return []problem{{file: manifestFileName, msg: "manifest file does not exist"}}, nil, false, nil
 		}
-		return nil, err
+		return nil, nil, false, err
 	}
 	var manifest contractv1.ContractManifest
 	if err := strictUnmarshal.Unmarshal(rawManifest, &manifest); err != nil {
-		return []problem{{file: manifestFileName, msg: fmt.Sprintf("invalid manifest JSON: %v", err)}}, nil
+		return []problem{{file: manifestFileName, msg: fmt.Sprintf("invalid manifest JSON: %v", err)}}, nil, false, nil
 	}
 
 	var problems []problem
@@ -250,7 +277,7 @@ func checkDir(root string) ([]problem, error) {
 
 	diskFiles, walkProblems, err := listDiskFiles(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	problems = append(problems, walkProblems...)
 
@@ -295,24 +322,27 @@ func checkDir(root string) ([]problem, error) {
 
 	seenSuites := map[suiteID]relPath{}
 	seenScenarios := map[scenarioID]relPath{}
+	var suites []loadedSuite
+	allSuitesDecoded := true
 	for _, sf := range suiteFiles {
 		if _, ok := diskFiles[sf]; !ok {
+			allSuitesDecoded = false
 			continue
 		}
-		suiteProblems, err := checkSuiteFile(root, sf, seenSuites, seenScenarios)
+		suite, suiteProblems, err := checkSuiteFile(root, sf, seenSuites, seenScenarios)
 		if err != nil {
-			return nil, err
+			return nil, nil, false, err
+		}
+		if suite == nil {
+			allSuitesDecoded = false
+		} else {
+			suites = append(suites, loadedSuite{file: sf, suite: suite})
 		}
 		problems = append(problems, suiteProblems...)
 	}
 
-	slices.SortFunc(problems, func(a, b problem) int {
-		if c := cmp.Compare(a.file, b.file); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.msg, b.msg)
-	})
-	return problems, nil
+	sortProblems(problems)
+	return problems, suites, allSuitesDecoded, nil
 }
 
 func listDiskFiles(root string) (map[relPath]bool, []problem, error) {
@@ -429,14 +459,14 @@ func validateCompanionFile(root string, rp relPath, kind contractv1.CompanionFil
 	add(rp, "unsupported companion file kind %d", kind)
 }
 
-func checkSuiteFile(root string, sf relPath, seenSuites map[suiteID]relPath, seenScenarios map[scenarioID]relPath) ([]problem, error) {
+func checkSuiteFile(root string, sf relPath, seenSuites map[suiteID]relPath, seenScenarios map[scenarioID]relPath) (*contractv1.ContractSuite, []problem, error) {
 	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(string(sf))))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var suite contractv1.ContractSuite
 	if err := strictUnmarshal.Unmarshal(raw, &suite); err != nil {
-		return []problem{{file: sf, msg: fmt.Sprintf("invalid suite JSON: %v", err)}}, nil
+		return nil, []problem{{file: sf, msg: fmt.Sprintf("invalid suite JSON: %v", err)}}, nil
 	}
 
 	var problems []problem
@@ -465,7 +495,7 @@ func checkSuiteFile(root string, sf relPath, seenSuites map[suiteID]relPath, see
 		scProblems := checkScenario(sf, i, sc, seenScenarios)
 		problems = append(problems, scProblems...)
 	}
-	return problems, nil
+	return &suite, problems, nil
 }
 
 func checkDefinedEnums(where string, msg protoreflect.Message, add func(string, ...any)) {

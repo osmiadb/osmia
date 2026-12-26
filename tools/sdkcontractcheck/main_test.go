@@ -123,7 +123,7 @@ func TestCheckDirValidMinimalAndCompanions(t *testing.T) {
 	writeFile(t, dir, "companions/queries.toml", "schema_version = 1\n")
 	writeFile(t, dir, "companions/query_ir.json", `{"schema_version": 1}`+"\n")
 
-	problems, err := checkDir(dir)
+	problems, _, _, err := checkDirStructure(dir)
 	if err != nil {
 		t.Fatalf("checkDir: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestCheckDirRejectsUnknownFields(t *testing.T) {
   "extra_unknown_field": true
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -162,7 +162,7 @@ func TestCheckDirRejectsUnknownFields(t *testing.T) {
   "bogus": 123
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -187,7 +187,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
   "scenarios": []
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -200,7 +200,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 		dir := t.TempDir()
 		writeFile(t, dir, "manifest.json", minimalManifest(`[]`, ""))
 		writeFile(t, dir, "suites/unregistered.json", `{}`)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -214,7 +214,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 			`["suites/missing.json"]`,
 			`[{"path": "companions/missing.sql", "kind": "COMPANION_FILE_KIND_SQL_SCHEMA"}]`,
 		))
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -231,7 +231,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 		))
 		writeFile(t, dir, "suites/a.json", `{"schema_version":1,"suite_id":"a","description":"d","scenarios":[]}`)
 		writeFile(t, dir, "suites/b.json", `{"schema_version":1,"suite_id":"b","description":"d","scenarios":[]}`)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -256,7 +256,7 @@ func TestCheckDirRejectsSchemaVersionAndInventoryErrors(t *testing.T) {
 		writeFile(t, dir, "c/empty.sql", "")
 		writeFile(t, dir, "c/unspec.sql", "CREATE TABLE public.t (id INT64, PRIMARY KEY (id));")
 		writeFile(t, dir, "c/wrong.txt", "schema_version = 1")
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -287,7 +287,7 @@ func TestCheckDirRejectsDuplicateIDs(t *testing.T) {
 	writeFile(t, dir, "suites/a.json", suiteBody)
 	writeFile(t, dir, "suites/b.json", suiteBody)
 
-	problems, err := checkDir(dir)
+	problems, _, _, err := checkDirStructure(dir)
 	if err != nil {
 		t.Fatalf("checkDir: %v", err)
 	}
@@ -332,7 +332,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
   ]
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -458,7 +458,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
   ]
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -518,7 +518,7 @@ func TestCheckDirRejectsBrokenReferences(t *testing.T) {
   ]
 }
 `)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -544,7 +544,7 @@ func TestCheckDirRejectsNonRegularFile(t *testing.T) {
 	if err := os.Symlink(target, linkPath); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	problems, err := checkDir(dir)
+	problems, _, _, err := checkDirStructure(dir)
 	if err != nil {
 		t.Fatalf("checkDir: %v", err)
 	}
@@ -1200,7 +1200,7 @@ func TestCheckDirScenarioValidationTable(t *testing.T) {
 			if tc.manifest != "" {
 				writeFile(t, dir, "c.sql", "CREATE TABLE public.t (id INT64, PRIMARY KEY (id));")
 			}
-			problems, err := checkDir(dir)
+			problems, _, _, err := checkDirStructure(dir)
 			if err != nil {
 				t.Fatalf("checkDir: %v", err)
 			}
@@ -1683,7 +1683,7 @@ func TestCheckDirSdkExpectationsValidationTable(t *testing.T) {
 			dir := t.TempDir()
 			writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
 			writeFile(t, dir, "suites/s.json", wrapSuite(tc.sdkExp))
-			problems, err := checkDir(dir)
+			problems, _, _, err := checkDirStructure(dir)
 			if err != nil {
 				t.Fatalf("checkDir: %v", err)
 			}
@@ -1759,7 +1759,7 @@ func TestCheckScenarioSdkExpectationsStructInvariants(t *testing.T) {
 				}
 			}]
 		}`)
-		problems, err := checkDir(dir)
+		problems, _, _, err := checkDirStructure(dir)
 		if err != nil {
 			t.Fatalf("checkDir: %v", err)
 		}
@@ -1869,7 +1869,7 @@ func TestCheckDirSurrogateHandshakeRule(t *testing.T) {
 			dir := t.TempDir()
 			writeFile(t, dir, "manifest.json", minimalManifest(`["suites/s.json"]`, ""))
 			writeFile(t, dir, "suites/s.json", wrapSurrogate(tc.interactions, tc.sdkExp))
-			problems, err := checkDir(dir)
+			problems, _, _, err := checkDirStructure(dir)
 			if err != nil {
 				t.Fatalf("checkDir: %v", err)
 			}

@@ -143,11 +143,13 @@
 // applies the sealed FixupMode (FixupRestore, FixupRestoreQuiesced, or
 // FixupClone) via ApplyPreStartFixup in two passes: it reads Meta's 0x08
 // descriptors and LeaderTime, reconciles Data-Shard active_dml_job (0x2a)
-// records first (killing jobs referencing missing or DML-reserved tables while
-// preserving 0x2b subkey 0x03, and pausing surviving RUNNING/FAILED jobs), and
+// records first (killing jobs referencing missing tables or surviving Meta
+// DMLReservations while preserving 0x2b subkey 0x03, and pausing surviving
+// RUNNING/FAILED jobs), and
 // then writes one Meta entry that pauses unfinished 0x06 jobs (RUNNING DDL/DML
 // and FAILED DML), updates matching 0x08 PendingDDL and DMLReservation headers,
-// kills cross-tenant DML jobs missing a table, and reconciles table_job_lease
+// kills cross-tenant DML jobs missing a table (excluding their cleared
+// reservations from the Data-Shard kill check), and reconciles table_job_lease
 // (0x29) to surviving 0x2a jobs so startup catalog sync distributes paused
 // descriptors before job workers start), seeds CommitLog from post-fixup
 // AppliedLSN values, and publishes by atomic Rename plus durable parent

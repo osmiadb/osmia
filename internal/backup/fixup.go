@@ -42,7 +42,8 @@ type FixupMode interface {
 // FixupRestore updates Meta's database_id (0x24) and reconciles background job
 // state across Data Shards and Meta in two passes. On Global and every Tenant
 // Shard it scans active_dml_job (0x2a), kills any job referencing a table that
-// is missing from Meta's descriptors or holds a Meta DMLReservation (deleting
+// is missing from Meta's descriptors or holds a Meta DMLReservation not
+// cleared by killing a cross-tenant DML job (deleting
 // 0x2a and 0x2b subkeys 0x01 and 0x02 while keeping subkey 0x03 and writing a
 // terminal KILLED summary to 0x28 or Global 0x06), pauses surviving RUNNING
 // and FAILED jobs (incrementing StopSeq and clearing failure fields, leaving
@@ -50,7 +51,8 @@ type FixupMode interface {
 // Meta it pauses unfinished 0x06 jobs (RUNNING DDL/DML and FAILED DML), updates
 // matching 0x08 PendingDDL and DMLReservation headers, kills cross-tenant DML
 // jobs referencing a missing table (deleting 0x2b subkey 0x01 while keeping
-// 0x03 and clearing any surviving table's matching DMLReservation), and
+// 0x03 and clearing any surviving table's matching DMLReservation, which is
+// excluded from the Data-Shard kill check), and
 // reconciles table_job_lease (0x29) to the surviving 0x2a jobs. It keeps
 // control_state and authentication credentials untouched.
 type FixupRestore struct{}
@@ -154,7 +156,7 @@ func ApplyPreStartFixup(
 		return m, nil
 	}
 
-	// Step 0: read Meta's LeaderTime and 0x08 table descriptors.
+	// Step 0: read Meta's LeaderTime, 0x08 table descriptors, and doomed cross-tenant 0x06 DML jobs.
 	metaSnap, err := readMetaSnapshot(openShard)
 	if err != nil {
 		return nil, err
@@ -258,6 +260,62 @@ func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer lo
 	return nil
 }
 
+type metaDMLAction uint8
+
+const (
+	metaDMLSkip metaDMLAction = iota
+	metaDMLPause
+	metaDMLKill
+)
+
+func scanMetaJobs(v *statemachine.View) ([]jobfmt.JobRecord, error) {
+	var jobs []jobfmt.JobRecord
+	if err := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+		keyID, kerr := keyspace.DecodeJobKey(key)
+		if kerr != nil {
+			return fmt.Errorf("apply pre-start fixup: %w", kerr)
+		}
+		rec, derr := jobfmt.DecodeJobRecord(value)
+		if derr != nil {
+			return fmt.Errorf("apply pre-start fixup: decode job %s: %w", keyID, derr)
+		}
+		if rec.ID != keyID {
+			return fmt.Errorf("apply pre-start fixup: job key %s does not match record ID %s", keyID, rec.ID)
+		}
+		jobs = append(jobs, rec)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return jobs, nil
+}
+
+func classifyMetaDMLJob(rec jobfmt.JobRecord, spec jobfmt.DMLJobSpec, liveTables map[ids.ObjectID]bool) ([]ids.ObjectID, metaDMLAction, error) {
+	if _, cross := spec.Scope.(jobfmt.DMLCrossTenant); !cross {
+		return nil, metaDMLSkip, fmt.Errorf("apply pre-start fixup: meta job %s has unsupported DML scope %T", rec.ID, spec.Scope)
+	}
+	switch rec.State() {
+	case jobfmt.JobStateSucceeded, jobfmt.JobStateKilled:
+		return nil, metaDMLSkip, nil
+	case jobfmt.JobStateRunning, jobfmt.JobStatePaused, jobfmt.JobStateFailed:
+	default:
+		return nil, metaDMLSkip, fmt.Errorf("apply pre-start fixup: meta DML job %s has unexpected state %s", rec.ID, rec.State())
+	}
+	tables, err := dmlJobTableIDs(spec)
+	if err != nil {
+		return nil, metaDMLSkip, fmt.Errorf("apply pre-start fixup: meta DML job %s: %w", rec.ID, err)
+	}
+	if slices.ContainsFunc(tables, func(tid ids.ObjectID) bool {
+		return !liveTables[tid]
+	}) {
+		return tables, metaDMLKill, nil
+	}
+	if rec.State() == jobfmt.JobStatePaused {
+		return nil, metaDMLSkip, nil
+	}
+	return tables, metaDMLPause, nil
+}
+
 func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)) (snap metaJobSnapshot, retErr error) {
 	mm, err := openShard(shardmap.MetaID)
 	if err != nil {
@@ -276,6 +334,7 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 	}()
 
 	liveTables := make(map[ids.ObjectID]bool)
+	reservedBy := make(map[ids.ObjectID]ids.JobID)
 	dmlReserved := make(map[ids.ObjectID]bool)
 	sp := keyspace.DescriptorSpan()
 	if err := v.Scan(sp.Start, sp.End, func(key, value []byte) error {
@@ -292,13 +351,38 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 			return nil
 		}
 		liveTables[objID] = true
-		if tbl.DMLReservation.IsSome() {
+		if res, hasRes := tbl.DMLReservation.Get(); hasRes {
+			reservedBy[objID] = res.JobID
 			dmlReserved[objID] = true
 		}
 		return nil
 	}); err != nil {
 		return metaJobSnapshot{}, err
 	}
+
+	jobs, err := scanMetaJobs(v)
+	if err != nil {
+		return metaJobSnapshot{}, err
+	}
+	for _, rec := range jobs {
+		spec, ok := rec.Spec.(jobfmt.DMLJobSpec)
+		if !ok {
+			continue
+		}
+		tables, action, err := classifyMetaDMLJob(rec, spec, liveTables)
+		if err != nil {
+			return metaJobSnapshot{}, err
+		}
+		if action != metaDMLKill {
+			continue
+		}
+		for _, tid := range tables {
+			if jobID, hasRes := reservedBy[tid]; hasRes && jobID == rec.ID {
+				delete(dmlReserved, tid)
+			}
+		}
+	}
+
 	return metaJobSnapshot{
 		cutTime:     ids.EpochMicrosOf(mm.LeaderTime()),
 		liveTables:  liveTables,
@@ -557,22 +641,8 @@ func reconcileMetaJobsAndLeases(
 		retErr = errors.Join(retErr, v.Close())
 	}()
 
-	var jobs []jobfmt.JobRecord
-	if err := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
-		keyID, kerr := keyspace.DecodeJobKey(key)
-		if kerr != nil {
-			return fmt.Errorf("apply pre-start fixup: %w", kerr)
-		}
-		rec, derr := jobfmt.DecodeJobRecord(value)
-		if derr != nil {
-			return fmt.Errorf("apply pre-start fixup: decode job %s: %w", keyID, derr)
-		}
-		if rec.ID != keyID {
-			return fmt.Errorf("apply pre-start fixup: job key %s does not match record ID %s", keyID, rec.ID)
-		}
-		jobs = append(jobs, rec)
-		return nil
-	}); err != nil {
+	jobs, err := scanMetaJobs(v)
+	if err != nil {
 		return nil, err
 	}
 
@@ -637,25 +707,18 @@ func reconcileMetaJobsAndLeases(
 			})
 
 		case jobfmt.DMLJobSpec:
-			if _, cross := spec.Scope.(jobfmt.DMLCrossTenant); !cross {
-				return nil, fmt.Errorf("apply pre-start fixup: meta job %s has unsupported DML scope %T", rec.ID, spec.Scope)
-			}
-			switch rec.State() {
-			case jobfmt.JobStateSucceeded, jobfmt.JobStateKilled:
-				continue
-			case jobfmt.JobStateRunning, jobfmt.JobStatePaused, jobfmt.JobStateFailed:
-			default:
-				return nil, fmt.Errorf("apply pre-start fixup: meta DML job %s has unexpected state %s", rec.ID, rec.State())
-			}
-			tables, err := dmlJobTableIDs(spec)
+			tables, action, err := classifyMetaDMLJob(rec, spec, metaSnap.liveTables)
 			if err != nil {
-				return nil, fmt.Errorf("apply pre-start fixup: meta DML job %s: %w", rec.ID, err)
+				return nil, err
 			}
-			missingTable := slices.ContainsFunc(tables, func(tid ids.ObjectID) bool {
-				return !metaSnap.liveTables[tid]
-			})
-			if !missingTable && rec.State() == jobfmt.JobStatePaused {
+			var missingTable bool
+			switch action {
+			case metaDMLSkip:
 				continue
+			case metaDMLPause:
+				missingTable = false
+			case metaDMLKill:
+				missingTable = true
 			}
 			if rec.StopSeq == math.MaxUint64 {
 				return nil, fmt.Errorf("apply pre-start fixup: job %s stop_seq exhausted", rec.ID)

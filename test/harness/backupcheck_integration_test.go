@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -572,6 +574,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		tblPendingDDL       = ids.ObjectID(52)
 		tblReserved         = ids.ObjectID(53)
 		tblCrossKillPartner = ids.ObjectID(54)
+		tblCrossSelf        = ids.ObjectID(55)
 		tblDropped          = ids.ObjectID(999)
 	)
 	tn1Ref := jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}
@@ -678,6 +681,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		FailedTenant: opt.Some(tn1Ref),
 	}, 10, 2)
 	crossKill, rawCrossKill := makeDML("019512ef-0000-7000-8000-000000007003", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblCrossKillPartner, jobfmt.StatusRunning{}, 12, 3)
+	crossSelf, rawCrossSelf := makeDML("019512ef-0000-7000-8000-000000007004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf}, tblCrossSelf, jobfmt.StatusRunning{}, 14, 1)
 
 	gRunDDL, rawGRunDDL := makeDML("019512ef-0000-7000-8000-000000007101", jobfmt.DMLGlobal{LeaseEpoch: 6}, jobfmt.DMLUpdate{}, tblPendingDDL, jobfmt.StatusRunning{}, 1, 0)
 	t1Run, rawT1Run := makeDML("019512ef-0000-7000-8000-000000007201", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 2, 0)
@@ -689,6 +693,9 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 	t2Paused, rawT2Paused := makeDML("019512ef-0000-7000-8000-000000007203", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLDelete{}, tblLiveA, jobfmt.StatusPaused{}, 4, 2)
 	t2KillDropped, rawT2KillDropped := makeDML("019512ef-0000-7000-8000-000000007204", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblLiveA, jobfmt.StatusRunning{}, 5, 1)
 	t1KillReserved, rawT1KillReserved := makeDML("019512ef-0000-7000-8000-000000007205", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusRunning{}, 6, 4)
+	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeDML("019512ef-0000-7000-8000-000000007206", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 8, 1)
+	// Same tenant as t1FailDual (7202, epoch 7) with a higher job ID so epoch 7 is scanned before epoch 3.
+	t1PausedLowEpoch, rawT1PausedLowEpoch := makeDML("019512ef-0000-7000-8000-000000007207", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 9, 2)
 	s2Paused, rawS2Paused := makeDML("019512ef-0000-7000-8000-000000007301", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 7, 1)
 
 	payload, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{RawSQL: "UPDATE t SET k1 = 1", Params: nil})
@@ -715,12 +722,15 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			)},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblReserved), Value: makeTable(tblReserved, nil, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossFail.ID, StopSeq: 2, Paused: false}))},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossKillPartner), Value: makeTable(tblCrossKillPartner, nil, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossKill.ID, StopSeq: 3, Paused: false}))},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossSelf), Value: makeTable(tblCrossSelf, nil, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossSelf.ID, StopSeq: 1, Paused: false}))},
 			logentry.TablePut{Key: keyspace.JobKey(ddlID), Value: rawDDL},
 			logentry.TablePut{Key: keyspace.JobKey(crossFail.ID), Value: rawCrossFail},
 			logentry.TablePut{Key: keyspace.JobKey(crossKill.ID), Value: rawCrossKill},
+			logentry.TablePut{Key: keyspace.JobKey(crossSelf.ID), Value: rawCrossSelf},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobPayloadKey(noTn, crossKill.ID) }), Value: payload},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobStatementKey(noTn, crossKill.ID) }), Value: stmt},
 			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblLiveA, s1), Value: mustLease(1)},
+			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblCrossKillPartner, s1), Value: mustLease(11)},
 			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblReserved, s1), Value: mustLease(88)},
 			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblLiveA, s2), Value: mustLease(4)},
 			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblDropped, s1), Value: mustLease(99)},
@@ -747,6 +757,12 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillReserved.ID) }), Value: rawT1KillReserved},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobPayloadKey(tn1, t1KillReserved.ID) }), Value: payload},
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobStatementKey(tn1, t1KillReserved.ID) }), Value: stmt},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1RunCrossKillPartner.ID) }), Value: rawT1RunCrossKillPartner},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobPayloadKey(tn1, t1RunCrossKillPartner.ID) }), Value: payload},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobStatementKey(tn1, t1RunCrossKillPartner.ID) }), Value: stmt},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1PausedLowEpoch.ID) }), Value: rawT1PausedLowEpoch},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobPayloadKey(tn1, t1PausedLowEpoch.ID) }), Value: payload},
+			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.JobStatementKey(tn1, t1PausedLowEpoch.ID) }), Value: stmt},
 		},
 		s2: {
 			logentry.TablePut{Key: mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, s2Paused.ID) }), Value: rawS2Paused},
@@ -780,6 +796,112 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			if vs := f.Violations(); len(vs) != 0 {
 				t.Fatalf("backupcheck violations = %+v", vs)
 			}
+
+			// Directly assert key survival, max-epoch lease, and self-INSERT...SELECT pause
+			// so matching regressions in both code and oracle still fail.
+			ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
+			defer func() {
+				if err := ex.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			openView := func(sid ids.ShardID) (*statemachine.Machine, *statemachine.View) {
+				m, oerr := statemachine.Open(mem, filepath.Join(dir, "shards", string(sid)), statemachine.Options{
+					CatalogOnly: sid == shardmap.MetaID,
+					Tables:      kv.Options{Clock: clock.Real{}, Executor: ex},
+				})
+				if oerr != nil {
+					t.Fatal(oerr)
+				}
+				v, verr := m.Views().View()
+				if verr != nil {
+					t.Fatal(verr)
+				}
+				return m, v
+			}
+			mm, mv := openView(shardmap.MetaID)
+			for _, ltc := range []struct {
+				tbl  ids.ObjectID
+				want ids.LeaseEpoch
+			}{
+				{tblCrossKillPartner, 11},
+				{tblLiveA, 7},
+			} {
+				rawLease, found, gerr := mv.Get(keyspace.TableJobLeaseKey(ltc.tbl, s1))
+				if gerr != nil || !found {
+					t.Fatalf("lease (%d, %s) missing: found=%v err=%v", ltc.tbl, s1, found, gerr)
+				}
+				if got, derr := keyspace.DecodeTableJobLeaseEpoch(rawLease); derr != nil || got != ltc.want {
+					t.Fatalf("lease (%d, %s) = (%d, %v), want %d", ltc.tbl, s1, got, derr, ltc.want)
+				}
+			}
+			rawSelfJob, found, gerr := mv.Get(keyspace.JobKey(crossSelf.ID))
+			if gerr != nil || !found {
+				t.Fatalf("crossSelf job missing: found=%v err=%v", found, gerr)
+			}
+			selfRec, derr := jobfmt.DecodeJobRecord(rawSelfJob)
+			if derr != nil || selfRec.State() != jobfmt.JobStatePaused || selfRec.StopSeq != 2 {
+				t.Fatalf("crossSelf = (%s, stop_seq=%d, err=%v), want (PAUSED, 2)", selfRec.State(), selfRec.StopSeq, derr)
+			}
+			selfDesc, found, derr := catalog.Get(mv.Get).Descriptor(tblCrossSelf)
+			if derr != nil || !found {
+				t.Fatalf("tblCrossSelf missing: found=%v err=%v", found, derr)
+			}
+			wantSelfRes := opt.Some(catalog.DMLSlotReservation{JobID: crossSelf.ID, StopSeq: 2, Paused: true})
+			if got := selfDesc.(*catalog.Table).DMLReservation; got != wantSelfRes {
+				t.Fatalf("tblCrossSelf DMLReservation = %+v, want %+v", got, wantSelfRes)
+			}
+			if err := mv.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			m1, v1 := openView(s1)
+			rawPartner, found, gerr := v1.Get(mustBytes(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1RunCrossKillPartner.ID) }))
+			if gerr != nil || !found {
+				t.Fatalf("t1RunCrossKillPartner 0x2a missing: found=%v err=%v", found, gerr)
+			}
+			partnerRec, derr := jobfmt.DecodeJobRecord(rawPartner)
+			if derr != nil || partnerRec.State() != jobfmt.JobStatePaused || partnerRec.StopSeq != 2 {
+				t.Fatalf("t1RunCrossKillPartner = (%s, stop_seq=%d, err=%v), want (PAUSED, 2)", partnerRec.State(), partnerRec.StopSeq, derr)
+			}
+			if err := v1.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m1.Close(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
+
+	t.Run("meta_dml_stop_seq_exhausted", func(t *testing.T) {
+		exhausted, rawExhausted := makeDML("019512ef-0000-7000-8000-000000007005", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 0, math.MaxUint64)
+		exStore, exObjs := buildIntegArchive(t, oldID, sm, map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID: {
+				logentry.TablePut{Key: keyspace.DescriptorKey(tblLiveA), Value: makeTable(tblLiveA, nil, nil, opt.Some(catalog.DMLSlotReservation{JobID: exhausted.ID, StopSeq: math.MaxUint64, Paused: false}))},
+				logentry.TablePut{Key: keyspace.JobKey(exhausted.ID), Value: rawExhausted},
+			},
+		}, nil, tBase, tSafe)
+		mem := vfs.NewMem()
+		dir := "/stage/meta_dml_stop_seq_exhausted"
+		shards, _ := stageArchiveForClone(t, exStore, mem, dir)
+		if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newID, backup.FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
+			t.Fatalf("ApplyPreStartFixup err = %v, want substring %q", err, "stop_seq exhausted")
+		}
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: exObjs, RestoredFS: mem, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var msgs []string
+		for _, v := range f.Violations() {
+			msgs = append(msgs, v.Message)
+		}
+		if got := strings.Join(msgs, "\n"); !strings.Contains(got, "stop_seq exhausted") {
+			t.Fatalf("violations = %q, want substring %q", got, "stop_seq exhausted")
+		}
+	})
 }

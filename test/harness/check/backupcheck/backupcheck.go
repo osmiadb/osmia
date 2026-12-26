@@ -83,12 +83,14 @@ type FixupMode interface {
 
 // ModeRestore expects Meta's database_id (0x24) rewritten and the two-pass
 // job and lease reconciliation applied across Data Shards and Meta: active 0x2a
-// DML jobs referencing missing or DML-reserved tables are killed (deleting
+// DML jobs referencing missing tables or surviving Meta DMLReservations are
+// killed (deleting
 // 0x2a and 0x2b subkeys 0x01/0x02 while keeping 0x03, writing KILLED to 0x28 or
 // Global 0x06), surviving RUNNING/FAILED 0x2a jobs are paused (leaving PAUSED
 // untouched), unfinished Meta 0x06 jobs and matching 0x08 PendingDDL and
 // DMLReservation headers are paused (or killed when a cross-tenant DML job
-// misses a table, deleting 0x2b subkey 0x01 while keeping 0x03), and Meta 0x29
+// misses a table, deleting 0x2b subkey 0x01 while keeping 0x03 and excluding
+// its cleared reservation from the Data-Shard kill check), and Meta 0x29
 // table_job_lease keys are reconciled to the surviving 0x2a jobs.
 type ModeRestore struct{}
 

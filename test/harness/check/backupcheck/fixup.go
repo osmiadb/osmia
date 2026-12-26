@@ -59,7 +59,7 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 		return fmt.Errorf("missing meta shard %q", shardmap.MetaID)
 	}
 
-	// Step 0: read Meta's LeaderTime and 0x08 table descriptors.
+	// Step 0: read Meta's LeaderTime, 0x08 table descriptors, and doomed cross-tenant 0x06 DML jobs.
 	metaSnap, err := readModelMetaSnapshot(mm)
 	if err != nil {
 		return err
@@ -144,6 +144,62 @@ func applyModelEntry(m *statemachine.Machine, catVer logentry.LSN, muts []logent
 	return m.Apply(nextLSN, rawEntry)
 }
 
+type modelMetaDMLAction uint8
+
+const (
+	modelMetaDMLSkip modelMetaDMLAction = iota
+	modelMetaDMLPause
+	modelMetaDMLKill
+)
+
+func scanModelMetaJobs(v *statemachine.View) ([]jobfmt.JobRecord, error) {
+	var jobs []jobfmt.JobRecord
+	if err := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+		keyID, kerr := keyspace.DecodeJobKey(key)
+		if kerr != nil {
+			return kerr
+		}
+		rec, derr := jobfmt.DecodeJobRecord(value)
+		if derr != nil {
+			return fmt.Errorf("decode job %s: %w", keyID, derr)
+		}
+		if rec.ID != keyID {
+			return fmt.Errorf("job key %s does not match record ID %s", keyID, rec.ID)
+		}
+		jobs = append(jobs, rec)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return jobs, nil
+}
+
+func classifyModelMetaDMLJob(rec jobfmt.JobRecord, spec jobfmt.DMLJobSpec, liveTables map[ids.ObjectID]bool) ([]ids.ObjectID, modelMetaDMLAction, error) {
+	if _, cross := spec.Scope.(jobfmt.DMLCrossTenant); !cross {
+		return nil, modelMetaDMLSkip, fmt.Errorf("meta job %s has unsupported DML scope %T", rec.ID, spec.Scope)
+	}
+	switch rec.State() {
+	case jobfmt.JobStateSucceeded, jobfmt.JobStateKilled:
+		return nil, modelMetaDMLSkip, nil
+	case jobfmt.JobStateRunning, jobfmt.JobStatePaused, jobfmt.JobStateFailed:
+	default:
+		return nil, modelMetaDMLSkip, fmt.Errorf("meta DML job %s has unexpected state %s", rec.ID, rec.State())
+	}
+	tables, err := modelDMLJobTableIDs(spec)
+	if err != nil {
+		return nil, modelMetaDMLSkip, fmt.Errorf("meta DML job %s: %w", rec.ID, err)
+	}
+	if slices.ContainsFunc(tables, func(tid ids.ObjectID) bool {
+		return !liveTables[tid]
+	}) {
+		return tables, modelMetaDMLKill, nil
+	}
+	if rec.State() == jobfmt.JobStatePaused {
+		return nil, modelMetaDMLSkip, nil
+	}
+	return tables, modelMetaDMLPause, nil
+}
+
 func readModelMetaSnapshot(meta *statemachine.Machine) (snap modelMetaSnapshot, retErr error) {
 	v, err := meta.Views().View()
 	if err != nil {
@@ -154,6 +210,7 @@ func readModelMetaSnapshot(meta *statemachine.Machine) (snap modelMetaSnapshot, 
 	}()
 
 	liveTables := make(map[ids.ObjectID]bool)
+	reservedBy := make(map[ids.ObjectID]ids.JobID)
 	dmlReserved := make(map[ids.ObjectID]bool)
 	sp := keyspace.DescriptorSpan()
 	if err := v.Scan(sp.Start, sp.End, func(key, value []byte) error {
@@ -170,13 +227,38 @@ func readModelMetaSnapshot(meta *statemachine.Machine) (snap modelMetaSnapshot, 
 			return nil
 		}
 		liveTables[objID] = true
-		if tbl.DMLReservation.IsSome() {
+		if res, hasRes := tbl.DMLReservation.Get(); hasRes {
+			reservedBy[objID] = res.JobID
 			dmlReserved[objID] = true
 		}
 		return nil
 	}); err != nil {
 		return modelMetaSnapshot{}, err
 	}
+
+	jobs, err := scanModelMetaJobs(v)
+	if err != nil {
+		return modelMetaSnapshot{}, err
+	}
+	for _, rec := range jobs {
+		spec, ok := rec.Spec.(jobfmt.DMLJobSpec)
+		if !ok {
+			continue
+		}
+		tables, action, err := classifyModelMetaDMLJob(rec, spec, liveTables)
+		if err != nil {
+			return modelMetaSnapshot{}, err
+		}
+		if action != modelMetaDMLKill {
+			continue
+		}
+		for _, tid := range tables {
+			if jobID, hasRes := reservedBy[tid]; hasRes && jobID == rec.ID {
+				delete(dmlReserved, tid)
+			}
+		}
+	}
+
 	return modelMetaSnapshot{
 		cutTime:     ids.EpochMicrosOf(meta.LeaderTime()),
 		liveTables:  liveTables,
@@ -403,22 +485,8 @@ func reconcileModelMetaJobsAndLeases(
 		retErr = errors.Join(retErr, v.Close())
 	}()
 
-	var jobs []jobfmt.JobRecord
-	if err := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
-		keyID, kerr := keyspace.DecodeJobKey(key)
-		if kerr != nil {
-			return kerr
-		}
-		rec, derr := jobfmt.DecodeJobRecord(value)
-		if derr != nil {
-			return fmt.Errorf("decode job %s: %w", keyID, derr)
-		}
-		if rec.ID != keyID {
-			return fmt.Errorf("job key %s does not match record ID %s", keyID, rec.ID)
-		}
-		jobs = append(jobs, rec)
-		return nil
-	}); err != nil {
+	jobs, err := scanModelMetaJobs(v)
+	if err != nil {
 		return nil, err
 	}
 
@@ -483,25 +551,18 @@ func reconcileModelMetaJobsAndLeases(
 			})
 
 		case jobfmt.DMLJobSpec:
-			if _, cross := spec.Scope.(jobfmt.DMLCrossTenant); !cross {
-				return nil, fmt.Errorf("meta job %s has unsupported DML scope %T", rec.ID, spec.Scope)
-			}
-			switch rec.State() {
-			case jobfmt.JobStateSucceeded, jobfmt.JobStateKilled:
-				continue
-			case jobfmt.JobStateRunning, jobfmt.JobStatePaused, jobfmt.JobStateFailed:
-			default:
-				return nil, fmt.Errorf("meta DML job %s has unexpected state %s", rec.ID, rec.State())
-			}
-			tables, err := modelDMLJobTableIDs(spec)
+			tables, action, err := classifyModelMetaDMLJob(rec, spec, metaSnap.liveTables)
 			if err != nil {
-				return nil, fmt.Errorf("meta DML job %s: %w", rec.ID, err)
+				return nil, err
 			}
-			missingTable := slices.ContainsFunc(tables, func(tid ids.ObjectID) bool {
-				return !metaSnap.liveTables[tid]
-			})
-			if !missingTable && rec.State() == jobfmt.JobStatePaused {
+			var missingTable bool
+			switch action {
+			case modelMetaDMLSkip:
 				continue
+			case modelMetaDMLPause:
+				missingTable = false
+			case modelMetaDMLKill:
+				missingTable = true
 			}
 			if rec.StopSeq == math.MaxUint64 {
 				return nil, fmt.Errorf("job %s stop_seq exhausted", rec.ID)

@@ -43,6 +43,9 @@ func TestTheMetricsOfTheStorageReadTheStorage(t *testing.T) {
 	if got := scrapeLine(t, r, `osmia_storage_files{kind="data"}`); got != "" {
 		t.Errorf("before the storage, /metrics has %q, want no series of osmia_storage_files", got)
 	}
+	if got := scrapeLine(t, r, "osmia_test_boundary_rules"); got != "" {
+		t.Errorf("default registry /metrics has %q, want no osmia_test_boundary_rules", got)
+	}
 	s := Storage{
 		WriteBufferBytes: 1, WriteBufferRangeDeletions: 2, WriteStall: 3 * time.Second, Level0Runs: 4,
 		MergePendingBytes: 5, ExtraSlices: 6, ManifestBytes: 7,

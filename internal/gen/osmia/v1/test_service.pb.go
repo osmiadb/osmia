@@ -974,6 +974,279 @@ func (*ClearBoundaryRulesRequest) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{14}
 }
 
+// BoundaryRule is one registered boundary injection rule with its live counters.
+type BoundaryRule struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RuleId        uint64                 `protobuf:"varint,1,opt,name=rule_id,json=ruleId,proto3" json:"rule_id,omitempty"`
+	Spec          *BoundaryRuleSpec      `protobuf:"bytes,2,opt,name=spec,proto3" json:"spec,omitempty"`
+	SkippedCount  uint64                 `protobuf:"varint,3,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
+	MatchedCount  uint64                 `protobuf:"varint,4,opt,name=matched_count,json=matchedCount,proto3" json:"matched_count,omitempty"`
+	Exhausted     bool                   `protobuf:"varint,5,opt,name=exhausted,proto3" json:"exhausted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BoundaryRule) Reset() {
+	*x = BoundaryRule{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BoundaryRule) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BoundaryRule) ProtoMessage() {}
+
+func (x *BoundaryRule) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BoundaryRule.ProtoReflect.Descriptor instead.
+func (*BoundaryRule) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *BoundaryRule) GetRuleId() uint64 {
+	if x != nil {
+		return x.RuleId
+	}
+	return 0
+}
+
+func (x *BoundaryRule) GetSpec() *BoundaryRuleSpec {
+	if x != nil {
+		return x.Spec
+	}
+	return nil
+}
+
+func (x *BoundaryRule) GetSkippedCount() uint64 {
+	if x != nil {
+		return x.SkippedCount
+	}
+	return 0
+}
+
+func (x *BoundaryRule) GetMatchedCount() uint64 {
+	if x != nil {
+		return x.MatchedCount
+	}
+	return 0
+}
+
+func (x *BoundaryRule) GetExhausted() bool {
+	if x != nil {
+		return x.Exhausted
+	}
+	return false
+}
+
+type AddBoundaryRuleResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rule          *BoundaryRule          `protobuf:"bytes,1,opt,name=rule,proto3" json:"rule,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddBoundaryRuleResponse) Reset() {
+	*x = AddBoundaryRuleResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddBoundaryRuleResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddBoundaryRuleResponse) ProtoMessage() {}
+
+func (x *AddBoundaryRuleResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddBoundaryRuleResponse.ProtoReflect.Descriptor instead.
+func (*AddBoundaryRuleResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *AddBoundaryRuleResponse) GetRule() *BoundaryRule {
+	if x != nil {
+		return x.Rule
+	}
+	return nil
+}
+
+type RemoveBoundaryRuleResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveBoundaryRuleResponse) Reset() {
+	*x = RemoveBoundaryRuleResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveBoundaryRuleResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveBoundaryRuleResponse) ProtoMessage() {}
+
+func (x *RemoveBoundaryRuleResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveBoundaryRuleResponse.ProtoReflect.Descriptor instead.
+func (*RemoveBoundaryRuleResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{17}
+}
+
+type ListBoundaryRulesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListBoundaryRulesRequest) Reset() {
+	*x = ListBoundaryRulesRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListBoundaryRulesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListBoundaryRulesRequest) ProtoMessage() {}
+
+func (x *ListBoundaryRulesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListBoundaryRulesRequest.ProtoReflect.Descriptor instead.
+func (*ListBoundaryRulesRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{18}
+}
+
+type ListBoundaryRulesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rules         []*BoundaryRule        `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListBoundaryRulesResponse) Reset() {
+	*x = ListBoundaryRulesResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListBoundaryRulesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListBoundaryRulesResponse) ProtoMessage() {}
+
+func (x *ListBoundaryRulesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListBoundaryRulesResponse.ProtoReflect.Descriptor instead.
+func (*ListBoundaryRulesResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ListBoundaryRulesResponse) GetRules() []*BoundaryRule {
+	if x != nil {
+		return x.Rules
+	}
+	return nil
+}
+
+type ClearBoundaryRulesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClearBoundaryRulesResponse) Reset() {
+	*x = ClearBoundaryRulesResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClearBoundaryRulesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClearBoundaryRulesResponse) ProtoMessage() {}
+
+func (x *ClearBoundaryRulesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClearBoundaryRulesResponse.ProtoReflect.Descriptor instead.
+func (*ClearBoundaryRulesResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{20}
+}
+
 var File_osmia_v1_test_service_proto protoreflect.FileDescriptor
 
 const file_osmia_v1_test_service_proto_rawDesc = "" +
@@ -1022,7 +1295,20 @@ const file_osmia_v1_test_service_proto_rawDesc = "" +
 	"\x04spec\x18\x01 \x01(\v2\x1a.osmia.v1.BoundaryRuleSpecR\x04spec\"4\n" +
 	"\x19RemoveBoundaryRuleRequest\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\x04R\x06ruleId\"\x1b\n" +
-	"\x19ClearBoundaryRulesRequest*h\n" +
+	"\x19ClearBoundaryRulesRequest\"\xbf\x01\n" +
+	"\fBoundaryRule\x12\x17\n" +
+	"\arule_id\x18\x01 \x01(\x04R\x06ruleId\x12.\n" +
+	"\x04spec\x18\x02 \x01(\v2\x1a.osmia.v1.BoundaryRuleSpecR\x04spec\x12#\n" +
+	"\rskipped_count\x18\x03 \x01(\x04R\fskippedCount\x12#\n" +
+	"\rmatched_count\x18\x04 \x01(\x04R\fmatchedCount\x12\x1c\n" +
+	"\texhausted\x18\x05 \x01(\bR\texhausted\"E\n" +
+	"\x17AddBoundaryRuleResponse\x12*\n" +
+	"\x04rule\x18\x01 \x01(\v2\x16.osmia.v1.BoundaryRuleR\x04rule\"\x1c\n" +
+	"\x1aRemoveBoundaryRuleResponse\"\x1a\n" +
+	"\x18ListBoundaryRulesRequest\"I\n" +
+	"\x19ListBoundaryRulesResponse\x12,\n" +
+	"\x05rules\x18\x01 \x03(\v2\x16.osmia.v1.BoundaryRuleR\x05rules\"\x1c\n" +
+	"\x1aClearBoundaryRulesResponse*h\n" +
 	"\bTxTarget\x12\x19\n" +
 	"\x15TX_TARGET_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rTX_TARGET_ANY\x10\x01\x12\x19\n" +
@@ -1031,12 +1317,16 @@ const file_osmia_v1_test_service_proto_rawDesc = "" +
 	"\x13CommitBoundaryStage\x12%\n" +
 	"!COMMIT_BOUNDARY_STAGE_UNSPECIFIED\x10\x00\x12'\n" +
 	"#COMMIT_BOUNDARY_STAGE_BEFORE_COMMIT\x10\x01\x12&\n" +
-	"\"COMMIT_BOUNDARY_STAGE_AFTER_COMMIT\x10\x022\xbd\x02\n" +
+	"\"COMMIT_BOUNDARY_STAGE_AFTER_COMMIT\x10\x022\xb5\x05\n" +
 	"\vTestService\x12M\n" +
 	"\fAdvanceClock\x12\x1d.osmia.v1.AdvanceClockRequest\x1a\x1e.osmia.v1.AdvanceClockResponse\x12J\n" +
 	"\vFreezeClock\x12\x1c.osmia.v1.FreezeClockRequest\x1a\x1d.osmia.v1.FreezeClockResponse\x12P\n" +
 	"\rUnfreezeClock\x12\x1e.osmia.v1.UnfreezeClockRequest\x1a\x1f.osmia.v1.UnfreezeClockResponse\x12A\n" +
-	"\bGetClock\x12\x19.osmia.v1.GetClockRequest\x1a\x1a.osmia.v1.GetClockResponseB\x99\x01\n" +
+	"\bGetClock\x12\x19.osmia.v1.GetClockRequest\x1a\x1a.osmia.v1.GetClockResponse\x12V\n" +
+	"\x0fAddBoundaryRule\x12 .osmia.v1.AddBoundaryRuleRequest\x1a!.osmia.v1.AddBoundaryRuleResponse\x12_\n" +
+	"\x12RemoveBoundaryRule\x12#.osmia.v1.RemoveBoundaryRuleRequest\x1a$.osmia.v1.RemoveBoundaryRuleResponse\x12\\\n" +
+	"\x11ListBoundaryRules\x12\".osmia.v1.ListBoundaryRulesRequest\x1a#.osmia.v1.ListBoundaryRulesResponse\x12_\n" +
+	"\x12ClearBoundaryRules\x12#.osmia.v1.ClearBoundaryRulesRequest\x1a$.osmia.v1.ClearBoundaryRulesResponseB\x99\x01\n" +
 	"\fcom.osmia.v1B\x10TestServiceProtoP\x01Z6github.com/osmiadb/osmia/internal/gen/osmia/v1;osmiav1\xa2\x02\x03OXX\xaa\x02\bOsmia.V1\xca\x02\bOsmia\\V1\xe2\x02\x14Osmia\\V1\\GPBMetadata\xea\x02\tOsmia::V1b\x06proto3"
 
 var (
@@ -1052,56 +1342,73 @@ func file_osmia_v1_test_service_proto_rawDescGZIP() []byte {
 }
 
 var file_osmia_v1_test_service_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_osmia_v1_test_service_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_osmia_v1_test_service_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_osmia_v1_test_service_proto_goTypes = []any{
-	(TxTarget)(0),                     // 0: osmia.v1.TxTarget
-	(CommitBoundaryStage)(0),          // 1: osmia.v1.CommitBoundaryStage
-	(*AdvanceClockRequest)(nil),       // 2: osmia.v1.AdvanceClockRequest
-	(*AdvanceClockResponse)(nil),      // 3: osmia.v1.AdvanceClockResponse
-	(*FreezeClockRequest)(nil),        // 4: osmia.v1.FreezeClockRequest
-	(*FreezeClockResponse)(nil),       // 5: osmia.v1.FreezeClockResponse
-	(*UnfreezeClockRequest)(nil),      // 6: osmia.v1.UnfreezeClockRequest
-	(*UnfreezeClockResponse)(nil),     // 7: osmia.v1.UnfreezeClockResponse
-	(*GetClockRequest)(nil),           // 8: osmia.v1.GetClockRequest
-	(*GetClockResponse)(nil),          // 9: osmia.v1.GetClockResponse
-	(*TxConflictInjection)(nil),       // 10: osmia.v1.TxConflictInjection
-	(*CommitUnknownInjection)(nil),    // 11: osmia.v1.CommitUnknownInjection
-	(*ExtendBlockInjection)(nil),      // 12: osmia.v1.ExtendBlockInjection
-	(*BoundaryRuleSpec)(nil),          // 13: osmia.v1.BoundaryRuleSpec
-	(*AddBoundaryRuleRequest)(nil),    // 14: osmia.v1.AddBoundaryRuleRequest
-	(*RemoveBoundaryRuleRequest)(nil), // 15: osmia.v1.RemoveBoundaryRuleRequest
-	(*ClearBoundaryRulesRequest)(nil), // 16: osmia.v1.ClearBoundaryRulesRequest
-	(*durationpb.Duration)(nil),       // 17: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),     // 18: google.protobuf.Timestamp
-	(*TenantKey)(nil),                 // 19: osmia.v1.TenantKey
+	(TxTarget)(0),                      // 0: osmia.v1.TxTarget
+	(CommitBoundaryStage)(0),           // 1: osmia.v1.CommitBoundaryStage
+	(*AdvanceClockRequest)(nil),        // 2: osmia.v1.AdvanceClockRequest
+	(*AdvanceClockResponse)(nil),       // 3: osmia.v1.AdvanceClockResponse
+	(*FreezeClockRequest)(nil),         // 4: osmia.v1.FreezeClockRequest
+	(*FreezeClockResponse)(nil),        // 5: osmia.v1.FreezeClockResponse
+	(*UnfreezeClockRequest)(nil),       // 6: osmia.v1.UnfreezeClockRequest
+	(*UnfreezeClockResponse)(nil),      // 7: osmia.v1.UnfreezeClockResponse
+	(*GetClockRequest)(nil),            // 8: osmia.v1.GetClockRequest
+	(*GetClockResponse)(nil),           // 9: osmia.v1.GetClockResponse
+	(*TxConflictInjection)(nil),        // 10: osmia.v1.TxConflictInjection
+	(*CommitUnknownInjection)(nil),     // 11: osmia.v1.CommitUnknownInjection
+	(*ExtendBlockInjection)(nil),       // 12: osmia.v1.ExtendBlockInjection
+	(*BoundaryRuleSpec)(nil),           // 13: osmia.v1.BoundaryRuleSpec
+	(*AddBoundaryRuleRequest)(nil),     // 14: osmia.v1.AddBoundaryRuleRequest
+	(*RemoveBoundaryRuleRequest)(nil),  // 15: osmia.v1.RemoveBoundaryRuleRequest
+	(*ClearBoundaryRulesRequest)(nil),  // 16: osmia.v1.ClearBoundaryRulesRequest
+	(*BoundaryRule)(nil),               // 17: osmia.v1.BoundaryRule
+	(*AddBoundaryRuleResponse)(nil),    // 18: osmia.v1.AddBoundaryRuleResponse
+	(*RemoveBoundaryRuleResponse)(nil), // 19: osmia.v1.RemoveBoundaryRuleResponse
+	(*ListBoundaryRulesRequest)(nil),   // 20: osmia.v1.ListBoundaryRulesRequest
+	(*ListBoundaryRulesResponse)(nil),  // 21: osmia.v1.ListBoundaryRulesResponse
+	(*ClearBoundaryRulesResponse)(nil), // 22: osmia.v1.ClearBoundaryRulesResponse
+	(*durationpb.Duration)(nil),        // 23: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),      // 24: google.protobuf.Timestamp
+	(*TenantKey)(nil),                  // 25: osmia.v1.TenantKey
 }
 var file_osmia_v1_test_service_proto_depIdxs = []int32{
-	17, // 0: osmia.v1.AdvanceClockRequest.delta:type_name -> google.protobuf.Duration
-	18, // 1: osmia.v1.AdvanceClockResponse.now:type_name -> google.protobuf.Timestamp
-	18, // 2: osmia.v1.FreezeClockResponse.now:type_name -> google.protobuf.Timestamp
-	18, // 3: osmia.v1.UnfreezeClockResponse.now:type_name -> google.protobuf.Timestamp
-	18, // 4: osmia.v1.GetClockResponse.now:type_name -> google.protobuf.Timestamp
+	23, // 0: osmia.v1.AdvanceClockRequest.delta:type_name -> google.protobuf.Duration
+	24, // 1: osmia.v1.AdvanceClockResponse.now:type_name -> google.protobuf.Timestamp
+	24, // 2: osmia.v1.FreezeClockResponse.now:type_name -> google.protobuf.Timestamp
+	24, // 3: osmia.v1.UnfreezeClockResponse.now:type_name -> google.protobuf.Timestamp
+	24, // 4: osmia.v1.GetClockResponse.now:type_name -> google.protobuf.Timestamp
 	0,  // 5: osmia.v1.TxConflictInjection.target:type_name -> osmia.v1.TxTarget
 	0,  // 6: osmia.v1.CommitUnknownInjection.target:type_name -> osmia.v1.TxTarget
 	1,  // 7: osmia.v1.CommitUnknownInjection.stage:type_name -> osmia.v1.CommitBoundaryStage
-	19, // 8: osmia.v1.BoundaryRuleSpec.tenant:type_name -> osmia.v1.TenantKey
+	25, // 8: osmia.v1.BoundaryRuleSpec.tenant:type_name -> osmia.v1.TenantKey
 	10, // 9: osmia.v1.BoundaryRuleSpec.tx_conflict:type_name -> osmia.v1.TxConflictInjection
 	11, // 10: osmia.v1.BoundaryRuleSpec.commit_unknown:type_name -> osmia.v1.CommitUnknownInjection
 	12, // 11: osmia.v1.BoundaryRuleSpec.extend_block:type_name -> osmia.v1.ExtendBlockInjection
 	13, // 12: osmia.v1.AddBoundaryRuleRequest.spec:type_name -> osmia.v1.BoundaryRuleSpec
-	2,  // 13: osmia.v1.TestService.AdvanceClock:input_type -> osmia.v1.AdvanceClockRequest
-	4,  // 14: osmia.v1.TestService.FreezeClock:input_type -> osmia.v1.FreezeClockRequest
-	6,  // 15: osmia.v1.TestService.UnfreezeClock:input_type -> osmia.v1.UnfreezeClockRequest
-	8,  // 16: osmia.v1.TestService.GetClock:input_type -> osmia.v1.GetClockRequest
-	3,  // 17: osmia.v1.TestService.AdvanceClock:output_type -> osmia.v1.AdvanceClockResponse
-	5,  // 18: osmia.v1.TestService.FreezeClock:output_type -> osmia.v1.FreezeClockResponse
-	7,  // 19: osmia.v1.TestService.UnfreezeClock:output_type -> osmia.v1.UnfreezeClockResponse
-	9,  // 20: osmia.v1.TestService.GetClock:output_type -> osmia.v1.GetClockResponse
-	17, // [17:21] is the sub-list for method output_type
-	13, // [13:17] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	13, // 13: osmia.v1.BoundaryRule.spec:type_name -> osmia.v1.BoundaryRuleSpec
+	17, // 14: osmia.v1.AddBoundaryRuleResponse.rule:type_name -> osmia.v1.BoundaryRule
+	17, // 15: osmia.v1.ListBoundaryRulesResponse.rules:type_name -> osmia.v1.BoundaryRule
+	2,  // 16: osmia.v1.TestService.AdvanceClock:input_type -> osmia.v1.AdvanceClockRequest
+	4,  // 17: osmia.v1.TestService.FreezeClock:input_type -> osmia.v1.FreezeClockRequest
+	6,  // 18: osmia.v1.TestService.UnfreezeClock:input_type -> osmia.v1.UnfreezeClockRequest
+	8,  // 19: osmia.v1.TestService.GetClock:input_type -> osmia.v1.GetClockRequest
+	14, // 20: osmia.v1.TestService.AddBoundaryRule:input_type -> osmia.v1.AddBoundaryRuleRequest
+	15, // 21: osmia.v1.TestService.RemoveBoundaryRule:input_type -> osmia.v1.RemoveBoundaryRuleRequest
+	20, // 22: osmia.v1.TestService.ListBoundaryRules:input_type -> osmia.v1.ListBoundaryRulesRequest
+	16, // 23: osmia.v1.TestService.ClearBoundaryRules:input_type -> osmia.v1.ClearBoundaryRulesRequest
+	3,  // 24: osmia.v1.TestService.AdvanceClock:output_type -> osmia.v1.AdvanceClockResponse
+	5,  // 25: osmia.v1.TestService.FreezeClock:output_type -> osmia.v1.FreezeClockResponse
+	7,  // 26: osmia.v1.TestService.UnfreezeClock:output_type -> osmia.v1.UnfreezeClockResponse
+	9,  // 27: osmia.v1.TestService.GetClock:output_type -> osmia.v1.GetClockResponse
+	18, // 28: osmia.v1.TestService.AddBoundaryRule:output_type -> osmia.v1.AddBoundaryRuleResponse
+	19, // 29: osmia.v1.TestService.RemoveBoundaryRule:output_type -> osmia.v1.RemoveBoundaryRuleResponse
+	21, // 30: osmia.v1.TestService.ListBoundaryRules:output_type -> osmia.v1.ListBoundaryRulesResponse
+	22, // 31: osmia.v1.TestService.ClearBoundaryRules:output_type -> osmia.v1.ClearBoundaryRulesResponse
+	24, // [24:32] is the sub-list for method output_type
+	16, // [16:24] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_test_service_proto_init() }
@@ -1127,7 +1434,7 @@ func file_osmia_v1_test_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_v1_test_service_proto_rawDesc), len(file_osmia_v1_test_service_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   15,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

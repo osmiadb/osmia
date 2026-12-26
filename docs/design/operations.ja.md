@@ -359,4 +359,5 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
   * `UnfreezeClock` は、止めた仮想時計を、止まっている時刻から、実時間とともに進め直す。止めていた間の実時間は、足さない。動いている仮想時計への `UnfreezeClock` は、何も変えない。
   * `GetClock` は、仮想時計の時刻と、止まっているかどうかを返す。仮想時計を動かさず、時間駆動の遷移も起こさない。
   * 境目の時刻にちょうど合わせるには、止めた仮想時計の時刻から目標の時刻までの差を、`AdvanceClock` に渡す。時刻を指定して合わせる操作を持たないのは、サーバーが起動した時点の時刻でエントリをコミットするためである。固定の日時を書いたテストは、その日時を過ぎると、仮想時計を戻せずに失敗するようになる。
+* **境界注入ルール：** `--in-memory` で起動したインスタンスの `TestService` で、`AddBoundaryRule`、`RemoveBoundaryRule`、`ListBoundaryRules`、`ClearBoundaryRules` により、Layer 1 の `TX_CONFLICT`、`COMMIT_RESULT_UNKNOWN`（`BEFORE_COMMIT` / `AFTER_COMMIT`）、および `(target, tenant)` 単位の `Extend` 拒否（`LEADER_UNAVAILABLE`）を決定論的に注入できる（[テスト用サービス](api.ja.md#テスト用サービス)）。`FreezeClock` と `AdvanceClock` を組み合わせると、実時間を待たずに `ack_wait` や `VISIBLE AFTER` リースの期限切れを再現できる。登録済みルール数（使い切ったルールを含む）を示すゲージ `osmia_test_boundary_rules` は `--in-memory` 起動時のみ登録・出力し、通常起動では出力しない。
 * **代役サーバー（`osmia-sdk-testserver`）：** トランスポート切断や未知フィールドなどのワイヤレベルの境界応答を台本どおりに返す単体バイナリである。契約は[テスト支援](sdk.ja.md#テスト支援)にある。

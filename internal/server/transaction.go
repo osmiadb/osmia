@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
@@ -91,17 +92,31 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if cause := s.evictErr(ts); cause != nil {
 		return cause
 	}
-	var end queryprocessor.End
+	var matchedTenants []boundary.TenantFilter
+	end := queryprocessor.Rollback
 	var wm string
 	b.SetWatermark = func(w string) { wm = w }
-	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
+	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
 		if err := s.sendTx(ctx, ts, stream, begun); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		end, err = s.runSteps(ctx, ts, stream, tx)
-		return end, err
+		stepEnd, err := s.runSteps(ctx, ts, stream, tx)
+		if err != nil {
+			return queryprocessor.Rollback, err
+		}
+		if stepEnd == queryprocessor.Commit && !b.ReadOnly && s.boundary != nil && s.boundary.HasActive() {
+			matchedTenants, err = s.resolveMatchedRuleTenants(ctx, l, b.Tenant)
+			if err != nil {
+				return queryprocessor.Rollback, err
+			}
+			if ierr := s.boundary.MatchPreCommit(boundary.TxInteractive, matchedTenants, b.Tag); ierr != nil {
+				return queryprocessor.Rollback, ierr
+			}
+		}
+		end = stepEnd
+		return end, nil
 	})
 	if err != nil {
 		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {
@@ -129,6 +144,11 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	if end == queryprocessor.Rollback {
 		return nil
+	}
+	if !b.ReadOnly && s.boundary != nil {
+		if ierr := s.boundary.MatchAfterCommit(boundary.TxInteractive, matchedTenants, b.Tag); ierr != nil {
+			return ierr
+		}
 	}
 	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{Watermark: wm}}})
 }

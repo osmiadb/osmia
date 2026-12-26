@@ -355,6 +355,7 @@ metadata_fields {
   values: "consume_streams_in_progress"
   values: "outbox"
   values: "clone_streams_in_progress"
+  values: "test_boundary_rules"
 }
 metadata_fields {
   name: "jobId"

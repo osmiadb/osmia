@@ -123,6 +123,21 @@ func TestTestServiceRefusesAServerWithoutInMemory(t *testing.T) {
 			got = append(got, record(t, "UnfreezeClock", un, err))
 			rd, err := cl.test.GetClock(t.Context(), &osmiav1.GetClockRequest{})
 			got = append(got, record(t, "GetClock", rd, err))
+			ab, err := cl.test.AddBoundaryRule(t.Context(), &osmiav1.AddBoundaryRuleRequest{
+				Spec: &osmiav1.BoundaryRuleSpec{
+					Count: &osmiav1.BoundaryRuleSpec_Unlimited{Unlimited: true},
+					Effect: &osmiav1.BoundaryRuleSpec_TxConflict{
+						TxConflict: &osmiav1.TxConflictInjection{Target: osmiav1.TxTarget_TX_TARGET_ANY},
+					},
+				},
+			})
+			got = append(got, record(t, "AddBoundaryRule", ab, err))
+			rb, err := cl.test.RemoveBoundaryRule(t.Context(), &osmiav1.RemoveBoundaryRuleRequest{RuleId: 1})
+			got = append(got, record(t, "RemoveBoundaryRule", rb, err))
+			lb, err := cl.test.ListBoundaryRules(t.Context(), &osmiav1.ListBoundaryRulesRequest{})
+			got = append(got, record(t, "ListBoundaryRules", lb, err))
+			cb, err := cl.test.ClearBoundaryRules(t.Context(), &osmiav1.ClearBoundaryRulesRequest{})
+			got = append(got, record(t, "ClearBoundaryRules", cb, err))
 			for _, o := range got {
 				if o.code != connect.CodeFailedPrecondition || o.reason != "INVALID_STATE" || len(o.metadata) != 0 {
 					t.Errorf("%s on a server without --in-memory = %+v, want FAILED_PRECONDITION with INVALID_STATE and no metadata", o.method, o)

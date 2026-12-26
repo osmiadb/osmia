@@ -66,6 +66,7 @@
 | カタログ全体 | 64 MiB | カタログのメモリ。カタログは版ごとに持ち、すべての文が読む | テーブル 1 つの定義は 2〜5 KB なので、1 万を超えるテーブルが入る |
 | テーブルとその他のオブジェクトの数 | 上限なし | — | カタログのメモリは、カタログ全体の大きさで抑える |
 | 1 インスタンスあたりのテナント型（`CREATE TENANT TYPE`）の数 | 64 | `ShardMap`・権限検査・システムビューが扱うテナント軸の数 | 独立したテナント軸（組織・店舗・顧客など）は通常数個であり、索引数やノードあたりシャード数の上限と同じ 64 にして覚える数を 1 つにする |
+| テスト境界注入ルール（`--in-memory` 時の `TestService`、1 インスタンスあたり） | 64 | サーバーのメモリとトランザクション／`Extend` ごとの照合コスト | 索引数やテナント型数と同じ 64 に揃える。使い切ったルールも含めて数え、65 件目は `SIZE_LIMIT_EXCEEDED`（`limit` は `test_boundary_rules`）で断る。現在の数は `osmia_test_boundary_rules` で分かる |
 | 1 インスタンスあたりの外部 JWT 発行元（`TOKEN ISSUER`）の数 | 64 | 認証スナップショット・発行元ごとの JWKS キャッシュと定期再取得の数 | 「テーブルとその他のオブジェクトの数」に上限がない規則の明示的な例外（`CREATE TENANT TYPE` と同じ 64）。超過は `INVALID_VALUE` とし、現在の数は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で分かる |
 | `TOKEN ISSUER` の `subject`・JWT の `sub` | 1 KiB（1,024 バイト） | `tenant_fence` 記録・`system.token_issuers`・監査イベントの大きさ | 空でない妥当な UTF-8。`NAK`・`DEFER`・`TERM` の理由と同じ 1 KiB に揃える。DDL と `auth.toml` での違反は `INVALID_VALUE`、JWT 認証では 12 段階目（`claim_invalid`）で拒否する |
 | 1 つの JWKS ドキュメントの鍵数 | 64 | 各ノードの発行元別 JWKS キャッシュのメモリと署名検証時の走査コスト | 公開鍵のローテーションに必要な鍵数は数個であり、ノードあたりシャード数や `TOKEN ISSUER` 数と同じ 64 に揃える。超過したドキュメントは取得失敗とし、状態は [`system.token_issuer_stats`](system-views.ja.md#systemtoken_issuer_stats) の `jwks_fetch_failing` で分かる |

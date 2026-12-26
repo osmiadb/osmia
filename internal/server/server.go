@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
@@ -123,6 +124,19 @@ func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handl
 	})
 	db := newDatabaseService(d, reg, gate, cs, cg, sessions)
 	ts := newTestService(d, gate, sessions)
+	if _, isVirtual := d.Clock.(*clock.Virtual); isVirtual {
+		b := boundary.New()
+		db.boundary = b
+		ts.boundary = b
+		if reg != nil {
+			if err := metrics.ObserveTestBoundaryRules(reg, b.Count); err != nil {
+				if d.Halt != nil {
+					_ = d.Halt.Stop(context.Background(), err)
+				}
+				panic(err)
+			}
+		}
+	}
 	hs := newHTTPServer(d, reg, cs, cg, gate, db, ts)
 	hs.Handler = wrap(hs.Handler)
 	lc := lifecycle.New(lifecycle.Deps{

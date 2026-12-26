@@ -15,8 +15,13 @@
 //     the projection at least at that LSN.
 //   - An entry that touches neither catalog nor SHARED table data advances only
 //     the in-memory published LSN and catalog version without writing a batch.
-//   - Rebuild replaces the store from a GlobalState snapshot and resets the
-//     write history floor before publishing when resetHistory is true.
+//   - Rebuild replaces the store from a GlobalState snapshot, flushes the
+//     store once bytes written since the last flush reach the memtable size
+//     (capped by the Pool memtable limit when set) so bulk loads stay bounded
+//     without waiting inside kv.Store.Write, and resets the write history floor
+//     before publishing when resetHistory is true. The first batch clears the
+//     root before any partial flush runs, so an interrupted rebuild is rebuilt
+//     by the next Open.
 //   - CommitShared holds a tenant RefTicket across catch-up, history conflict
 //     checking, and commit until the shard applies the committed entry.
 package refkv
@@ -41,6 +46,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -65,6 +71,7 @@ var errStop = errors.New("stop the scan")
 // Store is the projection of the Global Shard's catalog and SHARED tables.
 type Store struct {
 	store   *kv.EngineStore
+	pool    *kv.Pool
 	history *commithistory.CommitHistory
 	mem     *memlimit.Account
 
@@ -137,7 +144,7 @@ func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *mem
 		mem.Close()
 		return nil, fmt.Errorf("open the projection of the SHARED tables in %s: %w", dir, err)
 	}
-	r := &Store{store: store, mem: mem}
+	r := &Store{store: store, pool: opts.Pool, mem: mem}
 	rec, err := store.Applied()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("read the root of the projection of the SHARED tables: %w", err), r.Close())
@@ -201,9 +208,24 @@ func (s *Store) loadShared() error {
 	return nil
 }
 
+// rebuildFlushBytes returns the threshold of bytes written during Rebuild
+// after which Rebuild calls s.store.Flush.
+func (s *Store) rebuildFlushBytes() int {
+	limit := storagefixed.MemtableSize
+	if s.pool != nil {
+		if pl := s.pool.Stats().MemtableLimit; pl > 0 && pl < limit {
+			limit = pl
+		}
+	}
+	return int(max(limit, 1))
+}
+
 // Rebuild replaces the projection with the catalog and SHARED tables of v.
 // When resetHistory is true, the write history floor resets to v.LSN() before
-// publishing. An interrupted rebuild clears the root so the next Open rebuilds.
+// publishing. Rebuild flushes the underlying store whenever bytes written since
+// the last flush reach the memtable size (capped by the Pool memtable limit
+// when set). An interrupted rebuild clears the root before any partial flush
+// so the next Open rebuilds.
 func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -216,18 +238,28 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 		b.DeleteRange([]byte{0}, nil)
 		b.SetApplied(nil)
 	}
-	size := 0
+	flushAt := s.rebuildFlushBytes()
+	batchLimit := min(batchBytes, flushAt)
+	size, sinceFlush := 0, 0
 	write := func() error {
+		written := size
 		if err := s.store.Write(&b); err != nil {
 			return fmt.Errorf("rebuild the projection of the SHARED tables at LSN %d: %w", v.LSN(), err)
 		}
 		b, size = kv.Batch{}, 0
+		sinceFlush += written
+		if sinceFlush >= flushAt {
+			if err := s.store.Flush(); err != nil {
+				return fmt.Errorf("rebuild the projection of the SHARED tables at LSN %d: %w", v.LSN(), err)
+			}
+			sinceFlush = 0
+		}
 		return nil
 	}
 	put := func(key, value []byte) error {
 		b.Set(key, value)
 		size += len(key) + len(value)
-		if size >= batchBytes {
+		if size >= batchLimit {
 			return write()
 		}
 		return nil

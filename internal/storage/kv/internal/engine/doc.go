@@ -480,8 +480,8 @@
 // RowSlices end.
 //
 // RowUrgent comes before the merges, so that the deleted data leaves the disk
-// in its time also when the writes keep level 0 full: then the flush and
-// Write wait for the urgent rewrites. RowSlices comes before them too, so that
+// in its time also when the writes keep level 0 full: then the flush waits
+// for the urgent rewrites. RowSlices comes before them too, so that
 // the number of the slices, and the size of the manifest, stay bounded.
 // RowFileSlices, RowRewrite, and RowValue come after the merges, so that the
 // rewrites that are not urgent do not hold back the merges, and a merge that
@@ -792,7 +792,7 @@
 // finds breaks it in the same way, with an error that has no mark of the
 // disk. The goroutine that breaks the engine tells the owner once, through
 // OnBroken, which must not call the engine. After the break, each call
-// returns the first error, a Write or a Flush that waits returns it, and the
+// returns the first error, a Flush that waits returns it, and the
 // engine writes nothing and removes nothing. The files of a failed step stay
 // under their temporary names, and the next open removes them.
 package engine

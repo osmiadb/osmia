@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"io/fs"
 	"slices"
 	"sync/atomic"
@@ -313,4 +314,149 @@ func TestSpillGateEnsuresTempOnce(t *testing.T) {
 	if stats != 1 || mkdirs != 1 || syncs != 1 {
 		t.Fatalf("second ensureTemp calls: stat=%d mkdir=%d sync=%d, want still 1, 1, 1", stats, mkdirs, syncs)
 	}
+}
+
+func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
+	openIn := func(t *testing.T, pool *Pool, dir string) *Engine {
+		t.Helper()
+		o := options(vfs.NewMem(), testFixed(), nil)
+		o.Dir, o.Pool = dir, pool
+		return mustOpen(t, o)
+	}
+
+	t.Run("largest_active_memtable", func(t *testing.T) {
+		limit := int64(1 << 40)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		small := openIn(t, pool, "small")
+		large := openIn(t, pool, "large")
+		mustWrite(t, small, "", set("k", string(make([]byte, 1000))))
+		mustWrite(t, large, "", set("k", string(make([]byte, 9000))))
+		limit = pool.MemtableBytes()
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if large.versions.frozen == nil || small.versions.frozen != nil {
+			t.Fatalf("large frozen=%t small frozen=%t, want true, false", large.versions.frozen != nil, small.versions.frozen != nil)
+		}
+	})
+
+	t.Run("tie_break_by_store_id", func(t *testing.T) {
+		limit := int64(1 << 40)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		first := openIn(t, pool, "first")
+		second := openIn(t, pool, "second")
+		if first.storeID >= second.storeID {
+			t.Fatalf("expected first.storeID (%d) < second.storeID (%d)", first.storeID, second.storeID)
+		}
+		payload := string(make([]byte, 4000))
+		mustWrite(t, first, "", set("k", payload))
+		mustWrite(t, second, "", set("k", payload))
+		limit = pool.MemtableBytes()
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if first.versions.frozen == nil || second.versions.frozen != nil {
+			t.Fatalf("first frozen=%t second frozen=%t, want true, false", first.versions.frozen != nil, second.versions.frozen != nil)
+		}
+	})
+
+	t.Run("half_limit_threshold", func(t *testing.T) {
+		limit := int64(1400)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		eActive := openIn(t, pool, "active")
+		eFrozen := openIn(t, pool, "frozen")
+		// Seed a real batch so Freeze actually freezes if MakeRoom selects eActive.
+		mustWrite(t, eActive, "", set("k", "v"))
+		pool.mem.set(eActive, 699, 0, false)
+		pool.mem.set(eFrozen, 0, 701, true)
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if eActive.versions.frozen != nil {
+			t.Fatal("MakeRoom froze active memtable when active total was below half of the limit")
+		}
+		// At exactly half of the limit (700/1400), MakeRoom freezes the active victim.
+		pool.mem.set(eActive, 700, 0, false)
+		pool.mem.set(eFrozen, 0, 700, true)
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if eActive.versions.frozen == nil {
+			t.Fatal("MakeRoom did not freeze active memtable when active total reached half of the limit")
+		}
+	})
+
+	t.Run("skip_store_with_frozen_memtable", func(t *testing.T) {
+		limit := int64(1 << 40)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		withFrozen := openIn(t, pool, "with_frozen")
+		withoutFrozen := openIn(t, pool, "without_frozen")
+		mustWrite(t, withFrozen, "", set("k0", "seed"))
+		if err := withFrozen.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, withFrozen, "", set("k1", string(make([]byte, 9000))))
+		mustWrite(t, withoutFrozen, "", set("k1", string(make([]byte, 2000))))
+		limit = pool.MemtableBytes()
+		if pool.MakeRoom(0) {
+			t.Fatal("MakeRoom reported room at the limit")
+		}
+		if withoutFrozen.versions.frozen == nil {
+			t.Fatal("MakeRoom did not freeze eligible store without a frozen memtable")
+		}
+	})
+}
+
+func TestOnFreedRunsOutsideEngineLocksOnBreak(t *testing.T) {
+	var fail atomic.Bool
+	fsys := &vfstest.HookFS{Base: vfs.NewMem(), OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Create(name)
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: f, OnSync: func(b vfs.File) error {
+			if fail.Load() {
+				return errors.New("injected sync failure")
+			}
+			return b.Sync()
+		}}, nil
+	}}
+	e := mustOpen(t, options(fsys, testFixed(), nil))
+	mustWrite(t, e, "", set("a", "1"))
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	e.pool.OnFreed(func() {
+		calls++
+		if !e.steps.mu.TryLock() {
+			t.Error("stepGate.mu held during OnFreed on break")
+		} else {
+			e.steps.mu.Unlock()
+		}
+		if !e.spill.mu.TryLock() {
+			t.Error("spillGate.mu held during OnFreed on break")
+		} else {
+			e.spill.mu.Unlock()
+		}
+		if !e.versions.mu.TryLock() {
+			t.Error("versionState.mu held during OnFreed on break")
+		} else {
+			e.versions.mu.Unlock()
+		}
+		if !e.writeMu.TryLock() {
+			t.Error("writeMu held during OnFreed on break")
+		} else {
+			e.writeMu.Unlock()
+		}
+	})
+	fail.Store(true)
+	_, err := e.Step()
+	if err == nil {
+		t.Fatal("Step succeeded despite injected sync failure")
+	}
+	if calls != 1 {
+		t.Fatalf("OnFreed called %d times on break, want 1", calls)
+	}
+	_ = e.Close()
 }

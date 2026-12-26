@@ -28,8 +28,6 @@ var storageComponents = map[string]Component{
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/tablekey",
-			"format/logentry",
-			"journal/gate",
 		},
 	},
 	"storage/kv/internal/base": {},

@@ -32,14 +32,57 @@ import (
 // committed entry. So the checkpoint that the Apply of an entry can make is
 // part of the stage, and the publication of the entry by the State Machine
 // is not the end of it.
-type journalRun struct {
-	applier       shardApplier
-	cp            checkpointer.Applier
-	stage         *background.Stage
+// applyGate selects how shardApplier.apply interacts with the node's WAL and
+// memory gate for one entry.
+type applyGate interface {
+	isApplyGate()
+}
+
+type (
+	ungatedApply  struct{}
+	replayedApply struct{ replay *gate.Replay }
+	takenApply    struct{ gate *gate.Gate }
+)
+
+func (ungatedApply) isApplyGate()  {}
+func (replayedApply) isApplyGate() {}
+func (takenApply) isApplyGate()    {}
+
+// replayCursor tracks startup replay bounding up to openCommitted before
+// switching to live walGate accounting.
+type replayCursor struct {
 	walGate       *gate.Gate
 	openCommitted logentry.LSN
 	replay        *gate.Replay
-	ctx           context.Context
+}
+
+func (c *replayCursor) modeFor(lsn logentry.LSN) applyGate {
+	if lsn <= c.openCommitted {
+		if c.replay != nil {
+			return replayedApply{replay: c.replay}
+		}
+		return ungatedApply{}
+	}
+	c.closeReplay()
+	if c.walGate != nil {
+		return takenApply{gate: c.walGate}
+	}
+	return ungatedApply{}
+}
+
+func (c *replayCursor) closeReplay() {
+	if c.replay != nil {
+		c.replay.Close()
+		c.replay = nil
+	}
+}
+
+type journalRun struct {
+	applier shardApplier
+	cp      checkpointer.Applier
+	stage   *background.Stage
+	gate    replayCursor
+	ctx     context.Context
 
 	mu sync.Mutex
 	// passed is the LSN of the last entry whose Apply returned, or the LSN
@@ -78,11 +121,13 @@ func newJournalRun(n *Node, sh *shardUnit, walGate *gate.Gate) *journalRun {
 		replay = gate.NewReplay(n.pool, openCommitted)
 	}
 	return &journalRun{
-		applier:       shardApplier{n: n, sh: sh},
-		passed:        sh.machine.AppliedLSN(),
-		walGate:       walGate,
-		openCommitted: openCommitted,
-		replay:        replay,
+		applier: shardApplier{n: n, sh: sh},
+		passed:  sh.machine.AppliedLSN(),
+		gate: replayCursor{
+			walGate:       walGate,
+			openCommitted: openCommitted,
+			replay:        replay,
+		},
 	}
 }
 
@@ -126,18 +171,7 @@ func (r *journalRun) AppliedLSN() logentry.LSN { return r.applier.AppliedLSN() }
 
 func (r *journalRun) Apply(ticket logentry.Ticket, data []byte) error {
 	lsn := ticket.LSN()
-	var replay *gate.Replay
-	var appliedGate *gate.Gate
-	if lsn <= r.openCommitted {
-		replay = r.replay
-	} else {
-		if r.replay != nil {
-			r.replay.Close()
-			r.replay = nil
-		}
-		appliedGate = r.walGate
-	}
-	if err := r.applier.apply(r.ctx, ticket, data, r.cp, replay, appliedGate); err != nil {
+	if err := r.applier.apply(r.ctx, ticket, data, r.cp, r.gate.modeFor(lsn)); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -287,7 +321,7 @@ func (a *shardApplier) AppliedLSN() logentry.LSN {
 	return a.sh.machine.AppliedLSN()
 }
 
-func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data []byte, cp checkpointer.Applier, replay *gate.Replay, appliedGate *gate.Gate) error {
+func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data []byte, cp checkpointer.Applier, mode applyGate) error {
 	lsn := ticket.LSN()
 	sh := a.sh
 	n := a.n
@@ -304,14 +338,18 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 	if sh != n.meta && testport.Enabled {
 		testport.Stall(testport.Clock, testport.WatchApplyHold)
 	}
-	if replay != nil {
+	switch g := mode.(type) {
+	case replayedApply:
 		var storeErr func() error
 		if kvStore, _ := sh.machine.Layers(); kvStore != nil {
 			storeErr = kvStore.Broken
 		}
-		if err := replay.Wait(ctx, lsn, storeErr); err != nil {
+		if err := g.replay.Wait(ctx, lsn, storeErr); err != nil {
 			return err
 		}
+	case takenApply, ungatedApply:
+	default:
+		panic(fmt.Sprintf("unexpected apply gate mode %T", mode))
 	}
 	sh.applyMu.Lock()
 	if n.stats != nil && decErr == nil {
@@ -338,8 +376,12 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 	if err != nil {
 		return err
 	}
-	if appliedGate != nil {
-		appliedGate.Applied(gate.EntryBytes(data))
+	switch g := mode.(type) {
+	case takenApply:
+		g.gate.Applied(gate.EntryBytes(data))
+	case replayedApply, ungatedApply:
+	default:
+		panic(fmt.Sprintf("unexpected apply gate mode %T", mode))
 	}
 	if sh == n.global && decErr == nil {
 		n.watches.OnRefApplied(refApplied.Root.Published, ids.CatalogVersion(refApplied.Root.Catalog), refApplied.Writes)
@@ -435,28 +477,20 @@ func (n *Node) applyCommitted() error {
 	for _, sh := range n.shards {
 		target := sh.log.CommittedLSN()
 		if sh.machine.AppliedLSN() >= target {
-			if sh.run.replay != nil {
-				sh.run.replay.Close()
-				sh.run.replay = nil
-			}
+			sh.run.gate.closeReplay()
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		err := sh.log.Run(ctx, &untilApplied{
-			applier:       shardApplier{n: n, sh: sh},
-			cp:            n.checkpointer,
-			ctx:           ctx,
-			walGate:       sh.run.walGate,
-			openCommitted: sh.run.openCommitted,
-			replay:        sh.run.replay,
-			target:        target,
-			done:          cancel,
+			applier: shardApplier{n: n, sh: sh},
+			cp:      n.checkpointer,
+			ctx:     ctx,
+			gate:    &sh.run.gate,
+			target:  target,
+			done:    cancel,
 		})
 		cancel()
-		if sh.run.replay != nil {
-			sh.run.replay.Close()
-			sh.run.replay = nil
-		}
+		sh.run.gate.closeReplay()
 		if !errors.Is(err, context.Canceled) || sh.machine.AppliedLSN() < target {
 			return fmt.Errorf("pass the committed entries on shard %q up to LSN %d to the state machine before the checkpoint: %w", sh.id, target, err)
 		}
@@ -465,14 +499,12 @@ func (n *Node) applyCommitted() error {
 }
 
 type untilApplied struct {
-	applier       shardApplier
-	cp            checkpointer.Applier
-	ctx           context.Context
-	walGate       *gate.Gate
-	openCommitted logentry.LSN
-	replay        *gate.Replay
-	target        logentry.LSN
-	done          func()
+	applier shardApplier
+	cp      checkpointer.Applier
+	ctx     context.Context
+	gate    *replayCursor
+	target  logentry.LSN
+	done    func()
 }
 
 func (u *untilApplied) AppliedLSN() logentry.LSN { return u.applier.AppliedLSN() }
@@ -484,19 +516,7 @@ func (u *untilApplied) InstallSnapshot(snap journal.Snapshot) error {
 }
 
 func (u *untilApplied) Apply(ticket logentry.Ticket, data []byte) error {
-	lsn := ticket.LSN()
-	var replay *gate.Replay
-	var appliedGate *gate.Gate
-	if lsn <= u.openCommitted {
-		replay = u.replay
-	} else {
-		if u.replay != nil {
-			u.replay.Close()
-			u.replay = nil
-		}
-		appliedGate = u.walGate
-	}
-	err := u.applier.apply(u.ctx, ticket, data, u.cp, replay, appliedGate)
+	err := u.applier.apply(u.ctx, ticket, data, u.cp, u.gate.modeFor(ticket.LSN()))
 	if u.AppliedLSN() >= u.target {
 		u.done()
 	}

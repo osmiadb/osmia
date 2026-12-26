@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,48 +98,50 @@ func runReplayBoundCase(t *testing.T, memoryBudget, walBytes, wantLimit int64, c
 	}
 	slack := int64(len(n.shards)) * (maxEntry + 64<<10)
 	var peak atomic.Int64
-	stopSample := make(chan struct{})
-	sampler := testworkers.Start(1, func(int) error {
+	recordPeak := func() {
+		used := n.pool.Stats().MemtableBytes
 		for {
-			used := n.pool.Stats().MemtableBytes
-			for {
-				cur := peak.Load()
-				if used <= cur || peak.CompareAndSwap(cur, used) {
-					break
-				}
-			}
-			select {
-			case <-stopSample:
-				return nil
-			default:
-			}
-		}
-	})
-	if closeMidReplay {
-		var appliedBeforeClose logentry.LSN
-		for {
-			appliedBeforeClose = n.global.machine.AppliedLSN()
-			if appliedBeforeClose > 0 {
+			cur := peak.Load()
+			if used <= cur || peak.CompareAndSwap(cur, used) {
 				break
 			}
 		}
+	}
+	n.pool.OnFreed(recordPeak)
+	var stopSample atomic.Bool
+	sampler := testworkers.Start(1, func(int) error {
+		for !stopSample.Load() {
+			recordPeak()
+			runtime.Gosched()
+		}
+		recordPeak()
+		return nil
+	})
+	if closeMidReplay {
+		<-n.global.machine.Views().Wait(1)
+		appliedBeforeClose, vErr := n.global.machine.Views().Applied()
+		if vErr != nil {
+			stopSample.Store(true)
+			_ = sampler.Wait()
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Views.Applied: %v", vErr)
+		}
 		if appliedBeforeClose >= lastLSN {
-			close(stopSample)
+			stopSample.Store(true)
 			_ = sampler.Wait()
 			_ = n.Close(context.Background(), false)
 			t.Fatalf("replay finished (%d/%d) before Close could run mid-replay", appliedBeforeClose, lastLSN)
 		}
 		err = n.Close(context.Background(), true)
-		close(stopSample)
+		stopSample.Store(true)
 		_ = sampler.Wait()
 		if err != nil {
 			t.Fatalf("Close mid-replay: %v", err)
 		}
 		t.Logf("closed mid-replay at LSN %d / %d, peak=%d limit=%d", appliedBeforeClose, lastLSN, peak.Load(), wantLimit)
 	} else {
-		for n.global.machine.AppliedLSN() < lastLSN {
-		}
-		close(stopSample)
+		<-n.global.machine.Views().Wait(lastLSN)
+		stopSample.Store(true)
 		_ = sampler.Wait()
 		if err := n.Close(context.Background(), false); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -197,8 +200,7 @@ func TestStartupReplayBoundsAndPostReplayGate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for n.global.machine.AppliedLSN() < lastLSN {
-		}
+		<-n.global.machine.Views().Wait(lastLSN)
 		holdSync.Store(true)
 		payload := bytes.Repeat([]byte("z"), 32<<10)
 		var sawFull bool

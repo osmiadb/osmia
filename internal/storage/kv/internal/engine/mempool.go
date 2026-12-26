@@ -35,9 +35,12 @@ type memPool struct {
 	entries []*memPoolEntry
 	used    int64
 	// broken becomes true when any store of the pool breaks or the pool
-	// closes, after which hasRoom always returns true.
-	broken  bool
-	onFreed []func()
+	// closes, after which hasRoom always returns true. notifyPending stays
+	// true between setBroken and the single outside-locks OnFreed call in
+	// notifyBroken.
+	broken        bool
+	notifyPending bool
+	onFreed       []func()
 }
 
 func newMemPool(limit func() int64) *memPool {
@@ -108,10 +111,17 @@ func (p *memPool) hasRoomLocked(limit, waiting int64) bool {
 // hasRoom reports whether memtable bytes plus waiting bytes are strictly below
 // the current pool limit, or whether the pool is broken or unlimited.
 func (p *memPool) hasRoom(waiting int64) bool {
-	limit := p.max()
+	_, _, ok := p.checkRoom(waiting)
+	return ok
+}
+
+// checkRoom returns a consistent (used, limit, ok) snapshot evaluated against
+// the same limit reading under p.mu.
+func (p *memPool) checkRoom(waiting int64) (used, limit int64, ok bool) {
+	limit = p.max()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.hasRoomLocked(limit, waiting)
+	return p.used, limit, p.hasRoomLocked(limit, waiting)
 }
 
 // makeRoom reads the limit once and, if room is absent and active memtables
@@ -169,15 +179,39 @@ func (p *memPool) notifyFreed() {
 	}
 }
 
-// markBroken disables further memory gating and invokes all registered OnFreed
-// callbacks outside p.mu.
-func (p *memPool) markBroken() {
+// setBroken disables further memory gating without invoking OnFreed
+// callbacks so callers that break under an Engine lock can fire notifyBroken
+// only after releasing all locks.
+func (p *memPool) setBroken() {
 	p.mu.Lock()
-	p.broken = true
+	if !p.broken {
+		p.broken = true
+		p.notifyPending = true
+	}
+	p.mu.Unlock()
+}
+
+// notifyBroken invokes all registered OnFreed callbacks once after setBroken,
+// outside p.mu. Callers must hold no Engine locks.
+func (p *memPool) notifyBroken() {
+	p.mu.Lock()
+	if !p.notifyPending {
+		p.mu.Unlock()
+		return
+	}
+	p.notifyPending = false
 	cbs := slices.Clone(p.onFreed)
 	p.mu.Unlock()
 	for _, fn := range cbs {
 		fn()
+	}
+}
+
+// notifyIfBroken calls notifyBroken when e has a pool and e.fs has broken.
+// Callers must hold no Engine locks.
+func notifyIfBroken(e *Engine) {
+	if e.pool != nil && e.fs.Err() != nil {
+		e.pool.mem.notifyBroken()
 	}
 }
 

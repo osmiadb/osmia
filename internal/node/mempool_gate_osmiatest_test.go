@@ -1,6 +1,6 @@
 //go:build osmiatest
 
-package kv_test
+package node
 
 import (
 	"bytes"
@@ -9,10 +9,11 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/storage/kv"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -23,9 +24,8 @@ type spyMemory struct {
 }
 
 func (s *spyMemory) HasRoom(waiting int64) bool {
-	st := s.pool.Stats()
-	ok := s.pool.HasRoom(waiting)
-	if st.MemtableBytes >= st.MemtableLimit {
+	used, limit, ok := s.pool.CheckRoom(waiting)
+	if used >= limit {
 		if ok {
 			s.acceptedWhileGE.Add(1)
 		} else {
@@ -51,27 +51,42 @@ func (s *spyMemory) OnFreed(fn func()) {
 func TestDynamicMemtableLimitStressAndRetryBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const (
-			shards      = 8
-			total       = 2400
-			perShard    = total / shards
-			highLimit   = int64(128 << 20)
-			lowLimit    = int64(128 << 10)
-			maxEntryLen = int64(399 << 10)
+			shards       = 8
+			total        = 2400
+			perShard     = total / shards
+			highLimit    = int64(128 << 20)
+			lowLimit     = int64(128 << 10)
+			memtableSize = int64(4 << 20)
+			maxEntryLen  = int64(399 << 10)
 		)
 		var limit atomic.Int64
 		limit.Store(highLimit)
-		f := base.LoadFixed(0)
-		f.MemtableSize = 4 << 20
-		pool := kv.NewPoolWithMemtables(f, limit.Load)
+		pool := kv.NewPoolWithLimit(0, limit.Load)
 		t.Cleanup(func() { _ = pool.Close() })
 		spy := &spyMemory{pool: pool}
 		g := gate.New(gate.Config{Memory: spy})
 		t.Cleanup(g.Close)
 
-		ex, clk := sharedExecutor(t)
+		clk := clock.NewVirtual(clock.Real{})
+		clk.Freeze()
+		ex := backgroundtest.New(t, clk)
 		stores := make([]*kv.EngineStore, shards)
 		for i := range shards {
-			stores[i] = openPooled(t, vfs.NewMem(), fmt.Sprintf("s%d", i), pool, ex, clk, &f, nil)
+			s, err := kv.OpenWithMemtableSize(vfs.NewMem(), fmt.Sprintf("s%d", i), kv.Options{
+				Clock:    clk,
+				Group:    func([]byte) int { return 0 },
+				Pool:     pool,
+				Executor: ex,
+			}, memtableSize)
+			if err != nil {
+				t.Fatalf("Open(s%d): %v", i, err)
+			}
+			stores[i] = s
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Errorf("Close(s%d): %v", i, err)
+				}
+			})
 		}
 
 		payloads := [][]byte{

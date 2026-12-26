@@ -60,10 +60,11 @@ type versionState struct {
 	writing bool
 	// freezeWanted asks for a freeze of the active memtable as soon as no
 	// memtable waits for its flush, no Reservation is open, and no
-	// FlushBusy.Wait call is active.
+	// FlushBusy.Wait caller holds its slot (including after returning release
+	// until the caller retries ArmHoldAtFlush or gives up).
 	freezeWanted bool
-	// changed is closed and made again at each change that a waiting Write
-	// or Flush may wait for.
+	// changed is closed and made again at each change that a waiting Flush
+	// or FlushBusy.Wait may wait for.
 	changed chan struct{}
 	// pins are the flushed memtables that snapshots hold.
 	pins pins
@@ -206,8 +207,9 @@ func (v *versionState) freezeLocked() {
 // freezeIfWantedLocked freezes the active memtable when a freeze was asked
 // and can run now, and reports whether it froze it. A freeze of an active
 // memtable with no batch does nothing. It defers while a FlushBusy.Wait
-// caller is active so that waiting hold can claim the next freeze slot.
-// The caller holds mu.
+// caller holds its slot (including after returning release until the caller
+// retries ArmHoldAtFlush or gives up) so that waiting hold can claim the next
+// freeze slot. The caller holds mu.
 func (v *versionState) freezeIfWantedLocked() bool {
 	if !v.freezeWanted || v.frozen != nil || v.writing || v.holds.hasBusyLocked() {
 		return false

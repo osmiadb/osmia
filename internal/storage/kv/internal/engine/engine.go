@@ -91,8 +91,8 @@ type Options struct {
 //     runs while another Reservation is open waits until it ends.
 //   - Step and Close take turns: one waits for the other.
 //   - Close must not run at the same time as a Write, an open Reservation,
-//     a Flush, or a read of the engine or of its snapshots, except a Write,
-//     a ReserveWrite, and a Flush that wait after the engine broke. Close of a snapshot may run at the same time
+//     a Flush, or a read of the engine or of its snapshots, except a Flush
+//     that waits after the engine broke. Close of a snapshot may run at the same time
 //     as Close.
 //
 // Lock order: writeMu -> owner lock around Insert -> steps.mu -> spill.mu ->
@@ -204,6 +204,7 @@ func Open(o Options) (*Engine, error) {
 	defer func() {
 		if !openOK {
 			cancelBroken()
+			notifyIfBroken(e)
 		}
 	}()
 	e.fs = disk.New(o.FS, e.brokenBy)
@@ -272,7 +273,7 @@ func (e *Engine) brokenBy(err error) {
 	close(e.broken)
 	e.cancelBroken()
 	if e.pool != nil {
-		e.pool.mem.markBroken()
+		e.pool.mem.setBroken()
 	}
 	if e.opened.Load() && e.onBroken != nil {
 		e.onBroken(err)
@@ -301,7 +302,7 @@ func (e *Engine) tell() {
 // Write does not make the batch durable.
 //
 // Write refuses a batch with a key, or a bound of a range, of more than
-// base.MaxKeySize bytes before it waits for room. It returns an error with no
+// base.MaxKeySize bytes before it reserves room. It returns an error with no
 // mark of the disk, and takes no part of the batch. The engine stays usable.
 func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 	if err := checkKeys(ops); err != nil {
@@ -316,7 +317,7 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 
 // Reservation is the room of the next batch in the active memtable. While
 // it is open, the active memtable takes no other batch and does not freeze,
-// so Insert finds the room that ReserveWrite waited for. One goroutine uses
+// so Insert writes to the active memtable that ReserveWrite reserved. One goroutine uses
 // a Reservation. The caller ends it with Insert or with Release.
 type Reservation struct {
 	e *Engine
@@ -345,6 +346,7 @@ func (e *Engine) ReserveWrite() (*Reservation, error) {
 	m, allowFull, froze, err := e.versions.reserveAttempt()
 	if err != nil {
 		e.writeMu.Unlock()
+		notifyIfBroken(e)
 		return nil, err
 	}
 	if froze {
@@ -387,6 +389,7 @@ func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()
 	}
 	r.ended = true
 	e := r.e
+	defer notifyIfBroken(e)
 	defer e.writeMu.Unlock()
 	if err := checkKeys(ops); err != nil {
 		if e.versions.endReservation() {
@@ -543,6 +546,8 @@ func (e *Engine) Step() (bool, error) {
 	e.steps.unlock()
 	if r.Kind == StepFlush && err == nil {
 		e.pool.mem.notifyFreed()
+	} else if err != nil {
+		notifyIfBroken(e)
 	}
 	return r.Ran(), err
 }
@@ -709,7 +714,10 @@ func (e *Engine) callBeforeFlush(cur *manifest.State) error {
 // call of the engine and of its snapshots returns ErrClosed. A second Close
 // returns ErrClosed.
 func (e *Engine) Close() error {
-	defer e.pool.mem.notifyFreed()
+	defer func() {
+		e.pool.mem.notifyBroken()
+		e.pool.mem.notifyFreed()
+	}()
 	e.steps.lock()
 	defer e.steps.unlock()
 	for e.steps.valueScanActive() {

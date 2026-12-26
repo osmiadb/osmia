@@ -104,8 +104,8 @@ func checkMemtablesOfThePool(t *testing.T, f base.Fixed, newPool func() *kv.Pool
 				flushed++
 			}
 		}
-		if flushed == 0 {
-			t.Fatal("expected Pool.MakeRoom to flush at least one store")
+		if flushed < stores/2 {
+			t.Fatalf("%d stores flushed, want Pool.MakeRoom to flush at least half of the stores", flushed)
 		}
 	})
 }

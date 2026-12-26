@@ -14,7 +14,7 @@ import (
 //
 // When the Store finds that it cannot keep its data, for example when a
 // flush fails, it breaks. Then every method returns the error that broke it,
-// also a Write or a Flush that waits when the Store breaks. The Store tells
+// also a Flush that waits when the Store breaks. The Store tells
 // its owner of the break through the function OnBroken of its options, and
 // the owner stops the process.
 type Store interface {
@@ -26,7 +26,7 @@ type Store interface {
 	// Write makes all the writes of b at once, in the order of b. A later
 	// write to a key replaces an earlier one, also in the same batch. When b
 	// has an applied record, it replaces the applied record of the Store.
-	// Write waits for a flush while the Store has too much data to flush.
+	// Write never waits for a flush.
 	Write(b *Batch) error
 	// Applied returns the applied record of the last batch that had one, or
 	// nil when no batch had one.

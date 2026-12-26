@@ -40,12 +40,24 @@ type Snapshot struct {
 // View takes the number of the last batch, the memtables, the state, and the
 // applied record under the lock that the switch of a flush takes, so they
 // are of one moment. It does not wait for a step.
-func (e *Engine) View() (*Snapshot, error) { return e.versions.takeView(e.dir) }
+func (e *Engine) View() (*Snapshot, error) {
+	s, err := e.versions.takeView(e.dir)
+	if err != nil {
+		notifyIfBroken(e)
+	}
+	return s, err
+}
 
 // HoldCopy returns a hold of the durable state, as manifest.Dir.HoldCopy
 // does: its manifest, and the data files and the value files that it names,
 // which stay on the disk until the caller releases the copy.
-func (e *Engine) HoldCopy() (*manifest.Copy, error) { return e.versions.holdCopy(e.dir) }
+func (e *Engine) HoldCopy() (*manifest.Copy, error) {
+	cp, err := e.versions.holdCopy(e.dir)
+	if err != nil {
+		notifyIfBroken(e)
+	}
+	return cp, err
+}
 
 // ErrHoldCanceled is returned by FlushHold.Wait after Cancel ends the hold
 // before its flush completes.
@@ -102,6 +114,7 @@ func HoldSlotFree(e *Engine) (bool, error) {
 func ArmHoldAtFlush(e *Engine) (HoldAttempt, error) {
 	attempt, wake, err := e.versions.holds.arm(e.versions, e.dir)
 	if err != nil {
+		notifyIfBroken(e)
 		return nil, err
 	}
 	if wake {
@@ -376,11 +389,16 @@ func (s *Snapshot) Get(key []byte) (value []byte, found bool, err error) {
 	}
 	defer s.e.readEnds(s.e.readStarts())
 	it, ok, err := s.e.get(s, key)
-	if err != nil || !ok || it.Kind == base.KindDelete {
+	if err != nil {
+		notifyIfBroken(s.e)
 		return nil, false, err
+	}
+	if !ok || it.Kind == base.KindDelete {
+		return nil, false, nil
 	}
 	value, err = s.e.valueOf(s.state, it, []byte{})
 	if err != nil {
+		notifyIfBroken(s.e)
 		return nil, false, err
 	}
 	return value, true, nil
@@ -394,7 +412,11 @@ func (s *Snapshot) Scan(r base.Range, fn func(key, value []byte) error) error {
 		return err
 	}
 	defer s.e.readEnds(s.e.readStarts())
-	return s.e.scan(s, r, fn)
+	err := s.e.scan(s, r, fn)
+	if err != nil {
+		notifyIfBroken(s.e)
+	}
+	return err
 }
 
 // ScanReverse calls fn with each key of r and its value, in the reverse order
@@ -405,7 +427,11 @@ func (s *Snapshot) ScanReverse(r base.Range, fn func(key, value []byte) error) e
 		return err
 	}
 	defer s.e.readEnds(s.e.readStarts())
-	return s.e.scanReverse(s, r, fn)
+	err := s.e.scanReverse(s, r, fn)
+	if err != nil {
+		notifyIfBroken(s.e)
+	}
+	return err
 }
 
 // Close releases the snapshot. It removes the files that only the snapshot
@@ -419,6 +445,9 @@ func (s *Snapshot) Close() error {
 	closed := s.e.closed.Load()
 	err := s.e.removeMoved(s.e.versions.release(s.mems))
 	err = base.JoinErr(err, s.hold.Release())
+	if err != nil {
+		notifyIfBroken(s.e)
+	}
 	if closed && err == nil {
 		return ErrClosed
 	}

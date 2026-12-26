@@ -67,7 +67,8 @@ func (p *Pool) PinnedMemoryBytes() int64 { return p.pins.Memory() }
 // Close disables memory gating, wakes registered listeners, and closes the
 // pool of open files when NewPool made it.
 func (p *Pool) Close() error {
-	p.mem.markBroken()
+	p.mem.setBroken()
+	p.mem.notifyBroken()
 	if !p.ownsFiles {
 		return nil
 	}

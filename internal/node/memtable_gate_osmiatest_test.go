@@ -292,8 +292,57 @@ func TestLiveApplyNeverBlocksOnFlushOrHoldWaiter(t *testing.T) {
 				}
 				<-sh.run.waitPassed(ans.LSN)
 			}
-			if got := n.global.run.walGate.UnappliedBytes(); got != 0 {
+			if got := n.global.run.gate.walGate.UnappliedBytes(); got != 0 {
 				t.Fatalf("walGate.UnappliedBytes() = %d, want 0", got)
+			}
+		})
+	})
+
+	t.Run("post_replay_commit_waits_for_memtable_limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var holdSync atomic.Bool
+			release := make(chan struct{})
+			relOnce := sync.OnceFunc(func() { close(release) })
+			defer relOnce()
+			fsys := &vfstest.HookFS{
+				Base: vfs.NewMem(),
+				OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+					file, err := base.Create(name)
+					if err != nil || !strings.Contains(filepath.ToSlash(name), "/kv/") {
+						return file, err
+					}
+					return &vfstest.HookFile{Base: file, OnSync: func(base vfs.File) error {
+						if holdSync.Load() {
+							<-release
+						}
+						return base.Sync()
+					}}, nil
+				},
+			}
+			n, _, _, _ := openWALGateNode(t, fsys, 64<<20)
+			holdSync.Store(true)
+			payload := bytes.Repeat([]byte("z"), 32<<10)
+			var sawFull bool
+			for i := range 200 {
+				data, err := logentry.EncodeEntry(logentry.Entry{
+					LeaderTime: time.Unix(1_700_000_500+int64(i), 0),
+					Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "g%06d", i), Value: payload}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := n.global.log.Append(t.Context(), data)
+				if err != nil {
+					t.Fatalf("Append %d: %v", i, err)
+				}
+				if _, ok := res.(logentry.Full); ok {
+					sawFull = true
+					break
+				}
+			}
+			relOnce()
+			if !sawFull {
+				t.Fatal("expected Append to return Full at the small memtable limit (node WAL gate missing Memory: pool?)")
 			}
 		})
 	})

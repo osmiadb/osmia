@@ -605,8 +605,8 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 // writeWithStore writes the batch b to the Table / State layer, and then
 // runs change, which changes the Columnar Store to the files that b names,
 // under the store lock of the Views: a View takes the keys and the files of
-// one state. The lock comes after the reservation of the write, which holds
-// every wait of the write, so a View never waits for a flush. When retires
+// one state. The lock comes after the reservation of the write, and neither
+// ReserveWrite nor Insert waits for a flush, so a View never waits for a flush. When retires
 // is true, change retires files, and a hold of the files of the Store before
 // change keeps them on the disk until a flush made b durable: the Table /
 // State layer releases the hold then. When the write fails, the hold ends

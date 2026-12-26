@@ -389,7 +389,7 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeEntry: %v", err)
 	}
-	if err := (&shardApplier{n: n, sh: sh}).apply(t.Context(), logentry.NewTicket(1, shApplied+2), rawErr, n.checkpointer, nil, nil); err == nil {
+	if err := (&shardApplier{n: n, sh: sh}).apply(t.Context(), logentry.NewTicket(1, shApplied+2), rawErr, n.checkpointer, ungatedApply{}); err == nil {
 		t.Fatal("out-of-order shardApplier.apply succeeded, want error")
 	}
 	if got := sh.history.AppliedLSN(); got != shApplied {

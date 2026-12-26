@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
 
@@ -87,6 +88,14 @@ func TestFilesListsEachFileOnceInTheOrderOfTheNames(t *testing.T) {
 	}
 	if f, ok := s.Runs(0)[0].File(fileName(base.DataFile, "a2")); !ok || f.Size != 2000 {
 		t.Errorf("File(a2) = %+v, %t", f, ok)
+	}
+}
+
+func TestNewRunRefusesHiddenWithoutVerified(t *testing.T) {
+	f := dataFile("h", 100)
+	f.Hidden = opt.Some(uint64(42))
+	if _, err := NewRun([]base.Slice{slice(f, "a", "b")}, []DataFile{f}); err == nil {
+		t.Fatal("NewRun accepted a data file with Hidden and no Verified time")
 	}
 }
 

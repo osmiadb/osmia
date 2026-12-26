@@ -159,7 +159,7 @@
 //
 // After a step, the next step that is not urgent waits for the bytes that
 // the step read and wrote divided by BackgroundSpeed: the pace. A step is
-// urgent when a frozen memtable waits, or when the row 2 or the row 3 of the
+// urgent when a frozen memtable waits, or when RowUrgent or RowSlices of the
 // order of the steps holds. An urgent step does not wait. The pace is a
 // duration of the time that passes, as the executor measures it for
 // Next.After: on the monotonic clock of the operating system in the server,

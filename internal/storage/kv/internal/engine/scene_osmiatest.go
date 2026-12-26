@@ -86,7 +86,10 @@ func (e *Engine) countStepScenes(cur *manifest.State, st step) {
 		if st.kind == StepMergeLevel0 {
 			p = e.planLevel0(cur, targetsOf(cur, &e.fixed).base)
 		} else {
-			p = e.planPushDown(cur, st.level)
+			p = e.planPushDown(cur, st.level, st.chosenFile())
+		}
+		if p == nil {
+			return
 		}
 		for i := range p.sources {
 			for _, x := range p.sources[i].inputs {

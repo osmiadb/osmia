@@ -15,22 +15,21 @@ import (
 
 // countRewrites returns a function that counts the rewrites of each row in
 // rows, and keeps in errs each rewrite whose items do not add up.
-func countRewrites(rows map[int]int, errs *[]error) func(engine.RewriteCounts) {
+func countRewrites(rows map[engine.Row]int, errs *[]error) func(engine.RewriteCounts) {
 	return func(c engine.RewriteCounts) {
 		rows[c.Row]++
 		if dropped := c.MarksDropped + c.ItemsShadowed; c.ItemsRead != c.ItemsWritten+dropped {
-			*errs = append(*errs, fmt.Errorf("a rewrite of row %d read %d items, and wrote %d and dropped %d", c.Row, c.ItemsRead, c.ItemsWritten, dropped))
+			*errs = append(*errs, fmt.Errorf("a rewrite of %s read %d items, and wrote %d and dropped %d", c.Row, c.ItemsRead, c.ItemsWritten, dropped))
 		}
 	}
 }
 
 // TestTheListsOfTheRewritesReachEachRow runs the lists of the model test of
-// the rewrites, and counts the rewrites of each row of the order: the
-// urgent time (2), the extra slices of the state (3), the slices of one data file
-// (6), and the time to start a rewrite (7). Each row runs, so the model test
+// the rewrites, and counts the rewrites of each row of the order: RowUrgent,
+// RowSlices, RowFileSlices, and RowRewrite. Each row runs, so the model test
 // checks each of them.
 func TestTheListsOfTheRewritesReachEachRow(t *testing.T) {
-	rows := map[int]int{}
+	rows := map[engine.Row]int{}
 	var errs []error
 	engine.SetOnRewrite(t, countRewrites(rows, &errs))
 	for _, seed := range rewriteSeeds {
@@ -42,9 +41,9 @@ func TestTheListsOfTheRewritesReachEachRow(t *testing.T) {
 	for _, err := range errs {
 		t.Error(err)
 	}
-	for _, row := range []int{2, 3, 6, 7} {
+	for _, row := range []engine.Row{engine.RowUrgent, engine.RowSlices, engine.RowFileSlices, engine.RowRewrite} {
 		if rows[row] == 0 {
-			t.Errorf("no rewrite of row %d ran: %v", row, rows)
+			t.Errorf("no rewrite of %s ran: %v", row, rows)
 		}
 	}
 }
@@ -63,7 +62,7 @@ var rewriteStopSeeds = []uint64{21, 22, 23}
 // leaves the batches of the flush before it. Each step checks its reads and
 // its runs (SE-3, SE-4). The last recording has merges too.
 func TestTheEngineWithRewritesMatchesTheModelAfterAStop(t *testing.T) {
-	rows := map[int]int{}
+	rows := map[engine.Row]int{}
 	var errs []error
 	for i, seed := range rewriteStopSeeds {
 		f := rewriteModelFixed()
@@ -85,7 +84,7 @@ func TestTheEngineWithRewritesMatchesTheModelAfterAStop(t *testing.T) {
 	for _, err := range errs {
 		t.Error(err)
 	}
-	if rows[2]+rows[3]+rows[6]+rows[7] < 10 {
+	if rows[engine.RowUrgent]+rows[engine.RowSlices]+rows[engine.RowFileSlices]+rows[engine.RowRewrite] < 10 {
 		t.Fatalf("the recordings ran the rewrites %v, want 10 or more", rows)
 	}
 }

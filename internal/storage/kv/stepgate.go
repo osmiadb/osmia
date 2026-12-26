@@ -40,7 +40,7 @@ func (l *stepLease) release() {
 
 // poolStepGate bounds concurrent temp-file KV steps (flush, level-0 merge,
 // push-down, data-file rewrite, value-file rewrite) to 1 active slot with
-// strict waiter priority: memtable flushes first, then row-2/row-3 urgent
+// strict waiter priority: memtable flushes first, then RowUrgent/RowSlices
 // rewrites, then non-urgent Turn waiters. Direct handoff prevents barging.
 //
 // poolStepGate.mu is a leaf lock: wake callbacks always run after unlocking.

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
 
@@ -145,6 +146,12 @@ func randomRun(t testing.TB, r *rand.Rand, n *int) *Run {
 		*n++
 		files[i] = dataFile(fmt.Sprintf("data %d", *n), uint64(1+r.IntN(1<<20)))
 		files[i].RangeDeleted = randomTime(r)
+		if r.IntN(2) == 0 {
+			files[i].Verified = opt.Some(randomTime(r))
+			if r.IntN(2) == 0 {
+				files[i].Hidden = opt.Some(r.Uint64())
+			}
+		}
 	}
 	var bounds [][]byte
 	for want := 2 * (len(files) + r.IntN(3)); len(bounds) < want; {

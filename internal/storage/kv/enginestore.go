@@ -427,9 +427,9 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 }
 
 // stepWasUrgent reports whether the step r runs with no pace: a flush, or a
-// step of the row 2 or the row 3 of the order of the steps.
+// step of RowUrgent or RowSlices of the order of the steps.
 func stepWasUrgent(r engine.Result) bool {
-	return r.Kind == engine.StepFlush || r.Row == 2 || r.Row == 3
+	return r.Kind == engine.StepFlush || r.Row == engine.RowUrgent || r.Row == engine.RowSlices
 }
 
 // ran counts the step r that ran, and its pace: an urgent step paces the

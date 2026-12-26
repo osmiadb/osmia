@@ -148,17 +148,17 @@ func runStep(e *Engine, st step) error {
 	e.steps.lock()
 	defer e.steps.unlock()
 	cur := e.versions.current()
-	if err := e.merge(cur, st); err != nil {
+	if _, err := e.merge(cur, st); err != nil {
 		return err
 	}
 	return e.checkRuns(true)
 }
 
 // pushDown returns the step of a push-down from the level.
-func pushDown(level int) step { return step{kind: StepPushDown, row: 4, level: level} }
+func pushDown(level int) step { return step{kind: StepPushDown, row: RowPushDown, level: level} }
 
 // mergeLevel0 is the step of the merge of level 0.
-var mergeLevel0 = step{kind: StepMergeLevel0, row: 5}
+var mergeLevel0 = step{kind: StepMergeLevel0, row: RowMergeLevel0}
 
 // current returns the current state of the engine.
 func (e *Engine) current() *manifest.State { return e.versions.current() }

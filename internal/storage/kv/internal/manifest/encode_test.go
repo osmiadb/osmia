@@ -171,6 +171,40 @@ func TestAnExtensionDecodesAndOnlyAnEditOfTheStateDropsIt(t *testing.T) {
 	if string(next.Runs(3)[0].Files()[0].ext) != "a later fact of a data file" || string(next.ValueFiles()[1].ext) != "a later fact of a value file" {
 		t.Errorf("the edit dropped the extension of a record that it kept")
 	}
+	// Verify Hidden round-trips as Some(0), Some(n), and None with Verified only (9 bytes).
+	for _, tc := range []struct {
+		name   string
+		hidden opt.Val[uint64]
+		ext    []byte
+		want   int
+	}{
+		{"verified only stays 9 bytes", opt.None[uint64](), nil, timeSize},
+		{"hidden zero stays set", opt.Some(uint64(0)), nil, timeSize + hiddenSize},
+		{"hidden non-zero with trailing ext", opt.Some(uint64(12345)), []byte("future"), timeSize + hiddenSize + len("future")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s2 := *exampleState(t)
+			run2 := *s2.levels[3].runs[0]
+			run2.files = append([]DataFile{}, run2.files...)
+			run2.files[0].Verified = opt.Some(at)
+			run2.files[0].Hidden = tc.hidden
+			run2.files[0].ext = tc.ext
+			s2.levels[3].runs = []*Run{&run2}
+			enc := s2.Encode()
+			dec, err := Decode(enc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fuzzcheck.SameBytes(t, "manifest hidden", enc, dec.Encode())
+			df := dec.Runs(3)[0].Files()[0]
+			if df.Hidden != tc.hidden || !bytes.Equal(df.ext, tc.ext) {
+				t.Fatalf("decoded Hidden=%v ext=%q, want Hidden=%v ext=%q", df.Hidden, df.ext, tc.hidden, tc.ext)
+			}
+			if gotLen := dataFileExtLen(df.Hidden, df.ext); gotLen != tc.want {
+				t.Fatalf("dataFileExtLen = %d, want %d", gotLen, tc.want)
+			}
+		})
+	}
 }
 
 func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
@@ -182,10 +216,13 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 			t.Errorf("manifest ext len %d: Decode = %v, want ErrDataCorrupted", n, err)
 		}
 	}
-	// Data file extension of 1..8 bytes must be rejected as corrupted.
+	// Data file extension of 1..8 or 10..17 bytes, bad Hidden flag, or unset Hidden != 0 must be rejected.
 	f := dataFile("f", 100)
 	sum := f.Name.Sum()
-	for n := 1; n < timeSize; n++ {
+	for n := 1; n < timeSize+hiddenSize; n++ {
+		if n == timeSize {
+			continue
+		}
 		m := (&manifest{}).header(FormatVersion).
 			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
 			u32(uint32(n)).raw(make([]byte, n)...).
@@ -193,6 +230,23 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 			u8(0).u32(0).emptyLevels(1).u32(0).seal()
 		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Errorf("data file ext len %d: Decode = %v, want ErrDataCorrupted", n, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		flag byte
+		val  uint64
+	}{
+		{"unset hidden non-zero", 0, 7},
+		{"invalid hidden flag", 2, 0},
+	} {
+		m := (&manifest{}).header(FormatVersion).
+			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
+			u32(timeSize + hiddenSize).u8(1).u64(uint64(at.UnixNano())).u8(tc.flag).u64(tc.val).
+			u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').
+			u8(0).u32(0).emptyLevels(1).u32(0).seal()
+		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("%s: Decode = %v, want ErrDataCorrupted", tc.name, err)
 		}
 	}
 	// Value file extension of 1..8 bytes must be rejected as corrupted.

@@ -65,7 +65,8 @@
 //	8     the raw bytes of the items (base.Fixed.RawBytes)
 //	1+8   the time of the oldest range deletion, flagged
 //	4+e   the extension of the record: empty when absent, or a 9-byte flagged
-//	      verified time followed by trailing bytes that this build skips
+//	      verified time, optionally followed by a 9-byte flagged estimate of
+//	      hidden bytes in lower levels and trailing bytes that this build skips
 //
 // A value file is its ID (8 bytes), the SHA-256 of its name (32), its size
 // (8), the checksum of its tail (4), the number of its values (8), the bytes
@@ -81,7 +82,9 @@
 // the mark diskerr.ErrDataCorrupted. A decoded state keeps the timeline ID
 // and trailing extension of the manifest until Edit clears them; callers in
 // live-timeline mode set the timeline ID on every edit. A record keeps its
-// verified time and trailing extension while a state keeps the record.
+// verified time, hidden byte estimate (for a data file), and trailing
+// extension while a state keeps the record. The hidden byte estimate is an
+// estimate and filter, not an exact upper bound.
 //
 // # Directory
 //

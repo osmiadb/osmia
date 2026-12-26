@@ -126,7 +126,7 @@ func bigValues(want map[string]string, ops ...memtable.Op) map[string]string {
 
 // runValueRewrite runs the rewrite of the value file of the ID as the row
 // row chose it, as Step does, and returns its error.
-func runValueRewrite(e *Engine, id base.ValueFileID, row int) error {
+func runValueRewrite(e *Engine, id base.ValueFileID, row Row) error {
 	e.steps.lock()
 	defer e.steps.unlock()
 	if err := e.rewriteValue(e.current(), step{kind: StepRewriteValue, row: row, value: id}, false, &Result{}); err != nil {
@@ -544,28 +544,28 @@ func valueRewriteState(t *testing.T, e *Engine, replaced ...string) (base.ValueF
 }
 
 // TestTheRewriteOfAValueFileHasFourOutcomes rewrites a value file whose
-// values are all live, half live, a few live, and none live, as the rows 7
-// and 8 choose it. Each value that a newer run replaced is not live. Each
+// values are all live, half live, a few live, and none live, as RowRewrite
+// and RowValue choose it. Each value that a newer run replaced is not live. Each
 // outcome keeps the reads, and changes no data file. The estimate becomes
 // the bytes of the live values, and the time of a range deletion goes.
 func TestTheRewriteOfAValueFileHasFourOutcomes(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		replaced []string
-		row      int
+		row      Row
 		// want is what the value file becomes: "kept", "copied",
 		// "dissolved", or "removed".
 		want  string
 		bytes uint64
 	}{
-		{"each value live", nil, 7, "kept", 64},
-		{"each value live, row 8", nil, 8, "kept", 64},
-		{"half live", keysOf("a", 4), 8, "copied", 32},
-		{"two live, half of ValueSplitMin, row 8", keysOf("a", 6), 8, "copied", 16},
-		{"one live, row 8", keysOf("a", 7), 8, "dissolved", 8},
-		{"one live, row 7", keysOf("a", 7), 7, "copied", 8},
-		{"one live, row 2", keysOf("a", 7), 2, "copied", 8},
-		{"none live", keysOf("a", 8), 8, "removed", 0},
+		{"each value live", nil, RowRewrite, "kept", 64},
+		{"each value live, RowValue", nil, RowValue, "kept", 64},
+		{"half live", keysOf("a", 4), RowValue, "copied", 32},
+		{"two live, half of ValueSplitMin, RowValue", keysOf("a", 6), RowValue, "copied", 16},
+		{"one live, RowValue", keysOf("a", 7), RowValue, "dissolved", 8},
+		{"one live, RowRewrite", keysOf("a", 7), RowRewrite, "copied", 8},
+		{"one live, RowUrgent", keysOf("a", 7), RowUrgent, "copied", 8},
+		{"none live", keysOf("a", 8), RowValue, "removed", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mem := vfs.NewMem()
@@ -626,7 +626,7 @@ func TestTheRewriteOfAValueFileHasFourOutcomes(t *testing.T) {
 
 // TestTheRewriteClearsTheTimeOfAValueFileWithEachValueLive deletes a range
 // between two keys of a value file, which deletes no value. The rewrite of
-// the row 7 finds each value live, writes no file, and takes the time away.
+// RowRewrite finds each value live, writes no file, and takes the time away.
 func TestTheRewriteClearsTheTimeOfAValueFileWithEachValueLive(t *testing.T) {
 	o := options(vfs.NewMem(), valueFixed(), nil)
 	c := o.Clock.(*TestClock)
@@ -639,8 +639,8 @@ func TestTheRewriteClearsTheTimeOfAValueFileWithEachValueLive(t *testing.T) {
 		t.Fatal("the range deletion gave the value file no time")
 	}
 	c.Advance(valueFixed().RewriteStartAge)
-	if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != 7 {
-		t.Fatalf("the next step is %v of row %d, want the rewrite of the narrowed data file first", st.kind, st.row)
+	if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != RowRewrite {
+		t.Fatalf("the next step is %v of %s, want the rewrite of the narrowed data file first", st.kind, st.row)
 	}
 	mustSteps(t, e)
 	nf, _ := e.current().ValueFile(id)
@@ -653,7 +653,7 @@ func TestTheRewriteClearsTheTimeOfAValueFileWithEachValueLive(t *testing.T) {
 // TestAValueFileUnderHalfLiveIsRewrittenAndNoDataFileChanges writes a value
 // file of 8 values, replaces 5 of them in a newer run, and merges level 0.
 // The merge lowers the estimate under half of the bytes of the file, and the
-// order of the steps then rewrites it by the row 8: the 3 live values, 24
+// order of the steps then rewrites it by RowValue: the 3 live values, 24
 // bytes, are not under half of ValueSplitMin, so they go into a new value
 // file of the same ID. The names of the data files stay the same.
 func TestAValueFileUnderHalfLiveIsRewrittenAndNoDataFileChanges(t *testing.T) {
@@ -686,8 +686,8 @@ func TestAValueFileUnderHalfLiveIsRewrittenAndNoDataFileChanges(t *testing.T) {
 	}
 	data := dataFiles(t, mem)
 	st := nextStep(e.current(), false, e.tick(), false, &e.fixed)
-	if st.kind != StepRewriteValue || st.row != 8 || st.value != vf.ID {
-		t.Fatalf("the next step is %v of row %d, want the rewrite of the value file %d by row 8", st.kind, st.row, vf.ID)
+	if st.kind != StepRewriteValue || st.row != RowValue || st.value != vf.ID {
+		t.Fatalf("the next step is %v of %s, want the rewrite of the value file %d by %s", st.kind, st.row, vf.ID, RowValue)
 	}
 	if n := mustSteps(t, e); n != 1 {
 		t.Fatalf("the engine ran %d steps, want the rewrite", n)
@@ -707,7 +707,7 @@ func TestAValueFileUnderHalfLiveIsRewrittenAndNoDataFileChanges(t *testing.T) {
 func TestTheRewriteOfAValueFileTheStateDoesNotHoldBreaksTheEngine(t *testing.T) {
 	b := &breaks{}
 	e := mustOpen(t, options(vfs.NewMem(), valueFixed(), b))
-	err := runValueRewrite(e, 9, 8)
+	err := runValueRewrite(e, 9, RowValue)
 	if err == nil || !strings.Contains(err.Error(), "no such value file") || errors.Is(err, diskerr.ErrDataCorrupted) || b.count() != 1 {
 		t.Fatalf("the rewrite of a missing value file = %v with %d breaks, want a defect and one break", err, b.count())
 	}
@@ -775,9 +775,9 @@ func TestTwoValueFilesOfOneGroupInOneStepFollowTheKeys(t *testing.T) {
 
 // TestTheRow8DissolvesASmallValueFileWithEachValueLive cuts each value of a
 // group into a value file of its own. Each such file holds 8 bytes, all
-// live, which is under half of ValueSplitMin, so the row 8 takes it. The
+// live, which is under half of ValueSplitMin, so RowValue takes it. The
 // rewrite dissolves it, also with each value live: a rewrite that wrote
-// nothing would leave the file under half of ValueSplitMin, and the row 8
+// nothing would leave the file under half of ValueSplitMin, and RowValue
 // would take it again with no end. The steps end with no value file.
 func TestTheRow8DissolvesASmallValueFileWithEachValueLive(t *testing.T) {
 	f := valueFixed()

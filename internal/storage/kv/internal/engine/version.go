@@ -34,6 +34,8 @@ type versionState struct {
 	mu sync.Mutex
 	// state is the state of the current manifest.
 	state *manifest.State
+	// dense holds the precomputed dense-merge candidates of state.
+	dense denseCandidates
 	// active is the memtable that takes the batches, and frozen is the
 	// memtable that waits for its flush (or nil). At most one frozen memtable
 	// exists at a time.
@@ -103,9 +105,10 @@ func newVersionState(
 		v.applied = rec
 	}
 	v.active = v.newMem()
+	sum := summarizeState(initial, &fixed)
 	v.mu.Lock()
 	v.chargeMemLocked()
-	v.updateLevelStepMaxLocked(initial)
+	v.storeSummaryLocked(sum)
 	v.updateMemStepMaxLocked()
 	v.mu.Unlock()
 	return v
@@ -416,15 +419,15 @@ func (v *versionState) needsOldestWrite(m *mem) bool {
 	return m.oldestWrite.IsZero()
 }
 
-func (v *versionState) stepSnapshot() (f *mem, cur *manifest.State, fd flushed, err error) {
+func (v *versionState) stepSnapshot() (f *mem, cur *manifest.State, fd flushed, dense denseCandidates, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	err = v.usable()
-	f, cur = v.frozen, v.state
+	f, cur, dense = v.frozen, v.state, v.dense
 	if f != nil {
 		fd = flushed{applied: f.applied, times: f.times, oldestWrite: f.oldestWrite, onDurable: f.onDurable}
 	}
-	return f, cur, fd, err
+	return f, cur, fd, dense, err
 }
 
 func (v *versionState) clearFrozenForSplit() {
@@ -433,7 +436,7 @@ func (v *versionState) clearFrozenForSplit() {
 	v.mu.Unlock()
 }
 
-func (v *versionState) installFlush(next *manifest.State, f *mem) {
+func (v *versionState) installFlush(next *manifest.State, f *mem, sum stateSummary) {
 	v.mu.Lock()
 	v.state = next
 	v.frozen = nil
@@ -443,7 +446,7 @@ func (v *versionState) installFlush(next *manifest.State, f *mem) {
 	v.freezeIfWantedLocked()
 	v.signalLocked()
 	v.chargeMemLocked()
-	v.updateLevelStepMaxLocked(next)
+	v.storeSummaryLocked(sum)
 	v.updateMemStepMaxLocked()
 	v.mu.Unlock()
 }
@@ -455,18 +458,18 @@ func (v *versionState) markReported(seq uint64) {
 	v.mu.Unlock()
 }
 
-func (v *versionState) swapState(next *manifest.State) {
+func (v *versionState) swapState(next *manifest.State, sum stateSummary) {
 	v.mu.Lock()
 	v.state = next
-	v.updateLevelStepMaxLocked(next)
+	v.storeSummaryLocked(sum)
 	v.mu.Unlock()
 }
 
-func (v *versionState) resetTimelineState(next *manifest.State, localNow time.Time) {
+func (v *versionState) resetTimelineState(next *manifest.State, localNow time.Time, sum stateSummary) {
 	v.mu.Lock()
 	v.state = next
 	v.now = localNow
-	v.updateLevelStepMaxLocked(next)
+	v.storeSummaryLocked(sum)
 	v.mu.Unlock()
 }
 
@@ -551,9 +554,9 @@ func (v *versionState) holdCopy(dir *manifest.Dir) (*manifest.Copy, error) {
 	return dir.HoldCopy()
 }
 
-func (v *versionState) updateLevelStepMaxLocked(cur *manifest.State) {
-	b := v.owner.boundsOf(cur)
-	v.stepBytesMax.Store(max(b.level0, b.pushDown, b.rewrite))
+func (v *versionState) storeSummaryLocked(sum stateSummary) {
+	v.dense = sum.dense
+	v.stepBytesMax.Store(max(sum.bounds.level0, sum.bounds.pushDown, sum.bounds.rewrite))
 }
 
 func (v *versionState) updateMemStepMaxLocked() {
@@ -566,10 +569,10 @@ func (v *versionState) updateMemStepMaxLocked() {
 	v.memStepMax.Store(most)
 }
 
-func (v *versionState) planSnapshot() (cur *manifest.State, frozen bool, err error) {
+func (v *versionState) planSnapshot() (cur *manifest.State, frozen bool, dense denseCandidates, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.state, v.frozen != nil, v.usable()
+	return v.state, v.frozen != nil, v.dense, v.usable()
 }
 
 func (v *versionState) statsSnapshot() (cur *manifest.State, memBytes, rangeDels int64, err error) {

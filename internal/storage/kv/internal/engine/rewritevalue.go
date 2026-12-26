@@ -47,7 +47,7 @@ func (o valueOutcome) String() string {
 // valueStats are the counts of one rewrite of a value file.
 type valueStats struct {
 	// row is the row of the order that chose the rewrite.
-	row     int
+	row     Row
 	outcome valueOutcome
 	// checked is the number of the values that the rewrite checked, and live
 	// the number of the live ones, whose sizes add up to liveBytes.
@@ -65,7 +65,7 @@ type valueStats struct {
 // reference to the ID and the ordinal of the value. Then:
 //
 //   - with no live value, the value file leaves the state;
-//   - for the row 8, when the live values have fewer than half of
+//   - for RowValue, when the live values have fewer than half of
 //     ValueSplitMin bytes, the live values go into new data files as
 //     values, in the order of their keys, which are a new run of level 0,
 //     the newest, and the value file leaves the state;
@@ -124,7 +124,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		gen = cur.Generation() + 1
 		what = fmt.Sprintf("the rewrite of the value file %d into the generation %d", st.value, gen)
 	}
-	dissolve := len(l.live) > 0 && st.row == 8 && underHalf(l.bytes, uint64(max(e.fixed.ValueSplitMin, 0)))
+	dissolve := len(l.live) > 0 && st.row == RowValue && underHalf(l.bytes, uint64(max(e.fixed.ValueSplitMin, 0)))
 	if dissolve && int64(len(cur.Runs(0))) >= e.fixed.Level0RunsMax {
 		// The steps that ran while it checked the values filled level 0, so
 		// the run of the dissolve has no room.
@@ -183,10 +183,11 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
 	}
+	sum := summarizeState(next, &e.fixed)
 	var checkErr error
 	err = e.dir.Switch(next, news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next)
+		e.versions.swapState(next, sum)
 	})
 	if err != nil {
 		return err

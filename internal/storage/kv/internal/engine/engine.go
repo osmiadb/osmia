@@ -257,11 +257,12 @@ func Open(o Options) (*Engine, error) {
 			if err != nil {
 				return nil, errors.Join(err, dir.Close(), e.files.Close())
 			}
+			sum := summarizeState(next, &e.fixed)
 			if err := dir.Switch(next, nil, func() {
 				if rebaseAll {
-					e.versions.resetTimelineState(next, localNow)
+					e.versions.resetTimelineState(next, localNow, sum)
 				} else {
-					e.versions.swapState(next)
+					e.versions.swapState(next, sum)
 					e.versions.tick(localNow)
 				}
 			}); err != nil {
@@ -585,7 +586,7 @@ const (
 // it waits for that one with mayWait, and runs no step without it. The
 // caller holds e.steps.
 func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep func()) (Result, error) {
-	f, cur, fd, err := e.versions.stepSnapshot()
+	f, cur, fd, dense, err := e.versions.stepSnapshot()
 	if err != nil {
 		return Result{}, err
 	}
@@ -597,7 +598,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 	if !inspect {
 		now = e.tick()
 	}
-	st := nextStep(cur, f != nil, now, inspect, &e.fixed)
+	st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, true)
 	if st.kind == StepNone {
 		return Result{}, nil
 	}
@@ -621,7 +622,33 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 		}
 		if !ok {
 			r.NoRoom = true
-			return r, nil
+			if !st.optional {
+				return r, nil
+			}
+			st2 := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, false)
+			if st2.kind == StepNone {
+				return r, nil
+			}
+			if st2.kind == StepRewriteValue && e.steps.valueScanActive() {
+				if !mayWait {
+					return r, nil
+				}
+				e.steps.waitValueScan()
+				return e.step(checkRoom, when, mayWait, releaseStep)
+			}
+			in2, cuts2 := e.inputOf(cur, st2, f)
+			r2 := Result{Kind: st2.kind, Row: st2.row, MayWrite: e.bound(in2, cuts2), Raw: in2.raw, Items: in2.items}
+			if st2.kind != StepRewriteValue {
+				ok2, err := e.room(r2.MayWrite)
+				if err != nil {
+					return Result{}, err
+				}
+				if !ok2 {
+					r2.NoRoom = true
+					return r2, nil
+				}
+			}
+			st, r = st2, r2
 		}
 	}
 	e.steps.resetDone()
@@ -635,7 +662,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			err = e.flush(f, fd, cur, releaseStep)
 		}
 	case StepPushDown, StepMergeLevel0:
-		err = e.merge(cur, st)
+		r.Row, err = e.merge(cur, st)
 	case StepRewrite:
 		err = e.rewrite(cur, st)
 	case StepRewriteValue:

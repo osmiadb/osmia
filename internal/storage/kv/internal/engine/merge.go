@@ -121,6 +121,9 @@ type mergePlan struct {
 	// taken are the names of the inputs of the level from of a push-down,
 	// which leave its run.
 	taken map[base.FileName]bool
+	// advancePos reports whether a push-down advances the level's round-robin
+	// merge position. RowDensePushDown leaves it false.
+	advancePos bool
 }
 
 // describe names the step, for an error.
@@ -237,22 +240,32 @@ func (p *mergePlan) overlapsOther(i int, in *input) bool {
 	return false
 }
 
-// planPushDown returns the plan of the push-down from the level: the data
-// file that the merge position chooses, and the data files of the next level
-// that overlap it. When the chosen file overlaps none and is movable, the
-// push-down moves it, and each file that follows it while that file is
-// movable and overlaps no file of the next level.
-func (e *Engine) planPushDown(s *manifest.State, from int) *mergePlan {
+// planPushDown returns the plan of the push-down from the level: when
+// chosenFile is set (RowDensePushDown), that single file without moving
+// subsequent files or advancing the merge position; otherwise the data file
+// that the merge position chooses, plus any following movable non-overlapping
+// files.
+func (e *Engine) planPushDown(s *manifest.State, from int, chosenFile opt.Val[base.FileName]) *mergePlan {
 	to := from + 1
 	src, dst := runOf(s, from), runOf(s, to)
 	files := filesOf(src, func(base.FileName) bool { return true })
-	k := chosen(src, files, s.MergePosition(from))
-	p := &mergePlan{kind: StepPushDown, from: from, to: to, taken: map[base.FileName]bool{}}
+	var k int
+	advancePos := true
+	if name, ok := chosenFile.Get(); ok {
+		advancePos = false
+		k = slices.IndexFunc(files, func(in *input) bool { return in.file.Name == name })
+		if k < 0 {
+			return nil
+		}
+	} else {
+		k = chosen(src, files, s.MergePosition(from))
+	}
+	p := &mergePlan{kind: StepPushDown, from: from, to: to, taken: map[base.FileName]bool{}, advancePos: advancePos}
 	first := files[k]
 	names := overlapping(dst, first.slices)
 	if len(names) == 0 && e.movable(s, to, first) {
 		for _, in := range files[k:] {
-			if in != first && (len(overlapping(dst, in.slices)) > 0 || !e.movable(s, to, in)) {
+			if in != first && (!advancePos || len(overlapping(dst, in.slices)) > 0 || !e.movable(s, to, in)) {
 				break
 			}
 			in.moved = true
@@ -312,10 +325,13 @@ type mergeStats struct {
 }
 
 // merge runs the merge of level 0, or the push-down that st names, on the
-// state cur. It writes the new data files under temporary names, and
-// switches the manifest. The caller holds e.steps. A failure breaks the
+// state cur. For RowDensePushDown and RowDenseLevel0, it re-measures live
+// hidden bytes before writing any output file, writing only a manifest Hidden
+// update when measured hidden bytes are under half of the step's read bytes
+// (or falling back to RowMergeLevel0 when level 0 already holds
+// Level0MergeRuns runs). The caller holds e.steps. A failure breaks the
 // engine, and merge returns the first error.
-func (e *Engine) merge(cur *manifest.State, st step) error {
+func (e *Engine) merge(cur *manifest.State, st step) (Row, error) {
 	gen := cur.Generation() + 1
 	var p *mergePlan
 	var baseTarget uint64
@@ -328,38 +344,82 @@ func (e *Engine) merge(cur *manifest.State, st step) error {
 			baseTarget = uint64(e.fixed.BaseSize)
 		}
 	case StepPushDown:
-		p = e.planPushDown(cur, st.level)
+		p = e.planPushDown(cur, st.level, st.chosenFile())
+		if p == nil {
+			return st.row, e.fs.Fail(fmt.Errorf("the push-down from level %d into the generation %d: the state has no data file %s", st.level, gen, st.file))
+		}
 	case StepNone, StepFlush, StepRewrite, StepRewriteValue:
-		return e.fs.Fail(fmt.Errorf("the merge got the step %v", st.kind))
+		return st.row, e.fs.Fail(fmt.Errorf("the merge got the step %v", st.kind))
 	}
 	what := p.describe(gen)
+	var measuredRead uint64
+	if st.row == RowDensePushDown || st.row == RowDenseLevel0 {
+		meter := &datafile.ReadMeter{}
+		planRead := densePlanReadBytes(p)
+		var totalHidden uint64
+		updates := map[base.FileName]uint64{}
+		if st.row == RowDensePushDown {
+			in := p.sources[0].inputs[0]
+			h, err := measureFileHidden(e, cur, place{level: st.level}, in, meter)
+			if err != nil {
+				return st.row, e.fs.Fail(fmt.Errorf("%s: measure hidden bytes: %w", what, err))
+			}
+			totalHidden = h
+			updates[in.file.Name] = h
+		} else {
+			runs := cur.Runs(0)
+			for i := len(runs) - 1; i >= 0; i-- {
+				src := &p.sources[len(runs)-1-i]
+				for _, in := range src.inputs {
+					if in.file.DeleteMarks == 0 {
+						continue
+					}
+					h, err := measureFileHidden(e, cur, place{level: 0, run: i}, in, meter)
+					if err != nil {
+						return st.row, e.fs.Fail(fmt.Errorf("%s: measure hidden bytes: %w", what, err))
+					}
+					totalHidden = addSat(totalHidden, h)
+					updates[in.file.Name] = h
+				}
+			}
+		}
+		measuredRead = meter.Bytes()
+		if !atLeastHalf(totalHidden, planRead) {
+			if st.row == RowDenseLevel0 && int64(len(cur.Runs(0))) >= e.fixed.Level0MergeRuns {
+				st.row = RowMergeLevel0
+			} else {
+				return st.row, writeHiddenUpdate(e, cur, st.level, updates, measuredRead)
+			}
+		}
+	}
 	stats := mergeStats{kind: p.kind, from: p.from, to: p.to, baseTarget: baseTarget}
 	drops := refDrops{}
 	out, err := e.writeMerge(cur, p, gen, &stats, drops)
 	if err != nil {
-		return e.fs.Fail(fmt.Errorf("%s: %w", what, err))
+		return st.row, e.fs.Fail(fmt.Errorf("%s: %w", what, err))
 	}
 	if dropped := stats.shadowed + stats.marksDropped; stats.itemsRead != stats.itemsWritten+dropped {
-		return e.fs.Fail(fmt.Errorf("%s read %d items, and wrote %d and dropped %d", what, stats.itemsRead, stats.itemsWritten, dropped))
+		return st.row, e.fs.Fail(fmt.Errorf("%s read %d items, and wrote %d and dropped %d", what, stats.itemsRead, stats.itemsWritten, dropped))
 	}
 	next, err := e.mergeState(cur, p, out, drops)
 	if err != nil {
-		return e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
+		return st.row, e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
 	}
+	sum := summarizeState(next, &e.fixed)
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.versions.swapState(next)
+		e.versions.swapState(next, sum)
 	})
 	if err != nil {
-		return err
+		return st.row, err
 	}
 	if checkErr != nil {
-		return e.fs.Fail(fmt.Errorf("%s: %w", what, checkErr))
+		return st.row, e.fs.Fail(fmt.Errorf("%s: %w", what, checkErr))
 	}
-	e.steps.setDone(stepBytes{read: stats.readFrom + stats.readTo, written: stats.written, files: len(out.news)})
+	e.steps.setDone(stepBytes{read: stats.readFrom + stats.readTo + measuredRead, written: stats.written, files: len(out.news)})
 	stepDone(stats)
-	return nil
+	return st.row, nil
 }
 
 // writeMerge reads the inputs of p that do not move, from the newest
@@ -658,7 +718,7 @@ func (e *Engine) mergeState(cur *manifest.State, p *mergePlan, out *outputs, dro
 	var largest []byte
 	for _, src := range p.sources[:len(p.sources)-1] {
 		for _, in := range src.inputs {
-			if p.kind == StepPushDown {
+			if p.kind == StepPushDown && p.advancePos {
 				key, err := e.largestKey(in.file)
 				if err != nil {
 					return nil, err
@@ -700,7 +760,9 @@ func (e *Engine) mergeState(cur *manifest.State, p *mergePlan, out *outputs, dro
 		if err := setRun(b, p.from, rest, restFacts); err != nil {
 			return nil, err
 		}
-		b.SetMergePosition(p.from, manifest.PositionAt(largest))
+		if p.advancePos {
+			b.SetMergePosition(p.from, manifest.PositionAt(largest))
+		}
 	case StepNone, StepFlush, StepRewrite, StepRewriteValue:
 		return nil, errors.New("a merge has the kind of another step")
 	}

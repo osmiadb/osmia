@@ -67,7 +67,7 @@ func TestStepIfRoomRunsNoStepWithoutRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := e.StepIfRoom()
-	if err != nil || !r.NoRoom || r.Ran() || r.Kind != StepFlush || r.Row != 1 || r.MayWrite <= 0 {
+	if err != nil || !r.NoRoom || r.Ran() || r.Kind != StepFlush || r.Row != RowFlush || r.MayWrite <= 0 {
 		t.Fatalf("StepIfRoom with no free space = %+v, %v, want a flush that did not run", r, err)
 	}
 	if got := dataFiles(t, fsys); len(got) != 0 || e.fs.Err() != nil {

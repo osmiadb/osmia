@@ -377,16 +377,16 @@ func TestAfterTheOpenAnOldTimeCountsFromTheOpen(t *testing.T) {
 		t.Fatalf("just before RewriteStartAge after re-base, the next step is %+v, want StepNone", st)
 	}
 	c.Advance(time.Nanosecond)
-	if st := next(); st.kind != StepRewrite || st.row != 7 || st.file != name {
-		t.Fatalf("at RewriteStartAge after re-base, the next step is %+v, want row 7 of %s", st, name)
+	if st := next(); st.kind != StepRewrite || st.row != RowRewrite || st.file != name {
+		t.Fatalf("at RewriteStartAge after re-base, the next step is %+v, want RowRewrite of %s", st, name)
 	}
 	c.Advance(f.RewriteUrgentAge - f.RewriteStartAge - time.Nanosecond)
-	if st := next(); st.row != 7 {
-		t.Fatalf("just before the urgent time, the next step is %+v, want the rewrite of row 7", st)
+	if st := next(); st.row != RowRewrite {
+		t.Fatalf("just before the urgent time, the next step is %+v, want the rewrite of RowRewrite", st)
 	}
 	c.Advance(time.Nanosecond)
-	if st := next(); st.row != 2 {
-		t.Fatalf("at the urgent time, the next step is %+v, want the rewrite of row 2", st)
+	if st := next(); st.row != RowUrgent {
+		t.Fatalf("at the urgent time, the next step is %+v, want the rewrite of RowUrgent", st)
 	}
 	mustSteps(t, e)
 	mustContain(t, e, map[string]string{"a": "1", "c": "1"}, "b")
@@ -397,7 +397,7 @@ func TestAfterTheOpenAnOldTimeCountsFromTheOpen(t *testing.T) {
 func runRewrite(e *Engine, name base.FileName) error {
 	e.steps.lock()
 	defer e.steps.unlock()
-	if err := e.rewrite(e.current(), step{kind: StepRewrite, row: 7, file: name}); err != nil {
+	if err := e.rewrite(e.current(), step{kind: StepRewrite, row: RowRewrite, file: name}); err != nil {
 		return err
 	}
 	return e.checkRuns(true)
@@ -481,11 +481,11 @@ func rewriteLevelZero(t *testing.T) error {
 	}
 	rewrites := 0
 	for {
-		cur, frozen, _ := e.versions.planSnapshot()
+		cur, frozen, _, _ := e.versions.planSnapshot()
 		st := nextStep(cur, frozen, e.tick(), false, &e.fixed)
 		if st.kind == StepRewrite {
-			if st.row != 6 {
-				t.Fatalf("the rewrite was chosen by row %d, want 6", st.row)
+			if st.row != RowFileSlices {
+				t.Fatalf("the rewrite was chosen by %s, want %s", st.row, RowFileSlices)
 			}
 			rewrites++
 		}

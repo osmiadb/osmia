@@ -73,8 +73,8 @@ func TestForeignTimelineRebaseBothDirectionsAndOneShotPersistence(t *testing.T) 
 			t.Fatalf("RangeDeleted moved forward across matching restart: got %v, want %v", got, origin)
 		}
 		up = 20 * time.Hour
-		if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != 2 {
-			t.Fatalf("at 20h cumulative uptime after re-base, nextStep = %+v, want row 2 rewrite", st)
+		if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != RowUrgent {
+			t.Fatalf("at 20h cumulative uptime after re-base, nextStep = %+v, want RowUrgent rewrite", st)
 		}
 		if err := e.Close(); err != nil {
 			t.Fatal(err)
@@ -335,25 +335,25 @@ func TestRewriteDueAndOldestPlaceFirstTieBreaking(t *testing.T) {
 		return s
 	}
 
-	check := func(label string, s *manifest.State, wantFile base.FileName, wantVF base.ValueFileID, wantRow int, wantByVer bool) {
+	check := func(label string, s *manifest.State, wantFile base.FileName, wantVF base.ValueFileID, wantRow Row, wantByVer bool) {
 		t.Helper()
 		st := nextStep(s, false, now, false, &f)
 		if st.row != wantRow || st.file != wantFile || st.value != wantVF || st.byVerified != wantByVer {
-			t.Fatalf("%s: nextStep = %+v, want row=%d file=%s vf=%d byVerified=%t", label, st, wantRow, wantFile, wantVF, wantByVer)
+			t.Fatalf("%s: nextStep = %+v, want row=%s file=%s vf=%d byVerified=%t", label, st, wantRow, wantFile, wantVF, wantByVer)
 		}
 	}
 
 	nameOf := func(r *manifest.Run) base.FileName { return r.Files()[0].Name }
-	check("L6 beats all", build(l6, l1, []*manifest.Run{l0a, l0b}, []manifest.ValueFile{vf}), nameOf(l6), 0, 2, true)
-	check("L1 beats L0", build(nil, l1, []*manifest.Run{l0a, l0b}, []manifest.ValueFile{vf}), nameOf(l1), 0, 2, true)
-	check("L0[0] beats L0[1]", build(nil, nil, []*manifest.Run{l0a, l0b}, []manifest.ValueFile{vf}), nameOf(l0a), 0, 2, true)
-	check("L0[1] beats value file", build(nil, nil, []*manifest.Run{l0b}, []manifest.ValueFile{vf}), nameOf(l0b), 0, 2, true)
-	check("value file chosen last", build(nil, nil, nil, []manifest.ValueFile{vf}), base.FileName{}, 1, 2, true)
+	check("L6 beats all", build(l6, l1, []*manifest.Run{l0a, l0b}, []manifest.ValueFile{vf}), nameOf(l6), 0, RowUrgent, true)
+	check("L1 beats L0", build(nil, l1, []*manifest.Run{l0a, l0b}, []manifest.ValueFile{vf}), nameOf(l1), 0, RowUrgent, true)
+	check("L0[0] beats L0[1]", build(nil, nil, []*manifest.Run{l0a, l0b}, []manifest.ValueFile{vf}), nameOf(l0a), 0, RowUrgent, true)
+	check("L0[1] beats value file", build(nil, nil, []*manifest.Run{l0b}, []manifest.ValueFile{vf}), nameOf(l0b), 0, RowUrgent, true)
+	check("value file chosen last", build(nil, nil, nil, []manifest.ValueFile{vf}), base.FileName{}, 1, RowUrgent, true)
 
-	// Earlier RangeDeleted deadline beats later Verified deadline in row 7.
+	// Earlier RangeDeleted deadline beats later Verified deadline in RowRewrite.
 	byDel := makeFile("del", now.Add(-f.RewriteStartAge-time.Hour), now)
 	byVer := makeFile("ver", time.Time{}, now.Add(-f.OldVersionRewriteStartAge))
-	check("earliest deadline wins", build(nil, nil, []*manifest.Run{byVer, byDel}, nil), nameOf(byDel), 0, 7, false)
+	check("earliest deadline wins", build(nil, nil, []*manifest.Run{byVer, byDel}, nil), nameOf(byDel), 0, RowRewrite, false)
 }
 
 func TestShadowCursorDropsShadowedItemsAndEmptiesRun(t *testing.T) {
@@ -454,10 +454,10 @@ func TestRewriteKeptDeleteTerminatesWhenOlderSliceSpansWithoutKey(t *testing.T) 
 	for _, tc := range []struct {
 		name string
 		age  time.Duration
-		row  int
+		row  Row
 	}{
-		{name: "start age", age: f.OldVersionRewriteStartAge, row: 7},
-		{name: "urgent age", age: f.OldVersionRewriteUrgentAge, row: 2},
+		{name: "start age", age: f.OldVersionRewriteStartAge, row: RowRewrite},
+		{name: "urgent age", age: f.OldVersionRewriteUrgentAge, row: RowUrgent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			up := time.Duration(0)
@@ -476,7 +476,7 @@ func TestRewriteKeptDeleteTerminatesWhenOlderSliceSpansWithoutKey(t *testing.T) 
 			e.tick()
 			st := nextStep(e.current(), false, e.tick(), false, &e.fixed)
 			if st.kind != StepRewrite || st.row != tc.row {
-				t.Fatalf("nextStep = %+v, want StepRewrite row %d", st, tc.row)
+				t.Fatalf("nextStep = %+v, want StepRewrite %s", st, tc.row)
 			}
 			// Exactly 1 rewrite must drop D(k) and remove the L0 run with zero loop.
 			if n := mustSteps(t, e); n != 1 {
@@ -496,10 +496,10 @@ func TestRewriteKeptDeleteAdvancesToOlderFileVerified(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		age  time.Duration
-		row  int
+		row  Row
 	}{
-		{name: "start age", age: f.OldVersionRewriteStartAge, row: 7},
-		{name: "urgent age", age: f.OldVersionRewriteUrgentAge, row: 2},
+		{name: "start age", age: f.OldVersionRewriteStartAge, row: RowRewrite},
+		{name: "urgent age", age: f.OldVersionRewriteUrgentAge, row: RowUrgent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			up := time.Duration(0)
@@ -507,7 +507,7 @@ func TestRewriteKeptDeleteAdvancesToOlderFileVerified(t *testing.T) {
 			o.Timeline = liveAt(base.TimelineID{1}, &up)
 			e := mustOpen(t, o)
 			// F_new (L0[0]) holds D(k) with Verified=0h while F_old (L6) holds V(k) with Verified=20h.
-			// Using 20h ensures F_old is not yet due for row 7 (20h+144h=164h) when F_new hits row 2 (160h).
+			// Using 20h ensures F_old is not yet due for RowRewrite (20h+144h=164h) when F_new hits RowUrgent (160h).
 			layout(t, e, levelSpecs{
 				0: {{file(mark("k"))}},
 				6: {{file(val("k", "OLD_VAL"))}},
@@ -519,7 +519,7 @@ func TestRewriteKeptDeleteAdvancesToOlderFileVerified(t *testing.T) {
 			up = tc.age
 			e.tick()
 			if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != tc.row {
-				t.Fatalf("nextStep at %s = %+v, want StepRewrite row %d", tc.age, st, tc.row)
+				t.Fatalf("nextStep at %s = %+v, want StepRewrite %s", tc.age, st, tc.row)
 			}
 			// F_new rewrites ONCE, keeps D(k), advances Verified to F_old.Verified (20h), and stops.
 			if n := mustSteps(t, e); n != 1 {

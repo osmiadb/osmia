@@ -1,6 +1,7 @@
 package multiview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -377,5 +378,322 @@ func TestStatsAndCompletedKeyAndScanRouting(t *testing.T) {
 	ceTn1State := mustSpan(consumerkey.CompletedTenantStateSpan(objID, tn1))
 	if noTenantCompletedRange(ceTn1State.Start, ceTn1State.End) {
 		t.Error("noTenantCompletedRange accepted tenant-bearing state span")
+	}
+}
+
+func TestDMLJobKeyAndScanRouting(t *testing.T) {
+	meta := stubShard{id: shardmap.MetaID}
+	global := stubShard{id: shardmap.GlobalID}
+	sh1 := stubShard{id: shardmap.DataShardID(1)}
+	sh2 := stubShard{id: shardmap.DataShardID(2)}
+	router := stubRouter{
+		meta:   meta,
+		global: global,
+		data:   []Shard{sh1, sh2},
+		route:  map[string]Shard{"t1": sh1, "t2": sh2},
+	}
+	metaSnap := &shardSnap{id: meta.id, shard: meta}
+	globalSnap := &shardSnap{id: global.id, shard: global}
+	sh1Snap := &shardSnap{id: sh1.id, shard: sh1}
+	sh2Snap := &shardSnap{id: sh2.id, shard: sh2}
+	mv := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     globalSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		byID: map[ids.ShardID]*shardSnap{
+			meta.id:   metaSnap,
+			global.id: globalSnap,
+			sh1.id:    sh1Snap,
+			sh2.id:    sh2Snap,
+		},
+	}
+	noGlobal := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		byID: map[ids.ShardID]*shardSnap{
+			meta.id: metaSnap,
+			sh1.id:  sh1Snap,
+			sh2.id:  sh2Snap,
+		},
+	}
+	onlySh1 := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     globalSnap,
+		dataShards: []*shardSnap{sh1Snap},
+		only:       sh1Snap,
+		cross:      true,
+		byID:       mv.byID,
+	}
+
+	const typeID ids.TenantTypeID = 7
+	tn1 := keyspace.ForTenant(typeID, "t1")
+	tn2 := keyspace.ForTenant(typeID, "t2")
+	noTn := keyspace.NoTenant()
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000aa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustBytes := func(b []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	mustSpan := func(sp keyspace.Span, err error) keyspace.Span {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sp
+	}
+	nextKey := func(k []byte) []byte { return append(slices.Clone(k), 0) }
+	wantIDs := func(name string, got []*shardSnap, err error, want ...ids.ShardID) {
+		t.Helper()
+		if err != nil {
+			t.Errorf("%s: unexpected error %v", name, err)
+			return
+		}
+		gotIDs := make([]ids.ShardID, len(got))
+		for i, sn := range got {
+			gotIDs[i] = sn.id
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Errorf("%s = %v, want %v", name, gotIDs, want)
+		}
+	}
+
+	// Keys for 0x28..0x2b.
+	tjTn1 := mustBytes(keyspace.TenantJobKey(tn1, jid))
+	tjTn2 := mustBytes(keyspace.TenantJobKey(tn2, jid))
+	tjNoTn := mustBytes(keyspace.TenantJobKey(noTn, jid))
+	leaseKey := keyspace.TableJobLeaseKey(10, sh1.id)
+	actTn1 := mustBytes(keyspace.ActiveDmlJobKey(tn1, jid))
+	actTn2 := mustBytes(keyspace.ActiveDmlJobKey(tn2, jid))
+	actNoTn := mustBytes(keyspace.ActiveDmlJobKey(noTn, jid))
+	jdTn1 := mustBytes(keyspace.JobPayloadKey(tn1, jid))
+	jdTn2 := mustBytes(keyspace.JobPayloadKey(tn2, jid))
+	jdNoTn := mustBytes(keyspace.JobPayloadKey(noTn, jid))
+
+	// Point routing for 0x28..0x2b on full, no-global, and single-shard views.
+	for _, tc := range []struct {
+		name string
+		view *MultiView
+		key  []byte
+		want *shardSnap
+	}{
+		{"0x28_tn1", mv, tjTn1, sh1Snap},
+		{"0x28_tn2", mv, tjTn2, sh2Snap},
+		{"0x28_only_match", onlySh1, tjTn1, sh1Snap},
+		{"0x28_only_miss", onlySh1, tjTn2, nil},
+		{"0x29_meta", mv, leaseKey, metaSnap},
+		{"0x2a_tn1", mv, actTn1, sh1Snap},
+		{"0x2a_tn2", mv, actTn2, sh2Snap},
+		{"0x2a_tn1_no_global", noGlobal, actTn1, sh1Snap},
+		{"0x2a_tn2_no_global", noGlobal, actTn2, sh2Snap},
+		{"0x2a_notenant_global", mv, actNoTn, globalSnap},
+		{"0x2a_only_match", onlySh1, actTn1, sh1Snap},
+		{"0x2a_only_miss", onlySh1, actTn2, nil},
+		{"0x2a_only_notenant", onlySh1, actNoTn, sh1Snap},
+		{"0x2b_tn1", mv, jdTn1, sh1Snap},
+		{"0x2b_tn2", mv, jdTn2, sh2Snap},
+		{"0x2b_tn1_no_global", noGlobal, jdTn1, sh1Snap},
+		{"0x2b_tn2_no_global", noGlobal, jdTn2, sh2Snap},
+		{"0x2b_notenant_global", mv, jdNoTn, globalSnap},
+		{"0x2b_only_match", onlySh1, jdTn1, sh1Snap},
+		{"0x2b_only_miss", onlySh1, jdTn2, nil},
+		{"0x2b_only_notenant", onlySh1, jdNoTn, sh1Snap},
+	} {
+		sn, err := tc.view.shardForKey(tc.key)
+		if err != nil || sn != tc.want {
+			t.Errorf("shardForKey(%s) = (%v, %v), want %v", tc.name, sn, err, tc.want)
+		}
+	}
+
+	// Tenantless 0x28 and malformed 0x28/0x2a/0x2b keys fail point routing.
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"0x28_notenant", tjNoTn},
+		{"0x28_truncated", []byte{keys.TenantJob.Tag()[0], 0x01}},
+		{"0x2a_truncated", actNoTn[:len(actNoTn)-1]},
+		{"0x2a_malformed_prefix", []byte{keys.ActiveDmlJob.Tag()[0], 0x01}},
+		{"0x2b_malformed", []byte{keys.JobData.Tag()[0], 0x01}},
+	} {
+		if sn, err := mv.shardForKey(tc.key); err == nil || sn != nil {
+			t.Errorf("shardForKey(%s) = (%v, %v), want error", tc.name, sn, err)
+		}
+	}
+
+	// Range routing for 0x28..0x2b across single-tenant, no-tenant, cross-tenant,
+	// cross-prefix, no-global, and single-shard views.
+	tjSpan1 := mustSpan(keyspace.TenantJobSpan(tn1.Scope()))
+	tjSpan2 := mustSpan(keyspace.TenantJobSpan(tn2.Scope()))
+	tjAll := mustSpan(keyspace.TenantJobSpan(keyspace.AllTenants()))
+	leaseSpan := keyspace.TableJobLeaseGroupSpan(10)
+	actSpan1 := mustSpan(keyspace.ActiveDmlJobSpan(tn1.Scope()))
+	actSpan2 := mustSpan(keyspace.ActiveDmlJobSpan(tn2.Scope()))
+	actNoTnSpan := mustSpan(keyspace.ActiveDmlJobSpan(noTn.Scope()))
+	actAll := mustSpan(keyspace.ActiveDmlJobSpan(keyspace.AllTenants()))
+	jdSpan1 := mustSpan(keyspace.JobDataSpan(tn1.Scope()))
+	jdSpan2 := mustSpan(keyspace.JobDataSpan(tn2.Scope()))
+	jdNoTnSpan := mustSpan(keyspace.JobDataSpan(noTn.Scope()))
+	jdAll := mustSpan(keyspace.JobDataSpan(keyspace.AllTenants()))
+
+	for _, tc := range []struct {
+		name  string
+		view  *MultiView
+		lower []byte
+		upper []byte
+		want  []ids.ShardID
+	}{
+		{"0x28_single_tn1", mv, tjSpan1.Start, tjSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x28_single_tn1_only_match", onlySh1, tjSpan1.Start, tjSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x28_single_tn2_only_miss", onlySh1, tjSpan2.Start, tjSpan2.End, nil},
+		{"0x28_all", mv, tjAll.Start, tjAll.End, []ids.ShardID{sh1.id, sh2.id}},
+		{"0x29_group", mv, leaseSpan.Start, leaseSpan.End, []ids.ShardID{meta.id}},
+		{"0x2a_single_tn1", mv, actSpan1.Start, actSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x2a_single_tn1_no_global", noGlobal, actSpan1.Start, actSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x2a_single_tn2_only_miss", onlySh1, actSpan2.Start, actSpan2.End, nil},
+		{"0x2a_notenant_point", mv, actNoTn, nextKey(actNoTn), []ids.ShardID{global.id}},
+		{"0x2a_notenant_span", mv, actNoTnSpan.Start, actNoTnSpan.End, []ids.ShardID{global.id}},
+		{"0x2a_notenant_only", onlySh1, actNoTnSpan.Start, actNoTnSpan.End, []ids.ShardID{sh1.id}},
+		{"0x2a_all", mv, actAll.Start, actAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2a_all_only", onlySh1, actAll.Start, actAll.End, []ids.ShardID{sh1.id}},
+		{"0x2a_cross_prefix_past_span_end", mv, actNoTn, nextKey(actNoTnSpan.End), []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2a_cross_prefix_to_all_end", mv, actNoTn, actAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2a_cross_prefix_unbounded", mv, actNoTn, nil, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2a_tn1_to_notenant", mv, actTn1, actNoTn, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_single_tn1", mv, jdSpan1.Start, jdSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x2b_single_tn1_no_global", noGlobal, jdSpan1.Start, jdSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x2b_single_tn2_only_miss", onlySh1, jdSpan2.Start, jdSpan2.End, nil},
+		{"0x2b_notenant_point", mv, jdNoTn, nextKey(jdNoTn), []ids.ShardID{global.id}},
+		{"0x2b_notenant_span", mv, jdNoTnSpan.Start, jdNoTnSpan.End, []ids.ShardID{global.id}},
+		{"0x2b_notenant_only", onlySh1, jdNoTnSpan.Start, jdNoTnSpan.End, []ids.ShardID{sh1.id}},
+		{"0x2b_all_no_meta", mv, jdAll.Start, jdAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_all_only", onlySh1, jdAll.Start, jdAll.End, []ids.ShardID{sh1.id}},
+		{"0x2b_cross_prefix_past_span_end", mv, jdNoTn, nextKey(jdNoTnSpan.End), []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_cross_prefix_to_all_end", mv, jdNoTn, jdAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_cross_prefix_unbounded", mv, jdNoTn, nil, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_tn1_to_notenant", mv, jdTn1, jdNoTn, []ids.ShardID{global.id, sh1.id, sh2.id}},
+	} {
+		got, err := tc.view.scanShards(tc.lower, tc.upper)
+		wantIDs("scanShards("+tc.name+")", got, err, tc.want...)
+	}
+
+	// Without the Global Shard, no-tenant Get, no-tenant Scan, and cross-prefix
+	// Scan must all return the same not-opened error.
+	for _, kindCase := range []struct {
+		name      string
+		noTnKey   []byte
+		noTnSpan  keyspace.Span
+		tenantKey []byte
+		allSpan   keyspace.Span
+	}{
+		{"0x2a", actNoTn, actNoTnSpan, actTn1, actAll},
+		{"0x2b", jdNoTn, jdNoTnSpan, jdTn1, jdAll},
+	} {
+		sn, getErr := noGlobal.shardForKey(kindCase.noTnKey)
+		if sn != nil || getErr == nil || !strings.Contains(getErr.Error(), "snapshot was not opened") {
+			t.Fatalf("noGlobal.shardForKey(%s_notenant) = (%v, %v), want not-opened error", kindCase.name, sn, getErr)
+		}
+		for _, sc := range []struct {
+			name  string
+			lower []byte
+			upper []byte
+		}{
+			{"notenant_point", kindCase.noTnKey, nextKey(kindCase.noTnKey)},
+			{"notenant_span", kindCase.noTnSpan.Start, kindCase.noTnSpan.End},
+			{"all", kindCase.allSpan.Start, kindCase.allSpan.End},
+			{"cross_prefix_past_span_end", kindCase.noTnKey, nextKey(kindCase.noTnSpan.End)},
+			{"cross_prefix_to_all_end", kindCase.noTnKey, kindCase.allSpan.End},
+			{"cross_prefix_unbounded", kindCase.noTnKey, nil},
+			{"tn1_to_notenant", kindCase.tenantKey, kindCase.noTnKey},
+		} {
+			got, scanErr := noGlobal.scanShards(sc.lower, sc.upper)
+			if got != nil || scanErr == nil || scanErr.Error() != getErr.Error() {
+				t.Errorf("noGlobal.scanShards(%s_%s) = (%v, %v), want (nil, %q)", kindCase.name, sc.name, got, scanErr, getErr.Error())
+			}
+		}
+	}
+
+	// Point Get and Scan must agree across every view and bound pair for 0x2a and 0x2b.
+	for _, kindCase := range []struct {
+		name string
+		keys [][]byte
+		all  keyspace.Span
+	}{
+		{"0x2a", [][]byte{actNoTn, actTn1, actTn2}, actAll},
+		{"0x2b", [][]byte{jdNoTn, jdTn1, jdTn2}, jdAll},
+	} {
+		bounds := [][]byte{kindCase.all.Start}
+		for _, k := range kindCase.keys {
+			bounds = append(bounds, k, nextKey(k))
+		}
+		bounds = append(bounds, kindCase.all.End, nil)
+		for _, viewCase := range []struct {
+			name string
+			view *MultiView
+		}{
+			{"full", mv},
+			{"no_global", noGlobal},
+			{"only_sh1", onlySh1},
+		} {
+			for _, lower := range bounds {
+				if lower == nil {
+					continue
+				}
+				for _, upper := range bounds {
+					if upper != nil && bytes.Compare(lower, upper) >= 0 {
+						continue
+					}
+					scan, scanErr := viewCase.view.scanShards(lower, upper)
+					if scanErr != nil {
+						if viewCase.view != noGlobal || !strings.Contains(scanErr.Error(), "snapshot was not opened") {
+							t.Errorf("%s/%s scanShards([%x, %x)): unexpected error %v", kindCase.name, viewCase.name, lower, upper, scanErr)
+						}
+						continue
+					}
+					for _, k := range kindCase.keys {
+						if bytes.Compare(k, lower) < 0 || (upper != nil && bytes.Compare(k, upper) >= 0) {
+							continue
+						}
+						pt, ptErr := viewCase.view.shardForKey(k)
+						if ptErr != nil {
+							t.Errorf("%s/%s scanShards([%x, %x)) succeeded (%v) while shardForKey(%x) failed: %v", kindCase.name, viewCase.name, lower, upper, scan, k, ptErr)
+							continue
+						}
+						if pt != nil && !slices.Contains(scan, pt) {
+							t.Errorf("%s/%s scanShards([%x, %x)) = %v omits shardForKey(%x) = %v", kindCase.name, viewCase.name, lower, upper, scan, k, pt.id)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Point Get and single-key Scan must agree on tenantless 0x2a and 0x2b (and never include Meta when Global exists).
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"0x2a_notenant", actNoTn},
+		{"0x2b_notenant", jdNoTn},
+	} {
+		point, err := mv.shardForKey(tc.key)
+		if err != nil {
+			t.Fatalf("shardForKey(%s): %v", tc.name, err)
+		}
+		scan, err := mv.scanShards(tc.key, nextKey(tc.key))
+		if err != nil {
+			t.Fatalf("scanShards(%s): %v", tc.name, err)
+		}
+		if len(scan) != 1 || scan[0] != point || point == metaSnap {
+			t.Fatalf("point/scan mismatch on %s: point=%v scan=%v", tc.name, point, scan)
+		}
 	}
 }

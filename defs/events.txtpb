@@ -284,3 +284,13 @@ events {
   fields { name: "watch_id" type: TYPE_STRING note: "the ID of the `Watch` stream; the line does not have it when none applies" optional: true }
   fields { name: "job_id" type: TYPE_STRING note: "the ID of the job; the line does not have it when none applies" optional: true }
 }
+events {
+  name: "table_ttl_row_skipped"
+  level: LEVEL_WARN
+  message: "table TTL skipped a row"
+  description: "Table TTL could not delete or update a row. Logged once per `(shard_id, schema_name, table_name, reason)` episode until the condition clears"
+  fields { name: "shard_id" type: TYPE_STRING }
+  fields { name: "schema_name" type: TYPE_STRING }
+  fields { name: "table_name" type: TYPE_STRING }
+  fields { name: "reason" type: TYPE_STRING }
+}

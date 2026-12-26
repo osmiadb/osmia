@@ -90,7 +90,7 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 	putJobRecord(t, s, jobfmt.JobRecord{
 		ID:            jFail,
 		Statement:     "START JOB ALTER TABLE t ADD INDEX (d)",
-		Status:        jobfmt.StatusFailed{FinishedAt: opt.Some(ids.EpochMicros(4500)), Failure: jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check violated"}},
+		Status:        jobfmt.StatusFailed{FinishedAt: opt.Some(ids.EpochMicros(4500)), Failure: jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check violated"}, FailedTenant: opt.None[jobfmt.JobTenantRef]()},
 		ProcessedRows: 40,
 		StartedAt:     4000,
 		StopSeq:       0,
@@ -110,7 +110,7 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 	putJobRecord(t, s, jobfmt.JobRecord{
 		ID:            jFailNoReason,
 		Statement:     "START JOB ALTER TABLE t ADD INDEX (f)",
-		Status:        jobfmt.StatusFailed{FinishedAt: opt.Some(ids.EpochMicros(6500)), Failure: jobfmt.JobFailure{Reason: reasons.Error{}, Message: "permission denied"}},
+		Status:        jobfmt.StatusFailed{FinishedAt: opt.Some(ids.EpochMicros(6500)), Failure: jobfmt.JobFailure{Reason: reasons.Error{}, Message: "permission denied"}, FailedTenant: opt.None[jobfmt.JobTenantRef]()},
 		ProcessedRows: 60,
 		StartedAt:     6000,
 		StopSeq:       0,
@@ -119,12 +119,12 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 	})
 
 	wantAll := []string{
-		"UUID '" + jRun.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (a)' | 'RUNNING' | 10 | TIMESTAMP 1000 µs | NULL | NULL | NULL | [] | NULL | NULL | NULL",
-		"UUID '" + jPause.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (b)' | 'PAUSED' | 20 | TIMESTAMP 2000 µs | NULL | NULL | NULL | ['ops'] | 'tok1' | NULL | NULL",
-		"UUID '" + jOK.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (c)' | 'SUCCEEDED' | 30 | TIMESTAMP 3000 µs | TIMESTAMP 3500 µs | NULL | NULL | ['admin'] | NULL | 'idp' | 'alice'",
-		"UUID '" + jFail.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (d)' | 'FAILED' | 40 | TIMESTAMP 4000 µs | TIMESTAMP 4500 µs | 'check violated' | 'CHECK_VIOLATION' | [] | NULL | NULL | NULL",
-		"UUID '" + jKill.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (e)' | 'KILLED' | 50 | TIMESTAMP 5000 µs | TIMESTAMP 5500 µs | NULL | NULL | [] | NULL | NULL | NULL",
-		"UUID '" + jFailNoReason.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (f)' | 'FAILED' | 60 | TIMESTAMP 6000 µs | TIMESTAMP 6500 µs | 'permission denied' | NULL | [] | NULL | NULL | NULL",
+		"UUID '" + jRun.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (a)' | 'RUNNING' | 10 | TIMESTAMP 1000 µs | NULL | NULL | NULL | [] | NULL | NULL | NULL | NULL | NULL",
+		"UUID '" + jPause.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (b)' | 'PAUSED' | 20 | TIMESTAMP 2000 µs | NULL | NULL | NULL | ['ops'] | 'tok1' | NULL | NULL | NULL | NULL",
+		"UUID '" + jOK.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (c)' | 'SUCCEEDED' | 30 | TIMESTAMP 3000 µs | TIMESTAMP 3500 µs | NULL | NULL | ['admin'] | NULL | 'idp' | 'alice' | NULL | NULL",
+		"UUID '" + jFail.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (d)' | 'FAILED' | 40 | TIMESTAMP 4000 µs | TIMESTAMP 4500 µs | 'check violated' | 'CHECK_VIOLATION' | [] | NULL | NULL | NULL | NULL | NULL",
+		"UUID '" + jKill.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (e)' | 'KILLED' | 50 | TIMESTAMP 5000 µs | TIMESTAMP 5500 µs | NULL | NULL | [] | NULL | NULL | NULL | NULL | NULL",
+		"UUID '" + jFailNoReason.String() + "' | 'DDL' | 'TABLE' | NULL | NULL | 'START JOB ALTER TABLE t ADD INDEX (f)' | 'FAILED' | 60 | TIMESTAMP 6000 µs | TIMESTAMP 6500 µs | 'permission denied' | NULL | [] | NULL | NULL | NULL | NULL | NULL",
 	}
 
 	// Mode 2 and Mode 3 return all DDL jobs; Mode 1 excludes DDL jobs even on a colocated shard.

@@ -34,6 +34,7 @@ func FuzzDecodeEntry(f *testing.F) {
 		CatalogVersion: 9,
 		ShardMapEpoch:  3,
 		RefLSN:         opt.Some(logentry.LSN(0)),
+		TTLOrigin:      true,
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("k1"), Value: []byte("v1")},
 			logentry.TableDelete{Key: []byte("k2")},
@@ -97,7 +98,7 @@ func FuzzDecodeEntry(f *testing.F) {
 		if err != nil {
 			t.Fatalf("round-trip DecodeEntry failed: %v", err)
 		}
-		if !rt.LeaderTime.Equal(e.LeaderTime) || rt.LSN != e.LSN || rt.CatalogVersion != e.CatalogVersion || rt.ShardMapEpoch != e.ShardMapEpoch || rt.RefLSN != e.RefLSN || !reflect.DeepEqual(rt.Mutations, e.Mutations) {
+		if !rt.LeaderTime.Equal(e.LeaderTime) || rt.LSN != e.LSN || rt.CatalogVersion != e.CatalogVersion || rt.ShardMapEpoch != e.ShardMapEpoch || rt.RefLSN != e.RefLSN || rt.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(rt.Mutations, e.Mutations) {
 			t.Fatalf("round-trip entry mismatch:\ngot:  %+v\nwant: %+v", rt, e)
 		}
 		enc3, err := logentry.EncodeEntry(rt)

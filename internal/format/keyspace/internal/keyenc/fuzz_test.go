@@ -22,6 +22,7 @@ func FuzzDecode(f *testing.F) {
 		fuzzPart(t, int64Part, data)
 		fuzzPart(t, boolPart, data)
 		fuzzPart(t, stringPart, data)
+		fuzzPart(t, shardIDPart, data)
 		fuzzPart(t, tenantPart, data)
 		fuzzPart(t, floatPart, data)
 		fuzzPart(t, int128Part, data)

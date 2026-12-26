@@ -20,7 +20,7 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 		`{name: "table_row", tag: "\x01", end: "\x02", catalog: false},`,
 		`{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false},`,
 		`{name: "descriptor", tag: "\b", end: "\t", catalog: true},`,
-		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress}",
+		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData}",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q:\n%s", line, src)
@@ -188,7 +188,7 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 			// Group reads the first part of a key of every kind, also of the
 			// kinds of the other packages.
 			"func Group(key []byte) int {",
-			"\tcase keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats:\n\t\t_, rest, err = keyenc.DecodeTenant(key[tag:])",
+			"\tcase keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats, keys.TenantJob, keys.ActiveDmlJob, keys.JobData:\n\t\t_, rest, err = keyenc.DecodeTenant(key[tag:])",
 			// A bucket range of a kind that always has a tenant part is in one
 			// tenant type.
 			"\tspan, err := keyenc.ScopeSpan(key, scope, false)\n\tif err != nil {\n\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind idempotency_key: %w\", err)",

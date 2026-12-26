@@ -32,6 +32,7 @@ func EncodeEntry(e Entry) ([]byte, error) {
 		Effects:        make([]*internalv1.Effect, len(e.Mutations)),
 		CatalogVersion: uint64(e.CatalogVersion),
 		ShardMapEpoch:  uint64(e.ShardMapEpoch),
+		TtlOrigin:      e.TTLOrigin,
 	}
 	if refLSN, ok := e.RefLSN.Get(); ok {
 		msg.RefLsn = new(uint64(refLSN))
@@ -123,6 +124,7 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 		LeaderTime:     msg.LeaderTime.AsTime(),
 		CatalogVersion: LSN(msg.GetCatalogVersion()),
 		ShardMapEpoch:  ids.ShardMapEpoch(msg.GetShardMapEpoch()),
+		TTLOrigin:      msg.GetTtlOrigin(),
 	}
 	if msg.RefLsn != nil {
 		e.RefLSN = opt.Some(LSN(*msg.RefLsn))

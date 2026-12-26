@@ -120,6 +120,7 @@ func TestJobRecordRoundTripAndDiscardUnknown(t *testing.T) {
 						Reason:  reasons.UniqueViolation,
 						Message: "unique constraint violated during backfill",
 					},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
 				}
 			},
 			wantState: jobfmt.JobStateFailed,
@@ -134,6 +135,7 @@ func TestJobRecordRoundTripAndDiscardUnknown(t *testing.T) {
 						Reason:  reasons.Error{},
 						Message: "permission denied during backfill",
 					},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
 				}
 			},
 			wantState: jobfmt.JobStateFailed,
@@ -186,8 +188,9 @@ func TestJobRecordAllReasonsRoundTripAndRejectCodeOnly(t *testing.T) {
 			t.Run("roundtrip/"+r.Reason(), func(t *testing.T) {
 				rec := baseDDLRecord(t)
 				rec.Status = jobfmt.StatusFailed{
-					FinishedAt: opt.Some(ids.EpochMicros(1000)),
-					Failure:    jobfmt.JobFailure{Reason: r, Message: "failed"},
+					FinishedAt:   opt.Some(ids.EpochMicros(1000)),
+					Failure:      jobfmt.JobFailure{Reason: r, Message: "failed"},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
 				}
 				b, err := jobfmt.EncodeJobRecord(rec)
 				if err != nil {
@@ -208,8 +211,9 @@ func TestJobRecordAllReasonsRoundTripAndRejectCodeOnly(t *testing.T) {
 		t.Run("reject_code_only/"+r.IdentName(), func(t *testing.T) {
 			rec := baseDDLRecord(t)
 			rec.Status = jobfmt.StatusFailed{
-				FinishedAt: opt.Some(ids.EpochMicros(1000)),
-				Failure:    jobfmt.JobFailure{Reason: r, Message: "failed"},
+				FinishedAt:   opt.Some(ids.EpochMicros(1000)),
+				Failure:      jobfmt.JobFailure{Reason: r, Message: "failed"},
+				FailedTenant: opt.None[jobfmt.JobTenantRef](),
 			}
 			if _, err := jobfmt.EncodeJobRecord(rec); err == nil {
 				t.Fatalf("EncodeJobRecord accepted code-only reason %s", r.IdentName())
@@ -259,20 +263,23 @@ func TestJobRecordValidationAndNoSecretLeak(t *testing.T) {
 			{name: "nil status", mutate: func(r *jobfmt.JobRecord) { r.Status = nil }},
 			{name: "ddl failed without finished_at", mutate: func(r *jobfmt.JobRecord) {
 				r.Status = jobfmt.StatusFailed{
-					FinishedAt: opt.None[ids.EpochMicros](),
-					Failure:    jobfmt.JobFailure{Reason: reasons.UniqueViolation, Message: "m"},
+					FinishedAt:   opt.None[ids.EpochMicros](),
+					Failure:      jobfmt.JobFailure{Reason: reasons.UniqueViolation, Message: "m"},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
 				}
 			}},
 			{name: "code-only non-zero reason", mutate: func(r *jobfmt.JobRecord) {
 				r.Status = jobfmt.StatusFailed{
-					FinishedAt: opt.Some(ids.EpochMicros(1)),
-					Failure:    jobfmt.JobFailure{Reason: reasons.PermissionDenied, Message: "denied"},
+					FinishedAt:   opt.Some(ids.EpochMicros(1)),
+					Failure:      jobfmt.JobFailure{Reason: reasons.PermissionDenied, Message: "denied"},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
 				}
 			}},
 			{name: "oversized failure message", mutate: func(r *jobfmt.JobRecord) {
 				r.Status = jobfmt.StatusFailed{
-					FinishedAt: opt.Some(ids.EpochMicros(1)),
-					Failure:    jobfmt.JobFailure{Reason: reasons.InvalidValue, Message: strings.Repeat("s", jobfmt.MaxFailureMessageBytes+1)},
+					FinishedAt:   opt.Some(ids.EpochMicros(1)),
+					Failure:      jobfmt.JobFailure{Reason: reasons.InvalidValue, Message: strings.Repeat("s", jobfmt.MaxFailureMessageBytes+1)},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
 				}
 			}, secret: "sssss"},
 			{name: "nil owner origin", mutate: func(r *jobfmt.JobRecord) { r.Owner.Origin = nil }},

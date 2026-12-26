@@ -404,6 +404,50 @@ kinds {
   encodings: "uuid"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "tenant_job"
+  tag: "28"
+  parts: "tenant ID"
+  parts: "job ID"
+  value: "The terminal summary of a single-tenant DML job"
+  description: "One terminal single-tenant DML job summary on a Tenant Shard"
+  encodings: "tenant"
+  encodings: "uuid"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "table_job_lease"
+  tag: "29"
+  parts: "table ID"
+  parts: "shard ID"
+  value: "The 8-byte big-endian lease epoch of active single-partition DML jobs on the shard for the table"
+  description: "One shard-scoped table DML job lease maintained on the Meta Shard"
+  encodings: "uint"
+  encodings: "string"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "active_dml_job"
+  tag: "2a"
+  parts: "tenant ID (empty for a job with no tenant ID)"
+  parts: "job ID"
+  value: "The unfinished control record of a single-partition DML job"
+  description: "One unfinished single-partition DML job control record on a Tenant Shard or the Global Shard"
+  encodings: "tenant"
+  encodings: "uuid"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "job_data"
+  tag: "2b"
+  parts: "tenant ID (empty for a job with no tenant ID)"
+  parts: "unspecified parts"
+  value: "The execution payload (0x01), row cursor (0x02), or normalized statement (0x03) of a DML job"
+  description: "One per-job payload, hot row cursor, or normalized statement record for a DML job"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

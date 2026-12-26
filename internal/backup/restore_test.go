@@ -1556,8 +1556,9 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 	succeeded, rawSucceeded := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000106", tblNoPendingID, jobfmt.StatusSucceeded{FinishedAt: 6666}, 6000, 3)
 	killed, rawKilled := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000107", tblNoPendingID, jobfmt.StatusKilled{FinishedAt: 7777}, 7000, 5)
 	failed, rawFailed := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000108", tblNoPendingID, jobfmt.StatusFailed{
-		FinishedAt: opt.Some(ids.EpochMicros(8888)),
-		Failure:    jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
+		FinishedAt:   opt.Some(ids.EpochMicros(8888)),
+		Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
+		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 8000, 6)
 
 	descShared := encodeTestPendingTableDesc(t, tblSharedID, []pendingIdxSpec{

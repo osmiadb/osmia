@@ -128,7 +128,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 	if hasMeta {
 		for _, k := range slices.Sorted(maps.Keys(meta.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) || bytes.HasPrefix(kb, keys.TableJobLease.Tag()) || isMetaJobDataKey(kb) {
 				out.Tables[k] = meta.Tables[k]
 			}
 		}
@@ -680,6 +680,10 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			}
 			if !shardOwnsJobProgressBucket(sm, shardID, tt, bucket) {
 				vs = append(vs, ShardViolation("SH-1", "tenant shard %q (%s) does not own job_progress key %x for tenant type %d bucket %d", shardID, where, key, tt, bucket))
+			}
+		default:
+			if handled, jvs := checkDMLJobPlacement(sm, shardID, key, value, where); handled {
+				vs = append(vs, jvs...)
 			}
 		}
 	}

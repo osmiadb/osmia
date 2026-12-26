@@ -39,6 +39,12 @@ const (
 	// Fence is the Data Shard of the tenant of the key, which every key of
 	// the kind has.
 	Fence
+	// TenantOnly is the Data Shard of the tenant of the key, which every key
+	// of the kind has (for example tenant_job).
+	TenantOnly
+	// TenantOrGlobal is the Data Shard of the tenant of the key, or the
+	// Global Shard for a key with no tenant.
+	TenantOrGlobal
 	// Outbox is the shard of the party of the key: the Data Shard of a
 	// tenant, or the Global Shard for no tenant. The outbox_meta keys of the
 	// state of the delivery are on each shard under the same bytes.
@@ -72,15 +78,17 @@ type Route struct {
 func (r Route) RowData() bool { return r.Placement == RowData }
 
 var (
-	meta         = Route{Placement: Meta}
-	metaObject   = Route{Placement: Meta, Object: true}
-	global       = Route{Placement: Global}
-	perShard     = Route{Placement: PerShard}
-	stream       = Route{Placement: Stream}
-	outbox       = Route{Placement: Outbox}
-	table        = Route{Placement: Table}
-	tableCounter = Route{Placement: TableCounter}
-	rowData      = Route{Placement: RowData, Object: true}
+	meta           = Route{Placement: Meta}
+	metaObject     = Route{Placement: Meta, Object: true}
+	global         = Route{Placement: Global}
+	perShard       = Route{Placement: PerShard}
+	stream         = Route{Placement: Stream}
+	tenantOnly     = Route{Placement: TenantOnly}
+	tenantOrGlobal = Route{Placement: TenantOrGlobal}
+	outbox         = Route{Placement: Outbox}
+	table          = Route{Placement: Table}
+	tableCounter   = Route{Placement: TableCounter}
+	rowData        = Route{Placement: RowData, Object: true}
 )
 
 var routes = keys.NewTable(keys.Cases[Route]{
@@ -121,6 +129,10 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	TenantStats:       stream,
 	CompletedEvent:    stream,
 	JobProgress:       perShard,
+	TenantJob:         tenantOnly,
+	TableJobLease:     meta,
+	ActiveDmlJob:      tenantOrGlobal,
+	JobData:           tenantOrGlobal,
 })
 
 // Of returns the route of the keys of the kind k, or the zero Route for

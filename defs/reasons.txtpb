@@ -266,6 +266,10 @@ metadata_fields {
   reasons: "BUFFER_FULL"
   reasons: "TENANT_QUOTA_EXCEEDED"
   reasons: "INVALID_REQUEST"
+  reasons: "VALUE_OUT_OF_RANGE"
+  reasons: "DIVISION_BY_ZERO"
+  reasons: "INVALID_VALUE"
+  reasons: "SIZE_LIMIT_EXCEEDED"
   values: "SCHEMA"
   values: "TYPE"
   values: "TABLE"
@@ -300,6 +304,10 @@ metadata_fields {
   reasons: "BUFFER_FULL"
   reasons: "TENANT_QUOTA_EXCEEDED"
   reasons: "INVALID_REQUEST"
+  reasons: "VALUE_OUT_OF_RANGE"
+  reasons: "DIVISION_BY_ZERO"
+  reasons: "INVALID_VALUE"
+  reasons: "SIZE_LIMIT_EXCEEDED"
 }
 metadata_fields {
   name: "constraint"
@@ -334,6 +342,8 @@ metadata_fields {
   values: "fill_buckets"
   values: "page_order_key"
   values: "unfinished_jobs"
+  values: "job_params"
+  values: "row_delete_writes"
   values: "definition"
   values: "catalog"
   values: "shared_data_size"
@@ -422,6 +432,26 @@ metadata_fields {
   name: "changedCount"
   description: "The `changed_count` of the statement that failed `assert`, in decimal. It is absent when the statement has no `changed_count`"
   reasons: "ASSERTION_FAILED"
+}
+metadata_fields {
+  name: "onDelete"
+  description: "The name of the `ON DELETE EMIT INTO` hook that failed validation or emission"
+  reasons: "VALUE_OUT_OF_RANGE"
+  reasons: "DIVISION_BY_ZERO"
+  reasons: "NOT_NULL_VIOLATION"
+  reasons: "CHECK_VIOLATION"
+  reasons: "INVALID_VALUE"
+  reasons: "SIZE_LIMIT_EXCEEDED"
+}
+metadata_fields {
+  name: "target"
+  description: "The canonical name of the target Stream or Queue of an `ON DELETE EMIT INTO` hook, as `<namespace>.<name>`"
+  reasons: "VALUE_OUT_OF_RANGE"
+  reasons: "DIVISION_BY_ZERO"
+  reasons: "NOT_NULL_VIOLATION"
+  reasons: "CHECK_VIOLATION"
+  reasons: "INVALID_VALUE"
+  reasons: "SIZE_LIMIT_EXCEEDED"
 }
 retired: "table"
 retired: "appendIndex"

@@ -193,8 +193,9 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			for i := range f.jobs {
 				if f.jobs[i].Record.ID == jid {
 					f.jobs[i].Record.Status = jobfmt.StatusFailed{
-						FinishedAt: opt.Some(ids.EpochMicros(1)),
-						Failure:    jobfmt.JobFailure{Reason: reason, Message: "failed"},
+						FinishedAt:   opt.Some(ids.EpochMicros(1)),
+						Failure:      jobfmt.JobFailure{Reason: reason, Message: "failed"},
+						FailedTenant: opt.None[jobfmt.JobTenantRef](),
 					}
 				}
 			}

@@ -395,6 +395,200 @@ func DecodeJobProgressKey(key []byte) (tenantTypeID ids.TenantTypeID, bucketID u
 	return tenantTypeID, bucketID, jobID, nil
 }
 
+// TenantJobKey returns the key of the kind tenant_job
+// with the tenant ID, the job ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func TenantJobKey(tenant Tenant, jobID ids.JobID) ([]byte, error) {
+	key := keys.TenantJob.Tag()
+	key, err := keyenc.AppendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind tenant_job: %w", err)
+	}
+	key = keyenc.AppendBytes16(key, jobID.Bytes())
+	return key, nil
+}
+
+// DecodeTenantJobKey reads the parts of a key of the kind
+// tenant_job. It fails when the
+// key has bytes after them.
+func DecodeTenantJobKey(key []byte) (tenant Tenant, jobID ids.JobID, err error) {
+	var rest []byte
+	rest, err = keyenc.CutTag(key, keys.TenantJob)
+	if err != nil {
+		return Tenant{}, ids.JobID{}, err
+	}
+	var raw16 [16]byte
+	tenant, rest, err = keyenc.DecodeTenant(rest)
+	if err != nil {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a tenant_job key: %w", err)
+	}
+	raw16, rest, err = keyenc.DecodeBytes16(rest)
+	if err != nil {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a tenant_job key: %w", err)
+	}
+	jobID, err = ids.JobIDFromBytes(raw16[:])
+	if err != nil {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a tenant_job key: %w", err)
+	}
+	if len(rest) != 0 {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a tenant_job key: the key has %d bytes after the job ID", len(rest))
+	}
+	return tenant, jobID, nil
+}
+
+// TenantJobSpan returns the range of the keys of the kind tenant_job in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func TenantJobSpan(scope Scope) (Span, error) {
+	key := keys.TenantJob.Tag()
+	span, err := keyenc.ScopeSpan(key, scope, false)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind tenant_job: %w", err)
+	}
+	return span, nil
+}
+
+// TableJobLeaseKey returns the key of the kind table_job_lease
+// with the table ID, the shard ID.
+func TableJobLeaseKey(tableID ids.ObjectID, shardID ids.ShardID) []byte {
+	key := keys.TableJobLease.Tag()
+	key = keyenc.AppendID(key, tableID)
+	key = keyenc.AppendShardID(key, shardID)
+	return key
+}
+
+// DecodeTableJobLeaseKey reads the parts of a key of the kind
+// table_job_lease. It fails when the
+// key has bytes after them.
+func DecodeTableJobLeaseKey(key []byte) (tableID ids.ObjectID, shardID ids.ShardID, err error) {
+	var rest []byte
+	rest, err = keyenc.CutTag(key, keys.TableJobLease)
+	if err != nil {
+		return 0, "", err
+	}
+	tableID, rest, err = keyenc.DecodeObjectID(rest)
+	if err != nil {
+		return 0, "", fmt.Errorf("decode a table_job_lease key: %w", err)
+	}
+	shardID, rest, err = keyenc.DecodeShardID(rest)
+	if err != nil {
+		return 0, "", fmt.Errorf("decode a table_job_lease key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, "", fmt.Errorf("decode a table_job_lease key: the key has %d bytes after the shard ID", len(rest))
+	}
+	return tableID, shardID, nil
+}
+
+// TableJobLeaseGroupSpan returns the range of the keys of the kind table_job_lease with the
+// table ID.
+func TableJobLeaseGroupSpan(tableID ids.ObjectID) Span {
+	key := keys.TableJobLease.Tag()
+	key = keyenc.AppendID(key, tableID)
+	return keyenc.PrefixSpan(key)
+}
+
+// ActiveDmlJobKey returns the key of the kind active_dml_job
+// with the tenant ID, the job ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func ActiveDmlJobKey(tenant Tenant, jobID ids.JobID) ([]byte, error) {
+	key := keys.ActiveDmlJob.Tag()
+	key, err := keyenc.AppendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind active_dml_job: %w", err)
+	}
+	key = keyenc.AppendBytes16(key, jobID.Bytes())
+	return key, nil
+}
+
+// DecodeActiveDmlJobKey reads the parts of a key of the kind
+// active_dml_job. It fails when the
+// key has bytes after them.
+func DecodeActiveDmlJobKey(key []byte) (tenant Tenant, jobID ids.JobID, err error) {
+	var rest []byte
+	rest, err = keyenc.CutTag(key, keys.ActiveDmlJob)
+	if err != nil {
+		return Tenant{}, ids.JobID{}, err
+	}
+	var raw16 [16]byte
+	tenant, rest, err = keyenc.DecodeTenant(rest)
+	if err != nil {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a active_dml_job key: %w", err)
+	}
+	raw16, rest, err = keyenc.DecodeBytes16(rest)
+	if err != nil {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a active_dml_job key: %w", err)
+	}
+	jobID, err = ids.JobIDFromBytes(raw16[:])
+	if err != nil {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a active_dml_job key: %w", err)
+	}
+	if len(rest) != 0 {
+		return Tenant{}, ids.JobID{}, fmt.Errorf("decode a active_dml_job key: the key has %d bytes after the job ID", len(rest))
+	}
+	return tenant, jobID, nil
+}
+
+// ActiveDmlJobSpan returns the range of the keys of the kind active_dml_job in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func ActiveDmlJobSpan(scope Scope) (Span, error) {
+	key := keys.ActiveDmlJob.Tag()
+	span, err := keyenc.ScopeSpan(key, scope, false)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind active_dml_job: %w", err)
+	}
+	return span, nil
+}
+
+// JobDataPrefix returns the bytes at the start of each key of the kind job_data
+// with the tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func JobDataPrefix(tenant Tenant) ([]byte, error) {
+	key := keys.JobData.Tag()
+	key, err := keyenc.AppendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind job_data: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeJobDataPrefix reads the parts of a key of the kind
+// job_data. rest is the
+// bytes of the key after them.
+func DecodeJobDataPrefix(key []byte) (tenant Tenant, rest []byte, err error) {
+	rest, err = keyenc.CutTag(key, keys.JobData)
+	if err != nil {
+		return Tenant{}, nil, err
+	}
+	tenant, rest, err = keyenc.DecodeTenant(rest)
+	if err != nil {
+		return Tenant{}, nil, fmt.Errorf("decode a job_data key: %w", err)
+	}
+	return tenant, rest, nil
+}
+
+// JobDataSpan returns the range of the keys of the kind job_data in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func JobDataSpan(scope Scope) (Span, error) {
+	key := keys.JobData.Tag()
+	span, err := keyenc.ScopeSpan(key, scope, false)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind job_data: %w", err)
+	}
+	return span, nil
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -420,9 +614,9 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent, keys.TableJobLease:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
-	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats:
+	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats, keys.TenantJob, keys.ActiveDmlJob, keys.JobData:
 		_, rest, err = keyenc.DecodeTenant(key[tag:])
 	default:
 		return tag
@@ -443,7 +637,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent, keys.TableJobLease:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

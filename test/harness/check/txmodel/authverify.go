@@ -77,6 +77,10 @@ var authKeyKinds = keys.NewTable(keys.Cases[authKeyKind]{
 	TenantStats:       authKeyOther,
 	CompletedEvent:    authKeyOther,
 	JobProgress:       authKeyOther,
+	TenantJob:         authKeyOther,
+	TableJobLease:     authKeyOther,
+	ActiveDmlJob:      authKeyOther,
+	JobData:           authKeyOther,
 })
 
 func classifyAuthKey(key []byte) authKeyKind {

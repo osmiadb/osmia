@@ -315,6 +315,24 @@ func AppendString(dst []byte, s string) []byte {
 	return append(append(dst, s...), 0, stringEnd)
 }
 
+// AppendShardID appends the encoding of the shard ID v as AppendString does.
+func AppendShardID(dst []byte, v ids.ShardID) []byte {
+	return AppendString(dst, string(v))
+}
+
+// DecodeShardID decodes a non-empty shard ID that AppendShardID wrote at the
+// start of src.
+func DecodeShardID(src []byte) (v ids.ShardID, rest []byte, err error) {
+	s, rest, err := DecodeString(src)
+	if err != nil {
+		return "", nil, err
+	}
+	if s == "" {
+		return "", nil, fmt.Errorf("decode a shard ID: the shard ID is empty")
+	}
+	return ids.ShardID(s), rest, nil
+}
+
 // DecodeString decodes a string that AppendString wrote at the start of src.
 func DecodeString(src []byte) (s string, rest []byte, err error) {
 	var buf []byte

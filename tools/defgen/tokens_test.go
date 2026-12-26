@@ -21,7 +21,7 @@ func TestGeneratesTheTableOfEachListOfTokens(t *testing.T) {
 		patterns []string
 	}{
 		{"keys", []string{
-			"const Count = 37\n",
+			"const Count = 41\n",
 			"var _ *[Count + 1]kindEntry = &kindTable\n",
 			"func (k Kind) IdentName() string { return kindTable[k.i].name }\n",
 			"//exhaustruct:enforce\ntype Cases[V any] struct {\n\tTableRow          V\n",
@@ -95,7 +95,7 @@ func TestRejectsAnItemThatGivesAnIdentifierOfTheTableOfTokens(t *testing.T) {
 		},
 		{
 			name: "a reason that gives Table",
-			edit: edit(reasonsPath, `name: "DIVISION_BY_ZERO"`, `name: "TABLE"`),
+			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "TABLE"`),
 			want: "defs/reasons.txtpb: the reason TABLE gives the Go identifier Table, which the Go code of the list also gives",
 		},
 		{

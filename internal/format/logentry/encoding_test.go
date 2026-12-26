@@ -60,6 +60,15 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 			LeaderTime: t0,
 			RefLSN:     opt.Some(logentry.LSN(12345)),
 		}},
+		{"with TTL origin true and ref LSN unset", logentry.Entry{
+			LeaderTime: t0,
+			TTLOrigin:  true,
+		}},
+		{"with TTL origin true and ref LSN set", logentry.Entry{
+			LeaderTime: t0,
+			RefLSN:     opt.Some(logentry.LSN(77)),
+			TTLOrigin:  true,
+		}},
 		{"with max catalog version and shard map epoch", logentry.Entry{
 			LeaderTime:     t0,
 			CatalogVersion: ^logentry.LSN(0),
@@ -80,7 +89,7 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 				t.Fatalf("DecodeEntry: %v", err)
 			}
 			e.LSN = 42
-			if !got.LeaderTime.Equal(e.LeaderTime) || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || !reflect.DeepEqual(got.Mutations, e.Mutations) {
+			if !got.LeaderTime.Equal(e.LeaderTime) || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || got.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(got.Mutations, e.Mutations) {
 				t.Errorf("DecodeEntry(EncodeEntry(e)) = %+v, want %+v", got, e)
 			}
 		})
@@ -92,6 +101,44 @@ func TestEncodeEntryDoesNotEncodeTheLSN(t *testing.T) {
 	b := mustEncode(t, logentry.Entry{LSN: 2, LeaderTime: t0})
 	if string(a) != string(b) {
 		t.Errorf("the encodings of two entries that differ only in the LSN differ: %x and %x", a, b)
+	}
+}
+
+func TestTTLOriginForwardCompatAndDistinctFromRefLSN(t *testing.T) {
+	// Entry encoded without field 6 decodes with TTLOrigin false.
+	oldBytes := marshal(t, &internalv1.Entry{
+		LeaderTime: timestamppb.New(t0),
+		RefLsn:     new(uint64(11)),
+	})
+	oldGot, err := logentry.DecodeEntry(1, oldBytes)
+	if err != nil {
+		t.Fatalf("DecodeEntry(old): %v", err)
+	}
+	if oldGot.TTLOrigin || oldGot.RefLSN != opt.Some(logentry.LSN(11)) {
+		t.Fatalf("old decode = (TTLOrigin=%t, RefLSN=%v), want (false, Some(11))", oldGot.TTLOrigin, oldGot.RefLSN)
+	}
+	// Setting TTLOrigin does not alter RefLSN, and removing field 6 preserves
+	// RefLSN (modeling an older binary skipping field 6).
+	withTTL := mustEncode(t, logentry.Entry{LeaderTime: t0, RefLSN: opt.Some(logentry.LSN(11)), TTLOrigin: true})
+	gotTTL, err := logentry.DecodeEntry(2, withTTL)
+	if err != nil {
+		t.Fatalf("DecodeEntry(withTTL): %v", err)
+	}
+	if !gotTTL.TTLOrigin || gotTTL.RefLSN != opt.Some(logentry.LSN(11)) {
+		t.Fatalf("TTL decode = (TTLOrigin=%t, RefLSN=%v), want (true, Some(11))", gotTTL.TTLOrigin, gotTTL.RefLSN)
+	}
+	var stripped internalv1.Entry
+	if err := proto.Unmarshal(withTTL, &stripped); err != nil {
+		t.Fatal(err)
+	}
+	if !stripped.GetTtlOrigin() || stripped.RefLsn == nil || *stripped.RefLsn != 11 {
+		t.Fatalf("wire entry mismatch: ttl_origin=%t ref_lsn=%v", stripped.GetTtlOrigin(), stripped.RefLsn)
+	}
+	stripped.TtlOrigin = false
+	reserialized := marshal(t, &stripped)
+	gotStripped, err := logentry.DecodeEntry(2, reserialized)
+	if err != nil || gotStripped.TTLOrigin || gotStripped.RefLSN != opt.Some(logentry.LSN(11)) {
+		t.Fatalf("stripped decode = (%+v, %v), want TTLOrigin=false RefLSN=Some(11)", gotStripped, err)
 	}
 }
 

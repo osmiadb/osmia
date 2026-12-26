@@ -915,7 +915,32 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 	RetiredDedup:   noSingleTenant,
 	ControlState:   noSingleTenant,
 	DatabaseId:     noSingleTenant,
-	JobProgress:    noSingleTenant,
+	TenantJob: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		kt, _, err := keyspace.DecodeTenantJobPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := keyspace.TenantJobSpan(kt.Scope())
+		return kt, span, err == nil
+	},
+	ActiveDmlJob: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		kt, _, err := keyspace.DecodeActiveDmlJobPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := keyspace.ActiveDmlJobSpan(kt.Scope())
+		return kt, span, err == nil
+	},
+	JobData: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		kt, _, err := keyspace.DecodeJobDataPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := keyspace.JobDataSpan(kt.Scope())
+		return kt, span, err == nil
+	},
+	TableJobLease: noSingleTenant,
+	JobProgress:   noSingleTenant,
 })
 
 func singleTenantRange(k keys.Kind, lower, upper []byte, typeID ids.TenantTypeID) (keyspace.Tenant, bool) {

@@ -9,10 +9,12 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
-// JobRecordSummary holds the envelope fields of a persisted 0x06 JobRecord
-// decoded without allocating Statement, Owner.Roles, or Failure strings.
+// JobRecordSummary holds the envelope fields of a persisted 0x06, 0x28, or
+// 0x2a JobRecord decoded without allocating Statement, Owner.Roles, or Failure
+// strings.
 type JobRecordSummary struct {
 	ID         ids.JobID
 	State      JobState
@@ -22,28 +24,30 @@ type JobRecordSummary struct {
 
 // DecodeJobRecordSummary parses only the envelope fields of data (job_id,
 // statement, state, finished_at_micros, spec IDs, and presence of
-// owner/failure) while skipping the contents of the owner and failure
-// messages. It reads the wire format as DecodeJobRecord does: a known field
-// with another wire type is an unknown field and is skipped, the last
-// occurrence of a scalar wins, and repeated submessages merge. A record
-// rejected here is also rejected by DecodeJobRecord. A record accepted here
-// can be rejected by DecodeJobRecord only for the contents of the owner or
-// failure messages.
+// owner/failure/failed_tenant) while skipping the contents of the owner,
+// failure, and failed_tenant messages. It reads the wire format as
+// DecodeJobRecord does: a known field with another wire type is an unknown
+// field and is skipped, the last occurrence of a scalar wins, and repeated
+// submessages merge. A record rejected here is also rejected by
+// DecodeJobRecord. A record accepted here can be rejected by DecodeJobRecord
+// only for the contents of the owner, failure, or failed_tenant messages.
 func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 	if len(data) > MaxRecordBytes {
 		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %d bytes exceeds limit %d", len(data), MaxRecordBytes)
 	}
 	var (
-		rawID       []byte
-		stmtBytes   []byte
-		rawState    internalv1.JobState
-		hasFinished bool
-		finishedAt  ids.EpochMicros
-		hasOwner    bool
-		hasFailure  bool
-		hasDDL      bool
-		nsID        uint64
-		tblID       uint64
+		rawID           []byte
+		stmtBytes       []byte
+		rawState        internalv1.JobState
+		hasFinished     bool
+		finishedAt      ids.EpochMicros
+		hasOwner        bool
+		hasFailure      bool
+		hasFailedTenant bool
+		specKind        JobKind
+		nsID            uint64
+		tblID           uint64
+		dmlBuf          []byte
 	)
 	err := rangeFields(data, func(num protowire.Number, typ protowire.Type, rest []byte) (int, error) {
 		switch {
@@ -82,8 +86,30 @@ func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 			if n < 0 {
 				return n, nil
 			}
-			hasDDL = true
+			if specKind != JobKindDDL {
+				specKind = JobKindDDL
+				dmlBuf = nil
+			}
 			return n, consumeDDLSpecSummary(v, &nsID, &tblID)
+		case num == 12 && typ == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(rest)
+			if n < 0 {
+				return n, nil
+			}
+			if specKind != JobKindDML {
+				specKind = JobKindDML
+				nsID, tblID = 0, 0
+				// Cap at len(v) so a subsequent append allocates instead of
+				// mutating the caller's backing slice.
+				dmlBuf = v[:len(v):len(v)]
+			} else {
+				dmlBuf = append(dmlBuf, v...)
+			}
+			return n, nil
+		case num == 13 && typ == protowire.BytesType:
+			_, n := protowire.ConsumeBytes(rest)
+			hasFailedTenant = true
+			return n, nil
 		default:
 			return protowire.ConsumeFieldValue(num, typ, rest), nil
 		}
@@ -96,33 +122,52 @@ func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 	if err != nil {
 		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
 	}
-	if err := validateTextBytes("statement", stmtBytes, MaxStatementBytes); err != nil {
-		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
-	}
 	state, err := jobStateFromProto(rawState)
 	if err != nil {
 		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
 	}
-	if !hasDDL {
+	var isCrossDML bool
+	switch specKind {
+	case JobKindDDL:
+		if err := validateTextBytes("statement", stmtBytes, MaxStatementBytes); err != nil {
+			return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
+		}
+		if nsID == 0 {
+			return JobRecordSummary{}, errors.New("decode job record summary: DDL namespace ID is zero")
+		}
+		if tblID == 0 {
+			return JobRecordSummary{}, errors.New("decode job record summary: DDL table ID is zero")
+		}
+	case JobKindDML:
+		if len(stmtBytes) != 0 {
+			return JobRecordSummary{}, errors.New("decode job record summary: DML job record must have empty statement")
+		}
+		var pbDML internalv1.DMLJobSpec
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(dmlBuf, &pbDML); err != nil {
+			return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
+		}
+		sp, err := dmlSpecFromProto(&pbDML)
+		if err != nil {
+			return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
+		}
+		_, isCrossDML = sp.Scope.(DMLCrossTenant)
+	default:
 		return JobRecordSummary{}, errors.New("decode job record summary: job spec is missing")
-	}
-	if nsID == 0 {
-		return JobRecordSummary{}, errors.New("decode job record summary: DDL namespace ID is zero")
-	}
-	if tblID == 0 {
-		return JobRecordSummary{}, errors.New("decode job record summary: DDL table ID is zero")
 	}
 	if !hasOwner {
 		return JobRecordSummary{}, errors.New("decode job record summary: job owner is missing")
 	}
-	finOpt, err := validateJobState(state, JobKindDDL, hasFinished, finishedAt, hasFailure)
+	if hasFailedTenant && (state != JobStateFailed || !isCrossDML) {
+		return JobRecordSummary{}, errors.New("decode job record summary: failed_tenant is allowed only for FAILED cross-tenant DML jobs")
+	}
+	finOpt, err := validateJobState(state, specKind, hasFinished, finishedAt, hasFailure)
 	if err != nil {
 		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
 	}
 	return JobRecordSummary{
 		ID:         id,
 		State:      state,
-		Kind:       JobKindDDL,
+		Kind:       specKind,
 		FinishedAt: finOpt,
 	}, nil
 }

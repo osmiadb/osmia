@@ -68,6 +68,7 @@ views {
   columns { name: "scope" type: "STRING" description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)" }
   columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of `TENANT KEY`, as `<schema>.<type>`. `NULL` unless `scope` is `'TENANT'`" }
   columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the column that `TENANT KEY` declares. `NULL` unless `scope` is `'TENANT'`" }
+  columns { name: "ttl_expr" type: "STRING" nullable: true description: "The row `TTL` expression. `NULL` when no row `TTL` is declared" }
 }
 views {
   name: "table_stats"
@@ -108,6 +109,8 @@ views {
   columns { name: "default_expr" type: "STRING" nullable: true description: "The `DEFAULT` expression. `NULL` when none is given" }
   columns { name: "generated_expr" type: "STRING" nullable: true description: "The expression of a generated column. `NULL` for an ordinary column" }
   columns { name: "auto_increment" type: "BOOL" description: "Whether `AUTO_INCREMENT` is declared" }
+  columns { name: "ttl_expr" type: "STRING" nullable: true description: "The column `TTL` expiration expression. `NULL` when no column `TTL` is declared" }
+  columns { name: "ttl_set_expr" type: "STRING" nullable: true description: "The column `TTL` replacement expression. `NULL` when no column `TTL` is declared" }
 }
 views {
   name: "auto_increments"
@@ -149,6 +152,21 @@ views {
   columns { name: "column_names" type: "Array" element: "STRING" description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`, the one kind of constraint of a Stream and a Queue" }
   columns { name: "check_expr" type: "STRING" nullable: true description: "The condition of `'CHECK'`. `NULL` for `'PRIMARY_KEY'` and `'UNIQUE'`" }
   columns { name: "key_encoding_version" type: "UINT64" nullable: true description: "The version of the encoding of the keys. For a primary key, the version of the rows of the table. For a unique constraint, the version of its entries. `NULL` for a `CHECK` constraint" }
+}
+views {
+  name: "on_delete_emits"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "table_name" type: "STRING" description: "The name of the table that declares the delete hook" }
+  columns { name: "hook_name" type: "STRING" description: "The name of the delete hook, including a name that the DB gave" }
+  columns { name: "ordinal_position" type: "UINT64" description: "The position of the delete hook in declaration order on the table (counted from 1)" }
+  columns { name: "target_type" type: "STRING" description: "`'STREAM'` or `'QUEUE'`" }
+  columns { name: "target_schema" type: "STRING" description: "The namespace of the target Stream or Queue" }
+  columns { name: "target_name" type: "STRING" description: "The name of the target Stream or Queue" }
+  columns { name: "target_columns" type: "Array" element: "STRING" description: "The target column names in order. An empty array when omitted" }
+  columns { name: "value_exprs" type: "Array" element: "STRING" description: "The `VALUES` expressions in the order of `target_columns`. An empty array when omitted" }
+  columns { name: "ordering_key_expr" type: "STRING" nullable: true description: "The `ORDERING KEY` expression. `NULL` when omitted" }
+  columns { name: "headers_expr" type: "STRING" nullable: true description: "The `HEADERS` expression. `NULL` when omitted" }
+  columns { name: "where_expr" type: "STRING" nullable: true description: "The `WHERE` condition. `NULL` when omitted" }
 }
 views {
   name: "streams"
@@ -395,6 +413,8 @@ views {
   columns { name: "token_name" type: "STRING" nullable: true description: "The name of the token issued by the DB that registered it. `NULL` for a JWT and without authentication" }
   columns { name: "token_issuer_name" type: "STRING" nullable: true description: "The name of the issuer of the JWT that registered it. `NULL` when it is not a JWT" }
   columns { name: "subject" type: "STRING" nullable: true description: "The `sub` of the JWT that registered it. `NULL` when it is not a JWT" }
+  columns { name: "failed_tenant_type" type: "STRING" nullable: true description: "The tenant type of the chunk where a cross-tenant DML job failed, as `<schema>.<type>`. `NULL` otherwise" }
+  columns { name: "failed_tenant" type: "STRING" nullable: true description: "The tenant ID of the chunk where a cross-tenant DML job failed. `NULL` otherwise" }
 }
 views {
   name: "queries"

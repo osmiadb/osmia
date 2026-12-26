@@ -1,0 +1,549 @@
+package catalog
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+// LinkedTableColumnRef records one link hop and optional target column ID
+// referenced by a row or column TTL expression. TargetColumn is absent for an
+// intermediate hop and non-zero when present.
+type LinkedTableColumnRef struct {
+	OwnerTable   ObjectID
+	Link         LinkID
+	TargetTable  ObjectID
+	TargetColumn opt.Val[ColumnID]
+}
+
+// TableTTLSpec is the row-level TTL specification of a Table.
+type TableTTLSpec struct {
+	Expr                Expression
+	ReferencedColumnIDs []ColumnID
+	LinkedRefs          []LinkedTableColumnRef
+}
+
+// ColumnTTLSpec is the column-level TTL specification of a Column.
+type ColumnTTLSpec struct {
+	Expr                Expression
+	SetExpr             Expression
+	ReferencedColumnIDs []ColumnID
+	LinkedRefs          []LinkedTableColumnRef
+}
+
+// EmitTarget is the sealed target object of an ON DELETE EMIT INTO hook.
+// Only a Stream or a Queue may be a target.
+type EmitTarget interface {
+	emitTarget()
+}
+
+// StreamTarget targets a Stream by its object ID.
+type StreamTarget struct {
+	ID ObjectID
+}
+
+func (StreamTarget) emitTarget() {}
+
+// QueueTarget targets a Queue by its object ID.
+type QueueTarget struct {
+	ID ObjectID
+}
+
+func (QueueTarget) emitTarget() {}
+
+// OnDeleteEmit is an ID-only ON DELETE EMIT INTO hook attached to a Table.
+// Schema, table, target, and column names are resolved via Reader.
+type OnDeleteEmit struct {
+	ID                  ids.DeleteHookID
+	Name                string
+	SystemNamed         bool
+	Target              EmitTarget
+	TargetColumnIDs     []ColumnID
+	Values              []Expression
+	OrderingKey         opt.Val[Expression]
+	Headers             opt.Val[Expression]
+	Where               opt.Val[Expression]
+	ReferencedColumnIDs []ColumnID
+	Stage               SchemaStage
+}
+
+// IncomingDeleteHook is an ID-only reference to an ON DELETE EMIT INTO hook
+// targeting a Stream or Queue.
+type IncomingDeleteHook struct {
+	Table ObjectID
+	Hook  ids.DeleteHookID
+	Stage SchemaStage
+}
+
+// DMLSlotReservation records an active Meta-owned DML job slot reservation on
+// a Table descriptor.
+type DMLSlotReservation struct {
+	JobID   ids.JobID
+	StopSeq uint64
+	Paused  bool
+}
+
+func cloneTableTTL(src opt.Val[TableTTLSpec]) opt.Val[TableTTLSpec] {
+	v, ok := src.Get()
+	if !ok {
+		return opt.None[TableTTLSpec]()
+	}
+	v.ReferencedColumnIDs = slices.Clone(v.ReferencedColumnIDs)
+	v.LinkedRefs = slices.Clone(v.LinkedRefs)
+	return opt.Some(v)
+}
+
+func cloneColumnTTL(src opt.Val[ColumnTTLSpec]) opt.Val[ColumnTTLSpec] {
+	v, ok := src.Get()
+	if !ok {
+		return opt.None[ColumnTTLSpec]()
+	}
+	v.ReferencedColumnIDs = slices.Clone(v.ReferencedColumnIDs)
+	v.LinkedRefs = slices.Clone(v.LinkedRefs)
+	return opt.Some(v)
+}
+
+func cloneOnDeleteEmits(src []OnDeleteEmit) []OnDeleteEmit {
+	if len(src) == 0 {
+		return nil
+	}
+	out := slices.Clone(src)
+	for i := range out {
+		out[i].TargetColumnIDs = slices.Clone(out[i].TargetColumnIDs)
+		out[i].Values = slices.Clone(out[i].Values)
+		out[i].ReferencedColumnIDs = slices.Clone(out[i].ReferencedColumnIDs)
+	}
+	return out
+}
+
+func compareIncomingDeleteHooks(a, b IncomingDeleteHook) int {
+	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Hook, b.Hook))
+}
+
+func (t *Table) validateTTLAndHooks() error {
+	if spec, ok := t.RowTTL.Get(); ok {
+		if err := t.validateTTLExpr("row TTL", spec.Expr, spec.ReferencedColumnIDs, spec.LinkedRefs); err != nil {
+			return err
+		}
+	}
+	for _, c := range t.Columns {
+		if spec, ok := c.TTL.Get(); ok {
+			what := fmt.Sprintf("column %q TTL", c.Name)
+			if err := t.validateTTLExpr(what, spec.Expr, spec.ReferencedColumnIDs, spec.LinkedRefs); err != nil {
+				return err
+			}
+			if spec.SetExpr.SQL == "" {
+				return fmt.Errorf("the table %d %s has an empty SET expression", t.ID, what)
+			}
+		}
+	}
+	for i, h := range t.OnDeleteEmits {
+		what := fmt.Sprintf("the delete hook %q of the table %d", h.Name, t.ID)
+		switch {
+		case h.ID == 0:
+			return fmt.Errorf("the table %d has a delete hook with ID 0", t.ID)
+		case h.Name == "":
+			return fmt.Errorf("the delete hook %d of the table %d has no name", h.ID, t.ID)
+		case len(h.TargetColumnIDs) != len(h.Values):
+			return fmt.Errorf("%s has %d target columns and %d values", what, len(h.TargetColumnIDs), len(h.Values))
+		case !h.Stage.Valid():
+			return fmt.Errorf("%s has invalid stage %s", what, h.Stage)
+		}
+		switch tg := h.Target.(type) {
+		case StreamTarget:
+			if tg.ID == 0 {
+				return fmt.Errorf("%s has target ID 0", what)
+			}
+		case QueueTarget:
+			if tg.ID == 0 {
+				return fmt.Errorf("%s has target ID 0", what)
+			}
+		case nil:
+			return fmt.Errorf("%s has no target", what)
+		default:
+			return fmt.Errorf("%s has unsupported target %T", what, h.Target)
+		}
+		for j, colID := range h.TargetColumnIDs {
+			if colID == 0 {
+				return fmt.Errorf("%s has target column ID 0", what)
+			}
+			if slices.Contains(h.TargetColumnIDs[:j], colID) {
+				return fmt.Errorf("%s names target column %d twice", what, colID)
+			}
+			if h.Values[j].SQL == "" {
+				return fmt.Errorf("%s has an empty value expression at index %d", what, j)
+			}
+		}
+		for _, optExpr := range []struct {
+			name string
+			val  opt.Val[Expression]
+		}{
+			{"ORDERING KEY", h.OrderingKey},
+			{"HEADERS", h.Headers},
+			{"WHERE", h.Where},
+		} {
+			if expr, ok := optExpr.val.Get(); ok && expr.SQL == "" {
+				return fmt.Errorf("%s has an empty %s expression", what, optExpr.name)
+			}
+		}
+		if err := t.checkRefColumns(what, h.ReferencedColumnIDs); err != nil {
+			return err
+		}
+		for _, prev := range t.OnDeleteEmits[:i] {
+			if prev.ID == h.ID {
+				return fmt.Errorf("the table %d has two delete hooks with ID %d", t.ID, h.ID)
+			}
+			if prev.Name == h.Name {
+				return fmt.Errorf("the table %d has two delete hooks with name %q", t.ID, h.Name)
+			}
+		}
+	}
+	if res, ok := t.DMLReservation.Get(); ok {
+		if res.JobID.IsZero() {
+			return fmt.Errorf("the table %d has a DML slot reservation with zero job ID", t.ID)
+		}
+	}
+	return nil
+}
+
+func (t *Table) validateTTLExpr(what string, expr Expression, refCols []ColumnID, linked []LinkedTableColumnRef) error {
+	if expr.SQL == "" {
+		return fmt.Errorf("the table %d %s has an empty expiration expression", t.ID, what)
+	}
+	if err := t.checkRefColumns(fmt.Sprintf("the table %d %s", t.ID, what), refCols); err != nil {
+		return err
+	}
+	for i, r := range linked {
+		if r.OwnerTable == 0 || r.Link == 0 || r.TargetTable == 0 {
+			return fmt.Errorf("the table %d %s linked ref %d has a zero owner table, link, or target table ID", t.ID, what, i)
+		}
+		if colID, ok := r.TargetColumn.Get(); ok && colID == 0 {
+			return fmt.Errorf("the table %d %s linked ref %d has target column ID 0", t.ID, what, i)
+		}
+	}
+	return nil
+}
+
+func (t *Table) checkRefColumns(what string, refCols []ColumnID) error {
+	for i, id := range refCols {
+		if _, found := t.ColumnIndex(id); !found {
+			return fmt.Errorf("%s references missing column ID %d", what, id)
+		}
+		if slices.Contains(refCols[:i], id) {
+			return fmt.Errorf("%s references column ID %d twice", what, id)
+		}
+	}
+	return nil
+}
+
+func validateIncomingDeleteHooks(owner string, hooks []IncomingDeleteHook) error {
+	for i, h := range hooks {
+		switch {
+		case h.Table == 0 || h.Hook == 0:
+			return fmt.Errorf("%s has an incoming delete hook with zero table or hook ID", owner)
+		case !h.Stage.Valid():
+			return fmt.Errorf("%s incoming delete hook (%d, %d) has invalid stage %s", owner, h.Table, h.Hook, h.Stage)
+		case i > 0 && compareIncomingDeleteHooks(hooks[i-1], h) >= 0:
+			return fmt.Errorf("%s incoming delete hooks are not strictly sorted by (table, hook)", owner)
+		}
+	}
+	return nil
+}
+
+func linkedRefMessages(refs []LinkedTableColumnRef) []*internalv1.LinkedTableColumnRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]*internalv1.LinkedTableColumnRef, len(refs))
+	for i, r := range refs {
+		var targetCol *uint32
+		if colID, ok := r.TargetColumn.Get(); ok {
+			targetCol = new(uint32(colID))
+		}
+		out[i] = &internalv1.LinkedTableColumnRef{
+			OwnerTableId:   uint64(r.OwnerTable),
+			LinkId:         uint32(r.Link),
+			TargetTableId:  uint64(r.TargetTable),
+			TargetColumnId: targetCol,
+		}
+	}
+	return out
+}
+
+func linkedRefsOf(msgs []*internalv1.LinkedTableColumnRef) ([]LinkedTableColumnRef, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	out := make([]LinkedTableColumnRef, len(msgs))
+	for i, m := range msgs {
+		if m == nil {
+			return nil, fmt.Errorf("linked ref %d is nil", i)
+		}
+		var targetCol opt.Val[ColumnID]
+		if m.TargetColumnId != nil {
+			colID := ColumnID(*m.TargetColumnId)
+			if colID == 0 {
+				return nil, fmt.Errorf("linked ref %d has target column ID 0", i)
+			}
+			targetCol = opt.Some(colID)
+		}
+		out[i] = LinkedTableColumnRef{
+			OwnerTable:   ObjectID(m.GetOwnerTableId()),
+			Link:         LinkID(m.GetLinkId()),
+			TargetTable:  ObjectID(m.GetTargetTableId()),
+			TargetColumn: targetCol,
+		}
+	}
+	return out, nil
+}
+
+func tableTTLMessage(src opt.Val[TableTTLSpec]) *internalv1.TableTtlSpec {
+	v, ok := src.Get()
+	if !ok {
+		return nil
+	}
+	return &internalv1.TableTtlSpec{
+		Expr:                expressionMessage(&v.Expr),
+		ReferencedColumnIds: columnIDs(v.ReferencedColumnIDs),
+		LinkedRefs:          linkedRefMessages(v.LinkedRefs),
+	}
+}
+
+func tableTTLOf(msg *internalv1.TableTtlSpec) (opt.Val[TableTTLSpec], error) {
+	if msg == nil {
+		return opt.None[TableTTLSpec](), nil
+	}
+	linked, err := linkedRefsOf(msg.GetLinkedRefs())
+	if err != nil {
+		return opt.None[TableTTLSpec](), fmt.Errorf("row TTL: %w", err)
+	}
+	var expr Expression
+	if x := expression(msg.GetExpr()); x != nil {
+		expr = *x
+	}
+	return opt.Some(TableTTLSpec{
+		Expr:                expr,
+		ReferencedColumnIDs: columnIDsOf(msg.GetReferencedColumnIds()),
+		LinkedRefs:          linked,
+	}), nil
+}
+
+func columnTTLMessage(src opt.Val[ColumnTTLSpec]) *internalv1.ColumnTtlSpec {
+	v, ok := src.Get()
+	if !ok {
+		return nil
+	}
+	return &internalv1.ColumnTtlSpec{
+		Expr:                expressionMessage(&v.Expr),
+		SetExpr:             expressionMessage(&v.SetExpr),
+		ReferencedColumnIds: columnIDs(v.ReferencedColumnIDs),
+		LinkedRefs:          linkedRefMessages(v.LinkedRefs),
+	}
+}
+
+func columnTTLOf(msg *internalv1.ColumnTtlSpec) (opt.Val[ColumnTTLSpec], error) {
+	if msg == nil {
+		return opt.None[ColumnTTLSpec](), nil
+	}
+	linked, err := linkedRefsOf(msg.GetLinkedRefs())
+	if err != nil {
+		return opt.None[ColumnTTLSpec](), fmt.Errorf("column TTL: %w", err)
+	}
+	var expr, setExpr Expression
+	if x := expression(msg.GetExpr()); x != nil {
+		expr = *x
+	}
+	if x := expression(msg.GetSetExpr()); x != nil {
+		setExpr = *x
+	}
+	return opt.Some(ColumnTTLSpec{
+		Expr:                expr,
+		SetExpr:             setExpr,
+		ReferencedColumnIDs: columnIDsOf(msg.GetReferencedColumnIds()),
+		LinkedRefs:          linked,
+	}), nil
+}
+
+func onDeleteEmitMessages(hooks []OnDeleteEmit) ([]*internalv1.OnDeleteEmitDescriptor, error) {
+	if len(hooks) == 0 {
+		return nil, nil
+	}
+	out := make([]*internalv1.OnDeleteEmitDescriptor, len(hooks))
+	for i, h := range hooks {
+		var tk internalv1.EmitTargetKind
+		var tid ObjectID
+		switch tg := h.Target.(type) {
+		case StreamTarget:
+			tk = internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM
+			tid = tg.ID
+		case QueueTarget:
+			tk = internalv1.EmitTargetKind_EMIT_TARGET_KIND_QUEUE
+			tid = tg.ID
+		case nil:
+			return nil, fmt.Errorf("delete hook %q has no target", h.Name)
+		default:
+			return nil, fmt.Errorf("delete hook %q has unsupported target %T", h.Name, h.Target)
+		}
+		var vals []*internalv1.Expression
+		if len(h.Values) > 0 {
+			vals = make([]*internalv1.Expression, len(h.Values))
+			for j := range h.Values {
+				vals[j] = expressionMessage(&h.Values[j])
+			}
+		}
+		var ord, hdr, where *internalv1.Expression
+		if x, ok := h.OrderingKey.Get(); ok {
+			ord = expressionMessage(&x)
+		}
+		if x, ok := h.Headers.Get(); ok {
+			hdr = expressionMessage(&x)
+		}
+		if x, ok := h.Where.Get(); ok {
+			where = expressionMessage(&x)
+		}
+		out[i] = &internalv1.OnDeleteEmitDescriptor{
+			HookId:              uint32(h.ID),
+			Name:                h.Name,
+			SystemNamed:         h.SystemNamed,
+			TargetKind:          tk,
+			TargetId:            uint64(tid),
+			TargetColumnIds:     columnIDs(h.TargetColumnIDs),
+			Values:              vals,
+			OrderingKey:         ord,
+			Headers:             hdr,
+			Where:               where,
+			ReferencedColumnIds: columnIDs(h.ReferencedColumnIDs),
+			Stage:               schemaStageMessage(h.Stage),
+		}
+	}
+	return out, nil
+}
+
+func onDeleteEmitsOf(msgs []*internalv1.OnDeleteEmitDescriptor) ([]OnDeleteEmit, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	out := make([]OnDeleteEmit, len(msgs))
+	for i, m := range msgs {
+		if m == nil {
+			return nil, fmt.Errorf("delete hook %d is nil", i)
+		}
+		stage, err := memberStageOf(m.GetStage(), "delete hook")
+		if err != nil {
+			return nil, err
+		}
+		var target EmitTarget
+		switch m.GetTargetKind() {
+		case internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM:
+			target = StreamTarget{ID: ObjectID(m.GetTargetId())}
+		case internalv1.EmitTargetKind_EMIT_TARGET_KIND_QUEUE:
+			target = QueueTarget{ID: ObjectID(m.GetTargetId())}
+		case internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED:
+			return nil, fmt.Errorf("delete hook %q has unspecified target kind", m.GetName())
+		default:
+			return nil, fmt.Errorf("delete hook %q has unknown target kind %d", m.GetName(), int32(m.GetTargetKind()))
+		}
+		var vals []Expression
+		if len(m.GetValues()) > 0 {
+			vals = make([]Expression, len(m.GetValues()))
+			for j, v := range m.GetValues() {
+				if x := expression(v); x != nil {
+					vals[j] = *x
+				}
+			}
+		}
+		var ord, hdr, where opt.Val[Expression]
+		if x := expression(m.GetOrderingKey()); x != nil {
+			ord = opt.Some(*x)
+		}
+		if x := expression(m.GetHeaders()); x != nil {
+			hdr = opt.Some(*x)
+		}
+		if x := expression(m.GetWhere()); x != nil {
+			where = opt.Some(*x)
+		}
+		out[i] = OnDeleteEmit{
+			ID:                  ids.DeleteHookID(m.GetHookId()),
+			Name:                m.GetName(),
+			SystemNamed:         m.GetSystemNamed(),
+			Target:              target,
+			TargetColumnIDs:     columnIDsOf(m.GetTargetColumnIds()),
+			Values:              vals,
+			OrderingKey:         ord,
+			Headers:             hdr,
+			Where:               where,
+			ReferencedColumnIDs: columnIDsOf(m.GetReferencedColumnIds()),
+			Stage:               stage,
+		}
+	}
+	return out, nil
+}
+
+func incomingDeleteHookMessages(hooks []IncomingDeleteHook) []*internalv1.IncomingDeleteHook {
+	if len(hooks) == 0 {
+		return nil
+	}
+	out := make([]*internalv1.IncomingDeleteHook, len(hooks))
+	for i, h := range hooks {
+		out[i] = &internalv1.IncomingDeleteHook{
+			TableId: uint64(h.Table),
+			HookId:  uint32(h.Hook),
+			Stage:   schemaStageMessage(h.Stage),
+		}
+	}
+	return out
+}
+
+func incomingDeleteHooksOf(msgs []*internalv1.IncomingDeleteHook) ([]IncomingDeleteHook, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	out := make([]IncomingDeleteHook, len(msgs))
+	for i, m := range msgs {
+		if m == nil {
+			return nil, fmt.Errorf("incoming delete hook %d is nil", i)
+		}
+		stage, err := memberStageOf(m.GetStage(), "incoming delete hook")
+		if err != nil {
+			return nil, err
+		}
+		out[i] = IncomingDeleteHook{
+			Table: ObjectID(m.GetTableId()),
+			Hook:  ids.DeleteHookID(m.GetHookId()),
+			Stage: stage,
+		}
+	}
+	return out, nil
+}
+
+func dmlReservationMessage(src opt.Val[DMLSlotReservation]) *internalv1.DmlSlotReservation {
+	v, ok := src.Get()
+	if !ok {
+		return nil
+	}
+	idBytes := v.JobID.Bytes()
+	return &internalv1.DmlSlotReservation{
+		JobId:   idBytes[:],
+		StopSeq: v.StopSeq,
+		Paused:  v.Paused,
+	}
+}
+
+func dmlReservationOf(msg *internalv1.DmlSlotReservation) (opt.Val[DMLSlotReservation], error) {
+	if msg == nil {
+		return opt.None[DMLSlotReservation](), nil
+	}
+	jid, err := ids.JobIDFromBytes(msg.GetJobId())
+	if err != nil {
+		return opt.None[DMLSlotReservation](), fmt.Errorf("DML slot reservation: %w", err)
+	}
+	return opt.Some(DMLSlotReservation{
+		JobID:   jid,
+		StopSeq: msg.GetStopSeq(),
+		Paused:  msg.GetPaused(),
+	}), nil
+}

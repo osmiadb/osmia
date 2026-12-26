@@ -435,8 +435,9 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 
 	// JobFailCommit (valid + wrong FINALIZE descriptor rejected).
 	recFail := makeJobRec(jid, tableID, jobfmt.StatusFailed{
-		FinishedAt: opt.Some(ids.EpochMicros(999)),
-		Failure:    jobfmt.JobFailure{Reason: reasons.UniqueViolation, Message: "dup"},
+		FinishedAt:   opt.Some(ids.EpochMicros(999)),
+		Failure:      jobfmt.JobFailure{Reason: reasons.UniqueViolation, Message: "dup"},
+		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 2, 2)
 	finalizedTbl, _, _ := catalog.FinalizeOnlineDDL(resumedTbl, jid, nil)
 	_, vs = runJobCheck(t, m, shardmap.MetaID, 8, logentry.Entry{

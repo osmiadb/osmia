@@ -42,6 +42,12 @@ message Entry {
   // the KV and Stream layers, because the State Machine never alters state
   // from ref_lsn.
   optional uint64 ref_lsn = 5;
+  // Whether this entry holds row or column deletions performed by table TTL.
+  //
+  // Skip: an old binary that skips this field applies the same mutations to
+  // the KV and Stream layers, because the State Machine never alters state
+  // from ttl_origin.
+  bool ttl_origin = 6;
 }
 
 // Effect is one absolute write. A build that finds a kind that it does not

@@ -41,6 +41,10 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		return mv.streamShardForKey(kind, key)
 	case keyroute.Fence:
 		return mv.fenceShard(key)
+	case keyroute.TenantOnly:
+		return tenantOnlyShard(mv, kind, key)
+	case keyroute.TenantOrGlobal:
+		return tenantOrGlobalShard(mv, kind, key)
 	case keyroute.Outbox:
 		kt, _, err := outboxParty(kind, key)
 		if err != nil {
@@ -70,13 +74,28 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 		return mv.perShardScan(kind)
 	case keyroute.Stream:
 		return mv.streamShards(kind, lower, upper)
-	case keyroute.Fence:
-		// The fence of one tenant is on its Data Shard, and the fences of
-		// many tenants are on the Data Shards.
+	case keyroute.Fence, keyroute.TenantOnly:
+		// A tenant-only key lives on its tenant's Data Shard, and a scan
+		// across tenants reads all Data Shards.
 		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
 			return mv.viewShards(kt)
 		}
 		return mv.dataShards, nil
+	case keyroute.TenantOrGlobal:
+		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
+			return mv.viewShards(kt)
+		}
+		if mv.only != nil {
+			return []*shardSnap{mv.only}, nil
+		}
+		g, err := tenantOrGlobalGlobal(mv, kind)
+		if err != nil {
+			return nil, err
+		}
+		if noTenantTenantOrGlobalRangeChecks.Get(kind)(lower, upper) {
+			return []*shardSnap{g}, nil
+		}
+		return mv.globalAndData(), nil
 	case keyroute.Outbox:
 		return mv.outboxShards(kind, lower, upper)
 	case keyroute.RowData, keyroute.Table, keyroute.TableCounter:
@@ -254,6 +273,10 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	TenantStats:    notTableTenant,
 	CompletedEvent: notTableTenant,
 	JobProgress:    notTableTenant,
+	TenantJob:      notTableTenant,
+	TableJobLease:  notTableTenant,
+	ActiveDmlJob:   notTableTenant,
+	JobData:        notTableTenant,
 })
 
 func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
@@ -298,6 +321,163 @@ func (mv *MultiView) fenceShard(key []byte) (*shardSnap, error) {
 		return nil, fmt.Errorf("a key of the kind %s has no tenant ID", keys.TenantFence.Name())
 	}
 	return mv.viewShard(kt)
+}
+
+func tenantOnlyShard(mv *MultiView, k keys.Kind, key []byte) (*shardSnap, error) {
+	if k != keys.TenantJob {
+		return nil, fmt.Errorf("a key of the kind %s is not a tenant-only key", k.Name())
+	}
+	kt, _, err := keyspace.DecodeTenantJobKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if !kt.HasTenant() {
+		return nil, fmt.Errorf("a key of the kind %s has no tenant ID", k.Name())
+	}
+	return mv.viewShard(kt)
+}
+
+func notTenantOrGlobalKey(k keys.Kind, _ []byte) (keyspace.Tenant, error) {
+	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s is not a tenant-or-global key", k.Name())
+}
+
+var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte) (keyspace.Tenant, error)]{
+	ActiveDmlJob: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		kt, _, err := keyspace.DecodeActiveDmlJobKey(key)
+		return kt, err
+	},
+	JobData: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		kt, _, err := keyspace.DecodeJobDataPrefix(key)
+		return kt, err
+	},
+	TableRow:          notTenantOrGlobalKey,
+	IndexEntry:        notTenantOrGlobalKey,
+	UniqueEntry:       notTenantOrGlobalKey,
+	AutoIncrement:     notTenantOrGlobalKey,
+	IdempotencyKey:    notTenantOrGlobalKey,
+	Job:               notTenantOrGlobalKey,
+	StatementStats:    notTenantOrGlobalKey,
+	Descriptor:        notTenantOrGlobalKey,
+	Name:              notTenantOrGlobalKey,
+	IdCounter:         notTenantOrGlobalKey,
+	ConsumerState:     notTenantOrGlobalKey,
+	Role:              notTenantOrGlobalKey,
+	Grant:             notTenantOrGlobalKey,
+	Token:             notTenantOrGlobalKey,
+	Issuer:            notTenantOrGlobalKey,
+	TokenHash:         notTenantOrGlobalKey,
+	ClusterState:      notTenantOrGlobalKey,
+	StreamEnd:         notTenantOrGlobalKey,
+	ColumnarPart:      notTenantOrGlobalKey,
+	ColumnarWatermark: notTenantOrGlobalKey,
+	ShardMap:          notTenantOrGlobalKey,
+	RowIdCounter:      notTenantOrGlobalKey,
+	RowIdMap:          notTenantOrGlobalKey,
+	ColumnarMark:      notTenantOrGlobalKey,
+	StreamEvent:       notTenantOrGlobalKey,
+	StreamMeta:        notTenantOrGlobalKey,
+	ScheduleState:     notTenantOrGlobalKey,
+	TenantFence:       notTenantOrGlobalKey,
+	OutboxMeta:        notTenantOrGlobalKey,
+	OutboxPayload:     notTenantOrGlobalKey,
+	InboxDedup:        notTenantOrGlobalKey,
+	RetiredDedup:      notTenantOrGlobalKey,
+	ControlState:      notTenantOrGlobalKey,
+	DatabaseId:        notTenantOrGlobalKey,
+	TenantStats:       notTenantOrGlobalKey,
+	CompletedEvent:    notTenantOrGlobalKey,
+	JobProgress:       notTenantOrGlobalKey,
+	TenantJob:         notTenantOrGlobalKey,
+	TableJobLease:     notTenantOrGlobalKey,
+})
+
+var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
+	ActiveDmlJob:      noTenantActiveDmlJobRange,
+	JobData:           noTenantJobDataRange,
+	TableRow:          noNoTenantRange,
+	IndexEntry:        noNoTenantRange,
+	UniqueEntry:       noNoTenantRange,
+	AutoIncrement:     noNoTenantRange,
+	IdempotencyKey:    noNoTenantRange,
+	Job:               noNoTenantRange,
+	StatementStats:    noNoTenantRange,
+	Descriptor:        noNoTenantRange,
+	Name:              noNoTenantRange,
+	IdCounter:         noNoTenantRange,
+	ConsumerState:     noNoTenantRange,
+	Role:              noNoTenantRange,
+	Grant:             noNoTenantRange,
+	Token:             noNoTenantRange,
+	Issuer:            noNoTenantRange,
+	TokenHash:         noNoTenantRange,
+	ClusterState:      noNoTenantRange,
+	StreamEnd:         noNoTenantRange,
+	ColumnarPart:      noNoTenantRange,
+	ColumnarWatermark: noNoTenantRange,
+	ShardMap:          noNoTenantRange,
+	RowIdCounter:      noNoTenantRange,
+	RowIdMap:          noNoTenantRange,
+	ColumnarMark:      noNoTenantRange,
+	StreamEvent:       noNoTenantRange,
+	StreamMeta:        noNoTenantRange,
+	ScheduleState:     noNoTenantRange,
+	TenantFence:       noNoTenantRange,
+	OutboxMeta:        noNoTenantRange,
+	OutboxPayload:     noNoTenantRange,
+	InboxDedup:        noNoTenantRange,
+	RetiredDedup:      noNoTenantRange,
+	ControlState:      noNoTenantRange,
+	DatabaseId:        noNoTenantRange,
+	TenantStats:       noNoTenantRange,
+	CompletedEvent:    noNoTenantRange,
+	JobProgress:       noNoTenantRange,
+	TenantJob:         noNoTenantRange,
+	TableJobLease:     noNoTenantRange,
+})
+
+func noTenantActiveDmlJobRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	kt, _, err := keyspace.DecodeActiveDmlJobPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := keyspace.ActiveDmlJobSpan(kt.Scope())
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
+
+func noTenantJobDataRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	kt, _, err := keyspace.DecodeJobDataPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := keyspace.JobDataSpan(kt.Scope())
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
+
+func tenantOrGlobalGlobal(mv *MultiView, k keys.Kind) (*shardSnap, error) {
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the tenantless keys of %s", mv.router.Global().ID(), k.Name())
+	}
+	return mv.global, nil
+}
+
+func tenantOrGlobalShard(mv *MultiView, k keys.Kind, key []byte) (*shardSnap, error) {
+	kt, err := tenantOrGlobalDecoders.Get(k)(k, key)
+	if err != nil {
+		return nil, err
+	}
+	if kt.HasTenant() {
+		return mv.viewShard(kt)
+	}
+	if mv.only != nil {
+		return mv.only, nil
+	}
+	return tenantOrGlobalGlobal(mv, k)
 }
 
 // streamShardForKey returns the shard of a key of a Stream: the Data Shard of
@@ -414,6 +594,10 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 	ControlState:      notStreamKey,
 	DatabaseId:        notStreamKey,
 	JobProgress:       notStreamKey,
+	TenantJob:         notStreamKey,
+	TableJobLease:     notStreamKey,
+	ActiveDmlJob:      notStreamKey,
+	JobData:           notStreamKey,
 })
 
 func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
@@ -460,6 +644,10 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	DatabaseId:        noNoTenantRange,
 	TenantStats:       noNoTenantRange,
 	JobProgress:       noNoTenantRange,
+	TenantJob:         noNoTenantRange,
+	TableJobLease:     noNoTenantRange,
+	ActiveDmlJob:      noNoTenantRange,
+	JobData:           noNoTenantRange,
 })
 
 // streamShards returns the shards that hold the keys of [lower, upper) of a
@@ -608,6 +796,10 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	TenantStats:       notOutboxKey,
 	CompletedEvent:    notOutboxKey,
 	JobProgress:       notOutboxKey,
+	TenantJob:         notOutboxKey,
+	TableJobLease:     notOutboxKey,
+	ActiveDmlJob:      notOutboxKey,
+	JobData:           notOutboxKey,
 })
 
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {

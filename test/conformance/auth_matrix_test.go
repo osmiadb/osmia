@@ -903,6 +903,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	Indexes:          authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	Links:            authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	Constraints:      authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	OnDeleteEmits:    authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	Streams:          authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	StreamStats:      authMatrixViewSpec{built: true, category: "2", mode2: true},
 	StreamTenants:    authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
@@ -1614,8 +1615,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 34 {
-		t.Errorf("authMatrixViews reports %d built views, want 34", builtCount)
+	if builtCount != 35 {
+		t.Errorf("authMatrixViews reports %d built views, want 35", builtCount)
 	}
 }
 

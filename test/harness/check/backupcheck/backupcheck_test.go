@@ -1630,8 +1630,9 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 	succeeded, rawSucceeded := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000305", tblPausedID, jobfmt.StatusSucceeded{FinishedAt: 505}, 500, 3)
 	killed, rawKilled := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000306", tblPausedID, jobfmt.StatusKilled{FinishedAt: 606}, 600, 5)
 	failed, rawFailed := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000307", tblPausedID, jobfmt.StatusFailed{
-		FinishedAt: opt.Some(ids.EpochMicros(707)),
-		Failure:    jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
+		FinishedAt:   opt.Some(ids.EpochMicros(707)),
+		Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
+		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 700, 6)
 
 	descSharedBefore := encodeModelPendingTable(t, tblSharedID, []modelPendingIdx{

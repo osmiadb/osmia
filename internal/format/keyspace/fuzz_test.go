@@ -194,3 +194,142 @@ func FuzzDecodeJobProgressKey(f *testing.F) {
 		fuzzcheck.SameBytes(t, "job_progress key", data, keyspace.JobProgressKey(tt, bucket, id))
 	})
 }
+
+// FuzzDecodeDMLJobKeys feeds arbitrary bytes to every 0x28-0x2b key decoder
+// and the 0x29 lease epoch value decoder, checking bounded allocation,
+// non-zero IDs/epochs, and canonical re-encoding.
+func FuzzDecodeDMLJobKeys(f *testing.F) {
+	tenant := keyspace.ForTenant(testTenantType, "tenant-a")
+	noTenant := keyspace.NoTenant()
+	jobID, err := ids.ParseJobID("019512ef-0000-7000-8000-00000000000b")
+	if err != nil {
+		f.Fatalf("seed job ID: %v", err)
+	}
+	addErr := func(fn func() ([]byte, error)) {
+		b, err := fn()
+		if err != nil {
+			f.Fatalf("seed build: %v", err)
+		}
+		f.Add(b)
+	}
+	addErr(func() ([]byte, error) { return keyspace.TenantJobKey(tenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.TenantJobKey(noTenant, jobID) })
+	f.Add(keyspace.TableJobLeaseKey(42, ids.ShardID("shard_1")))
+	f.Add(keyspace.TableJobLeaseKey(42, ids.ShardID("global")))
+	f.Add(keyspace.TableJobLeaseKey(42, ids.ShardID("")))
+	addErr(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.ActiveDmlJobKey(noTenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.JobDataPrefix(tenant) })
+	addErr(func() ([]byte, error) { return keyspace.JobPayloadKey(tenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.JobPayloadKey(noTenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.JobRowCursorKey(tenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.JobStatementKey(noTenant, jobID) })
+	addErr(func() ([]byte, error) { return keyspace.EncodeTableJobLeaseEpoch(ids.LeaseEpoch(7)) })
+	f.Add(make([]byte, 8))
+	f.Add([]byte{0x28})
+	f.Add([]byte{0x29})
+	f.Add([]byte{0x2a})
+	f.Add([]byte{0x2b})
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		n := len(data)
+		{
+			var tn keyspace.Tenant
+			var id ids.JobID
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, id, err = keyspace.DecodeTenantJobKey(data) })
+			if err == nil {
+				if id.IsZero() {
+					t.Fatal("DecodeTenantJobKey accepted zero JobID")
+				}
+				checkCanonicalKey(t, "tenant_job key", data, func() ([]byte, error) { return keyspace.TenantJobKey(tn, id) })
+			}
+		}
+		{
+			var tbl ids.ObjectID
+			var sid ids.ShardID
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tbl, sid, err = keyspace.DecodeTableJobLeaseKey(data) })
+			if err == nil {
+				if sid == "" {
+					t.Fatal("DecodeTableJobLeaseKey accepted empty ShardID")
+				}
+				fuzzcheck.SameBytes(t, "table_job_lease key", data, keyspace.TableJobLeaseKey(tbl, sid))
+			}
+		}
+		{
+			var tn keyspace.Tenant
+			var id ids.JobID
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, id, err = keyspace.DecodeActiveDmlJobKey(data) })
+			if err == nil {
+				if id.IsZero() {
+					t.Fatal("DecodeActiveDmlJobKey accepted zero JobID")
+				}
+				checkCanonicalKey(t, "active_dml_job key", data, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn, id) })
+			}
+		}
+		{
+			var tn keyspace.Tenant
+			var rest []byte
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, rest, err = keyspace.DecodeTenantJobPrefix(data) })
+			if err == nil {
+				checkCanonicalPrefix(t, "tenant_job prefix", data, rest, func() ([]byte, error) {
+					sp, spErr := keyspace.TenantJobSpan(tn.Scope())
+					return sp.Start, spErr
+				})
+			}
+		}
+		{
+			var tn keyspace.Tenant
+			var rest []byte
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, rest, err = keyspace.DecodeActiveDmlJobPrefix(data) })
+			if err == nil {
+				checkCanonicalPrefix(t, "active_dml_job prefix", data, rest, func() ([]byte, error) {
+					sp, spErr := keyspace.ActiveDmlJobSpan(tn.Scope())
+					return sp.Start, spErr
+				})
+			}
+		}
+		{
+			var tn keyspace.Tenant
+			var rest []byte
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, rest, err = keyspace.DecodeJobDataPrefix(data) })
+			if err == nil {
+				checkCanonicalPrefix(t, "job_data prefix", data, rest, func() ([]byte, error) { return keyspace.JobDataPrefix(tn) })
+			}
+		}
+		for _, tc := range []struct {
+			what string
+			dec  func([]byte) (keyspace.Tenant, ids.JobID, error)
+			enc  func(keyspace.Tenant, ids.JobID) ([]byte, error)
+		}{
+			{"job_data payload key", keyspace.DecodeJobPayloadKey, keyspace.JobPayloadKey},
+			{"job_data row cursor key", keyspace.DecodeJobRowCursorKey, keyspace.JobRowCursorKey},
+			{"job_data statement key", keyspace.DecodeJobStatementKey, keyspace.JobStatementKey},
+		} {
+			var tn keyspace.Tenant
+			var id ids.JobID
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, id, err = tc.dec(data) })
+			if err == nil {
+				checkCanonicalKey(t, tc.what, data, func() ([]byte, error) { return tc.enc(tn, id) })
+			}
+		}
+		{
+			var epoch ids.LeaseEpoch
+			var err error
+			fuzzcheck.Alloc(t, n, func() { epoch, err = keyspace.DecodeTableJobLeaseEpoch(data) })
+			if err == nil {
+				if epoch == 0 {
+					t.Fatal("DecodeTableJobLeaseEpoch accepted zero LeaseEpoch")
+				}
+				checkCanonicalKey(t, "table_job_lease value", data, func() ([]byte, error) { return keyspace.EncodeTableJobLeaseEpoch(epoch) })
+			}
+		}
+	})
+}

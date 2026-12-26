@@ -345,8 +345,9 @@ func integJobMutations(t *testing.T) []logentry.Mutation {
 		{status: jobfmt.StatusSucceeded{FinishedAt: 1}},
 		{status: jobfmt.StatusKilled{FinishedAt: 1}},
 		{status: jobfmt.StatusFailed{
-			FinishedAt: opt.Some(ids.EpochMicros(1)),
-			Failure:    jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
+			FinishedAt:   opt.Some(ids.EpochMicros(1)),
+			Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
+			FailedTenant: opt.None[jobfmt.JobTenantRef](),
 		}},
 	} {
 		jobID, err := ids.ParseJobID(fmt.Sprintf("019512ef-0000-7000-8000-%012d", 600+i))

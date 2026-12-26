@@ -82,7 +82,8 @@
               "sql": "SELECT id, v FROM sc_qpw_p1.items ORDER BY id ASC",
               "page_size": 2
             }
-          ]
+          ],
+          "page_size": 2
         },
         "outcome": {
           "expected_rows": [
@@ -106,7 +107,9 @@
                 }
               ]
             }
-          ]
+          ],
+          "expect_empty_prev_page_token": true,
+          "expect_non_empty_watermark": true
         }
       }
     },
@@ -256,7 +259,9 @@
               "page_size": 2,
               "page_token": "tok-p1"
             }
-          ]
+          ],
+          "page_size": 2,
+          "page_token": "tok-p1"
         },
         "driver_steps": [
           {
@@ -290,7 +295,10 @@
                 }
               ]
             }
-          ]
+          ],
+          "expected_next_page_token": "tok-p3",
+          "expected_prev_page_token": "tok-p1-prev",
+          "expected_watermark": "wm-q-2"
         }
       }
     },
@@ -451,7 +459,8 @@
               "sql": "SELECT id, v FROM sc_qpw_itx.items ORDER BY id ASC",
               "page_size": 2
             }
-          ]
+          ],
+          "page_size": 2
         },
         "outcome": {
           "expected_rows": [
@@ -475,7 +484,12 @@
                 }
               ]
             }
-          ]
+          ],
+          "expected_matched_count": 2,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expect_empty_prev_page_token": true,
+          "expect_non_empty_watermark": true
         }
       }
     },
@@ -739,7 +753,9 @@
               "page_size": 2,
               "page_token": "tok-p1"
             }
-          ]
+          ],
+          "page_size": 2,
+          "page_token": "tok-p1"
         },
         "outcome": {
           "expected_rows": [
@@ -763,7 +779,13 @@
                 }
               ]
             }
-          ]
+          ],
+          "expected_matched_count": 2,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expected_next_page_token": "tok-p3",
+          "expected_prev_page_token": "tok-p1-prev",
+          "expected_watermark": "wm-tx-1"
         }
       }
     },
@@ -888,7 +910,8 @@
               "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
               "page_size": 10
             }
-          ]
+          ],
+          "page_size": 10
         },
         "driver_steps": [
           {
@@ -912,7 +935,10 @@
                 }
               ]
             }
-          ]
+          ],
+          "expected_next_page_token": "tok-after-short-cutoff",
+          "expect_empty_prev_page_token": true,
+          "expected_watermark": "wm-short-1"
         }
       }
     },
@@ -1013,7 +1039,8 @@
               "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
               "page_size": 10
             }
-          ]
+          ],
+          "page_size": 10
         },
         "driver_steps": [
           {
@@ -1025,7 +1052,12 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "check_rows": true,
+          "expected_next_page_token": "tok-after-zero-cutoff",
+          "expect_empty_prev_page_token": true,
+          "expected_watermark": "wm-zero-1"
+        }
       }
     },
     {
@@ -1282,7 +1314,8 @@
               "sql": "SELECT id, v FROM public.big_items WHERE keep = TRUE ORDER BY id ASC",
               "page_size": 10
             }
-          ]
+          ],
+          "page_size": 10
         },
         "driver_steps": [
           {
@@ -1316,7 +1349,9 @@
                 }
               ]
             }
-          ]
+          ],
+          "expect_empty_next_page_token": true,
+          "expected_watermark": "wm-iter-3"
         }
       }
     },
@@ -1542,7 +1577,8 @@
               "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
               "page_size": 2
             }
-          ]
+          ],
+          "page_size": 2
         },
         "driver_steps": [
           {
@@ -1574,7 +1610,9 @@
                 }
               ]
             }
-          ]
+          ],
+          "expect_empty_next_page_token": true,
+          "expected_watermark": "wm-r-2"
         }
       },
       "error_claims": [
@@ -1781,7 +1819,8 @@
               "sql": "SELECT id, v FROM public.items ORDER BY id ASC",
               "page_size": 2
             }
-          ]
+          ],
+          "page_size": 2
         },
         "driver_steps": [
           {
@@ -1798,7 +1837,29 @@
             "code": "UNAVAILABLE",
             "reason": "LEADER_UNAVAILABLE"
           },
-          "expect_metadata_preserved": true
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "a"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                },
+                {
+                  "string_value": "b"
+                }
+              ]
+            }
+          ]
         }
       },
       "error_claims": [
@@ -2100,15 +2161,134 @@
         }
       ],
       "sdk_expectations": {
-        "operation": {
-          "kind": "Watch",
-          "steps": [
-            {
-              "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "UPDATE sc_qpw_w1.items SET v = 'v1' WHERE id = 1"
+              }
+            ],
+            "capture_watermark_slot": "wm0",
+            "expect": {
+              "expected_matched_count": 1,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
             }
-          ]
-        },
-        "outcome": {}
+          },
+          {
+            "kind": "Watch",
+            "after_watermark": "$slot:wm0",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+              }
+            ],
+            "capture_watermark_slot": "w1",
+            "background": true,
+            "expect": {
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "client_id": "writer_1",
+            "steps": [
+              {
+                "sql": "UPDATE sc_qpw_w1.items SET v = 'v2' WHERE id = 1"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 1,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "min_watermark": "$slot:w1",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "v2"
+                    }
+                  ]
+                }
+              ],
+              "expect_empty_next_page_token": true,
+              "expect_empty_prev_page_token": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "read_only": true,
+            "min_watermark": "$slot:w1",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "v2"
+                    }
+                  ]
+                }
+              ],
+              "expected_matched_count": 1,
+              "expected_changed_count": 0,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "Transaction",
+            "read_only": true,
+            "min_watermark": "$slot:w1",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM sc_qpw_w1.items ORDER BY id ASC"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "v2"
+                }
+              ]
+            }
+          ],
+          "expected_matched_count": 1,
+          "expected_changed_count": 0,
+          "check_counts": true,
+          "expect_non_empty_watermark": true
+        }
       }
     },
     {
@@ -2538,15 +2718,97 @@
         }
       ],
       "sdk_expectations": {
-        "operation": {
-          "kind": "Watch",
-          "steps": [
-            {
-              "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+        "operations": [
+          {
+            "kind": "Watch",
+            "after_watermark": "wm-0",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+              }
+            ],
+            "capture_watermark_slot": "w1",
+            "expect": {
+              "expected_watermark": "wm-1"
             }
-          ]
-        },
-        "outcome": {}
+          },
+          {
+            "kind": "QueryPage",
+            "min_watermark": "$slot:w1",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "v2"
+                    }
+                  ]
+                }
+              ],
+              "expect_empty_next_page_token": true,
+              "expect_empty_prev_page_token": true,
+              "expected_watermark": "wm-1"
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "read_only": true,
+            "min_watermark": "$slot:w1",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "string_value": "v2"
+                    }
+                  ]
+                }
+              ],
+              "expected_watermark": "wm-1"
+            }
+          },
+          {
+            "kind": "Transaction",
+            "read_only": true,
+            "min_watermark": "$slot:w1",
+            "steps": [
+              {
+                "sql": "SELECT id, v FROM public.items ORDER BY id ASC"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "v2"
+                }
+              ]
+            }
+          ],
+          "expected_watermark": "wm-1"
+        }
       }
     },
     {
@@ -2845,7 +3107,15 @@
         },
         "driver_steps": [
           {
-            "advance_sdk_clock": "0.2s"
+            "assert_quiescent": {
+              "advance_sdk_clock": "0.1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          },
+          {
+            "advance_sdk_clock": "0.1s"
           }
         ],
         "outcome": {
@@ -2853,7 +3123,29 @@
             "code": "CANCELLED",
             "reason": "QUERY_KILLED"
           },
-          "expect_metadata_preserved": true
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "v0"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                },
+                {
+                  "string_value": "v1"
+                }
+              ]
+            }
+          ]
         }
       }
     },
@@ -3000,7 +3292,8 @@
             {
               "sql": "SELECT id FROM public.items ORDER BY id ASC"
             }
-          ]
+          ],
+          "after_watermark": "wm-0"
         },
         "driver_steps": [
           {
@@ -3010,7 +3303,9 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_watermark": "wm-2"
+        }
       },
       "error_claims": [
         {
@@ -3159,7 +3454,8 @@
             {
               "sql": "SELECT id FROM public.items ORDER BY id ASC"
             }
-          ]
+          ],
+          "after_watermark": "wm-0"
         },
         "driver_steps": [
           {
@@ -3169,7 +3465,9 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_watermark": "wm-2"
+        }
       },
       "error_claims": [
         {
@@ -3309,7 +3607,8 @@
             {
               "sql": "SELECT id FROM public.items ORDER BY id ASC"
             }
-          ]
+          ],
+          "after_watermark": "wm-0"
         },
         "driver_steps": [
           {
@@ -3319,7 +3618,9 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_watermark": "wm-1"
+        }
       },
       "error_claims": [
         {
@@ -3395,7 +3696,8 @@
             {
               "sql": "SELECT id FROM public.items ORDER BY id ASC"
             }
-          ]
+          ],
+          "after_watermark": "wm-other-db"
         },
         "driver_steps": [
           {
@@ -3576,7 +3878,16 @@
             "code": "FAILED_PRECONDITION",
             "reason": "WATERMARK_INVALID"
           },
-          "expect_metadata_preserved": true
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ]
         }
       },
       "error_claims": [
@@ -4173,7 +4484,8 @@
             {
               "sql": "SELECT id FROM public.items ORDER BY id ASC"
             }
-          ]
+          ],
+          "after_watermark": "not-a-watermark"
         },
         "driver_steps": [
           {

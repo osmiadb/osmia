@@ -30,7 +30,11 @@
         "operation": {
           "kind": "GetServerInfo"
         },
-        "outcome": {}
+        "outcome": {
+          "expected_server_version": "0.0.0",
+          "expected_feature_level": 0,
+          "check_feature_level": true
+        }
       }
     },
     {
@@ -124,7 +128,11 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_server_version": "1.2.0",
+          "expected_feature_level": 1,
+          "check_feature_level": true
+        }
       },
       "error_claims": [
         {
@@ -564,6 +572,15 @@
                     }
                   },
                   {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
                     "expect_client_half_close": true
                   },
                   {
@@ -977,6 +994,18 @@
           }
         },
         {
+          "step_id": "send_consume_credit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
           "step_id": "half_close_consume",
           "client_id": "client_1",
           "close_bidi": {
@@ -1039,15 +1068,139 @@
         }
       ],
       "sdk_expectations": {
-        "operation": {
-          "kind": "ExecuteCatalogTx",
-          "steps": [
-            {
-              "sql": "CREATE TABLE public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+        "operations": [
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+              }
+            ]
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO public.cv_t (id, k) VALUES (1, 10)"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_watermark": "wm-cv-1"
             }
-          ]
-        },
-        "outcome": {}
+          },
+          {
+            "kind": "Transaction",
+            "steps": [
+              {
+                "sql": "INSERT INTO public.cv_t (id, k) VALUES (2, 20)"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_watermark": "wm-cv-2"
+            }
+          },
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE IF NOT EXISTS public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+              }
+            ]
+          },
+          {
+            "kind": "StartJob",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE public.cv_t ADD INDEX (k)"
+              }
+            ],
+            "capture_job_id_slot": "jid",
+            "expect": {
+              "expect_non_empty_job_id": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jid",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id"
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "int64_value": "10"
+                    }
+                  ]
+                }
+              ],
+              "expect_empty_next_page_token": true,
+              "expect_empty_prev_page_token": true,
+              "expected_watermark": "wm-cv-3"
+            }
+          },
+          {
+            "kind": "Watch",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_watermark": "wm-cv-4"
+            }
+          },
+          {
+            "kind": "Consume",
+            "consumer_target": "public.cv_c",
+            "consumer_concurrency": 1,
+            "expect": {
+              "check_callback_runs": true
+            }
+          },
+          {
+            "kind": "Extend",
+            "consumer_target": "public.cv_c",
+            "receipt": "rcpt-cv-1"
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER public.cv_c"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_changed": true,
+          "check_changed": true
+        }
       }
     },
     {
@@ -1600,15 +1753,201 @@
         }
       ],
       "sdk_expectations": {
-        "operation": {
-          "kind": "ExecuteCatalogTx",
-          "steps": [
-            {
-              "sql": "CREATE TABLE sc_ca_cv.items (id INT64, k INT64, PRIMARY KEY (id))"
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ]
+          },
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE sc_ca_cv.items (id INT64, k INT64, PRIMARY KEY (id))"
+              },
+              {
+                "sql": "CREATE STREAM sc_ca_cv.ev (kind STRING)"
+              },
+              {
+                "sql": "CREATE CONSUMER sc_ca_cv.c1 ON sc_ca_cv.ev"
+              }
+            ]
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_ca_cv.items (id, k) VALUES (1, 10)"
+              },
+              {
+                "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('hello')"
+              }
+            ],
+            "capture_watermark_slot": "wm_before",
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
             }
-          ]
-        },
-        "outcome": {}
+          },
+          {
+            "kind": "Transaction",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_ca_cv.items (id, k) VALUES (2, 20)"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM sc_ca_cv.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "int64_value": "10"
+                    }
+                  ]
+                },
+                {
+                  "values": [
+                    {
+                      "int64_value": "2"
+                    },
+                    {
+                      "int64_value": "20"
+                    }
+                  ]
+                }
+              ],
+              "expect_empty_next_page_token": true,
+              "expect_empty_prev_page_token": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "Watch",
+            "after_watermark": "$slot:wm_before",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM sc_ca_cv.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE sc_ca_cv.extra (id INT64, PRIMARY KEY (id))"
+              }
+            ]
+          },
+          {
+            "kind": "StartJob",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE sc_ca_cv.items ADD INDEX (k)"
+              }
+            ],
+            "capture_job_id_slot": "jid",
+            "expect": {
+              "expect_non_empty_job_id": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jid",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id"
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jid",
+            "steps": [
+              {
+                "sql": "KILL JOB $id"
+              }
+            ],
+            "expect": {
+              "expected_job_state": "KILLED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ]
+          },
+          {
+            "kind": "Consume",
+            "consumer_target": "sc_ca_cv.c1",
+            "consumer_concurrency": 1,
+            "consumer_handler_mode": "hang_until_gate",
+            "capture_receipt_slot": "r1",
+            "background": true,
+            "expect": {
+              "expected_callback_runs": 1
+            }
+          },
+          {
+            "kind": "Extend",
+            "consumer_target": "sc_ca_cv.c1",
+            "receipt": "$slot:r1"
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER sc_ca_cv.c1"
+              }
+            ]
+          }
+        ],
+        "driver_steps": [
+          {
+            "await_handler_gate": "delivery_1"
+          },
+          {
+            "release_handler_gate": "delivery_1"
+          }
+        ],
+        "outcome": {
+          "expected_changed": true,
+          "check_changed": true
+        }
       }
     },
     {
@@ -1656,7 +1995,11 @@
         "operation": {
           "kind": "GetServerInfo"
         },
-        "outcome": {}
+        "outcome": {
+          "expected_server_version": "0.0.0",
+          "expected_feature_level": 0,
+          "check_feature_level": true
+        }
       }
     },
     {
@@ -1855,7 +2198,12 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_matched_count": 0,
+          "expected_changed_count": 1,
+          "check_counts": true,
+          "expected_watermark": "wm-auth-1"
+        }
       },
       "error_claims": [
         {
@@ -2012,7 +2360,8 @@
             {
               "sql": "SELECT id FROM public.items ORDER BY id ASC"
             }
-          ]
+          ],
+          "after_watermark": "wm-0"
         },
         "driver_steps": [
           {
@@ -2022,7 +2371,9 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_watermark": "wm-2"
+        }
       },
       "error_claims": [
         {
@@ -2249,7 +2600,9 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "check_callback_runs": true
+        }
       },
       "error_claims": [
         {
@@ -2310,7 +2663,8 @@
       ],
       "sdk_expectations": {
         "operation": {
-          "kind": "GenerateStaticToken"
+          "kind": "GenerateStaticToken",
+          "entropy": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
         },
         "driver_steps": [
           {
@@ -2332,7 +2686,10 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_generated_token": "osmia_tok_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "expected_token_sha256": "365793c8c3d70ad1766e2328cb58868541e6252ba3fd45f487e7dce09680bf53"
+        }
       }
     },
     {
@@ -2386,7 +2743,8 @@
       ],
       "sdk_expectations": {
         "operation": {
-          "kind": "GenerateFenceToken"
+          "kind": "GenerateFenceToken",
+          "entropy": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
         },
         "driver_steps": [
           {
@@ -2408,7 +2766,9 @@
             }
           }
         ],
-        "outcome": {}
+        "outcome": {
+          "expected_generated_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        }
       }
     },
     {
@@ -2507,7 +2867,9 @@
             }
           ]
         },
-        "outcome": {}
+        "outcome": {
+          "expect_non_empty_watermark": true
+        }
       }
     },
     {
@@ -2532,7 +2894,8 @@
                     }
                   }
                 }
-              }
+              },
+              "optional": true
             }
           ]
         }
@@ -2613,7 +2976,8 @@
                     }
                   }
                 }
-              }
+              },
+              "optional": true
             }
           ]
         }
@@ -2694,7 +3058,8 @@
                     }
                   }
                 }
-              }
+              },
+              "optional": true
             }
           ]
         }
@@ -2775,7 +3140,8 @@
                     }
                   }
                 }
-              }
+              },
+              "optional": true
             }
           ]
         }
@@ -2856,7 +3222,8 @@
                     }
                   }
                 }
-              }
+              },
+              "optional": true
             }
           ]
         }
@@ -2937,7 +3304,8 @@
                     }
                   }
                 }
-              }
+              },
+              "optional": true
             }
           ]
         }

@@ -49,7 +49,8 @@
 // step whose time grows with the size of its values, so that the evaluation
 // of one row is counted too. After a fixed amount of work, Pass and PassRows
 // check that the request was not canceled, and that the transaction has not
-// held its snapshot past its limit.
+// held its snapshot past its limit. Only a check starts that amount again: a
+// loop that yields its seat or starts a ForkJoin in each turn still checks.
 //
 // An account is not safe for concurrent use.
 package account
@@ -155,8 +156,11 @@ type Transaction struct {
 	// writes and reads are the counts of the writes and of the record of
 	// the reads.
 	writes, reads int64
-	// work is the work of the loops since the last check.
+	// work is the work of the loops since the last check. Only a check
+	// resets it, so no other method can put off the next check.
 	work int
+	// handed is the part of work that turn already counts.
+	handed int
 	// turn tracks heavy-statement seat admission and wait duration when
 	// enabled by EnableSeats.
 	turn seats.Turn
@@ -176,14 +180,13 @@ func (t *Transaction) EnableSeats(pool *seats.Pool, stmt *seats.Statement) {
 // cumulative WaitDuration. Only the top-level statement owner calls ResetTurn
 // at statement start; Transaction.Statement never calls it.
 func (t *Transaction) ResetTurn() {
-	t.work = 0
+	t.work, t.handed = 0, 0
 	t.turn.Reset()
 }
 
 // Yield releases any held seat before a non-disk wait and marks a heavy turn
 // so the very next Pass immediately re-acquires a seat before doing more work.
 func (t *Transaction) Yield() {
-	t.flushWork()
 	t.turn.Yield()
 }
 
@@ -199,8 +202,10 @@ func (t *Transaction) FinishStatement() {
 	t.turn.FinishStatement()
 }
 
-// WaitDuration returns the cumulative time spent waiting for a heavy-statement
-// seat across statements in this transaction attempt.
+// WaitDuration returns the cumulative time that the goroutine of t spent
+// waiting for a heavy-statement seat, across the statements of this
+// transaction attempt. It excludes the waits of the parallel ForkJoin children
+// of t, which overlap each other.
 func (t *Transaction) WaitDuration() time.Duration {
 	return t.turn.WaitDuration()
 }
@@ -208,13 +213,13 @@ func (t *Transaction) WaitDuration() time.Duration {
 // WorkUnits returns the cumulative work units recorded in the current
 // statement, including units buffered since the last check.
 func (t *Transaction) WorkUnits() seats.Units {
-	return t.turn.Units() + seats.Units(t.work)
+	return t.turn.Units() + seats.Units(t.work-t.handed)
 }
 
 // Part returns a child Transaction sharing t's Request, Pool, and Statement
 // tracker and inheriting t's heavy state for a ForkJoin worker.
 func (t *Transaction) Part(expired func() error) *Transaction {
-	t.flushWork()
+	t.handWork()
 	return &Transaction{req: t.req, expired: expired, turn: t.turn.Part()}
 }
 
@@ -224,7 +229,7 @@ func (t *Transaction) InheritTurn(parent *Transaction) {
 	if parent == nil {
 		return
 	}
-	parent.flushWork()
+	parent.handWork()
 	t.turn.InheritFrom(&parent.turn)
 }
 
@@ -232,15 +237,24 @@ func (t *Transaction) mergeTurn(child *Transaction) {
 	if child == nil {
 		return
 	}
-	child.flushWork()
+	child.handWork()
 	t.turn.MergeFrom(&child.turn)
 }
 
-func (t *Transaction) flushWork() {
-	if t.work > 0 {
-		t.turn.AddUnits(seats.Units(t.work))
-		t.work = 0
-	}
+// handWork counts in turn the work that turn does not yet count, so that a
+// ForkJoin sees the heavy state of its parent and the units of its child. It
+// leaves the work since the last check as it is.
+func (t *Transaction) handWork() {
+	t.turn.AddUnits(seats.Units(t.work - t.handed))
+	t.handed = t.work
+}
+
+// takeWork returns the work that turn does not yet count, and starts the work
+// since the last check again.
+func (t *Transaction) takeWork() seats.Units {
+	u := seats.Units(t.work - t.handed)
+	t.work, t.handed = 0, 0
+	return u
 }
 
 // Request returns the account of the request of t.
@@ -283,9 +297,7 @@ func (t *Transaction) PassRows(rows, bytes int) error {
 	}
 	t.work += max(rows, 0) + max(bytes, 0)/passUnitBytes
 	if t.turn.NeedsCheck() {
-		work := t.work
-		t.work = 0
-		if err := t.turn.Step(t.req.ctx, seats.Units(work), t.Check); err != nil {
+		if err := t.turn.Step(t.req.ctx, t.takeWork(), t.Check); err != nil {
 			return t.fail(err)
 		}
 		return nil
@@ -293,12 +305,11 @@ func (t *Transaction) PassRows(rows, bytes int) error {
 	if t.work < passWork {
 		return nil
 	}
-	work := t.work
-	t.work = 0
+	work := t.takeWork()
 	if err := t.Check(); err != nil {
 		return err
 	}
-	if err := t.turn.Step(t.req.ctx, seats.Units(work), t.Check); err != nil {
+	if err := t.turn.Step(t.req.ctx, work, t.Check); err != nil {
 		return t.fail(err)
 	}
 	return nil

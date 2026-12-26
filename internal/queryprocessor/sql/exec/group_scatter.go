@@ -250,9 +250,6 @@ func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []
 			return nil, err
 		}
 	}
-	if err := se.acct.PassRows(0, 0); err != nil {
-		return nil, err
-	}
 	all := slices.Concat(sizes...)
 	var allFailed error
 	slices.SortFunc(all, func(a, b int) int {

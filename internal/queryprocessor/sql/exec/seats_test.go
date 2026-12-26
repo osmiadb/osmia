@@ -1,8 +1,10 @@
 package exec
 
 import (
+	"cmp"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -128,6 +130,29 @@ func TestProjectBatchAndDrivePageReseatAfterYield(t *testing.T) {
 			t.Fatalf("seats running immediately after drivePage row callback returned = %d, want 1", runningAfterFn)
 		}
 	})
+}
+
+func TestForwardPageCountsOneUnitForEachRow(t *testing.T) {
+	const totalRows = 100
+	rows := make([][]types.Value, totalRows)
+	for i := range rows {
+		rows[i] = []types.Value{types.Int64Value(int64(i + 1)), types.StringValue("v")}
+	}
+	_, txData := memTable(t, []catalog.Column{{Name: "s", Type: types.Of(types.String)}}, rows)
+
+	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+	tx.EnableSeats(seats.NewPool(clock.Real{}, 1), seats.NewStatement())
+	pl := planSQL(t, txData, "SELECT id, s FROM t ORDER BY id", nil, true)
+	res := &sinkRows{}
+	if _, err := StreamPage(ReadOnly(testSnap{tx: txData}), tx.Statement(), pl, nil, &pageTestLeader{}, PageRequest{Size: totalRows}, res); err != nil {
+		t.Fatalf("StreamPage: %v", err)
+	}
+	if res.count != totalRows {
+		t.Fatalf("rows = %d, want %d", res.count, totalRows)
+	}
+	if got := tx.WorkUnits(); got != totalRows {
+		t.Fatalf("WorkUnits = %d, want %d", got, totalRows)
+	}
 }
 
 type runningCheckSnap struct {
@@ -287,10 +312,12 @@ func TestTopShardsReseatsAndCountsPostForkJoinWork(t *testing.T) {
 	if waited.Load() == 0 {
 		t.Fatal("topShards did not queue for a seat after merging light shards past HeavyAfter")
 	}
-	// Measure the shard-only topRows work dynamically, then verify topShards
-	// additionally counts the post-ForkJoin size sort, hold loop, and tenant
-	// prefix encoding loop on top of the merged rows.
-	var shardUnits seats.Units
+	// The units are those of the parts and, after the ForkJoin, one for each
+	// comparison of the two sorts, each held size, and each encoded tenant
+	// prefix.
+	var want seats.Units
+	var sizes []int
+	var merged []held
 	shardPool := seats.NewPool(clock.Real{}, 2)
 	for _, p := range parts {
 		tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
@@ -298,16 +325,34 @@ func TestTopShardsReseatsAndCountsPostForkJoinWork(t *testing.T) {
 		acct := tx.Statement()
 		sr := newIsolatedRun(Transactional(p), acct, &pageTestLeader{}, nil, nil, newTableCache(p.Tenant()), false)
 		sc := acct.Scope()
-		if _, _, err := sr.sorts.topRows(sNode, kLimit, &bind.Env{Work: acct, Queries: testQueriesOf(sr)}, nil, sc); err != nil {
+		part, partSizes, err := sr.sorts.topRows(sNode, kLimit, &bind.Env{Work: acct, Queries: testQueriesOf(sr)}, nil, sc)
+		if err != nil {
 			t.Fatal(err)
 		}
 		sc.Release()
 		tx.ReleaseTurn()
-		shardUnits += tx.WorkUnits()
+		want += tx.WorkUnits()
+		merged = append(merged, part...)
+		sizes = append(sizes, partSizes...)
 	}
+	slices.SortFunc(sizes, func(a, b int) int {
+		want++
+		return cmp.Compare(b, a)
+	})
+	want += seats.Units(min(k, len(sizes)) + len(merged))
+	// The keys hold the primary key, so no comparison reaches the tenant.
+	slices.SortStableFunc(merged, func(a, b held) int {
+		want++
+		for i, key := range sNode.Keys {
+			if c := compareSorted(a.keys[i], b.keys[i], key.Desc, key.NullsFirst); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
 
-	if got, want := parentTx.WorkUnits(), shardUnits+seats.Units(5*k); got < want {
-		t.Fatalf("WorkUnits = %d, want >= %d (shardUnits=%d + post-ForkJoin sort/hold/encode work)", got, want, shardUnits)
+	if got := parentTx.WorkUnits(); got != want {
+		t.Fatalf("WorkUnits = %d, want %d", got, want)
 	}
 	if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
 		t.Fatalf("final seat snapshot = %+v, want Running=0 Waiting=0", sn)

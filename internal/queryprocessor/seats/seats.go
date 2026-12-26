@@ -31,6 +31,12 @@
 //   - Turn is not safe for concurrent use; ForkJoin parents create one child
 //     Turn per worker via Part (or InheritFrom) and merge finished children back
 //     via MergeFrom after ForkJoin returns.
+//   - Each goroutine of a statement observes its own wait, one time, when its
+//     Turn calls FinishStatement: the owner of the statement, and each ForkJoin
+//     child. So a statement that waited has one observation for each of its
+//     goroutines that waited. MergeFrom moves work units and heavy state, and
+//     no wait: WaitDuration excludes the waits of ForkJoin children, which
+//     overlap each other.
 //   - Only the top-level statement owner calls Reset at statement start. Reset
 //     clears work units and heavy state and never clears cumulative wait time.
 package seats
@@ -136,8 +142,10 @@ func NewPool(clk clock.Clock, capacity int) *Pool {
 	}
 }
 
-// SetWaitObserver installs fn to receive each statement's wait duration when
-// the statement waited for a seat. Passing nil clears the observer.
+// SetWaitObserver installs fn to receive the wait duration of each heavy
+// statement goroutine that waited for a seat, when it finishes. A statement
+// with parallel ForkJoin children gives one duration for each goroutine that
+// waited. Passing nil clears the observer.
 func (p *Pool) SetWaitObserver(fn func(time.Duration)) {
 	if fn == nil {
 		p.onWait.Store(nil)
@@ -369,8 +377,9 @@ func (t *Turn) Held() bool { return t.held }
 // Units returns the work units accumulated in the current statement.
 func (t *Turn) Units() Units { return t.units }
 
-// WaitDuration returns the cumulative time spent waiting for a seat across
-// statements in this transaction attempt.
+// WaitDuration returns the cumulative time that the goroutine of t spent
+// waiting for a seat, across statements. It excludes the waits of the parallel
+// ForkJoin children of t.
 func (t *Turn) WaitDuration() time.Duration { return t.wait }
 
 // NeedsCheck reports whether the very next Pass must enter Step immediately
@@ -378,7 +387,8 @@ func (t *Turn) WaitDuration() time.Duration { return t.wait }
 func (t *Turn) NeedsCheck() bool { return t.needSeat }
 
 // AddUnits adds elapsed work units without checking the pool. It is used to
-// flush buffered account work before Yield, Part, or MergeFrom.
+// hand buffered account work to the Turn before Part, InheritFrom, or
+// MergeFrom.
 func (t *Turn) AddUnits(u Units) {
 	if u <= 0 {
 		return
@@ -487,14 +497,10 @@ func (t *Turn) Reset() {
 	t.stmtWaitStart = t.wait
 }
 
-// FinishStatement releases any held seat and records the statement's wait
-// duration delta on the pool's observer if the statement waited for a seat.
+// FinishStatement releases any held seat. If the goroutine of t waited for a
+// seat in this statement, it records that wait on the pool's observer.
 func (t *Turn) FinishStatement() {
 	t.Release()
-	t.observeStmtWait()
-}
-
-func (t *Turn) observeStmtWait() {
 	if t.pool != nil && t.stmtWaited {
 		t.pool.recordWait(t.wait - t.stmtWaitStart)
 		t.stmtWaited = false
@@ -531,16 +537,14 @@ func (t *Turn) InheritFrom(parent *Turn) {
 	}
 }
 
-// MergeFrom sums a finished ForkJoin child's work units back into t without
-// adding overlapping child wait durations to t.WaitDuration. It observes any
-// unrecorded wait on child separately. If the combined units reach HeavyAfter,
+// MergeFrom sums a finished ForkJoin child's work units back into t. It takes
+// no wait of child: the child observes its own wait with FinishStatement. If the combined units reach HeavyAfter,
 // t becomes heavy and marks needSeat when not currently holding a seat so
 // post-ForkJoin work runs heavy immediately.
 func (t *Turn) MergeFrom(child *Turn) {
 	if child == nil {
 		return
 	}
-	child.observeStmtWait()
 	t.units += child.units
 	if t.pool != nil && t.units >= HeavyAfter {
 		t.heavy = true

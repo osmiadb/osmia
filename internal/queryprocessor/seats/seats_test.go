@@ -579,7 +579,7 @@ func TestForkJoinWaitsObservedSeparately(t *testing.T) {
 		})
 	})
 
-	t.Run("Release before MergeFrom observes each child wait separately without inflating caller wait", func(t *testing.T) {
+	t.Run("child waits stay out of the wait of a caller that waited", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			p := NewPool(clk, 1)
@@ -623,7 +623,7 @@ func TestForkJoinWaitsObservedSeparately(t *testing.T) {
 			var wg sync.WaitGroup
 			for i, child := range []*Turn{&c0, &c1} {
 				wg.Go(func() {
-					defer child.Release()
+					defer child.FinishStatement()
 					errs[i] = child.Step(t.Context(), 1, nil)
 				})
 			}

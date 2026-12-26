@@ -554,9 +554,6 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		if err == nil {
 			tokens, err = ps.Stream(mv, st, viewLeader{Leader: deps.Lead, mv: mv})
 		}
-		if st != nil {
-			st.Transaction().FinishStatement()
-		}
 		if err == nil && ps.OnGlobal != nil && mv.global != nil {
 			err = ps.OnGlobal(mv.global.lsn, mv.global.view.CatalogVersion())
 		}

@@ -1,6 +1,8 @@
 package account
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -200,4 +202,33 @@ func TestForkJoinTurnInheritanceAggregationAndReset(t *testing.T) {
 			holder.ReleaseTurn()
 		})
 	})
+}
+
+// A loop checks its context even when each turn also yields or forks: only a
+// check starts the count of the work since the last check again.
+func TestCheckNotPutOffByYieldOrForkJoin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		turn func(tx *Transaction)
+	}{
+		{name: "yield", turn: func(tx *Transaction) { tx.Yield() }},
+		{name: "part", turn: func(tx *Transaction) { tx.Part(func() error { return nil }) }},
+		{name: "inherit turn", turn: func(tx *Transaction) {
+			new(Transaction).InheritTurn(tx)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			tx := NewRequest(ctx, tenant.Key{}, User).Transaction(func() error { return nil })
+			cancel()
+			var err error
+			for i := 0; i < passWork && err == nil; i++ {
+				tc.turn(tx)
+				err = tx.Pass(0)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Pass within %d turns = %v, want context.Canceled", passWork, err)
+			}
+		})
+	}
 }

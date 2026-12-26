@@ -1,6 +1,8 @@
 package queryprocessor
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -524,6 +526,38 @@ func TestSystemQueriesAndWatchesExemptFromSeats(t *testing.T) {
 	}
 	if got := waited.Load(); got != 0 {
 		t.Fatalf("exempt queries observed %d waits, want 0", got)
+	}
+}
+
+func TestSystemViewSubqueryLoopStopsOnCancel(t *testing.T) {
+	const rowCount = 20000
+	qRows := make([]sysview.QueryStat, rowCount)
+	for i := range rowCount {
+		var id uuid.UUID
+		id[14] = byte(i >> 8)
+		id[15] = byte(i)
+		qRows[i] = sysview.QueryStat{ID: id, Kind: "QUERY", State: "RUNNING", StartedAt: time.Unix(1, 0)}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int64
+	p := startProcessorWithServer(t, clock.NewVirtual(clock.Real{}), seats.NewPool(clock.Real{}, 1), sysview.Server{
+		Queries: func() []sysview.QueryStat { return qRows },
+		// Each outer row runs the subquery, which reads the view again.
+		Watches: func() []sysview.WatchStat {
+			if calls.Add(1) == 3 {
+				cancel()
+			}
+			return []sysview.WatchStat{{ID: qRows[0].ID, NodeID: "n1", ShardID: "s1", StartedAt: time.Unix(1, 0)}}
+		},
+	})
+
+	err := p.Query(ctx, tenant.Key{}, "SELECT id FROM system.queries AS q WHERE EXISTS (SELECT 1 FROM system.watches AS w WHERE w.id = q.id)", nil, &queryRows{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Query = %v after %d subquery reads, want context.Canceled", err, calls.Load())
+	}
+	if got := calls.Load(); got > 1024 {
+		t.Fatalf("subquery reads = %d of %d rows, want a stop within 1024", got, rowCount)
 	}
 }
 

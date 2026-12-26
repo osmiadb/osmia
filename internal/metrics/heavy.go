@@ -20,8 +20,9 @@ func ObserveHeavyStatements(r *Registry, read func() HeavyStatements) {
 	r.heavyStatements.Store(&read)
 }
 
-// RecordHeavyStatementWait observes one statement's seat wait duration d in
-// osmia_heavy_statement_wait_seconds.
+// RecordHeavyStatementWait observes the seat wait duration d of one heavy
+// statement goroutine in osmia_heavy_statement_wait_seconds. A statement with
+// parallel parts gives one observation for each goroutine that waited.
 func RecordHeavyStatementWait(r *Registry, d time.Duration) {
 	if r == nil || r.heavyWait == nil {
 		return

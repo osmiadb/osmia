@@ -584,7 +584,9 @@ func (pe *pageExecutor) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (
 				if err := out.Row(proj); err != nil {
 					return access.PageStop, err
 				}
-				if err := pe.acct.Pass(0); err != nil {
+				// The scan counts the row. This call takes a seat again
+				// after a yield of out, before the scan reads on.
+				if err := pe.acct.PassRows(0, 0); err != nil {
 					return access.PageStop, err
 				}
 				break

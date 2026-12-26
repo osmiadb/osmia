@@ -88,13 +88,14 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 		if mv.only != nil {
 			return []*shardSnap{mv.only}, nil
 		}
+		g, err := tenantOrGlobalGlobal(mv, kind)
+		if err != nil {
+			return nil, err
+		}
 		if noTenantTenantOrGlobalRangeChecks.Get(kind)(lower, upper) {
-			return []*shardSnap{mv.globalOrMeta()}, nil
+			return []*shardSnap{g}, nil
 		}
-		if mv.global != nil {
-			return mv.globalAndData(), nil
-		}
-		return slices.Clone(mv.dataShards), nil
+		return mv.globalAndData(), nil
 	case keyroute.Outbox:
 		return mv.outboxShards(kind, lower, upper)
 	case keyroute.RowData, keyroute.Table, keyroute.TableCounter:
@@ -458,6 +459,13 @@ func noTenantJobDataRange(lower, upper []byte) bool {
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 
+func tenantOrGlobalGlobal(mv *MultiView, k keys.Kind) (*shardSnap, error) {
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the tenantless keys of %s", mv.router.Global().ID(), k.Name())
+	}
+	return mv.global, nil
+}
+
 func tenantOrGlobalShard(mv *MultiView, k keys.Kind, key []byte) (*shardSnap, error) {
 	kt, err := tenantOrGlobalDecoders.Get(k)(k, key)
 	if err != nil {
@@ -469,7 +477,7 @@ func tenantOrGlobalShard(mv *MultiView, k keys.Kind, key []byte) (*shardSnap, er
 	if mv.only != nil {
 		return mv.only, nil
 	}
-	return mv.globalOrMeta(), nil
+	return tenantOrGlobalGlobal(mv, k)
 }
 
 // streamShardForKey returns the shard of a key of a Stream: the Data Shard of

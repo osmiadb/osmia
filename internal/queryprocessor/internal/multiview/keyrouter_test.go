@@ -1,6 +1,7 @@
 package multiview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -491,15 +492,17 @@ func TestDMLJobKeyAndScanRouting(t *testing.T) {
 		{"0x29_meta", mv, leaseKey, metaSnap},
 		{"0x2a_tn1", mv, actTn1, sh1Snap},
 		{"0x2a_tn2", mv, actTn2, sh2Snap},
+		{"0x2a_tn1_no_global", noGlobal, actTn1, sh1Snap},
+		{"0x2a_tn2_no_global", noGlobal, actTn2, sh2Snap},
 		{"0x2a_notenant_global", mv, actNoTn, globalSnap},
-		{"0x2a_notenant_meta_fallback", noGlobal, actNoTn, metaSnap},
 		{"0x2a_only_match", onlySh1, actTn1, sh1Snap},
 		{"0x2a_only_miss", onlySh1, actTn2, nil},
 		{"0x2a_only_notenant", onlySh1, actNoTn, sh1Snap},
 		{"0x2b_tn1", mv, jdTn1, sh1Snap},
 		{"0x2b_tn2", mv, jdTn2, sh2Snap},
+		{"0x2b_tn1_no_global", noGlobal, jdTn1, sh1Snap},
+		{"0x2b_tn2_no_global", noGlobal, jdTn2, sh2Snap},
 		{"0x2b_notenant_global", mv, jdNoTn, globalSnap},
-		{"0x2b_notenant_meta_fallback", noGlobal, jdNoTn, metaSnap},
 		{"0x2b_only_match", onlySh1, jdTn1, sh1Snap},
 		{"0x2b_only_miss", onlySh1, jdTn2, nil},
 		{"0x2b_only_notenant", onlySh1, jdNoTn, sh1Snap},
@@ -554,28 +557,123 @@ func TestDMLJobKeyAndScanRouting(t *testing.T) {
 		{"0x28_all", mv, tjAll.Start, tjAll.End, []ids.ShardID{sh1.id, sh2.id}},
 		{"0x29_group", mv, leaseSpan.Start, leaseSpan.End, []ids.ShardID{meta.id}},
 		{"0x2a_single_tn1", mv, actSpan1.Start, actSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x2a_single_tn1_no_global", noGlobal, actSpan1.Start, actSpan1.End, []ids.ShardID{sh1.id}},
 		{"0x2a_single_tn2_only_miss", onlySh1, actSpan2.Start, actSpan2.End, nil},
 		{"0x2a_notenant_point", mv, actNoTn, nextKey(actNoTn), []ids.ShardID{global.id}},
 		{"0x2a_notenant_span", mv, actNoTnSpan.Start, actNoTnSpan.End, []ids.ShardID{global.id}},
-		{"0x2a_notenant_meta_fallback", noGlobal, actNoTnSpan.Start, actNoTnSpan.End, []ids.ShardID{meta.id}},
 		{"0x2a_notenant_only", onlySh1, actNoTnSpan.Start, actNoTnSpan.End, []ids.ShardID{sh1.id}},
 		{"0x2a_all", mv, actAll.Start, actAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
-		{"0x2a_all_no_global", noGlobal, actAll.Start, actAll.End, []ids.ShardID{sh1.id, sh2.id}},
 		{"0x2a_all_only", onlySh1, actAll.Start, actAll.End, []ids.ShardID{sh1.id}},
+		{"0x2a_cross_prefix_past_span_end", mv, actNoTn, nextKey(actNoTnSpan.End), []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2a_cross_prefix_to_all_end", mv, actNoTn, actAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
 		{"0x2a_cross_prefix_unbounded", mv, actNoTn, nil, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2a_tn1_to_notenant", mv, actTn1, actNoTn, []ids.ShardID{global.id, sh1.id, sh2.id}},
 		{"0x2b_single_tn1", mv, jdSpan1.Start, jdSpan1.End, []ids.ShardID{sh1.id}},
+		{"0x2b_single_tn1_no_global", noGlobal, jdSpan1.Start, jdSpan1.End, []ids.ShardID{sh1.id}},
 		{"0x2b_single_tn2_only_miss", onlySh1, jdSpan2.Start, jdSpan2.End, nil},
 		{"0x2b_notenant_point", mv, jdNoTn, nextKey(jdNoTn), []ids.ShardID{global.id}},
 		{"0x2b_notenant_span", mv, jdNoTnSpan.Start, jdNoTnSpan.End, []ids.ShardID{global.id}},
-		{"0x2b_notenant_meta_fallback", noGlobal, jdNoTnSpan.Start, jdNoTnSpan.End, []ids.ShardID{meta.id}},
 		{"0x2b_notenant_only", onlySh1, jdNoTnSpan.Start, jdNoTnSpan.End, []ids.ShardID{sh1.id}},
 		{"0x2b_all_no_meta", mv, jdAll.Start, jdAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
-		{"0x2b_all_no_global", noGlobal, jdAll.Start, jdAll.End, []ids.ShardID{sh1.id, sh2.id}},
 		{"0x2b_all_only", onlySh1, jdAll.Start, jdAll.End, []ids.ShardID{sh1.id}},
+		{"0x2b_cross_prefix_past_span_end", mv, jdNoTn, nextKey(jdNoTnSpan.End), []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_cross_prefix_to_all_end", mv, jdNoTn, jdAll.End, []ids.ShardID{global.id, sh1.id, sh2.id}},
 		{"0x2b_cross_prefix_unbounded", mv, jdNoTn, nil, []ids.ShardID{global.id, sh1.id, sh2.id}},
+		{"0x2b_tn1_to_notenant", mv, jdTn1, jdNoTn, []ids.ShardID{global.id, sh1.id, sh2.id}},
 	} {
 		got, err := tc.view.scanShards(tc.lower, tc.upper)
 		wantIDs("scanShards("+tc.name+")", got, err, tc.want...)
+	}
+
+	// Without the Global Shard, no-tenant Get, no-tenant Scan, and cross-prefix
+	// Scan must all return the same not-opened error.
+	for _, kindCase := range []struct {
+		name      string
+		noTnKey   []byte
+		noTnSpan  keyspace.Span
+		tenantKey []byte
+		allSpan   keyspace.Span
+	}{
+		{"0x2a", actNoTn, actNoTnSpan, actTn1, actAll},
+		{"0x2b", jdNoTn, jdNoTnSpan, jdTn1, jdAll},
+	} {
+		sn, getErr := noGlobal.shardForKey(kindCase.noTnKey)
+		if sn != nil || getErr == nil || !strings.Contains(getErr.Error(), "snapshot was not opened") {
+			t.Fatalf("noGlobal.shardForKey(%s_notenant) = (%v, %v), want not-opened error", kindCase.name, sn, getErr)
+		}
+		for _, sc := range []struct {
+			name  string
+			lower []byte
+			upper []byte
+		}{
+			{"notenant_point", kindCase.noTnKey, nextKey(kindCase.noTnKey)},
+			{"notenant_span", kindCase.noTnSpan.Start, kindCase.noTnSpan.End},
+			{"all", kindCase.allSpan.Start, kindCase.allSpan.End},
+			{"cross_prefix_past_span_end", kindCase.noTnKey, nextKey(kindCase.noTnSpan.End)},
+			{"cross_prefix_to_all_end", kindCase.noTnKey, kindCase.allSpan.End},
+			{"cross_prefix_unbounded", kindCase.noTnKey, nil},
+			{"tn1_to_notenant", kindCase.tenantKey, kindCase.noTnKey},
+		} {
+			got, scanErr := noGlobal.scanShards(sc.lower, sc.upper)
+			if got != nil || scanErr == nil || scanErr.Error() != getErr.Error() {
+				t.Errorf("noGlobal.scanShards(%s_%s) = (%v, %v), want (nil, %q)", kindCase.name, sc.name, got, scanErr, getErr.Error())
+			}
+		}
+	}
+
+	// Point Get and Scan must agree across every view and bound pair for 0x2a and 0x2b.
+	for _, kindCase := range []struct {
+		name string
+		keys [][]byte
+		all  keyspace.Span
+	}{
+		{"0x2a", [][]byte{actNoTn, actTn1, actTn2}, actAll},
+		{"0x2b", [][]byte{jdNoTn, jdTn1, jdTn2}, jdAll},
+	} {
+		bounds := [][]byte{kindCase.all.Start}
+		for _, k := range kindCase.keys {
+			bounds = append(bounds, k, nextKey(k))
+		}
+		bounds = append(bounds, kindCase.all.End, nil)
+		for _, viewCase := range []struct {
+			name string
+			view *MultiView
+		}{
+			{"full", mv},
+			{"no_global", noGlobal},
+			{"only_sh1", onlySh1},
+		} {
+			for _, lower := range bounds {
+				if lower == nil {
+					continue
+				}
+				for _, upper := range bounds {
+					if upper != nil && bytes.Compare(lower, upper) >= 0 {
+						continue
+					}
+					scan, scanErr := viewCase.view.scanShards(lower, upper)
+					if scanErr != nil {
+						if viewCase.view != noGlobal || !strings.Contains(scanErr.Error(), "snapshot was not opened") {
+							t.Errorf("%s/%s scanShards([%x, %x)): unexpected error %v", kindCase.name, viewCase.name, lower, upper, scanErr)
+						}
+						continue
+					}
+					for _, k := range kindCase.keys {
+						if bytes.Compare(k, lower) < 0 || (upper != nil && bytes.Compare(k, upper) >= 0) {
+							continue
+						}
+						pt, ptErr := viewCase.view.shardForKey(k)
+						if ptErr != nil {
+							t.Errorf("%s/%s scanShards([%x, %x)) succeeded (%v) while shardForKey(%x) failed: %v", kindCase.name, viewCase.name, lower, upper, scan, k, ptErr)
+							continue
+						}
+						if pt != nil && !slices.Contains(scan, pt) {
+							t.Errorf("%s/%s scanShards([%x, %x)) = %v omits shardForKey(%x) = %v", kindCase.name, viewCase.name, lower, upper, scan, k, pt.id)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Point Get and single-key Scan must agree on tenantless 0x2a and 0x2b (and never include Meta when Global exists).

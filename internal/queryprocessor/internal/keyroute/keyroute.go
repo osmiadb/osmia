@@ -43,8 +43,7 @@ const (
 	// of the kind has (for example tenant_job).
 	TenantOnly
 	// TenantOrGlobal is the Data Shard of the tenant of the key, or the
-	// Global Shard (or Meta when reading Meta locally) for a key with no
-	// tenant.
+	// Global Shard for a key with no tenant.
 	TenantOrGlobal
 	// Outbox is the shard of the party of the key: the Data Shard of a
 	// tenant, or the Global Shard for no tenant. The outbox_meta keys of the

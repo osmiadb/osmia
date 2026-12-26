@@ -156,6 +156,26 @@ func TestDMLJobRecordRejections(t *testing.T) {
 		{"insert select zero source", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)}, Statement: jobfmt.DMLInsertSelect{Source: 0}, TargetTableID: 1, FrozenNow: 0,
 		})},
+		{"single tenant zero type ID", baseDMLRecord(t, jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLSingleTenant{
+				Tenant:       jobfmt.JobTenantRef{TypeID: 0, ID: "acme"},
+				Registration: jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:   ids.LeaseEpoch(1),
+			},
+			Statement:     jobfmt.DMLDelete{},
+			TargetTableID: 1,
+			FrozenNow:     0,
+		})},
+		{"single tenant empty tenant ID", baseDMLRecord(t, jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLSingleTenant{
+				Tenant:       jobfmt.JobTenantRef{TypeID: 1, ID: ""},
+				Registration: jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:   ids.LeaseEpoch(1),
+			},
+			Statement:     jobfmt.DMLDelete{},
+			TargetTableID: 1,
+			FrozenNow:     0,
+		})},
 		{"single tenant zero lease epoch", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
 				Tenant:       tn,
@@ -249,8 +269,21 @@ func TestDMLJobRecordRejections(t *testing.T) {
 		{"failed_tenant on RUNNING cross-tenant", validCross, func(m *internalv1.JobRecord) {
 			m.FailedTenant = &internalv1.FailedTenantRef{TenantTypeId: 1, TenantId: "acme"}
 		}},
+		{"zero target table ID", validGlobal, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().TargetTableId = 0
+		}},
 		{"single tenant missing tenant", validSingle, func(m *internalv1.JobRecord) {
 			m.GetDmlSpec().Tenant = nil
+		}},
+		{"single tenant zero type ID", validSingle, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().Tenant.TenantTypeId = 0
+		}},
+		{"single tenant empty tenant ID", validSingle, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().Tenant.TenantId = ""
+		}},
+		{"single tenant short digest", validSingle, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().RegistrationScope = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT
+			m.GetDmlSpec().BoundFenceTokenSha256 = bytes.Clone(digest[:sha256.Size-1])
 		}},
 		{"single tenant zero lease epoch", validSingle, func(m *internalv1.JobRecord) {
 			m.GetDmlSpec().LeaseEpoch = 0
@@ -345,11 +378,31 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 	}); err == nil {
 		t.Error("EncodeDMLExecPayload accepted unsorted params")
 	}
+	unsortedParamsRaw, err := proto.Marshal(&internalv1.DMLExecPayload{
+		RawSql: "SELECT 1",
+		Params: []*internalv1.NamedParamValue{{Name: "b", ValueBytes: []byte{1}}, {Name: "a", ValueBytes: []byte{1}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobfmt.DecodeDMLExecPayload(unsortedParamsRaw); err == nil {
+		t.Error("DecodeDMLExecPayload accepted unsorted params")
+	}
 	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
 		RawSQL: "SELECT 1",
 		Params: []jobfmt.NamedParamValue{{Name: "a", ValueBytes: nil}},
 	}); err == nil {
 		t.Error("EncodeDMLExecPayload accepted empty param value bytes")
+	}
+	emptyParamValRaw, err := proto.Marshal(&internalv1.DMLExecPayload{
+		RawSql: "SELECT 1",
+		Params: []*internalv1.NamedParamValue{{Name: "a", ValueBytes: nil}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobfmt.DecodeDMLExecPayload(emptyParamValRaw); err == nil {
+		t.Error("DecodeDMLExecPayload accepted empty param value bytes")
 	}
 	if _, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
 		RawSQL: "SELECT 1",
@@ -461,6 +514,13 @@ func TestJobDataValueCodecsRoundTripAndLimits(t *testing.T) {
 	}
 	if _, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 0, ProcessedRows: 0, PrimaryKey: make([]byte, jobfmt.MaxPrimaryKeyBytes+1)}); err == nil {
 		t.Error("EncodeJobRowCursor accepted oversized primary key")
+	}
+	oversizedCurRaw, err := proto.Marshal(&internalv1.JobRowCursor{StopSeq: 1, ProcessedRows: 1, PrimaryKey: make([]byte, jobfmt.MaxPrimaryKeyBytes+1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobfmt.DecodeJobRowCursor(oversizedCurRaw); err == nil || !strings.Contains(err.Error(), "primary key") {
+		t.Errorf("DecodeJobRowCursor(oversized primary key) err = %v, want primary key error", err)
 	}
 
 	stmt := jobfmt.JobStatement{Statement: "START JOB UPDATE public.t SET x = ? WHERE y = ?"}

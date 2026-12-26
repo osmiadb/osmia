@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -129,30 +130,45 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		})
 	}
 
-	// Proto decode rejects present target_column_id == 0 on linked refs.
+	// Proto decode rejects present target_column_id == 0 on linked refs and
+	// unspecified/unknown delete hook target kinds. Each case starts from a valid
+	// base table descriptor and includes a positive control with the single
+	// tested defect corrected.
+	baseTableMsg := func(t *testing.T) *internalv1.TableDescriptor {
+		t.Helper()
+		m, err := tableMessage(accounts(t, 50))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
 	for _, tc := range []struct {
-		name string
-		msg  *internalv1.TableDescriptor
+		name    string
+		build   func(t *testing.T) *internalv1.TableDescriptor
+		fix     func(*internalv1.TableDescriptor)
+		wantErr string
 	}{
 		{
 			name: "row TTL linked ref target_column_id=0",
-			msg: &internalv1.TableDescriptor{
-				KeyVersion: uint32(KeyVersion1),
-				RowTtl: &internalv1.TableTtlSpec{
+			build: func(t *testing.T) *internalv1.TableDescriptor {
+				m := baseTableMsg(t)
+				m.RowTtl = &internalv1.TableTtlSpec{
 					Expr: &internalv1.Expression{Sql: "a.b"},
 					LinkedRefs: []*internalv1.LinkedTableColumnRef{{
 						OwnerTableId: 50, LinkId: 1, TargetTableId: 60, TargetColumnId: new(uint32(0)),
 					}},
-				},
+				}
+				return m
 			},
+			fix: func(m *internalv1.TableDescriptor) {
+				m.RowTtl.LinkedRefs[0].TargetColumnId = new(uint32(1))
+			},
+			wantErr: "linked ref 0 has target column ID 0",
 		},
 		{
 			name: "column TTL linked ref target_column_id=0",
-			msg: func() *internalv1.TableDescriptor {
-				m, err := tableMessage(accounts(t, 50))
-				if err != nil {
-					t.Fatal(err)
-				}
+			build: func(t *testing.T) *internalv1.TableDescriptor {
+				m := baseTableMsg(t)
 				m.Columns[1].Ttl = &internalv1.ColumnTtlSpec{
 					Expr:    &internalv1.Expression{Sql: "a"},
 					SetExpr: &internalv1.Expression{Sql: "NULL"},
@@ -161,36 +177,59 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 					}},
 				}
 				return m
-			}(),
+			},
+			fix: func(m *internalv1.TableDescriptor) {
+				m.Columns[1].Ttl.LinkedRefs[0].TargetColumnId = new(uint32(1))
+			},
+			wantErr: "linked ref 0 has target column ID 0",
 		},
 		{
 			name: "delete hook unspecified target kind",
-			msg: &internalv1.TableDescriptor{
-				KeyVersion: uint32(KeyVersion1),
-				OnDeleteEmits: []*internalv1.OnDeleteEmitDescriptor{{
+			build: func(t *testing.T) *internalv1.TableDescriptor {
+				m := baseTableMsg(t)
+				m.OnDeleteEmits = []*internalv1.OnDeleteEmitDescriptor{{
 					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED,
 					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
-				}},
+				}}
+				return m
 			},
+			fix: func(m *internalv1.TableDescriptor) {
+				m.OnDeleteEmits[0].TargetKind = internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM
+			},
+			wantErr: "has unspecified target kind",
 		},
 		{
 			name: "delete hook unknown target kind",
-			msg: &internalv1.TableDescriptor{
-				KeyVersion: uint32(KeyVersion1),
-				OnDeleteEmits: []*internalv1.OnDeleteEmitDescriptor{{
+			build: func(t *testing.T) *internalv1.TableDescriptor {
+				m := baseTableMsg(t)
+				m.OnDeleteEmits = []*internalv1.OnDeleteEmitDescriptor{{
 					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind(99),
 					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
-				}},
+				}}
+				return m
 			},
+			fix: func(m *internalv1.TableDescriptor) {
+				m.OnDeleteEmits[0].TargetKind = internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM
+			},
+			wantErr: "has unknown target kind 99",
 		},
 	} {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
-			raw, err := marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tc.msg}})
+			msg := tc.build(t)
+			raw, err := marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: msg}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := DecodeDescriptor(tbl.ID, raw); err == nil {
-				t.Fatalf("DecodeDescriptor accepted %s", tc.name)
+			if _, err := DecodeDescriptor(tbl.ID, raw); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("DecodeDescriptor(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
+			}
+			tc.fix(msg)
+			fixedRaw, err := marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: msg}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeDescriptor(tbl.ID, fixedRaw); err != nil {
+				t.Fatalf("DecodeDescriptor control for %s failed: %v", tc.name, err)
 			}
 		})
 	}

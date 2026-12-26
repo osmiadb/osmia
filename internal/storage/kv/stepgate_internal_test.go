@@ -107,6 +107,75 @@ func TestPoolStepGateDirectPriorityOrder(t *testing.T) {
 	})
 }
 
+// TestPoolStepGateFlushDoesNotWaitForUnscheduledTask verifies that releasing
+// the gate to a queued task waiter leaves the gate acquirable by waitFlush
+// until the task actually runs, and that leaveTask wakes the next waiter.
+func TestPoolStepGateFlushDoesNotWaitForUnscheduledTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newPoolStepGate()
+		holder, ok := g.tryAcquire()
+		if !ok {
+			t.Fatal("tryAcquire failed on idle gate")
+		}
+		var urgentWakes, normalWakes atomic.Int32
+		urgentW := &stepWaiter{wake: func() { urgentWakes.Add(1) }}
+		normalW := &stepWaiter{wake: func() { normalWakes.Add(1) }}
+		if _, ok := g.claimTask(urgentW, stepPrioUrgent); ok {
+			t.Fatal("urgent waiter unexpectedly acquired busy gate")
+		}
+		if _, ok := g.claimTask(normalW, stepPrioNormal); ok {
+			t.Fatal("normal waiter unexpectedly acquired busy gate")
+		}
+
+		// Releasing holder wakes urgentW without reserving the gate for it.
+		holder.release()
+		if got := urgentWakes.Load(); got != 1 {
+			t.Fatalf("urgentWakes = %d, want 1", got)
+		}
+		if got := normalWakes.Load(); got != 0 {
+			t.Fatalf("normalWakes = %d, want 0", got)
+		}
+
+		// Before urgentW runs (as in stepped mode or while Maintenance is
+		// paused), waitFlush must acquire the gate immediately instead of
+		// blocking behind the unscheduled task.
+		flushDone := make(chan *stepLease, 1)
+		go func() {
+			l, ok := g.waitFlush(t.Context(), nil)
+			if !ok {
+				flushDone <- nil
+				return
+			}
+			flushDone <- l
+		}()
+		synctest.Wait()
+		select {
+		case flushLease := <-flushDone:
+			if flushLease == nil {
+				t.Fatal("waitFlush failed while only an unscheduled task waited")
+			}
+			flushLease.release()
+		default:
+			t.Fatal("waitFlush blocked behind unscheduled task waiter")
+		}
+		// Releasing flush wakes urgentW again because urgentW stayed queued.
+		if got := urgentWakes.Load(); got != 2 {
+			t.Fatalf("urgentWakes after flush release = %d, want 2", got)
+		}
+
+		// Leaving the head task waiter while idle wakes normalW.
+		g.leaveTask(urgentW)
+		if got := normalWakes.Load(); got != 1 {
+			t.Fatalf("normalWakes after urgent leaveTask = %d, want 1", got)
+		}
+		normalLease, ok := g.claimTask(normalW, stepPrioNormal)
+		if !ok {
+			t.Fatal("normalW could not acquire idle gate after urgentW left")
+		}
+		normalLease.release()
+	})
+}
+
 func TestEngineHelpReleasesStepSlotBeforeAfterFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := base.LoadFixed(0)

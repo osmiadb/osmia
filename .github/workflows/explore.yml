@@ -115,11 +115,11 @@ env:
   #     (harness-no-race, harness-defects, harness-short-fixed,
   #     harness-release: 17 runners of about 8 to 12 minutes)
   #   the package tests and the conformance tests         26%
-  #     (units*, recovery, conformance*, early-connection: 41 runners of 7
+  #     (units*, recovery, conformance*, early-connection: 42 runners of 7
   #     to 26 minutes)
   #   fuzz                                                11%
   #     (fuzz: 4 runners of about 30 minutes)
-  # A round has 98 part runners (plus record-crash and up to two merge jobs).
+  # A round has 99 part runners (plus record-crash and up to two merge jobs).
   # Before sharding conformance* and harness-short-fixed (76 runners), a round
   # took about 1,120 runner-minutes (about three hours on 6 runners); the 22
   # added shards keep the same test work while adding per-runner setup.
@@ -130,6 +130,7 @@ env:
       units-adjudicator             1      race-rest       12m     35m
       units-tools                   1      race-rest       13m     25m
       units-query                   1      race-rest       13m     25m
+      units-sdkcontract             1      race-rest       13m     25m
       units-background-free         1      race-rest       13m     25m
       units-release                 1      test-release    13m     25m       save
       recovery                      1      race-rest       12m     25m

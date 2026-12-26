@@ -426,3 +426,79 @@ func TestGroupShardsMergeAbortsWhenSnapshotExpires(t *testing.T) {
 		t.Errorf("groupShards after expiry = (err=%v, emitted=%d, checks=%d), want (SNAPSHOT_EXPIRED, 0, >0)", err, emitted, checks)
 	}
 }
+
+func TestGroupShardsKeptBytesDrivesPassChecksAndAborts(t *testing.T) {
+	const (
+		shard0Rows = 131_072 // 131,072 * 8 bytes = 1 MiB = 1024 work units
+		totalRows  = shard0Rows + 1
+	)
+	rows := make([][]types.Value, totalRows)
+	for i := range rows {
+		rows[i] = []types.Value{types.Int64Value(int64(i + 1)), types.Float64Value(float64(i))}
+	}
+	all, parts := shardTable(t, []catalog.Column{{Name: "f", Type: types.Of(types.Float64)}}, rows, 2, func(i int) int {
+		if i < shard0Rows {
+			return 0
+		}
+		return 1
+	})
+	g := groupNode(t, all, "SELECT percentile(f, 0.5) AS p FROM t")
+	mergers := make([]bind.Merger, len(g.Aggregates))
+	for j, a := range g.Aggregates {
+		m, ok := a.Merger()
+		if !ok {
+			t.Fatalf("aggregate %d not mergeable", j)
+		}
+		mergers[j] = m
+	}
+
+	// Non-expiring merge triggers expiry check from KeptBytes on a single group.
+	okChecks := 0
+	okViews := viewsOf(t, parts)
+	okAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		okChecks++
+		return nil
+	}).Statement()
+	okRun := newIsolatedRun(Transactional(all), okAcct, &pageTestLeader{}, nil, nil, newTableCache(all.Tenant()), false)
+	okScope := okAcct.Scope()
+	defer okScope.Release()
+	okGroups := newGroups(okScope)
+	if err := okRun.groups.groupShards(g, &bind.Env{Work: okAcct, Queries: testQueriesOf(okRun)}, okViews, mergers, &okGroups); err != nil {
+		t.Fatalf("groupShards: %v", err)
+	}
+	if okChecks < 1 {
+		t.Errorf("groupShards KeptBytes checks = %d, want >= 1", okChecks)
+	}
+
+	// Call groupShards directly so percentile's Result sort cannot mask a missing KeptBytes check.
+	var remaining atomic.Int64
+	remaining.Store(totalRows)
+	var expiredFlag atomic.Bool
+	expiredErr := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	expChecks := 0
+	views := make([]ShardView, len(parts))
+	for i, p := range parts {
+		views[i] = ShardView{
+			Txn:     expiringAfterReadSnap{testSnap: testSnap{tx: p}, remaining: &remaining, expired: &expiredFlag},
+			Account: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
+		}
+	}
+	expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		expChecks++
+		if expiredFlag.Load() {
+			return expiredErr
+		}
+		return nil
+	}).Statement()
+	expRun := newIsolatedRun(Transactional(all), expAcct, &pageTestLeader{}, nil, nil, newTableCache(all.Tenant()), false)
+	expScope := expAcct.Scope()
+	defer expScope.Release()
+	expGroups := newGroups(expScope)
+	err := expRun.groups.groupShards(g, &bind.Env{Work: expAcct, Queries: testQueriesOf(expRun)}, views, mergers, &expGroups)
+	if remaining.Load() != 0 {
+		t.Fatalf("expected all %d shard rows to be read before expiry, remaining=%d", totalRows, remaining.Load())
+	}
+	if !errors.Is(err, expiredErr) || expChecks != 1 {
+		t.Errorf("groupShards after expiry = (err=%v, checks=%d), want (SNAPSHOT_EXPIRED, 1)", err, expChecks)
+	}
+}

@@ -276,3 +276,48 @@ func TestALongLoopStopsWithTheAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvCopyForChildAndAbsorbPreserveSmallWorkWithoutDoubleCount(t *testing.T) {
+	w := &stopAt{at: math.MaxInt}
+	parent := Env{Work: w}
+
+	if err := parent.Absorb(nil); err != nil || w.passes != 0 {
+		t.Fatalf("Absorb(nil) = (%v, passes=%d), want (nil, 0)", err, w.passes)
+	}
+	// Seed parent with 600 bytes (< smallStep = 1024).
+	if err := parent.Step(600 - smallStepBase); err != nil || w.passes != 0 {
+		t.Fatalf("parent.Step = (%v, passes=%d), want (nil, 0)", err, w.passes)
+	}
+	child := parent.CopyForChild()
+	if child.smallWork != 0 {
+		t.Fatalf("CopyForChild smallWork = %d, want 0", child.smallWork)
+	}
+	// Child adds 300 bytes: parent + child = 900 (< 1024), must not flush or double-count.
+	if err := child.Step(300 - smallStepBase); err != nil || w.passes != 0 {
+		t.Fatalf("child.Step(300) = (%v, passes=%d), want (nil, 0)", err, w.passes)
+	}
+	if err := parent.Absorb(&child); err != nil || w.passes != 0 || child.smallWork != 0 || parent.smallWork != 900 {
+		t.Fatalf("first Absorb = (%v, passes=%d, child=%d, parent=%d), want (nil, 0, 0, 900)", err, w.passes, child.smallWork, parent.smallWork)
+	}
+	// Second child adds 200 bytes: 900 + 200 = 1100 (>= 1024), flushes once on Absorb.
+	child2 := parent.CopyForChild()
+	if err := child2.Step(200 - smallStepBase); err != nil || w.passes != 0 {
+		t.Fatalf("child2.Step(200) = (%v, passes=%d), want (nil, 0)", err, w.passes)
+	}
+	if err := parent.Absorb(&child2); err != nil || w.passes != 1 || w.size != 1100 || child2.smallWork != 0 || parent.smallWork != 0 {
+		t.Fatalf("second Absorb = (%v, passes=%d, size=%d, child=%d, parent=%d), want (nil, 1, 1100, 0, 0)", err, w.passes, w.size, child2.smallWork, parent.smallWork)
+	}
+	// Absorb propagates errors returned by Work.Pass on flush.
+	stopW := &stopAt{at: 1}
+	failParent := Env{Work: stopW}
+	if err := failParent.Step(600 - smallStepBase); err != nil {
+		t.Fatal(err)
+	}
+	failChild := failParent.CopyForChild()
+	if err := failChild.Step(500 - smallStepBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := failParent.Absorb(&failChild); !errors.Is(err, errStopped) || stopW.passes != 1 {
+		t.Fatalf("failing Absorb = (%v, passes=%d), want (errStopped, 1)", err, stopW.passes)
+	}
+}

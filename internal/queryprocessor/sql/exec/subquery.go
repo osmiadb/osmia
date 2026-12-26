@@ -14,7 +14,9 @@ import (
 //
 //   - Each subRun index holds at most one idle cached subRun; recursive calls
 //     while busy allocate a fresh child subRun scoped to acct.Scope().
-//   - exit releases the child scope and clears frame/fn before returning.
+//   - Run copies the caller Env with CopyForChild and returns remaining
+//     smallWork via env.Absorb before exit, including on error.
+//   - exit releases the child scope and clears env/frame/fn before returning.
 //
 //exhaustruct:enforce
 type subqueryRunner struct {
@@ -49,12 +51,17 @@ var _ bind.QueryRunner = (*queryRunner)(nil)
 // too, by the size of its values, account.ValuesMemorySize: the expression keeps
 // the values of the row until the run ends, and not the rows of the tables
 // that they come from.
-func (sr *subqueryRunner) Run(q bind.SubqueryRef, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) error {
+func (sr *subqueryRunner) Run(q bind.SubqueryRef, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) (err error) {
 	s := sr.enter(q.Index)
-	defer s.exit()
 	s.frame = bind.Frame{Row: row, Outer: env.Outer}
-	s.env = *env
+	s.env = env.CopyForChild()
 	s.env.Outer, s.env.Queries = &s.frame, s.queries
+	defer func() {
+		if aerr := env.Absorb(&s.env); err == nil {
+			err = aerr
+		}
+		s.exit()
+	}()
 	out := fn
 	if q.Holds {
 		s.fn, out = fn, s.hold
@@ -101,7 +108,7 @@ func (sr *subqueryRunner) enter(i int) *subRun {
 // keeps no row of the run.
 func (s *subRun) exit() {
 	s.run.acct.Release()
-	s.frame, s.fn = bind.Frame{}, nil
+	s.env, s.frame, s.fn = bind.Env{}, bind.Frame{}, nil
 	s.busy = false
 }
 

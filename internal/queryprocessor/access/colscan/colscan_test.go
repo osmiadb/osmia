@@ -3,6 +3,7 @@ package colscan
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"testing"
@@ -347,33 +348,69 @@ func TestReadPKsSkipsDirtyPK(t *testing.T) {
 }
 
 type batchCountingPart struct {
-	rows  int
-	reads int
+	rows      int
+	rowGroups int
+	rowIDStep ids.RowID
+	kvBytes   uint32
+	reads     int
+}
+
+type batchCountingRG struct {
+	p  *batchCountingPart
+	rg int
+}
+
+func (p *batchCountingPart) rgCount() int { return max(p.rowGroups, 1) }
+
+func (p *batchCountingPart) step() ids.RowID { return max(p.rowIDStep, 1) }
+
+func (p *batchCountingPart) rowBytes() uint32 {
+	if p.kvBytes == 0 {
+		return 16
+	}
+	return p.kvBytes
 }
 
 func (p *batchCountingPart) Hash() [sha256.Size]byte { return [sha256.Size]byte{} }
-func (p *batchCountingPart) RowGroups() int          { return 1 }
+func (p *batchCountingPart) RowGroups() int          { return p.rgCount() }
 func (p *batchCountingPart) ZoneMap(int, ids.ColumnID) (colpart.ZoneMap, bool) {
 	return colpart.ZoneMap{}, false
 }
-func (p *batchCountingPart) Tenants(int) []colpart.TenantSpan {
-	return []colpart.TenantSpan{{StartRow: 0, RowCount: uint32(p.rows), MinRowID: 1, MaxRowID: ids.RowID(p.rows)}}
+func (p *batchCountingPart) Tenants(rg int) []colpart.TenantSpan {
+	step := p.step()
+	base := ids.RowID(rg * p.rows)
+	return []colpart.TenantSpan{{
+		StartRow: 0,
+		RowCount: uint32(p.rows),
+		MinRowID: step * (base + 1),
+		MaxRowID: step * (base + ids.RowID(p.rows)),
+	}}
 }
-func (p *batchCountingPart) RowGroup(int) (colpart.RowGroupReader, error) { return p, nil }
-func (p *batchCountingPart) Rows() int                                    { return p.rows }
-func (p *batchCountingPart) Read(dst *colpart.ColBatch, start, n int, _ []ids.ColumnID, sys colpart.Sys) error {
+func (p *batchCountingPart) RowGroup(rg int) (colpart.RowGroupReader, error) {
+	return batchCountingRG{p: p, rg: rg}, nil
+}
+func (p *batchCountingPart) Rows() int { return p.rows * p.rgCount() }
+func (r batchCountingRG) Rows() int    { return r.p.rows }
+func (r batchCountingRG) Read(dst *colpart.ColBatch, start, n int, _ []ids.ColumnID, sys colpart.Sys) error {
+	p := r.p
 	p.reads++
+	step := p.step()
+	kvBytes := p.rowBytes()
+	base := ids.RowID(r.rg * p.rows)
 	dst.Reset()
 	dst.Len = n
+	var pk [8]byte
 	for i := range n {
+		rid := step * (base + ids.RowID(start+i+1))
 		if sys&colpart.SysRowIDs != 0 {
-			dst.RowIDs = append(dst.RowIDs, ids.RowID(start+i+1))
+			dst.RowIDs = append(dst.RowIDs, rid)
 		}
 		if sys&colpart.SysPKs != 0 {
-			dst.PKs.Append([]byte{byte(i)})
+			binary.BigEndian.PutUint64(pk[:], uint64(rid))
+			dst.PKs.Append(pk[:])
 		}
 		if sys&colpart.SysKVBytes != 0 {
-			dst.KVBytes = append(dst.KVBytes, 16)
+			dst.KVBytes = append(dst.KVBytes, kvBytes)
 		}
 	}
 	return nil
@@ -440,4 +477,221 @@ type markedColumnarReader struct {
 
 func (r *markedColumnarReader) ColumnarMarks(ids.ObjectID, keyspace.Tenant) (*bitmap.RoaringBitmap, error) {
 	return r.marks, nil
+}
+
+func TestDeliverCountsBatchBytes(t *testing.T) {
+	const (
+		rowGroups = 10
+		batchSize = 1 << 20
+	)
+	tbl := unitTable(t)
+	kt := keyspace.NoTenant()
+	part := &batchCountingPart{rows: 1, rowGroups: rowGroups, kvBytes: batchSize}
+	src := &fakeScanSource{kv: map[string][]byte{}, written: map[string]bool{}}
+	col := fakeColumnarSource{
+		fakeScanSource: src,
+		reader:         &fakeColumnarReader{proj: fakeProjection{parts: []colpart.PartView{part}}, sealed: rowGroups},
+	}
+
+	checks := 0
+	batchCalls := 0
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		return nil
+	}).Statement()
+	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{
+		Columnar: source.TransactionalColumnar(col),
+		Batch: func(*ColBatch) (bool, error) {
+			batchCalls++
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.tenant(kt, func(codec.Row, int) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("tenant: %v", err)
+	}
+	if batchCalls != rowGroups || checks < rowGroups {
+		t.Errorf("deliver ran %d batches with %d checks, want %d batches and >= %d checks", batchCalls, checks, rowGroups, rowGroups)
+	}
+
+	expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	batchCalls = 0
+	expChecks := 0
+	expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		expChecks++
+		return expired
+	}).Statement()
+	sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{
+		Columnar: source.TransactionalColumnar(col),
+		Batch: func(*ColBatch) (bool, error) {
+			batchCalls++
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sExp.tenant(kt, func(codec.Row, int) (bool, error) { return true, nil }); !errors.Is(err, expired) {
+		t.Fatalf("tenant after expiry = %v, want %v", err, expired)
+	}
+	if batchCalls != 0 || expChecks != 1 {
+		t.Errorf("deliver after expiry: batchCalls=%d checks=%d, want batchCalls=0 checks=1", batchCalls, expChecks)
+	}
+}
+
+func TestColCursorSeekCountsBatchRows(t *testing.T) {
+	const (
+		batches   = 10
+		totalRows = batches * colpart.MaxBatchRows
+	)
+	tbl := unitTable(t)
+	kt := keyspace.NoTenant()
+	// Even row IDs force seek of an odd row ID near the end to read every batch.
+	part := &batchCountingPart{rows: totalRows, rowIDStep: 2}
+	target := ids.RowID(totalRows*2 - 1)
+	src := &fakeScanSource{kv: map[string][]byte{}, written: map[string]bool{}}
+	col := fakeColumnarSource{
+		fakeScanSource: src,
+		reader:         &fakeColumnarReader{proj: fakeProjection{parts: []colpart.PartView{part}}, sealed: totalRows * 2},
+	}
+
+	checks := 0
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		checks++
+		return nil
+	}).Statement()
+	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := s.OpenTenant(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := colCursor{c: s, ct: ct}
+	if _, ok, err := cur.seek(target); err != nil || ok {
+		t.Fatalf("seek(%d) = (ok=%v, err=%v), want (false, nil)", target, ok, err)
+	}
+	if part.reads != batches || checks < batches {
+		t.Errorf("seek read %d batches with %d checks, want %d batches and >= %d checks", part.reads, checks, batches, batches)
+	}
+
+	expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	part.reads = 0
+	expChecks := 0
+	expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+		expChecks++
+		return expired
+	}).Statement()
+	sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctExp, err := sExp.OpenTenant(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curExp := colCursor{c: sExp, ct: ctExp}
+	if _, _, err := curExp.seek(target); !errors.Is(err, expired) {
+		t.Fatalf("seek after expiry = %v, want %v", err, expired)
+	}
+	if part.reads != 0 || expChecks != 1 {
+		t.Errorf("seek after expiry: reads=%d checks=%d, want reads=0 checks=1", part.reads, expChecks)
+	}
+}
+
+func TestReadGroupRowsCountsBatchRows(t *testing.T) {
+	const (
+		batches   = 10
+		totalRows = batches * colpart.MaxBatchRows
+	)
+	tbl := unitTable(t)
+	kt := keyspace.NoTenant()
+	part := &batchCountingPart{rows: totalRows}
+	src := &fakeScanSource{kv: map[string][]byte{}, written: map[string]bool{}}
+	col := fakeColumnarSource{
+		fakeScanSource: src,
+		reader:         &fakeColumnarReader{proj: fakeProjection{parts: []colpart.PartView{part}}, sealed: totalRows},
+	}
+	emptyBM := bitmap.NewRoaring()
+
+	for _, tc := range []struct {
+		name string
+		run  func(s *Scan, ct *Tenant, g Group, visited *int) error
+	}{
+		{
+			name: "ReadGroup",
+			run: func(s *Scan, ct *Tenant, g Group, visited *int) error {
+				return s.ReadGroup(ct, g, emptyBM, 0, func(ids.RowID, *colpart.Vec, int, *ColBatch) error {
+					*visited++
+					return nil
+				})
+			},
+		},
+		{
+			name: "ReadPKs",
+			run: func(s *Scan, ct *Tenant, g Group, visited *int) error {
+				return s.ReadPKs(ct, g, emptyBM, func(ids.RowID, []byte) error {
+					*visited++
+					return nil
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			part.reads = 0
+			checks := 0
+			visited := 0
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+				checks++
+				return nil
+			}).Statement()
+			s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ct, err := s.OpenTenant(kt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gs, err := s.Groups(ct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.run(s, ct, gs[0], &visited); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if visited != 0 || part.reads != batches || checks < batches {
+				t.Errorf("%s: visited=%d reads=%d checks=%d, want 0, %d, >= %d", tc.name, visited, part.reads, checks, batches, batches)
+			}
+
+			expired := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+			part.reads = 0
+			expChecks := 0
+			expAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error {
+				expChecks++
+				return expired
+			}).Statement()
+			sExp, err := New(source.TransactionalScan(src, src), expAcct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctExp, err := sExp.OpenTenant(kt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gsExp, err := sExp.Groups(ctExp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.run(sExp, ctExp, gsExp[0], &visited); !errors.Is(err, expired) {
+				t.Fatalf("%s after expiry = %v, want %v", tc.name, err, expired)
+			}
+			if part.reads != 0 || expChecks != 1 {
+				t.Errorf("%s after expiry: reads=%d checks=%d, want reads=0 checks=1", tc.name, part.reads, expChecks)
+			}
+		})
+	}
 }

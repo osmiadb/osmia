@@ -19,7 +19,9 @@ package bind
 // time counts nothing, and neither does a loop over the operands of an
 // expression: the statement bounds their number. A step smaller than
 // smallStep accumulates its size plus smallStepBase on Env and flushes to
-// Env.Work.Pass once the accumulated total reaches smallStep.
+// Env.Work.Pass once the accumulated total reaches smallStep. Every copied Env
+// for a sequential nested query level starts via CopyForChild and returns its
+// remaining smallWork to the parent via Absorb on exit, including on error.
 //
 // So the work of an evaluation between two checks is the fixed amount of
 // work of the account, the accumulated small steps before a flush, the
@@ -62,5 +64,32 @@ func (env *Env) Step(n int) error {
 		n = env.smallWork
 		env.smallWork = 0
 	}
+	return env.Work.Pass(n)
+}
+
+// CopyForChild returns a copy of env with an empty small-step work
+// accumulator for a sequential nested query level. Every caller must call
+// env.Absorb(child) on exit, including on error, so the child's remaining
+// smallWork returns to env without double-counting env's prior balance.
+func (env *Env) CopyForChild() Env {
+	child := *env
+	child.smallWork = 0
+	return child
+}
+
+// Absorb folds child's remaining small-step work into env, resets child's
+// accumulator, and flushes to env.Work.Pass once the combined total reaches
+// smallStep. A nil child is a no-op.
+func (env *Env) Absorb(child *Env) error {
+	if child == nil || child.smallWork == 0 {
+		return nil
+	}
+	env.smallWork += child.smallWork
+	child.smallWork = 0
+	if env.smallWork < smallStep {
+		return nil
+	}
+	n := env.smallWork
+	env.smallWork = 0
 	return env.Work.Pass(n)
 }

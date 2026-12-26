@@ -20,7 +20,10 @@ import (
 // each row, and the Env stays for the run. So the executor builds no value
 // for each row, and an evaluation inside another, with another row, does not
 // change the Env of the outer one. An Env holds a small-step work accumulator
-// and is not safe for concurrent use.
+// and is not safe for concurrent use. Every copy of an Env for a sequential
+// nested query level starts via CopyForChild with an empty accumulator and
+// returns its remaining smallWork to the parent via Absorb on exit, including
+// on error.
 type Env struct {
 	// Params holds the values of the parameters, in their order.
 	Params []types.Value
@@ -37,7 +40,8 @@ type Env struct {
 	// statement, which stops them when the statement must end.
 	Work Work
 	// smallWork accumulates expression steps smaller than smallStep until
-	// they reach smallStep and flush to Work.Pass.
+	// they reach smallStep and flush to Work.Pass. Every copied Env returns
+	// its remaining smallWork to the parent via Absorb on exit.
 	smallWork int
 	// Outer is the frame of the query level that encloses the query of the
 	// run: the row for which the subquery runs. It is nil in a run of the

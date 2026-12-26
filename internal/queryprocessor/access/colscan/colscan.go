@@ -821,6 +821,9 @@ func (c *Scan) deliver(ct *Tenant, b *colpart.ColBatch, fn func(row codec.Row, s
 		for _, i := range b.Sel {
 			batchBytes += uint64(b.KVBytes[i])
 		}
+		if err := c.acct.PassRows(0, int(batchBytes)); err != nil {
+			return false, err
+		}
 		c.acct.AddScanBytes(batchBytes)
 		return c.opts.Batch(&c.cb)
 	}

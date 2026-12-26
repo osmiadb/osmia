@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -22,15 +23,19 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
+	"golang.org/x/net/http2/hpack"
 	"google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1/sdkcontractv1connect"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -774,8 +779,8 @@ func TestDisconnectModesKeepListenerAlive(t *testing.T) {
 		},
 	}), &osmiav1.GetServerInfoRequest{}); err == nil {
 		t.Fatal("expected error from DISCONNECT_MODE_TCP_CLOSE")
-	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
-		t.Fatalf("expected status-less disconnect without ErrorInfo, got %v", err)
+	} else {
+		assertTCPCloseError(t, "unary TCP_CLOSE", err)
 	}
 	if tcpConnAddr == "" {
 		t.Fatal("expected TCP connection address on TCP_CLOSE call")
@@ -1900,11 +1905,8 @@ func TestServerStreamFramesThenTCPClose(t *testing.T) {
 	if err != nil || f2.GetRows()[0].GetValues()[0].GetStringValue() != largeVal {
 		t.Fatalf("query frame 2 err = %v, len = %d, want %d", err, len(f2.GetRows()[0].GetValues()[0].GetStringValue()), len(largeVal))
 	}
-	if _, err := qs.Receive(); err == nil || errors.Is(err, io.EOF) {
-		t.Fatalf("query terminal err = %v, want non-EOF transport error", err)
-	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
-		t.Fatalf("query terminal expected no ErrorInfo, got %v", err)
-	}
+	_, err = qs.Receive()
+	assertTCPCloseError(t, "query terminal", err)
 	_ = qs.Close()
 
 	// Watch: 1 frame, then TCP_CLOSE.
@@ -1917,11 +1919,8 @@ func TestServerStreamFramesThenTCPClose(t *testing.T) {
 	if err != nil || wf.GetWatermark() != "w1" || wf.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
 		t.Fatalf("watch frame 1 = (%+v, %v), want WATCHING/w1", wf, err)
 	}
-	if _, err := ws.Receive(); err == nil || errors.Is(err, io.EOF) {
-		t.Fatalf("watch terminal err = %v, want non-EOF transport error", err)
-	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
-		t.Fatalf("watch terminal expected no ErrorInfo, got %v", err)
-	}
+	_, err = ws.Receive()
+	assertTCPCloseError(t, "watch terminal", err)
 	_ = ws.Close()
 
 	// Bidi Consume: Subscribed frame, then TCP_CLOSE.
@@ -1937,17 +1936,528 @@ func TestServerStreamFramesThenTCPClose(t *testing.T) {
 	if err != nil || cf.GetSubscribed().GetTarget() != "public.w" {
 		t.Fatalf("consume frame 1 = (%+v, %v), want subscribed public.w", cf, err)
 	}
-	if _, err := cs.Receive(); err == nil || errors.Is(err, io.EOF) {
-		t.Fatalf("consume terminal err = %v, want non-EOF transport error", err)
-	} else if _, _, hasInfo := errorInfoOf(t, err); hasInfo {
-		t.Fatalf("consume terminal expected no ErrorInfo, got %v", err)
-	}
+	_, err = cs.Receive()
+	assertTCPCloseError(t, "consume terminal", err)
 	_ = cs.Close()
 
 	// Fresh RPC succeeds after all three closes.
 	info, err := qCl.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 	if err != nil || info.GetVersion() != "ok" {
 		t.Fatalf("GetServerInfo = (%+v, %v), want ok", info, err)
+	}
+	fin, err := cl.ctrl.FinishScript(t.Context(), &contractv1.FinishScriptRequest{})
+	if err != nil {
+		t.Fatalf("FinishScript: %v", err)
+	}
+	if len(fin.GetViolations()) != 0 {
+		t.Fatalf("FinishScript violations = %+v, want 0", fin.GetViolations())
+	}
+}
+
+func assertTCPCloseError(t *testing.T, label string, err error) {
+	t.Helper()
+	if err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("%s: err = %v, want non-EOF transport error", label, err)
+	}
+	ce, _, hasInfo := errorInfoOf(t, err)
+	if hasInfo {
+		t.Fatalf("%s: expected no ErrorInfo, got %v", label, err)
+	}
+	if ce.IsRemote() {
+		t.Fatalf("%s: expected transport disconnect without server gRPC status, got remote %v (%v)", label, ce.Code(), err)
+	}
+	switch ce.Code() {
+	case connect.CodeUnavailable, connect.CodeInternal, connect.CodeUnknown, connect.CodeCanceled:
+	case connect.CodeInvalidArgument,
+		connect.CodeDeadlineExceeded,
+		connect.CodeNotFound,
+		connect.CodeAlreadyExists,
+		connect.CodePermissionDenied,
+		connect.CodeResourceExhausted,
+		connect.CodeFailedPrecondition,
+		connect.CodeAborted,
+		connect.CodeOutOfRange,
+		connect.CodeUnimplemented,
+		connect.CodeDataLoss,
+		connect.CodeUnauthenticated:
+		t.Fatalf("%s: expected transport disconnect code, got %v (%v)", label, ce.Code(), err)
+	default:
+		t.Fatalf("%s: expected transport disconnect code, got %v (%v)", label, ce.Code(), err)
+	}
+}
+
+func pairTrackedConn(t *testing.T) (*trackedConn, net.Conn) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	s, err := (trackedListener{TCPListener: ln}).Accept()
+	if err != nil {
+		_ = c.Close()
+		t.Fatalf("Accept: %v", err)
+	}
+	return s.(*trackedConn), c
+}
+
+func waitForCondition(t *testing.T, label string, fn func() bool) {
+	t.Helper()
+	if !procrunner.Until(5*time.Second, fn) {
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func makeH2Frame(ftype, flags byte, sid uint32, payload []byte) []byte {
+	var hdr [h2FrameHeaderLen]byte
+	hdr[0] = byte(len(payload) >> 16)
+	hdr[1] = byte(len(payload) >> 8)
+	hdr[2] = byte(len(payload))
+	hdr[3] = ftype
+	hdr[4] = flags
+	binary.BigEndian.PutUint32(hdr[5:9], sid)
+	return append(hdr[:], payload...)
+}
+
+func TestTrackedConnCloseWhileWriteBlocked(t *testing.T) {
+	tc, c := pairTrackedConn(t)
+	var started atomic.Bool
+	var written int
+	var writeErr error
+	calls := testworkers.Start(1, func(int) error {
+		started.Store(true)
+		written, writeErr = tc.Write(make([]byte, 64<<20))
+		return nil
+	})
+	waitForCondition(t, "write worker start", started.Load)
+	procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
+
+	if !tc.mu.TryLock() {
+		_ = c.Close()
+		_ = tc.Close()
+		_ = calls.Wait()
+		t.Fatal("trackedConn.mu must not be held during blocking Write")
+	}
+	tc.mu.Unlock()
+
+	start := clock.Monotonic()
+	_ = tc.Close()
+	elapsed := clock.Monotonic().Sub(start)
+	_ = c.Close()
+	if err := calls.Wait(); err != nil {
+		t.Fatalf("write worker: %v", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("trackedConn.Close took %v behind blocked Write, want < 2s", elapsed)
+	}
+	if writeErr == nil || written >= 64<<20 {
+		t.Fatalf("Write = (%d, %v), want interrupted short write with error", written, writeErr)
+	}
+}
+
+func TestE2EStopWhileQueryWriteBlocked(t *testing.T) {
+	addr, stop := startInProcessServer(t)
+	cl := newTestClients(t, addr, connecthttp.WithGRPC())
+	big := strings.Repeat("x", 15<<20)
+	if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+		Script: &contractv1.SurrogateScript{
+			MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+			Interactions: []*contractv1.SurrogateInteraction{{
+				InteractionId: "q",
+				Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+				Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+					Frames: []*contractv1.SurrogateResponseMessage{{
+						Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+							Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: big}}}}},
+						}},
+					}},
+					Terminal: &contractv1.SurrogateTerminal{
+						Result: &contractv1.SurrogateTerminal_Disconnect{
+							Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+						},
+					},
+				}},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("LoadScript: %v", err)
+	}
+
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if err := c.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		_ = c.Close()
+		t.Fatalf("SetReadBuffer: %v", err)
+	}
+	writeRaw := func(b []byte) {
+		if _, werr := c.Write(b); werr != nil {
+			_ = c.Close()
+			t.Fatalf("raw Write: %v", werr)
+		}
+	}
+	writeRaw([]byte(http2ClientPreface))
+	writeRaw(makeH2Frame(0x04, 0x00, 0, []byte{0, 4, 0x7f, 0xff, 0xff, 0xff}))
+	writeRaw(makeH2Frame(0x08, 0x00, 0, []byte{0x7f, 0, 0, 0}))
+	var hb bytes.Buffer
+	enc := hpack.NewEncoder(&hb)
+	for _, f := range [][2]string{
+		{":method", "POST"},
+		{":scheme", "http"},
+		{":path", "/osmia.v1.DatabaseService/Query"},
+		{":authority", addr},
+		{"content-type", "application/grpc"},
+		{"te", "trailers"},
+	} {
+		if err := enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}); err != nil {
+			_ = c.Close()
+			t.Fatalf("hpack encode: %v", err)
+		}
+	}
+	writeRaw(makeH2Frame(0x01, 0x04, 1, hb.Bytes()))
+	writeRaw(makeH2Frame(h2FrameTypeData, 0x01, 1, []byte{0, 0, 0, 0, 0}))
+
+	// Peer never reads; let the server block writing the 15 MiB frame.
+	procrunner.WaitWallClockAdvance(t, 150*time.Millisecond)
+	start := clock.Monotonic()
+	rc := stop()
+	elapsed := clock.Monotonic().Sub(start)
+	_ = c.Close()
+	if rc != exitOK {
+		t.Fatalf("stop exit code = %d, want %d", rc, exitOK)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("server stop took %v with unread peer, want < 5s", elapsed)
+	}
+}
+
+func TestTrackedConnCrossStreamFlushOrder(t *testing.T) {
+	tc, c := pairTrackedConn(t)
+	defer func() {
+		_ = c.Close()
+		_ = tc.Close()
+	}()
+	tc.mu.Lock()
+	tc.isHTTP2 = true
+	tc.mu.Unlock()
+
+	streamA := []byte("stream-A-payload-1")
+	streamB := []byte("stream-B-payload-22")
+	tc.addEnqueuedData(dataByteCount(len(streamA)))
+	tc.addEnqueuedData(dataByteCount(len(streamB)))
+	target := tc.enqueuedData()
+	if want := dataByteCount(len(streamA) + len(streamB)); target != want {
+		t.Fatalf("enqueuedData = %d, want %d", target, want)
+	}
+
+	waitDone := make(chan struct{})
+	var waitErr error
+	calls := testworkers.Start(1, func(int) error {
+		defer close(waitDone)
+		waitErr = tc.waitDataFlushed(t.Context(), target)
+		return nil
+	})
+	waitForCondition(t, "flush waiter registered", func() bool {
+		tc.mu.Lock()
+		defer tc.mu.Unlock()
+		return len(tc.waiters) == 1
+	})
+
+	// Writing only stream B's DATA bytes must not satisfy stream A's target.
+	if _, err := tc.Write(makeH2Frame(h2FrameTypeData, 0x00, 3, streamB)); err != nil {
+		t.Fatalf("Write stream B: %v", err)
+	}
+	select {
+	case <-waitDone:
+		t.Fatal("stream A flush waiter completed after only stream B DATA bytes")
+	default:
+	}
+
+	// Writing stream A's DATA bytes brings flushedDataBytes to target.
+	if _, err := tc.Write(makeH2Frame(h2FrameTypeData, 0x00, 1, streamA)); err != nil {
+		t.Fatalf("Write stream A: %v", err)
+	}
+	if err := calls.Wait(); err != nil {
+		t.Fatalf("wait worker: %v", err)
+	}
+	if waitErr != nil {
+		t.Fatalf("waitDataFlushed err = %v, want nil", waitErr)
+	}
+	tc.mu.Lock()
+	gotFlushed := tc.flushedDataBytes
+	gotWaiters := len(tc.waiters)
+	tc.mu.Unlock()
+	if gotFlushed != target || gotWaiters != 0 {
+		t.Fatalf("after flush: flushed=%d (want %d), waiters=%d (want 0)", gotFlushed, target, gotWaiters)
+	}
+}
+
+func TestTrackedConnGracefulCloseWaitAndDrain(t *testing.T) {
+	tc, c := pairTrackedConn(t)
+	tc.mu.Lock()
+	tc.isHTTP2 = true
+	tc.mu.Unlock()
+
+	readCalls := testworkers.Start(1, func(int) error {
+		var buf [128]byte
+		for {
+			if _, err := tc.Read(buf[:]); err != nil {
+				return nil
+			}
+		}
+	})
+
+	part1 := []byte("hello")
+	part2 := []byte("world!")
+	total := dataByteCount(len(part1) + len(part2))
+	tc.addEnqueuedData(total)
+
+	var closeErr error
+	closeCalls := testworkers.Start(1, func(int) error {
+		closeErr = tc.gracefulTCPClose(t.Context(), opt.Some(total))
+		return nil
+	})
+	waitForCondition(t, "gracefulTCPClose waiter registered", func() bool {
+		if tc.writeShut.Load() {
+			return true
+		}
+		tc.mu.Lock()
+		defer tc.mu.Unlock()
+		return len(tc.waiters) == 1
+	})
+
+	// FIN must not be sent before the target DATA payload bytes are flushed.
+	if tc.writeShut.Load() {
+		_ = c.Close()
+		_ = closeCalls.Wait()
+		_ = readCalls.Wait()
+		t.Fatal("gracefulTCPClose called CloseWrite before DATA bytes were flushed")
+	}
+
+	// Send padded frame + plain frame split across multiple writes.
+	padded := makeH2Frame(h2FrameTypeData, h2FlagPadded, 3, append([]byte{2}, append(append([]byte{}, part1...), 0, 0)...))
+	plain := makeH2Frame(h2FrameTypeData, 0x00, 3, part2)
+	wire := append(padded, plain...)
+	for i := 0; i < len(wire); i += 3 {
+		end := min(i+3, len(wire))
+		if _, err := tc.Write(wire[i:end]); err != nil {
+			_ = c.Close()
+			_ = closeCalls.Wait()
+			_ = readCalls.Wait()
+			t.Fatalf("Write chunk: %v", err)
+		}
+	}
+
+	// Peer must receive all wire bytes followed by clean TCP FIN (io.EOF).
+	got, err := io.ReadAll(c)
+	if err != nil {
+		_ = c.Close()
+		_ = closeCalls.Wait()
+		_ = readCalls.Wait()
+		t.Fatalf("peer ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, wire) {
+		_ = c.Close()
+		_ = closeCalls.Wait()
+		_ = readCalls.Wait()
+		t.Fatalf("peer read %d bytes, want %d exact wire bytes", len(got), len(wire))
+	}
+
+	// Server must hold the fd open until peer closes its side.
+	procrunner.AssertQuietFor(t, 30*time.Millisecond, "gracefulTCPClose closed fd before peer EOF", func() bool {
+		return !tc.closed.Load()
+	})
+
+	_ = c.Close()
+	if err := closeCalls.Wait(); err != nil {
+		t.Fatalf("close worker: %v", err)
+	}
+	if err := readCalls.Wait(); err != nil {
+		t.Fatalf("read worker: %v", err)
+	}
+	if closeErr != nil {
+		t.Fatalf("gracefulTCPClose err = %v, want nil", closeErr)
+	}
+	if !tc.closed.Load() {
+		t.Fatal("expected tc.closed to be true after gracefulTCPClose returned")
+	}
+}
+
+func TestTrackedConnSwallowedAndClosedWrites(t *testing.T) {
+	tc, c := pairTrackedConn(t)
+	defer func() {
+		_ = c.Close()
+		_ = tc.Close()
+	}()
+	tc.writeShut.Store(true)
+	msg := []byte("post-closewrite-rst")
+	n, err := tc.Write(msg)
+	if n != len(msg) || err != nil {
+		t.Fatalf("post-CloseWrite Write = (%d, %v), want (%d, nil)", n, err, len(msg))
+	}
+	// CloseWrite after the swallowed write proves tc.Write did not touch the socket.
+	if err := tc.conn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	var buf [32]byte
+	if rn, rerr := c.Read(buf[:]); rn != 0 || !errors.Is(rerr, io.EOF) {
+		t.Fatalf("peer Read after swallowed write = (%d, %v), want (0, io.EOF)", rn, rerr)
+	}
+	if err := tc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	n, err = tc.Write(msg)
+	if n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("post-Close Write = (%d, %v), want (0, net.ErrClosed)", n, err)
+	}
+}
+
+type hookResponseWriter struct {
+	hdr     http.Header
+	writeFn func(p []byte) (int, error)
+	flushed bool
+}
+
+func (w *hookResponseWriter) Header() http.Header         { return w.hdr }
+func (w *hookResponseWriter) WriteHeader(int)             {}
+func (w *hookResponseWriter) Write(p []byte) (int, error) { return w.writeFn(p) }
+func (w *hookResponseWriter) Flush()                      { w.flushed = true }
+
+func TestCountingResponseWriterAccounting(t *testing.T) {
+	tc, c := pairTrackedConn(t)
+	defer func() {
+		_ = c.Close()
+		_ = tc.Close()
+	}()
+	var observedDuringWrite dataByteCount
+	shortNext := false
+	hw := &hookResponseWriter{
+		hdr: http.Header{},
+		writeFn: func(p []byte) (int, error) {
+			observedDuringWrite = tc.enqueuedData()
+			if shortNext {
+				return 2, io.ErrShortWrite
+			}
+			return len(p), nil
+		},
+	}
+	h := countingHandler{next: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write([]byte("abcdef")); err != nil {
+			t.Errorf("first Write: %v", err)
+		}
+		if observedDuringWrite != 6 {
+			t.Errorf("enqueued during first Write = %d, want 6", observedDuringWrite)
+		}
+		shortNext = true
+		if n, err := w.Write([]byte("12345")); n != 2 || !errors.Is(err, io.ErrShortWrite) {
+			t.Errorf("short Write = (%d, %v), want (2, ErrShortWrite)", n, err)
+		}
+		if observedDuringWrite != 11 {
+			t.Errorf("enqueued during second Write = %d, want 11", observedDuringWrite)
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("Flush: %v", err)
+		}
+	})}
+	req, err := http.NewRequestWithContext(context.WithValue(t.Context(), connContextKey{}, connHolder{conn: tc}), http.MethodPost, "http://example/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	h.ServeHTTP(hw, req)
+	if got := tc.enqueuedData(); got != 8 {
+		t.Fatalf("final enqueuedData = %d, want 8", got)
+	}
+	if !hw.flushed {
+		t.Fatal("expected Flush to reach underlying ResponseWriter")
+	}
+}
+
+func TestServerStreamGzipMultiFrameTCPClose(t *testing.T) {
+	cl := startWithClients(t)
+	largeVal := strings.Repeat("compressible-payload-", 4096)
+	if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+		Script: &contractv1.SurrogateScript{
+			MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+			Interactions: []*contractv1.SurrogateInteraction{
+				{
+					InteractionId: "query_gzip_close",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+					Exchange: &contractv1.SurrogateInteraction_ServerStream{
+						ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Columns: []*osmiav1.Column{{Name: "payload", Type: "STRING"}},
+									Rows:    []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: "row1"}}}}},
+								}}},
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: largeVal}}}}},
+								}}},
+							},
+							Terminal: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_Disconnect{
+									Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+								},
+							},
+						},
+					},
+				},
+				{
+					InteractionId: "after_gzip_close",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+					Exchange: &contractv1.SurrogateInteraction_Unary{
+						Unary: &contractv1.UnaryExchange{
+							Outcome: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_OkUnary{
+									OkUnary: &contractv1.SurrogateResponseMessage{
+										Message: &contractv1.SurrogateResponseMessage_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoResponse{Version: "ok"}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("LoadScript: %v", err)
+	}
+
+	gzCl := newTestClients(t, cl.addr, connecthttp.WithGRPC(), connecthttp.WithSendCompression("gzip"))
+	qctx, qinfo := connect.NewClientContext(t.Context())
+	qs, err := gzCl.db.Query(qctx, &osmiav1.QueryRequest{Sql: "SELECT payload FROM t"})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	f1, err := qs.Receive()
+	if err != nil || f1.GetRows()[0].GetValues()[0].GetStringValue() != "row1" {
+		t.Fatalf("query frame 1 = (%+v, %v), want row1", f1, err)
+	}
+	if enc := qinfo.ResponseHeader().Get("Grpc-Encoding"); enc != "gzip" {
+		t.Fatalf("Grpc-Encoding response header = %q, want gzip", enc)
+	}
+	f2, err := qs.Receive()
+	if err != nil || f2.GetRows()[0].GetValues()[0].GetStringValue() != largeVal {
+		t.Fatalf("query frame 2 err = %v, len = %d, want %d", err, len(f2.GetRows()[0].GetValues()[0].GetStringValue()), len(largeVal))
+	}
+	_, err = qs.Receive()
+	assertTCPCloseError(t, "gzip query terminal", err)
+	_ = qs.Close()
+
+	info, err := gzCl.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
+	if err != nil || info.GetVersion() != "ok" {
+		t.Fatalf("GetServerInfo = (%+v, %v), want ok", info, err)
+	}
+	fin, err := cl.ctrl.FinishScript(t.Context(), &contractv1.FinishScriptRequest{})
+	if err != nil {
+		t.Fatalf("FinishScript: %v", err)
+	}
+	if len(fin.GetViolations()) != 0 {
+		t.Fatalf("FinishScript violations = %+v, want 0", fin.GetViolations())
 	}
 }
 

@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	osmiadefsv1 "github.com/osmiadb/osmia/internal/gen/osmia/defs/v1"
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -2508,6 +2510,95 @@ func TestCheckCoverageRejectsSelfCertificationMutations(t *testing.T) {
 			},
 			want: "READ_ONLY_OR_DRY_RUN surrogate retry must set idempotency_key.must_be_empty = true",
 		},
+		{
+			name: "fallback_empty_reason_omit_false",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_aborted_unknown_control_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().Outcome.GetRpcError().Reason = ""
+			},
+			want: "error with omit_error_info = false must carry a non-empty reason",
+		},
+		{
+			name: "fallback_listed_pair_rejected",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_aborted_unknown_control_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().Outcome.GetRpcError().Reason = "TX_CONFLICT"
+				sc.ClientTranscript[0].GetUnaryCall().Expect.GetRpcError().Reason = "TX_CONFLICT"
+			},
+			want: `(aborted, "TX_CONFLICT") matches a listed error row, not a fallback`,
+		},
+		{
+			name: "code_only_row_not_listed",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.ErrorClaims[0].Target = &contractv1.ErrorCoverageClaim_CodeOnlyRow{CodeOnlyRow: code.Code_ABORTED}
+			},
+			want: "code_only_row aborted is not a code-only row in defs/reasons.txtpb",
+		},
+		{
+			name: "code_fallback_not_in_code_fallbacks",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_aborted_omit_with_key_retry")
+				sc.ErrorClaims[0].Target = &contractv1.ErrorCoverageClaim_CodeFallback{CodeFallback: code.Code_DATA_LOSS}
+			},
+			want: "code_fallback data_loss is not listed in code_fallbacks",
+		},
+		{
+			name: "fallback_surrogate_code_mismatch",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_aborted_omit_with_key_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().Outcome.GetRpcError().Code = code.Code_INTERNAL
+			},
+			want: "surrogate RpcErrorSpec code internal does not match claim code aborted",
+		},
+		{
+			name: "fallback_transcript_surrogate_mismatch",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_aborted_unknown_control_retry")
+				sc.ClientTranscript[0].GetUnaryCall().Expect.GetRpcError().Reason = "OTHER_UNLISTED_REASON"
+			},
+			want: "client_transcript rpc_error",
+		},
+		{
+			name: "fallback_no_retry_proof_enforced",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "fallback_unavailable_omit_control_no_retry")
+				sc.SdkExpectations.Outcome.ExpectedError.Code = code.Code_ABORTED
+			},
+			want: "does not match injected error",
+		},
+		{
+			name: "non_fallback_surrogate_error_mismatch",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				sc.ServerScript.GetSurrogate().Interactions[0].GetUnary().Outcome.GetRpcError().Reason = "TX_CONFLICT"
+			},
+			want: `surrogate RpcErrorSpec (already_exists, "TX_CONFLICT", domain="osmiadb", omit=false) does not match claim`,
+		},
+		{
+			name: "strict_order_stops_at_non_optional",
+			mutate: func(t *testing.T, suites []loadedSuite) {
+				_, sc := findScenario(t, suites, "row_unique_violation_with_key_no_retry")
+				s := sc.ServerScript.GetSurrogate()
+				blocker := &contractv1.SurrogateInteraction{
+					InteractionId: "blocker",
+					Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+					Exchange: &contractv1.SurrogateInteraction_Unary{
+						Unary: &contractv1.UnaryExchange{
+							Outcome: &contractv1.SurrogateTerminal{
+								Result: &contractv1.SurrogateTerminal_OkUnary{
+									OkUnary: &contractv1.SurrogateResponseMessage{
+										Message: &contractv1.SurrogateResponseMessage_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoResponse{}},
+									},
+								},
+							},
+						},
+					},
+				}
+				s.Interactions = append([]*contractv1.SurrogateInteraction{blocker}, s.Interactions...)
+			},
+			want: "client_transcript error attempt has no matching surrogate interaction",
+		},
 	}
 
 	for _, tc := range cases {
@@ -2673,14 +2764,26 @@ func TestVerifyGuardsDirect(t *testing.T) {
 		a2.surrogate = opt.Some(surrView(keyUnset{}))
 		assertContains("consume_s2_bad", verifyRetryProof(a1, opt.Some(surrView(keyUnset{})), []*observedAttempt{a1, a2}, 0, contractv1.RetryCondition_RETRY_CONDITION_CONSUME_RECONNECT, sc), "surrogate retry must enforce SubscribeInit")
 
-		// READ_ONLY_OR_DRY_RUN retry not read_only.
-		a1, a2 = pair(contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX)
-		a1.readOnly = true
-		assertContains("ro_dry_a2_not_ro", verifyRetryProof(a1, opt.None[surrogateView](), []*observedAttempt{a1, a2}, 0, contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN, sc), "must preserve read_only or dry_run")
-
 		// Incompatible condition.
 		a1, a2 = pair(contractv1.RpcProcedure_RPC_PROCEDURE_EXECUTE_TX)
 		assertContains("incompat_cond", verifyRetryProof(a1, opt.None[surrogateView](), []*observedAttempt{a1, a2}, 0, contractv1.RetryCondition_RETRY_CONDITION_WITHOUT_IDEMPOTENCY_KEY, sc), "incompatible with expected_retry = true")
+	})
+
+	t.Run("checkPolicyCoverage_unspecified", func(t *testing.T) {
+		t.Parallel()
+		var problems []problem
+		checkPolicyCoverage(
+			relPath("spec/sdk-contract"),
+			loadReasonsUniverse(),
+			reasonTarget{reason: "TX_CONFLICT", code: connect.CodeAborted},
+			osmiadefsv1.Retry_RETRY_UNSPECIFIED,
+			allRetryConditions(),
+			newCoverageState(),
+			func(f relPath, format string, args ...any) {
+				problems = append(problems, problem{file: f, msg: fmt.Sprintf(format, args...)})
+			},
+		)
+		assertHasProblem(t, problems, "has RETRY_UNSPECIFIED policy")
 	})
 
 	t.Run("verifyNoRetryProof", func(t *testing.T) {

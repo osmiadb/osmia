@@ -16832,116 +16832,20 @@
     },
     {
       "id": "caller_deadline_backoff_cutoff",
-      "description": "Retry backoff stops at caller_deadline without issuing another attempt after the virtual SDK clock advances past the deadline.",
+      "description": "Retry backoff stops at caller_deadline without issuing another attempt after the virtual SDK clock advances past the deadline, independent of retry count or backoff base interval.",
       "serverScript": {
-        "surrogate": {
-          "matchMode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
-          "interactions": [
+        "realInMemory": {
+          "catalogSetup": [
             {
-              "interactionId": "attempt_1",
-              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-              "unary": {
-                "request": {
-                  "idempotencyKey": {
-                    "captureAutoSlot": "k1"
-                  },
-                  "executeTx": {
-                    "steps": [
-                      {
-                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
-                      }
-                    ]
-                  }
-                },
-                "outcome": {
-                  "rpcError": {
-                    "code": "UNAVAILABLE",
-                    "reason": "LEADER_UNAVAILABLE",
-                    "domain": "osmiadb",
-                    "message": "leader_unavailable"
-                  }
-                }
-              }
-            },
+              "sql": "CREATE TABLE public.deadline_cutoff_orders (id INT64, PRIMARY KEY (id))"
+            }
+          ],
+          "initialBoundaryRules": [
             {
-              "interactionId": "attempt_2_optional",
-              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-              "optional": true,
-              "unary": {
-                "request": {
-                  "idempotencyKey": {
-                    "equalsSlot": "k1"
-                  },
-                  "executeTx": {
-                    "steps": [
-                      {
-                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
-                      }
-                    ]
-                  }
-                },
-                "outcome": {
-                  "rpcError": {
-                    "code": "UNAVAILABLE",
-                    "reason": "LEADER_UNAVAILABLE",
-                    "domain": "osmiadb",
-                    "message": "leader_unavailable"
-                  }
-                }
-              }
-            },
-            {
-              "interactionId": "attempt_3_optional",
-              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-              "optional": true,
-              "unary": {
-                "request": {
-                  "idempotencyKey": {
-                    "equalsSlot": "k1"
-                  },
-                  "executeTx": {
-                    "steps": [
-                      {
-                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
-                      }
-                    ]
-                  }
-                },
-                "outcome": {
-                  "rpcError": {
-                    "code": "UNAVAILABLE",
-                    "reason": "LEADER_UNAVAILABLE",
-                    "domain": "osmiadb",
-                    "message": "leader_unavailable"
-                  }
-                }
-              }
-            },
-            {
-              "interactionId": "attempt_4_optional",
-              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-              "optional": true,
-              "unary": {
-                "request": {
-                  "idempotencyKey": {
-                    "equalsSlot": "k1"
-                  },
-                  "executeTx": {
-                    "steps": [
-                      {
-                        "sql": "INSERT INTO public.orders (id) VALUES (1)"
-                      }
-                    ]
-                  }
-                },
-                "outcome": {
-                  "rpcError": {
-                    "code": "UNAVAILABLE",
-                    "reason": "LEADER_UNAVAILABLE",
-                    "domain": "osmiadb",
-                    "message": "leader_unavailable"
-                  }
-                }
+              "unlimited": true,
+              "txConflict": {
+                "target": "TX_TARGET_BATCH",
+                "tag": "deadline_cutoff"
               }
             }
           ]
@@ -16956,53 +16860,99 @@
             "idempotencyKeySlot": "k1",
             "request": {
               "executeTx": {
+                "tag": "deadline_cutoff",
                 "steps": [
                   {
-                    "sql": "INSERT INTO public.orders (id) VALUES (1)"
+                    "sql": "INSERT INTO public.deadline_cutoff_orders (id) VALUES (1)"
                   }
                 ]
               }
             },
             "expect": {
               "rpcError": {
-                "code": "UNAVAILABLE",
-                "reason": "LEADER_UNAVAILABLE",
-                "domain": "osmiadb",
-                "message": "leader_unavailable"
+                "code": "ABORTED",
+                "reason": "TX_CONFLICT",
+                "domain": "osmiadb"
               }
             }
           }
         },
         {
-          "stepId": "assert_cutoff",
+          "stepId": "attempt_2",
           "clientId": "client_1",
-          "assertQuiescent": {
-            "forbiddenProcedures": [
-              "RPC_PROCEDURE_EXECUTE_TX"
-            ]
+          "unaryCall": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotencyKeySlot": "k1",
+            "request": {
+              "executeTx": {
+                "tag": "deadline_cutoff",
+                "steps": [
+                  {
+                    "sql": "INSERT INTO public.deadline_cutoff_orders (id) VALUES (1)"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpcError": {
+                "code": "ABORTED",
+                "reason": "TX_CONFLICT",
+                "domain": "osmiadb"
+              }
+            }
+          }
+        },
+        {
+          "stepId": "verify_uncommitted",
+          "clientId": "client_1",
+          "serverStreamCall": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT COUNT(*) AS n FROM public.deadline_cutoff_orders"
+              }
+            },
+            "expectFrames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "n",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64Value": "0"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expectTerminal": {
+              "streamEof": true
+            }
           }
         }
       ],
       "sdkExpectations": {
         "operation": {
           "kind": "ExecuteTx",
+          "tag": "deadline_cutoff",
           "callerDeadline": "2s",
           "steps": [
             {
-              "sql": "INSERT INTO public.orders (id) VALUES (1)"
+              "sql": "INSERT INTO public.deadline_cutoff_orders (id) VALUES (1)"
             }
           ]
         },
         "driverSteps": [
           {
             "advanceSdkClock": "3s"
-          },
-          {
-            "assertQuiescent": {
-              "forbiddenProcedures": [
-                "RPC_PROCEDURE_EXECUTE_TX"
-              ]
-            }
           }
         ],
         "outcome": {

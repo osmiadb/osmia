@@ -1,19 +1,16 @@
 package main
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
-	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
@@ -21,11 +18,11 @@ const (
 	h2FrameHeaderLen   = 9
 	h2FrameTypeData    = 0x00
 	h2FlagPadded       = 0x08
-	envHeaderLen       = 5
-	envFlagCompressed  = 0x01
 	tcpCloseFlushGrace = 5 * time.Second
 	tcpClosePeerGrace  = 5 * time.Second
 )
+
+type dataByteCount uint64
 
 type trackedListener struct {
 	*net.TCPListener
@@ -39,108 +36,9 @@ func (l trackedListener) Accept() (net.Conn, error) {
 	return newTrackedConn(c), nil
 }
 
-type flushWaiter struct {
-	want proto.Message
-	done chan struct{}
-	ok   bool
-}
-
-func newFlushWaiter(msg proto.Message) *flushWaiter {
-	return &flushWaiter{
-		want: proto.Clone(msg),
-		done: make(chan struct{}),
-	}
-}
-
-func (w *flushWaiter) match(raw []byte) bool {
-	if w.ok {
-		return true
-	}
-	got := w.want.ProtoReflect().New().Interface()
-	if err := proto.Unmarshal(raw, got); err != nil {
-		return false
-	}
-	if !proto.Equal(got, w.want) {
-		return false
-	}
-	w.ok = true
-	close(w.done)
-	return true
-}
-
-type envAccum struct {
-	hdr    [envHeaderLen]byte
-	hdrLen int
-	flag   byte
-	rem    uint32
-	body   []byte
-	skip   bool
-}
-
-func (a *envAccum) feed(data []byte, onEnvelope func(flag byte, body []byte)) {
-	for len(data) > 0 {
-		if a.hdrLen < envHeaderLen {
-			take := min(envHeaderLen-a.hdrLen, len(data))
-			copy(a.hdr[a.hdrLen:], data[:take])
-			a.hdrLen += take
-			data = data[take:]
-			if a.hdrLen < envHeaderLen {
-				continue
-			}
-			a.flag = a.hdr[0]
-			a.rem = binary.BigEndian.Uint32(a.hdr[1:5])
-			a.skip = a.rem > readMaxBytes
-			if !a.skip {
-				a.body = make([]byte, 0, min(a.rem, 4096))
-			} else {
-				a.body = nil
-			}
-			if a.rem == 0 {
-				body := a.body
-				flag := a.flag
-				a.hdrLen = 0
-				a.body = nil
-				onEnvelope(flag, body)
-			}
-			continue
-		}
-		take := min(a.rem, uint32(len(data)))
-		if !a.skip {
-			a.body = append(a.body, data[:take]...)
-		}
-		data = data[take:]
-		a.rem -= take
-		if a.rem == 0 {
-			body := a.body
-			flag := a.flag
-			skip := a.skip
-			a.hdrLen = 0
-			a.body = nil
-			a.skip = false
-			if !skip {
-				onEnvelope(flag, body)
-			}
-		}
-	}
-}
-
-func decodeEnvelopeBody(flag byte, body []byte) ([]byte, bool) {
-	if flag == 0 {
-		return body, true
-	}
-	if flag != envFlagCompressed {
-		return nil, false
-	}
-	gr, err := gzip.NewReader(bytes.NewReader(body))
-	if err != nil {
-		return nil, false
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(gr, readMaxBytes+1))
-	closeErr := gr.Close()
-	if readErr != nil || closeErr != nil || len(raw) > readMaxBytes {
-		return nil, false
-	}
-	return raw, true
+type dataFlushWaiter struct {
+	target dataByteCount
+	done   chan struct{}
 }
 
 type h2ParseState uint8
@@ -152,8 +50,9 @@ const (
 	h2ParseSkip
 )
 
-// h2DataParser tracks HTTP/2 outbound frame boundaries on the server side so
-// flush waiters only inspect DATA frame payloads.
+// h2DataParser tracks outbound HTTP/2 frame boundaries and strips optional
+// padding so trackedConn counts exact HTTP/2 DATA payload bytes written to the
+// underlying socket.
 type h2DataParser struct {
 	state    h2ParseState
 	hdr      [h2FrameHeaderLen]byte
@@ -233,34 +132,72 @@ func (p *h2DataParser) feed(buf []byte, onData func(streamID uint32, data []byte
 	}
 }
 
+// trackedConn wraps a TCP connection for ordered HTTP/2 TCP_CLOSE handling.
+//
+// Lock discipline:
+//   - mu guards only in-memory fields and is never held across socket I/O
+//     (Read, Write, CloseWrite, or Close).
+//   - Close sets closed and writeShut and closes the raw socket before taking
+//     mu so a blocked Read or Write unblocks immediately.
+//
+// FIFO flush-tracking invariant:
+//   - Every stream writes response bytes through countingResponseWriter, which
+//     adds len(p) to enqueuedDataBytes before calling ResponseWriter.Write
+//     (and subtracts len(p)-n if a write is short).
+//   - Go's HTTP/2 server appends flushed DATA frames from all streams into a
+//     single connection-wide FIFO writer before calling trackedConn.Write.
+//   - Therefore, once a stream's send calls return, snapshotting
+//     enqueuedDataBytes yields a target that includes this stream's bytes and
+//     every stream whose DATA bytes can reach trackedConn.Write ahead of it;
+//     flushedDataBytes >= target cannot complete prematurely from another
+//     stream's frame.
 type trackedConn struct {
 	conn *net.TCPConn
 
-	mu          sync.Mutex
-	prefaceDone bool
-	prefaceBuf  []byte
-	isHTTP2     bool
-	parser      h2DataParser
-	accums      map[uint32]*envAccum
-	waiters     []*flushWaiter
-	writeShut   bool
-	closed      bool
+	writeShut atomic.Bool
+	closed    atomic.Bool
 
-	peerOnce sync.Once
-	peerDone chan struct{}
+	mu                sync.Mutex
+	prefaceDone       bool
+	prefaceBuf        []byte
+	isHTTP2           bool
+	parser            h2DataParser
+	enqueuedDataBytes dataByteCount
+	flushedDataBytes  dataByteCount
+	waiters           []*dataFlushWaiter
+
+	peerDone     chan struct{}
+	markPeerDone func()
 }
 
 func newTrackedConn(c *net.TCPConn) *trackedConn {
+	peerDone := make(chan struct{})
 	return &trackedConn{
 		conn:     c,
-		peerDone: make(chan struct{}),
+		peerDone: peerDone,
+		markPeerDone: sync.OnceFunc(func() {
+			close(peerDone)
+		}),
 	}
 }
 
-func (tc *trackedConn) markPeerDone() {
-	tc.peerOnce.Do(func() {
-		close(tc.peerDone)
-	})
+func (tc *trackedConn) addEnqueuedData(n dataByteCount) {
+	tc.mu.Lock()
+	tc.enqueuedDataBytes += n
+	tc.mu.Unlock()
+}
+
+func (tc *trackedConn) subEnqueuedData(n dataByteCount) {
+	tc.mu.Lock()
+	tc.enqueuedDataBytes -= min(n, tc.enqueuedDataBytes)
+	tc.mu.Unlock()
+}
+
+func (tc *trackedConn) enqueuedData() dataByteCount {
+	tc.mu.Lock()
+	n := tc.enqueuedDataBytes
+	tc.mu.Unlock()
+	return n
 }
 
 func (tc *trackedConn) Read(p []byte) (int, error) {
@@ -286,12 +223,10 @@ func (tc *trackedConn) Read(p []byte) (int, error) {
 }
 
 func (tc *trackedConn) Write(p []byte) (int, error) {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	if tc.writeShut {
-		if tc.closed {
-			return 0, net.ErrClosed
-		}
+	if tc.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if tc.writeShut.Load() {
 		// Swallow post-CloseWrite HTTP/2 control frames (such as RST_STREAM
 		// emitted when a handler panics with http.ErrAbortHandler) so the
 		// HTTP/2 serve loop keeps draining unread client frames until FIN
@@ -299,52 +234,45 @@ func (tc *trackedConn) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	n, err := tc.conn.Write(p)
-	if n > 0 && tc.isHTTP2 {
-		if len(tc.waiters) > 0 {
-			tc.parser.feed(p[:n], tc.onDataLocked)
-		} else {
-			tc.parser.feed(p[:n], nil)
+	if err != nil && tc.writeShut.Load() && !tc.closed.Load() {
+		return len(p), nil
+	}
+	if n > 0 {
+		tc.mu.Lock()
+		if tc.isHTTP2 {
+			tc.parser.feed(p[:n], func(_ uint32, data []byte) {
+				tc.flushedDataBytes += dataByteCount(len(data))
+			})
+			tc.wakeWaitersLocked()
 		}
+		tc.mu.Unlock()
 	}
 	return n, err
 }
 
-func (tc *trackedConn) onDataLocked(streamID uint32, data []byte) {
-	if tc.accums == nil {
-		tc.accums = map[uint32]*envAccum{}
+func (tc *trackedConn) wakeWaitersLocked() {
+	dst := tc.waiters[:0]
+	for _, w := range tc.waiters {
+		if tc.flushedDataBytes >= w.target {
+			close(w.done)
+		} else {
+			dst = append(dst, w)
+		}
 	}
-	acc := tc.accums[streamID]
-	if acc == nil {
-		acc = &envAccum{}
-		tc.accums[streamID] = acc
-	}
-	acc.feed(data, func(flag byte, body []byte) {
-		raw, ok := decodeEnvelopeBody(flag, body)
-		if !ok {
-			return
-		}
-		for i, w := range tc.waiters {
-			if w.match(raw) {
-				tc.waiters = append(tc.waiters[:i], tc.waiters[i+1:]...)
-				break
-			}
-		}
-		if len(tc.waiters) == 0 {
-			clear(tc.accums)
-		}
-	})
+	clear(tc.waiters[len(dst):])
+	tc.waiters = dst
 }
 
 func (tc *trackedConn) Close() error {
+	tc.closed.Store(true)
+	tc.writeShut.Store(true)
+	err := tc.conn.Close()
+	tc.markPeerDone()
 	tc.mu.Lock()
-	tc.closed = true
-	tc.writeShut = true
 	clear(tc.waiters)
 	tc.waiters = nil
-	clear(tc.accums)
 	tc.mu.Unlock()
-	tc.markPeerDone()
-	return tc.conn.Close()
+	return err
 }
 
 func (tc *trackedConn) LocalAddr() net.Addr                { return tc.conn.LocalAddr() }
@@ -353,21 +281,7 @@ func (tc *trackedConn) SetDeadline(t time.Time) error      { return tc.conn.SetD
 func (tc *trackedConn) SetReadDeadline(t time.Time) error  { return tc.conn.SetReadDeadline(t) }
 func (tc *trackedConn) SetWriteDeadline(t time.Time) error { return tc.conn.SetWriteDeadline(t) }
 
-func (tc *trackedConn) registerFrameWaiter(msg proto.Message) (*flushWaiter, error) {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	if !tc.isHTTP2 || tc.writeShut || tc.closed {
-		return nil, nil
-	}
-	w := newFlushWaiter(msg)
-	tc.waiters = append(tc.waiters, w)
-	return w, nil
-}
-
-func (tc *trackedConn) removeWaiter(target *flushWaiter) {
-	if target == nil {
-		return
-	}
+func (tc *trackedConn) removeWaiter(target *dataFlushWaiter) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	dst := tc.waiters[:0]
@@ -378,57 +292,62 @@ func (tc *trackedConn) removeWaiter(target *flushWaiter) {
 	}
 	clear(tc.waiters[len(dst):])
 	tc.waiters = dst
-	if len(tc.waiters) == 0 {
-		clear(tc.accums)
+}
+
+func (tc *trackedConn) waitDataFlushed(ctx context.Context, target dataByteCount) error {
+	tc.mu.Lock()
+	if !tc.isHTTP2 || tc.flushedDataBytes >= target || tc.closed.Load() {
+		tc.mu.Unlock()
+		return nil
+	}
+	w := &dataFlushWaiter{
+		target: target,
+		done:   make(chan struct{}),
+	}
+	tc.waiters = append(tc.waiters, w)
+	tc.mu.Unlock()
+
+	timer := clock.NewElapsedTimer(tcpCloseFlushGrace)
+	select {
+	case <-w.done:
+		timer.Stop()
+		return nil
+	case <-tc.peerDone:
+		timer.Stop()
+		tc.removeWaiter(w)
+		return nil
+	case <-ctx.Done():
+		timer.Stop()
+		tc.removeWaiter(w)
+		return ctx.Err()
+	case <-timer.C():
+		tc.removeWaiter(w)
+		return errors.New("timed out waiting for HTTP/2 DATA flush before TCP close")
 	}
 }
 
-func (tc *trackedConn) waitFramesFlushed(ctx context.Context, waiters []*flushWaiter) error {
-	for _, w := range waiters {
-		if w == nil {
-			continue
-		}
-		timer := clock.NewElapsedTimer(tcpCloseFlushGrace)
-		select {
-		case <-w.done:
-			timer.Stop()
-		case <-tc.peerDone:
-			timer.Stop()
-			tc.removeWaiter(w)
-		case <-ctx.Done():
-			timer.Stop()
-			tc.removeWaiter(w)
-			return ctx.Err()
-		case <-timer.C():
-			tc.removeWaiter(w)
-			return errors.New("timed out waiting for HTTP/2 frame flush before TCP close")
+// gracefulTCPClose shuts down the write half after all queued HTTP/2 DATA
+// payload bytes up to target have been written to the socket, then waits for
+// the peer to finish reading and close its side before closing the file
+// descriptor. Sending an ordered FIN and draining until peer EOF avoids both
+// truncating Go's buffered HTTP/2 writer and triggering a Linux TCP RST on
+// unread client control frames.
+func (tc *trackedConn) gracefulTCPClose(ctx context.Context, target opt.Val[dataByteCount]) error {
+	if want, ok := target.Get(); ok {
+		if err := tc.waitDataFlushed(ctx, want); err != nil {
+			return err
 		}
 	}
-	return nil
-}
-
-// gracefulTCPClose shuts down the write half after all pending HTTP/2 DATA
-// frames have been written to the socket, then waits for the peer to finish
-// reading and close its side before closing the file descriptor. Sending an
-// ordered FIN and draining until peer EOF avoids both truncating Go's buffered
-// HTTP/2 writer and triggering a Linux TCP RST on unread client control frames.
-func (tc *trackedConn) gracefulTCPClose(ctx context.Context, waiters []*flushWaiter) error {
-	if err := tc.waitFramesFlushed(ctx, waiters); err != nil {
-		return err
+	alreadyShut := tc.writeShut.Swap(true)
+	if !alreadyShut {
+		if err := tc.conn.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return err
+		}
 	}
 	tc.mu.Lock()
 	isHTTP2 := tc.isHTTP2
-	alreadyClosed := tc.closed
-	var cwErr error
-	if !tc.writeShut {
-		tc.writeShut = true
-		cwErr = tc.conn.CloseWrite()
-	}
 	tc.mu.Unlock()
-	if cwErr != nil && !errors.Is(cwErr, net.ErrClosed) {
-		return cwErr
-	}
-	if isHTTP2 && !alreadyClosed {
+	if isHTTP2 && !tc.closed.Load() {
 		timer := clock.NewElapsedTimer(tcpClosePeerGrace)
 		select {
 		case <-tc.peerDone:

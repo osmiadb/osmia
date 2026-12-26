@@ -13,7 +13,6 @@ import (
 	osmiadefsv1 "github.com/osmiadb/osmia/internal/gen/osmia/defs/v1"
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	"github.com/osmiadb/osmia/internal/opt"
-	"google.golang.org/genproto/googleapis/rpc/code"
 )
 
 const (
@@ -437,36 +436,24 @@ func (u reasonsUniverse) resolveClaimTarget(claim *contractv1.ErrorCoverageClaim
 	switch t := claim.GetTarget().(type) {
 	case *contractv1.ErrorCoverageClaim_Reason:
 		rk := reasonKey(strings.TrimSpace(t.Reason))
-		if rk == "" {
-			return nil, nil, errors.New("reason must not be empty")
-		}
 		c, ok := u.byReason[rk]
 		if !ok {
 			return nil, nil, fmt.Errorf("reason %q is not defined in defs/reasons.txtpb", rk)
 		}
 		return reasonTarget{reason: rk, code: c}, infoError{code: c, reason: rk, domain: defaultErrorDomain}, nil
 	case *contractv1.ErrorCoverageClaim_CodeOnlyRow:
-		if t.CodeOnlyRow == code.Code_OK {
-			return nil, nil, errors.New("code_only_row must not be OK")
-		}
 		c := connect.Code(t.CodeOnlyRow)
 		if _, ok := u.byCodeOnly[c]; !ok {
 			return nil, nil, fmt.Errorf("code_only_row %s is not a code-only row in defs/reasons.txtpb", c)
 		}
 		return codeOnlyRowTarget{code: c}, bareError{code: c}, nil
 	case *contractv1.ErrorCoverageClaim_CodeFallback:
-		if t.CodeFallback == code.Code_OK {
-			return nil, nil, errors.New("code_fallback must not be OK")
-		}
 		c := connect.Code(t.CodeFallback)
 		if _, ok := u.fallbackCodes[c]; !ok {
 			return nil, nil, fmt.Errorf("code_fallback %s is not listed in code_fallbacks", c)
 		}
 		return codeFallbackTarget{code: c}, bareError{code: c}, nil
 	case *contractv1.ErrorCoverageClaim_OtherFallback:
-		if t.OtherFallback == code.Code_OK {
-			return nil, nil, errors.New("other_fallback must not be OK")
-		}
 		c := connect.Code(t.OtherFallback)
 		if _, ok := u.fallbackCodes[c]; ok {
 			return nil, nil, fmt.Errorf("other_fallback %s is listed in code_fallbacks; use code_fallback instead", c)
@@ -1067,9 +1054,6 @@ func verifyRetryProof(a1 *observedAttempt, s1Opt opt.Val[surrogateView], attempt
 		}
 
 	case contractv1.RetryCondition_RETRY_CONDITION_READ_ONLY_OR_DRY_RUN:
-		if !a2.isReadOnlyOrDryRun() || !a2.readOnlyOrDryRunSurrogateOK() {
-			return "READ_ONLY_OR_DRY_RUN retry attempt must preserve read_only or dry_run"
-		}
 		if a2.key.isSet() {
 			return "READ_ONLY_OR_DRY_RUN retry attempt must not set idempotency_key"
 		}

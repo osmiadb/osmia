@@ -155,9 +155,7 @@ type surrRPCError struct {
 
 func (surrRPCError) isSurrogateTerminal() {}
 
-type surrDisconnect struct {
-	mode contractv1.DisconnectMode
-}
+type surrDisconnect struct{}
 
 func (surrDisconnect) isSurrogateTerminal() {}
 
@@ -489,7 +487,7 @@ func extractSurrogateTerminal(term *contractv1.SurrogateTerminal) surrogateTermi
 			return surrRPCError{err: id}
 		}
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return surrDisconnect{mode: r.Disconnect.GetMode()}
+		return surrDisconnect{}
 	}
 	return surrNoTerminal{}
 }

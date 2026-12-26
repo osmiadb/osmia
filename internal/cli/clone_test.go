@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
@@ -230,6 +231,18 @@ func TestCloneErrorFormatting(t *testing.T) {
 		"clone slot unavailable",
 		nil,
 	).WithCause(errors.Join(errors.New("cause-a"), errors.New("cause-b")))
+	innerConnectErr := newReasonErr(
+		connect.CodeUnavailable,
+		reasons.LeaderUnavailable.Reason(),
+		"inner leader error",
+		nil,
+	)
+	withConnectCauseJoinErr := newReasonErr(
+		connect.CodeResourceExhausted,
+		reasons.ServerBusy.Reason(),
+		"clone slot unavailable",
+		nil,
+	).WithCause(errors.Join(innerConnectErr, errors.New("cleanup failed")))
 
 	for _, tc := range []struct {
 		name     string
@@ -272,6 +285,27 @@ func TestCloneErrorFormatting(t *testing.T) {
 			cloneErr: withCauseErr,
 			wantCode: clidefs.ExitCode1,
 			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): clone slot unavailable\n",
+		},
+		{
+			name:     "remote_connect_error_with_joined_connect_cause",
+			from:     "127.0.0.1:7600",
+			cloneErr: withConnectCauseJoinErr,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): clone slot unavailable\n",
+		},
+		{
+			name:     "remote_wrapped_connect_error_with_joined_connect_cause",
+			from:     "127.0.0.1:7600",
+			cloneErr: fmt.Errorf("clone remote: %w", withConnectCauseJoinErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): clone slot unavailable\n",
+		},
+		{
+			name:     "remote_wrapped_non_rpc_join_preserved",
+			from:     "127.0.0.1:7600",
+			cloneErr: errors.Join(fmt.Errorf("outer: %w", errors.Join(errors.New("plain-a"), errors.New("plain-b"))), busyErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): another clone stream is already active (limit=clone_streams_in_progress)\nouter: plain-a\nplain-b\n",
 		},
 		{
 			name:     "remote_code_only_error",

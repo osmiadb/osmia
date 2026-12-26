@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"net"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -257,9 +256,10 @@ type multiUnwrapper interface {
 	Unwrap() []error
 }
 
-// formatJoinedRPCError formats each RPC error branch inside err with rpcError
-// while keeping all other joined errors (such as failed staging cleanup) in
-// order after the formatted RPC errors. Errors without a *connect.Error are
+// formatJoinedRPCError walks err one wrapper layer at a time, formatting each
+// outermost *connect.Error branch with rpcError without descending into its
+// cause, while keeping all other joined errors (such as failed staging cleanup)
+// in order after the formatted RPC errors. Errors without a *connect.Error are
 // returned unchanged.
 func formatJoinedRPCError(err error) error {
 	if _, ok := errors.AsType[*connect.Error](err); !ok {
@@ -271,25 +271,33 @@ func formatJoinedRPCError(err error) error {
 		if e == nil {
 			return
 		}
-		if _, ok := errors.AsType[*connect.Error](e); !ok {
+		ce, ok := errors.AsType[*connect.Error](e)
+		if !ok {
 			otherParts = append(otherParts, e)
 			return
 		}
-		if u, ok := errors.AsType[multiUnwrapper](e); ok {
-			children := u.Unwrap()
-			// Only split when a child carries a *connect.Error, so a
-			// *connect.Error whose Cause joins plain errors stays intact.
-			if slices.ContainsFunc(children, func(c error) bool {
-				_, has := errors.AsType[*connect.Error](c)
-				return has
-			}) {
-				for _, child := range children {
+		for cur := e; cur != nil; {
+			if next := errors.Unwrap(cur); next != nil {
+				if nextCE, ok := errors.AsType[*connect.Error](next); ok && nextCE == ce {
+					cur = next
+					continue
+				}
+				// cur itself is ce; do not descend into its cause.
+				rpcParts = append(rpcParts, rpcError("", ce))
+				return
+			}
+			// errors.Unwrap returned nil, so cur has no single-child Unwrap;
+			// errors.AsType therefore matches cur itself only if cur implements
+			// multiUnwrapper and never descends past a *connect.Error.
+			if u, ok := errors.AsType[multiUnwrapper](cur); ok {
+				for _, child := range u.Unwrap() {
 					visit(child)
 				}
 				return
 			}
+			rpcParts = append(rpcParts, rpcError("", ce))
+			return
 		}
-		rpcParts = append(rpcParts, rpcError("", e))
 	}
 	visit(err)
 	return errors.Join(append(rpcParts, otherParts...)...)

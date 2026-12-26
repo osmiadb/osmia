@@ -163,44 +163,43 @@ type LocalCache struct {
 func (LocalCache) blockCache() {}
 
 // readIndex returns the index block at h, which must end at bound or before,
-// with the handle of the cache that holds its body, as read does with src.
-// The caller releases the handle.
-func (r *Reader) readIndex(h block.Handle, bound uint64, src BlockCache) (block.Index, cache.Handle, error) {
+// using the cache chosen by src. The returned index views immutable bytes that
+// may be evicted from the cache while still read.
+func (r *Reader) readIndex(h block.Handle, bound uint64, src BlockCache) (block.Index, error) {
 	blk, err := r.read(h, bound, kindIndex, src, func(body []byte) error {
 		_, err := block.DecodeIndex(body)
 		return err
 	})
 	if err != nil {
-		return block.Index{}, cache.Handle{}, err
+		return block.Index{}, err
 	}
-	return block.ViewIndex(blk.Bytes()), blk, nil
+	return block.ViewIndex(blk), nil
 }
 
 // readData returns the data block at h, which must end at bound or before,
-// with the handle of the cache that holds its body, as read does with src.
-// The caller releases the handle.
-func (r *Reader) readData(h block.Handle, bound uint64, src BlockCache) (block.Data, cache.Handle, error) {
+// using the cache chosen by src. The returned data block views immutable bytes
+// that may be evicted from the cache while still read.
+func (r *Reader) readData(h block.Handle, bound uint64, src BlockCache) (block.Data, error) {
 	blk, err := r.read(h, bound, kindData, src, func(body []byte) error {
 		_, err := block.DecodeData(body)
 		return err
 	})
 	if err != nil {
-		return block.Data{}, cache.Handle{}, err
+		return block.Data{}, err
 	}
-	return block.ViewData(blk.Bytes()), blk, nil
+	return block.ViewData(blk), nil
 }
 
-// read returns the body of the block at h, which must end at bound or
-// before, in a handle of the cache chosen by src. On a miss, it reads the
-// block into a new slice, checks it against its checksum and with check, and
-// the cache owns the slice after that. The cache keeps the block under the
-// kind, so a hit returns only a body that check accepted. The caller releases
-// the handle.
-func (r *Reader) read(h block.Handle, bound uint64, kind uint8, src BlockCache, check func([]byte) error) (cache.Handle, error) {
+// read returns the immutable body of the block at h, which must end at bound
+// or before, from the cache chosen by src. On a miss, it reads the block into
+// a new slice, checks it against its checksum and with check, and the cache
+// owns the slice after that. The cache keeps the block under the kind, so a
+// hit returns only a body that check accepted.
+func (r *Reader) read(h block.Handle, bound uint64, kind uint8, src BlockCache, check func([]byte) error) ([]byte, error) {
 	if e, ok := end(h); !ok || e > bound {
-		return cache.Handle{}, corrupted("a block of %d bytes at the offset %d does not end before its parent at %d", h.Size, h.Offset, bound)
+		return nil, corrupted("a block of %d bytes at the offset %d does not end before its parent at %d", h.Size, h.Offset, bound)
 	}
-	var get func(cache.Key, func() ([]byte, error)) (cache.Handle, error)
+	var get func(cache.Key, func() ([]byte, error)) ([]byte, error)
 	switch src := src.(type) {
 	case FillCache:
 		get = r.blocks.Get
@@ -210,7 +209,7 @@ func (r *Reader) read(h block.Handle, bound uint64, kind uint8, src BlockCache, 
 		if src.Meter == nil {
 			panic("datafile: MeteredPeekCache has nil Meter")
 		}
-		get = func(k cache.Key, load func() ([]byte, error)) (cache.Handle, error) {
+		get = func(k cache.Key, load func() ([]byte, error)) ([]byte, error) {
 			return r.blocks.Peek(k, func() ([]byte, error) {
 				src.Meter.bytes += uint64(h.Size)
 				return load()

@@ -303,12 +303,11 @@ func dataBlocks(t *testing.T, r *Reader) []block.Handle {
 				out = append(out, h)
 				continue
 			}
-			child, blk, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
+			child, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			walk(child, level+1)
-			blk.Release()
 		}
 	}
 	walk(r.root, 1)
@@ -333,7 +332,7 @@ func TestWithShortSeparatorsOnlyABlockOfOneItemIsLargerThanTheTarget(t *testing.
 	r := mustOpen(t, write(t, items, testOptions()))
 	large := 0
 	for _, h := range dataBlocks(t, r) {
-		d, blk, err := r.readData(h, uint64(r.f.Size()), FillCache{})
+		d, err := r.readData(h, uint64(r.f.Size()), FillCache{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -343,7 +342,6 @@ func TestWithShortSeparatorsOnlyABlockOfOneItemIsLargerThanTheTarget(t *testing.
 				t.Errorf("a data block of %d bytes, larger than the target of %d, has %d items, want 1", h.Size, target, d.Len())
 			}
 		}
-		blk.Release()
 	}
 	if large != 2 {
 		t.Errorf("the file has %d data blocks larger than the target, want 2: one for each large item", large)

@@ -7,12 +7,11 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 )
 
 // Iter is a base.Iterator over the items of a data file whose keys are in a
-// range. It is for one goroutine. It holds the blocks on its path in the
-// cache until it moves off them, and until Close.
+// range. It is for one goroutine. It retains the immutable block slices on its
+// path until it moves off them or closes.
 type Iter struct {
 	r   *Reader
 	rng base.Range
@@ -22,9 +21,7 @@ type Iter struct {
 	// block, one for each level of the index. frames[0] is the root.
 	frames []frame
 	data   block.Data
-	// dblk holds the data block in the cache.
-	dblk cache.Handle
-	dpos int
+	dpos   int
 	// at reports whether the iterator is at an item.
 	at     bool
 	closed bool
@@ -36,9 +33,6 @@ type Iter struct {
 // frame is an index block on the path of an Iter.
 type frame struct {
 	idx block.Index
-	// blk holds the block in the cache. The root is not in the cache, and
-	// its frame holds no block.
-	blk cache.Handle
 	pos int
 	// off is the offset of the block. Its children end at off or before.
 	off uint64
@@ -293,12 +287,11 @@ func (it *Iter) load(level int) bool {
 	}
 	if level+1 < len(it.frames) {
 		c := &it.frames[level+1]
-		idx, blk, err := it.r.readIndex(h, f.off, it.cache)
+		idx, err := it.r.readIndex(h, f.off, it.cache)
 		if err != nil {
 			return it.fail(h, err)
 		}
-		c.blk.Release()
-		c.blk, c.idx, c.child = blk, idx, -1
+		c.idx, c.child = idx, -1
 		c.off, c.after = h.Offset, after
 		last := c.idx.AppendSeparator(it.kbuf[:0], c.idx.Len()-1)
 		if !bytes.Equal(last, it.sep) {
@@ -313,12 +306,11 @@ func (it *Iter) load(level int) bool {
 		f.child = f.pos
 		return true
 	}
-	data, blk, err := it.r.readData(h, f.off, it.cache)
+	data, err := it.r.readData(h, f.off, it.cache)
 	if err != nil {
 		return it.fail(h, err)
 	}
-	it.dblk.Release()
-	it.dblk, it.data = blk, data
+	it.data = data
 	last := it.data.AppendKey(it.kbuf[:0], it.data.Len()-1)
 	if bytes.Compare(last, it.sep) > 0 {
 		return it.fail(h, corrupted("the last key of a data block is after the separator of its handle"))
@@ -357,18 +349,15 @@ func (it *Iter) Err() error {
 	return it.err
 }
 
-// Close releases the iterator and the blocks that it holds in the cache,
-// and returns the error of Err.
+// Close closes the iterator, drops its references to block slices, and returns
+// the error of Err.
 func (it *Iter) Close() error {
 	it.at = false
 	if it.closed {
 		return it.err
 	}
 	it.closed = true
-	for i := range it.frames {
-		it.frames[i].blk.Release()
-	}
-	it.dblk.Release()
+	clear(it.frames)
 	it.data = block.Data{}
 	return it.err
 }

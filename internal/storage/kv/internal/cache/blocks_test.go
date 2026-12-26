@@ -24,6 +24,10 @@ var fileNames = func() []base.FileName {
 	return names
 }()
 
+var errUnexpectedRead = errors.New("unexpected read on cache hit")
+
+func unexpectedRead() ([]byte, error) { return nil, errUnexpectedRead }
+
 // testKey returns the key of the block number i of the tests.
 func testKey(i int) Key {
 	return Key{File: fileNames[i%len(fileNames)], Offset: int64(i / len(fileNames) * 1000)}
@@ -41,29 +45,28 @@ func blockBytes(key Key, size int) []byte {
 
 // get gets the block of key with the size, and counts the calls of read in
 // reads, which may be nil.
-func get(c *Cache, key Key, size int, reads *int) (Handle, error) {
-	h, err := c.Get(key, func() ([]byte, error) {
+func get(c *Cache, key Key, size int, reads *int) ([]byte, error) {
+	data, err := c.Get(key, func() ([]byte, error) {
 		if reads != nil {
 			*reads++
 		}
 		return blockBytes(key, size), nil
 	})
 	if err != nil {
-		return Handle{}, err
+		return nil, err
 	}
-	if !bytes.Equal(h.Bytes(), blockBytes(key, size)) {
-		return Handle{}, fmt.Errorf("the block at the offset %d of %s has the wrong bytes", key.Offset, key.File)
+	if !bytes.Equal(data, blockBytes(key, size)) {
+		return nil, fmt.Errorf("the block at the offset %d of %s has the wrong bytes", key.Offset, key.File)
 	}
-	return h, nil
+	return data, nil
 }
 
 // checkCache checks the bookkeeping of c against a count of its own: the
-// lists, the bytes of each queue, the blocks that handles hold, and the
-// budget.
+// lists, the free list, the bytes of each queue, and the budget.
 func checkCache(c *Cache) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var bytes, small, pinned int64
+	var totalBytes, small int64
 	blocks, ghosts := 0, 0
 	linked := map[int32]queue{}
 	for _, q := range []queue{inSmall, inMain, inGhost} {
@@ -81,48 +84,50 @@ func checkCache(c *Cache) error {
 			return fmt.Errorf("queue %d: tail %d and %d entries, want %d and %d", q, l.tail, l.n, prev, n)
 		}
 	}
+	if len(c.free)+len(c.slots) != len(c.entries) {
+		return fmt.Errorf("%d free slots and %d live slots do not equal %d entries", len(c.free), len(c.slots), len(c.entries))
+	}
 	for key, s := range c.slots {
-		e := &c.entries[s]
+		e := c.entries[s]
 		if e.key != key {
 			return fmt.Errorf("slot %d holds another key", s)
 		}
 		lq, isLinked := linked[s]
 		if e.q == inGhost {
-			if !isLinked || lq != inGhost || e.data != nil || e.refs != 0 {
+			if !isLinked || lq != inGhost || e.data != nil || e.charge != 0 || e.freq.Load() != 0 {
 				return fmt.Errorf("slot %d: a key of the list of recent keys is not one", s)
 			}
 			ghosts++
 			continue
 		}
 		blocks++
+		if !isLinked || lq != e.q {
+			return fmt.Errorf("slot %d: a block is not in its queue", s)
+		}
 		if e.charge != int64(len(e.data))+BlockCharge {
 			return fmt.Errorf("slot %d: charge %d for %d bytes", s, e.charge, len(e.data))
 		}
-		bytes += int64(len(e.data)) + BlockCharge
+		if cap(e.data) != len(e.data) {
+			return fmt.Errorf("slot %d: data cap %d != len %d", s, cap(e.data), len(e.data))
+		}
+		if f := e.freq.Load(); f > maxFreq {
+			return fmt.Errorf("slot %d: freq %d exceeds maxFreq %d", s, f, maxFreq)
+		}
+		totalBytes += int64(len(e.data)) + BlockCharge
 		if e.q == inSmall {
 			small += e.charge
 		}
-		if e.refs > 0 {
-			pinned += e.charge
-			if isLinked {
-				return fmt.Errorf("slot %d: a block that a handle holds is in a queue", s)
-			}
-		} else if !isLinked || lq != e.q {
-			return fmt.Errorf("slot %d: a block is not in its queue", s)
-		}
 	}
-	if len(linked) != blocks+ghosts-int(countPinned(c)) {
-		return fmt.Errorf("the queues hold %d entries that the map does not name", len(linked)-(blocks+ghosts-int(countPinned(c))))
+	if len(linked) != blocks+ghosts {
+		return fmt.Errorf("the queues hold %d entries that the map does not name", len(linked)-(blocks+ghosts))
 	}
 	switch {
-	case bytes != c.bytes:
-		return fmt.Errorf("the cache counts %d bytes, and holds %d", c.bytes, bytes)
-	case bytes > c.budget:
-		return fmt.Errorf("the cache holds %d bytes, more than its budget %d", bytes, c.budget)
+	case totalBytes != c.bytes:
+		return fmt.Errorf("the cache counts %d bytes, and holds %d", c.bytes, totalBytes)
+	case totalBytes > c.budget:
+		return fmt.Errorf("the cache holds %d bytes, more than its budget %d", totalBytes, c.budget)
 	case small != c.smallBytes:
 		return fmt.Errorf("the first queue counts %d bytes, and holds %d", c.smallBytes, small)
-	case pinned != c.pinnedBytes:
-		return fmt.Errorf("the cache counts %d bytes in handles, and handles hold %d", c.pinnedBytes, pinned)
 	case blocks != c.blocks:
 		return fmt.Errorf("the cache counts %d blocks, and holds %d", c.blocks, blocks)
 	case ghosts > blocks:
@@ -131,37 +136,38 @@ func checkCache(c *Cache) error {
 	return nil
 }
 
-// countPinned returns the number of blocks that handles hold. The lock of c
-// is held.
-func countPinned(c *Cache) int64 {
-	var n int64
-	for _, s := range c.slots {
-		if e := &c.entries[s]; e.q != inGhost && e.refs > 0 {
-			n++
-		}
-	}
-	return n
-}
-
-// workload runs a fixed list of gets and releases on c, with a few handles
-// held at a time, and checks c after each call when check is set. It
-// returns the keys that c dropped, in order.
+// workload runs a fixed list of gets with variable block sizes (including
+// sizes larger than smallTarget-BlockCharge) on c, checks c after each call
+// when check is set, and verifies retained slices remain unchanged after
+// evictions. It returns the keys that c dropped, in order.
 func workload(t *testing.T, c *Cache, check bool) []Key {
 	t.Helper()
 	var dropped []Key
 	c.onDrop = func(k Key) { dropped = append(dropped, k) }
 	r := rand.New(rand.NewPCG(1, 2))
 	zipf := rand.NewZipf(r, 1.2, 1, 199)
-	var held []Handle
+	type retained struct {
+		data []byte
+		want []byte
+	}
+	var held []retained
 	for i := range 3000 {
 		n := int(zipf.Uint64())
-		h, err := get(c, testKey(n), n%7*40, nil)
+		size := n % 11 * 80 // spans 0..800 bytes across variable charges
+		k := testKey(n)
+		want := blockBytes(k, size)
+		data, err := get(c, k, size, nil)
 		if err != nil {
 			t.Fatalf("get %d: %v", i, err)
 		}
-		held = append(held, h)
+		if c.Bytes() > c.budget {
+			t.Fatalf("after get %d: Bytes %d exceeds budget %d", i, c.Bytes(), c.budget)
+		}
+		held = append(held, retained{data: data, want: want})
 		if len(held) > 1+r.IntN(4) {
-			held[0].Release()
+			if !bytes.Equal(held[0].data, held[0].want) {
+				t.Fatalf("after get %d: retained slice bytes changed after eviction", i)
+			}
 			held = held[1:]
 		}
 		if check {
@@ -170,14 +176,13 @@ func workload(t *testing.T, c *Cache, check bool) []Key {
 			}
 		}
 	}
-	for i := range held {
-		held[i].Release()
+	for _, h := range held {
+		if !bytes.Equal(h.data, h.want) {
+			t.Fatal("retained slice bytes changed after eviction")
+		}
 	}
 	if err := checkCache(c); err != nil {
 		t.Fatal(err)
-	}
-	if c.pinnedBytes != 0 {
-		t.Fatalf("%d bytes stay held after every release", c.pinnedBytes)
 	}
 	return dropped
 }
@@ -216,7 +221,7 @@ func TestDropsFollowTheQueues(t *testing.T) {
 	a, b, x, y := 0, 100, 200, 300
 	tests := []struct {
 		name  string
-		reads []int // each read is a get and a release
+		reads []int
 		drops []int
 		main  []int // blocks in the main queue at the end, newest first
 	}{
@@ -231,7 +236,7 @@ func TestDropsFollowTheQueues(t *testing.T) {
 			main:  []int{b, a + 3, a + 2, a + 1, a},
 		},
 		{
-			name: "a block of the main queue that readers got gets more rounds",
+			name: "a block with extra hits in the first queue gets another round in the main queue",
 			reads: []int{
 				x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8, x + 9,
 				x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8, x + 9,
@@ -241,6 +246,27 @@ func TestDropsFollowTheQueues(t *testing.T) {
 			drops: []int{x + 2, y},
 			main:  []int{x + 1, x, x + 9, x + 8, x + 7, x + 6, x + 5, x + 4, x + 3},
 		},
+		{
+			name: "hit count is capped at maxFreq",
+			reads: []int{
+				x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8, x + 9,
+				x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8, x + 9,
+				// Promote x..x+9 to main (freq 0), drop x, and put y in small.
+				y,
+				// Re-insert x into small (dropping y to ghost) and hit x 9 more
+				// times (capped at maxFreq=3).
+				x, x, x, x, x, x, x, x, x, x,
+				// Hit x+1..x+9 three times each in main (capped at maxFreq=3).
+				x + 1, x + 1, x + 2, x + 2, x + 3, x + 3, x + 4, x + 4,
+				x + 5, x + 5, x + 6, x + 6, x + 7, x + 7, x + 8, x + 8, x + 9, x + 9,
+				x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8, x + 9,
+				// Promoting x decrements its capped freq from 3 to 2, so x is
+				// evicted before x+1..x+9 (freq 3).
+				y + 1,
+			},
+			drops: []int{x, y, x},
+			main:  []int{x + 9, x + 8, x + 7, x + 6, x + 5, x + 4, x + 3, x + 2, x + 1},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -248,11 +274,9 @@ func TestDropsFollowTheQueues(t *testing.T) {
 			var drops []int
 			c.onDrop = func(k Key) { drops = append(drops, keyNumber(k)) }
 			for _, n := range tt.reads {
-				h, err := get(c, testKey(n), blockLen, nil)
-				if err != nil {
+				if _, err := get(c, testKey(n), blockLen, nil); err != nil {
 					t.Fatal(err)
 				}
-				h.Release()
 			}
 			if err := checkCache(c); err != nil {
 				t.Fatal(err)
@@ -286,7 +310,7 @@ func keyNumber(k Key) int {
 }
 
 // getter is a cache of blocks for walkMisses.
-type getter func(key Key, read func() ([]byte, error)) (release func(), err error)
+type getter func(key Key, read func() ([]byte, error)) ([]byte, error)
 
 // walkMisses reads hot blocks twice, and then walks over many more blocks
 // than the budget holds, with a read of one hot block after every few blocks
@@ -296,15 +320,11 @@ func walkMisses(get getter) ([]int, error) {
 	reads := 0
 	read := func(n int) error {
 		k := testKey(n)
-		release, err := get(k, func() ([]byte, error) {
+		_, err := get(k, func() ([]byte, error) {
 			reads++
 			return blockBytes(k, blockLen), nil
 		})
-		if err != nil {
-			return err
-		}
-		release()
-		return nil
+		return err
 	}
 	for range 2 {
 		for n := range hot {
@@ -341,10 +361,7 @@ const walkBudget = 64 * 200
 
 func TestAWalkDoesNotDropTheBlocksInSteadyUse(t *testing.T) {
 	c := New(walkBudget)
-	missed, err := walkMisses(func(key Key, read func() ([]byte, error)) (func(), error) {
-		h, err := c.Get(key, read)
-		return h.Release, err
-	})
+	missed, err := walkMisses(c.Get)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,11 +392,11 @@ type lru struct {
 
 func newLRU(budget int64) *lru { return &lru{budget: budget, blocks: map[Key][]byte{}} }
 
-func (l *lru) get(key Key, read func() ([]byte, error)) (func(), error) {
-	if _, ok := l.blocks[key]; ok {
+func (l *lru) get(key Key, read func() ([]byte, error)) ([]byte, error) {
+	if b, ok := l.blocks[key]; ok {
 		l.order = slices.DeleteFunc(l.order, func(k Key) bool { return k == key })
 		l.order = append(l.order, key)
-		return func() {}, nil
+		return b, nil
 	}
 	data, err := read()
 	if err != nil {
@@ -395,7 +412,7 @@ func (l *lru) get(key Key, read func() ([]byte, error)) (func(), error) {
 	l.blocks[key] = data
 	l.bytes += charge
 	l.order = append(l.order, key)
-	return func() {}, nil
+	return data, nil
 }
 
 func TestABlockLargerThanATenthOfTheBudgetIsNotKept(t *testing.T) {
@@ -411,11 +428,9 @@ func TestABlockLargerThanATenthOfTheBudgetIsNotKept(t *testing.T) {
 		reads := 0
 		k := testKey(tt.size)
 		for range 2 {
-			h, err := get(c, k, tt.size, &reads)
-			if err != nil {
+			if _, err := get(c, k, tt.size, &reads); err != nil {
 				t.Fatal(err)
 			}
-			h.Release()
 		}
 		if reads != tt.reads {
 			t.Errorf("a block of %d bytes: %d reads, want %d", tt.size, reads, tt.reads)
@@ -430,11 +445,9 @@ func TestABudgetOfZeroKeepsNoBlock(t *testing.T) {
 	c := New(0)
 	reads := 0
 	for range 2 {
-		h, err := get(c, testKey(1), 0, &reads)
-		if err != nil {
+		if _, err := get(c, testKey(1), 0, &reads); err != nil {
 			t.Fatal(err)
 		}
-		h.Release()
 	}
 	if reads != 2 || c.Bytes() != 0 {
 		t.Fatalf("%d reads and %d bytes, want 2 reads and 0 bytes", reads, c.Bytes())
@@ -447,83 +460,144 @@ func TestNewTakesNoMemoryForTheBudget(t *testing.T) {
 	if cap(c.entries) != 0 || cap(c.free) != 0 || c.Bytes() != 0 {
 		t.Fatalf("a new cache holds %d entries and %d bytes", cap(c.entries), c.Bytes())
 	}
-	h, err := get(c, testKey(1), 10, nil)
-	if err != nil {
+	if _, err := get(c, testKey(1), 10, nil); err != nil {
 		t.Fatal(err)
 	}
-	h.Release()
 	if c.Bytes() != 10+BlockCharge {
 		t.Fatalf("the cache counts %d bytes for one block of 10 bytes", c.Bytes())
 	}
 }
 
-// Two readers of one block append to its bytes into arrays of their own,
-// also when the bytes that read returned have room past their length.
+// Appending to returned slices never mutates another reader's view or the
+// cached bytes, including when read returns spare capacity.
 func TestAppendsToTheBytesOfABlockDoNotShareAnArray(t *testing.T) {
-	c := New(2000)
-	read := func() ([]byte, error) { return append(make([]byte, 0, 64), "block"...), nil }
-	h1, err := c.Get(testKey(1), read)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h1.Release()
-	h2, err := c.Get(testKey(1), read)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h2.Release()
-	a := append(h1.Bytes(), '1')
-	b := append(h2.Bytes(), '2')
-	if string(a) != "block1" || string(b) != "block2" {
-		t.Errorf("the appends of two readers of one block are %q and %q, want block1 and block2", a, b)
-	}
+	spare := func() ([]byte, error) { return append(make([]byte, 0, 64), "block"...), nil }
+	t.Run("cached get", func(t *testing.T) {
+		c := New(2000)
+		b1, err := c.Get(testKey(1), spare)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := c.Get(testKey(1), unexpectedRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := append(b1, '1')
+		b := append(b2, '2')
+		if string(a) != "block1" || string(b) != "block2" {
+			t.Errorf("appends are %q and %q, want block1 and block2", a, b)
+		}
+		if string(b2) != "block" {
+			t.Errorf("cached bytes changed to %q", b2)
+		}
+	})
+	t.Run("uncached single-flight get", func(t *testing.T) {
+		c := New(0)
+		got, errs, reads := missTogether(t, c, 4, spare)
+		if reads != 1 {
+			t.Fatalf("reads = %d, want 1", reads)
+		}
+		for i, b := range got {
+			if errs[i] != nil {
+				t.Fatalf("reader %d: %v", i, errs[i])
+			}
+			if cap(b) != len(b) {
+				t.Fatalf("reader %d: cap %d != len %d", i, cap(b), len(b))
+			}
+		}
+	})
+	t.Run("peek miss", func(t *testing.T) {
+		c := New(2000)
+		b, err := c.Peek(testKey(2), spare)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cap(b) != len(b) {
+			t.Fatalf("cap %d != len %d", cap(b), len(b))
+		}
+	})
 }
 
-func TestABlockThatAHandleHoldsIsNotDropped(t *testing.T) {
+func TestEvictedSliceStaysValidForReader(t *testing.T) {
 	c := New(2000)
-	var held []Handle
+	var held [][]byte
 	for n := range 10 {
-		h, err := get(c, testKey(n), blockLen, nil)
+		b, err := get(c, testKey(n), blockLen, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		held = append(held, h)
+		held = append(held, b)
 	}
+	var dropped []Key
+	c.onDrop = func(k Key) { dropped = append(dropped, k) }
 	reads := 0
 	for range 2 {
-		h, err := get(c, testKey(10), blockLen, &reads)
-		if err != nil {
+		if _, err := get(c, testKey(10), blockLen, &reads); err != nil {
 			t.Fatal(err)
 		}
-		h.Release()
 	}
-	if reads != 2 {
-		t.Fatalf("a block with no room: %d reads, want 2, because it is not kept", reads)
+	if reads != 1 {
+		t.Fatalf("block 10 read %d times, want 1: eviction must proceed while earlier slices are held", reads)
+	}
+	if !slices.Equal(dropped, []Key{testKey(0)}) {
+		t.Fatalf("dropped %v, want [%v]", dropped, testKey(0))
+	}
+	if c.Bytes() != 2000 {
+		t.Fatalf("Bytes = %d, want 2000", c.Bytes())
 	}
 	if err := checkCache(c); err != nil {
 		t.Fatal(err)
 	}
 	for n := range held {
-		if !bytes.Equal(held[n].Bytes(), blockBytes(testKey(n), blockLen)) {
-			t.Fatalf("the bytes of the held block %d changed", n)
+		if !bytes.Equal(held[n], blockBytes(testKey(n), blockLen)) {
+			t.Fatalf("retained slice of block %d changed after eviction", n)
 		}
 	}
-	held[3].Release()
-	var dropped []Key
-	c.onDrop = func(k Key) { dropped = append(dropped, k) }
-	h, err := get(c, testKey(10), blockLen, nil)
+}
+
+func TestHitUnderRLockDoesNotDeadlock(t *testing.T) {
+	c := New(2000)
+	key := testKey(1)
+	want, err := get(c, key, blockLen, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.Release()
-	if !slices.Equal(dropped, []Key{testKey(3)}) {
-		t.Fatalf("dropped %v, want only the block that no handle holds", dropped)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	gotGet, err := c.Get(key, unexpectedRead)
+	if err != nil || !bytes.Equal(gotGet, want) {
+		t.Fatalf("Get under RLock = (%q, %v), want (%q, nil)", gotGet, err, want)
 	}
-	for i := range held {
-		held[i].Release()
+	gotPeek, err := c.Peek(key, unexpectedRead)
+	if err != nil || !bytes.Equal(gotPeek, want) {
+		t.Fatalf("Peek under RLock = (%q, %v), want (%q, nil)", gotPeek, err, want)
 	}
-	if err := checkCache(c); err != nil {
+}
+
+func TestHitAllocations(t *testing.T) {
+	c := New(2000)
+	key := testKey(1)
+	want, err := get(c, key, blockLen, nil)
+	if err != nil {
 		t.Fatal(err)
+	}
+	var got []byte
+	var gotErr error
+	if allocs := testing.AllocsPerRun(100, func() {
+		got, gotErr = c.Get(key, unexpectedRead)
+	}); allocs != 0 {
+		t.Fatalf("Get hit allocated %.2f times per run, want 0", allocs)
+	}
+	if gotErr != nil || !bytes.Equal(got, want) {
+		t.Fatalf("Get hit = (%q, %v), want (%q, nil)", got, gotErr, want)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		got, gotErr = c.Peek(key, unexpectedRead)
+	}); allocs != 0 {
+		t.Fatalf("Peek hit allocated %.2f times per run, want 0", allocs)
+	}
+	if gotErr != nil || !bytes.Equal(got, want) {
+		t.Fatalf("Peek hit = (%q, %v), want (%q, nil)", got, gotErr, want)
 	}
 }
 
@@ -551,27 +625,10 @@ func TestAReadErrorIsNotKept(t *testing.T) {
 	}
 }
 
-func TestASecondReleasePanics(t *testing.T) {
-	c := New(2000)
-	h, err := get(c, testKey(1), blockLen, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other := h
-	h.Release()
-	h.Release() // the zero Handle
-	defer func() {
-		if recover() == nil {
-			t.Fatal("a Release of a copy of a released Handle does not panic")
-		}
-	}()
-	other.Release()
-}
-
 // missTogether makes n readers miss one block at the same time: read runs
 // while the n-1 other readers wait for it. It returns the result of each
 // reader, and the number of reads.
-func missTogether(t *testing.T, c *Cache, n int, read func() ([]byte, error)) ([]Handle, []error, int) {
+func missTogether(t *testing.T, c *Cache, n int, read func() ([]byte, error)) ([][]byte, []error, int) {
 	t.Helper()
 	var waiting atomic.Int32
 	allWaiting := make(chan struct{})
@@ -581,7 +638,7 @@ func missTogether(t *testing.T, c *Cache, n int, read func() ([]byte, error)) ([
 		}
 	}
 	var reads atomic.Int32
-	handles := make([]Handle, n)
+	got := make([][]byte, n)
 	errs := make([]error, n)
 	calls := testworkers.Start(n, func(i int) error {
 		defer func() {
@@ -589,7 +646,7 @@ func missTogether(t *testing.T, c *Cache, n int, read func() ([]byte, error)) ([
 				errs[i] = fmt.Errorf("panic: %v", v)
 			}
 		}()
-		handles[i], errs[i] = c.Get(testKey(1), func() ([]byte, error) {
+		got[i], errs[i] = c.Get(testKey(1), func() ([]byte, error) {
 			reads.Add(1)
 			<-allWaiting
 			return read()
@@ -600,33 +657,27 @@ func missTogether(t *testing.T, c *Cache, n int, read func() ([]byte, error)) ([
 		t.Fatal(err)
 	}
 	c.onWait = nil
-	return handles, errs, int(reads.Load())
+	return got, errs, int(reads.Load())
 }
 
 func TestReadersThatMissOneBlockCauseOneRead(t *testing.T) {
 	const n = 8
 	c := New(2000)
 	want := blockBytes(testKey(1), blockLen)
-	handles, errs, reads := missTogether(t, c, n, func() ([]byte, error) { return slices.Clone(want), nil })
+	got, errs, reads := missTogether(t, c, n, func() ([]byte, error) { return slices.Clone(want), nil })
 	if reads != 1 {
 		t.Fatalf("%d readers that miss one block cause %d reads", n, reads)
 	}
-	for i := range handles {
-		if errs[i] != nil || !bytes.Equal(handles[i].Bytes(), want) {
+	for i := range got {
+		if errs[i] != nil || !bytes.Equal(got[i], want) {
 			t.Fatalf("reader %d: error %v, or wrong bytes", i, errs[i])
 		}
-	}
-	if c.entries[handles[0].slot].refs != n {
-		t.Fatalf("the block has %d holders, want %d", c.entries[handles[0].slot].refs, n)
-	}
-	for i := range handles {
-		handles[i].Release()
 	}
 	if err := checkCache(c); err != nil {
 		t.Fatal(err)
 	}
-	if c.pinnedBytes != 0 {
-		t.Fatal("the block stays held after every release")
+	if again, err := c.Get(testKey(1), unexpectedRead); err != nil || !bytes.Equal(again, want) {
+		t.Fatalf("Get after single-flight = (%q, %v), want (%q, nil)", again, err, want)
 	}
 }
 
@@ -668,47 +719,63 @@ func TestReadersThatWaitForAReadThatPanicsGetAnError(t *testing.T) {
 		t.Fatalf("%d readers panic and %d get an error, want 1 and %d: %v", panicked, failed, n-1, errs)
 	}
 	reads = 0
-	h, err := c.Get(testKey(1), func() ([]byte, error) { reads++; return []byte{1}, nil })
-	if err != nil || reads != 1 {
+	if _, err := c.Get(testKey(1), func() ([]byte, error) { reads++; return []byte{1}, nil }); err != nil || reads != 1 {
 		t.Fatalf("a Get after the panic: %v, %d reads", err, reads)
 	}
-	h.Release()
 }
 
 func TestReadersOnManyGoroutines(t *testing.T) {
-	c := New(8000)
+	const budget = 8000
+	c := New(budget)
 	var mu sync.Mutex
 	reads := 0
 	err := testworkers.EachOn(8, 8, func(w int) error {
 		r := rand.New(rand.NewPCG(uint64(w), 3))
-		var held []Handle
-		defer func() {
-			for i := range held {
-				held[i].Release()
-			}
-		}()
-		for range 2000 {
+		type retained struct {
+			data []byte
+			want []byte
+		}
+		var held []retained
+		for i := range 2000 {
 			n := r.IntN(120)
+			size := n % 11 * 80 // includes sizes above smallTarget-BlockCharge
 			k := testKey(n)
-			h, err := c.Get(k, func() ([]byte, error) {
+			want := blockBytes(k, size)
+			data, err := c.Get(k, func() ([]byte, error) {
 				mu.Lock()
 				reads++
 				mu.Unlock()
-				return blockBytes(k, n%5*50), nil
+				return blockBytes(k, size), nil
 			})
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(h.Bytes(), blockBytes(k, n%5*50)) {
+			if !bytes.Equal(data, want) {
 				return fmt.Errorf("block %d has the wrong bytes", n)
 			}
-			if c.Bytes() > 8000 {
-				return fmt.Errorf("the cache holds %d bytes, more than its budget", c.Bytes())
+			if i%5 == 0 {
+				peeked, err := c.Peek(k, func() ([]byte, error) { return blockBytes(k, size), nil })
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(peeked, want) {
+					return fmt.Errorf("peek of block %d has the wrong bytes", n)
+				}
 			}
-			held = append(held, h)
-			if len(held) > 2 {
-				held[0].Release()
+			if got := c.Bytes(); got > budget {
+				return fmt.Errorf("the cache holds %d bytes, more than its budget %d", got, budget)
+			}
+			held = append(held, retained{data: data, want: want})
+			if len(held) > 4 {
+				if !bytes.Equal(held[0].data, held[0].want) {
+					return fmt.Errorf("retained slice bytes changed after concurrent eviction")
+				}
 				held = held[1:]
+			}
+		}
+		for _, h := range held {
+			if !bytes.Equal(h.data, h.want) {
+				return fmt.Errorf("retained slice bytes changed after concurrent eviction")
 			}
 		}
 		return nil
@@ -719,8 +786,8 @@ func TestReadersOnManyGoroutines(t *testing.T) {
 	if err := checkCache(c); err != nil {
 		t.Fatal(err)
 	}
-	if c.pinnedBytes != 0 || len(c.loads) != 0 {
-		t.Fatal("blocks stay held, or reads stay running, after every reader returned")
+	if len(c.loads) != 0 {
+		t.Fatal("reads stay running after every reader returned")
 	}
 	if reads >= 8*2000 {
 		t.Fatal("no Get hits the cache")
@@ -735,58 +802,55 @@ func TestKeysOfDifferentStoresDoNotAlias(t *testing.T) {
 	want1 := []byte("store-1-block")
 	want2 := []byte("store-2-block")
 	reads := 0
-	h1, err := c.Get(k1, func() ([]byte, error) {
+	b1, err := c.Get(k1, func() ([]byte, error) {
 		reads++
 		return slices.Clone(want1), nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h1.Release()
-	h2, err := c.Get(k2, func() ([]byte, error) {
+	b2, err := c.Get(k2, func() ([]byte, error) {
 		reads++
 		return slices.Clone(want2), nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h2.Release()
 	if reads != 2 {
 		t.Fatalf("reads = %d, want 2: identical File/Offset/Kind with different Store must not alias", reads)
 	}
-	if !bytes.Equal(h1.Bytes(), want1) || !bytes.Equal(h2.Bytes(), want2) {
-		t.Fatalf("got %q and %q, want %q and %q", h1.Bytes(), h2.Bytes(), want1, want2)
+	if !bytes.Equal(b1, want1) || !bytes.Equal(b2, want2) {
+		t.Fatalf("got %q and %q, want %q and %q", b1, b2, want1, want2)
 	}
 }
 
 // TestAPeekChangesNoBlockOfTheCache fills a cache, and peeks at each block
 // that it holds and at more blocks that it does not hold. A peek of a held
-// block returns a copy of it with no read, and a peek of a missing block
-// reads it. No peek keeps, drops, or moves a block, or counts a hit or a
-// miss: the cache drops the same blocks after the peeks as with no peek.
+// block returns the cached slice directly with no read, and a peek of a
+// missing block reads it. No peek keeps, drops, or moves a block, raises its
+// hit counter, or counts a hit or a miss: the cache drops the same blocks
+// after the peeks as with no peek.
 func TestAPeekChangesNoBlockOfTheCache(t *testing.T) {
 	fill := func(peek bool) []Key {
 		c := New(2000)
 		for n := range 8 {
-			h, err := get(c, testKey(n), blockLen, nil)
-			if err != nil {
+			if _, err := get(c, testKey(n), blockLen, nil); err != nil {
 				t.Fatal(err)
 			}
-			h.Release()
 		}
 		if peek {
 			hits, misses, drops := c.Counts()
 			bytesBefore := c.Bytes()
 			for n := range 40 {
 				reads := 0
-				h, err := c.Peek(testKey(n), func() ([]byte, error) {
+				got, err := c.Peek(testKey(n), func() ([]byte, error) {
 					reads++
 					return blockBytes(testKey(n), blockLen), nil
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !bytes.Equal(h.Bytes(), blockBytes(testKey(n), blockLen)) {
+				if !bytes.Equal(got, blockBytes(testKey(n), blockLen)) {
 					t.Fatalf("the peek of the block %d returned the wrong bytes", n)
 				}
 				if want := 0; n >= 8 {
@@ -798,14 +862,14 @@ func TestAPeekChangesNoBlockOfTheCache(t *testing.T) {
 					t.Fatalf("the peek of the held block %d read it %d times, want none", n, reads)
 				}
 				if n < 8 {
-					// The peek returns a copy: a change of it changes
-					// no block of the cache.
-					h.Bytes()[0]++
-					if !bytes.Equal(c.entries[c.slots[testKey(n)]].data, blockBytes(testKey(n), blockLen)) {
-						t.Fatalf("a change of the bytes of the peek of the block %d changed the block of the cache", n)
+					e := c.entries[c.slots[testKey(n)]]
+					if &got[0] != &e.data[0] {
+						t.Fatalf("the peek of the held block %d copied its bytes", n)
+					}
+					if f := e.freq.Load(); f != 0 {
+						t.Fatalf("the peek of the held block %d raised freq to %d, want 0", n, f)
 					}
 				}
-				h.Release()
 			}
 			if h2, m2, d2 := c.Counts(); h2 != hits || m2 != misses || d2 != drops || c.Bytes() != bytesBefore {
 				t.Fatalf("the peeks changed the counts from %d, %d, %d to %d, %d, %d, and the bytes from %d to %d", hits, misses, drops, h2, m2, d2, bytesBefore, c.Bytes())
@@ -817,11 +881,9 @@ func TestAPeekChangesNoBlockOfTheCache(t *testing.T) {
 		var dropped []Key
 		c.onDrop = func(k Key) { dropped = append(dropped, k) }
 		for n := 8; n < 16; n++ {
-			h, err := get(c, testKey(n), blockLen, nil)
-			if err != nil {
+			if _, err := get(c, testKey(n), blockLen, nil); err != nil {
 				t.Fatal(err)
 			}
-			h.Release()
 		}
 		return dropped
 	}

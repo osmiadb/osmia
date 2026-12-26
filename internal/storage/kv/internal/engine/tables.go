@@ -19,14 +19,19 @@ import (
 // the cache of open files, so a table keeps no file open. A table leaves
 // when its file leaves the disk.
 //
-// tables acquires no Engine lock while holding mu.
+// Lock order: mu is a leaf lock with respect to Engine locks and manifest
+// Dir.mu. tables never acquires any Engine lock, Dir.mu, or filepool lock
+// while holding mu. manifest.Dir invokes Engine.leaving (which calls forget)
+// without holding Dir.mu; datafile.Open and valuefile.OpenFile run inside
+// once.Do after mu is released. Hits on reader and valueReader take only
+// RLock.
 type tables struct {
 	fs      *disk.FS
 	files   *filepool.Group[*disk.Reader]
 	blocks  *cache.Cache
 	storeID uint32
 
-	mu sync.Mutex
+	mu sync.RWMutex
 	m  map[base.FileName]*table
 	v  map[base.FileName]*valueTable
 }
@@ -58,16 +63,21 @@ type valueTable struct {
 }
 
 // reader returns the Reader of the data file f, and opens it on the first
-// call. Readers that ask at the same time wait for one open. A failed open
-// broke the engine, so the table keeps its error.
+// call. Hits take only RLock. Readers that miss at the same time coalesce onto
+// one open. A failed open broke the engine, so the table keeps its error.
 func (ts *tables) reader(f manifest.DataFile) (*datafile.Reader, error) {
-	ts.mu.Lock()
+	ts.mu.RLock()
 	t := ts.m[f.Name]
+	ts.mu.RUnlock()
 	if t == nil {
-		t = &table{}
-		ts.m[f.Name] = t
+		ts.mu.Lock()
+		t = ts.m[f.Name]
+		if t == nil {
+			t = &table{}
+			ts.m[f.Name] = t
+		}
+		ts.mu.Unlock()
 	}
-	ts.mu.Unlock()
 	t.once.Do(func() {
 		file := &openFile{files: ts.files, name: f.Name, size: int64(f.Size)}
 		t.r, t.err = datafile.Open(ts.fs, file, ts.storeID, f.Name, f.TailChecksum, ts.blocks)
@@ -76,16 +86,22 @@ func (ts *tables) reader(f manifest.DataFile) (*datafile.Reader, error) {
 }
 
 // valueReader returns the Reader of the value file f, and opens it on the
-// first call. Readers that ask at the same time wait for one open. A failed
-// open broke the engine, so the table keeps its error.
+// first call. Hits take only RLock. Readers that miss at the same time
+// coalesce onto one open. A failed open broke the engine, so the table keeps
+// its error.
 func (ts *tables) valueReader(f manifest.ValueFile) (*valuefile.Reader, error) {
-	ts.mu.Lock()
+	ts.mu.RLock()
 	t := ts.v[f.Name]
+	ts.mu.RUnlock()
 	if t == nil {
-		t = &valueTable{}
-		ts.v[f.Name] = t
+		ts.mu.Lock()
+		t = ts.v[f.Name]
+		if t == nil {
+			t = &valueTable{}
+			ts.v[f.Name] = t
+		}
+		ts.mu.Unlock()
 	}
-	ts.mu.Unlock()
 	t.once.Do(func() {
 		file := &openFile{files: ts.files, name: f.Name, size: int64(f.Size)}
 		t.r, t.err = valuefile.OpenFile(ts.fs, file, f.Name.String(), f.TailChecksum)

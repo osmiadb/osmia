@@ -238,6 +238,7 @@ func (p *Pool) acquire(ctx context.Context, stmt *Statement, check func() error)
 	if err := ctx.Err(); err != nil {
 		return false, 0, err
 	}
+	start := p.clk.Now()
 	p.mu.Lock()
 	if p.free > 0 && p.head == nil {
 		p.free--
@@ -252,7 +253,6 @@ func (p *Pool) acquire(ctx context.Context, stmt *Statement, check func() error)
 	if stmt != nil {
 		stmt.enterWait()
 	}
-	start := p.clk.Now()
 	p.mu.Unlock()
 
 	dur, err = p.waitForGrant(ctx, w, start, check)
@@ -276,6 +276,7 @@ func (p *Pool) rotate(ctx context.Context, stmt *Statement, check func() error) 
 		p.release(stmt)
 		return true, false, 0, err
 	}
+	start := p.clk.Now()
 	p.mu.Lock()
 	if p.head == nil {
 		p.mu.Unlock()
@@ -292,7 +293,6 @@ func (p *Pool) rotate(ctx context.Context, stmt *Statement, check func() error) 
 	}
 	w := &waiter{ch: make(chan struct{}, 1), stmt: stmt}
 	p.enqueueLocked(w)
-	start := p.clk.Now()
 	p.mu.Unlock()
 
 	dur, err = p.waitForGrant(ctx, w, start, check)
@@ -315,11 +315,11 @@ func (p *Pool) waitForGrant(ctx context.Context, w *waiter, start time.Time, che
 		}
 		return waited, nil
 	case <-ctx.Done():
-		return p.cancelWait(w, start, ctx.Err()), ctx.Err()
+		return p.cancelWait(w, start), ctx.Err()
 	}
 }
 
-func (p *Pool) cancelWait(w *waiter, start time.Time, _ error) time.Duration {
+func (p *Pool) cancelWait(w *waiter, start time.Time) time.Duration {
 	waited := max(0, p.clk.Now().Sub(start))
 	p.mu.Lock()
 	if w.granted {
@@ -358,9 +358,6 @@ func (t *Turn) Enable(pool *Pool, stmt *Statement) {
 	t.pool = pool
 	t.stmt = stmt
 }
-
-// Enabled reports whether t is attached to a Pool.
-func (t *Turn) Enabled() bool { return t.pool != nil }
 
 // Heavy reports whether t has reached HeavyAfter or inherited heavy state from
 // a ForkJoin parent.
@@ -494,6 +491,10 @@ func (t *Turn) Reset() {
 // duration delta on the pool's observer if the statement waited for a seat.
 func (t *Turn) FinishStatement() {
 	t.Release()
+	t.observeStmtWait()
+}
+
+func (t *Turn) observeStmtWait() {
 	if t.pool != nil && t.stmtWaited {
 		t.pool.recordWait(t.wait - t.stmtWaitStart)
 		t.stmtWaited = false
@@ -530,23 +531,17 @@ func (t *Turn) InheritFrom(parent *Turn) {
 	}
 }
 
-// MergeFrom sums a finished ForkJoin child's work units and wait duration back
-// into t. If the combined units reach HeavyAfter, t becomes heavy and marks
-// needSeat when not currently holding a seat so post-ForkJoin work runs heavy
-// immediately.
+// MergeFrom sums a finished ForkJoin child's work units back into t without
+// adding overlapping child wait durations to t.WaitDuration. It observes any
+// unrecorded wait on child separately. If the combined units reach HeavyAfter,
+// t becomes heavy and marks needSeat when not currently holding a seat so
+// post-ForkJoin work runs heavy immediately.
 func (t *Turn) MergeFrom(child *Turn) {
 	if child == nil {
 		return
 	}
+	child.observeStmtWait()
 	t.units += child.units
-	t.wait += child.wait
-	if child.stmtWaited {
-		t.stmtWaited = true
-	}
-	if t.pool == nil && child.pool != nil {
-		t.pool = child.pool
-		t.stmt = child.stmt
-	}
 	if t.pool != nil && t.units >= HeavyAfter {
 		t.heavy = true
 		if !t.held {

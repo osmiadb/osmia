@@ -608,6 +608,7 @@ type countingRows struct {
 	out   exec.Rows
 	count uint64
 	yield func()
+	acct  *account.Transaction
 }
 
 func (c *countingRows) Columns(cols []exec.Column) error {
@@ -622,5 +623,8 @@ func (c *countingRows) Row(row []types.Value) error {
 		return err
 	}
 	c.count++
+	if c.acct != nil {
+		return c.acct.PassRows(0, 0)
+	}
 	return nil
 }

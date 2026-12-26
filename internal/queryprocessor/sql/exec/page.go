@@ -584,6 +584,9 @@ func (pe *pageExecutor) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (
 				if err := out.Row(proj); err != nil {
 					return access.PageStop, err
 				}
+				if err := pe.acct.Pass(0); err != nil {
+					return access.PageStop, err
+				}
 				break
 			}
 			sz := account.CollectedRowSize(proj)

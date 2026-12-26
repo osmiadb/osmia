@@ -116,7 +116,7 @@ func (ge *groupExecutor) groupShards(n *plan.Group, env *bind.Env, views []Shard
 	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
-		defer views[i].Account.ReleaseTurn()
+		defer views[i].Account.FinishStatement()
 		sr, senv := onShard(views[i], ge.lead, ge.excludingFenced, env)
 		accts[i] = sr.acct
 		parts[i] = newGroups(sr.acct)
@@ -235,7 +235,7 @@ func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []
 	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
-		defer views[i].Account.ReleaseTurn()
+		defer views[i].Account.FinishStatement()
 		sr, senv := onShard(views[i], se.lead, se.excludingFenced, env)
 		accts[i] = sr.acct
 		var err error
@@ -250,11 +250,26 @@ func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []
 			return nil, err
 		}
 	}
+	if err := se.acct.PassRows(0, 0); err != nil {
+		return nil, err
+	}
 	all := slices.Concat(sizes...)
-	slices.SortFunc(all, func(a, b int) int { return cmp.Compare(b, a) })
+	var allFailed error
+	slices.SortFunc(all, func(a, b int) int {
+		if allFailed == nil {
+			allFailed = se.acct.Pass(0)
+		}
+		return cmp.Compare(b, a)
+	})
+	if allFailed != nil {
+		return nil, allFailed
+	}
 	for i, size := range all {
 		if int64(i) == k {
 			break
+		}
+		if err := se.acct.Pass(0); err != nil {
+			return nil, err
 		}
 		if err := scope.Hold(size); err != nil {
 			return nil, err
@@ -276,6 +291,9 @@ func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []
 			id, _ := kt.Get()
 			prefix, err := tablekey.TableRowPrefix(def.ID, keyspace.ForTenant(def.TenantTypeID(), id))
 			if err != nil {
+				return nil, err
+			}
+			if err := se.acct.Pass(len(prefix)); err != nil {
 				return nil, err
 			}
 			rows = append(rows, part{held: h, tenant: prefix})

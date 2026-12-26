@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -216,7 +217,7 @@ func TestCancelTogetherWithTheGrant(t *testing.T) {
 			if _, err := clk.Advance(7 * time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
-			waited := p.cancelWait(w1, start, context.Canceled)
+			waited := p.cancelWait(w1, start)
 			if waited != 7*time.Millisecond {
 				t.Fatalf("waited = %v, want 7ms", waited)
 			}
@@ -512,4 +513,146 @@ func TestConcurrentHeavyStress(t *testing.T) {
 	if sn := p.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
 		t.Fatalf("final snapshot = %+v, want Running=0 Waiting=0", sn)
 	}
+}
+
+func TestForkJoinWaitsObservedSeparately(t *testing.T) {
+	t.Run("parallel child FinishStatement emits separate waits and keeps caller WaitDuration", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			p := NewPool(clk, 1)
+			var mu sync.Mutex
+			var observed []time.Duration
+			p.SetWaitObserver(func(d time.Duration) {
+				mu.Lock()
+				observed = append(observed, d)
+				mu.Unlock()
+			})
+
+			var holder Turn
+			holder.Enable(p, NewStatement())
+			if err := holder.Step(t.Context(), HeavyAfter, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			var parent Turn
+			parent.Enable(p, NewStatement())
+			parent.AddUnits(HeavyAfter)
+			parent.Yield()
+
+			c0 := parent.Part()
+			c1 := parent.Part()
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for i, child := range []*Turn{&c0, &c1} {
+				wg.Go(func() {
+					defer child.FinishStatement()
+					errs[i] = child.Step(t.Context(), 1, nil)
+				})
+			}
+
+			waitFor(t, func() bool { return p.Snapshot().Waiting == 2 }, "both children did not enqueue")
+			if _, err := clk.Advance(100 * time.Millisecond); err != nil {
+				holder.Release()
+				t.Fatal(err)
+			}
+			holder.Release()
+			wg.Wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("child %d err: %v", i, err)
+				}
+			}
+
+			parent.MergeFrom(&c0)
+			parent.MergeFrom(&c1)
+			if got := parent.WaitDuration(); got != 0 {
+				t.Fatalf("parent WaitDuration = %v, want 0 (must not sum overlapping child waits)", got)
+			}
+			parent.FinishStatement()
+			mu.Lock()
+			got := slices.Clone(observed)
+			mu.Unlock()
+			want := []time.Duration{100 * time.Millisecond, 100 * time.Millisecond}
+			if !slices.Equal(got, want) {
+				t.Fatalf("observed = %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("Release before MergeFrom observes each child wait separately without inflating caller wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			p := NewPool(clk, 1)
+			var mu sync.Mutex
+			var observed []time.Duration
+			p.SetWaitObserver(func(d time.Duration) {
+				mu.Lock()
+				observed = append(observed, d)
+				mu.Unlock()
+			})
+
+			var holder Turn
+			holder.Enable(p, NewStatement())
+			if err := holder.Step(t.Context(), HeavyAfter, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			var parent Turn
+			parent.Enable(p, NewStatement())
+			pDone := make(chan error, 1)
+			go func() {
+				pDone <- parent.Step(t.Context(), HeavyAfter, nil)
+			}()
+			waitFor(t, func() bool { return p.Snapshot().Waiting == 1 }, "parent did not enqueue")
+			if _, err := clk.Advance(30 * time.Millisecond); err != nil {
+				holder.Release()
+				t.Fatal(err)
+			}
+			holder.Release()
+			if err := <-pDone; err != nil {
+				t.Fatal(err)
+			}
+			parent.Yield()
+
+			if err := holder.Step(t.Context(), HeavyAfter, nil); err != nil {
+				t.Fatal(err)
+			}
+			c0 := parent.Part()
+			c1 := parent.Part()
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for i, child := range []*Turn{&c0, &c1} {
+				wg.Go(func() {
+					defer child.Release()
+					errs[i] = child.Step(t.Context(), 1, nil)
+				})
+			}
+			waitFor(t, func() bool { return p.Snapshot().Waiting == 2 }, "both children did not enqueue")
+			if _, err := clk.Advance(100 * time.Millisecond); err != nil {
+				holder.Release()
+				t.Fatal(err)
+			}
+			holder.Release()
+			wg.Wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("child %d err: %v", i, err)
+				}
+			}
+
+			parent.MergeFrom(&c0)
+			parent.MergeFrom(&c1)
+			if got := parent.WaitDuration(); got != 30*time.Millisecond {
+				t.Fatalf("parent WaitDuration = %v, want 30ms", got)
+			}
+			parent.FinishStatement()
+			mu.Lock()
+			got := slices.Clone(observed)
+			mu.Unlock()
+			want := []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 30 * time.Millisecond}
+			if !slices.Equal(got, want) {
+				t.Fatalf("observed = %v, want %v", got, want)
+			}
+		})
+	})
 }

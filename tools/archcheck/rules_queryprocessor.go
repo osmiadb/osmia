@@ -270,6 +270,7 @@ var queryprocessorComponents = map[string]Component{
 		MayTestUse: []string{
 			"queryprocessor/access",
 			"queryprocessor/access/source",
+			"queryprocessor/seats",
 		},
 	},
 	"queryprocessor/internal/plancache": {

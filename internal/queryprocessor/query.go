@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -169,20 +170,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 					NeedGlobal: emitsWM,
 					OnGlobal:   onGlobal,
 					Stream: func(mv *multiview.MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error) {
-						var sinkYield func()
-						if seatPool != nil {
-							if hasYieldReport(ctx) {
-								reportYield(ctx, st.Transaction().Yield)
-								defer reportYield(ctx, nil)
-							} else {
-								sinkYield = st.Transaction().Yield
-							}
-						}
-						cr := &countingRows{out: out, yield: sinkYield}
 						start := ss.startTime()
-						tokens, err := exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, cr)
+						tokens, count, err := streamQueryPage(ctx, exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, seatPool, out)
 						elapsed := ss.elapsedSince(start)
-						ss.record(req, parsed, err, elapsed, cr.count, 0, 0, st, page.Size > 0, true, nil)
+						ss.record(req, parsed, err, elapsed, count, 0, 0, st, page.Size > 0, true, nil)
 						if gs := globalStatsRecorder(p); gs != nil {
 							(stmtStats{rec: gs, wall: p.wall, now: p.now}).recordTenantQuery(SnapshotOrigin{}, tenant.Key{}, mv.Time(), elapsed, st)
 						}
@@ -490,6 +481,24 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 	}
 }
 
+func streamQueryPage(ctx context.Context, tx exec.ReadContext, st *account.Statement, pl plan.Plan, values *bind.ParamValues, lead exec.Leader, page exec.PageRequest, seatPool *seats.Pool, out exec.Rows) (exec.PageTokens, uint64, error) {
+	var sinkYield func()
+	var sinkAcct *account.Transaction
+	if seatPool != nil {
+		sinkAcct = st.Transaction()
+		if hasYieldReport(ctx) {
+			reportYield(ctx, sinkAcct.Yield)
+			defer reportYield(ctx, nil)
+		} else {
+			sinkYield = sinkAcct.Yield
+		}
+	}
+	cr := &countingRows{out: out, yield: sinkYield, acct: sinkAcct}
+	tokens, err := exec.StreamPage(tx, st, pl, values, lead, page, cr)
+	st.Transaction().FinishStatement()
+	return tokens, cr.count, err
+}
+
 func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func(*plancache.Bound, error) (bool, error), ss stmtStats, seatPool *seats.Pool, seatStmt *seats.Statement, out exec.Rows) (exec.PageTokens, bool, error) {
 	q := multiview.NewSingleView(s, shared, req)
 	r.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
@@ -506,18 +515,10 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 	if err == nil && !reopen {
 		start := ss.startTime()
 		var st *account.Statement
-		var sinkYield func()
+		var count uint64
 		if seatPool != nil {
 			q.Account().EnableSeats(seatPool, seatStmt)
-			ctx := req.Context()
-			if hasYieldReport(ctx) {
-				reportYield(ctx, q.Account().Yield)
-				defer reportYield(ctx, nil)
-			} else {
-				sinkYield = q.Account().Yield
-			}
 		}
-		cr := &countingRows{out: out, yield: sinkYield}
 		err = bindErr
 		if err == nil {
 			var values *bind.ParamValues
@@ -527,13 +528,12 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 					if cp.Crossed {
 						runTx = exec.ReadOnly(crossedRead{SingleView: q, tn: cp.Filler})
 					}
-					tokens, err = exec.StreamPage(runTx, st, cp.Bound.Plan, values, r.lead, page, cr)
-					st.Transaction().FinishStatement()
+					tokens, count, err = streamQueryPage(req.Context(), runTx, st, cp.Bound.Plan, values, r.lead, page, seatPool, out)
 				}
 			}
 		}
 		elapsed := ss.elapsedSince(start)
-		ss.record(req, parsed, err, elapsed, cr.count, 0, 0, st, page.Size > 0, true, nil)
+		ss.record(req, parsed, err, elapsed, count, 0, 0, st, page.Size > 0, true, nil)
 		if st != nil || !isQueryValidityRejection(err) {
 			ss.recordTenantQuery(SnapshotOrigin{LSN: s.LSN()}, req.Tenant(), s.Taken(), elapsed, st)
 		}

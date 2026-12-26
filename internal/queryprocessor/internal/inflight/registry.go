@@ -381,8 +381,9 @@ func (h *Handle) ParentCtx() context.Context { return h.parent }
 
 // SetState updates the reported execution state unless h is closed.
 // Transitioning to ExecIdle preserves the last recorded statement.
+// ExecWaiting is derived at snapshot time from SetWaiting and is ignored here.
 func (h *Handle) SetState(s ExecState) {
-	if s != ExecRunning && s != ExecWaiting && s != ExecIdle {
+	if s != ExecRunning && s != ExecIdle {
 		return
 	}
 	h.mu.Lock()

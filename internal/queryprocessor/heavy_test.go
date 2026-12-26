@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,7 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -393,5 +396,332 @@ func TestSystemViewCallbackYieldsSeat(t *testing.T) {
 	}
 	if got := runningInCallback.Load(); got != 0 {
 		t.Fatalf("seats running inside system.server callback = %d, want 0", got)
+	}
+}
+
+func startProcessorWithServer(t *testing.T, clk clock.Clock, pool *seats.Pool, srv sysview.Server) *Processor {
+	t.Helper()
+	ev := newEnv(t, true)
+	state := stateViews{ev.machine.Views()}
+	highest, err := HighestObjectID(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adj := adjudicator.Start(adjudicator.Config{
+		Journal:    ev.log,
+		Closed:     journal.ErrClosed,
+		Clock:      clk,
+		LeaderTime: ev.machine.Views().LeaderTime(),
+		Floor:      ev.log.CommittedLSN(),
+		ObjectIDs:  uint64(highest),
+		ReadChunk:  ReadChunk(state),
+		ReadState:  stateReader(state),
+	})
+	p, err := Start(t.Context(), Config{
+		Storage:       state,
+		Journal:       ev.log,
+		Adjudicator:   &testAdjudicator{Adjudicator: adj},
+		Clock:         clk,
+		Seats:         pool,
+		Server:        srv,
+		PendingAudits: NewPendingAudits(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestMultiRowSystemViewCallbackYieldsSeat(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	pool := seats.NewPool(clk, 1)
+	var callbackCalls atomic.Int64
+	var maxRunning atomic.Int64
+	p := startProcessorWithServer(t, clk, pool, sysview.Server{
+		TokenLastUsed: func(catalog.ObjectID) (time.Time, bool) {
+			callbackCalls.Add(1)
+			r := int64(pool.Snapshot().Running)
+			for {
+				cur := maxRunning.Load()
+				if r <= cur || maxRunning.CompareAndSwap(cur, r) {
+					break
+				}
+			}
+			return time.Time{}, false
+		},
+	})
+	batch(t, p,
+		Step{SQL: "CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"},
+		Step{SQL: "CREATE ROLE tok_reader"},
+	)
+	insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+	mintNamedToken(t, p, "tok_reader", "tok_one", 1)
+	mintNamedToken(t, p, "tok_reader", "tok_two", 2)
+
+	res := &queryRows{}
+	if err := p.Query(t.Context(), tenant.Key{}, "SELECT payload FROM big UNION ALL SELECT name FROM system.tokens", nil, res); err != nil {
+		t.Fatalf("Query big UNION ALL system.tokens: %v", err)
+	}
+	if got := callbackCalls.Load(); got != 2 {
+		t.Fatalf("TokenLastUsed calls = %d, want 2", got)
+	}
+	if got := maxRunning.Load(); got != 0 {
+		t.Fatalf("max seats running inside TokenLastUsed callback = %d, want 0", got)
+	}
+}
+
+func TestSystemQueriesAndWatchesExemptFromSeats(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	pool := seats.NewPool(clk, 1)
+	const rowCount = 5000
+	qRows := make([]sysview.QueryStat, rowCount)
+	wRows := make([]sysview.WatchStat, rowCount)
+	for i := range rowCount {
+		var id uuid.UUID
+		id[14] = byte(i >> 8)
+		id[15] = byte(i)
+		qRows[i] = sysview.QueryStat{
+			ID:        id,
+			Kind:      "QUERY",
+			State:     "RUNNING",
+			StartedAt: time.Unix(1, 0),
+		}
+		wRows[i] = sysview.WatchStat{
+			ID:        id,
+			NodeID:    "n1",
+			ShardID:   "s1",
+			StartedAt: time.Unix(1, 0),
+		}
+	}
+	var waited atomic.Int64
+	pool.SetWaitObserver(func(time.Duration) { waited.Add(1) })
+	p := startProcessorWithServer(t, clk, pool, sysview.Server{
+		Queries: func() []sysview.QueryStat { return qRows },
+		Watches: func() []sysview.WatchStat { return wRows },
+	})
+
+	var holder seats.Turn
+	holder.Enable(pool, seats.NewStatement())
+	if err := holder.Step(t.Context(), seats.HeavyAfter, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+
+	for _, sql := range []string{
+		"SELECT count(*) FROM system.queries",
+		"SELECT count(*) FROM system.watches",
+	} {
+		res := &queryRows{}
+		if err := p.Query(t.Context(), tenant.Key{}, sql, nil, res); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0][0].AsInt64() != rowCount {
+			t.Fatalf("%s = %v, want [[%d]]", sql, res.Rows, rowCount)
+		}
+	}
+	if sn := pool.Snapshot(); sn.Seats != 1 || sn.Running != 1 || sn.Waiting != 0 {
+		t.Fatalf("seat snapshot = %+v, want {Seats:1 Running:1 Waiting:0}", sn)
+	}
+	if got := waited.Load(); got != 0 {
+		t.Fatalf("exempt queries observed %d waits, want 0", got)
+	}
+}
+
+type seatCheckStats struct {
+	pool             *seats.Pool
+	mu               sync.Mutex
+	stmtCalls        int
+	maxStmtRunning   int
+	maxTenantRunning int
+}
+
+func (s *seatCheckStats) RecordStatement(StatementSample) {
+	r := s.pool.Snapshot().Running
+	s.mu.Lock()
+	s.stmtCalls++
+	s.maxStmtRunning = max(s.maxStmtRunning, r)
+	s.mu.Unlock()
+}
+
+func (s *seatCheckStats) RecordTenantQuery(TenantQuerySample) {
+	r := s.pool.Snapshot().Running
+	s.mu.Lock()
+	s.maxTenantRunning = max(s.maxTenantRunning, r)
+	s.mu.Unlock()
+}
+
+func (*seatCheckStats) RecordTenantTx(TenantTxSample)                   {}
+func (*seatCheckStats) RecordWatchPhase1Tenant(WatchPhase1TenantSample) {}
+
+func TestScatterReleasesSeatBeforeRecordingStats(t *testing.T) {
+	e := newMultiEnv(t)
+	pool := seats.NewPool(e.clock, 1)
+	setMultiSeats(e, pool)
+	rec := &seatCheckStats{pool: pool}
+	e.ddl(
+		Step{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+		Step{SQL: "CREATE TABLE items (id INT64, tn tk_string, grp INT64, payload STRING, PRIMARY KEY (id)) TENANT KEY (tn)"},
+	)
+	tnA, tnB := distinctShards(t, e)
+	for _, st := range insertHeavySteps(2500, 1, "items") {
+		e.execTenant(tnA, st)
+	}
+	for _, st := range insertHeavySteps(2500, 10001, "items") {
+		e.execTenant(tnB, st)
+	}
+	e.query.stats = rec
+
+	for _, sql := range []string{
+		"CROSS TENANT SELECT id FROM items",
+		"CROSS TENANT SELECT grp, count(*) FROM items GROUP BY grp",
+	} {
+		res := &queryRows{}
+		if err := e.query.Query(t.Context(), tenant.Key{}, sql, nil, res); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+			t.Fatalf("%s final snapshot = %+v, want Running=0 Waiting=0", sql, sn)
+		}
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.stmtCalls != 2 {
+		t.Fatalf("RecordStatement calls = %d, want 2", rec.stmtCalls)
+	}
+	if rec.maxStmtRunning != 0 || rec.maxTenantRunning != 0 {
+		t.Fatalf("max running in stats callbacks = (stmt=%d, tenant=%d), want (0, 0)", rec.maxStmtRunning, rec.maxTenantRunning)
+	}
+}
+
+func TestGroupShardsYieldsHeldSeatBeforeForkJoin(t *testing.T) {
+	e := newMultiEnv(t)
+	pool := seats.NewPool(e.clock, 1)
+	setMultiSeats(e, pool)
+
+	e.ddl(
+		Step{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+		Step{SQL: "CREATE TABLE items (id INT64, tn tk_string, grp INT64, payload STRING, PRIMARY KEY (id)) TENANT KEY (tn)"},
+	)
+	tnA, tnB := distinctShards(t, e)
+	for _, st := range insertHeavySteps(2500, 1, "items") {
+		e.execTenant(tnA, st)
+	}
+	for _, st := range insertHeavySteps(2500, 10001, "items") {
+		e.execTenant(tnB, st)
+	}
+
+	res := &queryRows{}
+	if err := e.query.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT id FROM items UNION ALL SELECT count(*) FROM items GROUP BY grp", nil, res); err != nil {
+		t.Fatalf("UNION ALL groupShards with 1 seat: %v", err)
+	}
+	if len(res.Rows) != 5004 {
+		t.Fatalf("rows = %d, want 5004", len(res.Rows))
+	}
+	if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+		t.Fatalf("final snapshot = %+v, want Running=0 Waiting=0", sn)
+	}
+}
+
+type yieldingQueryRows struct {
+	pool     *seats.Pool
+	yield    func()
+	prevHeld bool
+	yields   int
+	unseated int
+	rows     int
+}
+
+func (r *yieldingQueryRows) Columns([]exec.Column) error { return nil }
+
+func (r *yieldingQueryRows) Row([]types.Value) error {
+	running := r.pool.Snapshot().Running
+	if r.prevHeld && running == 0 {
+		r.unseated++
+	}
+	r.prevHeld = running > 0
+	if r.prevHeld && r.yield != nil {
+		r.yields++
+		r.yield()
+	}
+	r.rows++
+	return nil
+}
+
+func TestQueryProjectBatchAndDrivePageReseatAfterYield(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	ev := newEnv(t, true)
+	p := ev.start(t, clk)
+	pool := seats.NewPool(clk, 1)
+	p.seats = pool
+
+	batch(t, p, Step{SQL: "CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"})
+	insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		pageSize uint32
+	}{
+		{
+			name: "correlated batch projection",
+			sql:  "SELECT id, (SELECT max(b.id) FROM big AS b WHERE b.id = big.id) FROM big",
+		},
+		{
+			name:     "paged key order correlated batch",
+			sql:      "SELECT id, (SELECT max(b.id) FROM big AS b WHERE b.id = big.id) FROM big ORDER BY id",
+			pageSize: 5000,
+		},
+		{
+			name:     "paged heap correlated batch",
+			sql:      "SELECT id, (SELECT max(b.id) FROM big AS b WHERE b.id = big.id) FROM big ORDER BY grp, id",
+			pageSize: 5000,
+		},
+		{
+			name:     "paged key order forward streaming",
+			sql:      "SELECT id, payload FROM big ORDER BY id",
+			pageSize: 5000,
+		},
+		{
+			name: "plain table scan",
+			sql:  "SELECT id, payload FROM big",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &yieldingQueryRows{pool: pool}
+			ctx := WithYieldReport(t.Context(), func(fn func()) { sink.yield = fn })
+			if _, err := p.QueryPage(ctx, tenant.Key{}, tc.sql, nil, tc.pageSize, "", sink); err != nil {
+				t.Fatalf("QueryPage: %v", err)
+			}
+			if sink.yields == 0 {
+				t.Fatal("expected at least one heavy yield inside Row")
+			}
+			if sink.unseated != 0 {
+				t.Fatalf("rows emitted unseated after yield = %d/%d", sink.unseated, sink.rows)
+			}
+			if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+				t.Fatalf("final snapshot = %+v, want Running=0 Waiting=0", sn)
+			}
+		})
+	}
+}
+
+func TestCountingRowsReseatsAfterYield(t *testing.T) {
+	pool := seats.NewPool(clock.Real{}, 1)
+	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+	tx.EnableSeats(pool, seats.NewStatement())
+	if err := tx.PassRows(int(seats.HeavyAfter), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer tx.ReleaseTurn()
+	sink := &yieldingQueryRows{pool: pool, yield: tx.Yield}
+	cr := &countingRows{out: sink, acct: tx}
+	if err := cr.Row([]types.Value{types.Int64Value(1)}); err != nil {
+		t.Fatalf("countingRows.Row: %v", err)
+	}
+	if sink.yields != 1 || cr.count != 1 {
+		t.Fatalf("yields=%d count=%d, want 1, 1", sink.yields, cr.count)
+	}
+	if got := pool.Snapshot().Running; got != 1 {
+		t.Fatalf("seats running after countingRows.Row returned = %d, want 1", got)
 	}
 }

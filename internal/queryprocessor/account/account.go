@@ -552,11 +552,12 @@ func (s *Statement) PageScannedBytes() uint64 {
 	return s.root().pageScannedBytes
 }
 
-// MergeShard folds the per-execution counters and heavy-statement turn state
+// MergeShard folds the per-execution counters and heavy-statement work units
 // of a finished shard child statement into the root Statement of s: summing
-// scannedBytes, work units, and wait durations, and taking the maximum of
-// maxValueBytes and orderKeyPeak. Callers must call it after all shard
-// goroutines have joined, and never with child on the same root as s.
+// scannedBytes and work units (without adding overlapping child wait durations),
+// and taking the maximum of maxValueBytes and orderKeyPeak. Callers must call
+// it after all shard goroutines have joined, and never with child on the same
+// root as s.
 func (s *Statement) MergeShard(child *Statement) {
 	whole, cw := s.root(), child.root()
 	whole.scannedBytes += cw.scannedBytes

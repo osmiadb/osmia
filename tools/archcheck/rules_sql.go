@@ -32,6 +32,7 @@ var sqlComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"format/keyspace/bitmap",
+			"queryprocessor/seats",
 			"queryprocessor/types/wirevalue",
 		},
 	},

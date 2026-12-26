@@ -190,6 +190,29 @@ func TestHandleSetWaitingReportsWaitingState(t *testing.T) {
 	}
 }
 
+func TestSetStateIgnoresExecWaiting(t *testing.T) {
+	reg := New()
+	_, h, err := reg.Register(t.Context(), Entry{Kind: KindInteractiveTx, StartedAt: time.Unix(1, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	h.SetState(ExecWaiting)
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].State != ExecRunning {
+		t.Fatalf("SetState(ExecWaiting) from RUNNING = %+v, want RUNNING", snaps)
+	}
+	h.SetState(ExecIdle)
+	h.SetState(ExecWaiting)
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].State != ExecIdle {
+		t.Fatalf("SetState(ExecWaiting) from IDLE = %+v, want IDLE", snaps)
+	}
+	h.SetState(ExecState(0))
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].State != ExecIdle {
+		t.Fatalf("SetState(0) from IDLE = %+v, want IDLE", snaps)
+	}
+}
+
 func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 	t.Run("retryable abort without kill returns to Running", func(t *testing.T) {
 		reg := New()

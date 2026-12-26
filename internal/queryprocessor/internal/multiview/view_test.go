@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -433,4 +435,65 @@ func TestOpenShardsAcquiresOncePerShardAndPropagatesBusy(t *testing.T) {
 	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
 		t.Fatalf("openShardsParallel(busy) = %v, want SERVER_BUSY", err)
 	}
+}
+
+type runningCheckStorage struct {
+	failingOpenStorage
+	onWait func()
+}
+
+func (s *runningCheckStorage) Wait(lsn logentry.LSN) <-chan struct{} {
+	if s.onWait != nil {
+		s.onWait()
+	}
+	return s.failingOpenStorage.Wait(lsn)
+}
+
+func TestScanTempShardYieldsSeat(t *testing.T) {
+	noop := func([]byte, []byte) error { return nil }
+	t.Run("acct yield releases held seat before opening snapshot", func(t *testing.T) {
+		pool := seats.NewPool(clock.Real{}, 1)
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+		acct.EnableSeats(pool, seats.NewStatement())
+		if err := acct.PassRows(int(seats.HeavyAfter), 0); err != nil {
+			t.Fatal(err)
+		}
+		defer acct.ReleaseTurn()
+		runningInWait := -1
+		sh := openTestShard{
+			id:      "remote",
+			journal: openTestJournal{},
+			storage: &runningCheckStorage{
+				failingOpenStorage: failingOpenStorage{appliedErr: errors.New("stop after wait")},
+				onWait:             func() { runningInWait = pool.Snapshot().Running },
+			},
+		}
+		_ = scanTempShard(t.Context(), acct, nil, sh, nil, nil, noop)
+		if runningInWait != 0 {
+			t.Fatalf("seats running inside temp shard Wait = %d, want 0", runningInWait)
+		}
+	})
+
+	t.Run("explicit yield callback releases held seat before opening snapshot", func(t *testing.T) {
+		pool := seats.NewPool(clock.Real{}, 1)
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+		acct.EnableSeats(pool, seats.NewStatement())
+		if err := acct.PassRows(int(seats.HeavyAfter), 0); err != nil {
+			t.Fatal(err)
+		}
+		defer acct.ReleaseTurn()
+		runningInWait := -1
+		sh := openTestShard{
+			id:      "remote",
+			journal: openTestJournal{},
+			storage: &runningCheckStorage{
+				failingOpenStorage: failingOpenStorage{appliedErr: errors.New("stop after wait")},
+				onWait:             func() { runningInWait = pool.Snapshot().Running },
+			},
+		}
+		_ = scanTempShard(t.Context(), nil, acct.Yield, sh, nil, nil, noop)
+		if runningInWait != 0 {
+			t.Fatalf("seats running inside temp shard Wait = %d, want 0", runningInWait)
+		}
+	})
 }

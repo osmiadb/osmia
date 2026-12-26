@@ -61,7 +61,7 @@ func sealedColWorld(t *testing.T, n int) (*pageTestTxn, *colTestTxn, codec.Table
 	// Read stored KV rows after rowwrite.Apply so raw bytes include the rowID
 	// prefix written by rowwrite.
 	var storedRaw uint64
-	if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row codec.Row, size int) (bool, error) {
+	if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, codec.Every(), nil, func(row codec.Row, size int) (bool, error) {
 		raw := uint64(size)
 		mem := uint64(account.RowMemorySize(size, row.Values))
 		storedRaw += raw
@@ -101,7 +101,7 @@ func TestScannedBytesAccountingAcrossKVAndColumnar(t *testing.T) {
 
 	// Unbatched direct Scan (raw KV bytes) vs ScanColumnar (colpart.KVBytes == RowMemorySize).
 	kvAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	if err := access.Scan(source.TransactionalScan(kv, kv), kvAcct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(codec.Row, int) (bool, error) {
+	if err := access.Scan(source.TransactionalScan(kv, kv), kvAcct, at, access.Range{Key: catalog.PKKey()}, nil, codec.Every(), nil, func(codec.Row, int) (bool, error) {
 		return true, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestScannedBytesAccountingAcrossKVAndColumnar(t *testing.T) {
 		t.Fatalf("Transactional(col).Columnar() = (%v, %v, %v)", colSrc, ok, err)
 	}
 	col.proj.Batches = 0
-	if err := colscan.ScanColumnar(source.TransactionalScan(col, col), colAcct, at, req, nil, &colscan.Options{
+	if err := colscan.ScanColumnar(source.TransactionalScan(col, col), colAcct, at, req, codec.Every(), nil, &colscan.Options{
 		Columnar: colSrc,
 		Columns:  []int{0, 1, 2, 3, 4},
 	}, func(codec.Row, int) (bool, error) {
@@ -217,6 +217,7 @@ func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
 		wideAcct,
 		at,
 		keyspace.NoTenant(),
+		codec.Every(),
 		nil,
 		&colscan.Options{Columnar: colSrc, Columns: []int{0, 1, 4}},
 		true,
@@ -311,7 +312,7 @@ func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
 	}
 	// Measure the inner u scan bytes (PullUpTo + Pullback).
 	var uBytes uint64
-	if err := access.Scan(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), uCodec, access.Range{Key: catalog.PKKey()}, nil, nil, func(_ codec.Row, size int) (bool, error) {
+	if err := access.Scan(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), uCodec, access.Range{Key: catalog.PKKey()}, nil, codec.Every(), nil, func(_ codec.Row, size int) (bool, error) {
 		uBytes += uint64(size)
 		return true, nil
 	}); err != nil {

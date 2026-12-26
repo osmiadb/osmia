@@ -389,10 +389,6 @@ func (d *tableDML) number(t codec.Table, auto []bind.AutoColumn, row []types.Val
 // codec.Encode does. The expression of a generated column reads no
 // generated column, so the order of generated does not matter.
 func encodeRow(t codec.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (codec.Row, error) {
-	return encodeRowOmit(t, row, generated, nil, env)
-}
-
-func encodeRowOmit(t codec.Table, row []types.Value, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env) (codec.Row, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
@@ -400,16 +396,10 @@ func encodeRowOmit(t codec.Table, row []types.Value, generated []bind.ColumnExpr
 		}
 		row[g.Pos] = v
 	}
-	return codec.EncodeOmit(t, row, omit)
+	return codec.Encode(t, row)
 }
 
-func hasWriteOnlyColumn(def *catalog.Table) bool {
-	return slices.ContainsFunc(def.Columns, func(c catalog.Column) bool {
-		return c.Stage == catalog.StageWriteOnly
-	})
-}
-
-func fillWriteOnlyDefaults(row []types.Value, def *catalog.Table, old codec.Row, defaults []bind.ColumnExpr, env *bind.Env) (bool, error) {
+func fillWriteOnlyDefaults(row []types.Value, written []bool, def *catalog.Table, old codec.KVRow, defaults []bind.ColumnExpr, env *bind.Env) (bool, error) {
 	filled := false
 	for _, x := range defaults {
 		if !old.IsMissing(def.Columns[x.Pos].ID) {
@@ -420,12 +410,13 @@ func fillWriteOnlyDefaults(row []types.Value, def *catalog.Table, old codec.Row,
 			return false, err
 		}
 		row[x.Pos] = v
+		written[x.Pos] = true
 		filled = true
 	}
 	return filled, nil
 }
 
-func writeOnlyOmitted(def *catalog.Table, old codec.Row) []catalog.ColumnID {
+func writeOnlyOmitted(def *catalog.Table, old codec.KVRow) []catalog.ColumnID {
 	if len(def.PendingDDL) == 0 {
 		return nil
 	}
@@ -438,13 +429,56 @@ func writeOnlyOmitted(def *catalog.Table, old codec.Row) []catalog.ColumnID {
 	return omit
 }
 
-func hasMissingWriteOnlyGen(def *catalog.Table, old codec.Row) bool {
+func hasMissingWriteOnlyGen(def *catalog.Table, old codec.KVRow) bool {
 	if len(def.PendingDDL) == 0 {
 		return false
 	}
 	return slices.ContainsFunc(def.Columns, func(c catalog.Column) bool {
 		return c.Stage == catalog.StageWriteOnly && c.Generated != nil && old.IsMissing(c.ID)
 	})
+}
+
+// rewrittenRow is the row that the assignments of an UPDATE make from an
+// old row.
+type rewrittenRow struct {
+	next codec.Row
+	// write says that the statement must write next: a public column changed,
+	// or the row lacks a value that a write-only column needs.
+	write         bool
+	publicChanged bool
+}
+
+// rewriteRow returns the row that the assignments set of SET of p make from
+// old, with its generated columns and the values of its write-only columns,
+// and checks its column and CHECK rules. Every column that it gives a value
+// is encoded from that value, and every other column keeps the bytes of old.
+func rewriteRow(p *plan.Update, set []int, t codec.Table, old codec.KVRow, env *bind.Env) (rewrittenRow, error) {
+	oldVals := old.Values()
+	row := slices.Clone(oldVals)
+	written := make([]bool, len(t.Def.Columns))
+	if err := assign(row, oldVals, p.Targets, p.Values, set, env); err != nil {
+		return rewrittenRow{}, err
+	}
+	for _, i := range set {
+		written[p.Targets[i]] = true
+	}
+	filledWO, err := fillWriteOnlyDefaults(row, written, t.Def, old, p.WriteOnlyDefaults, env)
+	if err != nil {
+		return rewrittenRow{}, err
+	}
+	next, err := encodeRowOmitFrom(t, old, row, written, p.Generated, writeOnlyOmitted(t.Def, old), env)
+	if err != nil {
+		return rewrittenRow{}, err
+	}
+	if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
+		return rewrittenRow{}, err
+	}
+	publicChanged := !samePublicStoredRow(old, next, t.Def.Columns)
+	return rewrittenRow{
+		next:          next,
+		write:         filledWO || hasMissingWriteOnlyGen(t.Def, old) || publicChanged,
+		publicChanged: publicChanged,
+	}, nil
 }
 
 // update runs the plan p of an UPDATE. It reads the range of the scan
@@ -474,66 +508,56 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 		return d.matched(p, env)
 	}
 	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
+	need := updateNeed(p, set, t, env)
 	var changes []rowwrite.Change
 	var pending pendingRaises
 	var returned []codec.Row
 	var matched, changed uint64
-	err := d.scanner.withKVOnly(hasWriteOnlyColumn(t.Def), func() error {
-		return d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
-			row := slices.Clone(old.Values)
-			if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
-				return err
-			}
-			filledWO, err := fillWriteOnlyDefaults(row, t.Def, old, p.WriteOnlyDefaults, env)
-			if err != nil {
-				return err
-			}
-			omit := writeOnlyOmitted(t.Def, old)
-			next, err := encodeRowOmit(t, row, p.Generated, omit, env)
-			if err != nil {
-				return err
-			}
-			if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
-				return err
-			}
-			if err := d.validateDeleteHooks(p.Scan.Table, t, next, env); err != nil {
-				return err
-			}
-			matched++
-			publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
-			if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
-				if p.Items == nil {
-					return nil
-				}
-				if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
-					return err
-				}
-				returned = append(returned, old)
+	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, func(old codec.KVRow, size int) error {
+		oldVals := old.Values()
+		rw, err := rewriteRow(p, set, t, old, env)
+		if err != nil {
+			return err
+		}
+		next, publicChanged := rw.next, rw.publicChanged
+		if err := d.validateDeleteHooks(p.Scan.Table, t, next, env); err != nil {
+			return err
+		}
+		matched++
+		if !rw.write {
+			if p.Items == nil {
 				return nil
 			}
-			var rowRaises pendingRaises
-			if publicChanged {
-				if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
-					return err
-				}
-			}
-			if err := d.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+			if err := d.acct.Hold(account.RowMemorySize(size, oldVals)); err != nil {
 				return err
 			}
-			pending.merge(rowRaises)
-			changes = append(changes, rowwrite.Change{Old: &old, New: &next, N: len(changes)})
-			if publicChanged {
-				changed++
-			}
-			if p.Items != nil {
-				if publicChanged {
-					returned = append(returned, next)
-				} else {
-					returned = append(returned, old)
-				}
-			}
+			returned = append(returned, old.Row())
 			return nil
-		})
+		}
+		var rowRaises pendingRaises
+		if publicChanged {
+			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
+				return err
+			}
+		}
+		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+			return err
+		}
+		pending.merge(rowRaises)
+		// The encode of next was the last reader of the raw fields, so
+		// the statement does not hold them.
+		changes = append(changes, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: &next, N: len(changes)})
+		if publicChanged {
+			changed++
+		}
+		if p.Items != nil {
+			if publicChanged {
+				returned = append(returned, next)
+			} else {
+				returned = append(returned, old.Row())
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return Result{}, err
@@ -553,20 +577,6 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 		ChangedCount: opt.Some(changed),
 	}
 	return returnedRows(d.acct, p.Returning, counts, returned, env)
-}
-
-// samePublicStoredRow reports whether every StagePublic column of cols holds
-// identical canonical stored values in oldValues and nextValues.
-func samePublicStoredRow(oldValues, nextValues []types.Value, cols []catalog.Column) bool {
-	for i, col := range cols {
-		if col.Stage != catalog.StagePublic {
-			continue
-		}
-		if !types.SameStoredValue(oldValues[i], nextValues[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 // matched runs the plan p of an UPDATE whose request omits every
@@ -639,12 +649,17 @@ func assign(row, src []types.Value, targets []int, values []bind.EvalExpr, set [
 // removes until it writes them, and counts it in its working memory.
 func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	need := deleteNeed(p, t, env)
 	var removed []rowwrite.Change
-	err := d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
-		if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
+	err := writtenRowsOf(d, &p.Scan, p.Where, p.Written, env, codec.KVRow.Values, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
+		return d.scanner.scanKVWhere(&p.Scan, p.Where, need, env, func(row codec.KVRow, size int) (bool, error) {
+			return scanFn(row.WithoutRaw(), size)
+		})
+	}, func(old codec.KVRow, size int) error {
+		if err := d.acct.Hold(account.RowMemorySize(size, old.Values())); err != nil {
 			return err
 		}
-		removed = append(removed, rowwrite.Change{Old: &old, N: len(removed)})
+		removed = append(removed, rowwrite.Change{Old: opt.Some(old), N: len(removed)})
 		return nil
 	})
 	if err != nil {
@@ -665,10 +680,17 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	}
 	written := make([]codec.Row, len(removed))
 	for i, c := range removed {
-		written[i] = *c.Old
+		old, _ := c.Old.Get()
+		written[i] = old.Row()
 	}
 	n := uint64(len(removed))
 	return returnedRows(d.acct, p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, written, env)
+}
+
+func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, need codec.Need, env *bind.Env, fn func(old codec.KVRow, size int) error) error {
+	return writtenRowsOf(d, s, where, w, env, codec.KVRow.Values, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
+		return d.scanner.scanKVWhere(s, where, need, env, scanFn)
+	}, fn)
 }
 
 // writtenRows calls fn with each row of the scan s for which where holds and
@@ -687,20 +709,35 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 // take. The working memory counts the rows that the topHeap holds until the
 // last call of fn returns.
 func (d *tableDML) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, env *bind.Env, fn func(old codec.Row, size int) error) error {
+	return writtenRowsOf(d, s, where, w, env, func(r codec.Row) []types.Value { return r.Values }, func(scanFn func(row codec.Row, size int) (bool, error)) error {
+		return d.scanner.scanWhere(s, where, env, scanFn)
+	}, fn)
+}
+
+func writtenRowsOf[R any](
+	d *tableDML,
+	s *plan.Scan,
+	where opt.Val[bind.EvalExpr],
+	w plan.Written,
+	env *bind.Env,
+	valuesOf func(R) []types.Value,
+	scan func(func(row R, size int) (bool, error)) error,
+	fn func(old R, size int) error,
+) error {
 	limit, err := count(w.Limit, env)
 	if err != nil || limit == 0 {
 		return err
 	}
 	if w.Sort != nil {
 		type candidate struct {
-			row  codec.Row
+			row  R
 			size int
 		}
 		scope := d.acct.Scope()
 		defer scope.Release()
 		top := newTopHeap[candidate](d.acct, w.Sort, limit, scope)
-		err := d.scanner.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
-			return true, top.offer(candidate{row: row, size: size}, row.Values, size, env)
+		err := scan(func(row R, size int) (bool, error) {
+			return true, top.offer(candidate{row: row, size: size}, valuesOf(row), size, env)
 		})
 		if err != nil {
 			return err
@@ -717,7 +754,7 @@ func (d *tableDML) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w pla
 		return nil
 	}
 	scanRows := func() error {
-		return d.scanner.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
+		return scan(func(row R, size int) (bool, error) {
 			if err := fn(row, size); err != nil {
 				return false, err
 			}

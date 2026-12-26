@@ -188,6 +188,11 @@ func (p *Projection) copyRows(t codec.Table, tn keyspace.Tenant, upTo uint64, co
 	if err != nil {
 		return nil, err
 	}
+	nb := codec.NewNeed(len(def.Columns))
+	for _, c := range cols {
+		nb.Compare(c.pos)
+	}
+	need := nb.Build()
 	var rows []row
 	err = state.Scan(lower, upper, func(key, pk []byte) error {
 		_, _, r, err := tablekey.DecodeRowIdMapKey(key, def.TenantTypeID())
@@ -199,10 +204,15 @@ func (p *Projection) copyRows(t codec.Table, tn keyspace.Tenant, upTo uint64, co
 		if err != nil || !found {
 			return fmt.Errorf("seal: the row %d has no row: %w", r, err)
 		}
-		values, _, err := t.DecodeRowWithID(rowKey, value)
+		st, err := t.DecodeStored(rowKey, value)
 		if err != nil {
 			return err
 		}
+		kv, err := st.Row(nil, need)
+		if err != nil {
+			return err
+		}
+		values := kv.Values()
 		out := row{enc: bytes.Clone(enc), rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(account.RowMemorySize(len(rowKey)+len(value), values)), values: make([]types.Value, len(cols))}
 		for i, c := range cols {
 			out.values[i] = values[c.pos]

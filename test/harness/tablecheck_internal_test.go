@@ -263,10 +263,15 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 			if !ok || !catalog.RowSpan(ap.ID).Contains(p.Key) {
 				continue
 			}
-			row, rowID, err := codec.Table{TableRef: catalog.TableRef{Def: ap}}.DecodeRowWithID(p.Key, p.Value)
+			st, err := (codec.Table{TableRef: catalog.TableRef{Def: ap}}).DecodeStored(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
+			kv, err := st.Row(nil, codec.Every())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, rowID := kv.Values(), kv.RowID()
 			row[d] = types.Int64Value(row[d].AsInt64() + 1)
 			_, value, err := codec.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRow(row)
 			if err != nil {

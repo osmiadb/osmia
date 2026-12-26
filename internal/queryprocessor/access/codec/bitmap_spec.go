@@ -213,7 +213,22 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID ids.RowID) (BitmapRo
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
-	rowKey, _, err := t.EncodeRow(values)
+	if len(values) != len(t.Def.Columns) {
+		return BitmapRowEntries{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", t.Def.ID, len(values), len(t.Def.Columns))
+	}
+	id, err := RowTenant(t.Def, t.NameIdent, values)
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	kt, err := KeyTenant(t.Def, id)
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	pk, err := primaryKeyOf(t.Def, values)
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	rowKey, err := BuildRowKey(t.Def, kt, pk)
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}

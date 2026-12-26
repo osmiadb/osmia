@@ -52,8 +52,9 @@ type State interface {
 type Projection struct {
 	cols []colpart.Column
 	// pos is the position in a row of the table of each column of cols.
-	pos []int
-	tbl codec.Table
+	pos  []int
+	need codec.Need
+	tbl  codec.Table
 }
 
 // New returns the projection of the table def.
@@ -75,10 +76,13 @@ func New(def *catalog.Table) *Projection {
 		cols = append(cols, col{c: colpart.Column{ID: uint64(c.ID), Kind: k, Scale: uint8(t.Scale())}, pos: pos})
 	}
 	slices.SortFunc(cols, func(a, b col) int { return cmp.Compare(a.c.ID, b.c.ID) })
+	nb := codec.NewNeed(len(def.Columns))
 	p := &Projection{cols: make([]colpart.Column, len(cols)), pos: make([]int, len(cols)), tbl: codec.Prepare(catalog.TableRef{Def: def})}
 	for i, c := range cols {
 		p.cols[i], p.pos[i] = c.c, c.pos
+		nb.Compare(c.pos)
 	}
+	p.need = nb.Build()
 	return p
 }
 
@@ -115,10 +119,15 @@ func (p *Projection) Columns() []colpart.Column { return p.cols }
 // r holds the Row ID that the row ID map names, and Fill fails when the row
 // has another.
 func (p *Projection) Fill(r *colpart.Row, key, value []byte) (bool, error) {
-	row, rowID, err := p.tbl.DecodeRowWithID(key, value)
+	st, err := p.tbl.DecodeStored(key, value)
 	if err != nil {
 		return false, err
 	}
+	read, err := st.ReadRow(nil, p.need)
+	if err != nil {
+		return false, err
+	}
+	row, rowID := read.Values, read.RowID()
 	if rowID != r.RowID {
 		return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 	}

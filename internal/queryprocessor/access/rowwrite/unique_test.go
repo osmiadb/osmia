@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -82,7 +83,7 @@ func TestAUniqueConstraintChecksTheRowsAtTheEndOfACall(t *testing.T) {
 			for j, ch := range call {
 				changes[j].N = j
 				if ch[0] != nil {
-					changes[j].Old = storedRow(t, m, c.tbl, ch[0])
+					changes[j].Old = opt.Some(storedRow(t, m, c.tbl, ch[0]))
 				}
 				if ch[1] != nil {
 					changes[j].New = encoded(t, c.tbl, ch[1])
@@ -204,7 +205,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		// Delete of referenced parent checks target existence (PK/unique) plus
 		// single-column child bitmap forward index entry.
 		delAcct := statement(t)
-		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: pRow}); err == nil {
+		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: opt.Some(kvOf(t, parent, *pRow))}); err == nil {
 			t.Fatalf("unique=%t: expected DEPENDENTS_EXIST", unique)
 		}
 		colID := catalog.ColumnID(2)
@@ -274,7 +275,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		delAcct := statement(t)
-		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: pRow}); err == nil {
+		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: opt.Some(kvOf(t, parent, *pRow))}); err == nil {
 			t.Fatal("expected DEPENDENTS_EXIST for PK-prefix child")
 		}
 		want := uint64(len(cRow.Key()) + len(lm.keys[string(cRow.Key())]))
@@ -323,7 +324,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		delAcct := statement(t)
-		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: pRow}); err == nil {
+		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: opt.Some(kvOf(t, parent, *pRow))}); err == nil {
 			t.Fatal("expected DEPENDENTS_EXIST for sole-PK child")
 		}
 		want := uint64(len(cRow.Key()) + len(lm.keys[string(cRow.Key())]))
@@ -380,7 +381,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		delAcct := statement(t)
-		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: pRow}); err == nil {
+		if err := Apply(lm, delAcct, &parent, "DELETE", Change{Old: opt.Some(kvOf(t, parent, *pRow))}); err == nil {
 			t.Fatal("expected DEPENDENTS_EXIST for multi-col bitmap child")
 		}
 		var want uint64

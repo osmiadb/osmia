@@ -592,6 +592,9 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 			}
 			return bind.EvalGenerated(nameIdent, c, expr, row, tx.Time(), p.lead)
 		},
+		GeneratedReads: func(def *catalog.Table, name string, c catalog.Column) ([]int, error) {
+			return bind.GeneratedReads(cat, def, name, c)
+		},
 		AllocAuto: func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error) {
 			ct := codec.Table{TableRef: catalog.TableRef{Def: def, NameIdent: nameIdent}, Tenant: tx.Tenant()}
 			m, aerr := rowwrite.Counter(ct, c, row)
@@ -615,6 +618,9 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		},
 		Check: func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
 			return bind.CheckRow(cat, def, name, nameIdent, ck, row)
+		},
+		CheckReads: func(def *catalog.Table, name string, ck catalog.Check) ([]int, error) {
+			return bind.CheckReads(cat, def, name, ck)
 		},
 		Catalog: cat,
 		Scan:    view.Scan,

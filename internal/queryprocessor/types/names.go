@@ -143,6 +143,7 @@ func tenantIDByte(c byte) bool {
 // CheckTenantID says. It returns nil for the other types and for NULL. It
 // does not look into the parts of an Array, a Struct, or a Map: Check does.
 func CheckTenantValue(t Type, v Value) error {
+	v.rejectHole()
 	if t.kind != Nominal || !t.nominal.IsTenant || v.kind != String {
 		return nil
 	}

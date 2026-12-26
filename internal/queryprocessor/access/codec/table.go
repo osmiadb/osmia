@@ -74,11 +74,12 @@ type Row struct {
 	// missing holds the sorted column IDs omitted from the decoded row
 	// payload (distinct from explicit NULL fields).
 	missing []catalog.ColumnID
+	// kept marks column positions whose raw field bytes (or absence) were
+	// copied verbatim from a KVRow by EncodeFrom.
+	kept []bool
 }
 
-// NewRow builds a Row holding values and the scan metadata supplied by a
-// reader.
-func NewRow(values []types.Value, key []byte, rowID ids.RowID, lacksLate bool, cursor []types.Value) Row {
+func newRow(values []types.Value, key []byte, rowID ids.RowID, lacksLate bool, cursor []types.Value) Row {
 	return Row{
 		Values:    values,
 		key:       key,
@@ -86,6 +87,30 @@ func NewRow(values []types.Value, key []byte, rowID ids.RowID, lacksLate bool, c
 		lacksLate: lacksLate,
 		cursor:    cursor,
 	}
+}
+
+// NewProjectionRow builds a Row materialized from a .cpart columnar projection.
+// It is distinct from KVRow so it cannot be passed as rowwrite.Change.Old.
+func NewProjectionRow(values []types.Value, key []byte, rowID ids.RowID, lacksLate bool) Row {
+	return newRow(values, key, rowID, lacksLate, nil)
+}
+
+// NewCoverRow builds a Row materialized from a covering index or unique entry.
+// It is distinct from KVRow so it cannot be passed as rowwrite.Change.Old.
+func NewCoverRow(values []types.Value, key []byte, rowID ids.RowID) Row {
+	return newRow(values, key, rowID, false, nil)
+}
+
+// WithCursor returns a copy of r carrying cursor values.
+func (r Row) WithCursor(cursor []types.Value) Row {
+	r.cursor = cursor
+	return r
+}
+
+// KeptFromOld reports whether EncodeFrom copied column pos verbatim (or kept
+// it absent) from the old KVRow without re-encoding values[pos].
+func (r Row) KeptFromOld(pos int) bool {
+	return pos >= 0 && pos < len(r.kept) && r.kept[pos]
 }
 
 // Key returns the key of the row r, which no other row of its table has.

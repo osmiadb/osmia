@@ -892,14 +892,25 @@ func Nullable(t *catalog.Table) *catalog.Table {
 }
 
 // DecodeRowValues decodes the key text, column values, and internal row ID of
-// a row of t.
-func DecodeRowValues(t *catalog.Table, key, value []byte) (string, []history.Value, uint64, error) {
-	typed, rowID, err := codec.Table{Def: Nullable(t)}.DecodeRowWithID(key, value)
+// a row of t, materializing only the columns selected by need using lookup.
+// Columns outside need that are not part of the row key hold zero history.Value.
+func DecodeRowValues(t *catalog.Table, key, value []byte, lookup codec.Lookup, need codec.Need) (string, []history.Value, uint64, error) {
+	nt := Nullable(t)
+	tbl := codec.Table{TableRef: catalog.TableRef{Def: nt}}
+	st, err := tbl.DecodeStored(key, value)
 	if err != nil {
 		return "", nil, 0, err
 	}
+	kv, err := st.Row(lookup, need)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	typed, rowID := kv.Values(), kv.RowID()
 	row := make([]history.Value, len(typed))
 	for i, v := range typed {
+		if need.Level(i) == codec.NeedNone && !inKeyColumn(t, t.Columns[i].ID) {
+			continue
+		}
 		if row[i], err = sqlmodel.ValueOf(v, t.Columns[i].Type); err != nil {
 			return "", nil, 0, fmt.Errorf("the column %s: %w", t.Columns[i].Name, err)
 		}
@@ -909,6 +920,10 @@ func DecodeRowValues(t *catalog.Table, key, value []byte) (string, []history.Val
 		return "", nil, 0, err
 	}
 	return text, row, uint64(rowID), nil
+}
+
+func inKeyColumn(t *catalog.Table, id catalog.ColumnID) bool {
+	return (t.HasTenant() && id == t.TenantColumn) || slices.Contains(t.PrimaryKey.Columns, id)
 }
 
 // OriginValue returns the value that the rows from before the column c, which
@@ -938,7 +953,7 @@ func OriginValue(c catalog.Column) (history.Value, error) {
 	if err != nil {
 		return history.Value{}, err
 	}
-	_, values, _, err := DecodeRowValues(def, k, nil)
+	_, values, _, err := DecodeRowValues(def, k, nil, nil, codec.NewNeed(2).Value(1).Build())
 	if err != nil {
 		return history.Value{}, err
 	}

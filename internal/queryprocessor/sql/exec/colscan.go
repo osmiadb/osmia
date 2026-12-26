@@ -61,9 +61,6 @@ type colHook struct {
 // has no projection file. It propagates failures from Txn.Columnar and
 // Columnar.Projected.
 func (sc *tableScanner) columnar(s *plan.Scan, allowSized, needProjected bool) (source.ColumnarSource, error) {
-	if sc.kvOnly {
-		return nil, nil
-	}
 	col, ok, err := sc.tx.Columnar()
 	if err != nil || !ok || s.Table.Def.Shared || !allowSized && s.SizedColumns {
 		return nil, err
@@ -93,7 +90,7 @@ func (sc *tableScanner) scanColumnar(s *plan.Scan, rng access.Range, hook *colHo
 	if err != nil {
 		return true, err
 	}
-	return true, colscan.ScanColumnar(sc.tx.scanSource(), sc.acct, t, req, s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
+	return true, colscan.ScanColumnar(sc.tx.scanSource(), sc.acct, t, req, readNeed(s, env), s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err

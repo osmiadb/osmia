@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -103,21 +104,42 @@ func encoded(t *testing.T, tbl codec.Table, values []types.Value) *codec.Row {
 // row IDs stores it.
 func stored(r *codec.Row, id uint64) []byte { return codec.PrependRowID(r.Value(), ids.RowID(id)) }
 
+// kvOf decodes a Row back into a KVRow for test fixtures.
+func kvOf(t *testing.T, tbl codec.Table, r codec.Row) codec.KVRow {
+	t.Helper()
+	val := r.Value()
+	if r.RowID() != 0 {
+		val = codec.PrependRowID(val, r.RowID())
+	}
+	st, err := tbl.DecodeStored(r.Key(), val)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kv
+}
+
 // storedRow returns the row of tbl with the values values as tx stores it,
 // with its row ID, as a scan gives it.
-func storedRow(t *testing.T, tx TableWriter, tbl codec.Table, values []types.Value) *codec.Row {
+func storedRow(t *testing.T, tx TableWriter, tbl codec.Table, values []types.Value) codec.KVRow {
 	t.Helper()
 	r := encoded(t, tbl, values)
 	v, found, err := tx.Get(nil, r.Key())
 	if err != nil || !found {
 		t.Fatalf("the row %x is not stored: %v", r.Key(), err)
 	}
-	_, rowID, err := tbl.DecodeRowWithID(r.Key(), v)
+	st, err := tbl.DecodeStored(r.Key(), v)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := r.WithRowID(rowID)
-	return &out
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kv
 }
 
 // statement returns the account of a statement of a transaction that does
@@ -202,7 +224,7 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 			case op < 5:
 				id := some()
 				delete(next, id)
-				changes = append(changes, Change{Old: storedRow(t, m, tbl, rows[id])})
+				changes = append(changes, Change{Old: opt.Some(storedRow(t, m, tbl, rows[id]))})
 			case op < 8:
 				id, to := some(), some()
 				if to != id {
@@ -213,7 +235,7 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 				if tenanted {
 					next[to][4] = rows[id][4]
 				}
-				changes = append(changes, Change{Old: storedRow(t, m, tbl, rows[id]), New: encoded(t, tbl, next[to])})
+				changes = append(changes, Change{Old: opt.Some(storedRow(t, m, tbl, rows[id])), New: encoded(t, tbl, next[to])})
 			default:
 				a, b := some(), some()
 				if a == b {
@@ -224,8 +246,8 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 				next[b] = rows[b]
 				next[a] = docRowAmong(r, tbl, a, next)
 				changes = append(changes,
-					Change{Old: storedRow(t, m, tbl, rows[a]), New: encoded(t, tbl, rows[b])},
-					Change{Old: storedRow(t, m, tbl, rows[b]), New: encoded(t, tbl, next[a]), N: 1})
+					Change{Old: opt.Some(storedRow(t, m, tbl, rows[a])), New: encoded(t, tbl, rows[b])},
+					Change{Old: opt.Some(storedRow(t, m, tbl, rows[b])), New: encoded(t, tbl, next[a]), N: 1})
 			}
 			if err := Apply(m, statement(t), &tbl, "the rows", changes...); err != nil {
 				t.Fatalf("tenanted %v, step %d: Apply = %v", tenanted, step, err)
@@ -299,7 +321,7 @@ func TestAChangeWritesOnlyTheEntriesThatItChanges(t *testing.T) {
 	w.wrote = nil
 	next := slices.Clone(old)
 	next[2] = types.Int64Value(1)
-	if err := Apply(w, statement(t), &tbl, "the rows", Change{Old: storedRow(t, w, tbl, old), New: encoded(t, tbl, next)}); err != nil {
+	if err := Apply(w, statement(t), &tbl, "the rows", Change{Old: opt.Some(storedRow(t, w, tbl, old)), New: encoded(t, tbl, next)}); err != nil {
 		t.Fatal(err)
 	}
 	byUnique := func(id uint64) keyspace.Span {
@@ -387,7 +409,7 @@ func TestTheCheckOfASetGetsTheEntriesAfterEveryChange(t *testing.T) {
 	checked = nil
 	moved := rowsOf(1)
 	moved[3] = types.ArrayValue(nil)
-	if err := apply(m, statement(t), &tbl, "the rows", sets, []Change{{Old: storedRow(t, m, tbl, rowsOf(1)), New: encoded(t, tbl, moved)}}); err != nil {
+	if err := apply(m, statement(t), &tbl, "the rows", sets, []Change{{Old: opt.Some(storedRow(t, m, tbl, rowsOf(1))), New: encoded(t, tbl, moved)}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(checked) != 0 {

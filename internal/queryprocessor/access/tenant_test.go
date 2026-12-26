@@ -113,7 +113,14 @@ func TestTheKeyOfARowHasTheTenantIDOfItsTenantColumn(t *testing.T) {
 					t.Errorf("%s: the value of the row %#v is %x, want %x (%v)", name, row, value, want, err)
 				}
 				for _, scope := range []tenant.Key{{}, id} {
-					got, err := codec.Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: scope}.DecodeRow(key, value)
+					st, err := (codec.Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: scope}).DecodeStored(key, value)
+					var got []types.Value
+					if err == nil {
+						var kv codec.KVRow
+						if kv, err = st.Row(nil, codec.Every()); err == nil {
+							got = kv.Values()
+						}
+					}
 					if err != nil || !slices.EqualFunc(got, row, types.Equal) {
 						t.Errorf("%s: DecodeRow(EncodeRow(%#v)) = %#v, %v", name, row, got, err)
 					}
@@ -327,7 +334,7 @@ func TestAScanReadsTheRowsOfTheTenantOfTheTransaction(t *testing.T) {
 	}
 	read := func(tbl codec.Table, r Range) [][]types.Value {
 		var got [][]types.Value
-		if err := Scan(source.TransactionalScan(m, m), statementAccount(t), tbl, r, nil, nil, func(row codec.Row, _ int) (bool, error) {
+		if err := Scan(source.TransactionalScan(m, m), statementAccount(t), tbl, r, nil, codec.Every(), nil, func(row codec.Row, _ int) (bool, error) {
 			got = append(got, row.Values)
 			return true, nil
 		}); err != nil {
@@ -388,8 +395,10 @@ func TestAKeyWithATenantIDThatNoRowHasDoesNotDecode(t *testing.T) {
 		{name: "a tenant ID that is not the value in the primary key", tbl: inKey, key: key("a", tablekey.String("b"), id)},
 		{name: "a key with no tenant ID", tbl: str, key: noTenant},
 	} {
-		if got, err := c.tbl.DecodeRow(c.key, nil); err == nil {
-			t.Errorf("%s: DecodeRow of the key %x = %#v, want an error", c.name, c.key, got)
+		if st, err := c.tbl.DecodeStored(c.key, nil); err == nil {
+			if kv, rerr := st.Row(nil, codec.Every()); rerr == nil {
+				t.Errorf("%s: DecodeRow of the key %x = %#v, want an error", c.name, c.key, kv.Values())
+			}
 		}
 	}
 }

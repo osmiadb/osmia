@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -90,7 +91,11 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 // indexes reads through ScanBitmapPage. When the keys
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
-func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapScanOptions, fn func(row codec.Row, size int) (bool, error)) error {
+func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, fn func(row codec.Row, size int) (bool, error)) error {
+	return scanBitmap(tx, acct, t, need, opts, anyRowSink{fn: fn})
+}
+
+func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, out rowSink) error {
 	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByKey {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
 	}
@@ -106,40 +111,28 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 			if src == nil {
 				src = opts.RowSource
 			}
-			_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
+			_, err := scanPage(tx, acct, t, opts.KeyRange, need, src, PageScanOptions{
 				Reverse:    opts.OrderPKDesc,
 				LazyLinks:  opts.LazyLinks,
 				ScanLimit:  UnlimitedPageScan(),
 				NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
-			}, func(row codec.Row, size int) (PageAction, error) {
-				more, err := fn(row, size)
-				if err != nil || !more {
-					return PageStop, err
-				}
-				return PageContinue, nil
-			})
+			}, out.pageSink())
 			return err
 		}
-		return scanNoBitmapCrossLink(tx, acct, t, opts, fn)
+		return scanNoBitmapCrossLink(tx, acct, t, need, opts, out)
 	}
 	if opts.OrderByKey {
 		src := opts.KeySource
 		if src == nil {
 			src = opts.RowSource
 		}
-		_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
+		_, err := scanPage(tx, acct, t, opts.KeyRange, need, src, PageScanOptions{
 			Reverse:    opts.OrderPKDesc,
 			Where:      opts.Where,
 			LazyLinks:  opts.LazyLinks,
 			ScanLimit:  UnlimitedPageScan(),
 			NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
-		}, func(row codec.Row, size int) (PageAction, error) {
-			more, err := fn(row, size)
-			if err != nil || !more {
-				return PageStop, err
-			}
-			return PageContinue, nil
-		})
+		}, out.pageSink())
 		return err
 	}
 
@@ -168,13 +161,19 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 		return nil
 	}
 
-	var cover *bitmapCover
-	if len(st.probes) == 0 {
+	var (
+		cover  *bitmapCover
+		anyOut anyRowSink
+		isAny  bool
+	)
+	if anyOut, isAny = out.(anyRowSink); isAny && len(st.probes) == 0 {
 		cover, err = newBitmapCover(t, kt, opts.Columns, opts.Where, nil)
 		if err != nil {
 			return err
 		}
 	}
+	rowNeed := probeNeed(len(t.Def.Columns), need, st.probes)
+	reader := cells.New(tx, acct)
 	fetchAndEmit := func(rowID ids.RowID) (bool, error) {
 		if cover != nil {
 			row, size, err := cover.row(tx, opts.RowSource, rowID, nil, nil)
@@ -185,7 +184,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 				return false, err
 			}
 			acct.AddScanBytes(uint64(size))
-			return fn(row, size)
+			return anyOut.sendRow(row, size)
 		}
 		mapKey, err := tablekey.RowIdMapKey(tableID, kt, rowID)
 		if err != nil {
@@ -214,11 +213,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 			return false, err
 		}
 		acct.AddScanBytes(uint64(len(mapKey) + len(pkBytes) + size))
-		values, rid, missing, err := t.DecodeRowWithMissing(rowKey, rowVal)
-		if err != nil {
-			return false, err
-		}
-		return fn(codec.NewRow(values, rowKey, rid, false, nil).WithMissing(missing), size)
+		return decodeSendRow(out, reader, t, rowKey, rowVal, rowNeed, size, nil)
 	}
 
 	// No local candidate bitmap (S had no local filter and all cross-links chose
@@ -226,7 +221,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 	// stream from the first probe's own link key so physical KV reads match
 	// static EXPLAIN and stop at LIMIT.
 	if st.localBM == nil {
-		return streamLazyLinkOrigin(tx, acct, t, kt, st.probes, fetchAndEmit, fn)
+		return streamLazyLinkOrigin(tx, acct, t, kt, st.probes, rowNeed, fetchAndEmit, out)
 	}
 
 	probesMatchRowID := func(rowID ids.RowID) (bool, error) {
@@ -243,8 +238,10 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 		return true, nil
 	}
 
-	if cover == nil && opts.Columnar != nil {
-		return colscan.ScanBitmapColumnar(tx, acct, t, kt, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, fetchAndEmit, fn)
+	if isAny && cover == nil && opts.Columnar != nil {
+		return colscan.ScanBitmapColumnar(tx, acct, t, kt, rowNeed, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, func(rowID ids.RowID) (bool, error) {
+			return fetchAndEmit(rowID)
+		}, anyOut.sendRow)
 	}
 	var loopErr error
 	st.localBM.ForEach(func(raw uint64) bool {
@@ -280,12 +277,14 @@ func streamLazyLinkOrigin(
 	t codec.Table,
 	kt keyspace.Tenant,
 	probes []*lazyLinkProbe,
+	need codec.Need,
 	fetchAndEmit func(rowID ids.RowID) (bool, error),
-	fn func(row codec.Row, size int) (bool, error),
+	out rowSink,
 ) error {
 	p0 := probes[0]
 	hop0 := p0.hops[0]
 	tableID := t.Def.ID
+	reader := cells.New(tx, acct)
 
 	keyIdx := slices.IndexFunc(hop0.Cols, func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenant() })
 	if hop0.PKPrefix || (keyIdx >= 0 && hop0.Cols[keyIdx].IsSolePK()) {
@@ -301,22 +300,25 @@ func streamLazyLinkOrigin(
 				return err
 			}
 			acct.AddScanBytes(uint64(size))
-			values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
-			if err != nil {
-				return err
-			}
-			for _, p := range probes {
-				var probeBytes int64
-				ok, err := p.probeRowValues(tx, acct, values, &probeBytes)
-				acct.AddScanBytes(uint64(probeBytes))
-				if err != nil {
-					return err
+			var probeErr error
+			more, err := decodeSendRow(out, reader, t, bytes.Clone(key), value, need, size, func(values []types.Value) (bool, error) {
+				for _, p := range probes {
+					var probeBytes int64
+					ok, perr := p.probeRowValues(tx, acct, values, &probeBytes)
+					acct.AddScanBytes(uint64(probeBytes))
+					if perr != nil {
+						probeErr = perr
+						return false, perr
+					}
+					if !ok {
+						return false, nil
+					}
 				}
-				if !ok {
-					return nil
-				}
+				return true, nil
+			})
+			if probeErr != nil {
+				return probeErr
 			}
-			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 			if err != nil {
 				return err
 			}
@@ -458,7 +460,8 @@ func streamLazyLinkOrigin(
 // primary-key prefix of t. Small targets pull back into sorted table_row prefix
 // spans; large targets stream table_row with memoized PeekRowID probes and stop
 // immediately on LIMIT.
-func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapScanOptions, fn func(row codec.Row, size int) (bool, error)) error {
+func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, out rowSink) error {
+	reader := cells.New(tx, acct)
 	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return err
@@ -516,11 +519,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 				return err
 			}
 			scannedBytes += int64(size)
-			values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
-			if err != nil {
-				return err
-			}
-			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
+			more, err := decodeSendRow(out, reader, t, bytes.Clone(key), value, need, size, nil)
 			if err != nil {
 				return err
 			}
@@ -603,6 +602,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 		if opts.OrderPKDesc {
 			slices.Reverse(spans)
 		}
+		rowNeed := probeNeed(len(t.Def.Columns), need, probes)
 		for _, sp := range spans {
 			cs := NewClippedScan(tx, driverHop0.PKSource, sp, opts.OrderPKDesc)
 			stopped, scanErr := cs.Run(func(key, value []byte) error {
@@ -612,20 +612,23 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 					return err
 				}
 				scannedBytes += int64(size)
-				values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
-				if err != nil {
-					return err
-				}
-				for _, p := range probes {
-					ok, err := p.probeRowValues(tx, acct, values, &scannedBytes)
-					if err != nil {
-						return err
+				var probeErr error
+				more, err := decodeSendRow(out, reader, t, bytes.Clone(key), value, rowNeed, size, func(values []types.Value) (bool, error) {
+					for _, p := range probes {
+						ok, perr := p.probeRowValues(tx, acct, values, &scannedBytes)
+						if perr != nil {
+							probeErr = perr
+							return false, perr
+						}
+						if !ok {
+							return false, nil
+						}
 					}
-					if !ok {
-						return nil
-					}
+					return true, nil
+				})
+				if probeErr != nil {
+					return probeErr
 				}
-				more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 				if err != nil {
 					return err
 				}
@@ -654,6 +657,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 	if err != nil {
 		return err
 	}
+	rowNeed := probeNeed(len(t.Def.Columns), need, probes)
 	cs := NewClippedScan(tx, driverHop0.PKSource, fullSpan, opts.OrderPKDesc)
 	_, err = cs.Run(func(key, value []byte) error {
 		cs.Touch(key)
@@ -662,20 +666,23 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 			return err
 		}
 		scannedBytes += int64(size)
-		values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
-		if err != nil {
-			return err
-		}
-		for _, p := range probes {
-			ok, err := p.probeRowValues(tx, acct, values, &scannedBytes)
-			if err != nil {
-				return err
+		var probeErr error
+		more, err := decodeSendRow(out, reader, t, bytes.Clone(key), value, rowNeed, size, func(values []types.Value) (bool, error) {
+			for _, p := range probes {
+				ok, perr := p.probeRowValues(tx, acct, values, &scannedBytes)
+				if perr != nil {
+					probeErr = perr
+					return false, perr
+				}
+				if !ok {
+					return false, nil
+				}
 			}
-			if !ok {
-				return nil
-			}
+			return true, nil
+		})
+		if probeErr != nil {
+			return probeErr
 		}
-		more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 		if err != nil {
 			return err
 		}

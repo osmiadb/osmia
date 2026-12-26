@@ -219,6 +219,176 @@ func valueColumns(t *catalog.Table) []int {
 	return pos
 }
 
+// EncodeFrom checks and encodes a row derived from old. For each column pos
+// where written[pos] is true (or that lives in the row key), values[pos] is
+// validated and encoded as EncodeOmit does. For every other column present in
+// t.Def, not StageDeleteOnly, and not in omit, EncodeFrom copies old's raw
+// encoded field bytes verbatim (stripping dropped struct field IDs when a
+// column type contains a struct whose raw bytes carry unknown field IDs) or
+// preserves an absent HasOriginDefault column as absent, while checking pending
+// SET NOT NULL and tenant-type rules against raw nullness or payload. Fields
+// whose column ID t.Def lacks (dropped columns), StageDeleteOnly columns, and
+// dropped struct fields are never copied and do not count against the row size
+// limit.
+func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit []catalog.ColumnID) (Row, error) {
+	if !old.valid {
+		return Row{}, fmt.Errorf("encode a row of the table %d: old row is not a KVRow", t.Def.ID)
+	}
+	def := t.Def
+	if len(values) != len(def.Columns) {
+		return Row{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", def.ID, len(values), len(def.Columns))
+	}
+	if len(written) != len(def.Columns) {
+		return Row{}, fmt.Errorf("encode a row of the table %d: written mask has %d entries, and the table has %d columns", def.ID, len(written), len(def.Columns))
+	}
+	prepared, ok := t.prepared.Get()
+	cached := ok && prepared.def == def
+	skipDeleteOnly := !cached || prepared.hasDeleteOnly
+	for j, c := range def.Columns {
+		if skipDeleteOnly && c.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		if len(omit) > 0 && slices.Contains(omit, c.ID) {
+			continue
+		}
+		writeType := c.Type
+		switch {
+		case cached:
+			if len(prepared.types) > 0 {
+				writeType = prepared.types[j]
+			}
+		case len(def.PendingDDL) > 0:
+			var err error
+			writeType, err = catalog.WriteColumnType(def, c.ID)
+			if err != nil {
+				return Row{}, err
+			}
+		}
+		if written[j] || inKey(def, c.ID) {
+			if err := CheckWriteValue(t, c, writeType, values[j]); err != nil {
+				return Row{}, err
+			}
+			continue
+		}
+		if raw, hasRaw := old.rawField(c.ID); hasRaw {
+			if raw.null {
+				if !allowsNullType(writeType) {
+					return Row{}, notNullError(t, c)
+				}
+				continue
+			}
+			if !writeType.NonNull().Identical(c.Type.NonNull()) {
+				v, err := decodeField(c, false, raw.payload())
+				if err != nil {
+					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
+				}
+				if err := CheckWriteValue(t, c, writeType, v); err != nil {
+					return Row{}, err
+				}
+			}
+			continue
+		}
+		if old.IsMissing(c.ID) && c.HasOriginDefault {
+			if !allowsNullType(writeType) || !writeType.NonNull().Identical(c.Type.NonNull()) {
+				v, err := originDefault(c)
+				if err != nil {
+					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
+				}
+				if err := CheckWriteValue(t, c, writeType, v); err != nil {
+					return Row{}, err
+				}
+			}
+			continue
+		}
+		return Row{}, fmt.Errorf("encode a row of the table %d: kept column %q has no raw field in old row", def.ID, c.Name)
+	}
+	id, err := t.WrittenTenant(values)
+	if err != nil {
+		return Row{}, err
+	}
+	pk, err := primaryKeyOf(def, values)
+	if err != nil {
+		return Row{}, err
+	}
+	kt, err := KeyTenant(def, id)
+	if err != nil {
+		return Row{}, err
+	}
+	key, err := BuildRowKey(def, kt, pk)
+	if err != nil {
+		return Row{}, err
+	}
+	var value []byte
+	var missing []catalog.ColumnID
+	if len(omit) > 0 {
+		missing = slices.Clone(omit)
+	}
+	kept := make([]bool, len(def.Columns))
+	for j, c := range def.Columns {
+		if inKey(def, c.ID) && !written[j] {
+			kept[j] = true
+		}
+	}
+	for _, pos := range valueColumns(def) {
+		c := def.Columns[pos]
+		if skipDeleteOnly && c.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		if len(omit) > 0 && slices.Contains(omit, c.ID) {
+			continue
+		}
+		if written[pos] {
+			if err := checkValue(def, c, values[pos]); err != nil {
+				return Row{}, fmt.Errorf("encode a row: %w", err)
+			}
+			value = appendField(value, c, values[pos])
+			continue
+		}
+		if raw, hasRaw := old.rawField(c.ID); hasRaw {
+			if !raw.null && hasStructType(c.Type) {
+				stripped, changed, err := stripDroppedFields(c, raw.payload())
+				if err != nil {
+					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
+				}
+				if changed {
+					value = binary.AppendUvarint(value, uint64(c.ID))
+					value = binary.AppendUvarint(value, uint64(len(stripped))+1)
+					value = append(value, stripped...)
+					kept[pos] = true
+					continue
+				}
+			}
+			value = append(value, raw.raw...)
+			kept[pos] = true
+			continue
+		}
+		if old.IsMissing(c.ID) && c.HasOriginDefault {
+			missing = append(missing, c.ID)
+			kept[pos] = true
+			continue
+		}
+		return Row{}, fmt.Errorf("encode a row of the table %d: kept column %q has no raw field in old row", def.ID, c.Name)
+	}
+	if len(key) > KeyMaxBytes {
+		return Row{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", dberr.IdentOf(def.PrimaryKey), t.NameIdent, len(key), KeyMaxBytes))
+	}
+	if len(value) > rowMaxBytes {
+		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), rowMaxBytes),
+			dberr.Field(reasons.MetadataLimit, "row"))
+	}
+	if len(missing) > 1 {
+		slices.Sort(missing)
+		missing = slices.Compact(missing)
+	}
+	return Row{Values: values, key: key, value: value, missing: missing, kept: kept}, nil
+}
+
+func notNullError(t Table, c catalog.Column) error {
+	return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+		dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
+}
+
 // CheckWriteValue checks v against writeType, the effective write type of
 // column c in t (including any StageWriteOnly PendingSetNotNull or
 // PendingSetColumnTenantType). It returns NOT_NULL_VIOLATION for NULL in a
@@ -227,9 +397,7 @@ func valueColumns(t *catalog.Table) []int {
 func CheckWriteValue(t Table, c catalog.Column, writeType types.Type, v types.Value) error {
 	if v.IsNull() {
 		if !allowsNullType(writeType) {
-			return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
-				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
-				dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
+			return notNullError(t, c)
 		}
 		return nil
 	}

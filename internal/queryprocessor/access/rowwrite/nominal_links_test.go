@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -125,13 +126,13 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 		t.Fatalf("valid composite children insert = %v", err)
 	}
 	p12 := storedRow(t, tx, parent, []types.Value{types.Int64Value(1), types.Int64Value(2)})
-	if err := Apply(tx, acct, &parent, "DELETE", Change{Old: p12, N: 0}); err != nil {
+	if err := Apply(tx, acct, &parent, "DELETE", Change{Old: opt.Some(p12), N: 0}); err != nil {
 		t.Fatalf("deleting unreferenced parent (1,2) with non-overlapping children = %v, want nil", err)
 	}
 
 	// Deleting parent (1, 3) MUST fail with DEPENDENTS_EXIST (objectType=LINK, objectName=public.children.p).
 	p13 := storedRow(t, tx, parent, []types.Value{types.Int64Value(1), types.Int64Value(3)})
-	err = Apply(tx, acct, &parent, "DELETE", Change{Old: p13, N: 0})
+	err = Apply(tx, acct, &parent, "DELETE", Change{Old: opt.Some(p13), N: 0})
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.DependentsExist {
 		t.Fatalf("deleting referenced parent (1,3) = %v, want DEPENDENTS_EXIST", err)

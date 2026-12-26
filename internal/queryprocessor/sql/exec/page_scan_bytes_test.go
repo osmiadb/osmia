@@ -127,7 +127,7 @@ func TestPageScannedBytesSeparatedFromTotalScannedBytes(t *testing.T) {
 	// Exact key-ordered page bytes from ScanPage (2 rows with lookahead).
 	directAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen := 0
-	directRes, err := access.ScanPage(source.TransactionalScan(tx, tx), directAcct, sp, access.Range{Key: catalog.PKKey()}, nil, access.PageScanOptions{
+	directRes, err := access.ScanPage(source.TransactionalScan(tx, tx), directAcct, sp, access.Range{Key: catalog.PKKey()}, codec.Every(), nil, access.PageScanOptions{
 		ScanLimit: pageScanLimit(t, 2048),
 	}, func(codec.Row, int) (access.PageAction, error) {
 		seen++
@@ -284,7 +284,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	}
 	directIdxAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen := 0
-	directIdxRes, err := access.ScanBitmapPage(source.TransactionalScan(tx, tx), directIdxAcct, tasks, access.BitmapPageOptions{
+	directIdxRes, err := access.ScanBitmapPage(source.TransactionalScan(tx, tx), directIdxAcct, tasks, codec.Every(), access.BitmapPageOptions{
 		OrderPageOptions: orderOpts(tagIdx.ID, 3),
 		ThenBy:           nil,
 		ExtraNullWhere:   nil,
@@ -318,7 +318,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	}
 	directCrossAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen = 0
-	directCrossRes, err := access.ScanCrossLinkPage(source.TransactionalScan(tx, tx), directCrossAcct, tasks, crossOpts, func(codec.Row, types.Value, int) (access.PageAction, error) {
+	directCrossRes, err := access.ScanCrossLinkPage(source.TransactionalScan(tx, tx), directCrossAcct, tasks, codec.Every(), crossOpts, func(codec.Row, types.Value, int) (access.PageAction, error) {
 		seen++
 		if seen == 2 {
 			return access.PageLookahead, nil
@@ -346,7 +346,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	}
 	wantTblErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen = 0
-	wantTblErrRes, err := access.ScanPage(source.TransactionalScan(spTx, spTx), wantTblErrAcct, sp, access.Range{Key: catalog.PKKey()}, nil, access.PageScanOptions{
+	wantTblErrRes, err := access.ScanPage(source.TransactionalScan(spTx, spTx), wantTblErrAcct, sp, access.Range{Key: catalog.PKKey()}, codec.Every(), nil, access.PageScanOptions{
 		ScanLimit: access.DefaultPageScanLimit(),
 	}, func(codec.Row, int) (access.PageAction, error) {
 		seen++
@@ -373,7 +373,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	}
 	wantIdxErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen = 0
-	wantIdxErrRes, err := access.ScanBitmapPage(source.TransactionalScan(tx, tx), wantIdxErrAcct, tasks, access.BitmapPageOptions{
+	wantIdxErrRes, err := access.ScanBitmapPage(source.TransactionalScan(tx, tx), wantIdxErrAcct, tasks, codec.Every(), access.BitmapPageOptions{
 		OrderPageOptions: orderOpts(tagIdx.ID, 4),
 		ThenBy:           nil,
 		ExtraNullWhere:   nil,
@@ -407,7 +407,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 		t.Fatalf("expected error for %s", crossErrSQL)
 	}
 	wantCrossErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	wantCrossErrRes, err := access.ScanCrossLinkPage(source.TransactionalScan(tx, tx), wantCrossErrAcct, tasks, crossOpts, func(codec.Row, types.Value, int) (access.PageAction, error) {
+	wantCrossErrRes, err := access.ScanCrossLinkPage(source.TransactionalScan(tx, tx), wantCrossErrAcct, tasks, codec.Every(), crossOpts, func(codec.Row, types.Value, int) (access.PageAction, error) {
 		return access.PageStop, errors.New("boom")
 	})
 	if err == nil {

@@ -125,7 +125,8 @@ func (pf *pathFollower) Follow(ref bind.PathRef, key []types.Value, tenantID str
 	c := pf.cursors.claim(pathCursor(p.Index))
 	tx, err := pf.cursors.reader(c)
 	if err == nil {
-		err = access.Scan(tx, pf.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
+		cols := pathColumns(p)
+		err = access.Scan(tx, pf.acct, t, rng, cols, pathNeed(p), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
 			row, size, found = read.Values, n, true
 			return false, nil
 		})
@@ -151,13 +152,25 @@ func (pf *pathFollower) Follow(ref bind.PathRef, key []types.Value, tenantID str
 }
 
 // pathColumns returns the positions of the columns that the statement reads
-// through p, for a scan by a UNIQUE constraint, which reads no row when its
-// entries hold them, and nil for every column.
+// through p, for a covering scan by a UNIQUE constraint, and nil when the scan
+// does not use covering entries (primary-key lookups or p.AllColumns).
 func pathColumns(p *bind.Path) []int {
 	if p.Key.Kind() == catalog.PrimaryKeyKind || p.AllColumns {
 		return nil
 	}
 	return p.Columns
+}
+
+// pathNeed returns the codec.Need of the columns that the statement reads
+// through p, using codec.Every only when p.AllColumns is true.
+func pathNeed(p *bind.Path) codec.Need {
+	if p.AllColumns {
+		return codec.Every()
+	}
+	if len(p.Columns) == 0 {
+		return codec.None()
+	}
+	return codec.NewNeed(len(p.Target.Def.Columns)).Values(p.Columns).Build()
 }
 
 // forget drops the rows that the statement keeps of its paths, after it
@@ -267,6 +280,8 @@ func (pf *pathFollower) prefetchPaths(rows [][]types.Value, items []bind.EvalExp
 			return nil, false, err
 		}
 		src := plan.PathSource(p)
+		pcols := pathColumns(p)
+		pneed := pathNeed(p)
 		for _, sk := range seeks {
 			cols := make([]access.Column, len(sk.vals))
 			for i, v := range sk.vals {
@@ -275,7 +290,7 @@ func (pf *pathFollower) prefetchPaths(rows [][]types.Value, items []bind.EvalExp
 			rng := access.Range{Key: p.Key, Columns: cols}
 			var targetRow []types.Value
 			size, found := 0, false
-			err = access.Scan(tx, pf.acct, sk.t, rng, pathColumns(p), src, func(read codec.Row, n int) (bool, error) {
+			err = access.Scan(tx, pf.acct, sk.t, rng, pcols, pneed, src, func(read codec.Row, n int) (bool, error) {
 				targetRow, size, found = read.Values, n, true
 				return false, nil
 			})

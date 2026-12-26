@@ -50,13 +50,15 @@ import (
 // txn.ErrNewRule: the commit finalized the column, and only a run of the
 // transaction with the new definition writes the row.
 type Builder struct {
-	Default    func(def *catalog.Table, c catalog.Column) (types.Value, error)
-	Generated  func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
-	AllocAuto  func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
-	Check      func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error
-	AllocRowID func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error)
-	Catalog    catalog.Reader
-	Scan       func(lower, upper []byte, fn func(key, value []byte) error) error
+	Default        func(def *catalog.Table, c catalog.Column) (types.Value, error)
+	Generated      func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
+	GeneratedReads func(def *catalog.Table, name string, c catalog.Column) ([]int, error)
+	AllocAuto      func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
+	Check          func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error
+	CheckReads     func(def *catalog.Table, name string, ck catalog.Check) ([]int, error)
+	AllocRowID     func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error)
+	Catalog        catalog.Reader
+	Scan           func(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
 var _ txn.Builder = Builder{}
@@ -93,7 +95,17 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	changes = slices.SortedStableFunc(slices.Values(changes), func(a, b txn.RowChange) int {
 		return txn.CompareSteps(a.Step, b.Step)
 	})
-	removed := map[string]*codec.Row{}
+	prevNeed, err := rebuildNeed(old, def, rw.t.Name, b, true)
+	if err != nil {
+		return err
+	}
+	var chNeed codec.Need
+	if slices.ContainsFunc(changes, func(ch txn.RowChange) bool { return !ch.Deleted }) {
+		if chNeed, err = rebuildNeed(old, def, rw.t.Name, b, false); err != nil {
+			return err
+		}
+	}
+	removed := map[string]codec.KVRow{}
 	removedRaw := map[string][]byte{}
 	for _, ch := range changes {
 		value, found, err := before(ch.Key)
@@ -103,12 +115,15 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		if !found {
 			continue
 		}
-		values, rowID, err := t.DecodeRowWithID(ch.Key, value)
+		st, err := t.DecodeStored(ch.Key, value)
 		if err != nil {
 			return err
 		}
-		oldRow := codec.NewRow(values, ch.Key, rowID, false, nil)
-		removed[string(ch.Key)] = &oldRow
+		oldRow, err := st.Row(nil, prevNeed)
+		if err != nil {
+			return err
+		}
+		removed[string(ch.Key)] = oldRow
 		removedRaw[string(ch.Key)] = value
 	}
 	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return wasHiddenInOld(old, c.ID) })
@@ -125,12 +140,12 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			}
 			continue
 		}
-		var prev *codec.Row
+		var prev opt.Val[codec.KVRow]
 		var prevRaw []byte
 		prevInRemoved := false
 		if ch.Origin != nil {
 			if p, ok := removed[string(ch.Origin)]; ok {
-				prev = p
+				prev = opt.Some(p)
 				prevRaw = removedRaw[string(ch.Origin)]
 				prevInRemoved = true
 			} else {
@@ -139,23 +154,26 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 					return err
 				}
 				if found {
-					vals, rid, err := t.DecodeRowWithID(ch.Origin, val)
+					st, err := t.DecodeStored(ch.Origin, val)
 					if err != nil {
 						return err
 					}
-					decoded := codec.NewRow(vals, ch.Origin, rid, false, nil)
-					prev = &decoded
+					decoded, err := st.Row(nil, prevNeed)
+					if err != nil {
+						return err
+					}
+					prev = opt.Some(decoded)
 					prevRaw = val
 				}
 			}
 		}
-		next, err := b.row(&t, old, ch, prev, prevRaw, hasHidden)
+		next, err := b.row(&t, old, ch, prev, prevRaw, hasHidden, chNeed)
 		if err != nil {
 			return withStepIndex(err, ch.Step)
 		}
 		c := Change{New: next, N: -1}
-		if prevInRemoved && (!catalog.HasRowIDs(def) || prev.RowID() == next.RowID() || (def.Shared && prev.RowID() == 0)) {
-			c.Old = prev
+		if prevRow, ok := prev.Get(); prevInRemoved && ok && (!catalog.HasRowIDs(def) || prevRow.RowID() == next.RowID() || (def.Shared && prevRow.RowID() == 0)) {
+			c.Old = opt.Some(prevRow)
 			delete(removed, string(ch.Origin))
 		}
 		out = append(out, c)
@@ -163,7 +181,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	}
 	for _, ch := range changes {
 		if prev, ok := removed[string(ch.Key)]; ok {
-			out = append(out, Change{Old: prev, N: -1})
+			out = append(out, Change{Old: opt.Some(prev), N: -1})
 			outSteps = append(outSteps, ch.Step)
 		}
 	}
@@ -222,33 +240,91 @@ func withStepIndex(err error, step opt.Val[int]) error {
 	return errors.Join(e.With(dberr.FieldInt(reasons.MetadataStepIndex, int64(s))), err)
 }
 
+func rebuildNeed(old, def *catalog.Table, name string, b Builder, forPrev bool) (codec.Need, error) {
+	nb := codec.NewNeed(len(def.Columns))
+	AddWriteOldColumns(nb, codec.Table{TableRef: catalog.TableRef{Def: def}})
+	for pos, c := range def.Columns {
+		oldPos, inOld := old.ColumnIndex(c.ID)
+		typeChanged := inOld && !old.Columns[oldPos].Type.Identical(c.Type)
+		if c.Stage != catalog.StageDeleteOnly && (wasHiddenInOld(old, c.ID) || typeChanged) {
+			nb.Value(pos)
+			if !forPrev && c.Generated != nil && wasHiddenInOld(old, c.ID) {
+				if b.GeneratedReads == nil {
+					return codec.Need{}, txn.ErrNewRule
+				}
+				cols, err := b.GeneratedReads(def, name, c)
+				if err != nil {
+					return codec.Need{}, err
+				}
+				nb.Values(cols)
+			}
+		}
+	}
+	if !forPrev {
+		for _, ck := range def.Checks {
+			if !activeStage(ck.Stage) {
+				continue
+			}
+			if slices.ContainsFunc(old.Checks, func(o catalog.Check) bool { return o.ID == ck.ID && activeStage(o.Stage) }) {
+				continue
+			}
+			if b.CheckReads == nil {
+				return codec.Need{}, txn.ErrNewRule
+			}
+			cols, err := b.CheckReads(def, name, ck)
+			if err != nil {
+				return codec.Need{}, err
+			}
+			nb.Values(cols)
+		}
+	}
+	return nb.Build(), nil
+}
+
 // row returns the row of the put ch, which the definition old encoded, for
 // the table t with the definition of the commit. A row that the transaction
 // inserted has the DEFAULT of each column that old does not have. For an
 // update or move of a pre-existing row, any backfilled row ID and any
 // physically present non-PUBLIC column field from prevRaw at L1 is merged in.
-func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev *codec.Row, prevRaw []byte, hasHidden bool) (*codec.Row, error) {
+func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev opt.Val[codec.KVRow], prevRaw []byte, hasHidden bool, chNeed codec.Need) (*codec.Row, error) {
 	var chPresent []catalog.ColumnID
 	if hasHidden {
 		var err error
-		if chPresent, err = codec.RowFieldIDs(t.Def.ID, ch.Value); err != nil {
+		chPresent, err = codec.RowFieldIDs(t.Def.ID, ch.Value)
+		if err != nil {
 			return nil, err
 		}
 		if lacksFinalizedColumn(t.Def, old, chPresent) {
 			return nil, txn.ErrNewRule
 		}
 	}
-	values, rowID, err := t.DecodeRowWithID(ch.Key, ch.Value)
+	chStored, err := t.DecodeStored(ch.Key, ch.Value)
 	if err != nil {
 		return nil, err
 	}
-	if ch.Origin != nil && prev != nil && catalog.HasRowIDs(t.Def) && prev.RowID() != 0 && (rowID == 0 || t.Def.Shared) {
-		rowID = prev.RowID()
+	chRow, err := chStored.Row(nil, chNeed)
+	if err != nil {
+		return nil, err
+	}
+	values := slices.Clone(chRow.Values())
+	rowID := chRow.RowID()
+	prevRow, hasPrev := prev.Get()
+	if ch.Origin != nil && hasPrev && catalog.HasRowIDs(t.Def) && prevRow.RowID() != 0 && (rowID == 0 || t.Def.Shared) {
+		rowID = prevRow.RowID()
+	}
+	written := make([]bool, len(t.Def.Columns))
+	for pos, c := range t.Def.Columns {
+		if c.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		if oldPos, inOld := old.ColumnIndex(c.ID); inOld && !old.Columns[oldPos].Type.Identical(c.Type) {
+			written[pos] = true
+		}
 	}
 	var omit []catalog.ColumnID
 	if hasHidden {
 		var prevPresent []catalog.ColumnID
-		if ch.Origin != nil && prev != nil && len(prevRaw) > 0 {
+		if ch.Origin != nil && hasPrev && len(prevRaw) > 0 {
 			prevPresent, err = codec.RowFieldIDs(t.Def.ID, prevRaw)
 			if err != nil {
 				return nil, err
@@ -273,6 +349,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 						return nil, aerr
 					}
 					values[pos] = v
+					written[pos] = true
 					continue
 				}
 				if b.Default == nil {
@@ -283,16 +360,21 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 					return nil, derr
 				}
 				values[pos] = v
+				written[pos] = true
 				continue
 			}
-			if prev != nil && slices.Contains(prevPresent, c.ID) {
-				values[pos] = prev.Values[pos]
+			if hasPrev && slices.Contains(prevPresent, c.ID) {
+				values[pos] = prevRow.Values()[pos]
+				written[pos] = true
 				continue
 			}
 			if slices.Contains(chPresent, c.ID) {
 				continue
 			}
 			if c.Stage != catalog.StageWriteOnly {
+				// Materialize a column added directly in the commit definition
+				// (such as its OriginDefault) to preserve exact encoded bytes.
+				written[pos] = true
 				continue
 			}
 			if c.AutoIncrement {
@@ -308,6 +390,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 					return nil, derr
 				}
 				values[pos] = v
+				written[pos] = true
 			}
 		}
 		for pos, c := range t.Def.Columns {
@@ -325,9 +408,10 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 				return nil, gerr
 			}
 			values[pos] = v
+			written[pos] = true
 		}
 	}
-	next, err := codec.EncodeOmit(*t, values, omit)
+	next, err := codec.EncodeFrom(*t, chRow, values, written, omit)
 	if err != nil {
 		return nil, err
 	}
@@ -413,23 +497,24 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 	var skipKeys map[string]bool
 	var skipIDs map[uint64]bool
 	for _, c := range out {
-		if c.Old != nil {
+		if oldKV, ok := c.Old.Get(); ok {
 			if skipKeys == nil {
 				skipKeys = make(map[string]bool)
 			}
-			skipKeys[string(c.Old.Key())] = true
-			if c.Old.RowID() != 0 {
+			skipKeys[string(oldKV.Key())] = true
+			if oldKV.RowID() != 0 {
 				if skipIDs == nil {
 					skipIDs = make(map[uint64]bool)
 				}
-				skipIDs[uint64(c.Old.RowID())] = true
+				skipIDs[uint64(oldKV.RowID())] = true
 			}
 		}
 	}
 	skip := rowSkip{keys: skipKeys, rowIDs: skipIDs}
 	for _, l := range added {
 		for i, c := range out {
-			if c.Old == nil {
+			oldKV, hasOld := c.Old.Get()
+			if !hasOld {
 				continue
 			}
 			reader.step = outSteps[i]
@@ -482,9 +567,9 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 			var tenantVal types.Value
 			if def.HasTenant() {
 				pos, _ := def.ColumnIndex(def.TenantColumn)
-				tenantVal = c.Old.Values[pos]
+				tenantVal = oldKV.Values()[pos]
 			}
-			key := targetKey{start: c.Old.Key()}
+			key := targetKey{start: oldKV.Key()}
 			if l.TargetUnique != 0 {
 				span, err := uniqueTupleSpan(def, l.TargetUnique, id, vals)
 				if err != nil {
@@ -585,10 +670,12 @@ func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, o
 	}
 	gone := make(map[string]bool)
 	for _, c := range out {
-		if c.Old == nil {
+		oldKV, ok := c.Old.Get()
+		if !ok {
 			continue
 		}
-		er, err := changedRow(t, c.Old)
+		oldRow := oldKV.Row()
+		er, err := changedRow(t, &oldRow)
 		if err != nil {
 			return false, err
 		}
@@ -629,10 +716,12 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 		var gone map[string]bool
 		seenTuples := make(map[string]struct{})
 		for _, c := range out {
-			if c.Old == nil {
+			oldKV, ok := c.Old.Get()
+			if !ok {
 				continue
 			}
-			er, err := changedRow(t, c.Old)
+			oldRow := oldKV.Row()
+			er, err := changedRow(t, &oldRow)
 			if err != nil {
 				return err
 			}

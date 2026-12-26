@@ -796,7 +796,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 	for i, c := range sel.cols {
 		positions[i] = c.spec.ColPos
 	}
-	c, err := colscan.New(s.tx, s.acct, s.t, s.opts.RowSource, &colscan.Options{Columnar: s.opts.Columnar, Columns: positions})
+	c, err := colscan.NewMeta(s.tx, s.acct, s.t, s.opts.RowSource, s.opts.Columnar, positions)
 	if err != nil {
 		return nil, err
 	}
@@ -894,9 +894,9 @@ func (sel *selector) dominated(best zoneKey) bool {
 	return ok && zoneCmp(sel.cols[0], best, worst) > 0
 }
 
-func (sel *selector) readGroup(c *colscan.Scan, ct *colscan.Tenant, g colscan.Group, fileBM *bitmap.RoaringBitmap) error {
+func (sel *selector) readGroup(c *colscan.MetaScan, ct *colscan.Tenant, g colscan.Group, fileBM *bitmap.RoaringBitmap) error {
 	s := sel.s
-	return c.ReadGroup(ct, g, fileBM, sel.cols[0].spec.ColPos, func(rid ids.RowID, v *colpart.Vec, i int, cb *colscan.ColBatch) error {
+	return c.ReadGroup(ct, g, fileBM, sel.cols[0].spec.ColPos, func(rid ids.RowID, v *colpart.Vec, i int, cb *colscan.MetaBatch) error {
 		if v != nil && sel.rawSkips(v, i) {
 			return nil
 		}

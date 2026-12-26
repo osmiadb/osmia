@@ -35,7 +35,7 @@ func TestNewExcludesNonPublicColumnsWhenColumnsIsNil(t *testing.T) {
 	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	tx := &fakeScanSource{}
-	sc, err := New(source.TransactionalScan(tx, tx), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(tx)})
+	sc, err := NewMeta(source.TransactionalScan(tx, tx), acct, tbl, nil, source.TransactionalColumnar(tx), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

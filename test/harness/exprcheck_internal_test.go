@@ -147,10 +147,15 @@ func TestCheckTransactionsReportsAnEntryWithAnotherComputedValue(t *testing.T) {
 			if !ok || !catalog.RowSpan(ex.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := codec.Table{TableRef: catalog.TableRef{Def: ex}}.DecodeRow(p.Key, p.Value)
+			st, err := (codec.Table{TableRef: catalog.TableRef{Def: ex}}).DecodeStored(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
+			kv, err := st.Row(nil, codec.Every())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := kv.Values()
 			row[1] = types.Int64Value(9)
 			if _, p.Value, err = (codec.Table{TableRef: catalog.TableRef{Def: ex}}).EncodeRow(row); err != nil {
 				t.Fatal(err)
@@ -235,10 +240,15 @@ func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 			if !ok || !catalog.RowSpan(gen.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := codec.Table{TableRef: catalog.TableRef{Def: gen}}.DecodeRow(p.Key, p.Value)
+			st, err := (codec.Table{TableRef: catalog.TableRef{Def: gen}}).DecodeStored(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
+			kv, err := st.Row(nil, codec.Every())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := kv.Values()
 			if row[2].AsInt64() != 0 {
 				continue
 			}

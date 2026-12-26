@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -198,24 +199,32 @@ type RowIDSet interface {
 	ForEach(func(uint64) bool)
 }
 
-// Scan reads the sealed rows of a table from its .cpart files and falls back
-// to the KV Store for unsealed, marked, and uncommitted rows.
-type Scan struct {
+// MetaScan reads sealed .cpart metadata (ZoneMaps, row IDs, primary keys, and
+// projected vectors) and cannot decode KV table_row entries.
+type MetaScan struct {
 	tx     source.ScanSource
 	col    source.ColumnarSource
 	acct   *account.Statement
 	t      codec.Table
 	layout codec.RowLayout
 	src    catalog.ReadSource
-	opts   *Options
 	uses   []colUse
 	kinds  []colpart.Kind
 	late   []bool
 	cols   []ids.ColumnID
-	kvRows bool
 	batch  colpart.ColBatch
-	cb     ColBatch
+	mb     MetaBatch
 	index  map[txn.ColumnarReader]*spanIndex
+}
+
+// Scan reads the sealed rows of a table from its .cpart files and falls back
+// to the KV Store for unsealed, marked, and uncommitted rows.
+type Scan struct {
+	*MetaScan
+	opts   *Options
+	kvRows bool
+	need   codec.Need
+	cb     ColBatch
 }
 
 type spanIndex struct {
@@ -223,65 +232,79 @@ type spanIndex struct {
 	next  int
 }
 
-// New constructs a columnar Scan of t through tx and opts.
-func New(tx source.ScanSource, acct *account.Statement, t codec.Table, src catalog.ReadSource, opts *Options) (*Scan, error) {
+// NewMeta constructs a metadata-only MetaScan for col and columns that cannot
+// decode KV table_row entries.
+func NewMeta(tx source.ScanSource, acct *account.Statement, t codec.Table, src catalog.ReadSource, col source.ColumnarSource, columns []int) (*MetaScan, error) {
+	return newMeta(tx, acct, t, src, col, columns, nil)
+}
+
+func newMeta(tx source.ScanSource, acct *account.Statement, t codec.Table, src catalog.ReadSource, col source.ColumnarSource, columns, late []int) (*MetaScan, error) {
 	layout, err := t.Layout()
 	if err != nil {
 		return nil, err
 	}
 	def := t.Def
-	c := &Scan{
+	m := &MetaScan{
 		tx:     tx,
-		col:    opts.Columnar,
+		col:    col,
 		acct:   acct,
 		t:      t,
 		layout: layout,
 		src:    src,
-		opts:   opts,
-		kvRows: opts.Whole && !codec.SealedSizes(def),
 		uses:   make([]colUse, len(def.Columns)),
 		kinds:  make([]colpart.Kind, len(def.Columns)),
 		late:   make([]bool, len(def.Columns)),
 	}
-	for _, pos := range opts.Late {
-		c.late[pos] = true
+	for _, pos := range late {
+		m.late[pos] = true
 	}
-	need := func(pos int) {
+	mark := func(pos int) {
 		col := def.Columns[pos]
 		switch k, ok := projectedKind(col.Type); {
-		case c.layout.InKey(pos):
-			c.uses[pos] = colKey
+		case m.layout.InKey(pos):
+			m.uses[pos] = colKey
 			if ok {
-				c.kinds[pos], c.cols = k, append(c.cols, col.ID)
+				m.kinds[pos], m.cols = k, append(m.cols, col.ID)
 			}
 		case ok:
-			c.uses[pos], c.kinds[pos], c.cols = colVec, k, append(c.cols, col.ID)
-		case c.late[pos]:
-			c.uses[pos] = colLate
+			m.uses[pos], m.kinds[pos], m.cols = colVec, k, append(m.cols, col.ID)
+		case m.late[pos]:
+			m.uses[pos] = colLate
 		default:
-			c.uses[pos] = colKV
+			m.uses[pos] = colKV
 		}
 	}
-	if opts.Columns == nil {
+	if columns == nil {
 		for pos, col := range def.Columns {
 			if col.Stage != catalog.StagePublic {
 				continue
 			}
-			need(pos)
+			mark(pos)
 		}
 	} else {
-		for _, pos := range opts.Columns {
-			need(pos)
+		for _, pos := range columns {
+			mark(pos)
 		}
 	}
-	slices.Sort(c.cols)
-	c.cols = slices.Compact(c.cols)
-	c.cb = ColBatch{scan: c, vecs: make([]*colpart.Vec, len(def.Columns))}
+	slices.Sort(m.cols)
+	m.cols = slices.Compact(m.cols)
+	m.mb = MetaBatch{meta: m, vecs: make([]*colpart.Vec, len(def.Columns))}
+	return m, nil
+}
+
+// newScan constructs a Scan of t through tx, need, and opts.
+func newScan(tx source.ScanSource, acct *account.Statement, t codec.Table, src catalog.ReadSource, need codec.Need, opts *Options) (*Scan, error) {
+	m, err := newMeta(tx, acct, t, src, opts.Columnar, opts.Columns, opts.Late)
+	if err != nil {
+		return nil, err
+	}
+	c := &Scan{MetaScan: m, opts: opts, need: need, kvRows: opts.Whole && !codec.SealedSizes(t.Def)}
+	c.cb = ColBatch{MetaBatch: MetaBatch{meta: m, vecs: make([]*colpart.Vec, len(t.Def.Columns))}, scan: c}
 	return c, nil
 }
 
 // Kind returns the projected colpart.Kind for the column at pos.
-func (c *Scan) Kind(pos int) colpart.Kind { return c.kinds[pos] }
+func (m *MetaScan) Kind(pos int) colpart.Kind { return m.kinds[pos] }
 
 func (c *Scan) reads() bool { return !c.kvRows && !slices.Contains(c.uses, colKV) }
 
@@ -294,11 +317,11 @@ var ErrNoProjection = errors.New("the tenant has no projection that the scan rea
 // ScanColumnar reads the rows selected by req in t through tx, from the
 // columnar projection of opts.Columnar and the KV Store, calling fn with each
 // row and its size. The rows of a range are in no order.
-func ScanColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, req SpanRequest, src catalog.ReadSource, opts *Options, fn func(row codec.Row, size int) (bool, error)) error {
+func ScanColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, req SpanRequest, need codec.Need, src catalog.ReadSource, opts *Options, fn func(row codec.Row, size int) (bool, error)) error {
 	if req.ranges == nil {
 		return errors.New("a columnar scan requires a SpanRequest constructed by NewSpanRequest or NewFilteredSpanRequest")
 	}
-	c, err := New(tx, acct, t, src, opts)
+	c, err := newScan(tx, acct, t, src, need, opts)
 	if err != nil {
 		return err
 	}
@@ -382,7 +405,7 @@ type Tenant struct {
 
 // OpenTenant opens the columnar projection for tenant kt, or returns
 // ErrNoProjection when the tenant must be scanned from the KV Store alone.
-func (c *Scan) OpenTenant(kt keyspace.Tenant) (*Tenant, error) {
+func (c *MetaScan) OpenTenant(kt keyspace.Tenant) (*Tenant, error) {
 	id := c.t.Def.ID
 	view, ok, err := c.col.ColumnarView(id, kt)
 	if err != nil {
@@ -445,7 +468,7 @@ func (ct *Tenant) SealedRange() (minID, maxID ids.RowID) {
 // FilterInFiles splits candidate bitmap bm into the subset cleanly served by
 // ct's .cpart files and the remaining subset that must be read from the KV
 // Store.
-func (c *Scan) FilterInFiles(ct *Tenant, rowPrefix []byte, bm *bitmap.RoaringBitmap) (fileBM, kvBM *bitmap.RoaringBitmap, err error) {
+func (c *MetaScan) FilterInFiles(ct *Tenant, rowPrefix []byte, bm *bitmap.RoaringBitmap) (fileBM, kvBM *bitmap.RoaringBitmap, err error) {
 	inFiles := bitmap.NewRoaring()
 	inFiles.AddRange(uint64(ct.purgedUpTo+1), uint64(ct.sealed+1))
 	inFiles.AndNot(ct.marks)
@@ -470,7 +493,7 @@ func (c *Scan) FilterInFiles(ct *Tenant, rowPrefix []byte, bm *bitmap.RoaringBit
 	return fileBM, kvBM, nil
 }
 
-func (c *Scan) readGroupRows(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, cols []ids.ColumnID, sys colpart.Sys, bindBatch bool, visit func(rid ids.RowID, b *colpart.ColBatch, i int) error) error {
+func (c *MetaScan) readGroupRows(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, cols []ids.ColumnID, sys colpart.Sys, bindBatch bool, visit func(rid ids.RowID, b *colpart.ColBatch, i int) error) error {
 	if err := c.acct.Pass(0); err != nil {
 		return err
 	}
@@ -489,7 +512,7 @@ func (c *Scan) readGroupRows(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, 
 		}
 		b := &c.batch
 		if bindBatch {
-			c.cb.bind(ct, b)
+			c.mb.bind(ct, b)
 		}
 		for i := range b.Len {
 			rid := b.RowIDs[i]
@@ -506,22 +529,22 @@ func (c *Scan) readGroupRows(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, 
 
 // ReadGroup iterates the candidates of fileBM in g from the .cpart files,
 // invoking visit with each row's ID, the Vec for firstPos (or nil when absent),
-// row index i inside the batch, and the bound ColBatch.
-func (c *Scan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firstPos int, visit func(rid ids.RowID, v *colpart.Vec, i int, cb *ColBatch) error) error {
+// row index i inside the batch, and the bound MetaBatch.
+func (c *MetaScan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firstPos int, visit func(rid ids.RowID, v *colpart.Vec, i int, mb *MetaBatch) error) error {
 	sys := colpart.SysRowIDs
 	if len(ct.dirty) > 0 {
 		sys |= colpart.SysPKs
 	}
 	return c.readGroupRows(ct, g, fileBM, c.cols, sys, true, func(rid ids.RowID, _ *colpart.ColBatch, i int) error {
-		v, _ := c.cb.Vec(firstPos)
-		return visit(rid, v, i, &c.cb)
+		v, _ := c.mb.Vec(firstPos)
+		return visit(rid, v, i, &c.mb)
 	})
 }
 
 // ReadPKs iterates the candidates of fileBM in g from the .cpart files,
 // reading only row IDs and encoded primary keys (no data columns), and invokes
 // visit for each clean candidate row.
-func (c *Scan) ReadPKs(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, visit func(rid ids.RowID, pk []byte) error) error {
+func (c *MetaScan) ReadPKs(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, visit func(rid ids.RowID, pk []byte) error) error {
 	return c.readGroupRows(ct, g, fileBM, nil, colpart.SysRowIDs|colpart.SysPKs, false, func(rid ids.RowID, b *colpart.ColBatch, i int) error {
 		return visit(rid, b.PKs.At(i))
 	})
@@ -668,13 +691,13 @@ func (c *Scan) kvSpan(span keyspace.Span, fn func(row codec.Row, size int) (bool
 }
 
 func (c *Scan) kvRow(key, value []byte, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
-	values, rowID, missing, err := c.t.DecodeRowWithMissing(key, value)
+	row, err := cells.New(c.tx, c.acct).DecodeRead(c.t, bytes.Clone(key), value, c.need)
 	if err != nil {
 		return false, err
 	}
 	size := len(key) + len(value)
 	c.acct.AddScanBytes(uint64(size))
-	return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
+	return fn(row, size)
 }
 
 func (c *Scan) mapped(ct *Tenant, r ids.RowID, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
@@ -707,7 +730,7 @@ type Group struct {
 
 // Groups returns the Row Groups of the files that hold rows of ct between
 // purged_up_to_row_id and sealed_row_id, ordered by RowID.
-func (c *Scan) Groups(ct *Tenant) ([]Group, error) {
+func (c *MetaScan) Groups(ct *Tenant) ([]Group, error) {
 	ix, err := c.indexOf(ct.view)
 	if err != nil {
 		return nil, err
@@ -730,7 +753,7 @@ func (c *Scan) Groups(ct *Tenant) ([]Group, error) {
 	return out, nil
 }
 
-func (c *Scan) indexOf(view txn.ColumnarReader) (*spanIndex, error) {
+func (c *MetaScan) indexOf(view txn.ColumnarReader) (*spanIndex, error) {
 	if ix := c.index[view]; ix != nil {
 		return ix, nil
 	}
@@ -840,29 +863,35 @@ func (c *Scan) deliver(ct *Tenant, b *colpart.ColBatch, fn func(row codec.Row, s
 	return true, nil
 }
 
-// ColBatch is a batch of rows of a .cpart file that a columnar scan reads,
-// with the values of the columns of the table that it reads. Sel holds the
-// rows of the batch that the scan keeps; the Batch of a scan can narrow it.
-type ColBatch struct {
+// MetaBatch is a batch of projected .cpart columns without KV fallback.
+type MetaBatch struct {
 	*colpart.ColBatch
-	scan *Scan
+	meta *MetaScan
 	ct   *Tenant
 	vecs []*colpart.Vec
 }
 
-func (cb *ColBatch) bind(ct *Tenant, b *colpart.ColBatch) {
-	cb.ColBatch, cb.ct = b, ct
-	c := cb.scan
-	for pos := range cb.vecs {
-		cb.vecs[pos] = nil
+// ColBatch is a batch of rows of a .cpart file that a columnar scan reads,
+// with the values of the columns of the table that it reads. Sel holds the
+// rows of the batch that the scan keeps; the Batch of a scan can narrow it.
+type ColBatch struct {
+	MetaBatch
+	scan *Scan
+}
+
+func (mb *MetaBatch) bind(ct *Tenant, b *colpart.ColBatch) {
+	mb.ColBatch, mb.ct = b, ct
+	c := mb.meta
+	for pos := range mb.vecs {
+		mb.vecs[pos] = nil
 		if c.kinds[pos] == colpart.KindInvalid {
 			continue
 		}
 		id := c.t.Def.Columns[pos].ID
 		for _, v := range b.Cols {
 			if v.ID == id {
-				if cb.fits(pos, v) {
-					cb.vecs[pos] = v
+				if mb.fits(pos, v) {
+					mb.vecs[pos] = v
 				}
 				break
 			}
@@ -870,16 +899,16 @@ func (cb *ColBatch) bind(ct *Tenant, b *colpart.ColBatch) {
 	}
 }
 
-func (cb *ColBatch) fits(pos int, v *colpart.Vec) bool {
-	t := cb.scan.t.Def.Columns[pos].Type.ValueType()
+func (mb *MetaBatch) fits(pos int, v *colpart.Vec) bool {
+	t := mb.meta.t.Def.Columns[pos].Type.ValueType()
 	k, ok := projectedKind(t)
 	return ok && v.Kind == k && (k != colpart.KindDecimal || int(v.Scale) == t.Scale())
 }
 
 // Vec returns the values of the column at the position pos for the rows of
 // the batch, or false when the batch does not hold them.
-func (cb *ColBatch) Vec(pos int) (*colpart.Vec, bool) {
-	v := cb.vecs[pos]
+func (mb *MetaBatch) Vec(pos int) (*colpart.Vec, bool) {
+	v := mb.vecs[pos]
 	return v, v != nil
 }
 
@@ -920,7 +949,7 @@ func (cb *ColBatch) Row(i int) (codec.Row, int, error) {
 		}
 		return cb.kv(key, i)
 	}
-	return codec.NewRow(values, key, cb.RowIDs[i], lacksLate, nil), size, nil
+	return codec.NewProjectionRow(values, key, cb.RowIDs[i], lacksLate), size, nil
 }
 
 func (cb *ColBatch) kv(key []byte, i int) (codec.Row, int, error) {
@@ -932,25 +961,25 @@ func (cb *ColBatch) kv(key []byte, i int) (codec.Row, int, error) {
 	if !found {
 		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has no row", c.t.Def.ID, cb.RowIDs[i], key)
 	}
-	values, rowID, missing, err := c.t.DecodeRowWithMissing(key, value)
+	row, err := cells.New(c.tx, c.acct).DecodeRead(c.t, key, value, c.need)
 	if err != nil {
 		return codec.Row{}, 0, err
 	}
-	if rowID != cb.RowIDs[i] {
-		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, rowID)
+	if row.RowID() != cb.RowIDs[i] {
+		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, row.RowID())
 	}
-	return codec.NewRow(values, key, rowID, false, nil).WithMissing(missing), len(key) + len(value), nil
+	return row, len(key) + len(value), nil
 }
 
 // Value returns the value of the column at pos for the row i of the batch,
 // or None when the file does not hold it.
-func (cb *ColBatch) Value(pos, i int) (opt.Val[types.Value], error) {
-	c := cb.scan
+func (mb *MetaBatch) Value(pos, i int) (opt.Val[types.Value], error) {
+	c := mb.meta
 	col := c.t.Def.Columns[pos]
-	v := cb.vecs[pos]
+	v := mb.vecs[pos]
 	if v == nil {
 		id := col.ID
-		if slices.ContainsFunc(cb.Cols, func(v *colpart.Vec) bool { return v.ID == id && v.Kind == colpart.KindInvalid }) && col.HasOriginDefault && c.layout.HasOrigins() {
+		if slices.ContainsFunc(mb.Cols, func(v *colpart.Vec) bool { return v.ID == id && v.Kind == colpart.KindInvalid }) && col.HasOriginDefault && c.layout.HasOrigins() {
 			if ov, ok := c.layout.Origin(pos); ok {
 				return opt.Some(ov), nil
 			}
@@ -997,53 +1026,12 @@ func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 	return types.Value{}, fmt.Errorf("a Vec of the kind %d holds no value of the type %s", v.Kind, t)
 }
 
-// Materialize reads the values of the columns at the positions late of the
-// row row of t from the KV Store, through tx, without recording a read.
-func Materialize(tx source.ScanSource, t codec.Table, row []types.Value, late []int) error {
-	def := t.Def
-	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
-		return nil
-	}
-	id, err := codec.RowTenant(def, t.NameIdent, row)
-	if err != nil {
-		return err
-	}
-	kt, err := codec.KeyTenant(def, id)
-	if err != nil {
-		return err
-	}
-	pk := make([]types.Value, len(def.PrimaryKey.Columns))
-	for i, cid := range def.PrimaryKey.Columns {
-		pos, _ := def.ColumnIndex(cid)
-		pk[i] = row[pos]
-	}
-	key, err := codec.BuildRowKey(def, kt, pk)
-	if err != nil {
-		return err
-	}
-	value, found, err := tx.Lookup(key)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("read the late columns of a row of the table %d: the key of %d bytes has no row", def.ID, len(key))
-	}
-	values, _, err := t.DecodeRowWithID(key, value)
-	if err != nil {
-		return err
-	}
-	for _, pos := range late {
-		row[pos] = values[pos]
-	}
-	return nil
-}
-
 const wideKVRows = 64
 
 // ScanBitmapColumnar reads the rows of the candidates bm of a bitmap scan of
 // the tenant kt of t using .cpart files where clean and KV Store otherwise.
-func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, kt keyspace.Tenant, rowSrc catalog.ReadSource, opts *Options, unordered bool, bm RowIDSet, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row codec.Row, size int) (bool, error)) error {
-	c, err := New(tx, acct, t, rowSrc, opts)
+func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, kt keyspace.Tenant, need codec.Need, rowSrc catalog.ReadSource, opts *Options, unordered bool, bm RowIDSet, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row codec.Row, size int) (bool, error)) error {
+	c, err := newScan(tx, acct, t, rowSrc, need, opts)
 	if err != nil {
 		return err
 	}

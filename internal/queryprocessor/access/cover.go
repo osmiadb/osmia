@@ -290,7 +290,7 @@ func (c *bitmapCover) row(tx source.ScanSource, src catalog.ReadSource, rowID id
 		}
 		values[r.spec.ColPos] = v
 	}
-	return codec.NewRow(values, key, rowID, false, nil), size, nil
+	return codec.NewCoverRow(values, key, rowID), size, nil
 }
 
 // reverseValue returns the value that enc, the encoded value of a 0x01 entry
@@ -383,5 +383,5 @@ func (c *entryCover) row(e *codec.EntryKeys, key []byte) (codec.Row, error) {
 		}
 		values[col.Pos] = v
 	}
-	return codec.NewRow(values, rowKey, 0, false, nil), nil
+	return codec.NewCoverRow(values, rowKey, 0), nil
 }

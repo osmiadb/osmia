@@ -589,7 +589,6 @@ func newLevelRun(shared runShared, acct *account.Statement) *run {
 		semis:     shared.semis,
 		wants:     shared.wants,
 		lacksLate: shared.lacksLate,
-		kvOnly:    false,
 	}
 	pages := &pageExecutor{
 		tx:      shared.tx,

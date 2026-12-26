@@ -155,8 +155,8 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, 700, colState{kv}); err != nil {
 		t.Fatal(err)
 	}
-	var rows []codec.Row
-	if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row codec.Row, _ int) (bool, error) {
+	var rows []codec.KVRow
+	if err := access.ScanKV(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, codec.Every(), nil, func(row codec.KVRow, _ int) (bool, error) {
 		rows = append(rows, row)
 		return true, nil
 	}); err != nil {
@@ -166,13 +166,13 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 		old := rows[r.IntN(len(rows))]
 		switch i % 3 {
 		case 0:
-			apply(rowwrite.Change{Old: &old, New: encode(row(old.Values[0].AsInt64()))})
+			apply(rowwrite.Change{Old: opt.Some(old), New: encode(row(old.Values()[0].AsInt64()))})
 		case 1:
-			apply(rowwrite.Change{Old: &old})
+			apply(rowwrite.Change{Old: opt.Some(old)})
 		default:
 			apply(rowwrite.Change{New: encode(row(int64(n + i)))})
 		}
-		rows = slices.DeleteFunc(rows, func(r codec.Row) bool { return r.Values[0].AsInt64() == old.Values[0].AsInt64() })
+		rows = slices.DeleteFunc(rows, func(r codec.KVRow) bool { return r.Values()[0].AsInt64() == old.Values()[0].AsInt64() })
 	}
 	if err := proj.MarkChanged(at, keyspace.NoTenant(), colState{kv}); err != nil {
 		t.Fatal(err)
@@ -969,7 +969,6 @@ func TestColumnarErrorPropagates(t *testing.T) {
 					semis:     nil,
 					wants:     nil,
 					lacksLate: nil,
-					kvOnly:    false,
 				}
 				if _, err := sc.columnar(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl}}}, allowSized, true); !errors.Is(err, want) {
 					t.Errorf("columnar(allowSized=%v, needProjected=true) = %v, want %v", allowSized, err, want)
@@ -1017,7 +1016,6 @@ func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
 		semis:     nil,
 		wants:     nil,
 		lacksLate: nil,
-		kvOnly:    false,
 	}
 	fold := sc.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
 

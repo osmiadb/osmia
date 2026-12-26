@@ -21,32 +21,34 @@ import (
 // this one wrote into them, so this one conflicts at its commit, and its
 // next run finds that row.
 
-// Conflict returns the row of t that has the values of the row row, from
-// Encode, in the columns of the key k of t: the primary key, or a unique
-// constraint. found is false when t has no such row. A row with NULL in a
-// column of a unique constraint conflicts with no row: two NULL values are
-// different. The row that Conflict returns has no value to write. It passes
-// each key that it reads through acct.
-func Conflict(tx TableWriter, acct *account.Statement, t codec.Table, k catalog.Key, row codec.Row) (old codec.Row, found bool, err error) {
+// Conflict returns the KV-decoded row of t that has the values of the row
+// row, from Encode, in the columns of the key k of t: the primary key, or a
+// unique constraint, decoding only the columns requested by need. found is
+// false when t has no such row. It passes each key that it reads through acct.
+func Conflict(tx TableWriter, acct *account.Statement, t codec.Table, k catalog.Key, row codec.Row, need codec.Need) (old codec.KVRow, found bool, err error) {
 	key := row.Key()
 	if k.Kind() != catalog.PrimaryKeyKind {
 		if key, err = uniqueRowKey(tx, acct, t, k, row); key == nil || err != nil {
-			return codec.Row{}, false, err
+			return codec.KVRow{}, false, err
 		}
 	}
 	value, found, err := tx.Get(codec.KeyOf(t, k), key)
 	if !found || err != nil {
-		return codec.Row{}, false, err
+		return codec.KVRow{}, false, err
 	}
 	if err := acct.Pass(len(key) + len(value)); err != nil {
-		return codec.Row{}, false, err
+		return codec.KVRow{}, false, err
 	}
 	acct.AddScanBytes(uint64(len(key) + len(value)))
-	values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
+	st, err := t.DecodeStored(bytes.Clone(key), value)
 	if err != nil {
-		return codec.Row{}, false, err
+		return codec.KVRow{}, false, err
 	}
-	return codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), true, nil
+	kv, err := st.Row(nil, need)
+	if err != nil {
+		return codec.KVRow{}, false, err
+	}
+	return kv, true, nil
 }
 
 // uniqueRowKey returns the key of the row of t whose entry of the unique

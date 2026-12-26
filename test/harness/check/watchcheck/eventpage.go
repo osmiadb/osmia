@@ -360,10 +360,15 @@ func buildEvalState(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bo
 			if sharedOnly != tbl.Shared {
 				continue
 			}
-			typed, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(kb, p.kvAfter[k])
+			stored, err := (codec.Table{TableRef: catalog.TableRef{Def: tbl}}).DecodeStored(kb, p.kvAfter[k])
 			if err != nil {
 				return fmt.Errorf("decode row of table %d: %w", tbl.ID, err)
 			}
+			kv, err := stored.Row(nil, codec.Every())
+			if err != nil {
+				return fmt.Errorf("decode row of table %d: %w", tbl.ID, err)
+			}
+			typed := kv.Values()
 			vals := make([]history.Value, len(typed))
 			for i, v := range typed {
 				vals[i], err = sqlmodel.ValueOf(v, tbl.Columns[i].Type)

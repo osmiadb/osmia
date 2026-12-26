@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -143,9 +144,9 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		t.Fatal(err)
 	}
 	for _, id := range changed {
-		var old codec.Row
-		if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r codec.Row, _ int) (bool, error) {
-			if r.Values[0].AsInt64() == id {
+		var old codec.KVRow
+		if err := access.ScanKV(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, codec.Every(), nil, func(r codec.KVRow, _ int) (bool, error) {
+			if r.Values()[0].AsInt64() == id {
 				old = r
 				return false, nil
 			}
@@ -154,7 +155,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 			t.Fatal(err)
 		}
 		rows[id] = rowOf(id, true)
-		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{Old: &old, New: encode(rows[id])}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{Old: opt.Some(old), New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -845,9 +846,9 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		t.Fatal(err)
 	}
 	for _, id := range changed {
-		var old codec.Row
-		if err := access.Scan(source.TransactionalScan(kv, kv), acct, it, access.Range{Key: catalog.PKKey()}, nil, nil, func(r codec.Row, _ int) (bool, error) {
-			if r.Values[0].AsInt64() == id {
+		var old codec.KVRow
+		if err := access.ScanKV(source.TransactionalScan(kv, kv), acct, it, access.Range{Key: catalog.PKKey()}, codec.Every(), nil, func(r codec.KVRow, _ int) (bool, error) {
+			if r.Values()[0].AsInt64() == id {
 				old = r
 				return false, nil
 			}
@@ -856,7 +857,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 			t.Fatal(err)
 		}
 		rows[id].d = 400 + id%7
-		if err := rowwrite.Apply(kv, acct, &it, "VALUES", rowwrite.Change{Old: &old, New: encode(rows[id])}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &it, "VALUES", rowwrite.Change{Old: opt.Some(old), New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}

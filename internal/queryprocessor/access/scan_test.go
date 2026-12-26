@@ -190,7 +190,7 @@ func TestAScanReadsItsRangesUpToTheRowAtWhichItStops(t *testing.T) {
 		if reverse {
 			scan = ScanReverse
 		}
-		err := scan(source.TransactionalScan(m, m), statementAccount(t), tbl, r, nil, nil, func(row codec.Row, _ int) (bool, error) {
+		err := scan(source.TransactionalScan(m, m), statementAccount(t), tbl, r, nil, codec.Every(), nil, func(row codec.Row, _ int) (bool, error) {
 			got = append(got, [2]types.Value{row.Values[0], row.Values[1]})
 			if len(got) == stop {
 				return false, fail
@@ -271,7 +271,7 @@ func TestAStoppedScanOfThePrimaryKeyReadsThePrefixThatItPassed(t *testing.T) {
 		if reverse {
 			do = ScanReverse
 		}
-		if err := do(source.TransactionalScan(m, m), acct, tbl, r, nil, nil, func(row codec.Row, _ int) (bool, error) {
+		if err := do(source.TransactionalScan(m, m), acct, tbl, r, nil, codec.Every(), nil, func(row codec.Row, _ int) (bool, error) {
 			ids = append(ids, row.Values[0].AsInt64())
 			return len(ids) < limit, nil
 		}); err != nil {
@@ -355,7 +355,7 @@ func TestAStoppedScanOfAUniqueConstraintReadsThePrefixThatItPassed(t *testing.T)
 		if c.reverse {
 			do = ScanReverse
 		}
-		if err := do(source.TransactionalScan(m, m), acct, tbl, r, c.cols, nil, func(row codec.Row, _ int) (bool, error) {
+		if err := do(source.TransactionalScan(m, m), acct, tbl, r, c.cols, codec.Every(), nil, func(row codec.Row, _ int) (bool, error) {
 			ks = append(ks, row.Values[1].AsInt64())
 			return len(ks) < 5, nil
 		}); err != nil {

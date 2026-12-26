@@ -119,12 +119,12 @@ func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 		t.Fatal(err)
 	}
 	if col == nil {
-		err = access.Scan(source.TransactionalScan(tx, tx), stmt, w.tbl, rng, nil, colSource("rows"), fn)
+		err = access.Scan(source.TransactionalScan(tx, tx), stmt, w.tbl, rng, nil, codec.Every(), colSource("rows"), fn)
 	} else {
 		var req colscan.SpanRequest
 		req, err = rng.SpanRequest(w.tbl, stmt)
 		if err == nil {
-			err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), &colscan.Options{Columnar: source.TransactionalColumnar(col)}, fn)
+			err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, codec.Every(), colSource("rows"), &colscan.Options{Columnar: source.TransactionalColumnar(col)}, fn)
 		}
 	}
 	if err != nil {
@@ -235,10 +235,15 @@ func TestADecodedRowHasTheTenantOfItsKey(t *testing.T) {
 	}
 	rows = turns
 	for _, k := range rows {
-		values, err := w.tbl.DecodeRow([]byte(k), w.values[k])
+		st, err := w.tbl.DecodeStored([]byte(k), w.values[k])
 		if err != nil {
 			t.Fatal(err)
 		}
+		kv, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := kv.Values()
 		_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(k), typestest.TenantTypeID)
 		if err != nil {
 			t.Fatal(err)

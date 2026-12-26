@@ -63,16 +63,16 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 		{"the primary key without a tenant ID", tenanted, pk, row(tenanted, 1, str("b"), 2, "t1"), 1, false},
 	} {
 		acct := statement(t)
-		old, found, err := Conflict(m, acct, c.tbl, c.key, *encoded(t, c.tbl, c.new))
+		old, found, err := Conflict(m, acct, c.tbl, c.key, *encoded(t, c.tbl, c.new), codec.Every())
 		switch {
 		case err != nil:
 			t.Errorf("%s: Conflict = %v", c.name, err)
 		case found != (c.want != 0):
 			t.Errorf("%s: Conflict found a row: %v, want %v", c.name, found, c.want != 0)
-		case found && old.Values[0].AsInt64() != c.want:
-			t.Errorf("%s: Conflict found the row %v, want the row %d", c.name, old.Values, c.want)
-		case found && !slices.Equal(old.Key(), encoded(t, c.tbl, old.Values).Key()):
-			t.Errorf("%s: Conflict found the row %v with the key %x, want the key of its values", c.name, old.Values, old.Key())
+		case found && old.Values()[0].AsInt64() != c.want:
+			t.Errorf("%s: Conflict found the row %v, want the row %d", c.name, old.Values(), c.want)
+		case found && !slices.Equal(old.Key(), encoded(t, c.tbl, old.Values()).Key()):
+			t.Errorf("%s: Conflict found the row %v with the key %x, want the key of its values", c.name, old.Values(), old.Key())
 		}
 		if c.want == 0 {
 			if got := acct.ScannedBytes(); got != 0 {
@@ -80,7 +80,7 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 			}
 			continue
 		}
-		rowKey := encoded(t, c.tbl, old.Values).Key()
+		rowKey := encoded(t, c.tbl, old.Values()).Key()
 		wantBytes := uint64(len(rowKey) + len(m.keys[string(rowKey)]))
 		if c.uniqueEntry {
 			tEntry := c.tbl

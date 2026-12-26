@@ -153,16 +153,30 @@ func cover(p Plan) {
 	}
 }
 
+// ReadColumnsIn returns the column positions in s.Table.Reads excluding
+// columns used only in omitted OPTIONAL items, or nil when s.Table.Reads is
+// nil (read every column).
+func (s *Scan) ReadColumnsIn(env *bind.Env) []int {
+	if s.Table.Reads == nil {
+		return nil
+	}
+	return s.filterOmitted(s.Table.Reads.Positions(), env)
+}
+
 // ColumnsIn returns the positions of Columns that a run in env reads: not
 // those that only the OPTIONAL items that the run omits read. A run reads
 // no key and no row for such a column, so a commit that changes it does
 // not conflict with the run.
 func (s *Scan) ColumnsIn(env *bind.Env) []int {
+	return s.filterOmitted(s.Columns, env)
+}
+
+func (s *Scan) filterOmitted(cols []int, env *bind.Env) []int {
 	omits := func(pos int) bool {
 		return s.Table.Reads.Omits(pos, func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) })
 	}
-	if !slices.ContainsFunc(s.Columns, omits) {
-		return s.Columns
+	if !slices.ContainsFunc(cols, omits) {
+		return cols
 	}
-	return slices.DeleteFunc(slices.Clone(s.Columns), omits)
+	return slices.DeleteFunc(slices.Clone(cols), omits)
 }

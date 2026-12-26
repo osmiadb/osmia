@@ -413,10 +413,23 @@ func checkFileRow(v *statemachine.View, tbl codec.Table, t *colTenantState, r *f
 		add("CL-1", "a .cpart file holds the row %d of the tenant %s, with the key %x, which the KV Store does not hold, and no mark names it", r.rowID, describeTenantOf(t.tn), key)
 		return false, nil
 	}
-	row, rowID, err := tbl.DecodeRowWithID(key, value)
+	nb := codec.NewNeed(len(tbl.Def.Columns))
+	for i, c := range tbl.Def.Columns {
+		got, ok := r.values[uint64(c.ID)]
+		vt := c.Type.ValueType()
+		if ok && projectedKind(vt.Kind()) == got.kind && uint8(vt.Scale()) == got.scale {
+			nb.Compare(i)
+		}
+	}
+	st, err := tbl.DecodeStored(key, value)
 	if err != nil {
 		return false, err
 	}
+	kv, err := st.Row(nil, nb.Build())
+	if err != nil {
+		return false, err
+	}
+	row, rowID := kv.Values(), kv.RowID()
 	if uint64(rowID) != r.rowID {
 		add("CL-1", "a .cpart file holds the row %d of the tenant %s, with the key %x, whose row in the KV Store has the Row ID %d", r.rowID, describeTenantOf(t.tn), key, rowID)
 		return false, nil
@@ -688,10 +701,15 @@ func encodeAgain(v *statemachine.View, tbl codec.Table, def *catalog.Table, f fi
 		if !found {
 			return false, fmt.Errorf("the row %d with the key %x is gone", fr.rowID, key)
 		}
-		row, _, err := tbl.DecodeRowWithID(key, value)
+		st, err := tbl.DecodeStored(key, value)
 		if err != nil {
 			return false, err
 		}
+		kv, err := st.Row(nil, codec.NewNeed(len(tbl.Def.Columns)).Compares(pos).Build())
+		if err != nil {
+			return false, err
+		}
+		row := kv.Values()
 		r.EncTenant, r.RowID, r.PK = []byte(fr.enc), ids.RowID(fr.rowID), fr.pk
 		r.KVBytes = uint32(account.RowMemorySize(len(key)+len(value), row))
 		r.Values = r.Values[:0]

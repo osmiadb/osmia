@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -78,7 +79,7 @@ func TestTheChecksOfOneStatementShareTheSourcesOfTheirReads(t *testing.T) {
 				if err := Apply(m, statement(t), &parent, "VALUES", Change{New: row}); err != nil {
 					t.Fatal(err)
 				}
-				olds[i] = Change{Old: row, N: i}
+				olds[i] = Change{Old: opt.Some(kvOf(t, parent, *row)), N: i}
 			}
 			m.resetCounters()
 			if err := Apply(m, statement(t), &parent, "DELETE", olds...); err != nil {
@@ -121,17 +122,17 @@ func TestTheChecksOfALinkToAUniqueConstraintSeeTheEndOfTheStatement(t *testing.T
 	err := Apply(m, statement(t), &child, "VALUES", Change{New: crow(12, types.StringValue("Z"))})
 	wantReason(t, "INSERT of a row that names no tuple", err, reasons.ReferenceViolation)
 
-	err = Apply(m, statement(t), &parent, "UPDATE", Change{Old: a, New: prow(1, types.StringValue("Q"))})
+	err = Apply(m, statement(t), &parent, "UPDATE", Change{Old: opt.Some(kvOf(t, parent, *a)), New: prow(1, types.StringValue("Q"))})
 	wantReason(t, "UPDATE of a tuple that a row names", err, reasons.DependentsExist)
-	err = Apply(m, statement(t), &parent, "DELETE", Change{Old: b})
+	err = Apply(m, statement(t), &parent, "DELETE", Change{Old: opt.Some(kvOf(t, parent, *b))})
 	wantReason(t, "DELETE of a row whose tuple a row names", err, reasons.DependentsExist)
 	a2, b2 := prow(1, types.StringValue("B")), prow(2, types.StringValue("A"))
-	if err := Apply(m, statement(t), &parent, "UPDATE", Change{Old: a, New: a2}, Change{Old: b, New: b2, N: 1}); err != nil {
+	if err := Apply(m, statement(t), &parent, "UPDATE", Change{Old: opt.Some(kvOf(t, parent, *a)), New: a2}, Change{Old: opt.Some(kvOf(t, parent, *b)), New: b2, N: 1}); err != nil {
 		t.Fatalf("UPDATE that swaps the tuples of two rows: %v", err)
 	}
 
 	m.resetCounters()
-	if err := Apply(m, statement(t), &parent, "DELETE", Change{Old: n}); err != nil {
+	if err := Apply(m, statement(t), &parent, "DELETE", Change{Old: opt.Some(kvOf(t, parent, *n))}); err != nil {
 		t.Fatalf("DELETE of a row whose tuple holds a NULL: %v", err)
 	}
 	for _, src := range m.readSources {
@@ -181,12 +182,12 @@ func TestApplyRowChecksTheTupleThatAChangeTakesAway(t *testing.T) {
 		}
 	}
 	me := row(1, "me", types.StringValue("me"))
-	if err := ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: self, New: me}); err != nil {
+	if err := ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(kvOf(t, cats, *self)), New: me}); err != nil {
 		t.Fatalf("ApplyRow of a row that names its own tuple and changes both: %v", err)
 	}
-	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: root, New: row(2, "top", types.Null())})
+	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(kvOf(t, cats, *root)), New: row(2, "top", types.Null())})
 	wantReason(t, "ApplyRow of a tuple that another row names", err, reasons.DependentsExist)
-	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: me, New: row(1, "new", types.StringValue("me"))})
+	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(kvOf(t, cats, *me)), New: row(1, "new", types.StringValue("me"))})
 	wantReason(t, "ApplyRow of a row that keeps naming the tuple that it gives up", err, reasons.DependentsExist)
 }
 
@@ -211,7 +212,7 @@ func TestTheChecksOfApplyRowShareOneSourceForEachReadOfALink(t *testing.T) {
 	m.resetCounters()
 	acct := statement(t)
 	for i, r := range old {
-		if err := ApplyRow(m, acct, &parent, "UPDATE", Change{Old: r, New: prow(int64(i+1), codes[i]+"2"), N: i}); err != nil {
+		if err := ApplyRow(m, acct, &parent, "UPDATE", Change{Old: opt.Some(kvOf(t, parent, *r)), New: prow(int64(i+1), codes[i]+"2"), N: i}); err != nil {
 			t.Fatal(err)
 		}
 	}

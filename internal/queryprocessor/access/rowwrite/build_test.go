@@ -248,23 +248,32 @@ func TestARowWithoutAFieldOfAnAddedColumnReadsTheValueOfTheRowsBeforeIt(t *testi
 		{"an empty STRING", nullString, types.StringValue("")},
 	} {
 		next := codec.Prepare(catalog.TableRef{Def: withAdded(t, tbl, c.typ, c.origin), Name: tbl.Name})
-		got, err := next.DecodeRow(row.Key(), row.Value())
+		st, err := next.DecodeStored(row.Key(), row.Value())
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
+		kv, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		got := kv.Values()
 		if !types.Equal(got[4], c.origin) || got[4].IsNull() != c.origin.IsNull() {
 			t.Errorf("%s: the added column reads %v, want %v", c.name, got[4], c.origin)
 		}
 	}
 	next := codec.Table{TableRef: catalog.TableRef{Def: withAdded(t, tbl, nullInt64, types.Int64Value(7)), Name: tbl.Name}}
 	explicit := encoded(t, next, append(values[:4:4], types.Null()))
-	if got, err := next.DecodeRow(explicit.Key(), explicit.Value()); err != nil || !got[4].IsNull() {
-		t.Errorf("a row with an explicit NULL reads %v, %v, want NULL", got, err)
+	stExp, err := next.DecodeStored(explicit.Key(), explicit.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := stExp.Row(nil, codec.Every()); err != nil || !got.Values()[4].IsNull() {
+		t.Errorf("a row with an explicit NULL reads %v, %v, want NULL", got.Values(), err)
 	}
 	broken := withAdded(t, tbl, int64Type, types.Int64Value(7))
 	broken.Columns[4].OriginDefault = []byte{3, 1}
-	if _, err := (codec.Table{TableRef: catalog.TableRef{Def: broken}}).DecodeRow(row.Key(), row.Value()); err == nil {
-		t.Error("DecodeRow with broken bytes of the rows before a column: no error")
+	if _, err := (codec.Table{TableRef: catalog.TableRef{Def: broken}}).DecodeStored(row.Key(), row.Value()); err == nil {
+		t.Error("DecodeStored with broken bytes of the rows before a column: no error")
 	}
 }
 
@@ -390,11 +399,15 @@ func (w *run) begin(t *testing.T) {
 	w.ids = map[int64]bool{}
 	for k, v := range w.base {
 		if bytes.HasPrefix([]byte(k), tablekey.TableRowGroupSpan(w.tbl.Def.ID).Start) {
-			values, err := w.tbl.DecodeRow([]byte(k), v)
+			st, err := w.tbl.DecodeStored([]byte(k), v)
 			if err != nil {
 				t.Fatal(err)
 			}
-			w.ids[values[0].AsInt64()] = true
+			kv, err := st.Row(nil, codec.Every())
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.ids[kv.Values()[0].AsInt64()] = true
 		}
 	}
 }
@@ -409,8 +422,8 @@ func (w *run) apply(t *testing.T, c Change) {
 	if err := Apply(w.tx, stmt, &w.tbl, "VALUES", c); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if c.Old != nil {
-		delete(w.ids, c.Old.Values[0].AsInt64())
+	if old, ok := c.Old.Get(); ok {
+		delete(w.ids, old.Values()[0].AsInt64())
 	}
 	if c.New != nil {
 		w.ids[c.New.Values[0].AsInt64()] = true
@@ -418,7 +431,7 @@ func (w *run) apply(t *testing.T, c Change) {
 }
 
 // current returns the row with the ID id as the transaction reads it.
-func (w *run) current(t *testing.T, id int64) *codec.Row {
+func (w *run) current(t *testing.T, id int64) codec.KVRow {
 	t.Helper()
 	key, err := w.tbl.RowKey([]types.Value{types.Int64Value(id)})
 	if err != nil {
@@ -428,12 +441,15 @@ func (w *run) current(t *testing.T, id int64) *codec.Row {
 	if err != nil || !found {
 		t.Fatalf("Lookup of the row %d: %v, %v", id, found, err)
 	}
-	values, rowID, err := w.tbl.DecodeRowWithID(key, v)
+	st, err := w.tbl.DecodeStored(key, v)
 	if err != nil {
 		t.Fatal(err)
 	}
-	row := codec.NewRow(values, key, rowID, false, nil)
-	return &row
+	row, err := st.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row
 }
 
 // random writes n statements that each change one row of the rows of the
@@ -469,15 +485,15 @@ func (w *run) random(t *testing.T, r *rand.Rand, n int, once bool) {
 				to = next
 			}
 			values := itemRow(r, to)
-			values[3] = old.Values[3]
+			values[3] = old.Values()[3]
 			if r.IntN(2) == 0 {
 				values[3] = types.StringValue(fmt.Sprintf("u%d", next))
 			}
-			w.apply(t, Change{Old: old, New: encoded(t, w.tbl, values)})
+			w.apply(t, Change{Old: opt.Some(old), New: encoded(t, w.tbl, values)})
 			touched[id], touched[to] = true, true
 		case 3:
 			id := ids[r.IntN(len(ids))]
-			w.apply(t, Change{Old: w.current(t, id)})
+			w.apply(t, Change{Old: opt.Some(w.current(t, id))})
 			touched[id] = true
 		}
 	}
@@ -663,7 +679,7 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 		w := newWrites(t, c.tbl, r, 1, 2, 3, 4)
 		w.random(t, r, 8, true)
 		w.apply(t, Change{New: encoded(t, c.tbl, itemRow(r, 50))})
-		w.apply(t, Change{Old: w.current(t, slices.Min(slices.Collect(maps.Keys(w.ids))))})
+		w.apply(t, Change{Old: opt.Some(w.current(t, slices.Min(slices.Collect(maps.Keys(w.ids)))))})
 		req, again, err := w.commit(t, c.def)
 		if err != nil {
 			t.Fatalf("%s: BuildAgain: %v", c.name, err)
@@ -715,11 +731,11 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 	tbl := items(t)
 	w := newWrites(t, tbl, r, 1, 2)
 	old1 := w.current(t, 1)
-	moved := slices.Clone(old1.Values)
+	moved := slices.Clone(old1.Values())
 	moved[0] = types.Int64Value(11)
-	w.apply(t, Change{Old: old1, New: encoded(t, tbl, moved)})
+	w.apply(t, Change{Old: opt.Some(old1), New: encoded(t, tbl, moved)})
 	updated := w.current(t, 2)
-	w.apply(t, Change{Old: updated, New: encoded(t, tbl, updated.Values)})
+	w.apply(t, Change{Old: opt.Some(updated), New: encoded(t, tbl, updated.Values())})
 	inserted := itemRow(r, 3)
 	w.apply(t, Change{New: encoded(t, tbl, inserted)})
 
@@ -740,10 +756,15 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		values, err := next.DecodeRow(key, state[string(key)])
+		st, err := next.DecodeStored(key, state[string(key)])
 		if err != nil {
 			t.Fatalf("the row %d: %v", id, err)
 		}
+		kv, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatalf("the row %d: %v", id, err)
+		}
+		values := kv.Values()
 		if !types.Equal(values[4], want) {
 			t.Errorf("the row %d has %v in the added column, want %v", id, values[4], want)
 		}
@@ -782,7 +803,7 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.tx.UseTable(tbl.Def.ID, "public", "items", identOf("public", "items"))
-	w.apply(t, Change{Old: w.current(t, 1)})
+	w.apply(t, Change{Old: opt.Some(w.current(t, 1))})
 	_, _, err := w.commit(t, linked(tbl.Def, true))
 	d, ok := errors.AsType[txn.DefinitionChanged](err)
 	if !ok || !d.Read.Named || !d.Read.Name.Definition || d.Read.Name.Object != "items" || d.Read.Step != 0 {
@@ -794,14 +815,14 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.tx.UseTable(tbl.Def.ID, "public", "items", identOf("public", "items"))
-	w.apply(t, Change{Old: w.current(t, 1)})
+	w.apply(t, Change{Old: opt.Some(w.current(t, 1))})
 	if _, _, err := w.commit(t, linked(tbl.Def, false)); err != nil {
 		t.Errorf("BuildAgain after a delete and a new default link: %v", err)
 	}
 
 	w = newWrites(t, tbl, r, 1, 2)
 	old := w.current(t, 1)
-	w.apply(t, Change{Old: old, New: encoded(t, tbl, old.Values)})
+	w.apply(t, Change{Old: opt.Some(old), New: encoded(t, tbl, old.Values())})
 	w.apply(t, Change{New: encoded(t, tbl, itemRow(r, 9))})
 	if _, _, err := w.commit(t, linked(tbl.Def, true)); err != nil {
 		t.Errorf("BuildAgain after an INSERT and an UPDATE of the key: %v", err)
@@ -818,23 +839,31 @@ func TestANewLinkToAUniqueConstraintConflictsWithAChangeOfItsTuple(t *testing.T)
 	r := rand.New(rand.NewPCG(5, 0x756e71))
 	tbl := items(t)
 	uid := tbl.Def.Uniques[0].ID
-	with := func(old *codec.Row, col int, v types.Value) *codec.Row {
-		values := slices.Clone(old.Values)
+	with := func(old codec.KVRow, col int, v types.Value) *codec.Row {
+		values := slices.Clone(old.Values())
 		values[col] = v
 		return encoded(t, tbl, values)
 	}
 	for _, c := range []struct {
 		name     string
-		change   func(old *codec.Row) Change
+		change   func(old codec.KVRow) Change
 		def      *catalog.Table
 		conflict bool
 	}{
-		{"a change of the tuple", func(old *codec.Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, true, uid), true},
-		{"a change of the tuple to NULL", func(old *codec.Row) Change { return Change{Old: old, New: with(old, 3, types.Null())} }, linkedTo(tbl.Def, true, uid), true},
-		{"a delete", func(old *codec.Row) Change { return Change{Old: old} }, linkedTo(tbl.Def, true, uid), true},
-		{"a change of another column", func(old *codec.Row) Change { return Change{Old: old, New: with(old, 4, types.StringValue("z"))} }, linkedTo(tbl.Def, true, uid), false},
-		{"a change of the tuple and a link to the primary key", func(old *codec.Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, true, 0), false},
-		{"a change of the tuple and a default link", func(old *codec.Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, false, uid), false},
+		{"a change of the tuple", func(old codec.KVRow) Change {
+			return Change{Old: opt.Some(old), New: with(old, 3, types.StringValue("z"))}
+		}, linkedTo(tbl.Def, true, uid), true},
+		{"a change of the tuple to NULL", func(old codec.KVRow) Change { return Change{Old: opt.Some(old), New: with(old, 3, types.Null())} }, linkedTo(tbl.Def, true, uid), true},
+		{"a delete", func(old codec.KVRow) Change { return Change{Old: opt.Some(old)} }, linkedTo(tbl.Def, true, uid), true},
+		{"a change of another column", func(old codec.KVRow) Change {
+			return Change{Old: opt.Some(old), New: with(old, 4, types.StringValue("z"))}
+		}, linkedTo(tbl.Def, true, uid), false},
+		{"a change of the tuple and a link to the primary key", func(old codec.KVRow) Change {
+			return Change{Old: opt.Some(old), New: with(old, 3, types.StringValue("z"))}
+		}, linkedTo(tbl.Def, true, 0), false},
+		{"a change of the tuple and a default link", func(old codec.KVRow) Change {
+			return Change{Old: opt.Some(old), New: with(old, 3, types.StringValue("z"))}
+		}, linkedTo(tbl.Def, false, uid), false},
 	} {
 		w := newWrites(t, tbl, r, 1, 2)
 		if _, err := w.tx.BeginStatement(0); err != nil {

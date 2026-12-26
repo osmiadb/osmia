@@ -115,12 +115,22 @@ func JSONValue(d jsonvalue.Doc) Value {
 // order. The value keeps elems, so the caller does not change them. An
 // element of an Array is not NULL, and the elements have one type: Check
 // and TypeOf refuse other values.
-func ArrayValue(elems []Value) Value { return Value{kind: Array, elems: elems} }
+func ArrayValue(elems []Value) Value {
+	for _, e := range elems {
+		e.rejectHole()
+	}
+	return Value{kind: Array, elems: elems}
+}
 
 // StructValue returns the Struct value whose fields have the values fields,
 // in the order of the fields. The value keeps fields, so the caller does not
 // change them.
-func StructValue(fields []Value) Value { return Value{kind: Struct, elems: fields} }
+func StructValue(fields []Value) Value {
+	for _, f := range fields {
+		f.rejectHole()
+	}
+	return Value{kind: Struct, elems: fields}
+}
 
 // MapValue returns the Map value with the entries of keys and values: the
 // key keys[i] has the value values[i]. The value has the entries in the
@@ -164,10 +174,16 @@ func MapValue(keys, values []Value) (Value, error) {
 }
 
 // IsNull reports whether v is NULL.
-func (v Value) IsNull() bool { return v.kind == 0 }
+func (v Value) IsNull() bool {
+	v.rejectHole()
+	return v.kind == 0
+}
 
 // Kind returns the kind of v. It is the zero Kind for NULL.
-func (v Value) Kind() Kind { return v.kind }
+func (v Value) Kind() Kind {
+	v.rejectHole()
+	return v.kind
+}
 
 // AsBool returns the truth value of v. It panics when v is not a BOOL value,
 // and so does each other As method for a value of another kind.
@@ -281,6 +297,7 @@ func (v Value) Entry(i int) (key, value Value) {
 // of the fields of a Struct, or of the keys and the values of a Map. It is 0
 // for NULL and for the other kinds, whose values have a fixed size.
 func (v Value) Len() int {
+	v.rejectHole()
 	if v.kind.IsComposite() {
 		return len(v.elems)
 	}
@@ -289,6 +306,7 @@ func (v Value) Len() int {
 
 // must panics when v does not have the kind k.
 func (v Value) must(k Kind) {
+	v.rejectHole()
 	if v.kind != k {
 		// Precondition: callers invoke each accessor only on a Value of kind k.
 		panic(fmt.Sprintf("types: a value of the kind %s is used as a value of the kind %s", v.kindName(), k))
@@ -309,6 +327,8 @@ func (v Value) kindName() string {
 // values compare as bytes, and UUID values as unsigned 128-bit integers.
 // This order is the order of the encodings of the values in a key.
 func Compare(a, b Value) int {
+	a.rejectHole()
+	b.rejectHole()
 	if a.kind != b.kind || !a.kind.Ordered() {
 		// Precondition: callers compare non-NULL values of the same ordered kind.
 		panic(fmt.Sprintf("types: compare a value of the kind %s with a value of the kind %s", a.kindName(), b.kindName()))

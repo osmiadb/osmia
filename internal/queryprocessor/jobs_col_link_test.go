@@ -127,10 +127,11 @@ func TestOnlineAddColumnAllModesScopesAndPKOrder(t *testing.T) {
 	if !found5 {
 		t.Fatal("row 5 missing before explicit NULL seed")
 	}
-	_, row5ID, err := ctWO.DecodeRowWithID(k5Old, raw5Old)
+	st5, err := ctWO.DecodeStored(k5Old, raw5Old)
 	if err != nil {
 		t.Fatal(err)
 	}
+	row5ID := st5.RowID()
 	r5, err := codec.Encode(ctWO, []types.Value{types.Int64Value(5), types.Int64Value(50), types.Null()})
 	if err != nil {
 		t.Fatal(err)
@@ -153,10 +154,15 @@ func TestOnlineAddColumnAllModesScopesAndPKOrder(t *testing.T) {
 		if !found {
 			t.Fatalf("row %d missing", id)
 		}
-		vals, _, missing, derr := ctWO.DecodeRowWithMissing(k, raw)
+		st, derr := ctWO.DecodeStored(k, raw)
 		if derr != nil {
 			t.Fatal(derr)
 		}
+		kvRow, derr := st.Row(nil, codec.Every())
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		vals, missing := kvRow.Values(), kvRow.Missing()
 		if slices.Contains(missing, uColID) {
 			t.Errorf("row %d missing u after StageWriteOnly write", id)
 		}
@@ -834,9 +840,17 @@ func TestOnlineAddColumnNominalTypesTypeUsersAndBuildAgain(t *testing.T) {
 	if !found2 {
 		t.Fatal("row 2 missing after buildAgain Generated")
 	}
-	vals2, _, missing2, err := ctGen.DecodeRowWithMissing(k2, raw2)
-	if err != nil || len(missing2) != 0 || vals2[2].AsInt64() != 100 {
-		t.Fatalf("row 2 after buildAgain Generated = (vals=%v missing=%v err=%v), want g=100", vals2, missing2, err)
+	st2, err := ctGen.DecodeStored(k2, raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv2, err := st2.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals2, missing2 := kv2.Values(), kv2.Missing()
+	if len(missing2) != 0 || vals2[2].AsInt64() != 100 {
+		t.Fatalf("row 2 after buildAgain Generated = (vals=%v missing=%v), want g=100", vals2, missing2)
 	}
 	// Finish Generated job before next column job.
 	tasksGen, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
@@ -883,9 +897,17 @@ func TestOnlineAddColumnNominalTypesTypeUsersAndBuildAgain(t *testing.T) {
 	if !found3 {
 		t.Fatal("row 3 missing after buildAgain AllocAuto")
 	}
-	vals3, _, missing3, err := ctAuto.DecodeRowWithMissing(k3, raw3)
-	if err != nil || len(missing3) != 0 || vals3[3].AsInt64() != 1 {
-		t.Fatalf("row 3 after buildAgain AllocAuto = (vals=%v missing=%v err=%v), want seq=1", vals3, missing3, err)
+	st3, err := ctAuto.DecodeStored(k3, raw3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv3, err := st3.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals3, missing3 := kv3.Values(), kv3.Missing()
+	if len(missing3) != 0 || vals3[3].AsInt64() != 1 {
+		t.Fatalf("row 3 after buildAgain AllocAuto = (vals=%v missing=%v), want seq=1", vals3, missing3)
 	}
 	// Verify persisted 0x04 AutoIncrementKey counter in storage view.
 	mk, err := rowwrite.Counter(ctAuto, defAuto.Columns[3], vals3)
@@ -950,9 +972,17 @@ func TestOnlineAddColumnNominalTypesTypeUsersAndBuildAgain(t *testing.T) {
 	if !found5 {
 		t.Fatal("row 5 missing after buildAgain nominal DEFAULT")
 	}
-	vals5, _, missing5, err := ctFinal.DecodeRowWithMissing(k5, raw5)
-	if err != nil || len(missing5) != 0 || vals5[4].IsNull() {
-		t.Fatalf("row 5 after buildAgain nominal DEFAULT = (vals=%v missing=%v err=%v), want non-NULL u", vals5, missing5, err)
+	st5f, err := ctFinal.DecodeStored(k5, raw5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv5f, err := st5f.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals5, missing5 := kv5f.Values(), kv5f.Missing()
+	if len(missing5) != 0 || vals5[4].IsNull() {
+		t.Fatalf("row 5 after buildAgain nominal DEFAULT = (vals=%v missing=%v), want non-NULL u", vals5, missing5)
 	}
 }
 
@@ -1015,9 +1045,17 @@ func TestWriteOnlyNoopUpdateAndUpsertChangedCount(t *testing.T) {
 		if !ok {
 			t.Fatalf("noop_d row %d missing", id)
 		}
-		vals, _, missing, derr := ctD.DecodeRowWithMissing(k, raw)
-		if derr != nil || slices.Contains(missing, uColID) || vals[2].IsNull() {
-			t.Fatalf("noop_d row %d hidden DEFAULT not filled: vals=%v missing=%v err=%v", id, vals, missing, derr)
+		st, derr := ctD.DecodeStored(k, raw)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		kvRow, derr := st.Row(nil, codec.Every())
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		vals, missing := kvRow.Values(), kvRow.Missing()
+		if slices.Contains(missing, uColID) || vals[2].IsNull() {
+			t.Fatalf("noop_d row %d hidden DEFAULT not filled: vals=%v missing=%v", id, vals, missing)
 		}
 	}
 	rsChg, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
@@ -1072,9 +1110,17 @@ func TestWriteOnlyNoopUpdateAndUpsertChangedCount(t *testing.T) {
 		if !ok {
 			t.Fatalf("noop_g row %d missing", id)
 		}
-		vals, _, missing, derr := ctG.DecodeRowWithMissing(k, raw)
-		if derr != nil || slices.Contains(missing, gColID) || vals[2].AsInt64() != 20 {
-			t.Fatalf("noop_g row %d hidden GENERATED not filled: vals=%v missing=%v err=%v", id, vals, missing, derr)
+		st, derr := ctG.DecodeStored(k, raw)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		kvRow, derr := st.Row(nil, codec.Every())
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		vals, missing := kvRow.Values(), kvRow.Missing()
+		if slices.Contains(missing, gColID) || vals[2].AsInt64() != 20 {
+			t.Fatalf("noop_g row %d hidden GENERATED not filled: vals=%v missing=%v", id, vals, missing)
 		}
 	}
 }

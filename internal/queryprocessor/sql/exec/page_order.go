@@ -174,7 +174,7 @@ func (pe *pageExecutor) keyRangePageScan(kind pageKind, pp *plan.PagePlan, left 
 		if opts.Where, chooseErr = pe.semis.chooseBitmap(pp.Scan, localWhere, semis, env, pe.acct, pe.semis.pageCount(pp.Scan, rng, src, opts)); chooseErr != nil {
 			return pageEnd{}, chooseErr
 		}
-		res, scanErr := access.ScanPage(pe.tx.scanSource(), pe.acct, pe.tables.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
+		res, scanErr := access.ScanPage(pe.tx.scanSource(), pe.acct, pe.tables.table(pp.Scan.Table.TableRef), rng, readNeed(pp.Scan, env), src, opts, fn)
 		return scanPageEnd(res), scanErr
 	}
 	return readyPageScan{scan: scan, clean: scope.release}, nil
@@ -210,11 +210,12 @@ func (pe *pageExecutor) orderPageScan(kind orderScanKind, pp *plan.PagePlan, lef
 			break
 		}
 		configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
+		need := readNeed(pp.Scan, env)
 		where = opts.Where
 		setW = func(w access.BitmapPredicate) { opts.Where = w }
 		count = func() bitmapCount { return pe.semis.bitmapPageCount(pp.Scan, opts) }
 		run = func(fn pageRowFunc) (access.BitmapPageResult, error) {
-			return access.ScanBitmapPage(pe.tx.scanSource(), pe.acct, pe.tables.table(pp.Scan.Table.TableRef), opts, fn)
+			return access.ScanBitmapPage(pe.tx.scanSource(), pe.acct, pe.tables.table(pp.Scan.Table.TableRef), need, opts, fn)
 		}
 	case orderCrossLinkScan:
 		var opts access.CrossLinkPageOptions
@@ -223,11 +224,12 @@ func (pe *pageExecutor) orderPageScan(kind orderScanKind, pp *plan.PagePlan, lef
 			break
 		}
 		configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
+		need := readNeed(pp.Scan, env)
 		where = opts.Where
 		setW = func(w access.BitmapPredicate) { opts.Where = w }
 		count = func() bitmapCount { return pe.semis.crossLinkPageCount(pp.Scan, opts) }
 		run = func(fn pageRowFunc) (access.BitmapPageResult, error) {
-			return access.ScanCrossLinkPage(pe.tx.scanSource(), pe.acct, pe.tables.table(pp.Scan.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
+			return access.ScanCrossLinkPage(pe.tx.scanSource(), pe.acct, pe.tables.table(pp.Scan.Table.TableRef), need, opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
 				return fn(row, size)
 			})
 		}

@@ -191,7 +191,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 		var ids []int64
 		switch name {
 		case "bitmap_forward", "bitmap_topk":
-			_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), origins, BitmapPageOptions{
+			_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), origins, codec.Every(), BitmapPageOptions{
 				OrderIndexID:   oGrpIdx,
 				Desc:           false,
 				NullsFirst:     false,
@@ -219,7 +219,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 			})
 			return ids, err
 		default:
-			_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), statement(t), origins, CrossLinkPageOptions{
+			_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), statement(t), origins, codec.Every(), CrossLinkPageOptions{
 				Hop:          hop,
 				OrderIndexID: tGrpIdx,
 				Desc:         false,
@@ -387,7 +387,7 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 			run := func(residual bool, fn func(id int64) PageAction) ([]int64, int64) {
 				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				var got []int64
-				_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
+				_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, codec.Every(), CrossLinkPageOptions{
 					Hop:          hop,
 					OrderIndexID: tGrpIdx,
 					Desc:         false,
@@ -640,10 +640,15 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 						if err != nil || !found {
 							t.Fatalf("Lookup(%x): found=%v err=%v", rowKey, found, err)
 						}
-						vals, _, err := origins.DecodeRowWithID(rowKey, rowVal)
+						st, err := origins.DecodeStored(rowKey, rowVal)
 						if err != nil {
 							return err
 						}
+						kvRow, err := st.Row(nil, codec.Every())
+						if err != nil {
+							return err
+						}
+						vals := kvRow.Values()
 						if keptSet[vals[1].AsString()] {
 							keptHeld += int64(account.BitmapOrderEntryOverhead + len(key) + len(pkBytes))
 						}
@@ -661,10 +666,15 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := tx.Scan(nil, rowSpan.Start, rowSpan.End, func(key, val []byte) error {
-						vals, _, err := origins.DecodeRowWithID(key, val)
+						st, err := origins.DecodeStored(key, val)
 						if err != nil {
 							return err
 						}
+						kvRow, err := st.Row(nil, codec.Every())
+						if err != nil {
+							return err
+						}
+						vals := kvRow.Values()
 						if keptSet[vals[1].AsString()] {
 							keptHeld += int64(account.BitmapOrderEntryOverhead + len(key) + len(val))
 						}
@@ -682,7 +692,7 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 					got         []string
 					callbackMem int64
 				)
-				_, err = ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
+				_, err = ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, codec.Every(), CrossLinkPageOptions{
 					Hop:          hop,
 					OrderIndexID: tGrpIdx,
 					Desc:         false,

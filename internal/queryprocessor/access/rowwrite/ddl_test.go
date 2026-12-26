@@ -121,22 +121,28 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spans) != 8 {
-		t.Fatalf("PURGE TENANT built %d spans, want 8: the idempotency keys, tenant_stats, plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
+	if len(spans) != 11 {
+		t.Fatalf("PURGE TENANT built %d spans, want 11: the idempotency keys, tenant_stats, tenant_job (0x28), active_dml_job (0x2a), job_data (0x2b), plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
 	}
-	idempotency, err := keyspace.IdempotencyKeySpan(keyspace.ForTenant(typestest.TenantTypeID, "7").Scope())
-	if err != nil {
-		t.Fatal(err)
+	scope := keyspace.ForTenant(typestest.TenantTypeID, "7").Scope()
+	wantPrefix := []struct {
+		name string
+		fn   func(keyspace.Scope) (keyspace.Span, error)
+	}{
+		{"idempotency keys", keyspace.IdempotencyKeySpan},
+		{"tenant_stats", keyspace.TenantStatsSpan},
+		{"tenant_job (0x28)", keyspace.TenantJobSpan},
+		{"active_dml_job (0x2a)", keyspace.ActiveDmlJobSpan},
+		{"job_data (0x2b)", keyspace.JobDataSpan},
 	}
-	if !bytes.Equal(spans[0].Start, idempotency.Start) || !bytes.Equal(spans[0].End, idempotency.End) {
-		t.Errorf("the first span is [%x, %x), want the idempotency keys of the tenant [%x, %x)", spans[0].Start, spans[0].End, idempotency.Start, idempotency.End)
-	}
-	tenantStats, err := keyspace.TenantStatsSpan(keyspace.ForTenant(typestest.TenantTypeID, "7").Scope())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(spans[1].Start, tenantStats.Start) || !bytes.Equal(spans[1].End, tenantStats.End) {
-		t.Errorf("the second span is [%x, %x), want the tenant_stats keys of the tenant [%x, %x)", spans[1].Start, spans[1].End, tenantStats.Start, tenantStats.End)
+	for i, wp := range wantPrefix {
+		want, err := wp.fn(scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(spans[i].Start, want.Start) || !bytes.Equal(spans[i].End, want.End) {
+			t.Errorf("span[%d] is [%x, %x), want %s [%x, %x)", i, spans[i].Start, spans[i].End, wp.name, want.Start, want.End)
+		}
 	}
 	holds := func(key []byte) bool {
 		return slices.ContainsFunc(spans, func(s keyspace.Span) bool { return s.Contains(key) })

@@ -245,32 +245,6 @@ type CatalogDDLContext interface {
 	DeferDDLCheck(fn func(catalog.Reader) error)
 }
 
-// TenantAdminContext is the write capability for tenant purge and fence
-// administration statements.
-type TenantAdminContext interface {
-	// CheckLive returns the first failure of the transaction, or checks that
-	// the request was not canceled and the snapshot has not expired.
-	CheckLive() error
-	// UncommittedDrainOps returns read-only projections of the uncommitted
-	// event operations of the transaction in statement order.
-	UncommittedDrainOps() []txn.DrainOp
-	// DeleteRanges removes the ranges that r builds in the catalog of the
-	// transaction. The commit builds them again in the catalog of the
-	// commit when the catalog changed after the snapshot.
-	DeleteRanges(r txn.Ranges) error
-	// PurgeStreams deletes the events and the outbox of the tenant tn in
-	// each Stream and Queue of its tenant type in the catalog of the
-	// commit. Without force, the commit fails with TENANT_NOT_DRAINED when
-	// the tenant has events that are not finished.
-	PurgeStreams(tn tenant.Key, force bool)
-	// FenceTenant records that the statement is FENCE TENANT in the form
-	// step, with the fence ID replace of REPLACE, and UnfenceTenant that
-	// it is UNFENCE TENANT in the form step. The commit decides the fence
-	// of the tenant of the transaction with them.
-	FenceTenant(step commitrequest.FenceStep, replace [16]byte) error
-	UnfenceTenant(step commitrequest.UnfenceStep) error
-}
-
 // Txn is the transaction in which a statement that writes runs.
 type Txn interface {
 	access.EventReader

@@ -11,8 +11,10 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -391,6 +393,9 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if appliedErr != nil {
 			return commitResult{}, appliedErr
 		}
+		if err := afterTenantCommit(ctx, p, req, purged); err != nil {
+			return commitResult{}, err
+		}
 		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
 		ver := logentry.LSN(req.BaseCatalogVersion)
 		if req.CatalogChange.IsSome() {
@@ -418,6 +423,44 @@ func commitUnknownErr(err error) error {
 		return err
 	}
 	return dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")
+}
+
+// afterTenantCommit runs local chunk-drain barriers and eager Meta job lease
+// reconciliation after a tenant fence, UNFENCE FORCE, or PURGE TENANT commit
+// has been durably applied on this shard.
+func afterTenantCommit(ctx context.Context, p *Processor, req commitrequest.Request, purged bool) error {
+	if p.jobBarrier != nil {
+		switch {
+		case req.FenceTransition.Fence != commitrequest.NoFenceStep || purged:
+			if err := p.jobBarrier.CancelAndWaitTenant(ctx, req.Tenant); err != nil {
+				return err
+			}
+		case req.FenceTransition.Unfence == commitrequest.UnfenceForce:
+			for _, m := range req.Mutations {
+				put, ok := m.(logentry.TablePut)
+				if !ok || !bytes.HasPrefix(put.Key, keys.ActiveDmlJob.Tag()) {
+					continue
+				}
+				rec, err := jobfmt.DecodeJobRecord(put.Value)
+				if err != nil {
+					return dberr.Internal(err)
+				}
+				if rec.State() == jobfmt.JobStatePaused {
+					if err := p.jobBarrier.CancelAndWaitJob(ctx, rec.ID, rec.StopSeq); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if purged && p.leases != nil {
+		// PURGE TENANT is already durable and applied on this shard. A failed
+		// eager Meta lease sync must not fail the committed purge; Meta lazily
+		// reconciles stale 0x29 leases on the next DROP TABLE or cross-tenant
+		// DML slot check.
+		_, _ = p.leases.Reconcile(ctx)
+	}
+	return nil
 }
 
 // buildAgain returns req, the request of tx, with the writes of tx built

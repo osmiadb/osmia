@@ -79,13 +79,13 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 	var (
 		plan       removePlan
 		checkErr   error
-		toFail     error
+		toFail     opt.Val[breakage]
 		skipRem    bool
 		noRemovals bool
 	)
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		var closeTails []detachedWriter
@@ -106,29 +106,29 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 	if checkErr != nil {
 		return nil, false, false, checkErr
 	}
-	if toFail != nil {
-		return nil, false, false, s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return nil, false, false, s.drain(b)
 	}
 	if skipRem {
 		if err := s.disk.closeDetached(plan.closeTails); err != nil {
-			return nil, sealed, false, s.disk.fail(err)
+			return nil, sealed, false, s.fail(err)
 		}
 		return nil, sealed, false, nil
 	}
 	if noRemovals {
 		if err := s.disk.closeDetached(plan.closeTails); err != nil {
-			return nil, sealed, false, s.disk.fail(err)
+			return nil, sealed, false, s.fail(err)
 		}
 		return jobs, sealed, false, nil
 	}
 
 	if err := s.disk.execRemove(&plan); err != nil {
-		return nil, sealed, false, s.disk.fail(err)
+		return nil, sealed, false, s.fail(err)
 	}
 
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		removed = s.meta.commitRemovePlan(&plan, &stamps)
@@ -142,8 +142,8 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 	if checkErr != nil {
 		return nil, sealed, false, checkErr
 	}
-	if toFail != nil {
-		return nil, sealed, false, s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return nil, sealed, false, s.drain(b)
 	}
 
 	if removed {
@@ -207,7 +207,7 @@ func (m *storeMeta) fillRemovePlan(ready func(logentry.LSN) bool, closeTails []d
 				if !ready(seg.retired) || m.holds.hasSeg(seg) {
 					m.mayReclaim(seg.retired)
 				} else {
-					op := removeSegOp{st: st, seg: seg, dir: st.dir, filePath: seg.file.path}
+					op := removeSegOp{st: st, seg: seg, filePath: seg.file.path}
 					if seg.w != nil {
 						op.writer = opt.Some(detachedWriter{streamID: st.id, path: seg.file.path, w: seg.w})
 						seg.w = nil
@@ -226,7 +226,7 @@ func (m *storeMeta) fillRemovePlan(ready func(logentry.LSN) bool, closeTails []d
 				if !ready(seg.file.compacted) || m.holds.hasFile(seg.prev) {
 					m.mayReclaim(seg.file.compacted)
 				} else {
-					plan.dropPrevs = append(plan.dropPrevs, removePrevOp{st: st, seg: seg, dir: st.dir, path: seg.prev.path})
+					plan.dropPrevs = append(plan.dropPrevs, removePrevOp{st: st, path: seg.prev.path})
 					seg.prev = nil
 				}
 			}
@@ -348,7 +348,7 @@ func (s *Store) compact(job compaction) (skipped bool, err error) {
 		if errors.Is(err, errNoRoom) {
 			return true, nil
 		}
-		return false, s.disk.fail(err)
+		return false, s.fail(err)
 	}
 	next := &segFile{gen: job.file.gen + 1, compacted: job.compacted}
 	r, w, err := s.openCompaction(job, next)
@@ -357,7 +357,7 @@ func (s *Store) compact(job compaction) (skipped bool, err error) {
 	}
 	err = s.copyLive(job, r.File(), w, next)
 	if err != nil {
-		err = s.disk.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
+		err = s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
 	}
 	if err == nil {
 		err = diskerr.WriteFailed(s.disk.gate.Run(w.Sync))
@@ -378,12 +378,12 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle
 	defer s.locks.unlockSyncing()
 	var (
 		checkErr error
-		toFail   error
+		toFail   opt.Val[breakage]
 		moved    bool
 	)
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		if job.st.dir != job.dir {
@@ -395,15 +395,15 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle
 	if checkErr != nil {
 		return r, nil, checkErr
 	}
-	if toFail != nil {
-		return r, nil, s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return r, nil, s.drain(b)
 	}
 	if moved {
 		return r, nil, nil
 	}
 
-	if r, err = s.disk.openRead(job.file.path); err != nil {
-		return r, nil, s.disk.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
+	if r, err = s.disk.files.Open(job.file.path); err != nil {
+		return r, nil, s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
 	}
 	tmp := next.path + tmpSuffix
 	stepStarts(tmp, "compact")
@@ -413,7 +413,7 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle
 		return cerr
 	}); err != nil {
 		cerr := closeRead(&r)
-		return r, nil, s.disk.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), cerr)))
+		return r, nil, s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), cerr)))
 	}
 	return r, w, nil
 }
@@ -473,12 +473,12 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 
 	var (
 		checkErr error
-		toFail   error
+		toFail   opt.Val[breakage]
 		moved    bool
 	)
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		if err == nil && job.st.dir != job.dir {
@@ -488,8 +488,8 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 	if checkErr != nil {
 		return checkErr
 	}
-	if toFail != nil {
-		return s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return s.drain(b)
 	}
 	if moved {
 		return nil
@@ -502,12 +502,12 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		err = diskerr.WriteFailed(s.disk.gate.Run(func() error { return s.disk.syncDir(job.dir) }))
 	}
 	if err != nil {
-		return s.disk.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
+		return s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
 	}
 
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		if job.compact50 {
@@ -534,8 +534,8 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 	if checkErr != nil {
 		return checkErr
 	}
-	if toFail != nil {
-		return s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return s.drain(b)
 	}
 	return nil
 }

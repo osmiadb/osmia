@@ -79,7 +79,7 @@ type storeDisk struct {
 	files *filepool.Group[vfs.File]
 	// closeFailed holds the first error of a close of a segment file that
 	// the Pool of files closed for another store. The next method breaks
-	// the Store with it outside mu.
+	// the Store with it.
 	closeFailed atomic.Pointer[error]
 }
 
@@ -98,41 +98,8 @@ func (d *storeDisk) endIO(ioPermit) {
 	d.gate.End()
 }
 
-func (d *storeDisk) openRead(path string) (filepool.Handle[vfs.File], error) {
-	return d.files.Open(path)
-}
-
-func (d *storeDisk) closeFiles() error {
-	return d.files.Close()
-}
-
 func (d *storeDisk) syncDir(dir string) error {
 	return syncDir(d.fs, dir)
-}
-
-// fail breaks the Store's gate with err unless it broke before, and returns
-// the winning error. The mark of diskerr goes outside err so that it covers
-// surrounding context such as file paths. iogate.Gate has its own mutex, so
-// callers invoke fail strictly outside mu.
-func (d *storeDisk) fail(err error) error {
-	return d.gate.Fail(diskerr.Outside(err))
-}
-
-// failClose breaks the gate with cerr when non-nil and returns err combined
-// with the winning error that broke the Store. Callers invoke failClose
-// strictly outside mu.
-func (d *storeDisk) failClose(err, cerr error) error {
-	if cerr == nil {
-		return err
-	}
-	first := d.fail(cerr)
-	switch {
-	case err == nil:
-		return first
-	case errors.Is(err, first):
-		return err
-	}
-	return errors.Join(err, first)
 }
 
 // evictPaths evicts each file path in paths from the Store's file pool group.
@@ -314,6 +281,11 @@ type storeMeta struct {
 	// holds tracks active Hold LSNs and per-file pin counts under mu.
 	holds           holdTable
 	maxSegmentBytes atomic.Int64
+	// broken is the error that broke the Store, or nil. latch sets it once,
+	// in the critical section that sees the failure, so that no operation
+	// that locks mu afterwards succeeds while the gate still drains. Only
+	// its value goes to the gate.
+	broken opt.Val[breakage]
 	// closing refuses new operations once Close starts its final sync pass,
 	// without causing that internal sync pass to fail.
 	closing  bool
@@ -377,7 +349,6 @@ type dropStreamOp struct {
 type removeSegOp struct {
 	st       *stream
 	seg      *segment
-	dir      string
 	filePath string
 	paths    []string
 	writer   opt.Val[detachedWriter]
@@ -385,8 +356,6 @@ type removeSegOp struct {
 
 type removePrevOp struct {
 	st   *stream
-	seg  *segment
-	dir  string
 	path string
 }
 
@@ -395,20 +364,72 @@ func (m *storeMeta) mayReclaim(lsn logentry.LSN) { m.nextReclaim = min(m.nextRec
 
 func (m *storeMeta) rootDirty() bool { return m.rootGen != m.rootSynced }
 
-// checkState returns ErrClosed (when closed, or when closing and allowClosing
-// is false) or gateErr, or returns a non-nil toFail error from closeFailed so
-// the caller can call storeDisk.fail after releasing mu.
-func (m *storeMeta) checkState(gateErr error, closeFailed *error, allowClosing bool) (err, toFail error) {
-	if m.closed || (!allowClosing && m.closing) {
-		return ErrClosed, nil
+// breakage is the error that broke the Store. Only latch makes one, so a
+// failure cannot drain the gate unless the metadata holds it.
+type breakage struct{ err error }
+
+// latch records err as the error that broke the Store unless it broke before,
+// and returns the breakage. The mark of diskerr goes outside err so that it
+// covers surrounding context such as file paths. The caller holds mu, and
+// gives the breakage to Store.drain after it releases mu.
+func (m *storeMeta) latch(err error) breakage {
+	if b, ok := m.broken.Get(); ok {
+		return b
 	}
-	if gateErr != nil {
-		return gateErr, nil
+	b := breakage{err: diskerr.Outside(err)}
+	m.broken = opt.Some(b)
+	return b
+}
+
+// checkState returns ErrClosed (when closed, or when closing and allowClosing
+// is false) or the error that broke the Store. When closeFailed is the first
+// failure, checkState latches it and returns it as toFail, which the caller
+// gives to Store.drain after releasing mu.
+func (m *storeMeta) checkState(closeFailed *error, allowClosing bool) (toFail opt.Val[breakage], err error) {
+	if m.closed || (!allowClosing && m.closing) {
+		return toFail, ErrClosed
+	}
+	if b, ok := m.broken.Get(); ok {
+		return toFail, b.err
 	}
 	if closeFailed != nil {
-		return nil, *closeFailed
+		toFail = opt.Some(m.latch(*closeFailed))
 	}
-	return nil, nil
+	return toFail, nil
+}
+
+// drain breaks the gate with b and returns its error after the in-flight disk
+// mutations end. It is the only caller of gate.Fail, so the gate and the
+// metadata hold the same error. The caller holds neither mu nor an IO permit.
+func (s *Store) drain(b breakage) error {
+	drainStarts()
+	return s.disk.gate.Fail(b.err)
+}
+
+// fail breaks the Store with err, a failure seen outside mu, unless it broke
+// before, and returns the error that broke it. The caller holds neither mu
+// nor an IO permit.
+func (s *Store) fail(err error) error {
+	var b breakage
+	s.locks.withMu(func() { b = s.meta.latch(err) })
+	return s.drain(b)
+}
+
+// failClose breaks the Store with cerr when non-nil and returns err combined
+// with the error that broke the Store. The caller holds neither mu nor an IO
+// permit.
+func (s *Store) failClose(err, cerr error) error {
+	if cerr == nil {
+		return err
+	}
+	first := s.fail(cerr)
+	switch {
+	case err == nil:
+		return first
+	case errors.Is(err, first):
+		return err
+	}
+	return errors.Join(err, first)
 }
 
 // hasDroppedDir reports whether m.dropped holds an entry (retained or being
@@ -526,7 +547,7 @@ func (m *storeMeta) finishSyncPlan(p syncPlan) []detachedWriter {
 }
 
 // syncStore syncs dirty segment files, dirty stream directories, and the store
-// directory without holding mu during VFS calls or gate.Fail. When
+// directory without holding mu during VFS calls or the drain of a break. When
 // allowClosing is true, Close's internal final sync pass runs despite
 // meta.closing being set. The caller holds syncing and must not hold mu.
 func (s *Store) syncStore(allowClosing bool) error {
@@ -534,11 +555,11 @@ func (s *Store) syncStore(allowClosing bool) error {
 		plan     syncPlan
 		toClose  []detachedWriter
 		checkErr error
-		toFail   error
+		toFail   opt.Val[breakage]
 	)
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), allowClosing)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), allowClosing)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		plan = s.meta.newSyncPlan()
@@ -549,16 +570,16 @@ func (s *Store) syncStore(allowClosing bool) error {
 	if checkErr != nil {
 		return checkErr
 	}
-	if toFail != nil {
-		return s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return s.drain(b)
 	}
 	if !plan.empty() {
 		if err := s.disk.runSyncPlan(plan); err != nil {
-			return s.disk.fail(fmt.Errorf("sync the stream store in %s: %w", s.disk.dir, diskerr.WriteFailed(err)))
+			return s.fail(fmt.Errorf("sync the stream store in %s: %w", s.disk.dir, diskerr.WriteFailed(err)))
 		}
 		s.locks.withMu(func() {
-			checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), allowClosing)
-			if checkErr != nil || toFail != nil {
+			toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), allowClosing)
+			if checkErr != nil || toFail.IsSome() {
 				return
 			}
 			toClose = s.meta.finishSyncPlan(plan)
@@ -566,12 +587,12 @@ func (s *Store) syncStore(allowClosing bool) error {
 		if checkErr != nil {
 			return checkErr
 		}
-		if toFail != nil {
-			return s.disk.fail(toFail)
+		if b, ok := toFail.Get(); ok {
+			return s.drain(b)
 		}
 	}
 	if err := s.disk.closeDetached(toClose); err != nil {
-		return s.disk.fail(fmt.Errorf("sync the stream store in %s: %w", s.disk.dir, err))
+		return s.fail(fmt.Errorf("sync the stream store in %s: %w", s.disk.dir, err))
 	}
 	return nil
 }
@@ -603,7 +624,7 @@ func (s *Store) Close() (err error) {
 	var (
 		alreadyClosed bool
 		checkErr      error
-		toFail        error
+		toFail        opt.Val[breakage]
 	)
 	s.locks.withMu(func() {
 		if s.meta.closed {
@@ -613,18 +634,17 @@ func (s *Store) Close() (err error) {
 		// checkState checks for a close failure from another store before
 		// closing begins; closing is set before the final sync so no Append
 		// or Delete can slip in and be lost on crash.
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), true)
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), true)
 		s.meta.closing = true
 	})
 	if alreadyClosed {
 		return ErrClosed
 	}
-	switch {
-	case toFail != nil:
-		err = s.disk.fail(toFail)
-	case checkErr != nil:
+	if b, ok := toFail.Get(); ok {
+		err = s.drain(b)
+	} else if checkErr != nil {
 		err = checkErr
-	default:
+	} else {
 		err = s.syncStore(true)
 	}
 	var toClose []detachedWriter
@@ -633,13 +653,13 @@ func (s *Store) Close() (err error) {
 		s.meta.closing = false
 		toClose = s.meta.detachAllWriters()
 	})
-	if cerr := s.disk.closeFiles(); cerr != nil {
-		err = s.disk.failClose(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.disk.dir, diskerr.Corrupted(cerr)))
+	if cerr := s.disk.files.Close(); cerr != nil {
+		err = s.failClose(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.disk.dir, diskerr.Corrupted(cerr)))
 	}
 	// The Pool can close a file of the Store for another store after the
 	// check inside syncStore finishes, such as while detached writers close.
 	if cerr := s.disk.closeFailed.Load(); cerr != nil {
-		err = s.disk.failClose(err, *cerr)
+		err = s.failClose(err, *cerr)
 	}
 	if cerr := s.disk.closeDetached(toClose); cerr != nil {
 		err = errors.Join(err, cerr)

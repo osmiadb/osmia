@@ -116,7 +116,7 @@ type LiveTimeline struct {
 	// FreeSpace returns available disk bytes for room checks before rewriting a
 	// segment, or None when unavailable or in memory.
 	FreeSpace func() (opt.Val[uint64], error)
-	// OnReclaim runs after Reclaim or Maintain releases s.reclaiming when at
+	// OnReclaim runs after Reclaim or Maintain releases the reclaiming lock when at
 	// least one file was removed or rewritten.
 	OnReclaim func()
 }
@@ -327,11 +327,22 @@ func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceRes
 		}
 	}
 	if s.live != nil {
+		var (
+			checkErr error
+			toFail   opt.Val[breakage]
+		)
 		s.locks.withMu(func() {
-			if err, toFail := s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false); err == nil && toFail == nil {
+			toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+			if checkErr == nil && !toFail.IsSome() {
 				res.NextAfter, res.NeedsCheckpoint = s.meta.eraseSchedule(durableLSN, s.live.Now())
 			}
 		})
+		if checkErr != nil {
+			return MaintenanceResult{}, false, checkErr
+		}
+		if b, ok := toFail.Get(); ok {
+			return MaintenanceResult{}, false, s.drain(b)
+		}
 	}
 	if res.RoomBlocked {
 		res.NextAfter = opt.Some(storagefixed.RoomRetryInterval)

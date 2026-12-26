@@ -406,10 +406,9 @@ func TestPanicUnderMuDoesNotHang(t *testing.T) {
 	})
 }
 
-// TestFailDoesNotHoldMuAcrossFsync proves that triggering gate.Fail during an
-// in-flight Sync fsync never holds mu: Len, Root, and validation-failing Append
-// return immediately, and a writing Append waiting in gate.Begin does not hold
-// mu either (F5).
+// TestFailDoesNotHoldMuAcrossFsync proves that the drain of a break never
+// holds mu while it waits for an in-flight Sync fsync: Len and Root return at
+// once, and Append returns the error that broke the Store.
 func TestFailDoesNotHoldMuAcrossFsync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var blockSync, bad atomic.Bool
@@ -448,7 +447,6 @@ func TestFailDoesNotHoldMuAcrossFsync(t *testing.T) {
 		blockSync.Store(true)
 		startMeta := make(chan struct{})
 		metaDone := make(chan struct{})
-		startWrite := make(chan struct{})
 		var (
 			gotLen  logentry.StreamPos
 			gotRoot StreamRoot
@@ -456,7 +454,7 @@ func TestFailDoesNotHoldMuAcrossFsync(t *testing.T) {
 			badErr  error
 			wrErr   error
 		)
-		w := testworkers.Start(4, func(i int) error {
+		w := testworkers.Start(3, func(i int) error {
 			switch i {
 			case 0:
 				_ = s.Sync()
@@ -466,52 +464,46 @@ func TestFailDoesNotHoldMuAcrossFsync(t *testing.T) {
 				bad.Store(true)
 				_, _ = s.ReadPosition(1, 10, 0)
 				return nil
-			case 2:
+			default:
 				<-startMeta
 				gotLen = s.Len(1)
 				gotRoot, rootOK = s.Root(1)
 				badErr = s.Append(1, 99, [][]byte{[]byte("bad")})
-				close(metaDone)
-				return nil
-			default:
-				<-startWrite
 				wrErr = s.Append(1, 1, [][]byte{[]byte("e1")})
+				close(metaDone)
 				return nil
 			}
 		})
 		<-syncEntered
 		synctest.Wait()
 		// Worker 1 is now blocked inside gate.Fail draining worker 0's fsync.
+		// It must not hold mu there: a worker that waits for a sync.Mutex is
+		// not durably blocked, so synctest.Wait would not return.
+		if !s.locks.mu.TryLock() {
+			close(startMeta)
+			relOnce()
+			_ = w.Wait()
+			t.Fatal("mu held while gate.Fail waits for the in-flight fsync")
+		}
+		s.locks.mu.Unlock()
 		close(startMeta)
 		synctest.Wait()
 		select {
 		case <-metaDone:
 		default:
-			close(startWrite)
 			relOnce()
 			_ = w.Wait()
-			t.Fatal("Len, Root, or validation-failing Append blocked behind gate.Fail during in-flight fsync")
+			t.Fatal("Len, Root, or Append blocked behind gate.Fail during in-flight fsync")
 		}
-		if gotLen != 1 || !rootOK || gotRoot.End != 1 || badErr == nil {
-			close(startWrite)
-			relOnce()
-			_ = w.Wait()
-			t.Fatalf("Len=%d Root=(%d,%t) badErr=%v, want 1, (1,true), non-nil", gotLen, gotRoot.End, rootOK, badErr)
-		}
-		close(startWrite)
-		synctest.Wait()
-		if !s.locks.mu.TryLock() {
-			relOnce()
-			_ = w.Wait()
-			t.Fatal("mu held while writing Append waited in gate.Begin during gate.Fail")
-		}
-		s.locks.mu.Unlock()
 		relOnce()
 		if err := w.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		if wrErr == nil {
-			t.Fatal("writing Append returned nil on broken Store")
+		if gotLen != 1 || !rootOK || gotRoot.End != 1 {
+			t.Fatalf("Len=%d Root=(%d,%t), want 1, (1,true)", gotLen, gotRoot.End, rootOK)
+		}
+		if badErr == nil || wrErr == nil {
+			t.Fatalf("Append on broken Store = %v and %v, want the error that broke it", badErr, wrErr)
 		}
 	})
 }
@@ -835,8 +827,12 @@ func TestFailedRemovalClosesRemainingWriters(t *testing.T) {
 			seg3Path := s.meta.streams[3].segments[0].file.path
 
 			now.Store(int64(TailRotateAge))
-			if _, err := s.Maintain(2, 1<<62); !errors.Is(err, errClose) || !errors.Is(err, diskerr.ErrWriteFailed) {
-				t.Fatalf("Maintain = %v, want errClose with ErrWriteFailed", err)
+			_, merr := s.Maintain(2, 1<<62)
+			if !errors.Is(merr, errClose) || !errors.Is(merr, diskerr.ErrWriteFailed) {
+				t.Fatalf("Maintain = %v, want errClose with ErrWriteFailed", merr)
+			}
+			if failAt == "close_tail" && !strings.Contains(merr.Error(), tailPath) {
+				t.Errorf("Maintain = %v, want the path %s of the writer that failed to close", merr, tailPath)
 			}
 			mu.Lock()
 			defer mu.Unlock()

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
@@ -116,11 +117,11 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 		h        *Hold
 		files    []HeldFile
 		checkErr error
-		toFail   error
+		toFail   opt.Val[breakage]
 	)
 	s.locks.withMu(func() {
-		checkErr, toFail = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if checkErr != nil || toFail != nil {
+		toFail, checkErr = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if checkErr != nil || toFail.IsSome() {
 			return
 		}
 		keep := lsn
@@ -148,8 +149,8 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 	if checkErr != nil {
 		return nil, nil, checkErr
 	}
-	if toFail != nil {
-		return nil, nil, s.disk.fail(toFail)
+	if b, ok := toFail.Get(); ok {
+		return nil, nil, s.drain(b)
 	}
 	return h, files, nil
 }
@@ -170,9 +171,9 @@ func (h *Hold) Release() {
 func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
 	s := h.s
 	defer func() { s.reportIfBroken(err) }()
-	file, err, failErr := h.open(f)
-	if failErr != nil {
-		return 0, s.disk.fail(failErr)
+	file, failErr, err := h.open(f)
+	if b, ok := failErr.Get(); ok {
+		return 0, s.drain(b)
 	}
 	if err != nil {
 		return 0, err
@@ -182,27 +183,27 @@ func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
 		if errors.Is(err, io.EOF) {
 			err = nil
 		}
-		err = s.disk.failClose(err, cerr)
+		err = s.failClose(err, cerr)
 	}
 	return n, err
 }
 
 // open opens the held file f under mu, so that a move of its directory does
 // not run between the choice of its path and the open. Any error that must
-// break the Store is returned as failErr so ReadAt calls storeDisk.fail
-// outside mu.
-func (h *Hold) open(f HeldFile) (file filepool.Handle[vfs.File], err, failErr error) {
+// break the Store is latched and returned as failErr, which ReadAt gives to
+// drain outside mu.
+func (h *Hold) open(f HeldFile) (file filepool.Handle[vfs.File], failErr opt.Val[breakage], err error) {
 	s := h.s
 	s.locks.withMu(func() {
-		err, failErr = s.meta.checkState(s.disk.gate.Err(), s.disk.closeFailed.Load(), false)
-		if err != nil || failErr != nil {
+		failErr, err = s.meta.checkState(s.disk.closeFailed.Load(), false)
+		if err != nil || failErr.IsSome() {
 			return
 		}
 		var oerr error
-		file, oerr = s.disk.openRead(f.file.path)
+		file, oerr = s.disk.files.Open(f.file.path)
 		if oerr != nil {
-			failErr = fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(oerr))
+			failErr = opt.Some(s.meta.latch(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(oerr))))
 		}
 	})
-	return file, err, failErr
+	return file, failErr, err
 }

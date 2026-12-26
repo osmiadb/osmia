@@ -74,20 +74,62 @@ func (kvPageSink) pageRowSink() {}
 // crossLinkSink is a sealed sum of a general paginated cross-link codec.Row
 // sink and a KV-only paginated cross-link codec.KVRow sink.
 type crossLinkSink interface {
-	crossLinkSink()
+	// decode decodes an origin row once, in the form that the sink takes.
+	decode(reader cells.Reader, t codec.Table, key, value []byte, need codec.Need) (crossLinkRow, error)
+}
+
+// crossLinkRow is an origin row that a crossLinkSink decoded: the values that
+// the probes of the scan read, and the delivery of the row to the sink.
+type crossLinkRow interface {
+	values() []types.Value
+	send(orderVal types.Value, size int) (PageAction, error)
 }
 
 type anyCrossLinkSink struct {
 	fn func(codec.Row, types.Value, int) (PageAction, error)
 }
 
-func (anyCrossLinkSink) crossLinkSink() {}
+func (s anyCrossLinkSink) decode(reader cells.Reader, t codec.Table, key, value []byte, need codec.Need) (crossLinkRow, error) {
+	row, err := reader.DecodeRead(t, key, value, need)
+	if err != nil {
+		return nil, err
+	}
+	return anyCrossLinkRow{row: row, fn: s.fn}, nil
+}
+
+type anyCrossLinkRow struct {
+	row codec.Row
+	fn  func(codec.Row, types.Value, int) (PageAction, error)
+}
+
+func (r anyCrossLinkRow) values() []types.Value { return r.row.Values }
+
+func (r anyCrossLinkRow) send(orderVal types.Value, size int) (PageAction, error) {
+	return r.fn(r.row, orderVal, size)
+}
 
 type kvCrossLinkSink struct {
 	fn func(codec.KVRow, types.Value, int) (PageAction, error)
 }
 
-func (kvCrossLinkSink) crossLinkSink() {}
+func (s kvCrossLinkSink) decode(reader cells.Reader, t codec.Table, key, value []byte, need codec.Need) (crossLinkRow, error) {
+	row, err := reader.Decode(t, key, value, need)
+	if err != nil {
+		return nil, err
+	}
+	return kvCrossLinkRow{row: row, fn: s.fn}, nil
+}
+
+type kvCrossLinkRow struct {
+	row codec.KVRow
+	fn  func(codec.KVRow, types.Value, int) (PageAction, error)
+}
+
+func (r kvCrossLinkRow) values() []types.Value { return r.row.Values() }
+
+func (r kvCrossLinkRow) send(orderVal types.Value, size int) (PageAction, error) {
+	return r.fn(r.row, orderVal, size)
+}
 
 func pageMore(more bool, err error) (PageAction, error) {
 	if err != nil || !more {

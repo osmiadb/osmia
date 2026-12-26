@@ -135,14 +135,9 @@ type Lookup interface {
 	Lookup(key []byte) (value []byte, found bool, err error)
 }
 
-// rawFieldBytes is the deterministic in-memory metadata size of one rawField
-// entry (24B slice header + 4B id + 4B pos + 1B hdrLen + 1B null + 6B pad).
-const rawFieldBytes = 40
-
 type rawField struct {
 	raw    []byte // exact [uvarint(id), uvarint(header), payload...] bytes
 	id     catalog.ColumnID
-	pos    int32 // position in def.Columns, or -1 for a dropped column
 	hdrLen uint8 // byte offset of payload inside raw
 	null   bool
 }
@@ -297,9 +292,8 @@ func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
 		for next < len(byID) && uint64(byID[next].id) < f.id {
 			next++
 		}
-		pos := -1
 		if next < len(byID) && uint64(byID[next].id) == f.id {
-			pos = byID[next].pos
+			pos := byID[next].pos
 			v, err := s.decodeFieldValue(pos, f.header == 0, f.payload, need)
 			if err != nil {
 				return KVRow{}, err
@@ -309,7 +303,6 @@ func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
 		raw = append(raw, rawField{
 			raw:    rawBytes,
 			id:     catalog.ColumnID(f.id),
-			pos:    int32(pos),
 			hdrLen: uint8(hdrLen),
 			null:   f.header == 0,
 		})
@@ -358,16 +351,10 @@ func (k KVRow) WithCursor(cursor []types.Value) KVRow {
 }
 
 // WithoutRaw returns a copy of k with its retained raw-field slice cleared,
-// suitable for delete paths that never call EncodeFrom.
+// for a caller that does not call EncodeFrom with it.
 func (k KVRow) WithoutRaw() KVRow {
 	k.raw = nil
 	return k
-}
-
-// RawMetaBytes returns the deterministic in-memory metadata bytes of k's
-// retained raw-field slice (0 after WithoutRaw).
-func (k KVRow) RawMetaBytes() int {
-	return len(k.raw) * rawFieldBytes
 }
 
 func (k KVRow) rawField(id catalog.ColumnID) (rawField, bool) {

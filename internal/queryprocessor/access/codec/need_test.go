@@ -276,13 +276,8 @@ func TestKVRowOwnsBytesAcrossBufferReuse(t *testing.T) {
 	if got := read.Values[2].AsString(); got != "first-row" {
 		t.Fatalf("unread column corrupted by buffer reuse: got %q want %q", got, "first-row")
 	}
-	// Verify WithoutRaw clears metadata and RawMetaBytes reports exact bytes.
-	if got := kv.RawMetaBytes(); got != 2*rawFieldBytes {
-		t.Fatalf("kv.RawMetaBytes() = %d, want %d", got, 2*rawFieldBytes)
-	}
-	dropped := kv.WithoutRaw()
-	if got := dropped.RawMetaBytes(); got != 0 {
-		t.Fatalf("dropped.RawMetaBytes() = %d, want 0", got)
+	if dropped := kv.WithoutRaw(); len(kv.raw) != 2 || dropped.raw != nil {
+		t.Fatalf("raw fields = %d, and after WithoutRaw %d, want 2 and 0", len(kv.raw), len(dropped.raw))
 	}
 }
 
@@ -415,6 +410,94 @@ func TestEncodeFromStripsDroppedStructFieldsAndExcludesFromRowLimit(t *testing.T
 	_, mVal := got.Values[4].Entry(0)
 	if mVal.Fields()[0].AsString() != "mv-keep" {
 		t.Errorf("map struct live field corrupted: %v", mVal)
+	}
+}
+
+// A column that lost only a nested field drops its bytes, also in an element or
+// an entry that follows unchanged ones, and the dropped bytes do not count
+// toward the row limit.
+func TestEncodeFromStripsFieldsThatOnlyNestedStructsDropped(t *testing.T) {
+	inner := typestest.Must(types.StructOf([]types.Field{
+		{Name: "keep", Type: types.Of(types.String)},
+		{Name: "drop_inner", Type: typestest.Must(types.NullableOf(types.Of(types.String)))},
+	}))
+	defBefore := catalog.NewTable(308)
+	for _, c := range []struct {
+		name string
+		typ  types.Type
+	}{
+		{"id", int64Type},
+		{"x", int64Type},
+		{"s", typestest.Must(types.StructOf([]types.Field{{Name: "nested", Type: inner}, {Name: "tail", Type: types.Of(types.String)}}))},
+		{"a", typestest.Must(types.ArrayOf(inner))},
+		{"m", typestest.Must(types.MapOf(types.Of(types.String), inner))},
+	} {
+		if _, err := defBefore.AddColumn(c.name, c.typ); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := defBefore.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	defAfter := defBefore.Clone()
+	for pos, path := range map[int][]string{2: {"nested", "drop_inner"}, 3: {"drop_inner"}, 4: {"drop_inner"}} {
+		typ, err := defBefore.Columns[pos].Type.DropStructField(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defAfter.Columns[pos].Type = typ
+	}
+	elem := func(keep string, drop types.Value) types.Value {
+		return types.StructValue([]types.Value{types.StringValue(keep), drop})
+	}
+	huge := types.StringValue(strings.Repeat("z", rowMaxBytes+1024))
+	m, err := types.MapValue(
+		[]types.Value{types.StringValue("a"), types.StringValue("b"), types.StringValue("c")},
+		[]types.Value{elem("m1", types.Null()), elem("m2", types.StringValue("map-drop")), elem("m3", types.Null())},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblBefore := Prepare(catalog.TableRef{Def: defBefore, Name: "public.n", NameIdent: identOf("public", "n")})
+	key, rawVal, err := tblBefore.EncodeRow([]types.Value{
+		types.Int64Value(1),
+		types.Int64Value(10),
+		types.StructValue([]types.Value{elem("in-keep", huge), types.StringValue("tail-keep")}),
+		types.ArrayValue([]types.Value{elem("a1", types.Null()), elem("a2", types.StringValue("arr-drop")), elem("a3", types.Null())}),
+		m,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblAfter := Prepare(catalog.TableRef{Def: defAfter, Name: "public.n", NameIdent: identOf("public", "n")})
+	st, err := tblAfter.DecodeStored(key, rawVal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := st.Row(nil, NewNeed(len(defAfter.Columns)).Compare(1).Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals := slices.Clone(old.Values())
+	vals[1] = types.Int64Value(20)
+	next, err := EncodeFrom(tblAfter, old, vals, []bool{false, true, false, false, false}, nil)
+	if err != nil {
+		t.Fatalf("EncodeFrom with more than the row limit of dropped nested fields: %v", err)
+	}
+	stNext, err := tblAfter.DecodeStored(next.Key(), next.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := stNext.ReadRow(nil, Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, canonical, err := tblAfter.EncodeRow(got.Values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(next.Value(), canonical) {
+		t.Fatalf("stripped row value of %d bytes differs from the canonical %d bytes", len(next.Value()), len(canonical))
 	}
 }
 

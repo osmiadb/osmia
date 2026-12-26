@@ -123,11 +123,11 @@ func (p *Projection) Fill(r *colpart.Row, key, value []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	kv, err := st.Row(nil, p.need)
+	read, err := st.ReadRow(nil, p.need)
 	if err != nil {
 		return false, err
 	}
-	row, rowID := kv.Values(), kv.RowID()
+	row, rowID := read.Values, read.RowID()
 	if rowID != r.RowID {
 		return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 	}

@@ -241,10 +241,9 @@ func (t *topHeap[T]) count(size int) error {
 	return t.scope.Hold(size - smallest)
 }
 
-// offer evaluates the keys for the row row, of the size size (plus extra
-// metadata bytes), and holds the row with item when it is one of the first k
-// rows of those that came.
-func (t *topHeap[T]) offer(item T, row []types.Value, size, extra int, env *bind.Env) error {
+// offer evaluates the keys for the row row, of the size size, and holds the
+// row with item when it is one of the first k rows of those that came.
+func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) error {
 	if err := t.acct.Pass(0); err != nil {
 		return err
 	}
@@ -264,7 +263,7 @@ func (t *topHeap[T]) offer(item T, row []types.Value, size, extra int, env *bind
 		}
 		t.vals[i] = v
 	}
-	rowSize := account.RowMemorySize(size, row) + extra
+	rowSize := account.RowMemorySize(size, row)
 	if err := t.count(account.SortRowOverhead + rowSize + keySize); err != nil {
 		return err
 	}
@@ -380,7 +379,7 @@ func (se *sortExecutor) sortTop(n *plan.Sort, k int64, env *bind.Env, left []typ
 func (se *sortExecutor) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, scope *account.Statement) ([]held, []int, error) {
 	top := newTopHeap[struct{}](se.acct, n.Keys, k, scope)
 	err := se.runRows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
-		return true, top.offer(struct{}{}, row, size, 0, env)
+		return true, top.offer(struct{}{}, row, size, env)
 	})
 	if err != nil {
 		return nil, nil, err

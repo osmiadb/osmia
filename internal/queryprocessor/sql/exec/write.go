@@ -474,7 +474,7 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	var pending pendingRaises
 	var returned []codec.Row
 	var matched, changed uint64
-	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, codec.KVRow.RawMetaBytes, func(old codec.KVRow, size int) error {
+	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, func(old codec.KVRow, size int) error {
 		oldVals := old.Values()
 		row := slices.Clone(oldVals)
 		written := make([]bool, len(t.Def.Columns))
@@ -517,11 +517,13 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 				return err
 			}
 		}
-		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + old.RawMetaBytes() + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
 			return err
 		}
 		pending.merge(rowRaises)
-		changes = append(changes, rowwrite.Change{Old: opt.Some(old), New: &next, N: len(changes)})
+		// The encode of next was the last reader of the raw fields, so
+		// the statement does not hold them.
+		changes = append(changes, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: &next, N: len(changes)})
 		if publicChanged {
 			changed++
 		}
@@ -626,7 +628,7 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
 	need := deleteNeed(p, t, env)
 	var removed []rowwrite.Change
-	err := writtenRowsOf(d, &p.Scan, p.Where, p.Written, env, codec.KVRow.Values, nil, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
+	err := writtenRowsOf(d, &p.Scan, p.Where, p.Written, env, codec.KVRow.Values, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
 		return d.scanner.scanKVWhere(&p.Scan, p.Where, need, env, func(row codec.KVRow, size int) (bool, error) {
 			return scanFn(row.WithoutRaw(), size)
 		})
@@ -662,8 +664,8 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	return returnedRows(d.acct, p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, written, env)
 }
 
-func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, need codec.Need, env *bind.Env, extraMem func(codec.KVRow) int, fn func(old codec.KVRow, size int) error) error {
-	return writtenRowsOf(d, s, where, w, env, codec.KVRow.Values, extraMem, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
+func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, need codec.Need, env *bind.Env, fn func(old codec.KVRow, size int) error) error {
+	return writtenRowsOf(d, s, where, w, env, codec.KVRow.Values, func(scanFn func(row codec.KVRow, size int) (bool, error)) error {
 		return d.scanner.scanKVWhere(s, where, need, env, scanFn)
 	}, fn)
 }
@@ -684,7 +686,7 @@ func (d *tableDML) writtenKVRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w p
 // take. The working memory counts the rows that the topHeap holds until the
 // last call of fn returns.
 func (d *tableDML) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, env *bind.Env, fn func(old codec.Row, size int) error) error {
-	return writtenRowsOf(d, s, where, w, env, func(r codec.Row) []types.Value { return r.Values }, nil, func(scanFn func(row codec.Row, size int) (bool, error)) error {
+	return writtenRowsOf(d, s, where, w, env, func(r codec.Row) []types.Value { return r.Values }, func(scanFn func(row codec.Row, size int) (bool, error)) error {
 		return d.scanner.scanWhere(s, where, env, scanFn)
 	}, fn)
 }
@@ -696,7 +698,6 @@ func writtenRowsOf[R any](
 	w plan.Written,
 	env *bind.Env,
 	valuesOf func(R) []types.Value,
-	extraMem func(R) int,
 	scan func(func(row R, size int) (bool, error)) error,
 	fn func(old R, size int) error,
 ) error {
@@ -713,11 +714,7 @@ func writtenRowsOf[R any](
 		defer scope.Release()
 		top := newTopHeap[candidate](d.acct, w.Sort, limit, scope)
 		err := scan(func(row R, size int) (bool, error) {
-			extra := 0
-			if extraMem != nil {
-				extra = extraMem(row)
-			}
-			return true, top.offer(candidate{row: row, size: size}, valuesOf(row), size, extra, env)
+			return true, top.offer(candidate{row: row, size: size}, valuesOf(row), size, env)
 		})
 		if err != nil {
 			return err

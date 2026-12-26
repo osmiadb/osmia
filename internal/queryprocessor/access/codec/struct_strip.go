@@ -17,7 +17,8 @@ func hasStructType(t types.Type) bool {
 	case types.Array:
 		return hasStructType(t.Elem())
 	case types.Map:
-		return hasStructType(t.Key()) || hasStructType(t.Value())
+		// A key of a Map is never a Struct.
+		return hasStructType(t.Value())
 	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Nominal:
@@ -38,7 +39,7 @@ func liveFieldCount(t types.Type) int {
 	case types.Array:
 		return liveFieldCount(t.Elem())
 	case types.Map:
-		return liveFieldCount(t.Key()) + liveFieldCount(t.Value())
+		return liveFieldCount(t.Value())
 	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Nominal:
@@ -54,218 +55,163 @@ func stripDroppedFields(c catalog.Column, payload []byte) (stripped []byte, chan
 	if liveFieldCount(c.Type) == int(c.MaxFieldID) {
 		return nil, false, nil
 	}
-	has, err := payloadHasDroppedField(c.Type, c.MaxFieldID, payload)
-	if err != nil || !has {
-		return nil, false, err
-	}
-	out, err := stripPayload(c.Type, c.MaxFieldID, payload)
-	if err != nil {
-		return nil, false, err
-	}
-	return out, true, nil
+	return stripPayload(c.Type, c.MaxFieldID, payload)
 }
 
-func payloadHasDroppedField(t types.Type, maxField types.FieldID, b []byte) (bool, error) {
-	t = t.ValueType()
-	switch t.Kind() {
-	case types.Array:
-		if !hasStructType(t.Elem()) {
-			return false, nil
-		}
-		n, rest, err := count(b, "elements of the Array")
-		if err != nil {
-			return false, err
-		}
-		elem := t.Elem()
-		for i := range n {
-			var ep []byte
-			if ep, rest, err = sized(rest); err != nil {
-				return false, fmt.Errorf("the element %d of the Array: %w", i+1, err)
-			}
-			has, err := payloadHasDroppedField(elem, maxField, ep)
-			if err != nil || has {
-				return has, err
-			}
-		}
-		if len(rest) != 0 {
-			return false, fmt.Errorf("the Array value has %d bytes after its elements", len(rest))
-		}
-		return false, nil
-	case types.Map:
-		checkKey, checkVal := hasStructType(t.Key()), hasStructType(t.Value())
-		if !checkKey && !checkVal {
-			return false, nil
-		}
-		n, rest, err := count(b, "entries of the Map")
-		if err != nil {
-			return false, err
-		}
-		kt, vt := t.Key(), t.Value()
-		for i := range n {
-			var kp, vp []byte
-			if kp, rest, err = sized(rest); err != nil {
-				return false, fmt.Errorf("the key of the entry %d of the Map: %w", i+1, err)
-			}
-			if checkKey {
-				if has, err := payloadHasDroppedField(kt, maxField, kp); err != nil || has {
-					return has, err
-				}
-			}
-			if vp, rest, err = sized(rest); err != nil {
-				return false, fmt.Errorf("the value of the entry %d of the Map: %w", i+1, err)
-			}
-			if checkVal {
-				if has, err := payloadHasDroppedField(vt, maxField, vp); err != nil || has {
-					return has, err
-				}
-			}
-		}
-		if len(rest) != 0 {
-			return false, fmt.Errorf("the Map value has %d bytes after its entries", len(rest))
-		}
-		return false, nil
-	case types.Struct:
-		fields := t.Fields()
-		var last uint64
-		for rest := b; len(rest) > 0; {
-			id, n := uvarint(rest)
-			switch {
-			case n == 0:
-				return false, fmt.Errorf("the field ID at the position %d of the Struct is not a varint in its shortest form", len(b)-len(rest))
-			case id == 0 || id > uint64(maxField):
-				return false, fmt.Errorf("the Struct has the field ID %d, which is not from 1 to the highest field ID %d", id, maxField)
-			case id <= last:
-				return false, fmt.Errorf("the Struct has the field ID %d after the field ID %d", id, last)
-			}
-			last = id
-			fp, after, err := sized(rest[n:])
-			if err != nil {
-				return false, fmt.Errorf("the field ID %d of the Struct: %w", id, err)
-			}
-			rest = after
-			i := slices.IndexFunc(fields, func(f types.Field) bool { return uint64(f.ID) == id })
-			if i < 0 {
-				return true, nil
-			}
-			ft := fields[i].Type.NonNull()
-			if hasStructType(ft) {
-				has, err := payloadHasDroppedField(ft, maxField, fp)
-				if err != nil {
-					return false, fmt.Errorf("the field %s of the Struct: %w", fields[i].Name, err)
-				}
-				if has {
-					return true, nil
-				}
-			}
-		}
-		return false, nil
-	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
-		types.Interval, types.JSON, types.Nominal:
-	}
-	return false, nil
+// rewrite builds the copy of the payload src from the first item that
+// differs from src, so that a payload with no dropped field allocates
+// nothing.
+type rewrite struct {
+	src     []byte
+	out     []byte
+	changed bool
 }
 
-func stripPayload(t types.Type, maxField types.FieldID, b []byte) ([]byte, error) {
+// diverge starts the copy with the bytes of src before the offset at.
+func (w *rewrite) diverge(at int) {
+	if !w.changed {
+		w.out = append(make([]byte, 0, len(w.src)), w.src[:at]...)
+		w.changed = true
+	}
+}
+
+// keep adds the bytes of src from start to end, which do not differ.
+func (w *rewrite) keep(start, end int) {
+	if w.changed {
+		w.out = append(w.out, w.src[start:end]...)
+	}
+}
+
+func (w *rewrite) sized(payload []byte) {
+	w.out = binary.AppendUvarint(w.out, uint64(len(payload)))
+	w.out = append(w.out, payload...)
+}
+
+func (w *rewrite) result() ([]byte, bool) {
+	if !w.changed {
+		return w.src, false
+	}
+	return w.out, true
+}
+
+// stripPayload validates the framing of the payload b of a value of t that
+// holds a Struct, and returns it without the dropped struct fields. When b
+// has none, it returns b itself and changed=false.
+func stripPayload(t types.Type, maxField types.FieldID, b []byte) (out []byte, changed bool, err error) {
 	t = t.ValueType()
 	switch t.Kind() {
 	case types.Array:
 		elem := t.Elem()
 		if !hasStructType(elem) {
-			return b, nil
+			return b, false, nil
 		}
 		n, rest, err := count(b, "elements of the Array")
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		out := binary.AppendUvarint(nil, uint64(n))
+		w := rewrite{src: b}
 		for i := range n {
+			start := len(b) - len(rest)
 			var ep []byte
 			if ep, rest, err = sized(rest); err != nil {
-				return nil, fmt.Errorf("the element %d of the Array: %w", i+1, err)
+				return nil, false, fmt.Errorf("the element %d of the Array: %w", i+1, err)
 			}
-			clean, err := stripPayload(elem, maxField, ep)
+			clean, changed, err := stripPayload(elem, maxField, ep)
 			if err != nil {
-				return nil, fmt.Errorf("the element %d of the Array: %w", i+1, err)
+				return nil, false, fmt.Errorf("the element %d of the Array: %w", i+1, err)
 			}
-			out = binary.AppendUvarint(out, uint64(len(clean)))
-			out = append(out, clean...)
+			if changed {
+				w.diverge(start)
+				w.sized(clean)
+			} else {
+				w.keep(start, len(b)-len(rest))
+			}
 		}
 		if len(rest) != 0 {
-			return nil, fmt.Errorf("the Array value has %d bytes after its elements", len(rest))
+			return nil, false, fmt.Errorf("the Array value has %d bytes after its elements", len(rest))
 		}
-		return out, nil
+		out, changed := w.result()
+		return out, changed, nil
 	case types.Map:
-		kt, vt := t.Key(), t.Value()
-		if !hasStructType(kt) && !hasStructType(vt) {
-			return b, nil
+		vt := t.Value()
+		if !hasStructType(vt) {
+			return b, false, nil
 		}
 		n, rest, err := count(b, "entries of the Map")
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		out := binary.AppendUvarint(nil, uint64(n))
+		w := rewrite{src: b}
 		for i := range n {
-			var kp, vp []byte
-			if kp, rest, err = sized(rest); err != nil {
-				return nil, fmt.Errorf("the key of the entry %d of the Map: %w", i+1, err)
+			start := len(b) - len(rest)
+			if rest, err = skipSized(rest); err != nil {
+				return nil, false, fmt.Errorf("the key of the entry %d of the Map: %w", i+1, err)
 			}
-			cleanK, err := stripPayload(kt, maxField, kp)
-			if err != nil {
-				return nil, fmt.Errorf("the key of the entry %d of the Map: %w", i+1, err)
-			}
+			valueStart := len(b) - len(rest)
+			var vp []byte
 			if vp, rest, err = sized(rest); err != nil {
-				return nil, fmt.Errorf("the value of the entry %d of the Map: %w", i+1, err)
+				return nil, false, fmt.Errorf("the value of the entry %d of the Map: %w", i+1, err)
 			}
-			cleanV, err := stripPayload(vt, maxField, vp)
+			clean, changed, err := stripPayload(vt, maxField, vp)
 			if err != nil {
-				return nil, fmt.Errorf("the value of the entry %d of the Map: %w", i+1, err)
+				return nil, false, fmt.Errorf("the value of the entry %d of the Map: %w", i+1, err)
 			}
-			out = binary.AppendUvarint(out, uint64(len(cleanK)))
-			out = append(out, cleanK...)
-			out = binary.AppendUvarint(out, uint64(len(cleanV)))
-			out = append(out, cleanV...)
+			if changed {
+				w.diverge(start)
+				w.out = append(w.out, b[start:valueStart]...)
+				w.sized(clean)
+			} else {
+				w.keep(start, len(b)-len(rest))
+			}
 		}
 		if len(rest) != 0 {
-			return nil, fmt.Errorf("the Map value has %d bytes after its entries", len(rest))
+			return nil, false, fmt.Errorf("the Map value has %d bytes after its entries", len(rest))
 		}
-		return out, nil
+		out, changed := w.result()
+		return out, changed, nil
 	case types.Struct:
 		fields := t.Fields()
-		var out []byte
+		w := rewrite{src: b}
 		var last uint64
 		for rest := b; len(rest) > 0; {
+			start := len(b) - len(rest)
 			id, n := uvarint(rest)
 			switch {
 			case n == 0:
-				return nil, fmt.Errorf("the field ID at the position %d of the Struct is not a varint in its shortest form", len(b)-len(rest))
+				return nil, false, fmt.Errorf("the field ID at the position %d of the Struct is not a varint in its shortest form", start)
 			case id == 0 || id > uint64(maxField):
-				return nil, fmt.Errorf("the Struct has the field ID %d, which is not from 1 to the highest field ID %d", id, maxField)
+				return nil, false, fmt.Errorf("the Struct has the field ID %d, which is not from 1 to the highest field ID %d", id, maxField)
 			case id <= last:
-				return nil, fmt.Errorf("the Struct has the field ID %d after the field ID %d", id, last)
+				return nil, false, fmt.Errorf("the Struct has the field ID %d after the field ID %d", id, last)
 			}
 			last = id
 			fp, after, err := sized(rest[n:])
 			if err != nil {
-				return nil, fmt.Errorf("the field ID %d of the Struct: %w", id, err)
+				return nil, false, fmt.Errorf("the field ID %d of the Struct: %w", id, err)
 			}
 			rest = after
 			i := slices.IndexFunc(fields, func(f types.Field) bool { return uint64(f.ID) == id })
 			if i < 0 {
+				w.diverge(start)
 				continue
 			}
-			clean, err := stripPayload(fields[i].Type.NonNull(), maxField, fp)
+			clean, changed, err := stripPayload(fields[i].Type.NonNull(), maxField, fp)
 			if err != nil {
-				return nil, fmt.Errorf("the field %s of the Struct: %w", fields[i].Name, err)
+				return nil, false, fmt.Errorf("the field %s of the Struct: %w", fields[i].Name, err)
 			}
-			out = binary.AppendUvarint(out, id)
-			out = binary.AppendUvarint(out, uint64(len(clean)))
-			out = append(out, clean...)
+			if changed {
+				w.diverge(start)
+				w.out = binary.AppendUvarint(w.out, id)
+				w.sized(clean)
+			} else {
+				w.keep(start, len(b)-len(rest))
+			}
 		}
-		return out, nil
+		out, changed := w.result()
+		return out, changed, nil
 	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Nominal:
 	}
-	return b, nil
+	return b, false, nil
 }

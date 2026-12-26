@@ -364,27 +364,6 @@ func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value
 	return sc.scanColsWithAcct(sc.acct, s, env, left, hook, fn)
 }
 
-// execScanSink is a sealed delivery for tableScanner.scanExec: either a plain
-// codec.Row read (eligible for covering entries and .cpart projections) or a
-// strictly KV-decoded codec.KVRow write input.
-type execScanSink interface {
-	execScanSink()
-}
-
-type readExecSink struct {
-	hook *colHook
-	fn   func(row codec.Row, size int) (bool, error)
-}
-
-func (readExecSink) execScanSink() {}
-
-type kvExecSink struct {
-	need codec.Need
-	fn   func(row codec.KVRow, size int) (bool, error)
-}
-
-func (kvExecSink) execScanSink() {}
-
 func (sc *tableScanner) scanColsWithAcct(scanAcct *account.Statement, s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	return sc.scanExec(scanAcct, s, env, left, readExecSink{hook: hook, fn: fn})
 }
@@ -444,43 +423,14 @@ func (sc *tableScanner) scanExec(scanAcct *account.Statement, s *plan.Scan, env 
 		return err
 	}
 	rng.Tenants = tenants
-	if rs, isRead := sink.(readExecSink); isRead {
-		if done, err := sc.scanColumnar(s, rng, rs.hook, env, rs.fn); done {
-			return err
-		}
+	if done, err := sink.columnar(sc, s, rng, env); done {
+		return err
 	}
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
 		return err
 	}
-	tbl := sc.tables.table(s.Table.TableRef)
-	switch out := sink.(type) {
-	case readExecSink:
-		scan := access.Scan
-		if s.Reverse {
-			scan = access.ScanReverse
-		}
-		return scan(tx, scanAcct, tbl, rng, s.ColumnsIn(env), readNeed(s, env), s, func(row codec.Row, size int) (bool, error) {
-			more, err := out.fn(row, size)
-			if err != nil || !more {
-				return false, err
-			}
-			return true, sc.acct.Pass(size)
-		})
-	case kvExecSink:
-		scan := access.ScanKV
-		if s.Reverse {
-			scan = access.ScanReverseKV
-		}
-		return scan(tx, scanAcct, tbl, rng, out.need, s, func(row codec.KVRow, size int) (bool, error) {
-			more, err := out.fn(row, size)
-			if err != nil || !more {
-				return false, err
-			}
-			return true, sc.acct.Pass(size)
-		})
-	}
-	return nil
+	return sink.scanRange(sc, tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, s, env)
 }
 
 // scanBitmapExec reads the rows of a scan through its Bitmap. A scan in the
@@ -510,29 +460,7 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		switch out := sink.(type) {
-		case readExecSink:
-			_, err = access.ScanCrossLinkPage(tx, sc.acct, tbl, readNeed(s, env), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
-				if more, err := out.fn(row, size); err != nil || !more {
-					return access.PageStop, err
-				}
-				if err := sc.acct.Pass(0); err != nil {
-					return access.PageStop, err
-				}
-				return access.PageContinue, nil
-			})
-		case kvExecSink:
-			_, err = access.ScanCrossLinkPageKV(tx, sc.acct, tbl, out.need, opts, func(row codec.KVRow, _ types.Value, size int) (access.PageAction, error) {
-				if more, err := out.fn(row, size); err != nil || !more {
-					return access.PageStop, err
-				}
-				if err := sc.acct.Pass(0); err != nil {
-					return access.PageStop, err
-				}
-				return access.PageContinue, nil
-			})
-		}
-		return err
+		return sink.scanCrossLink(sc, tx, tbl, s, env, opts)
 	}
 
 	if len(bp.OrderBy) > 0 {
@@ -550,30 +478,7 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		switch out := sink.(type) {
-		case readExecSink:
-			opts.Columns = s.ColumnsIn(env)
-			_, err = access.ScanBitmapPage(tx, sc.acct, tbl, readNeed(s, env), opts, func(row codec.Row, size int) (access.PageAction, error) {
-				if more, err := out.fn(row, size); err != nil || !more {
-					return access.PageStop, err
-				}
-				if err := sc.acct.Pass(0); err != nil {
-					return access.PageStop, err
-				}
-				return access.PageContinue, nil
-			})
-		case kvExecSink:
-			_, err = access.ScanBitmapPageKV(tx, sc.acct, tbl, out.need, opts, func(row codec.KVRow, size int) (access.PageAction, error) {
-				if more, err := out.fn(row, size); err != nil || !more {
-					return access.PageStop, err
-				}
-				if err := sc.acct.Pass(0); err != nil {
-					return access.PageStop, err
-				}
-				return access.PageContinue, nil
-			})
-		}
-		return err
+		return sink.scanOrdered(sc, tx, tbl, s, env, opts)
 	}
 
 	whereExpr, semis, err := sc.evalTopLevelBitmap(where, left, env, getAcct, rowSource)
@@ -660,30 +565,7 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 		return err
 	}
 	opts = withWhere(chosen)
-	switch out := sink.(type) {
-	case readExecSink:
-		opts.Columns = s.ColumnsIn(env)
-		opts.Unordered = s.Unordered || out.hook != nil && out.hook.unordered
-		col, err := sc.columnar(s, false, !opts.Unordered)
-		if err != nil {
-			return err
-		}
-		opts.Columnar = colOpts(col, s, nil, env)
-		return access.ScanBitmap(tx, scanAcct, tbl, readNeed(s, env), opts, func(row codec.Row, size int) (bool, error) {
-			if more, err := out.fn(row, size); err != nil || !more {
-				return false, err
-			}
-			return true, sc.acct.Pass(0)
-		})
-	case kvExecSink:
-		return access.ScanBitmapKV(tx, scanAcct, tbl, out.need, opts, func(row codec.KVRow, size int) (bool, error) {
-			if more, err := out.fn(row, size); err != nil || !more {
-				return false, err
-			}
-			return true, sc.acct.Pass(0)
-		})
-	}
-	return nil
+	return sink.scanBitmap(sc, tx, scanAcct, tbl, s, env, opts)
 }
 
 // scanRows runs the Scan n: it passes the rows of its ranges, each with the

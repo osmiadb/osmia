@@ -652,11 +652,11 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if err != nil {
 				return err
 			}
-			kv, err := st.Row(nil, codec.NewNeed(len(def.Columns)).Values(in.Columns).Build())
+			read, err := st.ReadRow(nil, codec.NewNeed(len(def.Columns)).Values(in.Columns).Build())
 			if err != nil {
 				return err
 			}
-			row := kv.Values()
+			row := read.Values
 			for i, pos := range in.Columns {
 				if row[pos].IsNull() || !types.Equal(row[pos], r.values[i]) {
 					return nil

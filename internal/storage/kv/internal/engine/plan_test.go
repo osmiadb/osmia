@@ -922,7 +922,7 @@ func TestStepIfRoomDenseLevel0NoRoomFallsThroughToFlush(t *testing.T) {
 	var marks, l6Items []base.Item
 	payload := bytes.Repeat([]byte("d"), 256)
 	for i := range 40 {
-		k := []byte(fmt.Sprintf("k%02d", i))
+		k := fmt.Appendf(nil, "k%02d", i)
 		marks = append(marks, mark(string(k)))
 		l6Items = append(l6Items, base.Item{Key: k, Kind: base.KindValue, Value: payload})
 	}

@@ -149,11 +149,15 @@
 // after its steps, and the task leaves the steps of a frozen memtable to the
 // stage.
 //
-// Before a step, the store reads the free space of the disk, and does not
-// start a step that may write more bytes than that: the storage engine
-// reports no room, and does not break. The step then waits for the Close of
-// a View, which can free space, or for RoomRetryInterval of the fixed
-// values: another process can free space with no wake. The task waits for
+// Before a step writes, the storage engine reads the free space of the disk,
+// and the step needs room for the bytes that it may write, with two
+// exceptions. A rewrite of a value file that writes no file needs room only
+// for the encoded next manifest. When the chosen step has no room and a
+// frozen memtable waits, the stage runs the flush instead, if the flush has
+// room. When no step has room, the storage engine reports no room, and does
+// not break. The step then waits for the Close of a View, which can free
+// space, or for RoomRetryInterval of the fixed values: another process can
+// free space with no wake. The task waits for
 // that time as a duration, and wakes the stage at its end when the stage
 // found no room, because the stage has no timer.
 //

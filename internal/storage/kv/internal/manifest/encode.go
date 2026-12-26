@@ -49,7 +49,7 @@ var le = binary.LittleEndian
 // Encode returns the manifest of the state. Decode of it returns the same
 // state.
 func (s *State) Encode() []byte {
-	b := make([]byte, 0, s.size())
+	b := make([]byte, 0, s.EncodedSize())
 	b = append(b, mark...)
 	b = le.AppendUint32(b, FormatVersion)
 	b = appendTimelineExt(b, s.timeline, s.ext)
@@ -72,10 +72,7 @@ func (s *State) Encode() []byte {
 }
 
 // EncodedSize returns the exact byte length of Encode.
-func (s *State) EncodedSize() int { return s.size() }
-
-// size returns the size of the manifest of the state.
-func (s *State) size() int {
+func (s *State) EncodedSize() int {
 	applied, _ := s.applied.Get()
 	n := headerSize + timelineExtSize(s.timeline, s.ext) - 4 + 8 + 8 + timeSize + 1 + 4 + len(applied) + 4 + checksumSize
 	for _, l := range s.levels {

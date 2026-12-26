@@ -9,8 +9,10 @@ import (
 	"sort"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/valuefile"
 )
@@ -84,13 +86,24 @@ func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
 
 // roomReading is a single free-space reading of the engine directory.
 type roomReading struct {
-	avail uint64
-	known bool
+	// avail is the free space in bytes. It holds no value when the file
+	// system cannot read its free space.
+	avail opt.Val[uint64]
+}
+
+// readRoom reads the free space of the directory path on fs.
+func readRoom(fs *disk.FS, path string) (roomReading, error) {
+	avail, ok, err := fs.Avail(path)
+	if err != nil || !ok {
+		return roomReading{}, err
+	}
+	return roomReading{avail: opt.Some(avail)}, nil
 }
 
 // fits reports whether a step that may write need bytes fits within r.
 func (r roomReading) fits(need int64) bool {
-	return !r.known || r.avail >= uint64(max(need, 0))
+	avail, ok := r.avail.Get()
+	return !ok || avail >= uint64(max(need, 0))
 }
 
 // chosenStep binds a chosen step and its Result bound to the step snapshot
@@ -115,11 +128,10 @@ func (c chosenStep) asFlush(fixed *base.Fixed) chosenStep {
 	return c.withBound(step{kind: StepFlush, row: RowFlush}, fixed, flushInput(c.f), 0)
 }
 
-// tryFlushFallback replaces c with StepFlush when a frozen memtable waits,
-// c.st is not already a flush, and the flush fits in space. It ignores
-// Level0RunsMax.
+// tryFlushFallback replaces c with StepFlush when a frozen memtable waits
+// and the flush fits in space. It ignores Level0RunsMax.
 func (c chosenStep) tryFlushFallback(fixed *base.Fixed, space roomReading) (chosenStep, bool) {
-	if c.f == nil || c.st.kind == StepFlush {
+	if c.f == nil {
 		return c, false
 	}
 	fl := c.asFlush(fixed)
@@ -137,11 +149,11 @@ func flushInput(f *mem) boundInput {
 // room reports whether the disk of the engine has at least need bytes of
 // free space.
 func (e *Engine) room(need int64) (bool, error) {
-	avail, ok, err := e.fs.Avail(e.path)
+	space, err := readRoom(e.fs, e.path)
 	if err != nil {
 		return false, err
 	}
-	return (roomReading{avail: avail, known: ok}).fits(need), nil
+	return space.fits(need), nil
 }
 
 // boundInput is what the bound of a step counts of its input: the raw bytes

@@ -122,8 +122,8 @@ func TestARandomStateEncodesAndDecodesToItself(t *testing.T) {
 	for range 200 {
 		s := randomState(t, r)
 		b := s.Encode()
-		if len(b) != s.size() {
-			t.Fatalf("the manifest has %d bytes, and size says %d", len(b), s.size())
+		if len(b) != s.EncodedSize() {
+			t.Fatalf("the manifest has %d bytes, and EncodedSize says %d", len(b), s.EncodedSize())
 		}
 		got, err := Decode(b)
 		if err != nil {

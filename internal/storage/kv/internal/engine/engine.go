@@ -603,11 +603,11 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 		}
 		c := chosenStep{cur: cur, f: f, fd: fd}
 		if forceFlush {
-			avail, known, err := e.fs.Avail(e.path)
+			space, err := readRoom(e.fs, e.path)
 			if err != nil {
 				return Result{}, err
 			}
-			fl, ok := c.tryFlushFallback(&e.fixed, roomReading{avail: avail, known: known})
+			fl, ok := c.tryFlushFallback(&e.fixed, space)
 			if !ok {
 				return noRoomResult, nil
 			}
@@ -636,11 +636,10 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			// The rewrite of a value file checks the room itself, after it checked
 			// the liveness of the values.
 			if checkRoom && c.st.kind != StepRewriteValue {
-				avail, known, err := e.fs.Avail(e.path)
+				space, err := readRoom(e.fs, e.path)
 				if err != nil {
 					return Result{}, err
 				}
-				space := roomReading{avail: avail, known: known}
 				if !space.fits(c.r.MayWrite) {
 					c.r.NoRoom = true
 					if c.st.optional {
@@ -689,9 +688,6 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			err = e.rewriteValue(c.cur, c.st, checkRoom, &c.r)
 			if err == nil && c.r.NoRoom {
 				stepRuns(StepNone)
-				if when == whileUnfrozen {
-					return c.r, nil
-				}
 				noRoomResult = c.r
 				forceFlush = true
 				continue

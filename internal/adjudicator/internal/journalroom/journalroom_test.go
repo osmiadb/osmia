@@ -276,9 +276,9 @@ func TestAppendWakesOnDiskFullReject(t *testing.T) {
 				},
 			}
 
-			// Flip DISK_FULL right inside try before returning Full: even when
-			// DiskChanged is captured before try and before select runs, the
-			// transition cannot be lost.
+			// Flip DISK_FULL right inside try before returning Full: Wait
+			// captures DiskChanged and re-checks CheckDiskFull before select,
+			// so the transition cannot be lost.
 			_, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				flipFull()
@@ -310,7 +310,7 @@ func TestAppendWakesOnDiskFullReject(t *testing.T) {
 				CheckDiskFull: func() error {
 					// Flip DISK_FULL immediately after the first check returns
 					// nil, before select executes. Capturing DiskChanged after
-					// try/check would miss this transition and deadlock.
+					// CheckDiskFull would miss this transition and deadlock.
 					n := checks.Add(1)
 					mu.Lock()
 					isFull := full

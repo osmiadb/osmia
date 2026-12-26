@@ -747,14 +747,7 @@ func TestBuildBundleBufFailure(t *testing.T) {
 			commit: strings.Repeat("0", 32),
 			digest: "b5:" + strings.Repeat("0", 32),
 		}
-		offlineEnv := replaceEnv(cleanToolEnv(os.Environ()),
-			"HTTP_PROXY=http://127.0.0.1:1",
-			"HTTPS_PROXY=http://127.0.0.1:1",
-			"ALL_PROXY=http://127.0.0.1:1",
-			"NO_PROXY=",
-			"no_proxy=",
-		)
-		err = exportProtosAndDescriptors(repoAbs, bogusPin, t.TempDir(), t.TempDir(), offlineEnv)
+		err = exportProtosAndDescriptors(repoAbs, bogusPin, t.TempDir(), t.TempDir(), cleanToolEnv(os.Environ()))
 		if err == nil {
 			t.Fatal("exportProtosAndDescriptors succeeded with unresolvable pin, want error")
 		}

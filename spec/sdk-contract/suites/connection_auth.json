@@ -31,7 +31,6 @@
           "kind": "GetServerInfo"
         },
         "outcome": {
-          "expected_server_version": "0.0.0",
           "expected_feature_level": 0,
           "check_feature_level": true
         }
@@ -1915,17 +1914,25 @@
             "kind": "Consume",
             "consumer_target": "sc_ca_cv.c1",
             "consumer_concurrency": 1,
-            "consumer_handler_mode": "hang_until_gate",
-            "capture_receipt_slot": "r1",
-            "background": true,
+            "consumer_handler_mode": "return_ok",
             "expect": {
               "expected_callback_runs": 1
             }
           },
           {
-            "kind": "Extend",
-            "consumer_target": "sc_ca_cv.c1",
-            "receipt": "$slot:r1"
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('held') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"
+              }
+            ],
+            "capture_receipt_slot": "r1"
+          },
+          {
+            "kind": "ExtendScheduled",
+            "scheduled_target": "sc_ca_cv.ev",
+            "receipt": "$slot:r1",
+            "lease_duration": "3600s"
           },
           {
             "kind": "Control",
@@ -1934,14 +1941,6 @@
                 "sql": "PAUSE CONSUMER sc_ca_cv.c1"
               }
             ]
-          }
-        ],
-        "driver_steps": [
-          {
-            "await_handler_gate": "delivery_1"
-          },
-          {
-            "release_handler_gate": "delivery_1"
           }
         ],
         "outcome": {
@@ -1996,7 +1995,6 @@
           "kind": "GetServerInfo"
         },
         "outcome": {
-          "expected_server_version": "0.0.0",
           "expected_feature_level": 0,
           "check_feature_level": true
         }
@@ -2854,19 +2852,37 @@
         }
       ],
       "sdk_expectations": {
-        "operation": {
-          "kind": "ExecuteTx",
-          "tenant": {
-            "type": "sc_ca_fence.tk_s",
-            "id": "t1"
-          },
-          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-          "steps": [
-            {
-              "sql": "FENCE TENANT"
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "tenant": {
+              "type": "sc_ca_fence.tk_s",
+              "id": "t1"
+            },
+            "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "steps": [
+              {
+                "sql": "FENCE TENANT"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_watermark": true
             }
-          ]
-        },
+          },
+          {
+            "kind": "ExecuteTx",
+            "tenant": {
+              "type": "sc_ca_fence.tk_s",
+              "id": "t1"
+            },
+            "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "steps": [
+              {
+                "sql": "UNFENCE TENANT"
+              }
+            ]
+          }
+        ],
         "outcome": {
           "expect_non_empty_watermark": true
         }

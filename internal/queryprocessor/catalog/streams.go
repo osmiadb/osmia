@@ -259,6 +259,8 @@ func (e *EventSchema) validate(owner string) error {
 			return fmt.Errorf("%s has no type", what)
 		case c.AutoIncrement:
 			return fmt.Errorf("%s is AUTO_INCREMENT, which a column of events is not", what)
+		case c.TTL.IsSome():
+			return fmt.Errorf("%s has a TTL, which a column of events does not have", what)
 		}
 		if err := types.CheckStoredColumnType(c.Type); err != nil {
 			// A descriptor with such a column is broken data, a defect, so

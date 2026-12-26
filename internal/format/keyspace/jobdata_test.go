@@ -41,6 +41,15 @@ func TestDMLJobKeyCodecsRoundTripOrderAndRejections(t *testing.T) {
 		if err != nil || !sp.Contains(k1) || !sp.Contains(k2) {
 			t.Fatalf("TenantJobSpan failed: err=%v", err)
 		}
+		if gotTn, rest, err := keyspace.DecodeTenantJobPrefix(sp.Start); err != nil || gotTn != tn || len(rest) != 0 {
+			t.Fatalf("DecodeTenantJobPrefix(span.Start) = (%v, %x, %v), want (%v, empty, nil)", gotTn, rest, err, tn)
+		}
+		if gotTn, rest, err := keyspace.DecodeTenantJobPrefix(k1); err != nil || gotTn != tn || len(rest) != 16 {
+			t.Fatalf("DecodeTenantJobPrefix(key) = (%v, len=%d, %v), want (%v, 16, nil)", gotTn, len(rest), err, tn)
+		}
+		if _, _, err := keyspace.DecodeTenantJobPrefix([]byte{0x28}); err == nil {
+			t.Error("DecodeTenantJobPrefix accepted tag-only key")
+		}
 		if zeroKey, err := keyspace.TenantJobKey(tn, ids.JobID{}); err == nil {
 			if _, _, derr := keyspace.DecodeTenantJobKey(zeroKey); derr == nil {
 				t.Error("DecodeTenantJobKey accepted zero JobID")
@@ -123,6 +132,19 @@ func TestDMLJobKeyCodecsRoundTripOrderAndRejections(t *testing.T) {
 		}
 		if _, _, err := keyspace.DecodeActiveDmlJobKey(append([]byte{keys.TenantJob.Tag()[0]}, kTn[1:]...)); err == nil {
 			t.Error("DecodeActiveDmlJobKey accepted wrong tag")
+		}
+		if gotTn, rest, err := keyspace.DecodeActiveDmlJobPrefix(kGlobal); err != nil || gotTn.HasTenant() || len(rest) != 16 {
+			t.Fatalf("DecodeActiveDmlJobPrefix(global key) = (%v, len=%d, %v)", gotTn, len(rest), err)
+		}
+		noTnSpan, err := keyspace.ActiveDmlJobSpan(noTn.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotTn, rest, err := keyspace.DecodeActiveDmlJobPrefix(noTnSpan.Start); err != nil || gotTn.HasTenant() || len(rest) != 0 {
+			t.Fatalf("DecodeActiveDmlJobPrefix(noTn span.Start) = (%v, %x, %v)", gotTn, rest, err)
+		}
+		if _, _, err := keyspace.DecodeActiveDmlJobPrefix([]byte{0x2a}); err == nil {
+			t.Error("DecodeActiveDmlJobPrefix accepted tag-only key")
 		}
 	})
 

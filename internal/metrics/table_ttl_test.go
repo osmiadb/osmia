@@ -2,9 +2,9 @@ package metrics
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,20 +23,21 @@ func TestObserveTableTTL(t *testing.T) {
 		t.Fatalf("unexpected table TTL metric series before ObserveTableTTL:\n%s", rec.Body.String())
 	}
 
-	wantReasons := []string{
-		"value_out_of_range",
-		"check_violation",
-		"unique_violation",
-		"not_null_violation",
-		"size_limit_exceeded",
-		"shared_data_size",
-		"buffer_full",
-		"division_by_zero",
-		"invalid_value",
-		"dependents_exist",
+	allReasons := []TableTTLSkipReason{
+		TableTTLSkipValueOutOfRange,
+		TableTTLSkipCheckViolation,
+		TableTTLSkipUniqueViolation,
+		TableTTLSkipNotNullViolation,
+		TableTTLSkipSizeLimit,
+		TableTTLSkipSharedDataSize,
+		TableTTLSkipBufferFull,
+		TableTTLSkipDivisionByZero,
+		TableTTLSkipInvalidValue,
+		TableTTLSkipDependentsExist,
 	}
-	if !slices.Equal(TableTTLSkipReasons, wantReasons) {
-		t.Fatalf("TableTTLSkipReasons = %v, want %v", TableTTLSkipReasons, wantReasons)
+	skipped := make(map[TableTTLSkipReason]uint64, len(allReasons))
+	for i, reason := range allReasons {
+		skipped[reason] = uint64(i + 1)
 	}
 
 	var readErr error
@@ -51,34 +52,53 @@ func TestObserveTableTTL(t *testing.T) {
 				TableName:      "events",
 				DeletedRows:    12,
 				ClearedColumns: map[string]uint64{"email": 7},
-				SkippedRows: map[string]uint64{
-					"division_by_zero": 2,
-					"invalid_value":    1,
-					"dependents_exist": 3,
-				},
-				OldestOverdue: 1500 * time.Millisecond,
+				SkippedRows:    skipped,
+				OldestOverdue:  1500 * time.Millisecond,
 			},
 		}, nil
 	})
 	rec = httptest.NewRecorder()
 	r.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /metrics = %d, want 200", rec.Code)
+		t.Fatalf("GET /metrics = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
 	for _, want := range []string{
 		`osmia_table_ttl_deleted_rows_total{schema_name="public",shard_id="shard_1",table_name="events"} 12`,
 		`osmia_table_ttl_cleared_columns_total{column_name="email",schema_name="public",shard_id="shard_1",table_name="events"} 7`,
-		`osmia_table_ttl_skipped_rows_total{reason="dependents_exist",schema_name="public",shard_id="shard_1",table_name="events"} 3`,
-		`osmia_table_ttl_skipped_rows_total{reason="division_by_zero",schema_name="public",shard_id="shard_1",table_name="events"} 2`,
-		`osmia_table_ttl_skipped_rows_total{reason="invalid_value",schema_name="public",shard_id="shard_1",table_name="events"} 1`,
 		`osmia_table_ttl_oldest_overdue_seconds{schema_name="public",shard_id="shard_1",table_name="events"} 1.5`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\nbody:\n%s", want, body)
 		}
 	}
+	for i, reason := range allReasons {
+		want := fmt.Sprintf(`osmia_table_ttl_skipped_rows_total{reason=%q,schema_name="public",shard_id="shard_1",table_name="events"} %d`, string(reason), i+1)
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q\nbody:\n%s", want, body)
+		}
+	}
 
+	// Out-of-set skip reason must fail the scrape rather than emitting or silently dropping a series.
+	ObserveTableTTL(r, func() ([]TableTTLStats, error) {
+		return []TableTTLStats{
+			{
+				ShardID:     ids.ShardID("shard_1"),
+				SchemaName:  "public",
+				TableName:   "events",
+				SkippedRows: map[TableTTLSkipReason]uint64{TableTTLSkipReason("unknown_reason"): 1},
+			},
+		}, nil
+	})
+	rec = httptest.NewRecorder()
+	r.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /metrics with unknown skip reason = %d, want 500", rec.Code)
+	}
+
+	ObserveTableTTL(r, func() ([]TableTTLStats, error) {
+		return nil, readErr
+	})
 	readErr = errors.New("boom")
 	rec = httptest.NewRecorder()
 	r.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))

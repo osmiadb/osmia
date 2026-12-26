@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
 const (
@@ -90,6 +91,30 @@ func decodeJobDataKey(key []byte, wantSubkey byte, what string) (Tenant, ids.Job
 		return Tenant{}, ids.JobID{}, fmt.Errorf("decode job_data %s key: %w", what, err)
 	}
 	return tn, id, nil
+}
+
+// DecodeTenantJobPrefix reads the tag and tenant prefix of a tenant_job (0x28)
+// key or span bound.
+func DecodeTenantJobPrefix(key []byte) (Tenant, []byte, error) {
+	return decodeTenantPrefix(key, keys.TenantJob)
+}
+
+// DecodeActiveDmlJobPrefix reads the tag and tenant prefix of an
+// active_dml_job (0x2a) key or span bound.
+func DecodeActiveDmlJobPrefix(key []byte) (Tenant, []byte, error) {
+	return decodeTenantPrefix(key, keys.ActiveDmlJob)
+}
+
+func decodeTenantPrefix(key []byte, kind keys.Kind) (Tenant, []byte, error) {
+	rest, err := keyenc.CutTag(key, kind)
+	if err != nil {
+		return Tenant{}, nil, err
+	}
+	tn, rest, err := keyenc.DecodeTenant(rest)
+	if err != nil {
+		return Tenant{}, nil, fmt.Errorf("decode a %s prefix: %w", kind.Name(), err)
+	}
+	return tn, rest, nil
 }
 
 // EncodeTableJobLeaseEpoch encodes a non-zero ids.LeaseEpoch as an 8-byte

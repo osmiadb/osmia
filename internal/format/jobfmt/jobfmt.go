@@ -1,5 +1,7 @@
-// Package jobfmt encodes and decodes persisted job records (0x06) and job
-// progress records (0x27).
+// Package jobfmt encodes and decodes persisted job records (0x06), job
+// progress records (0x27), tenant_job records (0x28), active_dml_job records
+// (0x2a), and job_data records (0x2b: DMLExecPayload, JobRowCursor, and
+// JobStatement).
 //
 // Each value is encoded with deterministic Protobuf serialization and decoded
 // with DiscardUnknown enabled, enforcing upfront byte-length caps and
@@ -8,15 +10,34 @@
 // # Invariants
 //
 //   - Every JobID in an encoded or decoded record is non-zero.
-//   - JobStatus, JobOrigin, JobSpec, JobCredential, and ProgressCursor are
-//     sealed interfaces with unexported marker methods; nil values and unknown
-//     protobuf oneofs are rejected.
+//   - JobStatus, JobOrigin, JobSpec, JobCredential, ProgressCursor, DMLScope,
+//     DMLStatement, and DMLRegistrationScope are sealed interfaces with
+//     unexported marker methods; nil values and unknown protobuf oneofs or
+//     enums are rejected.
 //   - JobCredential absence (nil protobuf message) decodes to NoCredential; a
 //     present JobCredential message with a nil or unknown kind oneof is
 //     rejected.
 //   - JobKind is derived from JobSpec so record kind and spec cannot disagree.
+//   - JobRecord.Statement is non-empty for DDL jobs and empty for DML jobs,
+//     which store their normalized statement in job_data (0x2b) subkey 0x03.
 //   - StatusFailed.FinishedAt is present if and only if the job kind is
-//     terminal on FAILED (DDL).
+//     terminal on FAILED (DDL). StatusFailed.FailedTenant is allowed only for
+//     FAILED cross-tenant DML jobs.
+//   - DMLSingleTenant and DMLGlobal require a non-zero LeaseEpoch;
+//     DMLCrossTenant carries no LeaseEpoch field and decodes only wire
+//     lease_epoch 0.
+//   - DMLJobSpec.TargetTableID and DMLInsertSelect.Source are non-zero;
+//     source_table_id is absent for DMLUpdate and DMLDelete.
+//   - DMLRegistrationBoundTenant is allowed only on DMLSingleTenant and holds
+//     a non-zero 32-byte SHA-256 digest; it never holds a raw token.
+//   - DMLExecPayload.Params entries are strictly sorted by Name, each Name is
+//     1..MaxParamNameBytes (63) bytes of valid UTF-8, each ValueBytes is
+//     non-empty, and the sum of each entry's protobuf wire size (including
+//     tag and length framing) is at most MaxParamsBytes so that any valid
+//     raw_sql and params fit within MaxExecPayloadBytes.
+//   - JobRowCursor.PrimaryKey is non-empty and at most MaxPrimaryKeyBytes.
+//   - JobStatement.Statement is non-empty valid UTF-8 and at most
+//     MaxStatementBytes.
 //   - JobRole.ID is opt.None[ids.ObjectID]() for built-in or legacy roles
 //     without an object ID; opt.Some(0) is rejected on encode.
 //   - JobFailure.Reason holds either the zero reasons.Error (no reason string,
@@ -24,8 +45,10 @@
 //     reasons.Error with a non-empty reason string, decoded via reasons.Parse.
 //     Code-only non-zero reasons.Error values are rejected on encode so error
 //     identity is never silently lost.
+//   - DecodeJobRecordSummary accepts 0x06, 0x28, and 0x2a JobRecord values.
 //   - Error messages returned by this package never include statements, JWT
-//     subjects, tenant IDs, primary keys, or failure messages.
+//     subjects, tenant IDs, primary keys, parameter values, or failure
+//     messages.
 package jobfmt
 
 import (

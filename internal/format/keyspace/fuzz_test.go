@@ -274,6 +274,30 @@ func FuzzDecodeDMLJobKeys(f *testing.F) {
 			var tn keyspace.Tenant
 			var rest []byte
 			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, rest, err = keyspace.DecodeTenantJobPrefix(data) })
+			if err == nil {
+				checkCanonicalPrefix(t, "tenant_job prefix", data, rest, func() ([]byte, error) {
+					sp, spErr := keyspace.TenantJobSpan(tn.Scope())
+					return sp.Start, spErr
+				})
+			}
+		}
+		{
+			var tn keyspace.Tenant
+			var rest []byte
+			var err error
+			fuzzcheck.Alloc(t, n, func() { tn, rest, err = keyspace.DecodeActiveDmlJobPrefix(data) })
+			if err == nil {
+				checkCanonicalPrefix(t, "active_dml_job prefix", data, rest, func() ([]byte, error) {
+					sp, spErr := keyspace.ActiveDmlJobSpan(tn.Scope())
+					return sp.Start, spErr
+				})
+			}
+		}
+		{
+			var tn keyspace.Tenant
+			var rest []byte
+			var err error
 			fuzzcheck.Alloc(t, n, func() { tn, rest, err = keyspace.DecodeJobDataPrefix(data) })
 			if err == nil {
 				checkCanonicalPrefix(t, "job_data prefix", data, rest, func() ([]byte, error) { return keyspace.JobDataPrefix(tn) })

@@ -133,7 +133,7 @@ message DMLJobSpec {
   optional bytes bound_fence_token_sha256 = 7;
   // Skip: new message unread by old binaries.
   int64 frozen_now_unix_micros = 8;
-  // Meta table_job_lease epoch for single-partition DML jobs; 0 for
+  // Meta table_job_lease epoch for single-partition DML jobs (non-zero); 0 for
   // cross-tenant DML jobs.
   //
   // Skip: new message unread by old binaries.

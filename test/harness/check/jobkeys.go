@@ -82,3 +82,8 @@ func checkDMLJobPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, valu
 		return false, nil
 	}
 }
+
+func isMetaJobDataKey(key []byte) bool {
+	tn, _, err := keyspace.DecodeJobDataPrefix(key)
+	return err == nil && !tn.HasTenant()
+}

@@ -797,7 +797,7 @@ type DMLJobSpec struct {
 	BoundFenceTokenSha256 []byte `protobuf:"bytes,7,opt,name=bound_fence_token_sha256,json=boundFenceTokenSha256,proto3,oneof" json:"bound_fence_token_sha256,omitempty"`
 	// Skip: new message unread by old binaries.
 	FrozenNowUnixMicros int64 `protobuf:"varint,8,opt,name=frozen_now_unix_micros,json=frozenNowUnixMicros,proto3" json:"frozen_now_unix_micros,omitempty"`
-	// Meta table_job_lease epoch for single-partition DML jobs; 0 for
+	// Meta table_job_lease epoch for single-partition DML jobs (non-zero); 0 for
 	// cross-tenant DML jobs.
 	//
 	// Skip: new message unread by old binaries.

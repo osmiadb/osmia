@@ -11,12 +11,13 @@ import (
 )
 
 // LinkedTableColumnRef records one link hop and optional target column ID
-// referenced by a row or column TTL expression.
+// referenced by a row or column TTL expression. TargetColumn is absent for an
+// intermediate hop and non-zero when present.
 type LinkedTableColumnRef struct {
 	OwnerTable   ObjectID
 	Link         LinkID
 	TargetTable  ObjectID
-	TargetColumn ColumnID
+	TargetColumn opt.Val[ColumnID]
 }
 
 // TableTTLSpec is the row-level TTL specification of a Table.
@@ -34,14 +35,33 @@ type ColumnTTLSpec struct {
 	LinkedRefs          []LinkedTableColumnRef
 }
 
+// EmitTarget is the sealed target object of an ON DELETE EMIT INTO hook.
+// Only a Stream or a Queue may be a target.
+type EmitTarget interface {
+	emitTarget()
+}
+
+// StreamTarget targets a Stream by its object ID.
+type StreamTarget struct {
+	ID ObjectID
+}
+
+func (StreamTarget) emitTarget() {}
+
+// QueueTarget targets a Queue by its object ID.
+type QueueTarget struct {
+	ID ObjectID
+}
+
+func (QueueTarget) emitTarget() {}
+
 // OnDeleteEmit is an ID-only ON DELETE EMIT INTO hook attached to a Table.
 // Schema, table, target, and column names are resolved via Reader.
 type OnDeleteEmit struct {
 	ID                  ids.DeleteHookID
 	Name                string
 	SystemNamed         bool
-	TargetKind          ObjectKind
-	TargetID            ObjectID
+	Target              EmitTarget
 	TargetColumnIDs     []ColumnID
 	Values              []Expression
 	OrderingKey         opt.Val[Expression]
@@ -128,14 +148,24 @@ func (t *Table) validateTTLAndHooks() error {
 			return fmt.Errorf("the table %d has a delete hook with ID 0", t.ID)
 		case h.Name == "":
 			return fmt.Errorf("the delete hook %d of the table %d has no name", h.ID, t.ID)
-		case h.TargetKind != KindStream && h.TargetKind != KindQueue:
-			return fmt.Errorf("%s has target kind %s, want stream or queue", what, h.TargetKind)
-		case h.TargetID == 0:
-			return fmt.Errorf("%s has target ID 0", what)
 		case len(h.TargetColumnIDs) != len(h.Values):
 			return fmt.Errorf("%s has %d target columns and %d values", what, len(h.TargetColumnIDs), len(h.Values))
 		case !h.Stage.Valid():
 			return fmt.Errorf("%s has invalid stage %s", what, h.Stage)
+		}
+		switch tg := h.Target.(type) {
+		case StreamTarget:
+			if tg.ID == 0 {
+				return fmt.Errorf("%s has target ID 0", what)
+			}
+		case QueueTarget:
+			if tg.ID == 0 {
+				return fmt.Errorf("%s has target ID 0", what)
+			}
+		case nil:
+			return fmt.Errorf("%s has no target", what)
+		default:
+			return fmt.Errorf("%s has unsupported target %T", what, h.Target)
 		}
 		for j, colID := range h.TargetColumnIDs {
 			if colID == 0 {
@@ -191,6 +221,9 @@ func (t *Table) validateTTLExpr(what string, expr Expression, refCols []ColumnID
 		if r.OwnerTable == 0 || r.Link == 0 || r.TargetTable == 0 {
 			return fmt.Errorf("the table %d %s linked ref %d has a zero owner table, link, or target table ID", t.ID, what, i)
 		}
+		if colID, ok := r.TargetColumn.Get(); ok && colID == 0 {
+			return fmt.Errorf("the table %d %s linked ref %d has target column ID 0", t.ID, what, i)
+		}
 	}
 	return nil
 }
@@ -227,30 +260,45 @@ func linkedRefMessages(refs []LinkedTableColumnRef) []*internalv1.LinkedTableCol
 	}
 	out := make([]*internalv1.LinkedTableColumnRef, len(refs))
 	for i, r := range refs {
+		var targetCol *uint32
+		if colID, ok := r.TargetColumn.Get(); ok {
+			targetCol = new(uint32(colID))
+		}
 		out[i] = &internalv1.LinkedTableColumnRef{
 			OwnerTableId:   uint64(r.OwnerTable),
 			LinkId:         uint32(r.Link),
 			TargetTableId:  uint64(r.TargetTable),
-			TargetColumnId: uint32(r.TargetColumn),
+			TargetColumnId: targetCol,
 		}
 	}
 	return out
 }
 
-func linkedRefsOf(msgs []*internalv1.LinkedTableColumnRef) []LinkedTableColumnRef {
+func linkedRefsOf(msgs []*internalv1.LinkedTableColumnRef) ([]LinkedTableColumnRef, error) {
 	if len(msgs) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]LinkedTableColumnRef, len(msgs))
 	for i, m := range msgs {
+		if m == nil {
+			return nil, fmt.Errorf("linked ref %d is nil", i)
+		}
+		var targetCol opt.Val[ColumnID]
+		if m.TargetColumnId != nil {
+			colID := ColumnID(*m.TargetColumnId)
+			if colID == 0 {
+				return nil, fmt.Errorf("linked ref %d has target column ID 0", i)
+			}
+			targetCol = opt.Some(colID)
+		}
 		out[i] = LinkedTableColumnRef{
 			OwnerTable:   ObjectID(m.GetOwnerTableId()),
 			Link:         LinkID(m.GetLinkId()),
 			TargetTable:  ObjectID(m.GetTargetTableId()),
-			TargetColumn: ColumnID(m.GetTargetColumnId()),
+			TargetColumn: targetCol,
 		}
 	}
-	return out
+	return out, nil
 }
 
 func tableTTLMessage(src opt.Val[TableTTLSpec]) *internalv1.TableTtlSpec {
@@ -265,9 +313,13 @@ func tableTTLMessage(src opt.Val[TableTTLSpec]) *internalv1.TableTtlSpec {
 	}
 }
 
-func tableTTLOf(msg *internalv1.TableTtlSpec) opt.Val[TableTTLSpec] {
+func tableTTLOf(msg *internalv1.TableTtlSpec) (opt.Val[TableTTLSpec], error) {
 	if msg == nil {
-		return opt.None[TableTTLSpec]()
+		return opt.None[TableTTLSpec](), nil
+	}
+	linked, err := linkedRefsOf(msg.GetLinkedRefs())
+	if err != nil {
+		return opt.None[TableTTLSpec](), fmt.Errorf("row TTL: %w", err)
 	}
 	var expr Expression
 	if x := expression(msg.GetExpr()); x != nil {
@@ -276,8 +328,8 @@ func tableTTLOf(msg *internalv1.TableTtlSpec) opt.Val[TableTTLSpec] {
 	return opt.Some(TableTTLSpec{
 		Expr:                expr,
 		ReferencedColumnIDs: columnIDsOf(msg.GetReferencedColumnIds()),
-		LinkedRefs:          linkedRefsOf(msg.GetLinkedRefs()),
-	})
+		LinkedRefs:          linked,
+	}), nil
 }
 
 func columnTTLMessage(src opt.Val[ColumnTTLSpec]) *internalv1.ColumnTtlSpec {
@@ -293,9 +345,13 @@ func columnTTLMessage(src opt.Val[ColumnTTLSpec]) *internalv1.ColumnTtlSpec {
 	}
 }
 
-func columnTTLOf(msg *internalv1.ColumnTtlSpec) opt.Val[ColumnTTLSpec] {
+func columnTTLOf(msg *internalv1.ColumnTtlSpec) (opt.Val[ColumnTTLSpec], error) {
 	if msg == nil {
-		return opt.None[ColumnTTLSpec]()
+		return opt.None[ColumnTTLSpec](), nil
+	}
+	linked, err := linkedRefsOf(msg.GetLinkedRefs())
+	if err != nil {
+		return opt.None[ColumnTTLSpec](), fmt.Errorf("column TTL: %w", err)
 	}
 	var expr, setExpr Expression
 	if x := expression(msg.GetExpr()); x != nil {
@@ -308,24 +364,29 @@ func columnTTLOf(msg *internalv1.ColumnTtlSpec) opt.Val[ColumnTTLSpec] {
 		Expr:                expr,
 		SetExpr:             setExpr,
 		ReferencedColumnIDs: columnIDsOf(msg.GetReferencedColumnIds()),
-		LinkedRefs:          linkedRefsOf(msg.GetLinkedRefs()),
-	})
+		LinkedRefs:          linked,
+	}), nil
 }
 
-func onDeleteEmitMessages(hooks []OnDeleteEmit) []*internalv1.OnDeleteEmitDescriptor {
+func onDeleteEmitMessages(hooks []OnDeleteEmit) ([]*internalv1.OnDeleteEmitDescriptor, error) {
 	if len(hooks) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]*internalv1.OnDeleteEmitDescriptor, len(hooks))
 	for i, h := range hooks {
 		var tk internalv1.EmitTargetKind
-		switch h.TargetKind {
-		case KindStream:
+		var tid ObjectID
+		switch tg := h.Target.(type) {
+		case StreamTarget:
 			tk = internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM
-		case KindQueue:
+			tid = tg.ID
+		case QueueTarget:
 			tk = internalv1.EmitTargetKind_EMIT_TARGET_KIND_QUEUE
-		case KindNamespace, KindTable, KindConsumer, KindType, KindSchedule:
-			tk = internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED
+			tid = tg.ID
+		case nil:
+			return nil, fmt.Errorf("delete hook %q has no target", h.Name)
+		default:
+			return nil, fmt.Errorf("delete hook %q has unsupported target %T", h.Name, h.Target)
 		}
 		var vals []*internalv1.Expression
 		if len(h.Values) > 0 {
@@ -349,7 +410,7 @@ func onDeleteEmitMessages(hooks []OnDeleteEmit) []*internalv1.OnDeleteEmitDescri
 			Name:                h.Name,
 			SystemNamed:         h.SystemNamed,
 			TargetKind:          tk,
-			TargetId:            uint64(h.TargetID),
+			TargetId:            uint64(tid),
 			TargetColumnIds:     columnIDs(h.TargetColumnIDs),
 			Values:              vals,
 			OrderingKey:         ord,
@@ -359,7 +420,7 @@ func onDeleteEmitMessages(hooks []OnDeleteEmit) []*internalv1.OnDeleteEmitDescri
 			Stage:               schemaStageMessage(h.Stage),
 		}
 	}
-	return out
+	return out, nil
 }
 
 func onDeleteEmitsOf(msgs []*internalv1.OnDeleteEmitDescriptor) ([]OnDeleteEmit, error) {
@@ -375,12 +436,12 @@ func onDeleteEmitsOf(msgs []*internalv1.OnDeleteEmitDescriptor) ([]OnDeleteEmit,
 		if err != nil {
 			return nil, err
 		}
-		var tk ObjectKind
+		var target EmitTarget
 		switch m.GetTargetKind() {
 		case internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM:
-			tk = KindStream
+			target = StreamTarget{ID: ObjectID(m.GetTargetId())}
 		case internalv1.EmitTargetKind_EMIT_TARGET_KIND_QUEUE:
-			tk = KindQueue
+			target = QueueTarget{ID: ObjectID(m.GetTargetId())}
 		case internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED:
 			return nil, fmt.Errorf("delete hook %q has unspecified target kind", m.GetName())
 		default:
@@ -409,8 +470,7 @@ func onDeleteEmitsOf(msgs []*internalv1.OnDeleteEmitDescriptor) ([]OnDeleteEmit,
 			ID:                  ids.DeleteHookID(m.GetHookId()),
 			Name:                m.GetName(),
 			SystemNamed:         m.GetSystemNamed(),
-			TargetKind:          tk,
-			TargetID:            ObjectID(m.GetTargetId()),
+			Target:              target,
 			TargetColumnIDs:     columnIDsOf(m.GetTargetColumnIds()),
 			Values:              vals,
 			OrderingKey:         ord,

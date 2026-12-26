@@ -19,7 +19,8 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		Expr:                Expression{SQL: "expires_at"},
 		ReferencedColumnIDs: []ColumnID{1},
 		LinkedRefs: []LinkedTableColumnRef{
-			{OwnerTable: 50, Link: 1, TargetTable: 60, TargetColumn: 2},
+			{OwnerTable: 50, Link: 1, TargetTable: 60, TargetColumn: opt.None[ColumnID]()},
+			{OwnerTable: 60, Link: 2, TargetTable: 61, TargetColumn: opt.Some(ColumnID(2))},
 		},
 	})
 	tbl.Columns[1].TTL = opt.Some(ColumnTTLSpec{
@@ -33,8 +34,7 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 			ID:                  1,
 			Name:                "emit_del",
 			SystemNamed:         false,
-			TargetKind:          KindStream,
-			TargetID:            70,
+			Target:              StreamTarget{ID: 70},
 			TargetColumnIDs:     []ColumnID{1},
 			Values:              []Expression{{SQL: "id"}},
 			OrderingKey:         opt.Some(Expression{SQL: "id"}),
@@ -42,6 +42,16 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 			Where:               opt.Some(Expression{SQL: "id > 0"}),
 			ReferencedColumnIDs: []ColumnID{1},
 			Stage:               StageWriteOnly,
+		},
+		{
+			ID:                  2,
+			Name:                "emit_q",
+			SystemNamed:         false,
+			Target:              QueueTarget{ID: 71},
+			TargetColumnIDs:     []ColumnID{1},
+			Values:              []Expression{{SQL: "id"}},
+			ReferencedColumnIDs: []ColumnID{1},
+			Stage:               StagePublic,
 		},
 	}
 	tbl.DMLReservation = opt.Some(DMLSlotReservation{JobID: jid, StopSeq: 5, Paused: true})
@@ -84,8 +94,27 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		{"row TTL missing column ref", func(x *Table) {
 			x.RowTTL = opt.Some(TableTTLSpec{Expr: Expression{SQL: "a"}, ReferencedColumnIDs: []ColumnID{999}})
 		}},
+		{"row TTL linked ref present zero column", func(x *Table) {
+			x.RowTTL = opt.Some(TableTTLSpec{
+				Expr: Expression{SQL: "a.b"},
+				LinkedRefs: []LinkedTableColumnRef{
+					{OwnerTable: 50, Link: 1, TargetTable: 60, TargetColumn: opt.Some(ColumnID(0))},
+				},
+			})
+		}},
 		{"column TTL empty set expr", func(x *Table) { x.Columns[1].TTL = opt.Some(ColumnTTLSpec{Expr: Expression{SQL: "a"}}) }},
-		{"delete hook non-stream/queue target", func(x *Table) { x.OnDeleteEmits[0].TargetKind = KindTable }},
+		{"column TTL linked ref present zero column", func(x *Table) {
+			x.Columns[1].TTL = opt.Some(ColumnTTLSpec{
+				Expr:    Expression{SQL: "a"},
+				SetExpr: Expression{SQL: "NULL"},
+				LinkedRefs: []LinkedTableColumnRef{
+					{OwnerTable: 50, Link: 1, TargetTable: 60, TargetColumn: opt.Some(ColumnID(0))},
+				},
+			})
+		}},
+		{"delete hook nil target", func(x *Table) { x.OnDeleteEmits[0].Target = nil }},
+		{"delete hook zero stream target ID", func(x *Table) { x.OnDeleteEmits[0].Target = StreamTarget{ID: 0} }},
+		{"delete hook zero queue target ID", func(x *Table) { x.OnDeleteEmits[0].Target = QueueTarget{ID: 0} }},
 		{"delete hook column/value length mismatch", func(x *Table) { x.OnDeleteEmits[0].Values = nil }},
 		{"delete hook duplicate ID", func(x *Table) { x.OnDeleteEmits = append(x.OnDeleteEmits, x.OnDeleteEmits[0]) }},
 		{"DML reservation zero job ID", func(x *Table) { x.DMLReservation = opt.Some(DMLSlotReservation{}) }},
@@ -100,7 +129,73 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		})
 	}
 
-	// PendingDdl op=13 (add_on_delete) stays rejected while unimplemented.
+	// Proto decode rejects present target_column_id == 0 on linked refs.
+	for _, tc := range []struct {
+		name string
+		msg  *internalv1.TableDescriptor
+	}{
+		{
+			name: "row TTL linked ref target_column_id=0",
+			msg: &internalv1.TableDescriptor{
+				KeyVersion: uint32(KeyVersion1),
+				RowTtl: &internalv1.TableTtlSpec{
+					Expr: &internalv1.Expression{Sql: "a.b"},
+					LinkedRefs: []*internalv1.LinkedTableColumnRef{{
+						OwnerTableId: 50, LinkId: 1, TargetTableId: 60, TargetColumnId: new(uint32(0)),
+					}},
+				},
+			},
+		},
+		{
+			name: "column TTL linked ref target_column_id=0",
+			msg: func() *internalv1.TableDescriptor {
+				m, err := tableMessage(accounts(t, 50))
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.Columns[1].Ttl = &internalv1.ColumnTtlSpec{
+					Expr:    &internalv1.Expression{Sql: "a"},
+					SetExpr: &internalv1.Expression{Sql: "NULL"},
+					LinkedRefs: []*internalv1.LinkedTableColumnRef{{
+						OwnerTableId: 50, LinkId: 1, TargetTableId: 60, TargetColumnId: new(uint32(0)),
+					}},
+				}
+				return m
+			}(),
+		},
+		{
+			name: "delete hook unspecified target kind",
+			msg: &internalv1.TableDescriptor{
+				KeyVersion: uint32(KeyVersion1),
+				OnDeleteEmits: []*internalv1.OnDeleteEmitDescriptor{{
+					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED,
+					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
+				}},
+			},
+		},
+		{
+			name: "delete hook unknown target kind",
+			msg: &internalv1.TableDescriptor{
+				KeyVersion: uint32(KeyVersion1),
+				OnDeleteEmits: []*internalv1.OnDeleteEmitDescriptor{{
+					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind(99),
+					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
+				}},
+			},
+		},
+	} {
+		t.Run("decode/"+tc.name, func(t *testing.T) {
+			raw, err := marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tc.msg}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeDescriptor(tbl.ID, raw); err == nil {
+				t.Fatalf("DecodeDescriptor accepted %s", tc.name)
+			}
+		})
+	}
+
+	// DecodeDescriptor refuses PendingDdl op=13 (add_on_delete).
 	rawPending, err := marshal(&internalv1.Descriptor{
 		Kind: &internalv1.Descriptor_Table{
 			Table: &internalv1.TableDescriptor{
@@ -157,5 +252,52 @@ func TestStreamAndQueueIncomingDeleteHooksRoundTrip(t *testing.T) {
 	badQ.IncomingDeleteHooks = []IncomingDeleteHook{{Table: 0, Hook: 1}}
 	if _, err := EncodeDescriptor(badQ); err == nil {
 		t.Error("EncodeDescriptor accepted zero Table in Queue IncomingDeleteHooks")
+	}
+}
+
+func TestStreamAndQueueRejectColumnTTL(t *testing.T) {
+	colTTL := opt.Some(ColumnTTLSpec{
+		Expr:                Expression{SQL: "expires_at"},
+		SetExpr:             Expression{SQL: "NULL"},
+		ReferencedColumnIDs: []ColumnID{1},
+	})
+	colTTLPB := columnTTLMessage(colTTL)
+
+	s := NewStream(70)
+	s.Schema = typedEvents()
+	s.Schema.Columns[0].TTL = colTTL
+	if _, err := EncodeDescriptor(s); err == nil {
+		t.Error("EncodeDescriptor accepted Stream column with TTL")
+	}
+	sMsg, err := streamMessage(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sMsg.Schema.Columns[0].Ttl = colTTLPB
+	sRaw, err := marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: sMsg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeDescriptor(s.ID, sRaw); err == nil {
+		t.Error("DecodeDescriptor accepted Stream column with TTL")
+	}
+
+	q := newQueue(71)
+	q.Schema = typedEvents()
+	q.Schema.Columns[0].TTL = colTTL
+	if _, err := EncodeDescriptor(q); err == nil {
+		t.Error("EncodeDescriptor accepted Queue column with TTL")
+	}
+	qMsg, err := queueMessage(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qMsg.Schema.Columns[0].Ttl = colTTLPB
+	qRaw, err := marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: qMsg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeDescriptor(q.ID, qRaw); err == nil {
+		t.Error("DecodeDescriptor accepted Queue column with TTL")
 	}
 }

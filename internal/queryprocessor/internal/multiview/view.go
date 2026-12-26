@@ -916,7 +916,7 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 	ControlState:   noSingleTenant,
 	DatabaseId:     noSingleTenant,
 	TenantJob: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
-		kt, _, err := keyspace.DecodeTenantJobKey(lower)
+		kt, _, err := keyspace.DecodeTenantJobPrefix(lower)
 		if err != nil || !kt.HasTenant() {
 			return keyspace.Tenant{}, keyspace.Span{}, false
 		}
@@ -924,7 +924,7 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 		return kt, span, err == nil
 	},
 	ActiveDmlJob: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
-		kt, _, err := keyspace.DecodeActiveDmlJobKey(lower)
+		kt, _, err := keyspace.DecodeActiveDmlJobPrefix(lower)
 		if err != nil || !kt.HasTenant() {
 			return keyspace.Tenant{}, keyspace.Span{}, false
 		}

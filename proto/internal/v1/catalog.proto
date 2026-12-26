@@ -165,10 +165,11 @@ message LinkedTableColumnRef {
   //
   // Skip: new message unread by old binaries.
   uint64 target_table_id = 3;
-  // Column ID read on target_table_id, or 0 for an intermediate hop.
+  // Column ID read on target_table_id. Absent for an intermediate hop; when
+  // present, it must be non-zero.
   //
   // Skip: new message unread by old binaries.
-  uint32 target_column_id = 4;
+  optional uint32 target_column_id = 4;
 }
 
 // TableTtlSpec defines row-level TTL expiration on a table.

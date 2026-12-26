@@ -12,8 +12,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// JobRecordSummary holds the envelope fields of a persisted 0x06 JobRecord
-// decoded without allocating Statement, Owner.Roles, or Failure strings.
+// JobRecordSummary holds the envelope fields of a persisted 0x06, 0x28, or
+// 0x2a JobRecord decoded without allocating Statement, Owner.Roles, or Failure
+// strings.
 type JobRecordSummary struct {
 	ID         ids.JobID
 	State      JobState
@@ -149,7 +150,7 @@ func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 		if err != nil {
 			return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
 		}
-		isCrossDML = sp.Scope == DMLScopeCrossTenant
+		_, isCrossDML = sp.Scope.(DMLCrossTenant)
 	default:
 		return JobRecordSummary{}, errors.New("decode job record summary: job spec is missing")
 	}

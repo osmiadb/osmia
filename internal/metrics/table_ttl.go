@@ -9,19 +9,41 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
-// TableTTLSkipReasons lists the closed set of reason label values for
-// osmia_table_ttl_skipped_rows_total.
-var TableTTLSkipReasons = []string{
-	"value_out_of_range",
-	"check_violation",
-	"unique_violation",
-	"not_null_violation",
-	"size_limit_exceeded",
-	"shared_data_size",
-	"buffer_full",
-	"division_by_zero",
-	"invalid_value",
-	"dependents_exist",
+// TableTTLSkipReason is a value from the closed set of reason labels emitted
+// by osmia_table_ttl_skipped_rows_total.
+type TableTTLSkipReason string
+
+// The closed set of reason label values for osmia_table_ttl_skipped_rows_total.
+const (
+	TableTTLSkipValueOutOfRange  TableTTLSkipReason = "value_out_of_range"
+	TableTTLSkipCheckViolation   TableTTLSkipReason = "check_violation"
+	TableTTLSkipUniqueViolation  TableTTLSkipReason = "unique_violation"
+	TableTTLSkipNotNullViolation TableTTLSkipReason = "not_null_violation"
+	TableTTLSkipSizeLimit        TableTTLSkipReason = "size_limit_exceeded"
+	TableTTLSkipSharedDataSize   TableTTLSkipReason = "shared_data_size"
+	TableTTLSkipBufferFull       TableTTLSkipReason = "buffer_full"
+	TableTTLSkipDivisionByZero   TableTTLSkipReason = "division_by_zero"
+	TableTTLSkipInvalidValue     TableTTLSkipReason = "invalid_value"
+	TableTTLSkipDependentsExist  TableTTLSkipReason = "dependents_exist"
+)
+
+// Valid reports whether r is one of the defined TableTTLSkipReason values.
+func (r TableTTLSkipReason) Valid() bool {
+	switch r {
+	case TableTTLSkipValueOutOfRange,
+		TableTTLSkipCheckViolation,
+		TableTTLSkipUniqueViolation,
+		TableTTLSkipNotNullViolation,
+		TableTTLSkipSizeLimit,
+		TableTTLSkipSharedDataSize,
+		TableTTLSkipBufferFull,
+		TableTTLSkipDivisionByZero,
+		TableTTLSkipInvalidValue,
+		TableTTLSkipDependentsExist:
+		return true
+	default:
+		return false
+	}
 }
 
 // TableTTLStats holds the leader-only osmia_table_ttl_* metric values for one
@@ -32,7 +54,7 @@ type TableTTLStats struct {
 	TableName      string
 	DeletedRows    uint64
 	ClearedColumns map[string]uint64
-	SkippedRows    map[string]uint64
+	SkippedRows    map[TableTTLSkipReason]uint64
 	OldestOverdue  time.Duration
 }
 
@@ -83,7 +105,10 @@ func registerTableTTL(r *Registry) error {
 		}
 		for _, s := range rows {
 			for _, reason := range slices.Sorted(maps.Keys(s.SkippedRows)) {
-				add(string(s.ShardID), s.SchemaName, s.TableName, reason, float64(s.SkippedRows[reason]))
+				if !reason.Valid() {
+					return fmt.Errorf("invalid osmia_table_ttl_skipped_rows_total reason %q", reason)
+				}
+				add(string(s.ShardID), s.SchemaName, s.TableName, string(reason), float64(s.SkippedRows[reason]))
 			}
 		}
 		return nil

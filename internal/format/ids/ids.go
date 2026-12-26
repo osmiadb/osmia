@@ -94,7 +94,7 @@ type CatalogVersion uint64
 type ShardMapEpoch uint64
 
 // LeaseEpoch is the monotonic generation of a shard-scoped table DML job
-// lease. 0 means unset or no lease (for example on a cross-tenant DML job).
+// lease. Valid lease epochs are non-zero.
 type LeaseEpoch uint64
 
 // ShardID is the ID of a shard.

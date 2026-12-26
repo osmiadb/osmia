@@ -457,8 +457,7 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 	})
 }
 
-// readOnDeleteEmits returns zero rows while ON DELETE EMIT INTO statements
-// remain unimplemented.
+// readOnDeleteEmits returns no rows: no statement declares a delete hook.
 func readOnDeleteEmits(*Context, func(row systemviews.OnDeleteEmitsRow[types.Value]) error) error {
 	return nil
 }

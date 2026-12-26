@@ -88,16 +88,13 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 		if mv.only != nil {
 			return []*shardSnap{mv.only}, nil
 		}
-		var shards []*shardSnap
+		if noTenantTenantOrGlobalRange(kind, lower, upper) {
+			return []*shardSnap{mv.globalOrMeta()}, nil
+		}
 		if mv.global != nil {
-			shards = mv.globalAndData()
-		} else {
-			shards = slices.Clone(mv.dataShards)
+			return mv.globalAndData(), nil
 		}
-		if kind == keys.JobData && mv.meta != nil && !slices.Contains(shards, mv.meta) {
-			shards = append(shards, mv.meta)
-		}
-		return shards, nil
+		return slices.Clone(mv.dataShards), nil
 	case keyroute.Outbox:
 		return mv.outboxShards(kind, lower, upper)
 	case keyroute.RowData, keyroute.Table, keyroute.TableCounter:
@@ -392,6 +389,34 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	TenantJob:         notTenantOrGlobalKey,
 	TableJobLease:     notTenantOrGlobalKey,
 })
+
+func noTenantTenantOrGlobalRange(k keys.Kind, lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	var (
+		kt   keyspace.Tenant
+		span keyspace.Span
+		err  error
+	)
+	switch k {
+	case keys.ActiveDmlJob:
+		kt, _, err = keyspace.DecodeActiveDmlJobPrefix(lower)
+		if err != nil || kt.HasTenant() {
+			return false
+		}
+		span, err = keyspace.ActiveDmlJobSpan(kt.Scope())
+	case keys.JobData:
+		kt, _, err = keyspace.DecodeJobDataPrefix(lower)
+		if err != nil || kt.HasTenant() {
+			return false
+		}
+		span, err = keyspace.JobDataSpan(kt.Scope())
+	default:
+		return false
+	}
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
 
 func tenantOrGlobalShard(mv *MultiView, k keys.Kind, key []byte) (*shardSnap, error) {
 	kt, err := tenantOrGlobalDecoders.Get(k)(k, key)

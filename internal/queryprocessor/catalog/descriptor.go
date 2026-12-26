@@ -579,7 +579,11 @@ func tableMessage(t *Table) (*internalv1.TableDescriptor, error) {
 	}
 	msg.PendingDdl = pending
 	msg.RowTtl = tableTTLMessage(t.RowTTL)
-	msg.OnDeleteEmits = onDeleteEmitMessages(t.OnDeleteEmits)
+	emits, err := onDeleteEmitMessages(t.OnDeleteEmits)
+	if err != nil {
+		return nil, err
+	}
+	msg.OnDeleteEmits = emits
 	msg.DmlReservation = dmlReservationMessage(t.DMLReservation)
 	return msg, nil
 }
@@ -985,7 +989,9 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	if t.PendingDDL, err = pendingDDLsOf(msg.GetPendingDdl()); err != nil {
 		return nil, err
 	}
-	t.RowTTL = tableTTLOf(msg.GetRowTtl())
+	if t.RowTTL, err = tableTTLOf(msg.GetRowTtl()); err != nil {
+		return nil, err
+	}
 	if t.OnDeleteEmits, err = onDeleteEmitsOf(msg.GetOnDeleteEmits()); err != nil {
 		return nil, err
 	}
@@ -1019,6 +1025,10 @@ func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, err
 		if err != nil {
 			return nil, fmt.Errorf("the column %q of %s: %w", c.GetName(), owner, err)
 		}
+		colTTL, err := columnTTLOf(c.GetTtl())
+		if err != nil {
+			return nil, fmt.Errorf("the column %q of %s: %w", c.GetName(), owner, err)
+		}
 		out[i] = Column{
 			ID:               ColumnID(c.GetId()),
 			Name:             c.GetName(),
@@ -1030,7 +1040,7 @@ func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, err
 			HasOriginDefault: c.GetHasOriginDefault(),
 			OriginDefault:    c.GetOriginDefaultPayload(),
 			Stage:            stage,
-			TTL:              columnTTLOf(c.GetTtl()),
+			TTL:              colTTL,
 		}
 	}
 	return out, nil

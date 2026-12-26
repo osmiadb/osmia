@@ -56,14 +56,10 @@ func FuzzDecodeJobRecord(f *testing.F) {
 			Credential: jobfmt.NoCredential{},
 		},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:             jobfmt.DMLScopeCrossTenant,
-			RegistrationScope: jobfmt.DMLRegistrationUnbound{},
-			StatementKind:     jobfmt.DMLStmtDelete,
-			TargetTableID:     10,
-			SourceTableID:     opt.None[ids.ObjectID](),
-			Tenant:            opt.None[jobfmt.JobTenantRef](),
-			FrozenNow:         ids.EpochMicros(100),
-			LeaseEpoch:        0,
+			Scope:         jobfmt.DMLCrossTenant{},
+			Statement:     jobfmt.DMLDelete{},
+			TargetTableID: 10,
+			FrozenNow:     ids.EpochMicros(100),
 		},
 	}
 	dmlSeed, err := jobfmt.EncodeJobRecord(dmlRec)
@@ -187,14 +183,10 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 			Credential: jobfmt.NoCredential{},
 		},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:             jobfmt.DMLScopeCrossTenant,
-			RegistrationScope: jobfmt.DMLRegistrationUnbound{},
-			StatementKind:     jobfmt.DMLStmtDelete,
-			TargetTableID:     10,
-			SourceTableID:     opt.None[ids.ObjectID](),
-			Tenant:            opt.None[jobfmt.JobTenantRef](),
-			FrozenNow:         ids.EpochMicros(100),
-			LeaseEpoch:        0,
+			Scope:         jobfmt.DMLCrossTenant{},
+			Statement:     jobfmt.DMLDelete{},
+			TargetTableID: 10,
+			FrozenNow:     ids.EpochMicros(100),
 		},
 	}
 	dmlSeed, err := jobfmt.EncodeJobRecord(dmlRec)
@@ -340,7 +332,6 @@ func FuzzDecodeDMLExecPayload(f *testing.F) {
 
 func FuzzDecodeJobRowCursor(f *testing.F) {
 	for _, c := range []jobfmt.JobRowCursor{
-		{StopSeq: 0, ProcessedRows: 0, PrimaryKey: nil},
 		{StopSeq: 3, ProcessedRows: 100, PrimaryKey: []byte{1, 2, 3}},
 	} {
 		b, err := jobfmt.EncodeJobRowCursor(c)

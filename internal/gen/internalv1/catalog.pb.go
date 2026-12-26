@@ -1073,10 +1073,11 @@ type LinkedTableColumnRef struct {
 	//
 	// Skip: new message unread by old binaries.
 	TargetTableId uint64 `protobuf:"varint,3,opt,name=target_table_id,json=targetTableId,proto3" json:"target_table_id,omitempty"`
-	// Column ID read on target_table_id, or 0 for an intermediate hop.
+	// Column ID read on target_table_id. Absent for an intermediate hop; when
+	// present, it must be non-zero.
 	//
 	// Skip: new message unread by old binaries.
-	TargetColumnId uint32 `protobuf:"varint,4,opt,name=target_column_id,json=targetColumnId,proto3" json:"target_column_id,omitempty"`
+	TargetColumnId *uint32 `protobuf:"varint,4,opt,name=target_column_id,json=targetColumnId,proto3,oneof" json:"target_column_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1133,8 +1134,8 @@ func (x *LinkedTableColumnRef) GetTargetTableId() uint64 {
 }
 
 func (x *LinkedTableColumnRef) GetTargetColumnId() uint32 {
-	if x != nil {
-		return x.TargetColumnId
+	if x != nil && x.TargetColumnId != nil {
+		return *x.TargetColumnId
 	}
 	return 0
 }
@@ -4539,12 +4540,13 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x0fdml_reservation\x18\x18 \x01(\v2\x1f.internal.v1.DmlSlotReservationH\x01R\x0edmlReservation\x88\x01\x01B\n" +
 	"\n" +
 	"\b_row_ttlB\x12\n" +
-	"\x10_dml_reservationJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xa7\x01\n" +
+	"\x10_dml_reservationJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xc1\x01\n" +
 	"\x14LinkedTableColumnRef\x12$\n" +
 	"\x0eowner_table_id\x18\x01 \x01(\x04R\fownerTableId\x12\x17\n" +
 	"\alink_id\x18\x02 \x01(\rR\x06linkId\x12&\n" +
-	"\x0ftarget_table_id\x18\x03 \x01(\x04R\rtargetTableId\x12(\n" +
-	"\x10target_column_id\x18\x04 \x01(\rR\x0etargetColumnId\"\xb3\x01\n" +
+	"\x0ftarget_table_id\x18\x03 \x01(\x04R\rtargetTableId\x12-\n" +
+	"\x10target_column_id\x18\x04 \x01(\rH\x00R\x0etargetColumnId\x88\x01\x01B\x13\n" +
+	"\x11_target_column_id\"\xb3\x01\n" +
 	"\fTableTtlSpec\x12+\n" +
 	"\x04expr\x18\x01 \x01(\v2\x17.internal.v1.ExpressionR\x04expr\x122\n" +
 	"\x15referenced_column_ids\x18\x02 \x03(\rR\x13referencedColumnIds\x12B\n" +
@@ -5052,6 +5054,7 @@ func file_internal_v1_catalog_proto_init() {
 		(*Descriptor_Schedule)(nil),
 	}
 	file_internal_v1_catalog_proto_msgTypes[4].OneofWrappers = []any{}
+	file_internal_v1_catalog_proto_msgTypes[5].OneofWrappers = []any{}
 	file_internal_v1_catalog_proto_msgTypes[8].OneofWrappers = []any{}
 	file_internal_v1_catalog_proto_msgTypes[11].OneofWrappers = []any{
 		(*PendingDdl_AddIndex)(nil),

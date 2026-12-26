@@ -9,13 +9,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/opt"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	// MaxParamsBytes is the maximum total serialized byte size of named
-	// parameters stored in a DMLExecPayload.
+	// dmlExecParamsField is the protobuf field number of DMLExecPayload.params.
+	dmlExecParamsField protowire.Number = 2
+
+	// MaxParamsBytes is the maximum total protobuf wire size (including each
+	// entry's tag and length framing) of named parameters stored in a
+	// DMLExecPayload.
 	MaxParamsBytes = 1 << 20
 	// MaxExecPayloadBytes is the maximum encoded size of a DMLExecPayload
 	// value (0x2b subkey 0x01).
@@ -26,36 +30,72 @@ const (
 	// MaxJobStatementBytes is the maximum encoded size of a JobStatement value
 	// (0x2b subkey 0x03).
 	MaxJobStatementBytes = MaxStatementBytes + (64 << 10)
-	// MaxParamNameBytes is the maximum UTF-8 byte length of a named parameter.
-	MaxParamNameBytes = 1024
+	// MaxParamNameBytes is the maximum UTF-8 byte length of a named parameter,
+	// matching the 63-byte identifier limit.
+	MaxParamNameBytes = 63
 )
 
-// DMLJobScope classifies the partition ownership of a DML job.
-type DMLJobScope uint8
+// DMLScope is the sealed set of partition ownership scopes carried by a
+// DMLJobSpec.
+type DMLScope interface {
+	dmlScope()
+}
 
-const (
-	// DMLScopeSingleTenant is a DML job scoped to one tenant on its Tenant Shard.
-	DMLScopeSingleTenant DMLJobScope = iota + 1
-	// DMLScopeGlobal is a non-tenant DML job running on the Global Shard.
-	DMLScopeGlobal
-	// DMLScopeCrossTenant is a Meta-owned DML job spanning every tenant.
-	DMLScopeCrossTenant
-)
+// DMLSingleTenant is a DML job scoped to one tenant on its Tenant Shard.
+// LeaseEpoch must be non-zero.
+//
+//exhaustruct:enforce
+type DMLSingleTenant struct {
+	Tenant       JobTenantRef
+	Registration DMLRegistrationScope
+	LeaseEpoch   ids.LeaseEpoch
+}
 
-// DMLStatementKind identifies the SQL statement kind executed by a DML job.
-type DMLStatementKind uint8
+func (DMLSingleTenant) dmlScope() {}
 
-const (
-	// DMLStmtUpdate is a background UPDATE job.
-	DMLStmtUpdate DMLStatementKind = iota + 1
-	// DMLStmtDelete is a background DELETE job.
-	DMLStmtDelete
-	// DMLStmtInsertSelect is a background INSERT ... SELECT job.
-	DMLStmtInsertSelect
-)
+// DMLGlobal is a non-tenant DML job running on the Global Shard. LeaseEpoch
+// must be non-zero.
+//
+//exhaustruct:enforce
+type DMLGlobal struct {
+	LeaseEpoch ids.LeaseEpoch
+}
+
+func (DMLGlobal) dmlScope() {}
+
+// DMLCrossTenant is a Meta-owned DML job spanning every tenant.
+type DMLCrossTenant struct{}
+
+func (DMLCrossTenant) dmlScope() {}
+
+// DMLStatement is the sealed set of SQL statement shapes executed by a DML
+// job.
+type DMLStatement interface {
+	dmlStatement()
+}
+
+// DMLUpdate is a background UPDATE job.
+type DMLUpdate struct{}
+
+func (DMLUpdate) dmlStatement() {}
+
+// DMLDelete is a background DELETE job.
+type DMLDelete struct{}
+
+func (DMLDelete) dmlStatement() {}
+
+// DMLInsertSelect is a background INSERT ... SELECT job. Source must be
+// non-zero.
+//
+//exhaustruct:enforce
+type DMLInsertSelect struct {
+	Source ids.ObjectID
+}
+
+func (DMLInsertSelect) dmlStatement() {}
 
 // DMLRegistrationScope is the sealed set of fence-binding states recorded on
-// a DMLJobSpec.
+// a DMLSingleTenant scope.
 type DMLRegistrationScope interface {
 	dmlRegistrationScope()
 }
@@ -83,19 +123,15 @@ type JobTenantRef struct {
 	ID     string
 }
 
-// DMLJobSpec identifies the scope, target objects, fence binding, frozen NOW()
-// timestamp, and table lease epoch of a background DML job.
+// DMLJobSpec identifies the scope, statement shape, target table, and frozen
+// NOW() timestamp of a background DML job.
 //
 //exhaustruct:enforce
 type DMLJobSpec struct {
-	Scope             DMLJobScope
-	RegistrationScope DMLRegistrationScope
-	StatementKind     DMLStatementKind
-	TargetTableID     ids.ObjectID
-	SourceTableID     opt.Val[ids.ObjectID]
-	Tenant            opt.Val[JobTenantRef]
-	FrozenNow         ids.EpochMicros
-	LeaseEpoch        ids.LeaseEpoch
+	Scope         DMLScope
+	Statement     DMLStatement
+	TargetTableID ids.ObjectID
+	FrozenNow     ids.EpochMicros
 }
 
 func (DMLJobSpec) jobSpec() {}
@@ -105,7 +141,11 @@ func (DMLJobSpec) Kind() JobKind { return JobKindDML }
 
 func isCrossTenantDML(spec JobSpec) bool {
 	dml, ok := spec.(DMLJobSpec)
-	return ok && dml.Scope == DMLScopeCrossTenant
+	if !ok {
+		return false
+	}
+	_, cross := dml.Scope.(DMLCrossTenant)
+	return cross
 }
 
 func validateJobTenantRef(ref JobTenantRef) error {
@@ -116,82 +156,75 @@ func validateJobTenantRef(ref JobTenantRef) error {
 }
 
 func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
-	var pbScope internalv1.DMLJobScope
-	switch sp.Scope {
-	case DMLScopeSingleTenant:
-		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_SINGLE_TENANT
-	case DMLScopeGlobal:
-		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_GLOBAL
-	case DMLScopeCrossTenant:
-		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT
-	default:
-		return nil, fmt.Errorf("invalid DML job scope %d", sp.Scope)
-	}
-	var pbKind internalv1.DMLStatementKind
-	switch sp.StatementKind {
-	case DMLStmtUpdate:
-		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE
-	case DMLStmtDelete:
-		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE
-	case DMLStmtInsertSelect:
-		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT
-	default:
-		return nil, fmt.Errorf("invalid DML statement kind %d", sp.StatementKind)
-	}
 	if sp.TargetTableID == 0 {
 		return nil, errors.New("DML target table ID is zero")
 	}
+	var pbKind internalv1.DMLStatementKind
 	var pbSource *uint64
-	if srcID, hasSrc := sp.SourceTableID.Get(); hasSrc {
-		if sp.StatementKind != DMLStmtInsertSelect {
-			return nil, errors.New("DML source table ID is allowed only for INSERT_SELECT")
-		}
-		if srcID == 0 {
+	switch stmt := sp.Statement.(type) {
+	case DMLUpdate:
+		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE
+	case DMLDelete:
+		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE
+	case DMLInsertSelect:
+		if stmt.Source == 0 {
 			return nil, errors.New("DML source table ID is zero")
 		}
-		pbSource = new(uint64(srcID))
-	} else if sp.StatementKind == DMLStmtInsertSelect {
-		return nil, errors.New("DML INSERT_SELECT requires source table ID")
+		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT
+		pbSource = new(uint64(stmt.Source))
+	case nil:
+		return nil, errors.New("DML statement is nil")
+	default:
+		return nil, fmt.Errorf("unsupported DML statement %T", sp.Statement)
 	}
 
+	var pbScope internalv1.DMLJobScope
+	var pbReg internalv1.DMLRegistrationScope
 	var pbTenant *internalv1.TenantScope
-	if tn, hasTn := sp.Tenant.Get(); hasTn {
-		if sp.Scope != DMLScopeSingleTenant {
-			return nil, errors.New("DML tenant is allowed only for SINGLE_TENANT scope")
-		}
-		if err := validateJobTenantRef(tn); err != nil {
+	var pbDigest []byte
+	var leaseEpoch uint64
+	switch sc := sp.Scope.(type) {
+	case DMLSingleTenant:
+		if err := validateJobTenantRef(sc.Tenant); err != nil {
 			return nil, err
 		}
+		if sc.LeaseEpoch == 0 {
+			return nil, errors.New("single-tenant DML job requires non-zero lease epoch")
+		}
+		switch reg := sc.Registration.(type) {
+		case DMLRegistrationUnbound:
+			pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND
+		case DMLRegistrationBoundTenant:
+			if reg.FenceTokenSHA256 == ([sha256.Size]byte{}) {
+				return nil, errors.New("DML bound fence token digest is all zeros")
+			}
+			pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT
+			pbDigest = bytes.Clone(reg.FenceTokenSHA256[:])
+		case nil:
+			return nil, errors.New("DML registration scope is nil")
+		default:
+			return nil, fmt.Errorf("unsupported DML registration scope %T", sc.Registration)
+		}
+		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_SINGLE_TENANT
 		pbTenant = &internalv1.TenantScope{
-			TenantTypeId: uint64(tn.TypeID),
-			TenantId:     tn.ID,
+			TenantTypeId: uint64(sc.Tenant.TypeID),
+			TenantId:     sc.Tenant.ID,
 		}
-	} else if sp.Scope == DMLScopeSingleTenant {
-		return nil, errors.New("DML SINGLE_TENANT scope requires tenant")
-	}
-
-	var pbReg internalv1.DMLRegistrationScope
-	var pbDigest []byte
-	switch reg := sp.RegistrationScope.(type) {
-	case DMLRegistrationUnbound:
+		leaseEpoch = uint64(sc.LeaseEpoch)
+	case DMLGlobal:
+		if sc.LeaseEpoch == 0 {
+			return nil, errors.New("global DML job requires non-zero lease epoch")
+		}
+		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_GLOBAL
 		pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND
-	case DMLRegistrationBoundTenant:
-		if sp.Scope != DMLScopeSingleTenant {
-			return nil, errors.New("DML BOUND_TENANT registration scope is allowed only for SINGLE_TENANT jobs")
-		}
-		if reg.FenceTokenSHA256 == ([sha256.Size]byte{}) {
-			return nil, errors.New("DML bound fence token digest is all zeros")
-		}
-		pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT
-		pbDigest = bytes.Clone(reg.FenceTokenSHA256[:])
+		leaseEpoch = uint64(sc.LeaseEpoch)
+	case DMLCrossTenant:
+		pbScope = internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT
+		pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND
 	case nil:
-		return nil, errors.New("DML registration scope is nil")
+		return nil, errors.New("DML job scope is nil")
 	default:
-		return nil, fmt.Errorf("unsupported DML registration scope %T", sp.RegistrationScope)
-	}
-
-	if sp.Scope == DMLScopeCrossTenant && sp.LeaseEpoch != 0 {
-		return nil, errors.New("cross-tenant DML job must have lease epoch 0")
+		return nil, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
 	}
 
 	return &internalv1.DMLJobSpec{
@@ -203,7 +236,7 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		Tenant:                pbTenant,
 		BoundFenceTokenSha256: pbDigest,
 		FrozenNowUnixMicros:   int64(sp.FrozenNow),
-		LeaseEpoch:            uint64(sp.LeaseEpoch),
+		LeaseEpoch:            leaseEpoch,
 	}, nil
 }
 
@@ -211,53 +244,42 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 	if msg == nil {
 		return DMLJobSpec{}, errors.New("DML spec is nil")
 	}
-	var scope DMLJobScope
-	switch msg.GetScope() {
-	case internalv1.DMLJobScope_DML_JOB_SCOPE_SINGLE_TENANT:
-		scope = DMLScopeSingleTenant
-	case internalv1.DMLJobScope_DML_JOB_SCOPE_GLOBAL:
-		scope = DMLScopeGlobal
-	case internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT:
-		scope = DMLScopeCrossTenant
-	case internalv1.DMLJobScope_DML_JOB_SCOPE_UNSPECIFIED:
-		return DMLJobSpec{}, fmt.Errorf("invalid DML job scope %d", msg.GetScope())
-	default:
-		return DMLJobSpec{}, fmt.Errorf("invalid DML job scope %d", msg.GetScope())
+	targetID := ids.ObjectID(msg.GetTargetTableId())
+	if targetID == 0 {
+		return DMLJobSpec{}, errors.New("DML target table ID is zero")
 	}
-	var stmtKind DMLStatementKind
+	var stmt DMLStatement
 	switch msg.GetKind() {
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE:
-		stmtKind = DMLStmtUpdate
+		if msg.SourceTableId != nil {
+			return DMLJobSpec{}, errors.New("DML source table ID is allowed only for INSERT_SELECT")
+		}
+		stmt = DMLUpdate{}
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE:
-		stmtKind = DMLStmtDelete
+		if msg.SourceTableId != nil {
+			return DMLJobSpec{}, errors.New("DML source table ID is allowed only for INSERT_SELECT")
+		}
+		stmt = DMLDelete{}
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT:
-		stmtKind = DMLStmtInsertSelect
+		if msg.SourceTableId == nil {
+			return DMLJobSpec{}, errors.New("DML INSERT_SELECT requires source table ID")
+		}
+		if *msg.SourceTableId == 0 {
+			return DMLJobSpec{}, errors.New("DML source table ID is zero")
+		}
+		stmt = DMLInsertSelect{Source: ids.ObjectID(*msg.SourceTableId)}
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_UNSPECIFIED:
 		return DMLJobSpec{}, fmt.Errorf("invalid DML statement kind %d", msg.GetKind())
 	default:
 		return DMLJobSpec{}, fmt.Errorf("invalid DML statement kind %d", msg.GetKind())
 	}
-	targetID := ids.ObjectID(msg.GetTargetTableId())
-	if targetID == 0 {
-		return DMLJobSpec{}, errors.New("DML target table ID is zero")
-	}
-	var sourceID opt.Val[ids.ObjectID]
-	if msg.SourceTableId != nil {
-		if stmtKind != DMLStmtInsertSelect {
-			return DMLJobSpec{}, errors.New("DML source table ID is allowed only for INSERT_SELECT")
-		}
-		if *msg.SourceTableId == 0 {
-			return DMLJobSpec{}, errors.New("DML source table ID is zero")
-		}
-		sourceID = opt.Some(ids.ObjectID(*msg.SourceTableId))
-	} else if stmtKind == DMLStmtInsertSelect {
-		return DMLJobSpec{}, errors.New("DML INSERT_SELECT requires source table ID")
-	}
 
-	var tenant opt.Val[JobTenantRef]
-	if msg.Tenant != nil {
-		if scope != DMLScopeSingleTenant {
-			return DMLJobSpec{}, errors.New("DML tenant is allowed only for SINGLE_TENANT scope")
+	leaseEpoch := ids.LeaseEpoch(msg.GetLeaseEpoch())
+	var scope DMLScope
+	switch msg.GetScope() {
+	case internalv1.DMLJobScope_DML_JOB_SCOPE_SINGLE_TENANT:
+		if msg.Tenant == nil {
+			return DMLJobSpec{}, errors.New("DML SINGLE_TENANT scope requires tenant")
 		}
 		ref := JobTenantRef{
 			TypeID: ids.TenantTypeID(msg.Tenant.GetTenantTypeId()),
@@ -266,51 +288,85 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		if err := validateJobTenantRef(ref); err != nil {
 			return DMLJobSpec{}, err
 		}
-		tenant = opt.Some(ref)
-	} else if scope == DMLScopeSingleTenant {
-		return DMLJobSpec{}, errors.New("DML SINGLE_TENANT scope requires tenant")
-	}
-
-	var reg DMLRegistrationScope
-	switch msg.GetRegistrationScope() {
-	case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND:
-		if msg.BoundFenceTokenSha256 != nil {
-			return DMLJobSpec{}, errors.New("DML UNBOUND registration scope must not set bound fence token digest")
+		if leaseEpoch == 0 {
+			return DMLJobSpec{}, errors.New("single-tenant DML job requires non-zero lease epoch")
 		}
-		reg = DMLRegistrationUnbound{}
-	case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT:
-		if scope != DMLScopeSingleTenant {
-			return DMLJobSpec{}, errors.New("DML BOUND_TENANT registration scope is allowed only for SINGLE_TENANT jobs")
+		var reg DMLRegistrationScope
+		switch msg.GetRegistrationScope() {
+		case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND:
+			if msg.BoundFenceTokenSha256 != nil {
+				return DMLJobSpec{}, errors.New("DML UNBOUND registration scope must not set bound fence token digest")
+			}
+			reg = DMLRegistrationUnbound{}
+		case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT:
+			if msg.BoundFenceTokenSha256 == nil || len(msg.BoundFenceTokenSha256) != sha256.Size {
+				return DMLJobSpec{}, fmt.Errorf("DML bound fence token digest must be %d bytes", sha256.Size)
+			}
+			digest := [sha256.Size]byte(msg.BoundFenceTokenSha256)
+			if digest == ([sha256.Size]byte{}) {
+				return DMLJobSpec{}, errors.New("DML bound fence token digest is all zeros")
+			}
+			reg = DMLRegistrationBoundTenant{FenceTokenSHA256: digest}
+		case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNSPECIFIED:
+			return DMLJobSpec{}, fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
+		default:
+			return DMLJobSpec{}, fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
 		}
-		if msg.BoundFenceTokenSha256 == nil || len(msg.BoundFenceTokenSha256) != sha256.Size {
-			return DMLJobSpec{}, fmt.Errorf("DML bound fence token digest must be %d bytes", sha256.Size)
+		scope = DMLSingleTenant{Tenant: ref, Registration: reg, LeaseEpoch: leaseEpoch}
+	case internalv1.DMLJobScope_DML_JOB_SCOPE_GLOBAL:
+		if msg.Tenant != nil {
+			return DMLJobSpec{}, errors.New("DML tenant is allowed only for SINGLE_TENANT scope")
 		}
-		digest := [sha256.Size]byte(msg.BoundFenceTokenSha256)
-		if digest == ([sha256.Size]byte{}) {
-			return DMLJobSpec{}, errors.New("DML bound fence token digest is all zeros")
+		if err := requireUnboundRegistration(msg); err != nil {
+			return DMLJobSpec{}, err
 		}
-		reg = DMLRegistrationBoundTenant{FenceTokenSHA256: digest}
-	case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNSPECIFIED:
-		return DMLJobSpec{}, fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
+		if leaseEpoch == 0 {
+			return DMLJobSpec{}, errors.New("global DML job requires non-zero lease epoch")
+		}
+		scope = DMLGlobal{LeaseEpoch: leaseEpoch}
+	case internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT:
+		if msg.Tenant != nil {
+			return DMLJobSpec{}, errors.New("DML tenant is allowed only for SINGLE_TENANT scope")
+		}
+		if err := requireUnboundRegistration(msg); err != nil {
+			return DMLJobSpec{}, err
+		}
+		if leaseEpoch != 0 {
+			return DMLJobSpec{}, errors.New("cross-tenant DML job must have lease epoch 0")
+		}
+		scope = DMLCrossTenant{}
+	case internalv1.DMLJobScope_DML_JOB_SCOPE_UNSPECIFIED:
+		return DMLJobSpec{}, fmt.Errorf("invalid DML job scope %d", msg.GetScope())
 	default:
-		return DMLJobSpec{}, fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
-	}
-
-	leaseEpoch := ids.LeaseEpoch(msg.GetLeaseEpoch())
-	if scope == DMLScopeCrossTenant && leaseEpoch != 0 {
-		return DMLJobSpec{}, errors.New("cross-tenant DML job must have lease epoch 0")
+		return DMLJobSpec{}, fmt.Errorf("invalid DML job scope %d", msg.GetScope())
 	}
 
 	return DMLJobSpec{
-		Scope:             scope,
-		RegistrationScope: reg,
-		StatementKind:     stmtKind,
-		TargetTableID:     targetID,
-		SourceTableID:     sourceID,
-		Tenant:            tenant,
-		FrozenNow:         ids.EpochMicros(msg.GetFrozenNowUnixMicros()),
-		LeaseEpoch:        leaseEpoch,
+		Scope:         scope,
+		Statement:     stmt,
+		TargetTableID: targetID,
+		FrozenNow:     ids.EpochMicros(msg.GetFrozenNowUnixMicros()),
 	}, nil
+}
+
+func requireUnboundRegistration(msg *internalv1.DMLJobSpec) error {
+	switch msg.GetRegistrationScope() {
+	case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND:
+		if msg.BoundFenceTokenSha256 != nil {
+			return errors.New("DML UNBOUND registration scope must not set bound fence token digest")
+		}
+		return nil
+	case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_BOUND_TENANT:
+		return errors.New("DML BOUND_TENANT registration scope is allowed only for SINGLE_TENANT jobs")
+	case internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNSPECIFIED:
+		return fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
+	default:
+		return fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
+	}
+}
+
+func paramWireSize(entry *internalv1.NamedParamValue) int {
+	return protowire.SizeTag(dmlExecParamsField) + protowire.SizeBytes(proto.Size(entry))
 }
 
 func failedTenantFromProto(msg *internalv1.FailedTenantRef) (JobTenantRef, error) {
@@ -366,14 +422,18 @@ func EncodeDMLExecPayload(p DMLExecPayload) ([]byte, error) {
 			if len(param.ValueBytes) == 0 {
 				return nil, fmt.Errorf("encode DML exec payload: param %d has empty value bytes", i)
 			}
+			if len(param.ValueBytes) > MaxParamsBytes {
+				return nil, fmt.Errorf("encode DML exec payload: param %d value size %d exceeds limit %d", i, len(param.ValueBytes), MaxParamsBytes)
+			}
 			entry := &internalv1.NamedParamValue{
 				Name:       param.Name,
 				ValueBytes: bytes.Clone(param.ValueBytes),
 			}
-			paramsBytes += proto.Size(entry)
-			if paramsBytes > MaxParamsBytes {
-				return nil, fmt.Errorf("encode DML exec payload: params size %d exceeds limit %d", paramsBytes, MaxParamsBytes)
+			entrySize := paramWireSize(entry)
+			if entrySize > MaxParamsBytes-paramsBytes {
+				return nil, fmt.Errorf("encode DML exec payload: params wire size %d exceeds limit %d", paramsBytes+entrySize, MaxParamsBytes)
 			}
+			paramsBytes += entrySize
 			pbParams[i] = entry
 		}
 	}
@@ -425,10 +485,11 @@ func DecodeDMLExecPayload(data []byte) (DMLExecPayload, error) {
 			if len(val) == 0 {
 				return DMLExecPayload{}, fmt.Errorf("decode DML exec payload: param %d has empty value bytes", i)
 			}
-			paramsBytes += proto.Size(p)
-			if paramsBytes > MaxParamsBytes {
-				return DMLExecPayload{}, fmt.Errorf("decode DML exec payload: params size %d exceeds limit %d", paramsBytes, MaxParamsBytes)
+			entrySize := paramWireSize(p)
+			if entrySize > MaxParamsBytes-paramsBytes {
+				return DMLExecPayload{}, fmt.Errorf("decode DML exec payload: params wire size %d exceeds limit %d", paramsBytes+entrySize, MaxParamsBytes)
 			}
+			paramsBytes += entrySize
 			params[i] = NamedParamValue{Name: name, ValueBytes: bytes.Clone(val)}
 		}
 	}
@@ -447,6 +508,9 @@ type JobRowCursor struct {
 // EncodeJobRowCursor validates and deterministically encodes c as a
 // proto/internal/v1.JobRowCursor.
 func EncodeJobRowCursor(c JobRowCursor) ([]byte, error) {
+	if len(c.PrimaryKey) == 0 {
+		return nil, errors.New("encode job row cursor: primary key is empty")
+	}
 	if len(c.PrimaryKey) > MaxPrimaryKeyBytes {
 		return nil, fmt.Errorf("encode job row cursor: primary key has %d bytes, exceeding limit %d", len(c.PrimaryKey), MaxPrimaryKeyBytes)
 	}
@@ -475,6 +539,9 @@ func DecodeJobRowCursor(data []byte) (JobRowCursor, error) {
 		return JobRowCursor{}, fmt.Errorf("decode job row cursor: %w", err)
 	}
 	pk := msg.GetPrimaryKey()
+	if len(pk) == 0 {
+		return JobRowCursor{}, errors.New("decode job row cursor: primary key is empty")
+	}
 	if len(pk) > MaxPrimaryKeyBytes {
 		return JobRowCursor{}, fmt.Errorf("decode job row cursor: primary key has %d bytes, exceeding limit %d", len(pk), MaxPrimaryKeyBytes)
 	}

@@ -151,3 +151,61 @@ func TestDMLJobKeyPlacementAndSyncRules(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeShardLayersPreservesMetaJobData(t *testing.T) {
+	metaJobID, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000aa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalJobID, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000bb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaDataKey, err := keyspace.JobPayloadKey(keyspace.NoTenant(), metaJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalDataKey, err := keyspace.JobPayloadKey(keyspace.NoTenant(), globalJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaTenantDataKey, err := keyspace.JobPayloadKey(keyspace.ForTenant(1, "tenant-a"), metaJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaJobKey := string(keyspace.JobKey(metaJobID))
+	leaseKey := string(keyspace.TableJobLeaseKey(10, shardmap.DataShardID(1)))
+	leaseVal, err := keyspace.EncodeTableJobLeaseEpoch(ids.LeaseEpoch(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, vs := MergeShardLayers(map[ids.ShardID]history.Model{
+		shardmap.MetaID: {Tables: map[string]string{
+			string(metaDataKey):       "meta-payload",
+			string(metaTenantDataKey): "misplaced-tenant-payload",
+			metaJobKey:                "meta-job",
+			leaseKey:                  string(leaseVal),
+		}},
+		shardmap.GlobalID: {Tables: map[string]string{
+			string(globalDataKey): "global-payload",
+		}},
+	})
+	if len(vs) != 0 {
+		t.Fatalf("MergeShardLayers reported unexpected violations: %v", vs)
+	}
+	if got := out.Tables[string(metaDataKey)]; got != "meta-payload" {
+		t.Errorf("meta tenantless job_data = %q, want %q", got, "meta-payload")
+	}
+	if got := out.Tables[string(globalDataKey)]; got != "global-payload" {
+		t.Errorf("global tenantless job_data = %q, want %q", got, "global-payload")
+	}
+	if got := out.Tables[metaJobKey]; got != "meta-job" {
+		t.Errorf("meta job = %q, want %q", got, "meta-job")
+	}
+	if got := out.Tables[leaseKey]; got != string(leaseVal) {
+		t.Errorf("meta table_job_lease = %x, want %x", got, leaseVal)
+	}
+	if _, leaked := out.Tables[string(metaTenantDataKey)]; leaked {
+		t.Error("MergeShardLayers preserved misplaced tenant-scoped job_data from Meta")
+	}
+}

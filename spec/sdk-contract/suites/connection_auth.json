@@ -1,6 +1,3384 @@
 {
   "schema_version": 1,
   "suite_id": "connection_auth",
-  "description": "Connection handshake, catalog version propagation, authentication, and feature-level contract scenarios.",
-  "scenarios": []
+  "description": "Connection handshake, feature-level gating, catalog version Read-Your-Writes propagation, static and dynamic bearer token authentication, token format helpers, and fence_token tenant preconditions.",
+  "scenarios": [
+    {
+      "id": "connect_get_server_info_real",
+      "description": "Connecting to an osmia --in-memory node succeeds with GetServerInfo without any ShardMap routing metadata.",
+      "server_script": {
+        "real_in_memory": {}
+      },
+      "client_transcript": [
+        {
+          "step_id": "get_server_info",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {}
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "GetServerInfo"
+        },
+        "outcome": {
+          "expected_feature_level": 0,
+          "check_feature_level": true
+        }
+      }
+    },
+    {
+      "id": "connect_get_server_info_retry_unavailable_surrogate",
+      "description": "GetServerInfo retries on bare UNAVAILABLE without ErrorInfo and captures version and feature_level on the second attempt.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "info_attempt_1_unavailable",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "rpc_error": {
+                    "code": "UNAVAILABLE",
+                    "omit_error_info": true,
+                    "message": "transient connect error"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "info_attempt_2_ok",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "info_1_fails",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNAVAILABLE",
+                "omit_error_info": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "info_2_succeeds",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "GetServerInfo"
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "expected_server_version": "1.2.0",
+          "expected_feature_level": 1,
+          "check_feature_level": true
+        }
+      },
+      "error_claims": [
+        {
+          "code_fallback": "UNAVAILABLE",
+          "condition": "RETRY_CONDITION_READ_ONLY_OR_DRY_RUN",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "connect_feature_level_too_low_pre_send",
+      "description": "When GetServerInfo reports feature_level 1 and required_feature_level is 2, the SDK rejects the downstream call before sending any RPC.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "info_feature_level_1",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.1.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.1.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_downstream_rpc",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_EXECUTE_TX",
+              "RPC_PROCEDURE_TRANSACTION",
+              "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "RPC_PROCEDURE_START_JOB",
+              "RPC_PROCEDURE_CONTROL_JOB",
+              "RPC_PROCEDURE_QUERY",
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_CONSUME",
+              "RPC_PROCEDURE_EXTEND",
+              "RPC_PROCEDURE_CONTROL"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "required_feature_level": 2
+        },
+        "operation": {
+          "kind": "ExecuteTx",
+          "steps": [
+            {
+              "sql": "SELECT 1"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "5s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_EXECUTE_TX",
+                "RPC_PROCEDURE_TRANSACTION",
+                "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+                "RPC_PROCEDURE_START_JOB",
+                "RPC_PROCEDURE_CONTROL_JOB",
+                "RPC_PROCEDURE_QUERY",
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_CONSUME",
+                "RPC_PROCEDURE_EXTEND",
+                "RPC_PROCEDURE_CONTROL"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "catalog_version_propagation_surrogate",
+      "description": "Session retains the maximum x-osmia-catalog-version across ExecuteCatalogTx (10), a stale lower ExecuteCatalogTx (7), and Meta Shard StartJob (15), attaching x-osmia-min-catalog-version to all 10 downstream RPCs.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "ddl_v10",
+              "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ddl_k1"
+                  },
+                  "execute_catalog_tx": {
+                    "statements": [
+                      {
+                        "sql": "CREATE TABLE public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+                      }
+                    ]
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "10"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_catalog_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_execute_tx",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "headers": {
+                "matches_slot": "cv1"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "tx_k1"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO public.cv_t (id, k) VALUES (1, 10)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {
+                          "changed_count": "1"
+                        }
+                      ],
+                      "watermark": "wm-cv-1"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_transaction",
+              "procedure": "RPC_PROCEDURE_TRANSACTION",
+              "headers": {
+                "matches_slot": "cv1"
+              },
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "begin_idempotency_key": {
+                        "capture_auto_slot": "itx_k1"
+                      },
+                      "transaction": {
+                        "begin": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "begun": {}
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "execute": {
+                          "sql": "INSERT INTO public.cv_t (id, k) VALUES (2, 20)"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "step": {
+                          "changed_count": "1"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "transaction": {
+                        "commit": {}
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "transaction": {
+                        "committed": {
+                          "watermark": "wm-cv-2"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "downstream_execute_catalog_tx_stale_v7",
+              "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "headers": {
+                "matches_slot": "cv1"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "ddl_k2"
+                  },
+                  "execute_catalog_tx": {
+                    "statements": [
+                      {
+                        "sql": "CREATE TABLE IF NOT EXISTS public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+                      }
+                    ]
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "7"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_catalog_tx": {
+                      "results": [
+                        {}
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_start_job_v15",
+              "procedure": "RPC_PROCEDURE_START_JOB",
+              "headers": {
+                "matches_slot": "cv1"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "job_k1"
+                  },
+                  "start_job": {
+                    "sql": "START JOB ALTER TABLE public.cv_t ADD INDEX (k)"
+                  }
+                },
+                "response_headers": {
+                  "x-osmia-catalog-version": "15"
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "start_job": {
+                      "job_id": "01950000-0000-7000-8000-000000000101"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_control_job",
+              "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+              "headers": {
+                "matches_slot": "cv2"
+              },
+              "unary": {
+                "request": {
+                  "control_job": {
+                    "sql": "PAUSE JOB $id",
+                    "params": {
+                      "id": {
+                        "uuid_value": "01950000-0000-7000-8000-000000000101"
+                      }
+                    }
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control_job": {
+                      "state": "PAUSED",
+                      "changed": true
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_query",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "headers": {
+                "matches_slot": "cv2"
+              },
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        },
+                        {
+                          "name": "k",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            },
+                            {
+                              "int64_value": "10"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-cv-3"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_watch",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "headers": {
+                "matches_slot": "cv2"
+              },
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-cv-3"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-cv-4"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_consume",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "headers": {
+                "matches_slot": "cv2"
+              },
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "public.cv_c"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "public.cv_c",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "downstream_extend",
+              "procedure": "RPC_PROCEDURE_EXTEND",
+              "headers": {
+                "matches_slot": "cv2"
+              },
+              "unary": {
+                "request": {
+                  "extend": {
+                    "delivery": "public.cv_c",
+                    "receipt": "rcpt-cv-1"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "extend": {}
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "downstream_control",
+              "procedure": "RPC_PROCEDURE_CONTROL",
+              "headers": {
+                "matches_slot": "cv2"
+              },
+              "unary": {
+                "request": {
+                  "control": {
+                    "sql": "PAUSE CONSUMER public.cv_c"
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "control": {
+                      "changed": true
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "capture_v10",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cv1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "ddl_k1",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE TABLE public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "call_execute_tx",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "tx_k1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO public.cv_t (id, k) VALUES (1, 10)"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ],
+                  "watermark": "wm-cv-1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "itx_k1",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO public.cv_t (id, k) VALUES (2, 20)"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_exec",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {
+                    "watermark": "wm-cv-2"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "call_catalog_tx_stale_v7",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "ddl_k2",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE TABLE IF NOT EXISTS public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "call_start_job_v15",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "capture_catalog_version_slot": "cv2",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "job_k1",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE public.cv_t ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {
+                  "job_id": "01950000-0000-7000-8000-000000000101"
+                }
+              },
+              "capture_job_id_slot": "jid"
+            }
+          }
+        },
+        {
+          "step_id": "call_control_job",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jid"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "call_query",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INT64"
+                    },
+                    {
+                      "name": "k",
+                      "type": "INT64"
+                    }
+                  ],
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "int64_value": "10"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-cv-3"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "call_watch",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-cv-3"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-cv-4"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "open_consume",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_consume_init",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "public.cv_c"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_consume_subscribed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.cv_c",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_consume_credit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_consume",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "c1",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_consume_eof",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "call_extend",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXTEND",
+            "request": {
+              "extend": {
+                "delivery": "public.cv_c",
+                "receipt": "rcpt-cv-1"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "extend": {}
+              }
+            }
+          }
+        },
+        {
+          "step_id": "call_control",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE CONSUMER public.cv_c"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+              }
+            ]
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO public.cv_t (id, k) VALUES (1, 10)"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_watermark": "wm-cv-1"
+            }
+          },
+          {
+            "kind": "Transaction",
+            "steps": [
+              {
+                "sql": "INSERT INTO public.cv_t (id, k) VALUES (2, 20)"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expected_watermark": "wm-cv-2"
+            }
+          },
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE IF NOT EXISTS public.cv_t (id INT64, k INT64, PRIMARY KEY (id))"
+              }
+            ]
+          },
+          {
+            "kind": "StartJob",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE public.cv_t ADD INDEX (k)"
+              }
+            ],
+            "capture_job_id_slot": "jid",
+            "expect": {
+              "expect_non_empty_job_id": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jid",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id"
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "int64_value": "10"
+                    }
+                  ]
+                }
+              ],
+              "expect_empty_next_page_token": true,
+              "expect_empty_prev_page_token": true,
+              "expected_watermark": "wm-cv-3"
+            }
+          },
+          {
+            "kind": "Watch",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM public.cv_t ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_watermark": "wm-cv-4"
+            }
+          },
+          {
+            "kind": "Consume",
+            "consumer_target": "public.cv_c",
+            "consumer_concurrency": 1,
+            "expect": {
+              "check_callback_runs": true
+            }
+          },
+          {
+            "kind": "Extend",
+            "consumer_target": "public.cv_c",
+            "receipt": "rcpt-cv-1"
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER public.cv_c"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_changed": true,
+          "check_changed": true
+        }
+      }
+    },
+    {
+      "id": "catalog_version_propagation_real",
+      "description": "Real osmia --in-memory emits x-osmia-catalog-version from ExecuteCatalogTx and Meta Shard StartJob and accepts x-osmia-min-catalog-version across all 10 downstream RPCs.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA IF NOT EXISTS sc_ca_cv"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "pause_background_for_job",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {}
+              }
+            }
+          }
+        },
+        {
+          "step_id": "ddl_create_objects",
+          "client_id": "client_1",
+          "capture_catalog_version_slot": "cv1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "ddl_k1",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE TABLE sc_ca_cv.items (id INT64, k INT64, PRIMARY KEY (id))"
+                  },
+                  {
+                    "sql": "CREATE STREAM sc_ca_cv.ev (kind STRING)"
+                  },
+                  {
+                    "sql": "CREATE CONSUMER sc_ca_cv.c1 ON sc_ca_cv.ev"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {},
+                    {},
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_tx_seed",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "tx_k1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_ca_cv.items (id, k) VALUES (1, 10)"
+                  },
+                  {
+                    "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('hello')"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    },
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              },
+              "capture_watermark_slot": "wm_before"
+            }
+          }
+        },
+        {
+          "step_id": "open_tx",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "open_bidi": {
+            "stream_id": "tx1",
+            "procedure": "RPC_PROCEDURE_TRANSACTION"
+          }
+        },
+        {
+          "step_id": "begin_tx",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "idempotency_key_slot": "itx_k1",
+            "transaction": {
+              "begin": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_begun",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "begun": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_exec_insert",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "execute": {
+                "sql": "INSERT INTO sc_ca_cv.items (id, k) VALUES (2, 20)"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_exec_insert",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "step": {
+                    "changed_count": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_commit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "tx1",
+            "transaction": {
+              "commit": {}
+            }
+          }
+        },
+        {
+          "step_id": "recv_committed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "tx1",
+            "expect": {
+              "ok_message": {
+                "transaction": {
+                  "committed": {}
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_tx",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "tx1"
+          }
+        },
+        {
+          "step_id": "query_items",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id, k FROM sc_ca_cv.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        },
+                        {
+                          "int64_value": "10"
+                        }
+                      ]
+                    },
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        },
+                        {
+                          "int64_value": "20"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "watch_items_after_wm",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id, k FROM sc_ca_cv.items ORDER BY id ASC",
+                "after_watermark": "$slot:wm_before"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        },
+        {
+          "step_id": "ddl_second_table",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv1"
+          },
+          "capture_catalog_version_slot": "cv2",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+            "idempotency_key_slot": "ddl_k2",
+            "request": {
+              "execute_catalog_tx": {
+                "statements": [
+                  {
+                    "sql": "CREATE TABLE sc_ca_cv.extra (id INT64, PRIMARY KEY (id))"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_catalog_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "start_job_add_index",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv2"
+          },
+          "capture_catalog_version_slot": "cv3",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_START_JOB",
+            "idempotency_key_slot": "job_k1",
+            "request": {
+              "start_job": {
+                "sql": "START JOB ALTER TABLE sc_ca_cv.items ADD INDEX (k)"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "start_job": {}
+              },
+              "capture_job_id_slot": "jid"
+            }
+          }
+        },
+        {
+          "step_id": "control_job_pause",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv3"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "PAUSE JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jid"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "PAUSED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "control_job_kill",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv3"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL_JOB",
+            "request": {
+              "control_job": {
+                "sql": "KILL JOB $id",
+                "params": {
+                  "id": {
+                    "uuid_value": "$slot:jid"
+                  }
+                }
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control_job": {
+                  "state": "KILLED",
+                  "changed": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "resume_background",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "RESUME BACKGROUND"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {}
+              }
+            }
+          }
+        },
+        {
+          "step_id": "open_consume",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv3"
+          },
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "sc_ca_cv.c1"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_subscribed",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "sc_ca_cv.c1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit",
+          "client_id": "client_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_delivery",
+          "client_id": "client_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "message": {
+                    "deliver_count": "1"
+                  }
+                }
+              },
+              "capture_receipt_slot": "r1"
+            }
+          }
+        },
+        {
+          "step_id": "extend_delivery",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv3"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXTEND",
+            "request": {
+              "extend": {
+                "delivery": "sc_ca_cv.c1",
+                "receipt": "$slot:r1"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "extend": {}
+              }
+            }
+          }
+        },
+        {
+          "step_id": "ack_delivery",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv3"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "ack_k1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "ACK ON sc_ca_cv.c1 $receipt",
+                    "params": {
+                      "receipt": {
+                        "string_value": "$slot:r1"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_consume",
+          "client_id": "client_1",
+          "close_bidi": {
+            "stream_id": "c1"
+          }
+        },
+        {
+          "step_id": "control_pause_consumer",
+          "client_id": "client_1",
+          "request_headers": {
+            "x-osmia-min-catalog-version": "$slot:cv3"
+          },
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_CONTROL",
+            "request": {
+              "control": {
+                "sql": "PAUSE CONSUMER sc_ca_cv.c1"
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "control": {
+                  "changed": true
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE BACKGROUND"
+              }
+            ]
+          },
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE sc_ca_cv.items (id INT64, k INT64, PRIMARY KEY (id))"
+              },
+              {
+                "sql": "CREATE STREAM sc_ca_cv.ev (kind STRING)"
+              },
+              {
+                "sql": "CREATE CONSUMER sc_ca_cv.c1 ON sc_ca_cv.ev"
+              }
+            ]
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_ca_cv.items (id, k) VALUES (1, 10)"
+              },
+              {
+                "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('hello')"
+              }
+            ],
+            "capture_watermark_slot": "wm_before",
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "Transaction",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_ca_cv.items (id, k) VALUES (2, 20)"
+              }
+            ],
+            "expect": {
+              "expected_matched_count": 0,
+              "expected_changed_count": 1,
+              "check_counts": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "QueryPage",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM sc_ca_cv.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expected_rows": [
+                {
+                  "values": [
+                    {
+                      "int64_value": "1"
+                    },
+                    {
+                      "int64_value": "10"
+                    }
+                  ]
+                },
+                {
+                  "values": [
+                    {
+                      "int64_value": "2"
+                    },
+                    {
+                      "int64_value": "20"
+                    }
+                  ]
+                }
+              ],
+              "expect_empty_next_page_token": true,
+              "expect_empty_prev_page_token": true,
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "Watch",
+            "after_watermark": "$slot:wm_before",
+            "steps": [
+              {
+                "sql": "SELECT id, k FROM sc_ca_cv.items ORDER BY id ASC"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteCatalogTx",
+            "steps": [
+              {
+                "sql": "CREATE TABLE sc_ca_cv.extra (id INT64, PRIMARY KEY (id))"
+              }
+            ]
+          },
+          {
+            "kind": "StartJob",
+            "steps": [
+              {
+                "sql": "START JOB ALTER TABLE sc_ca_cv.items ADD INDEX (k)"
+              }
+            ],
+            "capture_job_id_slot": "jid",
+            "expect": {
+              "expect_non_empty_job_id": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jid",
+            "steps": [
+              {
+                "sql": "PAUSE JOB $id"
+              }
+            ],
+            "expect": {
+              "expected_job_state": "PAUSED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "ControlJob",
+            "job_id": "$slot:jid",
+            "steps": [
+              {
+                "sql": "KILL JOB $id"
+              }
+            ],
+            "expect": {
+              "expected_job_state": "KILLED",
+              "expected_changed": true,
+              "check_changed": true
+            }
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "RESUME BACKGROUND"
+              }
+            ]
+          },
+          {
+            "kind": "Consume",
+            "consumer_target": "sc_ca_cv.c1",
+            "consumer_concurrency": 1,
+            "consumer_handler_mode": "return_ok",
+            "expect": {
+              "expected_callback_runs": 1
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('held') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"
+              }
+            ],
+            "capture_receipt_slot": "r1"
+          },
+          {
+            "kind": "ExtendScheduled",
+            "scheduled_target": "sc_ca_cv.ev",
+            "receipt": "$slot:r1",
+            "lease_duration": "3600s"
+          },
+          {
+            "kind": "Control",
+            "steps": [
+              {
+                "sql": "PAUSE CONSUMER sc_ca_cv.c1"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expected_changed": true,
+          "check_changed": true
+        }
+      }
+    },
+    {
+      "id": "auth_static_bearer_token_real",
+      "description": "Static bearer token using canonical osmia_tok_<43> format authenticates against its registered lowercase 64-hex SHA-256 verifier on an --auth server.",
+      "server_script": {
+        "real_in_memory": {
+          "startup": {
+            "auth_enabled": true
+          },
+          "catalog_setup": [
+            {
+              "sql": "CREATE ROLE sc_ca_static_role"
+            },
+            {
+              "sql": "CREATE TOKEN sc_ca_static_tok WITH (role = 'sc_ca_static_role', sha256 = '365793c8c3d70ad1766e2328cb58868541e6252ba3fd45f487e7dce09680bf53')"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "info_with_static_token",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {}
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "token_sequence": [
+            "osmia_tok_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+          ]
+        },
+        "operation": {
+          "kind": "GetServerInfo"
+        },
+        "outcome": {
+          "expected_feature_level": 0,
+          "check_feature_level": true
+        }
+      }
+    },
+    {
+      "id": "auth_invalid_bearer_unauthenticated_real",
+      "description": "Presenting an unregistered bearer token to an --auth server fails with UNAUTHENTICATED without ErrorInfo.",
+      "server_script": {
+        "real_in_memory": {
+          "startup": {
+            "auth_enabled": true
+          }
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "info_with_bad_token",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_invalid_token_value",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNAUTHENTICATED",
+                "omit_error_info": true
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "token_sequence": [
+            "osmia_tok_invalid_token_value"
+          ]
+        },
+        "operation": {
+          "kind": "GetServerInfo"
+        },
+        "outcome": {
+          "expected_error": {
+            "code": "UNAUTHENTICATED",
+            "omit_error_info": true
+          }
+        }
+      }
+    },
+    {
+      "id": "auth_token_refresh_unary_surrogate",
+      "description": "On UNAUTHENTICATED with a dynamic token refresh callback, ExecuteTx fetches the next token and retries with the same idempotency_key.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "exec_tx_unauth_attempt_1",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_expired_1"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "capture_auto_slot": "tx_k1"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO public.t (id) VALUES (1)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "rpc_error": {
+                    "code": "UNAUTHENTICATED",
+                    "omit_error_info": true,
+                    "message": "token expired"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "exec_tx_refreshed_attempt_2",
+              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_fresh_2"
+              },
+              "unary": {
+                "request": {
+                  "idempotency_key": {
+                    "equals_slot": "tx_k1"
+                  },
+                  "execute_tx": {
+                    "steps": [
+                      {
+                        "sql": "INSERT INTO public.t (id) VALUES (1)"
+                      }
+                    ]
+                  }
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "execute_tx": {
+                      "results": [
+                        {
+                          "changed_count": "1"
+                        }
+                      ],
+                      "watermark": "wm-auth-1"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "exec_tx_attempt_1",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_expired_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "tx_k1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO public.t (id) VALUES (1)"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "rpc_error": {
+                "code": "UNAUTHENTICATED",
+                "omit_error_info": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "exec_tx_attempt_2",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_fresh_2",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "tx_k1",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO public.t (id) VALUES (1)"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ],
+                  "watermark": "wm-auth-1"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "token_sequence": [
+            "osmia_tok_expired_1",
+            "osmia_tok_fresh_2"
+          ]
+        },
+        "operation": {
+          "kind": "ExecuteTx",
+          "steps": [
+            {
+              "sql": "INSERT INTO public.t (id) VALUES (1)"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "expected_matched_count": 0,
+          "expected_changed_count": 1,
+          "check_counts": true,
+          "expected_watermark": "wm-auth-1"
+        }
+      },
+      "error_claims": [
+        {
+          "code_only_row": "UNAUTHENTICATED",
+          "condition": "RETRY_CONDITION_WITH_TOKEN_CALLBACK",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "auth_token_refresh_watch_surrogate",
+      "description": "When Watch fails with UNAUTHENTICATED after WATCH_STATE_WATCHING, the SDK refreshes the token and reconnects while preserving the latest WATCH_STATE_WATCHING watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_unauth_attempt_1",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_watch_old"
+              },
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "UNAUTHENTICATED",
+                    "omit_error_info": true,
+                    "message": "token expired"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_refreshed_attempt_2",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_watch_new"
+              },
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-1"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt_1",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_watch_old",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "UNAUTHENTICATED",
+                "omit_error_info": true
+              },
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "watch_attempt_2",
+          "client_id": "client_1",
+          "bearer_token_slot": "osmia_tok_watch_new",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w1"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "token_sequence": [
+            "osmia_tok_watch_old",
+            "osmia_tok_watch_new"
+          ]
+        },
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ],
+          "after_watermark": "wm-0"
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "expected_watermark": "wm-2"
+        }
+      },
+      "error_claims": [
+        {
+          "code_only_row": "UNAUTHENTICATED",
+          "condition": "RETRY_CONDITION_WITH_TOKEN_CALLBACK",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "auth_token_refresh_consume_surrogate",
+      "description": "When Consume fails with UNAUTHENTICATED before SubscribeResult, the SDK refreshes the token and re-subscribes with zero-credit SubscribeInit before sending PullCredit.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "consume_unauth_attempt_1",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_cons_old"
+              },
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "terminate": {
+                      "rpc_error": {
+                        "code": "UNAUTHENTICATED",
+                        "omit_error_info": true,
+                        "message": "token expired"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "interaction_id": "consume_refreshed_attempt_2",
+              "procedure": "RPC_PROCEDURE_CONSUME",
+              "headers": {
+                "exact_authorization": "Bearer osmia_tok_cons_new"
+              },
+              "bidi_stream": {
+                "steps": [
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "init": {
+                          "target": "public.w"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "send_server": {
+                      "consume": {
+                        "subscribed": {
+                          "target": "public.w",
+                          "max_deliver": "5"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client": {
+                      "consume": {
+                        "credit": {
+                          "count": 1
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "expect_client_half_close": true
+                  },
+                  {
+                    "terminate": {
+                      "stream_eof": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "open_c1",
+          "client_id": "worker_1",
+          "bearer_token_slot": "osmia_tok_cons_old",
+          "open_bidi": {
+            "stream_id": "c1",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init_c1",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c1",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_unauth_c1",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c1",
+            "expect": {
+              "rpc_error": {
+                "code": "UNAUTHENTICATED",
+                "omit_error_info": true
+              }
+            }
+          }
+        },
+        {
+          "step_id": "close_c1",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c1"
+          }
+        },
+        {
+          "step_id": "open_c2",
+          "client_id": "worker_1",
+          "bearer_token_slot": "osmia_tok_cons_new",
+          "open_bidi": {
+            "stream_id": "c2",
+            "procedure": "RPC_PROCEDURE_CONSUME"
+          }
+        },
+        {
+          "step_id": "send_init_c2",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "init": {
+                "target": "public.w"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "recv_subscribed_c2",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "ok_message": {
+                "consume": {
+                  "subscribed": {
+                    "target": "public.w",
+                    "max_deliver": "5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "send_credit_c2",
+          "client_id": "worker_1",
+          "send_bidi": {
+            "stream_id": "c2",
+            "consume": {
+              "credit": {
+                "count": 1
+              }
+            }
+          }
+        },
+        {
+          "step_id": "half_close_c2",
+          "client_id": "worker_1",
+          "close_bidi": {
+            "stream_id": "c2",
+            "half_close_only": true
+          }
+        },
+        {
+          "step_id": "recv_eof_c2",
+          "client_id": "worker_1",
+          "recv_bidi": {
+            "stream_id": "c2",
+            "expect": {
+              "stream_eof": true
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "client_options": {
+          "token_sequence": [
+            "osmia_tok_cons_old",
+            "osmia_tok_cons_new"
+          ]
+        },
+        "operation": {
+          "kind": "Consume",
+          "consumer_target": "public.w",
+          "consumer_concurrency": 1
+        },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
+        "outcome": {
+          "check_callback_runs": true
+        }
+      },
+      "error_claims": [
+        {
+          "code_only_row": "UNAUTHENTICATED",
+          "condition": "RETRY_CONDITION_WITH_TOKEN_CALLBACK",
+          "expected_retry": true
+        }
+      ]
+    },
+    {
+      "id": "generate_static_token_format_and_digest",
+      "description": "GenerateStaticToken produces a 53-byte ASCII token matching osmia_tok_<43 base64url chars> (32 random bytes, no padding, zero trailing unused bits) and its lowercase 64-hex SHA-256 verifier without sending any RPC. Fixed vector for bytes 0x00..0x1f: token osmia_tok_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8, sha256 365793c8c3d70ad1766e2328cb58868541e6252ba3fd45f487e7dce09680bf53.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "no_rpc_expected",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_rpcs",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_GET_SERVER_INFO",
+              "RPC_PROCEDURE_EXECUTE_TX",
+              "RPC_PROCEDURE_TRANSACTION",
+              "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "RPC_PROCEDURE_START_JOB",
+              "RPC_PROCEDURE_CONTROL_JOB",
+              "RPC_PROCEDURE_QUERY",
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_CONSUME",
+              "RPC_PROCEDURE_EXTEND",
+              "RPC_PROCEDURE_CONTROL"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "GenerateStaticToken",
+          "entropy": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_GET_SERVER_INFO",
+                "RPC_PROCEDURE_EXECUTE_TX",
+                "RPC_PROCEDURE_TRANSACTION",
+                "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+                "RPC_PROCEDURE_START_JOB",
+                "RPC_PROCEDURE_CONTROL_JOB",
+                "RPC_PROCEDURE_QUERY",
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_CONSUME",
+                "RPC_PROCEDURE_EXTEND",
+                "RPC_PROCEDURE_CONTROL"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_generated_token": "osmia_tok_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "expected_token_sha256": "365793c8c3d70ad1766e2328cb58868541e6252ba3fd45f487e7dce09680bf53"
+        }
+      }
+    },
+    {
+      "id": "generate_fence_token_format",
+      "description": "GenerateFenceToken produces a 55-byte ASCII token matching osmia_fence_<43 base64url chars> (32 random bytes, no padding, zero trailing unused bits) without sending any RPC. Fixed vector for bytes 0x00..0x1f: osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "no_rpc_expected",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "optional": true,
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "assert_no_rpcs",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_GET_SERVER_INFO",
+              "RPC_PROCEDURE_EXECUTE_TX",
+              "RPC_PROCEDURE_TRANSACTION",
+              "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+              "RPC_PROCEDURE_START_JOB",
+              "RPC_PROCEDURE_CONTROL_JOB",
+              "RPC_PROCEDURE_QUERY",
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_CONSUME",
+              "RPC_PROCEDURE_EXTEND",
+              "RPC_PROCEDURE_CONTROL"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "GenerateFenceToken",
+          "entropy": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_GET_SERVER_INFO",
+                "RPC_PROCEDURE_EXECUTE_TX",
+                "RPC_PROCEDURE_TRANSACTION",
+                "RPC_PROCEDURE_EXECUTE_CATALOG_TX",
+                "RPC_PROCEDURE_START_JOB",
+                "RPC_PROCEDURE_CONTROL_JOB",
+                "RPC_PROCEDURE_QUERY",
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_CONSUME",
+                "RPC_PROCEDURE_EXTEND",
+                "RPC_PROCEDURE_CONTROL"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_generated_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        }
+      }
+    },
+    {
+      "id": "fence_token_golden_real",
+      "description": "Real osmia --in-memory accepts the canonical osmia_fence_<43> vector for FENCE TENANT and UNFENCE TENANT on a scoped tenant.",
+      "server_script": {
+        "real_in_memory": {
+          "catalog_setup": [
+            {
+              "sql": "CREATE SCHEMA IF NOT EXISTS sc_ca_fence"
+            },
+            {
+              "sql": "CREATE TENANT TYPE sc_ca_fence.tk_s AS STRING"
+            },
+            {
+              "sql": "CREATE TABLE sc_ca_fence.items (tn sc_ca_fence.tk_s, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "fence_tenant",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "fence_k1",
+            "request": {
+              "execute_tx": {
+                "tenant": {
+                  "type": "sc_ca_fence.tk_s",
+                  "id": "t1"
+                },
+                "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                "steps": [
+                  {
+                    "sql": "FENCE TENANT"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "unfence_tenant",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "idempotency_key_slot": "unfence_k1",
+            "request": {
+              "execute_tx": {
+                "tenant": {
+                  "type": "sc_ca_fence.tk_s",
+                  "id": "t1"
+                },
+                "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                "steps": [
+                  {
+                    "sql": "UNFENCE TENANT"
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {}
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "tenant": {
+              "type": "sc_ca_fence.tk_s",
+              "id": "t1"
+            },
+            "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "steps": [
+              {
+                "sql": "FENCE TENANT"
+              }
+            ],
+            "expect": {
+              "expect_non_empty_watermark": true
+            }
+          },
+          {
+            "kind": "ExecuteTx",
+            "tenant": {
+              "type": "sc_ca_fence.tk_s",
+              "id": "t1"
+            },
+            "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "steps": [
+              {
+                "sql": "UNFENCE TENANT"
+              }
+            ]
+          }
+        ],
+        "outcome": {
+          "expect_non_empty_watermark": true
+        }
+      }
+    },
+    {
+      "id": "fence_token_without_tenant_execute_tx_pre_send_error",
+      "description": "ExecuteTx with fence_token set and tenant omitted fails on the client before sending any RPC after connect.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "connect_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              },
+              "optional": true
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_execute_tx_sent",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_EXECUTE_TX"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ExecuteTx",
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "SELECT 1"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_EXECUTE_TX"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "fence_token_without_tenant_query_pre_send_error",
+      "description": "Query with fence_token set and tenant omitted fails on the client before sending any RPC after connect.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "connect_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              },
+              "optional": true
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_query_sent",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "QueryPage",
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "SELECT 1"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "fence_token_without_tenant_watch_pre_send_error",
+      "description": "Watch with fence_token set and tenant omitted fails on the client before sending any RPC after connect.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "connect_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              },
+              "optional": true
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_watch_sent",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "fence_token_without_tenant_transaction_pre_send_error",
+      "description": "Transaction with fence_token set and tenant omitted fails on the client before sending any RPC after connect.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "connect_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              },
+              "optional": true
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_transaction_sent",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_TRANSACTION"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Transaction",
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "SELECT 1"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_TRANSACTION"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "fence_token_without_tenant_start_job_pre_send_error",
+      "description": "StartJob with fence_token set and tenant omitted fails on the client before sending any RPC after connect.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "connect_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              },
+              "optional": true
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_start_job_sent",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_START_JOB"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "StartJob",
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "START JOB ALTER TABLE public.items ADD INDEX (k)"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_START_JOB"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    },
+    {
+      "id": "fence_token_without_tenant_control_job_pre_send_error",
+      "description": "ControlJob with fence_token set and tenant omitted fails on the client before sending any RPC after connect.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "connect_info",
+              "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+              "unary": {
+                "request": {
+                  "get_server_info": {}
+                },
+                "outcome": {
+                  "ok_unary": {
+                    "get_server_info": {
+                      "version": "1.2.0",
+                      "feature_level": 1
+                    }
+                  }
+                }
+              },
+              "optional": true
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "connect_handshake",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_GET_SERVER_INFO",
+            "request": {
+              "get_server_info": {}
+            },
+            "expect": {
+              "ok_message": {
+                "get_server_info": {
+                  "version": "1.2.0",
+                  "feature_level": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_control_job_sent",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_CONTROL_JOB"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "ControlJob",
+          "fence_token": "osmia_fence_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "steps": [
+            {
+              "sql": "PAUSE JOB '01950000-0000-7000-8000-000000000101'"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "1s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_CONTROL_JOB"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "pre_send_client_error": true
+        }
+      }
+    }
+  ]
 }

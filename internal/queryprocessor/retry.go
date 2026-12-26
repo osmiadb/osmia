@@ -38,11 +38,12 @@ const concurrentRuns = 3
 const aloneSharedRetries = 3
 
 // shortBatch is the limit of the time of a short batch. A batch is short
-// when its last run at the same time as the others took less than it. A
-// batch that runs alone stops every other commit for the time of its run,
-// so the limit keeps that stop within a few syncs of the WAL. A batch of a
-// few reads and writes of rows by their primary keys runs in well under a
-// millisecond, so it stays short also on a busy server.
+// when its last run at the same time as the others spent less than it
+// executing outside heavy-statement seat wait. A batch that runs alone stops
+// every other commit for the time of its run, so the limit keeps that stop
+// within a few syncs of the WAL. A batch of a few reads and writes of rows by
+// their primary keys runs in well under a millisecond, so it stays short also
+// on a busy server.
 const shortBatch = 10 * time.Millisecond
 
 // faultShortBatch is the clock fault that makes the limit of the time of a
@@ -63,6 +64,14 @@ func shortBatchLimit() time.Duration {
 		return 0
 	}
 	return shortBatch
+}
+
+// shortBatchDecision returns the attempt's execution time excluding
+// heavy-statement seat wait, clamped to zero, and reports whether that time is
+// strictly below limit. When limit is zero, every attempt counts as long.
+func shortBatchDecision(took, seatWait, limit time.Duration) (execTook time.Duration, short bool) {
+	execTook = max(0, took-seatWait)
+	return execTook, execTook < limit
 }
 
 // runBatch runs the batch b, and commits it. It runs b at the same time as
@@ -132,8 +141,10 @@ func runBatchOnce(p *Processor, ctx context.Context, b *batchRun, targetShard id
 			return nil, kerr
 		}
 	}
-	if limit := shortBatchLimit(); b.took >= limit {
-		return nil, p.failLong(ctx, b, limit)
+	limit := shortBatchLimit()
+	execTook, short := shortBatchDecision(b.took, b.seatWait, limit)
+	if !short {
+		return nil, p.failLong(ctx, b, execTook, limit)
 	}
 	testport.Scene(sceneSerialized)
 	for range aloneSharedRetries {
@@ -186,13 +197,12 @@ func (p *Processor) countConflict(kind string, limited bool, ta *tenantTxAccum) 
 }
 
 // failLong fails the batch b with TX_CONFLICT. b conflicted in each of its
-// runs, and its last run took limit or longer. The metadata names the read
-// of the last run that conflicted, with the index of the part of the batch
-// that made it. When a
-// precondition of that run does not hold on the last committed state,
-// failLong fails with the error of the precondition instead, as a run after
-// the conflict would.
-func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Duration) error {
+// runs, and its last run spent execTook executing outside seat wait, at or
+// over limit. The metadata names the read of the last run that conflicted,
+// with the index of the part of the batch that made it. When a precondition
+// of that run does not hold on the last committed state, failLong fails with
+// the error of the precondition instead, as a run after the conflict would.
+func (p *Processor) failLong(ctx context.Context, b *batchRun, execTook, limit time.Duration) error {
 	s, err := p.confirmedSnapshot(ctx, b.seen)
 	if err != nil {
 		return err
@@ -201,7 +211,7 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 	if err := p.again(s, b); err != nil {
 		return abort(tx, err)
 	}
-	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, dberr.DurationMsg(b.took), dberr.DurationMsg(limit))
+	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, dberr.DurationMsg(execTook), dberr.DurationMsg(limit))
 	if read, ok := conflictRead(b.read); ok && b.read.InStep {
 		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", msg, read, b.read.Step+1)
 	} else if ok {

@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
@@ -41,6 +42,7 @@ type databaseService struct {
 	conns         *conns.Conns
 	cg            *consumegate.Gate
 	sessions      *session.Registry
+	boundary      *boundary.Table
 	beforeEndSend func()
 }
 
@@ -154,10 +156,25 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
+	var matchedTenants []boundary.TenantFilter
+	skipBoundary := req.GetReadOnly() || req.GetDryRun()
+	if !skipBoundary && s.boundary != nil && s.boundary.HasActive() {
+		matchedTenants = s.resolveMatchedRuleTenants(ctx, l, tn)
+	}
+	var preCommitEvaluated bool
 	var wm string
 	fit := func(rs []queryprocessor.Result) error {
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs), Watermark: wm}
-		return fitResponse(res)
+		if err := fitResponse(res); err != nil {
+			return err
+		}
+		if !skipBoundary && s.boundary != nil && !preCommitEvaluated {
+			preCommitEvaluated = true
+			if err := s.boundary.MatchPreCommit(boundary.TxBatch, matchedTenants, tag); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{
 		Tenant:       tn,
@@ -174,11 +191,42 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, s.recordIfAuthFailure(err)
 	}
+	if !skipBoundary && s.boundary != nil && !res.GetReplayed() {
+		if err := s.boundary.MatchAfterCommit(boundary.TxBatch, matchedTenants, tag); err != nil {
+			return nil, err
+		}
+	}
 	if meta.Watermark != "" {
 		res.Watermark = meta.Watermark
 	}
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
+}
+
+// resolveMatchedRuleTenants resolves active boundary rule tenant filters once
+// before commit so AFTER_COMMIT evaluation performs zero catalog lookups.
+// Lookup errors (such as a rule registered before CREATE TENANT TYPE) count as
+// non-matching.
+func (s *databaseService) resolveMatchedRuleTenants(ctx context.Context, l *queryprocessor.Processor, tn tenant.Key) []boundary.TenantFilter {
+	filters := s.boundary.ActiveTenantFilters()
+	if len(filters) == 0 {
+		return nil
+	}
+	var matched []boundary.TenantFilter
+	for _, f := range filters {
+		var rawType string
+		if typ, ok := f.Type.Get(); ok {
+			rawType = typ.Canonical()
+		}
+		wantKey, err := l.ResolveTenant(ctx, rawType, f.ID, dberr.Sprintf("the tenant filter of a boundary rule"))
+		if err != nil {
+			continue
+		}
+		if wantKey == tn {
+			matched = append(matched, f)
+		}
+	}
+	return matched
 }
 
 // txCommitMode identifies the execution and commit mode of a batch or catalog

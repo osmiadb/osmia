@@ -144,6 +144,14 @@ func rpcName(procedure string) dberr.Msg {
 		return dberr.Sprintf("UnfreezeClock")
 	case osmiav1connect.TestServiceGetClockProcedure:
 		return dberr.Sprintf("GetClock")
+	case osmiav1connect.TestServiceAddBoundaryRuleProcedure:
+		return dberr.Sprintf("AddBoundaryRule")
+	case osmiav1connect.TestServiceRemoveBoundaryRuleProcedure:
+		return dberr.Sprintf("RemoveBoundaryRule")
+	case osmiav1connect.TestServiceListBoundaryRulesProcedure:
+		return dberr.Sprintf("ListBoundaryRules")
+	case osmiav1connect.TestServiceClearBoundaryRulesProcedure:
+		return dberr.Sprintf("ClearBoundaryRules")
 	default:
 		return dberr.Sprintf("unknown")
 	}

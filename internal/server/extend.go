@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 )
 
 // Extend extends one lease outside a transaction: the deadline of a
@@ -52,6 +53,20 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	ec, err := s.extendCapFrom(lpOpt, lease.Tenant)
 	if err != nil {
 		return nil, err
+	}
+	if s.boundary != nil && s.boundary.HasActive() {
+		kind := boundary.ExtendDelivery
+		objKind := dberr.ConstMsg("delivery target")
+		if lease.Kind == delivery.LeaseScheduled {
+			kind = boundary.ExtendScheduled
+			objKind = dberr.ConstMsg("scheduled target")
+		}
+		if normTarget, err := boundary.NormalizeObjectName(objKind, lease.Target); err == nil {
+			matchedTenants := s.resolveMatchedRuleTenants(ctx, l, lease.Tenant)
+			if err := s.boundary.MatchExtend(kind, normTarget, matchedTenants); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := n.Extend(ctx, lease, delivery.LSN(minVer), ec); err != nil {
 		return nil, s.recordIfAuthFailure(err)

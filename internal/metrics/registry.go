@@ -101,6 +101,10 @@ type Registry struct {
 	jobs atomic.Pointer[func() ([]JobShardStats, error)]
 	// tableTTL gives the leader-only values of osmia_table_ttl_*.
 	tableTTL atomic.Pointer[func() ([]TableTTLStats, error)]
+	// testBoundaryRules gives the value of osmia_test_boundary_rules in
+	// --in-memory mode. It is registered on demand by ObserveTestBoundaryRules.
+	testBoundaryRules      atomic.Pointer[func() int]
+	testBoundaryRegistered atomic.Bool
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions

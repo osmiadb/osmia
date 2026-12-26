@@ -14,6 +14,14 @@ service TestService {
   rpc UnfreezeClock(UnfreezeClockRequest) returns (UnfreezeClockResponse);
   // Reads the virtual clock without moving it.
   rpc GetClock(GetClockRequest) returns (GetClockResponse);
+  // Registers one deterministic boundary injection rule.
+  rpc AddBoundaryRule(AddBoundaryRuleRequest) returns (AddBoundaryRuleResponse);
+  // Removes the boundary injection rule with the given rule_id.
+  rpc RemoveBoundaryRule(RemoveBoundaryRuleRequest) returns (RemoveBoundaryRuleResponse);
+  // Lists all registered boundary injection rules, including exhausted rules, in ascending rule_id order.
+  rpc ListBoundaryRules(ListBoundaryRulesRequest) returns (ListBoundaryRulesResponse);
+  // Removes all registered boundary injection rules without resetting rule_id assignment.
+  rpc ClearBoundaryRules(ClearBoundaryRulesRequest) returns (ClearBoundaryRulesResponse);
 }
 
 message AdvanceClockRequest {
@@ -112,3 +120,26 @@ message RemoveBoundaryRuleRequest {
 }
 
 message ClearBoundaryRulesRequest {}
+
+// BoundaryRule is one registered boundary injection rule with its live counters.
+message BoundaryRule {
+  uint64 rule_id = 1;
+  BoundaryRuleSpec spec = 2;
+  uint64 skipped_count = 3;
+  uint64 matched_count = 4;
+  bool exhausted = 5;
+}
+
+message AddBoundaryRuleResponse {
+  BoundaryRule rule = 1;
+}
+
+message RemoveBoundaryRuleResponse {}
+
+message ListBoundaryRulesRequest {}
+
+message ListBoundaryRulesResponse {
+  repeated BoundaryRule rules = 1;
+}
+
+message ClearBoundaryRulesResponse {}

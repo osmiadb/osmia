@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
@@ -91,6 +92,10 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if cause := s.evictErr(ts); cause != nil {
 		return cause
 	}
+	var matchedTenants []boundary.TenantFilter
+	if !b.ReadOnly && replayed == nil && s.boundary != nil && s.boundary.HasActive() {
+		matchedTenants = s.resolveMatchedRuleTenants(ctx, l, b.Tenant)
+	}
 	var end queryprocessor.End
 	var wm string
 	b.SetWatermark = func(w string) { wm = w }
@@ -101,6 +106,11 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 			return queryprocessor.Rollback, err
 		}
 		end, err = s.runSteps(ctx, ts, stream, tx)
+		if err == nil && end == queryprocessor.Commit && !b.ReadOnly && s.boundary != nil {
+			if ierr := s.boundary.MatchPreCommit(boundary.TxInteractive, matchedTenants, b.Tag); ierr != nil {
+				return queryprocessor.Rollback, ierr
+			}
+		}
 		return end, err
 	})
 	if err != nil {
@@ -129,6 +139,11 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	if end == queryprocessor.Rollback {
 		return nil
+	}
+	if !b.ReadOnly && s.boundary != nil {
+		if ierr := s.boundary.MatchAfterCommit(boundary.TxInteractive, matchedTenants, b.Tag); ierr != nil {
+			return ierr
+		}
 	}
 	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{Watermark: wm}}})
 }

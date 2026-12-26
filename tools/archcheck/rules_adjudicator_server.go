@@ -91,6 +91,7 @@ var adjudicatorServerComponents = map[string]Component{
 			"process/halt",
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/wirevalue",
+			"server/internal/boundary",
 			"server/internal/conns",
 			"server/internal/consumegate",
 			"server/internal/idempotency",
@@ -100,6 +101,11 @@ var adjudicatorServerComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"queryprocessor/auth/jose",
+		},
+	},
+	"server/internal/boundary": {
+		MayUse: []string{
+			"queryprocessor/types",
 		},
 	},
 	"server/internal/conns":       {},

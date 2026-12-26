@@ -780,6 +780,12 @@ metrics {
   description: "The age since the oldest verification time of a data file or a value file of the storage engine, or 0 when there is no file"
   nodes: METRIC_NODES_ALL
 }
+metrics {
+  name: "osmia_test_boundary_rules"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of registered test boundary rules (including exhausted rules). Exported only in --in-memory mode"
+  nodes: METRIC_NODES_ALL
+}
 retired: "osmia_deleted_ranges_waiting"
 retired: "osmia_settle_failures_total"
 retired: "osmia_stream_events"

@@ -125,6 +125,12 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 サービスの定義は [`proto/osmia/v1/test_service.proto`](../../proto/osmia/v1/test_service.proto) にある。
 
 * `delta` が 0 以下の場合、ない場合、`google.protobuf.Duration` として正しくない場合、仮想時計を timestamp の範囲の外まで進める場合は、エラー（`INVALID_VALUE`）とする。
+* 境界応答とリース延長拒否の注入には `AddBoundaryRule`、`RemoveBoundaryRule`、`ListBoundaryRules`、`ClearBoundaryRules` を使う。いずれも `--in-memory` で起動したインスタンスでのみ許可し（通常起動では `INVALID_STATE`）、`--auth` 有効時は `admin` ロールを必要とする（`PERMISSION_DENIED`）。
+* 注入できる効果は、`TxConflictInjection`（コミット前に `TX_CONFLICT`）、`CommitUnknownInjection`（`BEFORE_COMMIT` または `AFTER_COMMIT` で `COMMIT_RESULT_UNKNOWN`）、`ExtendBlockInjection`（`delivery` または `scheduled` の `(target, tenant)` に一致する `Extend` を `LEADER_UNAVAILABLE` で拒否）の 3 種である。読み取り専用および `dry_run` のトランザクション（`BeginTx.read_only = true` を含む）と、記録済み冪等キーの再生にはトランザクション境界ルールは一致しない。
+* `ExtendBlockInjection` は、構文検査とテナントスコープ認可の後に、`delivery` / `scheduled` の対象存在確認、オブジェクトごとの `CONSUME` / `EMIT` 権限検査、`TENANT_FENCED` 検査より前で `LEADER_UNAVAILABLE` を返す。
+* `spec`、`count`、`effect` が未設定の場合や、`*_UNSPECIFIED`（`0`）の列挙値が渡された場合は `INVALID_REQUEST` とする。`times == 0`、`unlimited == false`、`rule_id == 0`、および `tenant`・`tag`・`delivery`・`scheduled` の不正な構文は `INVALID_VALUE` とし、スキーマ修飾のない対象名・テナント型名は `public.<名前>` に正規化する。`RemoveBoundaryRule` で存在しない `rule_id` を指定した場合は、`objectType` メタデータなしの `OBJECT_NOT_FOUND` を返す。
+* ルールは `rule_id` の昇順で評価し、各評価点では最初に一致した未消費ルール 1 件だけ（`skip` 期間中の通過も含む）のカウンタを更新して適用する。使い切ったルールは `exhausted = true` のまま削除または `ClearBoundaryRules` まで残る。`ClearBoundaryRules` は全ルールを削除するが、`rule_id` の単調増加は戻さない。
+* 1 インスタンスあたりに登録できるルール数（使い切ったルールを含む）には上限があり（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）、超過時は `SIZE_LIMIT_EXCEEDED`（`metadata` の `limit = "test_boundary_rules"`）で拒否する。
 
 ## 型の Protobuf 表現
 

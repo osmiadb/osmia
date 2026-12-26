@@ -32,6 +32,18 @@ const (
 	TestServiceUnfreezeClockProcedure = "/osmia.v1.TestService/UnfreezeClock"
 	// TestServiceGetClockProcedure is the procedure name of the TestService's GetClock RPC.
 	TestServiceGetClockProcedure = "/osmia.v1.TestService/GetClock"
+	// TestServiceAddBoundaryRuleProcedure is the procedure name of the TestService's AddBoundaryRule
+	// RPC.
+	TestServiceAddBoundaryRuleProcedure = "/osmia.v1.TestService/AddBoundaryRule"
+	// TestServiceRemoveBoundaryRuleProcedure is the procedure name of the TestService's
+	// RemoveBoundaryRule RPC.
+	TestServiceRemoveBoundaryRuleProcedure = "/osmia.v1.TestService/RemoveBoundaryRule"
+	// TestServiceListBoundaryRulesProcedure is the procedure name of the TestService's
+	// ListBoundaryRules RPC.
+	TestServiceListBoundaryRulesProcedure = "/osmia.v1.TestService/ListBoundaryRules"
+	// TestServiceClearBoundaryRulesProcedure is the procedure name of the TestService's
+	// ClearBoundaryRules RPC.
+	TestServiceClearBoundaryRulesProcedure = "/osmia.v1.TestService/ClearBoundaryRules"
 )
 
 var (
@@ -63,6 +75,34 @@ var (
 			Procedure:  TestServiceGetClockProcedure,
 		}
 	})
+	testServiceAddBoundaryRuleSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("AddBoundaryRule"),
+			Procedure:  TestServiceAddBoundaryRuleProcedure,
+		}
+	})
+	testServiceRemoveBoundaryRuleSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("RemoveBoundaryRule"),
+			Procedure:  TestServiceRemoveBoundaryRuleProcedure,
+		}
+	})
+	testServiceListBoundaryRulesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("ListBoundaryRules"),
+			Procedure:  TestServiceListBoundaryRulesProcedure,
+		}
+	})
+	testServiceClearBoundaryRulesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("ClearBoundaryRules"),
+			Procedure:  TestServiceClearBoundaryRulesProcedure,
+		}
+	})
 )
 
 // TestServiceClient is a client for the osmia.v1.TestService service.
@@ -75,6 +115,14 @@ type TestServiceClient interface {
 	UnfreezeClock(context.Context, *v1.UnfreezeClockRequest) (*v1.UnfreezeClockResponse, error)
 	// Reads the virtual clock without moving it.
 	GetClock(context.Context, *v1.GetClockRequest) (*v1.GetClockResponse, error)
+	// Registers one deterministic boundary injection rule.
+	AddBoundaryRule(context.Context, *v1.AddBoundaryRuleRequest) (*v1.AddBoundaryRuleResponse, error)
+	// Removes the boundary injection rule with the given rule_id.
+	RemoveBoundaryRule(context.Context, *v1.RemoveBoundaryRuleRequest) (*v1.RemoveBoundaryRuleResponse, error)
+	// Lists all registered boundary injection rules, including exhausted rules, in ascending rule_id order.
+	ListBoundaryRules(context.Context, *v1.ListBoundaryRulesRequest) (*v1.ListBoundaryRulesResponse, error)
+	// Removes all registered boundary injection rules without resetting rule_id assignment.
+	ClearBoundaryRules(context.Context, *v1.ClearBoundaryRulesRequest) (*v1.ClearBoundaryRulesResponse, error)
 }
 
 // NewTestServiceClient constructs a client for the osmia.v1.TestService service. Multiple service
@@ -93,6 +141,14 @@ type TestServiceHandler interface {
 	UnfreezeClock(context.Context, *v1.UnfreezeClockRequest) (*v1.UnfreezeClockResponse, error)
 	// Reads the virtual clock without moving it.
 	GetClock(context.Context, *v1.GetClockRequest) (*v1.GetClockResponse, error)
+	// Registers one deterministic boundary injection rule.
+	AddBoundaryRule(context.Context, *v1.AddBoundaryRuleRequest) (*v1.AddBoundaryRuleResponse, error)
+	// Removes the boundary injection rule with the given rule_id.
+	RemoveBoundaryRule(context.Context, *v1.RemoveBoundaryRuleRequest) (*v1.RemoveBoundaryRuleResponse, error)
+	// Lists all registered boundary injection rules, including exhausted rules, in ascending rule_id order.
+	ListBoundaryRules(context.Context, *v1.ListBoundaryRulesRequest) (*v1.ListBoundaryRulesResponse, error)
+	// Removes all registered boundary injection rules without resetting rule_id assignment.
+	ClearBoundaryRules(context.Context, *v1.ClearBoundaryRulesRequest) (*v1.ClearBoundaryRulesResponse, error)
 }
 
 // RegisterTestServiceHandler registers svc as the osmia.v1.TestService implementation on server.
@@ -103,6 +159,10 @@ func RegisterTestServiceHandler(server *connect.Server, svc TestServiceHandler) 
 		connect.Method{Spec: testServiceFreezeClockSpec(), Handler: adapter.freezeClock},
 		connect.Method{Spec: testServiceUnfreezeClockSpec(), Handler: adapter.unfreezeClock},
 		connect.Method{Spec: testServiceGetClockSpec(), Handler: adapter.getClock},
+		connect.Method{Spec: testServiceAddBoundaryRuleSpec(), Handler: adapter.addBoundaryRule},
+		connect.Method{Spec: testServiceRemoveBoundaryRuleSpec(), Handler: adapter.removeBoundaryRule},
+		connect.Method{Spec: testServiceListBoundaryRulesSpec(), Handler: adapter.listBoundaryRules},
+		connect.Method{Spec: testServiceClearBoundaryRulesSpec(), Handler: adapter.clearBoundaryRules},
 	)
 }
 
@@ -123,6 +183,22 @@ func (UnimplementedTestServiceHandler) UnfreezeClock(context.Context, *v1.Unfree
 
 func (UnimplementedTestServiceHandler) GetClock(context.Context, *v1.GetClockRequest) (*v1.GetClockResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.GetClock is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) AddBoundaryRule(context.Context, *v1.AddBoundaryRuleRequest) (*v1.AddBoundaryRuleResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.AddBoundaryRule is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) RemoveBoundaryRule(context.Context, *v1.RemoveBoundaryRuleRequest) (*v1.RemoveBoundaryRuleResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.RemoveBoundaryRule is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) ListBoundaryRules(context.Context, *v1.ListBoundaryRulesRequest) (*v1.ListBoundaryRulesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.ListBoundaryRules is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) ClearBoundaryRules(context.Context, *v1.ClearBoundaryRulesRequest) (*v1.ClearBoundaryRulesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.ClearBoundaryRules is not implemented")
 }
 
 type testServiceClient struct {
@@ -156,6 +232,38 @@ func (c *testServiceClient) UnfreezeClock(ctx context.Context, req *v1.UnfreezeC
 func (c *testServiceClient) GetClock(ctx context.Context, req *v1.GetClockRequest) (*v1.GetClockResponse, error) {
 	var res v1.GetClockResponse
 	if err := c.client.CallUnary(ctx, testServiceGetClockSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *testServiceClient) AddBoundaryRule(ctx context.Context, req *v1.AddBoundaryRuleRequest) (*v1.AddBoundaryRuleResponse, error) {
+	var res v1.AddBoundaryRuleResponse
+	if err := c.client.CallUnary(ctx, testServiceAddBoundaryRuleSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *testServiceClient) RemoveBoundaryRule(ctx context.Context, req *v1.RemoveBoundaryRuleRequest) (*v1.RemoveBoundaryRuleResponse, error) {
+	var res v1.RemoveBoundaryRuleResponse
+	if err := c.client.CallUnary(ctx, testServiceRemoveBoundaryRuleSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *testServiceClient) ListBoundaryRules(ctx context.Context, req *v1.ListBoundaryRulesRequest) (*v1.ListBoundaryRulesResponse, error) {
+	var res v1.ListBoundaryRulesResponse
+	if err := c.client.CallUnary(ctx, testServiceListBoundaryRulesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *testServiceClient) ClearBoundaryRules(ctx context.Context, req *v1.ClearBoundaryRulesRequest) (*v1.ClearBoundaryRulesResponse, error) {
+	var res v1.ClearBoundaryRulesResponse
+	if err := c.client.CallUnary(ctx, testServiceClearBoundaryRulesSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -205,6 +313,54 @@ func (h testServiceHandler) getClock(ctx context.Context, _ connect.Spec, stream
 		return err
 	}
 	res, err := h.svc.GetClock(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) addBoundaryRule(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.AddBoundaryRuleRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.AddBoundaryRule(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) removeBoundaryRule(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RemoveBoundaryRuleRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RemoveBoundaryRule(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) listBoundaryRules(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListBoundaryRulesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListBoundaryRules(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) clearBoundaryRules(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ClearBoundaryRulesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ClearBoundaryRules(ctx, &req)
 	if err != nil {
 		return err
 	}

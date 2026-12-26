@@ -3,14 +3,15 @@
 //
 // Usage:
 //
-//	go run ./tools/defgen [-check] [-export <dir>]
+//	go run ./tools/defgen [-check] [-export <dir> [-version <semver>]]
 //
 // Without -check or -export, defgen writes every output that differs from a
 // fresh generation, and removes the generated Go files that no source
 // generates. With -check, defgen writes nothing, and fails when any output
 // differs from a fresh generation or when the release export fails. With
 // -export, defgen validates every source and writes osmia-sql.tmLanguage.json
-// and osmia-spec.json into <dir>.
+// and osmia-spec.json into <dir>. With -export and -version, osmia-spec.json
+// records <semver> instead of the build version.
 //
 // defgen makes these outputs:
 //
@@ -41,6 +42,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/version"
 	"github.com/osmiadb/osmia/tools/defgen/internal/emitgo"
 	"github.com/osmiadb/osmia/tools/defgen/internal/emitspec"
 	"github.com/osmiadb/osmia/tools/defgen/internal/emittm"
@@ -81,6 +83,7 @@ func run(args []string, out *strings.Builder) int {
 	flags.SetOutput(out)
 	check := flags.Bool("check", false, "write nothing, and fail when any output differs from a fresh generation")
 	exportDir := flags.String("export", "", "write osmia-sql.tmLanguage.json and osmia-spec.json into the directory")
+	specVersion := flags.String("version", "", "canonical X.Y.Z SemVer stamped into osmia-spec.json (requires -export; defaults to build version)")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -92,8 +95,26 @@ func run(args []string, out *strings.Builder) int {
 		fmt.Fprintf(out, "defgen: -check and -export cannot be used together\n")
 		return exitUsage
 	}
+	var versionSet bool
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "version" {
+			versionSet = true
+		}
+	})
+	if versionSet && *exportDir == "" {
+		fmt.Fprintf(out, "defgen: -version requires -export\n")
+		return exitUsage
+	}
+	ver := version.String()
+	if versionSet {
+		if !isCanonicalSemVer(*specVersion) {
+			fmt.Fprintf(out, "defgen: invalid -version %q: must be canonical SemVer X.Y.Z without leading v, leading zeros, or suffixes\n", *specVersion)
+			return exitUsage
+		}
+		ver = *specVersion
+	}
 	if *exportDir != "" {
-		if err := writeExport(*exportDir, out); err != nil {
+		if err := writeExport(*exportDir, ver, out); err != nil {
 			fmt.Fprintf(out, "defgen: %v\n", err)
 			return exitFailure
 		}
@@ -142,7 +163,7 @@ func generate(root fs.FS) (_ outputs, err error) {
 	if err != nil {
 		return nil, err
 	}
-	want, _, err := emitBundle(root, files)
+	want, _, err := emitBundle(root, files, version.String())
 	if err != nil {
 		return nil, err
 	}
@@ -152,9 +173,30 @@ func generate(root fs.FS) (_ outputs, err error) {
 	return want, nil
 }
 
+// isCanonicalSemVer reports whether s is a canonical X.Y.Z SemVer string with
+// ASCII decimal segments, no leading "v", no leading zeros, and no pre-release
+// or build metadata.
+func isCanonicalSemVer(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || (len(p) > 1 && p[0] == '0') {
+			return false
+		}
+		for i := range len(p) {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // writeExport validates all sources in the current repository directory and
 // writes osmia-sql.tmLanguage.json and osmia-spec.json into dir.
-func writeExport(dir string, out *strings.Builder) (err error) {
+func writeExport(dir, specVersion string, out *strings.Builder) (err error) {
 	tmp, err := os.MkdirTemp("", "defgen-export-")
 	if err != nil {
 		return err
@@ -169,7 +211,7 @@ func writeExport(dir string, out *strings.Builder) (err error) {
 	if err != nil {
 		return err
 	}
-	_, files, err := emitBundle(os.DirFS("."), schemas)
+	_, files, err := emitBundle(os.DirFS("."), schemas, specVersion)
 	if err != nil {
 		return err
 	}
@@ -188,7 +230,7 @@ func writeExport(dir string, out *strings.Builder) (err error) {
 
 // emitBundle reads and validates every list and Protobuf schema of root,
 // returning the generated Go outputs and the release export JSON files.
-func emitBundle(root fs.FS, files *protoregistry.Files) (goOut, exportOut outputs, err error) {
+func emitBundle(root fs.FS, files *protoregistry.Files, specVersion string) (goOut, exportOut outputs, err error) {
 	bundle, err := model.Load(root, files)
 	if err != nil {
 		return nil, nil, err
@@ -197,19 +239,19 @@ func emitBundle(root fs.FS, files *protoregistry.Files) (goOut, exportOut output
 	if err != nil {
 		return nil, nil, err
 	}
-	exportOut, err = exportFromBundle(bundle)
+	exportOut, err = exportFromBundle(bundle, specVersion)
 	if err != nil {
 		return nil, nil, err
 	}
 	return goOut, exportOut, nil
 }
 
-func exportFromBundle(bundle *model.Bundle) (outputs, error) {
+func exportFromBundle(bundle *model.Bundle, specVersion string) (outputs, error) {
 	tmData, err := emittm.Emit(bundle)
 	if err != nil {
 		return nil, err
 	}
-	specData, err := emitspec.Emit(bundle)
+	specData, err := emitspec.Emit(bundle, specVersion)
 	if err != nil {
 		return nil, err
 	}

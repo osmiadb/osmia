@@ -453,6 +453,23 @@ metadata_fields {
   reasons: "INVALID_VALUE"
   reasons: "SIZE_LIMIT_EXCEEDED"
 }
+code_fallbacks {
+  code: ABORTED
+  retry: RETRY_ALWAYS
+}
+code_fallbacks {
+  code: UNAVAILABLE
+  retry: RETRY_SAFE_OR_IDEMPOTENT
+}
+code_fallbacks {
+  code: UNKNOWN
+  retry: RETRY_IF_IDEMPOTENCY_KEY
+}
+code_fallbacks {
+  code: DEADLINE_EXCEEDED
+  retry: RETRY_IF_IDEMPOTENCY_KEY
+}
+other_code_fallback: RETRY_NEVER
 retired: "table"
 retired: "appendIndex"
 retired: "emitIndex"

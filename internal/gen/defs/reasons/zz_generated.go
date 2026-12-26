@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"connectrpc.com/connect/v2"
+	osmiadefsv1 "github.com/osmiadb/osmia/internal/gen/osmia/defs/v1"
 )
 
 // Error is one error that the server returns. Code outside this package can
@@ -23,10 +24,35 @@ func (e Error) Reason() string { return errorTable[e.i].reason }
 // Code returns the gRPC code of the error.
 func (e Error) Code() connect.Code { return errorTable[e.i].code }
 
+// Retry returns when the official SDK sends the request again after the error.
+func (e Error) Retry() osmiadefsv1.Retry { return errorTable[e.i].retry }
+
 // Metadata returns the fields of the metadata that the list gives to the
 // reason of the error. It does not return the fields that the list gives
 // to errors that it names in words.
 func (e Error) Metadata() []MetadataField { return slices.Clone(errorTable[e.i].metadata) }
+
+// CodeFallback pairs a gRPC code with the fallback retry policy used when no
+// entry in the list matches a response's reason and gRPC code.
+type CodeFallback struct {
+	Code  connect.Code
+	Retry osmiadefsv1.Retry
+}
+
+// CodeFallbacks returns the explicit fallback retry policies for gRPC codes
+// that have no matching entry in the list, in the order of the list.
+func CodeFallbacks() []CodeFallback {
+	return []CodeFallback{
+		{Code: 10, Retry: osmiadefsv1.Retry_RETRY_ALWAYS},             // ABORTED
+		{Code: 14, Retry: osmiadefsv1.Retry_RETRY_SAFE_OR_IDEMPOTENT}, // UNAVAILABLE
+		{Code: 2, Retry: osmiadefsv1.Retry_RETRY_IF_IDEMPOTENCY_KEY},  // UNKNOWN
+		{Code: 4, Retry: osmiadefsv1.Retry_RETRY_IF_IDEMPOTENCY_KEY},  // DEADLINE_EXCEEDED
+	}
+}
+
+// OtherCodeFallback returns the fallback retry policy for gRPC codes not
+// listed in CodeFallbacks.
+func OtherCodeFallback() osmiadefsv1.Retry { return osmiadefsv1.Retry_RETRY_NEVER }
 
 // MetadataField is one field of the metadata of google.rpc.ErrorInfo. Code
 // outside this package can make only the zero value, which is not a field of
@@ -201,6 +227,7 @@ type errorEntry struct {
 	name     string
 	reason   string
 	code     connect.Code
+	retry    osmiadefsv1.Retry
 	metadata []MetadataField
 }
 
@@ -211,230 +238,271 @@ var errorTable = [...]errorEntry{
 		name:     "TX_CONFLICT",
 		reason:   "TX_CONFLICT",
 		code:     10, // ABORTED
+		retry:    osmiadefsv1.Retry_RETRY_ALWAYS,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataKeyType, MetadataKeyName, MetadataRangeColumns, MetadataPath},
 	},
 	{
 		name:   "LEADER_UNAVAILABLE",
 		reason: "LEADER_UNAVAILABLE",
 		code:   14, // UNAVAILABLE
+		retry:  osmiadefsv1.Retry_RETRY_ALWAYS,
 	},
 	{
 		name:   "ISSUER_KEYS_UNAVAILABLE",
 		reason: "ISSUER_KEYS_UNAVAILABLE",
 		code:   14, // UNAVAILABLE
+		retry:  osmiadefsv1.Retry_RETRY_ALWAYS,
 	},
 	{
 		name:   "COMMIT_RESULT_UNKNOWN",
 		reason: "COMMIT_RESULT_UNKNOWN",
 		code:   2, // UNKNOWN
+		retry:  osmiadefsv1.Retry_RETRY_IF_IDEMPOTENCY_KEY,
 	},
 	{
 		name:   "QUERY_KILLED",
 		reason: "QUERY_KILLED",
 		code:   1, // CANCELLED
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:     "ASSERTION_FAILED",
 		reason:   "ASSERTION_FAILED",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataMatchedCount, MetadataChangedCount},
 	},
 	{
 		name:   "RECEIPT_INVALID",
 		reason: "RECEIPT_INVALID",
 		code:   9, // FAILED_PRECONDITION
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:   "WATERMARK_INVALID",
 		reason: "WATERMARK_INVALID",
 		code:   9, // FAILED_PRECONDITION
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:   "IDEMPOTENCY_KEY_REUSED",
 		reason: "IDEMPOTENCY_KEY_REUSED",
 		code:   9, // FAILED_PRECONDITION
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:     "CHECK_VIOLATION",
 		reason:   "CHECK_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "NOT_NULL_VIOLATION",
 		reason:   "NOT_NULL_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "REFERENCE_VIOLATION",
 		reason:   "REFERENCE_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLink},
 	},
 	{
 		name:     "DEPENDENTS_EXIST",
 		reason:   "DEPENDENTS_EXIST",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "JOB_IN_PROGRESS",
 		reason:   "JOB_IN_PROGRESS",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataJobId},
 	},
 	{
 		name:   "INVALID_STATE",
 		reason: "INVALID_STATE",
 		code:   9, // FAILED_PRECONDITION
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:     "TENANT_NOT_DRAINED",
 		reason:   "TENANT_NOT_DRAINED",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataPendingCategory, MetadataPendingCount},
 	},
 	{
 		name:     "TENANT_FENCED",
 		reason:   "TENANT_FENCED",
 		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataTenantType, MetadataTenant, MetadataFenceId},
 	},
 	{
 		name:     "UNIQUE_VIOLATION",
 		reason:   "UNIQUE_VIOLATION",
 		code:     6, // ALREADY_EXISTS
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
 		name:     "NAMED_EVENT_EXISTS",
 		reason:   "NAMED_EVENT_EXISTS",
 		code:     6, // ALREADY_EXISTS
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "OBJECT_ALREADY_EXISTS",
 		reason:   "OBJECT_ALREADY_EXISTS",
 		code:     6, // ALREADY_EXISTS
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "OBJECT_NOT_FOUND",
 		reason:   "OBJECT_NOT_FOUND",
 		code:     5, // NOT_FOUND
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "SQL_SYNTAX",
 		reason:   "SQL_SYNTAX",
 		code:     3, // INVALID_ARGUMENT
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataSqlOffset},
 	},
 	{
 		name:     "TYPE_MISMATCH",
 		reason:   "TYPE_MISMATCH",
 		code:     3, // INVALID_ARGUMENT
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataSqlOffset},
 	},
 	{
 		name:   "TENANT_MISMATCH",
 		reason: "TENANT_MISMATCH",
 		code:   3, // INVALID_ARGUMENT
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:     "INVALID_REQUEST",
 		reason:   "INVALID_REQUEST",
 		code:     3, // INVALID_ARGUMENT
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "INVALID_VALUE",
 		reason:   "INVALID_VALUE",
 		code:     3, // INVALID_ARGUMENT
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "VALUE_OUT_OF_RANGE",
 		reason:   "VALUE_OUT_OF_RANGE",
 		code:     11, // OUT_OF_RANGE
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "DIVISION_BY_ZERO",
 		reason:   "DIVISION_BY_ZERO",
 		code:     11, // OUT_OF_RANGE
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "BUFFER_FULL",
 		reason:   "BUFFER_FULL",
 		code:     8, // RESOURCE_EXHAUSTED
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
 		name:     "TENANT_QUOTA_EXCEEDED",
 		reason:   "TENANT_QUOTA_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
 		name:   "DISK_FULL",
 		reason: "DISK_FULL",
 		code:   8, // RESOURCE_EXHAUSTED
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:     "TX_TOO_LARGE",
 		reason:   "TX_TOO_LARGE",
 		code:     8, // RESOURCE_EXHAUSTED
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataLimit},
 	},
 	{
 		name:   "SNAPSHOT_EXPIRED",
 		reason: "SNAPSHOT_EXPIRED",
 		code:   8, // RESOURCE_EXHAUSTED
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:     "SIZE_LIMIT_EXCEEDED",
 		reason:   "SIZE_LIMIT_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit, MetadataOnDelete, MetadataTarget},
 	},
 	{
 		name:     "SERVER_BUSY",
 		reason:   "SERVER_BUSY",
 		code:     8, // RESOURCE_EXHAUSTED
+		retry:    osmiadefsv1.Retry_RETRY_ALWAYS,
 		metadata: []MetadataField{MetadataLimit},
 	},
 	{
 		name:   "DEADLINE_EXCEEDED",
 		reason: "",
 		code:   4, // DEADLINE_EXCEEDED
+		retry:  osmiadefsv1.Retry_RETRY_IF_IDEMPOTENCY_KEY,
 	},
 	{
 		name:   "CANCELLED",
 		reason: "",
 		code:   1, // CANCELLED
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:   "PERMISSION_DENIED",
 		reason: "",
 		code:   7, // PERMISSION_DENIED
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:   "UNAUTHENTICATED",
 		reason: "",
 		code:   16, // UNAUTHENTICATED
+		retry:  osmiadefsv1.Retry_RETRY_WITH_NEW_TOKEN,
 	},
 	{
 		name:   "UNIMPLEMENTED",
 		reason: "",
 		code:   12, // UNIMPLEMENTED
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
 		name:   "INTERNAL",
 		reason: "",
 		code:   13, // INTERNAL
+		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 }
 

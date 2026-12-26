@@ -10,21 +10,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
-// OtherCodeFallback is the retry policy used when a gRPC code is not listed in
-// CodeFallbacks.
-const OtherCodeFallback = "RETRY_NEVER"
-
-var codeFallbacks = []struct{ code, retry string }{
-	{"ABORTED", "RETRY_ALWAYS"},
-	{"UNAVAILABLE", "RETRY_ALWAYS"},
-	{"UNKNOWN", "RETRY_IF_IDEMPOTENCY_KEY"},
-	{"DEADLINE_EXCEEDED", "RETRY_IF_IDEMPOTENCY_KEY"},
-}
-
-// codeFallbackCount returns the number of explicit gRPC code-only retry fallbacks.
-func codeFallbackCount() int { return len(codeFallbacks) }
-
-var reasonsIdents = []string{"Error", "MetadataField", "All", "Parse"}
+var reasonsIdents = []string{"Error", "MetadataField", "CodeFallback", "All", "Parse", "CodeFallbacks", "OtherCodeFallback"}
 
 // ReasonsList is the validated list of server errors, metadata fields, and
 // retry fallback policies.
@@ -111,6 +97,9 @@ func (e ErrorDef) Code() string { return e.code }
 // CodeNum returns the numeric google.rpc.Code value.
 func (e ErrorDef) CodeNum() int32 { return e.codeNum }
 
+// Retry returns the retry policy of the error.
+func (e ErrorDef) Retry() RetryDef { return e.retry }
+
 // Metadata returns a copy of the metadata fields linked to this error's reason.
 func (e ErrorDef) Metadata() []MetadataField {
 	out := make([]MetadataField, len(e.metadata))
@@ -157,19 +146,25 @@ func (d RetryDef) Name() string { return d.name }
 
 // CodeFallback pairs a gRPC code name with its fallback Retry policy.
 type CodeFallback struct {
-	code  string
-	retry RetryDef
+	code    string
+	codeNum int32
+	retry   RetryDef
 }
 
 // Code returns the google.rpc.Code enum value name.
 func (f CodeFallback) Code() string { return f.code }
+
+// CodeNum returns the numeric google.rpc.Code value.
+func (f CodeFallback) CodeNum() int32 { return f.codeNum }
 
 // Retry returns the fallback retry policy.
 func (f CodeFallback) Retry() RetryDef { return f.retry }
 
 type reasonsSchema struct {
 	errors, fields                  protoreflect.FieldDescriptor
+	codeFallbacks, otherFallback    protoreflect.FieldDescriptor
 	name, code, situation, retry    protoreflect.FieldDescriptor
+	fallbackCode, fallbackRetry     protoreflect.FieldDescriptor
 	fieldName, description, reasons protoreflect.FieldDescriptor
 	errorsWithField, values         protoreflect.FieldDescriptor
 }
@@ -187,12 +182,12 @@ func readReasons(root fs.FS, p string, files *protoregistry.Files) (*ReasonsList
 	if err := r.readRetries(s.retry.Enum()); err != nil {
 		return nil, SourceDoc{}, fmt.Errorf("%s: %w", p, err)
 	}
-	if err := r.readFallbacks(s.code.Enum()); err != nil {
-		return nil, SourceDoc{}, fmt.Errorf("%s: %w", p, err)
-	}
 	msg, err := unmarshal(p, md, data)
 	if err != nil {
 		return nil, SourceDoc{}, err
+	}
+	if err := r.readFallbacks(msg, s); err != nil {
+		return nil, SourceDoc{}, fmt.Errorf("%s: %w", p, err)
 	}
 	errs := msg.Get(s.errors).List()
 	for i := range errs.Len() {
@@ -254,6 +249,8 @@ func reasonsShape(md protoreflect.MessageDescriptor) (reasonsSchema, error) {
 	}
 	s.errors = field(md, "errors", protoreflect.MessageKind, true)
 	s.fields = field(md, "metadata_fields", protoreflect.MessageKind, true)
+	s.codeFallbacks = field(md, "code_fallbacks", protoreflect.MessageKind, true)
+	s.otherFallback = field(md, "other_code_fallback", protoreflect.EnumKind, false)
 	if err != nil {
 		return s, err
 	}
@@ -262,6 +259,9 @@ func reasonsShape(md protoreflect.MessageDescriptor) (reasonsSchema, error) {
 	s.code = field(e, "code", protoreflect.EnumKind, false)
 	s.situation = field(e, "situation", protoreflect.StringKind, false)
 	s.retry = field(e, "retry", protoreflect.EnumKind, false)
+	fb := s.codeFallbacks.Message()
+	s.fallbackCode = field(fb, "code", protoreflect.EnumKind, false)
+	s.fallbackRetry = field(fb, "retry", protoreflect.EnumKind, false)
 	f := s.fields.Message()
 	s.fieldName = field(f, "name", protoreflect.StringKind, false)
 	s.description = field(f, "description", protoreflect.StringKind, false)
@@ -273,6 +273,15 @@ func reasonsShape(md protoreflect.MessageDescriptor) (reasonsSchema, error) {
 	}
 	if c := s.code.Enum().FullName(); c != "google.rpc.Code" {
 		return s, fmt.Errorf("the field %s must be a google.rpc.Code, not a %s", s.code.FullName(), c)
+	}
+	if c := s.fallbackCode.Enum().FullName(); c != "google.rpc.Code" {
+		return s, fmt.Errorf("the field %s must be a google.rpc.Code, not a %s", s.fallbackCode.FullName(), c)
+	}
+	if got, want := s.fallbackRetry.Enum().FullName(), s.retry.Enum().FullName(); got != want {
+		return s, fmt.Errorf("the field %s must be a %s, not a %s", s.fallbackRetry.FullName(), want, got)
+	}
+	if got, want := s.otherFallback.Enum().FullName(), s.retry.Enum().FullName(); got != want {
+		return s, fmt.Errorf("the field %s must be a %s, not a %s", s.otherFallback.FullName(), want, got)
 	}
 	return s, nil
 }
@@ -295,28 +304,69 @@ func (r *ReasonsList) readRetries(ed protoreflect.EnumDescriptor) error {
 	return nil
 }
 
-func (r *ReasonsList) readFallbacks(codes protoreflect.EnumDescriptor) error {
-	retry := func(name string) (RetryDef, error) {
-		for _, rd := range r.retries {
-			if rd.name == name {
-				return rd, nil
-			}
-		}
-		return RetryDef{}, fmt.Errorf("the retry %s for a gRPC code alone is not a value of the enum Retry other than the zero value", name)
+func isErrorRetry(name string) bool {
+	switch name {
+	case "RETRY_ALWAYS", "RETRY_IF_IDEMPOTENCY_KEY", "RETRY_WITH_NEW_TOKEN", "RETRY_NEVER":
+		return true
 	}
-	var err error
-	if r.fallbackOther, err = retry(OtherCodeFallback); err != nil {
-		return err
+	return false
+}
+
+func isFallbackRetry(name string) bool {
+	switch name {
+	case "RETRY_ALWAYS", "RETRY_SAFE_OR_IDEMPOTENT", "RETRY_IF_IDEMPOTENCY_KEY", "RETRY_NEVER":
+		return true
 	}
-	for _, f := range codeFallbacks {
-		if codes.Values().ByName(protoreflect.Name(f.code)) == nil {
-			return fmt.Errorf("the gRPC code %s of a retry for a gRPC code alone is not a value of %s", f.code, codes.FullName())
+	return false
+}
+
+func (r *ReasonsList) lookupRetry(num int32) (RetryDef, bool) {
+	for _, rd := range r.retries {
+		if rd.number == num {
+			return rd, true
 		}
-		rd, err := retry(f.retry)
-		if err != nil {
-			return err
+	}
+	return RetryDef{}, false
+}
+
+func (r *ReasonsList) readFallbacks(msg protoreflect.Message, s reasonsSchema) error {
+	otherNum := int32(msg.Get(s.otherFallback).Enum())
+	other, ok := r.lookupRetry(otherNum)
+	if !ok {
+		return fmt.Errorf("the field other_code_fallback must be a value of %s other than the zero value", s.otherFallback.Enum().FullName())
+	}
+	if !isFallbackRetry(other.name) {
+		return fmt.Errorf("the field other_code_fallback must be RETRY_ALWAYS, RETRY_SAFE_OR_IDEMPOTENT, RETRY_IF_IDEMPOTENCY_KEY, or RETRY_NEVER, not %s", other.name)
+	}
+	r.fallbackOther = other
+
+	fbs := msg.Get(s.codeFallbacks).List()
+	if fbs.Len() == 0 {
+		return fmt.Errorf("the field code_fallbacks is empty")
+	}
+	seen := map[string]int{}
+	for i := range fbs.Len() {
+		item := fbs.Get(i).Message()
+		codeNum := int32(item.Get(s.fallbackCode).Enum())
+		code := s.fallbackCode.Enum().Values().ByNumber(protoreflect.EnumNumber(codeNum))
+		if codeNum == 0 || code == nil {
+			return fmt.Errorf("code fallback %d: the field code must be a gRPC code other than OK", i+1)
 		}
-		r.fallbacks = append(r.fallbacks, CodeFallback{code: f.code, retry: rd})
+		codeName := string(code.Name())
+		if prev, dup := seen[codeName]; dup {
+			return fmt.Errorf("code fallback %d: the gRPC code %s is not unique; code fallback %d has it", i+1, codeName, prev)
+		}
+		seen[codeName] = i + 1
+
+		retryNum := int32(item.Get(s.fallbackRetry).Enum())
+		rd, ok := r.lookupRetry(retryNum)
+		if !ok {
+			return fmt.Errorf("code fallback %d: the field retry must be a value of %s other than the zero value", i+1, s.fallbackRetry.Enum().FullName())
+		}
+		if !isFallbackRetry(rd.name) {
+			return fmt.Errorf("code fallback %d: the field retry must be RETRY_ALWAYS, RETRY_SAFE_OR_IDEMPOTENT, RETRY_IF_IDEMPOTENCY_KEY, or RETRY_NEVER, not %s", i+1, rd.name)
+		}
+		r.fallbacks = append(r.fallbacks, CodeFallback{code: codeName, codeNum: codeNum, retry: rd})
 	}
 	return nil
 }
@@ -330,16 +380,14 @@ func (r *ReasonsList) checkError(e *ErrorDef, s reasonsSchema, retry int32) erro
 		return fmt.Errorf("the field code must be a gRPC code other than OK")
 	}
 	e.code = string(code.Name())
-	found := false
-	for _, rd := range r.retries {
-		if rd.number == retry {
-			e.retry = rd
-			found = true
-		}
-	}
-	if !found {
+	rd, ok := r.lookupRetry(retry)
+	if !ok {
 		return fmt.Errorf("the field retry must be a value of %s other than the zero value", s.retry.Enum().FullName())
 	}
+	if !isErrorRetry(rd.name) {
+		return fmt.Errorf("the field retry must be RETRY_ALWAYS, RETRY_IF_IDEMPOTENCY_KEY, RETRY_WITH_NEW_TOKEN, or RETRY_NEVER, not %s", rd.name)
+	}
+	e.retry = rd
 	if e.situation == "" {
 		return fmt.Errorf("the field situation is empty")
 	}

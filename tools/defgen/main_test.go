@@ -17,6 +17,7 @@ import (
 
 	"github.com/bufbuild/protocompile"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/internal/version"
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -134,7 +135,7 @@ func setUp(dir string) (err error) {
 	if err := bufGenerate(tmp, bufOutputs); err != nil {
 		return err
 	}
-	want, _, err := emitBundle(root, repoSchemas)
+	want, _, err := emitBundle(root, repoSchemas, version.String())
 	if err != nil {
 		return err
 	}
@@ -312,7 +313,7 @@ func compile(ctx context.Context, protos map[string][]byte) (*protoregistry.File
 func listOutputsOf(t *testing.T, dir string) (outputs, error) {
 	t.Helper()
 	files, _ := schemasOf(t, dir)
-	want, _, err := emitBundle(os.DirFS(dir), files)
+	want, _, err := emitBundle(os.DirFS(dir), files, version.String())
 	return want, err
 }
 

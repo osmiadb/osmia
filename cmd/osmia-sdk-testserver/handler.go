@@ -20,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1/sdkcontractv1connect"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 type headersContextKey struct{}
@@ -155,14 +154,18 @@ func setResponseHeaders(ctx context.Context, hdrs map[string]string) {
 	}
 }
 
-func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode, flushTarget opt.Val[dataByteCount]) error {
+func executeDisconnect(ctx context.Context, mode contractv1.DisconnectMode) error {
 	switch mode {
 	case contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE:
 		conn, ok := connFromContext(ctx)
 		if !ok {
 			return connect.NewError(connect.CodeInternal, "missing underlying connection for TCP close")
 		}
-		if err := conn.gracefulTCPClose(ctx, flushTarget); err != nil {
+		if conn.isHTTP2Connection() {
+			conn.armTCPClose()
+			panic(http.ErrAbortHandler)
+		}
+		if err := conn.closeHTTP1TCP(); err != nil {
 			return connect.NewError(connect.CodeInternal, "close underlying connection for TCP close")
 		}
 		panic(http.ErrAbortHandler)
@@ -218,7 +221,7 @@ func (h *surrogateHandler) handleUnary(
 	case *contractv1.SurrogateTerminal_RpcError:
 		return nil, rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return nil, executeDisconnect(ctx, res.Disconnect.GetMode(), opt.None[dataByteCount]())
+		return nil, executeDisconnect(ctx, res.Disconnect.GetMode())
 	default:
 		return nil, connect.NewError(connect.CodeInternal, "unsupported unary outcome")
 	}

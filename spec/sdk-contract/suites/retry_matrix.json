@@ -16953,6 +16953,14 @@
         "driverSteps": [
           {
             "advanceSdkClock": "3s"
+          },
+          {
+            "assertQuiescent": {
+              "advanceSdkClock": "1s",
+              "forbiddenProcedures": [
+                "RPC_PROCEDURE_EXECUTE_TX"
+              ]
+            }
           }
         ],
         "outcome": {

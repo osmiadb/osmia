@@ -184,7 +184,7 @@ func newHTTPServer(baseCtx context.Context, engine *scriptEngine) *http.Server {
 	protocols.SetUnencryptedHTTP2(true)
 
 	return &http.Server{
-		Handler:   countingHandler{next: mux},
+		Handler:   mux,
 		Protocols: &protocols,
 		BaseContext: func(net.Listener) context.Context {
 			return baseCtx
@@ -200,47 +200,6 @@ func newHTTPServer(baseCtx context.Context, engine *scriptEngine) *http.Server {
 			MaxConcurrentStreams: maxActiveStreams,
 		},
 	}
-}
-
-type countingHandler struct {
-	next http.Handler
-}
-
-func (h countingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if tc, ok := connFromContext(r.Context()); ok {
-		w = &countingResponseWriter{ResponseWriter: w, tc: tc}
-	}
-	h.next.ServeHTTP(w, r)
-}
-
-type countingResponseWriter struct {
-	http.ResponseWriter
-	tc *trackedConn
-}
-
-func (w *countingResponseWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return w.ResponseWriter.Write(p)
-	}
-	w.tc.addEnqueuedData(dataByteCount(len(p)))
-	n, err := w.ResponseWriter.Write(p)
-	if n < len(p) {
-		w.tc.subEnqueuedData(dataByteCount(len(p) - max(n, 0)))
-	}
-	return n, err
-}
-
-func (w *countingResponseWriter) Flush() {
-	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
-		if errors.Is(err, http.ErrNotSupported) {
-			panic(err)
-		}
-		panic(http.ErrAbortHandler)
-	}
-}
-
-func (w *countingResponseWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
 }
 
 func writeStarted(w io.Writer, addr string) error {

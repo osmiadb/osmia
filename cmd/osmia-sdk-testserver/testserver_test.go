@@ -27,6 +27,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -34,7 +35,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1/sdkcontractv1connect"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -2120,7 +2120,7 @@ func TestE2EStopWhileQueryWriteBlocked(t *testing.T) {
 		}
 	}
 	writeRaw(makeH2Frame(0x01, 0x04, 1, hb.Bytes()))
-	writeRaw(makeH2Frame(h2FrameTypeData, 0x01, 1, []byte{0, 0, 0, 0, 0}))
+	writeRaw(makeH2Frame(testH2FrameTypeData, 0x01, 1, []byte{0, 0, 0, 0, 0}))
 
 	// Peer never reads; let the server block writing the 15 MiB frame.
 	procrunner.WaitWallClockAdvance(t, 150*time.Millisecond)
@@ -2136,155 +2136,143 @@ func TestE2EStopWhileQueryWriteBlocked(t *testing.T) {
 	}
 }
 
-func TestTrackedConnCrossStreamFlushOrder(t *testing.T) {
-	tc, c := pairTrackedConn(t)
-	defer func() {
-		_ = c.Close()
-		_ = tc.Close()
-	}()
-	tc.mu.Lock()
-	tc.isHTTP2 = true
-	tc.mu.Unlock()
+const (
+	testH2FrameTypeData = 0x00
+	testH2FlagPadded    = 0x08
+)
 
-	streamA := []byte("stream-A-payload-1")
-	streamB := []byte("stream-B-payload-22")
-	tc.addEnqueuedData(dataByteCount(len(streamA)))
-	tc.addEnqueuedData(dataByteCount(len(streamB)))
-	target := tc.enqueuedData()
-	if want := dataByteCount(len(streamA) + len(streamB)); target != want {
-		t.Fatalf("enqueuedData = %d, want %d", target, want)
-	}
+type parsedH2Frame struct {
+	ftype    byte
+	flags    byte
+	streamID uint32
+	payload  []byte
+}
 
-	waitDone := make(chan struct{})
-	var waitErr error
-	calls := testworkers.Start(1, func(int) error {
-		defer close(waitDone)
-		waitErr = tc.waitDataFlushed(t.Context(), target)
-		return nil
-	})
-	waitForCondition(t, "flush waiter registered", func() bool {
-		tc.mu.Lock()
-		defer tc.mu.Unlock()
-		return len(tc.waiters) == 1
-	})
+func parseH2Frames(t *testing.T, wire []byte) []parsedH2Frame {
+	t.Helper()
+	var frames []parsedH2Frame
+	for len(wire) > 0 {
+		if len(wire) < h2FrameHeaderLen {
+			t.Fatalf("truncated HTTP/2 frame header: %d bytes remaining", len(wire))
+		}
+		length := int(wire[0])<<16 | int(wire[1])<<8 | int(wire[2])
+		ftype := wire[3]
+		flags := wire[4]
+		sid := binary.BigEndian.Uint32(wire[5:9]) & 0x7fffffff
+		wire = wire[h2FrameHeaderLen:]
+		if len(wire) < length {
+			t.Fatalf("truncated HTTP/2 frame payload: type=%d got %d want %d", ftype, len(wire), length)
+		}
+		frames = append(frames, parsedH2Frame{
+			ftype:    ftype,
+			flags:    flags,
+			streamID: sid,
+			payload:  wire[:length],
+		})
+		wire = wire[length:]
+	}
+	return frames
+}
 
-	// Writing only stream B's DATA bytes must not satisfy stream A's target.
-	if _, err := tc.Write(makeH2Frame(h2FrameTypeData, 0x00, 3, streamB)); err != nil {
-		t.Fatalf("Write stream B: %v", err)
+func encodeGRPCFrame(t *testing.T, msg proto.Message) []byte {
+	t.Helper()
+	raw, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal gRPC request: %v", err)
 	}
-	select {
-	case <-waitDone:
-		t.Fatal("stream A flush waiter completed after only stream B DATA bytes")
-	default:
-	}
+	out := make([]byte, 5+len(raw))
+	out[0] = 0
+	binary.BigEndian.PutUint32(out[1:5], uint32(len(raw)))
+	copy(out[5:], raw)
+	return out
+}
 
-	// Writing stream A's DATA bytes brings flushedDataBytes to target.
-	if _, err := tc.Write(makeH2Frame(h2FrameTypeData, 0x00, 1, streamA)); err != nil {
-		t.Fatalf("Write stream A: %v", err)
+func decodeGRPCFrame(t *testing.T, data []byte, dst proto.Message) {
+	t.Helper()
+	if len(data) < 5 {
+		t.Fatalf("truncated gRPC frame header: got %d bytes", len(data))
 	}
-	if err := calls.Wait(); err != nil {
-		t.Fatalf("wait worker: %v", err)
+	if data[0] != 0 {
+		t.Fatalf("unexpected gRPC compression flag: %d", data[0])
 	}
-	if waitErr != nil {
-		t.Fatalf("waitDataFlushed err = %v, want nil", waitErr)
+	n := int(binary.BigEndian.Uint32(data[1:5]))
+	if len(data[5:]) != n {
+		t.Fatalf("gRPC payload length mismatch: got %d, header says %d", len(data[5:]), n)
 	}
-	tc.mu.Lock()
-	gotFlushed := tc.flushedDataBytes
-	gotWaiters := len(tc.waiters)
-	tc.mu.Unlock()
-	if gotFlushed != target || gotWaiters != 0 {
-		t.Fatalf("after flush: flushed=%d (want %d), waiters=%d (want 0)", gotFlushed, target, gotWaiters)
+	if err := proto.Unmarshal(data[5:], dst); err != nil {
+		t.Fatalf("unmarshal gRPC frame: %v", err)
 	}
 }
 
-func TestTrackedConnGracefulCloseWaitAndDrain(t *testing.T) {
-	tc, c := pairTrackedConn(t)
-	tc.mu.Lock()
-	tc.isHTTP2 = true
-	tc.mu.Unlock()
-
-	readCalls := testworkers.Start(1, func(int) error {
-		var buf [128]byte
-		for {
-			if _, err := tc.Read(buf[:]); err != nil {
-				return nil
-			}
-		}
-	})
-
-	part1 := []byte("hello")
-	part2 := []byte("world!")
-	total := dataByteCount(len(part1) + len(part2))
-	tc.addEnqueuedData(total)
-
-	var closeErr error
-	closeCalls := testworkers.Start(1, func(int) error {
-		closeErr = tc.gracefulTCPClose(t.Context(), opt.Some(total))
-		return nil
-	})
-	waitForCondition(t, "gracefulTCPClose waiter registered", func() bool {
-		if tc.writeShut.Load() {
-			return true
-		}
-		tc.mu.Lock()
-		defer tc.mu.Unlock()
-		return len(tc.waiters) == 1
-	})
-
-	// FIN must not be sent before the target DATA payload bytes are flushed.
-	if tc.writeShut.Load() {
-		_ = c.Close()
-		_ = closeCalls.Wait()
-		_ = readCalls.Wait()
-		t.Fatal("gracefulTCPClose called CloseWrite before DATA bytes were flushed")
-	}
-
-	// Send padded frame + plain frame split across multiple writes.
-	padded := makeH2Frame(h2FrameTypeData, h2FlagPadded, 3, append([]byte{2}, append(append([]byte{}, part1...), 0, 0)...))
-	plain := makeH2Frame(h2FrameTypeData, 0x00, 3, part2)
-	wire := append(padded, plain...)
-	for i := 0; i < len(wire); i += 3 {
-		end := min(i+3, len(wire))
-		if _, err := tc.Write(wire[i:end]); err != nil {
-			_ = c.Close()
-			_ = closeCalls.Wait()
-			_ = readCalls.Wait()
-			t.Fatalf("Write chunk: %v", err)
-		}
-	}
-
-	// Peer must receive all wire bytes followed by clean TCP FIN (io.EOF).
-	got, err := io.ReadAll(c)
+func dialRawH2CStream(t *testing.T, addr, path string, reqMsg proto.Message, endStream bool) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
 	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
 		_ = c.Close()
-		_ = closeCalls.Wait()
-		_ = readCalls.Wait()
-		t.Fatalf("peer ReadAll: %v", err)
+		t.Fatalf("SetReadDeadline: %v", err)
 	}
-	if !bytes.Equal(got, wire) {
-		_ = c.Close()
-		_ = closeCalls.Wait()
-		_ = readCalls.Wait()
-		t.Fatalf("peer read %d bytes, want %d exact wire bytes", len(got), len(wire))
+	writeRaw := func(b []byte) {
+		if _, werr := c.Write(b); werr != nil {
+			_ = c.Close()
+			t.Fatalf("raw Write: %v", werr)
+		}
 	}
+	writeRaw([]byte(http2ClientPreface))
+	// Large stream and connection windows so multi-frame responses are never flow-blocked.
+	writeRaw(makeH2Frame(0x04, 0x00, 0, []byte{0, 4, 0x01, 0x00, 0x00, 0x00}))
+	writeRaw(makeH2Frame(0x08, 0x00, 0, []byte{0x01, 0x00, 0x00, 0x00}))
+	var hb bytes.Buffer
+	enc := hpack.NewEncoder(&hb)
+	for _, f := range [][2]string{
+		{":method", "POST"},
+		{":scheme", "http"},
+		{":path", path},
+		{":authority", addr},
+		{"content-type", "application/grpc"},
+		{"te", "trailers"},
+	} {
+		if err := enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}); err != nil {
+			_ = c.Close()
+			t.Fatalf("hpack encode: %v", err)
+		}
+	}
+	writeRaw(makeH2Frame(0x01, 0x04, 1, hb.Bytes()))
+	var dataFlags byte
+	if endStream {
+		dataFlags = 0x01
+	}
+	writeRaw(makeH2Frame(testH2FrameTypeData, dataFlags, 1, encodeGRPCFrame(t, reqMsg)))
+	return c
+}
 
-	// Server must hold the fd open until peer closes its side.
-	procrunner.AssertQuietFor(t, 30*time.Millisecond, "gracefulTCPClose closed fd before peer EOF", func() bool {
-		return !tc.closed.Load()
-	})
-
-	_ = c.Close()
-	if err := closeCalls.Wait(); err != nil {
-		t.Fatalf("close worker: %v", err)
-	}
-	if err := readCalls.Wait(); err != nil {
-		t.Fatalf("read worker: %v", err)
-	}
-	if closeErr != nil {
-		t.Fatalf("gracefulTCPClose err = %v, want nil", closeErr)
-	}
-	if !tc.closed.Load() {
-		t.Fatal("expected tc.closed to be true after gracefulTCPClose returned")
+func readH2StreamUntilRST(t *testing.T, c net.Conn) (data []byte, rstCode uint32) {
+	t.Helper()
+	var hdr [h2FrameHeaderLen]byte
+	for {
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			t.Fatalf("read frame header waiting for RST_STREAM: %v", err)
+		}
+		length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+		ftype := hdr[3]
+		flags := hdr[4]
+		sid := binary.BigEndian.Uint32(hdr[5:9]) & 0x7fffffff
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(c, payload); err != nil {
+			t.Fatalf("read frame payload waiting for RST_STREAM: %v", err)
+		}
+		if ftype == testH2FrameTypeData && sid == 1 {
+			if flags&testH2FlagPadded != 0 && len(payload) > 0 {
+				pad := int(payload[0])
+				payload = payload[1 : len(payload)-pad]
+			}
+			data = append(data, payload...)
+		}
+		if ftype == h2FrameTypeRSTStream && sid == 1 && len(payload) == h2RSTStreamPayloadLen {
+			return data, binary.BigEndian.Uint32(payload)
+		}
 	}
 }
 
@@ -2317,64 +2305,658 @@ func TestTrackedConnSwallowedAndClosedWrites(t *testing.T) {
 	}
 }
 
-type hookResponseWriter struct {
-	hdr     http.Header
-	writeFn func(p []byte) (int, error)
-	flushed bool
+func TestTrackedConnRSTBarrierSplitAndPassthrough(t *testing.T) {
+	t.Run("single_write_internal_rst_flushes_prefix_drops_rst_and_trailing_then_fin", func(t *testing.T) {
+		tc, c := pairTrackedConn(t)
+		defer func() {
+			_ = c.Close()
+			_ = tc.Close()
+		}()
+		tc.mu.Lock()
+		tc.isHTTP2 = true
+		tc.mu.Unlock()
+		tc.armTCPClose()
+
+		dataFrame := makeH2Frame(testH2FrameTypeData, 0x00, 1, []byte("promised-single"))
+		rstInternal := makeH2Frame(h2FrameTypeRSTStream, 0x00, 1, []byte{0, 0, 0, h2ErrCodeInternal})
+		trailing := makeH2Frame(0x06, 0x00, 0, []byte("12345678"))
+		combined := append(append(append([]byte{}, dataFrame...), rstInternal...), trailing...)
+
+		if n, err := tc.Write(combined); n != len(combined) || err != nil {
+			t.Fatalf("Write(combined) = (%d, %v), want (%d, nil)", n, err, len(combined))
+		}
+		if !tc.writeShut.Load() {
+			t.Fatal("expected writeShut to be true after RST_STREAM(ErrCodeInternal)")
+		}
+		got, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatalf("peer ReadAll: %v", err)
+		}
+		if !bytes.Equal(got, dataFrame) {
+			t.Fatalf("peer received %x, want exact prefix %x", got, dataFrame)
+		}
+	})
+
+	t.Run("split_internal_rst_flushes_prefix_drops_rst_and_trailing_then_fin", func(t *testing.T) {
+		for _, splitAt := range []int{5, 9, 11} {
+			t.Run(fmt.Sprintf("split_%d", splitAt), func(t *testing.T) {
+				tc, c := pairTrackedConn(t)
+				defer func() {
+					_ = c.Close()
+					_ = tc.Close()
+				}()
+				tc.mu.Lock()
+				tc.isHTTP2 = true
+				tc.mu.Unlock()
+				tc.armTCPClose()
+
+				dataFrame := makeH2Frame(testH2FrameTypeData, 0x00, 1, []byte("promised-data"))
+				rstInternal := makeH2Frame(h2FrameTypeRSTStream, 0x00, 1, []byte{0, 0, 0, h2ErrCodeInternal})
+				trailing := makeH2Frame(0x06, 0x00, 0, []byte("12345678"))
+
+				first := append(append([]byte{}, dataFrame...), rstInternal[:splitAt]...)
+				second := append(append([]byte{}, rstInternal[splitAt:]...), trailing...)
+				if n, err := tc.Write(first); n != len(first) || err != nil {
+					t.Fatalf("Write(first) = (%d, %v), want (%d, nil)", n, err, len(first))
+				}
+				if tc.writeShut.Load() {
+					t.Fatal("writeShut became true before RST_STREAM(ErrCodeInternal) completed")
+				}
+				if n, err := tc.Write(second); n != len(second) || err != nil {
+					t.Fatalf("Write(second) = (%d, %v), want (%d, nil)", n, err, len(second))
+				}
+				if !tc.writeShut.Load() {
+					t.Fatal("expected writeShut to be true after RST_STREAM(ErrCodeInternal)")
+				}
+				// Subsequent writes are swallowed while waiting for peer EOF.
+				if n, err := tc.Write([]byte("after-fin")); n != len("after-fin") || err != nil {
+					t.Fatalf("Write(after-fin) = (%d, %v), want (%d, nil)", n, err, len("after-fin"))
+				}
+				got, err := io.ReadAll(c)
+				if err != nil {
+					t.Fatalf("peer ReadAll: %v", err)
+				}
+				if !bytes.Equal(got, dataFrame) {
+					t.Fatalf("peer received %x, want exact prefix %x", got, dataFrame)
+				}
+				if err := tc.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				if n, err := tc.Write([]byte("x")); n != 0 || !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("post-Close Write = (%d, %v), want (0, net.ErrClosed)", n, err)
+				}
+			})
+		}
+	})
+
+	t.Run("non_internal_rst_passes_through_while_armed", func(t *testing.T) {
+		tc, c := pairTrackedConn(t)
+		defer func() {
+			_ = c.Close()
+			_ = tc.Close()
+		}()
+		tc.mu.Lock()
+		tc.isHTTP2 = true
+		tc.mu.Unlock()
+		tc.armTCPClose()
+
+		rstNo := makeH2Frame(h2FrameTypeRSTStream, 0x00, 3, []byte{0, 0, 0, 0x00})
+		dataFrame := makeH2Frame(testH2FrameTypeData, 0x00, 1, []byte("after-no"))
+		// First RST_STREAM(ErrCodeNo) is split across two writes; second is intact.
+		if n, err := tc.Write(rstNo[:5]); n != 5 || err != nil {
+			t.Fatalf("Write(rstNo[:5]) = (%d, %v)", n, err)
+		}
+		rest := append(append([]byte{}, rstNo[5:]...), rstNo...)
+		rest = append(rest, dataFrame...)
+		if n, err := tc.Write(rest); n != len(rest) || err != nil {
+			t.Fatalf("Write(rest) = (%d, %v)", n, err)
+		}
+		if tc.writeShut.Load() {
+			t.Fatal("non-internal RST_STREAM must not trigger CloseWrite")
+		}
+		want := append(append(append([]byte{}, rstNo...), rstNo...), dataFrame...)
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("peer ReadFull: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("peer received %x, want %x", got, want)
+		}
+	})
+
+	t.Run("split_non_rst_header_while_armed_passes_through", func(t *testing.T) {
+		tc, c := pairTrackedConn(t)
+		defer func() {
+			_ = c.Close()
+			_ = tc.Close()
+		}()
+		tc.mu.Lock()
+		tc.isHTTP2 = true
+		tc.mu.Unlock()
+		tc.armTCPClose()
+
+		settings := makeH2Frame(0x04, 0x00, 0, []byte{0, 1, 0, 0, 16, 0})
+		if n, err := tc.Write(settings[:5]); n != 5 || err != nil {
+			t.Fatalf("Write(part1) = (%d, %v)", n, err)
+		}
+		if n, err := tc.Write(settings[5:]); n != len(settings[5:]) || err != nil {
+			t.Fatalf("Write(part2) = (%d, %v)", n, err)
+		}
+		got := make([]byte, len(settings))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("peer ReadFull: %v", err)
+		}
+		if !bytes.Equal(got, settings) {
+			t.Fatalf("peer received %x, want %x", got, settings)
+		}
+	})
+
+	t.Run("header_split_across_arm_transition_is_not_duplicated_or_intercepted", func(t *testing.T) {
+		tc, c := pairTrackedConn(t)
+		defer func() {
+			_ = c.Close()
+			_ = tc.Close()
+		}()
+		tc.mu.Lock()
+		tc.isHTTP2 = true
+		tc.mu.Unlock()
+
+		preArmRST := makeH2Frame(h2FrameTypeRSTStream, 0x00, 5, []byte{0, 0, 0, h2ErrCodeInternal})
+		if n, err := tc.Write(preArmRST[:5]); n != 5 || err != nil {
+			t.Fatalf("Write(preArm) = (%d, %v)", n, err)
+		}
+		tc.armTCPClose()
+		if n, err := tc.Write(preArmRST[5:]); n != len(preArmRST[5:]) || err != nil {
+			t.Fatalf("Write(postArm) = (%d, %v)", n, err)
+		}
+		if tc.writeShut.Load() {
+			t.Fatal("frame started before armTCPClose must not trigger CloseWrite")
+		}
+		got := make([]byte, len(preArmRST))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("peer ReadFull: %v", err)
+		}
+		if !bytes.Equal(got, preArmRST) {
+			t.Fatalf("peer received %x, want %x", got, preArmRST)
+		}
+	})
+
+	t.Run("unarmed_internal_rst_passes_through", func(t *testing.T) {
+		tc, c := pairTrackedConn(t)
+		defer func() {
+			_ = c.Close()
+			_ = tc.Close()
+		}()
+		tc.mu.Lock()
+		tc.isHTTP2 = true
+		tc.mu.Unlock()
+
+		rstInternal := makeH2Frame(h2FrameTypeRSTStream, 0x00, 1, []byte{0, 0, 0, h2ErrCodeInternal})
+		if n, err := tc.Write(rstInternal); n != len(rstInternal) || err != nil {
+			t.Fatalf("Write(rstInternal) = (%d, %v)", n, err)
+		}
+		if tc.writeShut.Load() {
+			t.Fatal("unarmed RST_STREAM(ErrCodeInternal) must not trigger CloseWrite")
+		}
+		got := make([]byte, len(rstInternal))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("peer ReadFull: %v", err)
+		}
+		if !bytes.Equal(got, rstInternal) {
+			t.Fatalf("peer received %x, want %x", got, rstInternal)
+		}
+	})
+
+	t.Run("read_deadline_expires_when_peer_never_closes_after_fin", func(t *testing.T) {
+		tc, c := pairTrackedConn(t)
+		defer func() {
+			_ = c.Close()
+			_ = tc.Close()
+		}()
+		tc.peerGrace = 50 * time.Millisecond
+		tc.mu.Lock()
+		tc.isHTTP2 = true
+		tc.mu.Unlock()
+		tc.armTCPClose()
+
+		rstInternal := makeH2Frame(h2FrameTypeRSTStream, 0x00, 1, []byte{0, 0, 0, h2ErrCodeInternal})
+		if n, err := tc.Write(rstInternal); n != len(rstInternal) || err != nil {
+			t.Fatalf("Write(rstInternal) = (%d, %v)", n, err)
+		}
+		start := clock.Monotonic()
+		var buf [16]byte
+		_, err := tc.Read(buf[:])
+		elapsed := clock.Monotonic().Sub(start)
+		netErr, ok := errors.AsType[net.Error](err)
+		if !ok || !netErr.Timeout() {
+			t.Fatalf("tc.Read err = %v, want timeout net.Error", err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("read deadline took %v, want < 1s", elapsed)
+		}
+	})
 }
 
-func (w *hookResponseWriter) Header() http.Header         { return w.hdr }
-func (w *hookResponseWriter) WriteHeader(int)             {}
-func (w *hookResponseWriter) Write(p []byte) (int, error) { return w.writeFn(p) }
-func (w *hookResponseWriter) Flush()                      { w.flushed = true }
+func TestRawWireFlushBarrierServerAndBidiStreams(t *testing.T) {
+	largeVal := strings.Repeat("wire-barrier-", 3000)
 
-func TestCountingResponseWriterAccounting(t *testing.T) {
-	tc, c := pairTrackedConn(t)
-	defer func() {
+	t.Run("server_stream_query", func(t *testing.T) {
+		cl := startWithClients(t)
+		if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+			Script: &contractv1.SurrogateScript{
+				MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+				Interactions: []*contractv1.SurrogateInteraction{
+					{
+						InteractionId: "query_tcp_close",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+						Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{{
+								Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Columns: []*osmiav1.Column{{Name: "payload", Type: "STRING"}},
+									Rows:    []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: largeVal}}}}},
+								}},
+							}},
+							Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_Disconnect{
+								Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+							}},
+						}},
+					},
+					{
+						InteractionId: "query_rst_stream",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+						Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{{
+								Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: "rst-row"}}}}},
+								}},
+							}},
+							Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_Disconnect{
+								Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_HTTP2_RST_STREAM},
+							}},
+						}},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("LoadScript: %v", err)
+		}
+
+		c := dialRawH2CStream(t, cl.addr, "/osmia.v1.DatabaseService/Query", &osmiav1.QueryRequest{Sql: "SELECT payload FROM t"}, true)
+		wire, err := io.ReadAll(c)
 		_ = c.Close()
-		_ = tc.Close()
-	}()
-	var observedDuringWrite dataByteCount
-	shortNext := false
-	hw := &hookResponseWriter{
-		hdr: http.Header{},
-		writeFn: func(p []byte) (int, error) {
-			observedDuringWrite = tc.enqueuedData()
-			if shortNext {
-				return 2, io.ErrShortWrite
+		if err != nil {
+			t.Fatalf("TCP_CLOSE Query ReadAll: %v", err)
+		}
+		var data []byte
+		for _, fr := range parseH2Frames(t, wire) {
+			if fr.ftype == h2FrameTypeRSTStream {
+				t.Fatalf("TCP_CLOSE Query emitted RST_STREAM frame on wire (stream=%d, payload=%x)", fr.streamID, fr.payload)
 			}
-			return len(p), nil
-		},
+			if fr.ftype == testH2FrameTypeData && fr.streamID == 1 {
+				payload := fr.payload
+				if fr.flags&testH2FlagPadded != 0 && len(payload) > 0 {
+					pad := int(payload[0])
+					payload = payload[1 : len(payload)-pad]
+				}
+				data = append(data, payload...)
+			}
+		}
+		var got osmiav1.QueryResponse
+		decodeGRPCFrame(t, data, &got)
+		if len(got.GetRows()) != 1 || got.GetRows()[0].GetValues()[0].GetStringValue() != largeVal {
+			t.Fatalf("TCP_CLOSE Query decoded len=%d, want %d", len(got.GetRows()[0].GetValues()[0].GetStringValue()), len(largeVal))
+		}
+
+		rc := dialRawH2CStream(t, cl.addr, "/osmia.v1.DatabaseService/Query", &osmiav1.QueryRequest{Sql: "SELECT payload FROM t"}, true)
+		rstData, rstCode := readH2StreamUntilRST(t, rc)
+		_ = rc.Close()
+		if rstCode != h2ErrCodeInternal {
+			t.Fatalf("HTTP2_RST_STREAM Query code = %d, want %d", rstCode, h2ErrCodeInternal)
+		}
+		var gotRST osmiav1.QueryResponse
+		decodeGRPCFrame(t, rstData, &gotRST)
+		if gotRST.GetRows()[0].GetValues()[0].GetStringValue() != "rst-row" {
+			t.Fatalf("HTTP2_RST_STREAM Query decoded = %+v, want rst-row", &gotRST)
+		}
+	})
+
+	t.Run("bidi_stream_consume", func(t *testing.T) {
+		cl := startWithClients(t)
+		if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+			Script: &contractv1.SurrogateScript{
+				MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+				Interactions: []*contractv1.SurrogateInteraction{
+					{
+						InteractionId: "consume_tcp_close",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+						Exchange: &contractv1.SurrogateInteraction_BidiStream{BidiStream: &contractv1.BidiStreamExchange{
+							Steps: []*contractv1.BidiStreamStep{
+								{Step: &contractv1.BidiStreamStep_ExpectClient{ExpectClient: &contractv1.BidiClientFrameMatch{
+									Frame: &contractv1.BidiClientFrameMatch_Consume{Consume: &osmiav1.ConsumeRequest{
+										Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.w"}},
+									}},
+								}}},
+								{Step: &contractv1.BidiStreamStep_SendServer{SendServer: &contractv1.SurrogateResponseMessage{
+									Message: &contractv1.SurrogateResponseMessage_Consume{Consume: &osmiav1.ConsumeResponse{
+										Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: largeVal, MaxDeliver: 7}},
+									}},
+								}}},
+								{Step: &contractv1.BidiStreamStep_Terminate{Terminate: &contractv1.SurrogateTerminal{
+									Result: &contractv1.SurrogateTerminal_Disconnect{
+										Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+									},
+								}}},
+							},
+						}},
+					},
+					{
+						InteractionId: "consume_rst_stream",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+						Exchange: &contractv1.SurrogateInteraction_BidiStream{BidiStream: &contractv1.BidiStreamExchange{
+							Steps: []*contractv1.BidiStreamStep{
+								{Step: &contractv1.BidiStreamStep_ExpectClient{ExpectClient: &contractv1.BidiClientFrameMatch{
+									Frame: &contractv1.BidiClientFrameMatch_Consume{Consume: &osmiav1.ConsumeRequest{
+										Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.w"}},
+									}},
+								}}},
+								{Step: &contractv1.BidiStreamStep_SendServer{SendServer: &contractv1.SurrogateResponseMessage{
+									Message: &contractv1.SurrogateResponseMessage_Consume{Consume: &osmiav1.ConsumeResponse{
+										Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: "rst-target", MaxDeliver: 3}},
+									}},
+								}}},
+								{Step: &contractv1.BidiStreamStep_Terminate{Terminate: &contractv1.SurrogateTerminal{
+									Result: &contractv1.SurrogateTerminal_Disconnect{
+										Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_HTTP2_RST_STREAM},
+									},
+								}}},
+							},
+						}},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("LoadScript: %v", err)
+		}
+
+		initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.w"}}}
+		c := dialRawH2CStream(t, cl.addr, "/osmia.v1.DatabaseService/Consume", initReq, false)
+		wire, err := io.ReadAll(c)
+		_ = c.Close()
+		if err != nil {
+			t.Fatalf("TCP_CLOSE Consume ReadAll: %v", err)
+		}
+		var data []byte
+		for _, fr := range parseH2Frames(t, wire) {
+			if fr.ftype == h2FrameTypeRSTStream {
+				t.Fatalf("TCP_CLOSE Consume emitted RST_STREAM frame on wire (stream=%d, payload=%x)", fr.streamID, fr.payload)
+			}
+			if fr.ftype == testH2FrameTypeData && fr.streamID == 1 {
+				payload := fr.payload
+				if fr.flags&testH2FlagPadded != 0 && len(payload) > 0 {
+					pad := int(payload[0])
+					payload = payload[1 : len(payload)-pad]
+				}
+				data = append(data, payload...)
+			}
+		}
+		var got osmiav1.ConsumeResponse
+		decodeGRPCFrame(t, data, &got)
+		if got.GetSubscribed().GetTarget() != largeVal || got.GetSubscribed().GetMaxDeliver() != 7 {
+			t.Fatalf("TCP_CLOSE Consume decoded len=%d maxDeliver=%d, want len=%d maxDeliver=7",
+				len(got.GetSubscribed().GetTarget()), got.GetSubscribed().GetMaxDeliver(), len(largeVal))
+		}
+
+		rc := dialRawH2CStream(t, cl.addr, "/osmia.v1.DatabaseService/Consume", initReq, false)
+		rstData, rstCode := readH2StreamUntilRST(t, rc)
+		_ = rc.Close()
+		if rstCode != h2ErrCodeInternal {
+			t.Fatalf("HTTP2_RST_STREAM Consume code = %d, want %d", rstCode, h2ErrCodeInternal)
+		}
+		var gotRST osmiav1.ConsumeResponse
+		decodeGRPCFrame(t, rstData, &gotRST)
+		if gotRST.GetSubscribed().GetTarget() != "rst-target" {
+			t.Fatalf("HTTP2_RST_STREAM Consume decoded = %+v, want rst-target", &gotRST)
+		}
+	})
+}
+
+func TestSiblingStreamsDoNotStallOrTruncateTCPClose(t *testing.T) {
+	runSharedConnCheck := func(t *testing.T, cl testClients, sibAddr string, promised string) {
+		t.Helper()
+		var watchAddr string
+		var watchReused bool
+		wCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				watchAddr = info.Conn.LocalAddr().String()
+				watchReused = info.Reused
+			},
+		})
+		start := clock.Monotonic()
+		ws, err := cl.db.Watch(wCtx, &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		wf, err := ws.Receive()
+		if err != nil || wf.GetWatermark() != promised {
+			_ = ws.Close()
+			t.Fatalf("Watch frame = (%q, %v), want len=%d", wf.GetWatermark(), err, len(promised))
+		}
+		_, err = ws.Receive()
+		elapsed := clock.Monotonic().Sub(start)
+		_ = ws.Close()
+		assertTCPCloseError(t, "Watch TCP_CLOSE after sibling", err)
+		if !watchReused || watchAddr != sibAddr {
+			t.Fatalf("expected Watch to reuse sibling TCP conn (reused=%v, sib=%s, watch=%s)", watchReused, sibAddr, watchAddr)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("TCP_CLOSE after sibling took %v, want < 1s", elapsed)
+		}
 	}
-	h := countingHandler{next: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if _, err := w.Write([]byte("abcdef")); err != nil {
-			t.Errorf("first Write: %v", err)
+
+	t.Run("flow_control_blocked_sibling", func(t *testing.T) {
+		cl := startWithClients(t)
+		big := strings.Repeat("b", 6<<20)
+		promised := "promised-after-fc"
+		if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+			Script: &contractv1.SurrogateScript{
+				MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO,
+				Interactions: []*contractv1.SurrogateInteraction{
+					{
+						InteractionId: "blocked_sibling",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+						Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: "started"}}}}},
+								}}},
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: big}}}}},
+								}}},
+							},
+							Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_StreamEof{StreamEof: true}},
+						}},
+					},
+					{
+						InteractionId: "target_watch",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+						Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{{
+								Message: &contractv1.SurrogateResponseMessage_Watch{Watch: &osmiav1.WatchResponse{
+									State:     osmiav1.WatchState_WATCH_STATE_WATCHING,
+									Watermark: promised,
+								}},
+							}},
+							Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_Disconnect{
+								Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+							}},
+						}},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("LoadScript: %v", err)
 		}
-		if observedDuringWrite != 6 {
-			t.Errorf("enqueued during first Write = %d, want 6", observedDuringWrite)
+
+		sharedCl := newTestClients(t, cl.addr, connecthttp.WithGRPC())
+		var sibAddr string
+		qCtx, qCancel := context.WithCancel(t.Context())
+		qCtx = httptrace.WithClientTrace(qCtx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				sibAddr = info.Conn.LocalAddr().String()
+			},
+		})
+		qs, err := sharedCl.db.Query(qCtx, &osmiav1.QueryRequest{Sql: "SELECT big FROM t"})
+		if err != nil {
+			qCancel()
+			t.Fatalf("sibling Query: %v", err)
 		}
-		shortNext = true
-		if n, err := w.Write([]byte("12345")); n != 2 || !errors.Is(err, io.ErrShortWrite) {
-			t.Errorf("short Write = (%d, %v), want (2, ErrShortWrite)", n, err)
+		if f, rerr := qs.Receive(); rerr != nil || f.GetRows()[0].GetValues()[0].GetStringValue() != "started" {
+			qCancel()
+			_ = qs.Close()
+			t.Fatalf("sibling frame 1 = (%v, %v), want started", f, rerr)
 		}
-		if observedDuringWrite != 11 {
-			t.Errorf("enqueued during second Write = %d, want 11", observedDuringWrite)
+		// Stop reading sibling so the 6 MiB frame fills the 4 MiB HTTP/2 stream window.
+		procrunner.WaitWallClockAdvance(t, 100*time.Millisecond)
+		runSharedConnCheck(t, sharedCl, sibAddr, promised)
+		qCancel()
+		_ = qs.Close()
+	})
+
+	t.Run("canceled_small_sibling_before_flush", func(t *testing.T) {
+		cl := startWithClients(t)
+		promised := "promised-after-small-cancel"
+		interactions := make([]*contractv1.SurrogateInteraction, 0, 21)
+		for i := range 20 {
+			interactions = append(interactions, &contractv1.SurrogateInteraction{
+				InteractionId: fmt.Sprintf("small_cancel_%d", i),
+				Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+				Optional:      true,
+				Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+					Frames: []*contractv1.SurrogateResponseMessage{
+						{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+							Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: "small-ready"}}}}},
+						}}},
+						{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+							Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: strings.Repeat("s", 1024)}}}}},
+						}}},
+					},
+					Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_StreamEof{StreamEof: true}},
+				}},
+			})
 		}
-		if err := http.NewResponseController(w).Flush(); err != nil {
-			t.Errorf("Flush: %v", err)
+		interactions = append(interactions, &contractv1.SurrogateInteraction{
+			InteractionId: "target_watch",
+			Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+			Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+				Frames: []*contractv1.SurrogateResponseMessage{{
+					Message: &contractv1.SurrogateResponseMessage_Watch{Watch: &osmiav1.WatchResponse{
+						State:     osmiav1.WatchState_WATCH_STATE_WATCHING,
+						Watermark: promised,
+					}},
+				}},
+				Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_Disconnect{
+					Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+				}},
+			}},
+		})
+		if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+			Script: &contractv1.SurrogateScript{
+				MatchMode:    contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO,
+				Interactions: interactions,
+			},
+		}); err != nil {
+			t.Fatalf("LoadScript: %v", err)
 		}
-	})}
-	req, err := http.NewRequestWithContext(context.WithValue(t.Context(), connContextKey{}, connHolder{conn: tc}), http.MethodPost, "http://example/", nil)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	h.ServeHTTP(hw, req)
-	if got := tc.enqueuedData(); got != 8 {
-		t.Fatalf("final enqueuedData = %d, want 8", got)
-	}
-	if !hw.flushed {
-		t.Fatal("expected Flush to reach underlying ResponseWriter")
-	}
+
+		sharedCl := newTestClients(t, cl.addr, connecthttp.WithGRPC())
+		var sibAddr string
+		for range 20 {
+			qCtx, qCancel := context.WithCancel(t.Context())
+			qCtx = httptrace.WithClientTrace(qCtx, &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					sibAddr = info.Conn.LocalAddr().String()
+				},
+			})
+			qs, err := sharedCl.db.Query(qCtx, &osmiav1.QueryRequest{Sql: "SELECT small FROM t"})
+			if err != nil {
+				qCancel()
+				t.Fatalf("small sibling Query: %v", err)
+			}
+			_, _ = qs.Receive()
+			qCancel()
+			_ = qs.Close()
+		}
+		runSharedConnCheck(t, sharedCl, sibAddr, promised)
+	})
+
+	t.Run("canceled_large_frame_sibling", func(t *testing.T) {
+		cl := startWithClients(t)
+		big := strings.Repeat("l", 6<<20)
+		promised := strings.Repeat("p", 64<<10)
+		if _, err := cl.ctrl.LoadScript(t.Context(), &contractv1.LoadScriptRequest{
+			Script: &contractv1.SurrogateScript{
+				MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO,
+				Interactions: []*contractv1.SurrogateInteraction{
+					{
+						InteractionId: "large_cancel_sibling",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_QUERY,
+						Optional:      true,
+						Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: "started"}}}}},
+								}}},
+								{Message: &contractv1.SurrogateResponseMessage_Query{Query: &osmiav1.QueryResponse{
+									Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{{Kind: &osmiav1.Value_StringValue{StringValue: big}}}}},
+								}}},
+							},
+							Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_StreamEof{StreamEof: true}},
+						}},
+					},
+					{
+						InteractionId: "target_watch",
+						Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_WATCH,
+						Exchange: &contractv1.SurrogateInteraction_ServerStream{ServerStream: &contractv1.ServerStreamExchange{
+							Frames: []*contractv1.SurrogateResponseMessage{{
+								Message: &contractv1.SurrogateResponseMessage_Watch{Watch: &osmiav1.WatchResponse{
+									State:     osmiav1.WatchState_WATCH_STATE_WATCHING,
+									Watermark: promised,
+								}},
+							}},
+							Terminal: &contractv1.SurrogateTerminal{Result: &contractv1.SurrogateTerminal_Disconnect{
+								Disconnect: &contractv1.TransportDisconnectSpec{Mode: contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE},
+							}},
+						}},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("LoadScript: %v", err)
+		}
+
+		sharedCl := newTestClients(t, cl.addr, connecthttp.WithGRPC())
+		var sibAddr string
+		qCtx, qCancel := context.WithCancel(t.Context())
+		qCtx = httptrace.WithClientTrace(qCtx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				sibAddr = info.Conn.LocalAddr().String()
+			},
+		})
+		qs, err := sharedCl.db.Query(qCtx, &osmiav1.QueryRequest{Sql: "SELECT big FROM t"})
+		if err != nil {
+			qCancel()
+			t.Fatalf("large sibling Query: %v", err)
+		}
+		if f, rerr := qs.Receive(); rerr != nil || f.GetRows()[0].GetValues()[0].GetStringValue() != "started" {
+			qCancel()
+			_ = qs.Close()
+			t.Fatalf("large sibling frame 1 = (%v, %v), want started", f, rerr)
+		}
+		procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
+		qCancel()
+		_ = qs.Close()
+		runSharedConnCheck(t, sharedCl, sibAddr, promised)
+	})
 }
 
 func TestServerStreamGzipMultiFrameTCPClose(t *testing.T) {
@@ -2458,37 +3040,5 @@ func TestServerStreamGzipMultiFrameTCPClose(t *testing.T) {
 	}
 	if len(fin.GetViolations()) != 0 {
 		t.Fatalf("FinishScript violations = %+v, want 0", fin.GetViolations())
-	}
-}
-
-func TestH2DataParserChunkedAndPadded(t *testing.T) {
-	t.Parallel()
-	var wire bytes.Buffer
-	writeFrame := func(ftype, flags byte, sid uint32, payload []byte) {
-		var hdr [h2FrameHeaderLen]byte
-		hdr[0] = byte(len(payload) >> 16)
-		hdr[1] = byte(len(payload) >> 8)
-		hdr[2] = byte(len(payload))
-		hdr[3] = ftype
-		hdr[4] = flags
-		binary.BigEndian.PutUint32(hdr[5:9], sid)
-		wire.Write(hdr[:])
-		wire.Write(payload)
-	}
-	// Non-DATA frame followed by padded DATA frame split across 1-byte writes.
-	writeFrame(0x04, 0x00, 0, []byte{1, 2, 3, 4, 5, 6})
-	writeFrame(h2FrameTypeData, h2FlagPadded, 3, append([]byte{2}, append([]byte("hello"), 0, 0)...))
-	writeFrame(h2FrameTypeData, 0x00, 5, []byte("world"))
-
-	var p h2DataParser
-	got := map[uint32][]byte{}
-	raw := wire.Bytes()
-	for i := range len(raw) {
-		p.feed(raw[i:i+1], func(sid uint32, data []byte) {
-			got[sid] = append(got[sid], data...)
-		})
-	}
-	if string(got[3]) != "hello" || string(got[5]) != "world" || len(got[0]) != 0 {
-		t.Fatalf("parsed DATA = %v, want map[3:hello 5:world]", got)
 	}
 }

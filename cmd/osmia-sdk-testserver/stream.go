@@ -13,7 +13,6 @@ import (
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 func (h *surrogateHandler) Query(ctx context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
@@ -87,9 +86,6 @@ func (h *surrogateHandler) handleServerStream(
 		}
 	}
 
-	wantTCPClose := term.GetDisconnect().GetMode() == contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE
-	tc, hasTC := connFromContext(ctx)
-	sentFrames := false
 	for _, fr := range ex.GetFrames() {
 		msg, err := unwrapResponseMessage(proc, fr)
 		if err != nil {
@@ -98,13 +94,8 @@ func (h *surrogateHandler) handleServerStream(
 		if err := send(msg); err != nil {
 			return err
 		}
-		sentFrames = true
 	}
-	var flushTarget opt.Val[dataByteCount]
-	if wantTCPClose && sentFrames && hasTC {
-		flushTarget = opt.Some(tc.enqueuedData())
-	}
-	return finishStreamTerminal(ctx, term, flushTarget)
+	return finishStreamTerminal(ctx, term)
 }
 
 func (h *surrogateHandler) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
@@ -168,9 +159,6 @@ func (h *surrogateHandler) handleBidiStream(
 		}
 	}
 
-	tc, hasTC := connFromContext(ctx)
-	sentFrames := false
-
 	for i, step := range ex.GetSteps() {
 		if d := step.GetDelay().AsDuration(); d > 0 {
 			if err := waitDelay(ctx, d); err != nil {
@@ -225,13 +213,8 @@ func (h *surrogateHandler) handleBidiStream(
 			if err := send(msg); err != nil {
 				return err
 			}
-			sentFrames = true
 		case *contractv1.BidiStreamStep_Terminate:
-			var flushTarget opt.Val[dataByteCount]
-			if st.Terminate.GetDisconnect().GetMode() == contractv1.DisconnectMode_DISCONNECT_MODE_TCP_CLOSE && sentFrames && hasTC {
-				flushTarget = opt.Some(tc.enqueuedData())
-			}
-			return finishStreamTerminal(ctx, st.Terminate, flushTarget)
+			return finishStreamTerminal(ctx, st.Terminate)
 		default:
 			return connect.NewError(connect.CodeInternal, "unsupported bidi stream step")
 		}
@@ -292,7 +275,7 @@ func (h *surrogateHandler) checkBidiClientFrame(run *scriptRun, proc contractv1.
 	return "unsupported bidi procedure"
 }
 
-func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal, flushTarget opt.Val[dataByteCount]) error {
+func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTerminal) error {
 	if d := term.GetDelay().AsDuration(); d > 0 {
 		if err := waitDelay(ctx, d); err != nil {
 			return connect.NewError(connect.CodeCanceled, "stream canceled during terminal delay")
@@ -304,7 +287,7 @@ func finishStreamTerminal(ctx context.Context, term *contractv1.SurrogateTermina
 	case *contractv1.SurrogateTerminal_RpcError:
 		return rpcErrorFromSpec(res.RpcError)
 	case *contractv1.SurrogateTerminal_Disconnect:
-		return executeDisconnect(ctx, res.Disconnect.GetMode(), flushTarget)
+		return executeDisconnect(ctx, res.Disconnect.GetMode())
 	default:
 		return connect.NewError(connect.CodeInternal, "unsupported stream terminal")
 	}

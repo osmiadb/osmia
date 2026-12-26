@@ -1,7 +1,7 @@
 package main
 
 import (
-	"context"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -10,19 +10,16 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
-	http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-	h2FrameHeaderLen   = 9
-	h2FrameTypeData    = 0x00
-	h2FlagPadded       = 0x08
-	tcpCloseFlushGrace = 5 * time.Second
-	tcpClosePeerGrace  = 5 * time.Second
+	http2ClientPreface    = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	h2FrameHeaderLen      = 9
+	h2FrameTypeRSTStream  = 0x03
+	h2RSTStreamPayloadLen = 4
+	h2ErrCodeInternal     = 0x02
+	tcpClosePeerGrace     = 5 * time.Second
 )
-
-type dataByteCount uint64
 
 type trackedListener struct {
 	*net.TCPListener
@@ -36,168 +33,173 @@ func (l trackedListener) Accept() (net.Conn, error) {
 	return newTrackedConn(c), nil
 }
 
-type dataFlushWaiter struct {
-	target dataByteCount
-	done   chan struct{}
-}
-
-type h2ParseState uint8
+type h2ScanState uint8
 
 const (
-	h2ParseHeader h2ParseState = iota
-	h2ParsePadLen
-	h2ParseData
-	h2ParseSkip
+	h2ScanHeader h2ScanState = iota
+	h2ScanRSTPayload
+	h2ScanSkip
 )
 
-// h2DataParser tracks outbound HTTP/2 frame boundaries and strips optional
-// padding so trackedConn counts exact HTTP/2 DATA payload bytes written to the
-// underlying socket.
-type h2DataParser struct {
-	state    h2ParseState
-	hdr      [h2FrameHeaderLen]byte
-	hdrLen   int
-	ftype    byte
-	flags    byte
-	streamID uint32
-	frameRem uint32
-	dataRem  uint32
-	skipRem  uint32
+// h2FrameScanner tracks outbound HTTP/2 frame boundaries from byte 0 of server
+// output. While holding is enabled, it buffers incomplete frame headers and
+// 4-byte RST_STREAM frames so a split RST_STREAM(ErrCodeInternal) barrier can
+// be intercepted without corrupting non-internal RST_STREAM or other frames.
+type h2FrameScanner struct {
+	state   h2ScanState
+	hdr     [h2FrameHeaderLen]byte
+	hdrLen  int
+	hdrHeld bool
+	rst     [h2RSTStreamPayloadLen]byte
+	rstLen  int
+	skipRem uint32
 }
 
-func (p *h2DataParser) feed(buf []byte, onData func(streamID uint32, data []byte)) {
+func h2FrameLength(hdr [h2FrameHeaderLen]byte) uint32 {
+	return uint32(hdr[0])<<16 | uint32(hdr[1])<<8 | uint32(hdr[2])
+}
+
+func (s *h2FrameScanner) advance(buf []byte) {
+	_, _ = s.feed(buf, false)
+}
+
+func (s *h2FrameScanner) scan(buf []byte) (chunks [][]byte, hitInternalRST bool) {
+	return s.feed(buf, true)
+}
+
+func (s *h2FrameScanner) feed(buf []byte, hold bool) (chunks [][]byte, hitInternalRST bool) {
 	for len(buf) > 0 {
-		switch p.state {
-		case h2ParseHeader:
-			take := min(h2FrameHeaderLen-p.hdrLen, len(buf))
-			copy(p.hdr[p.hdrLen:], buf[:take])
-			p.hdrLen += take
+		switch s.state {
+		case h2ScanHeader:
+			if hold && s.hdrLen == 0 {
+				s.hdrHeld = true
+			}
+			take := min(h2FrameHeaderLen-s.hdrLen, len(buf))
+			copy(s.hdr[s.hdrLen:], buf[:take])
+			if hold && !s.hdrHeld {
+				// Bytes of this frame header were already written before arming.
+				chunks = append(chunks, buf[:take])
+			}
+			s.hdrLen += take
 			buf = buf[take:]
-			if p.hdrLen < h2FrameHeaderLen {
+			if s.hdrLen < h2FrameHeaderLen {
+				return chunks, false
+			}
+			length := h2FrameLength(s.hdr)
+			ftype := s.hdr[3]
+			held := s.hdrHeld
+			s.hdrLen = 0
+			s.hdrHeld = false
+			if hold && held && ftype == h2FrameTypeRSTStream && length == h2RSTStreamPayloadLen {
+				s.rstLen = 0
+				s.state = h2ScanRSTPayload
 				continue
 			}
-			p.hdrLen = 0
-			p.frameRem = uint32(p.hdr[0])<<16 | uint32(p.hdr[1])<<8 | uint32(p.hdr[2])
-			p.ftype = p.hdr[3]
-			p.flags = p.hdr[4]
-			p.streamID = binary.BigEndian.Uint32(p.hdr[5:9]) & 0x7fffffff
-			if p.frameRem == 0 {
+			if hold && held {
+				hdrCopy := s.hdr
+				chunks = append(chunks, hdrCopy[:])
+			}
+			if length > 0 {
+				s.skipRem = length
+				s.state = h2ScanSkip
+			}
+		case h2ScanRSTPayload:
+			take := min(h2RSTStreamPayloadLen-s.rstLen, len(buf))
+			copy(s.rst[s.rstLen:], buf[:take])
+			s.rstLen += take
+			buf = buf[take:]
+			if s.rstLen < h2RSTStreamPayloadLen {
+				return chunks, false
+			}
+			errCode := binary.BigEndian.Uint32(s.rst[:])
+			s.rstLen = 0
+			s.state = h2ScanHeader
+			if !hold {
 				continue
 			}
-			if p.ftype != h2FrameTypeData {
-				p.skipRem = p.frameRem
-				p.state = h2ParseSkip
-				continue
+			if errCode == h2ErrCodeInternal {
+				return chunks, true
 			}
-			if p.flags&h2FlagPadded != 0 {
-				p.state = h2ParsePadLen
-				continue
-			}
-			p.dataRem = p.frameRem
-			p.state = h2ParseData
-		case h2ParsePadLen:
-			padLen := uint32(buf[0])
-			buf = buf[1:]
-			rem := p.frameRem - 1
-			if padLen >= rem {
-				p.skipRem = rem
-				p.state = h2ParseSkip
-				continue
-			}
-			p.dataRem = rem - padLen
-			p.skipRem = padLen
-			p.state = h2ParseData
-		case h2ParseData:
-			take := min(p.dataRem, uint32(len(buf)))
-			if onData != nil && take > 0 {
-				onData(p.streamID, buf[:take])
+			var frame [h2FrameHeaderLen + h2RSTStreamPayloadLen]byte
+			copy(frame[:], s.hdr[:])
+			copy(frame[h2FrameHeaderLen:], s.rst[:])
+			chunks = append(chunks, frame[:])
+		case h2ScanSkip:
+			take := min(s.skipRem, uint32(len(buf)))
+			if hold {
+				chunks = append(chunks, buf[:take])
 			}
 			buf = buf[take:]
-			p.dataRem -= take
-			if p.dataRem == 0 {
-				if p.skipRem > 0 {
-					p.state = h2ParseSkip
-				} else {
-					p.state = h2ParseHeader
-				}
-			}
-		case h2ParseSkip:
-			take := min(p.skipRem, uint32(len(buf)))
-			buf = buf[take:]
-			p.skipRem -= take
-			if p.skipRem == 0 {
-				p.state = h2ParseHeader
+			s.skipRem -= take
+			if s.skipRem == 0 {
+				s.state = h2ScanHeader
 			}
 		}
 	}
+	return chunks, false
 }
 
 // trackedConn wraps a TCP connection for ordered HTTP/2 TCP_CLOSE handling.
 //
 // Lock discipline:
-//   - mu guards only in-memory fields and is never held across socket I/O
-//     (Read, Write, CloseWrite, or Close).
-//   - Close sets closed and writeShut and closes the raw socket before taking
+//   - mu guards only in-memory preface and frame-scanner state and is never
+//     held across socket I/O (Read, Write, CloseWrite, SetReadDeadline, or
+//     Close).
+//   - Close sets closed and writeShut and closes the raw socket without taking
 //     mu so a blocked Read or Write unblocks immediately.
 //
-// FIFO flush-tracking invariant:
-//   - Every stream writes response bytes through countingResponseWriter, which
-//     adds len(p) to enqueuedDataBytes before calling ResponseWriter.Write
-//     (and subtracts len(p)-n if a write is short).
-//   - Go's HTTP/2 server appends flushed DATA frames from all streams into a
-//     single connection-wide FIFO writer before calling trackedConn.Write.
-//   - Therefore, once a stream's send calls return, snapshotting
-//     enqueuedDataBytes yields a target that includes this stream's bytes and
-//     every stream whose DATA bytes can reach trackedConn.Write ahead of it;
-//     flushedDataBytes >= target cannot complete prematurely from another
-//     stream's frame.
+// FIFO handlerPanicRST ordering barrier:
+//   - Every stream Send returns from net/http's HTTP/2 writeDataFromHandler
+//     only after all DATA frames for that send have been written into the
+//     connection's single FIFO bufio.Writer (or already flushed to conn).
+//   - For DISCONNECT_MODE_TCP_CLOSE on HTTP/2, the handler calls armTCPClose
+//     and immediately panics with http.ErrAbortHandler.
+//   - net/http's HTTP/2 server recovers http.ErrAbortHandler and enqueues
+//     handlerPanicRST, a non-DATA frame that is never blocked by any sibling
+//     stream's HTTP/2 flow-control window, writing a 13-byte
+//     RST_STREAM(ErrCodeInternal) frame strictly after this stream's DATA
+//     frames in the single FIFO writer.
+//   - Write scans frame boundaries once tcpCloseArmed is true, flushes all
+//     preceding bytes to conn before calling CloseWrite, drops the
+//     RST_STREAM(ErrCodeInternal) frame and any trailing bytes, sets a bounded
+//     read deadline so an uncooperative peer cannot pin the serve loop, and
+//     returns (len(p), nil) so subsequent frames are swallowed while the HTTP/2
+//     serve loop drains until peer EOF instead of sending TCP RST.
+//   - Non-internal RST_STREAM frames (such as ErrCodeNo from a sibling stream
+//     completing normally) pass through untouched.
+//   - For DISCONNECT_MODE_HTTP2_RST_STREAM, tcpCloseArmed stays false so
+//     RST_STREAM(ErrCodeInternal) goes directly onto the wire.
 type trackedConn struct {
-	conn *net.TCPConn
+	conn      *net.TCPConn
+	peerGrace time.Duration
 
-	writeShut atomic.Bool
-	closed    atomic.Bool
+	tcpCloseArmed atomic.Bool
+	writeShut     atomic.Bool
+	closed        atomic.Bool
 
-	mu                sync.Mutex
-	prefaceDone       bool
-	prefaceBuf        []byte
-	isHTTP2           bool
-	parser            h2DataParser
-	enqueuedDataBytes dataByteCount
-	flushedDataBytes  dataByteCount
-	waiters           []*dataFlushWaiter
-
-	peerDone     chan struct{}
-	markPeerDone func()
+	mu          sync.Mutex
+	prefaceDone bool
+	prefaceBuf  []byte
+	isHTTP2     bool
+	scanner     h2FrameScanner
 }
 
 func newTrackedConn(c *net.TCPConn) *trackedConn {
-	peerDone := make(chan struct{})
 	return &trackedConn{
-		conn:     c,
-		peerDone: peerDone,
-		markPeerDone: sync.OnceFunc(func() {
-			close(peerDone)
-		}),
+		conn:      c,
+		peerGrace: tcpClosePeerGrace,
 	}
 }
 
-func (tc *trackedConn) addEnqueuedData(n dataByteCount) {
-	tc.mu.Lock()
-	tc.enqueuedDataBytes += n
-	tc.mu.Unlock()
+func (tc *trackedConn) armTCPClose() {
+	tc.tcpCloseArmed.Store(true)
 }
 
-func (tc *trackedConn) subEnqueuedData(n dataByteCount) {
+func (tc *trackedConn) isHTTP2Connection() bool {
 	tc.mu.Lock()
-	tc.enqueuedDataBytes -= min(n, tc.enqueuedDataBytes)
+	isHTTP2 := tc.isHTTP2
 	tc.mu.Unlock()
-}
-
-func (tc *trackedConn) enqueuedData() dataByteCount {
-	tc.mu.Lock()
-	n := tc.enqueuedDataBytes
-	tc.mu.Unlock()
-	return n
+	return isHTTP2
 }
 
 func (tc *trackedConn) Read(p []byte) (int, error) {
@@ -216,9 +218,6 @@ func (tc *trackedConn) Read(p []byte) (int, error) {
 		}
 		tc.mu.Unlock()
 	}
-	if err != nil {
-		tc.markPeerDone()
-	}
 	return n, err
 }
 
@@ -227,52 +226,78 @@ func (tc *trackedConn) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	if tc.writeShut.Load() {
-		// Swallow post-CloseWrite HTTP/2 control frames (such as RST_STREAM
-		// emitted when a handler panics with http.ErrAbortHandler) so the
-		// HTTP/2 serve loop keeps draining unread client frames until FIN
-		// instead of calling Close() and triggering a Linux TCP RST.
+		// Swallow post-CloseWrite writes so the HTTP/2 serve loop keeps
+		// draining client frames until peer EOF instead of calling Close() and
+		// triggering a Linux TCP RST.
 		return len(p), nil
 	}
-	n, err := tc.conn.Write(p)
-	if err != nil && tc.writeShut.Load() && !tc.closed.Load() {
-		return len(p), nil
+	if len(p) == 0 {
+		return tc.conn.Write(p)
 	}
-	if n > 0 {
-		tc.mu.Lock()
-		if tc.isHTTP2 {
-			tc.parser.feed(p[:n], func(_ uint32, data []byte) {
-				tc.flushedDataBytes += dataByteCount(len(data))
-			})
-			tc.wakeWaitersLocked()
+	if !tc.tcpCloseArmed.Load() || !tc.isHTTP2Connection() {
+		n, err := tc.conn.Write(p)
+		if n > 0 {
+			tc.mu.Lock()
+			if tc.isHTTP2 {
+				tc.scanner.advance(p[:n])
+			}
+			tc.mu.Unlock()
 		}
-		tc.mu.Unlock()
+		return n, err
 	}
-	return n, err
+
+	tc.mu.Lock()
+	chunks, hitInternalRST := tc.scanner.scan(p)
+	tc.mu.Unlock()
+	if len(chunks) > 0 {
+		bufs := net.Buffers(chunks)
+		if n, err := bufs.WriteTo(tc.conn); err != nil {
+			return int(min(n, int64(len(p)))), err
+		}
+	}
+	if hitInternalRST {
+		if err := tc.shutdownWriteAndSetReadDeadline(); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
 }
 
-func (tc *trackedConn) wakeWaitersLocked() {
-	dst := tc.waiters[:0]
-	for _, w := range tc.waiters {
-		if tc.flushedDataBytes >= w.target {
-			close(w.done)
-		} else {
-			dst = append(dst, w)
+func (tc *trackedConn) shutdownWriteAndSetReadDeadline() error {
+	if tc.writeShut.Swap(true) {
+		if tc.closed.Load() {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	if err := tc.conn.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	grace := cmp.Or(tc.peerGrace, tcpClosePeerGrace)
+	if err := tc.conn.SetReadDeadline(clock.Real{}.Now().Add(grace)); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+func (tc *trackedConn) closeHTTP1TCP() error {
+	alreadyShut := tc.writeShut.Swap(true)
+	var closeWriteErr error
+	if !alreadyShut {
+		if err := tc.conn.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeWriteErr = err
 		}
 	}
-	clear(tc.waiters[len(dst):])
-	tc.waiters = dst
+	if err := tc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return errors.Join(closeWriteErr, err)
+	}
+	return closeWriteErr
 }
 
 func (tc *trackedConn) Close() error {
 	tc.closed.Store(true)
 	tc.writeShut.Store(true)
-	err := tc.conn.Close()
-	tc.markPeerDone()
-	tc.mu.Lock()
-	clear(tc.waiters)
-	tc.waiters = nil
-	tc.mu.Unlock()
-	return err
+	return tc.conn.Close()
 }
 
 func (tc *trackedConn) LocalAddr() net.Addr                { return tc.conn.LocalAddr() }
@@ -280,85 +305,3 @@ func (tc *trackedConn) RemoteAddr() net.Addr               { return tc.conn.Remo
 func (tc *trackedConn) SetDeadline(t time.Time) error      { return tc.conn.SetDeadline(t) }
 func (tc *trackedConn) SetReadDeadline(t time.Time) error  { return tc.conn.SetReadDeadline(t) }
 func (tc *trackedConn) SetWriteDeadline(t time.Time) error { return tc.conn.SetWriteDeadline(t) }
-
-func (tc *trackedConn) removeWaiter(target *dataFlushWaiter) {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	dst := tc.waiters[:0]
-	for _, w := range tc.waiters {
-		if w != target {
-			dst = append(dst, w)
-		}
-	}
-	clear(tc.waiters[len(dst):])
-	tc.waiters = dst
-}
-
-func (tc *trackedConn) waitDataFlushed(ctx context.Context, target dataByteCount) error {
-	tc.mu.Lock()
-	if !tc.isHTTP2 || tc.flushedDataBytes >= target || tc.closed.Load() {
-		tc.mu.Unlock()
-		return nil
-	}
-	w := &dataFlushWaiter{
-		target: target,
-		done:   make(chan struct{}),
-	}
-	tc.waiters = append(tc.waiters, w)
-	tc.mu.Unlock()
-
-	timer := clock.NewElapsedTimer(tcpCloseFlushGrace)
-	select {
-	case <-w.done:
-		timer.Stop()
-		return nil
-	case <-tc.peerDone:
-		timer.Stop()
-		tc.removeWaiter(w)
-		return nil
-	case <-ctx.Done():
-		timer.Stop()
-		tc.removeWaiter(w)
-		return ctx.Err()
-	case <-timer.C():
-		tc.removeWaiter(w)
-		return errors.New("timed out waiting for HTTP/2 DATA flush before TCP close")
-	}
-}
-
-// gracefulTCPClose shuts down the write half after all queued HTTP/2 DATA
-// payload bytes up to target have been written to the socket, then waits for
-// the peer to finish reading and close its side before closing the file
-// descriptor. Sending an ordered FIN and draining until peer EOF avoids both
-// truncating Go's buffered HTTP/2 writer and triggering a Linux TCP RST on
-// unread client control frames.
-func (tc *trackedConn) gracefulTCPClose(ctx context.Context, target opt.Val[dataByteCount]) error {
-	if want, ok := target.Get(); ok {
-		if err := tc.waitDataFlushed(ctx, want); err != nil {
-			return err
-		}
-	}
-	alreadyShut := tc.writeShut.Swap(true)
-	if !alreadyShut {
-		if err := tc.conn.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
-			return err
-		}
-	}
-	tc.mu.Lock()
-	isHTTP2 := tc.isHTTP2
-	tc.mu.Unlock()
-	if isHTTP2 && !tc.closed.Load() {
-		timer := clock.NewElapsedTimer(tcpClosePeerGrace)
-		select {
-		case <-tc.peerDone:
-			timer.Stop()
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C():
-		}
-	}
-	if err := tc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
-	}
-	return nil
-}

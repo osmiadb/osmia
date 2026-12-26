@@ -174,7 +174,9 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	_, _, unfencedJobErr := f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: none, SQL: "START JOB DELETE FROM r", Cap: internalcap.MintLoopbackJob()}, nil)
 	f.wantFenced("StartJob without a token", unfencedJobErr, first[0])
 	_, _, fencedJobErr := f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: ta, SQL: "START JOB DELETE FROM r", Cap: internalcap.MintLoopbackJob()}, nil)
-	wantReason(t, "StartJob with the token of the fence", fencedJobErr, reasons.Unimplemented)
+	if fencedJobErr != nil {
+		t.Fatalf("StartJob with the token of the fence: %v", fencedJobErr)
+	}
 	_, cjErr := f.l.ControlJob(t.Context(), f.tn, none, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
 	wantReason(t, "PAUSE JOB without a token", cjErr, reasons.ObjectNotFound)
 	_, cjErr = f.l.ControlJob(t.Context(), f.tn, tb, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())

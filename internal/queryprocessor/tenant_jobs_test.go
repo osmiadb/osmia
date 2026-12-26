@@ -167,13 +167,15 @@ func seedActiveDMLJob(
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid},
-				Registration: reg,
-				LeaseEpoch:   epoch,
+				Tenant:                jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid},
+				Registration:          reg,
+				LeaseEpoch:            epoch,
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLUpdate{},
-			TargetTableID: tblID,
-			FrozenNow:     10,
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: 0,
+			TargetTableID:     tblID,
+			FrozenNow:         10,
 		},
 	})
 	if err != nil {
@@ -627,10 +629,11 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 		StopSeq:       0,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tn1.TypeID(), ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: epOnly},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: onlyTbl,
-			FrozenNow:     10,
+			Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tn1.TypeID(), ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: epOnly, CredentialTenantBound: false},
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: 0,
+			TargetTableID:     onlyTbl,
+			FrozenNow:         10,
 		},
 	})
 	if err != nil {
@@ -645,10 +648,11 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 		StopSeq:       0,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tn2.TypeID(), ID: "t2"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: epShared},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: sharedTbl,
-			FrozenNow:     10,
+			Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tn2.TypeID(), ID: "t2"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: epShared, CredentialTenantBound: false},
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: 0,
+			TargetTableID:     sharedTbl,
+			FrozenNow:         10,
 		},
 	})
 	if err != nil {
@@ -1312,10 +1316,11 @@ func TestTenantActiveDMLJobGuardRejections(t *testing.T) {
 					StopSeq:       0,
 					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 					Spec: jobfmt.DMLJobSpec{
-						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
-						Statement:     jobfmt.DMLUpdate{},
-						TargetTableID: tblID,
-						FrozenNow:     10,
+						Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1, CredentialTenantBound: false},
+						Statement:         jobfmt.DMLUpdate{},
+						TargetNamespaceID: 0,
+						TargetTableID:     tblID,
+						FrozenNow:         10,
 					},
 				})
 				if err != nil {
@@ -1341,10 +1346,11 @@ func TestTenantActiveDMLJobGuardRejections(t *testing.T) {
 					StopSeq:       0,
 					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 					Spec: jobfmt.DMLJobSpec{
-						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID() + 1, ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
-						Statement:     jobfmt.DMLUpdate{},
-						TargetTableID: tblID,
-						FrozenNow:     10,
+						Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID() + 1, ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1, CredentialTenantBound: false},
+						Statement:         jobfmt.DMLUpdate{},
+						TargetNamespaceID: 0,
+						TargetTableID:     tblID,
+						FrozenNow:         10,
 					},
 				})
 				if err != nil {
@@ -1370,10 +1376,11 @@ func TestTenantActiveDMLJobGuardRejections(t *testing.T) {
 					StopSeq:       0,
 					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 					Spec: jobfmt.DMLJobSpec{
-						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "b"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
-						Statement:     jobfmt.DMLUpdate{},
-						TargetTableID: tblID,
-						FrozenNow:     10,
+						Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "b"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1, CredentialTenantBound: false},
+						Statement:         jobfmt.DMLUpdate{},
+						TargetNamespaceID: 0,
+						TargetTableID:     tblID,
+						FrozenNow:         10,
 					},
 				})
 				if err != nil {
@@ -1399,10 +1406,11 @@ func TestTenantActiveDMLJobGuardRejections(t *testing.T) {
 					StopSeq:       0,
 					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 					Spec: jobfmt.DMLJobSpec{
-						Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1},
-						Statement:     jobfmt.DMLUpdate{},
-						TargetTableID: tblID,
-						FrozenNow:     10,
+						Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: f.tn.TypeID(), ID: "a"}, Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: ta.Sum()}, LeaseEpoch: 1, CredentialTenantBound: false},
+						Statement:         jobfmt.DMLUpdate{},
+						TargetNamespaceID: 0,
+						TargetTableID:     tblID,
+						FrozenNow:         10,
 					},
 				})
 				if err != nil {
@@ -1716,10 +1724,11 @@ func TestTenantPausedJobEvents(t *testing.T) {
 			StopSeq:       1,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 			Spec: jobfmt.DMLJobSpec{
-				Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "a"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1},
-				Statement:     jobfmt.DMLUpdate{},
-				TargetTableID: 10,
-				FrozenNow:     10,
+				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "a"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false},
+				Statement:         jobfmt.DMLUpdate{},
+				TargetNamespaceID: 0,
+				TargetTableID:     10,
+				FrozenNow:         10,
 			},
 		})
 		if eerr != nil {

@@ -42,13 +42,16 @@ type DMLScope interface {
 }
 
 // DMLSingleTenant is a DML job scoped to one tenant on its Tenant Shard.
-// LeaseEpoch must be non-zero.
+// LeaseEpoch must be non-zero. CredentialTenantBound is true iff the job was
+// registered by a tenant-bound JWT, independent of fence-token binding
+// (Registration).
 //
 //exhaustruct:enforce
 type DMLSingleTenant struct {
-	Tenant       JobTenantRef
-	Registration DMLRegistrationScope
-	LeaseEpoch   ids.LeaseEpoch
+	Tenant                JobTenantRef
+	Registration          DMLRegistrationScope
+	LeaseEpoch            ids.LeaseEpoch
+	CredentialTenantBound bool
 }
 
 func (DMLSingleTenant) dmlScope() {}
@@ -123,15 +126,17 @@ type JobTenantRef struct {
 	ID     string
 }
 
-// DMLJobSpec identifies the scope, statement shape, target table, and frozen
-// NOW() timestamp of a background DML job.
+// DMLJobSpec identifies the scope, statement shape, target table (and its
+// registration-time namespace ID when known), and frozen NOW() timestamp of a
+// background DML job.
 //
 //exhaustruct:enforce
 type DMLJobSpec struct {
-	Scope         DMLScope
-	Statement     DMLStatement
-	TargetTableID ids.ObjectID
-	FrozenNow     ids.EpochMicros
+	Scope             DMLScope
+	Statement         DMLStatement
+	TargetNamespaceID ids.ObjectID
+	TargetTableID     ids.ObjectID
+	FrozenNow         ids.EpochMicros
 }
 
 func (DMLJobSpec) jobSpec() {}
@@ -183,6 +188,7 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 	var pbTenant *internalv1.TenantScope
 	var pbDigest []byte
 	var leaseEpoch uint64
+	var credTenantBound bool
 	switch sc := sp.Scope.(type) {
 	case DMLSingleTenant:
 		if err := validateJobTenantRef(sc.Tenant); err != nil {
@@ -211,6 +217,7 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 			TenantId:     sc.Tenant.ID,
 		}
 		leaseEpoch = uint64(sc.LeaseEpoch)
+		credTenantBound = sc.CredentialTenantBound
 	case DMLGlobal:
 		if sc.LeaseEpoch == 0 {
 			return nil, errors.New("global DML job requires non-zero lease epoch")
@@ -237,6 +244,8 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		BoundFenceTokenSha256: pbDigest,
 		FrozenNowUnixMicros:   int64(sp.FrozenNow),
 		LeaseEpoch:            leaseEpoch,
+		CredentialTenantBound: credTenantBound,
+		TargetNamespaceId:     uint64(sp.TargetNamespaceID),
 	}, nil
 }
 
@@ -312,10 +321,18 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		default:
 			return DMLJobSpec{}, fmt.Errorf("invalid DML registration scope %d", msg.GetRegistrationScope())
 		}
-		scope = DMLSingleTenant{Tenant: ref, Registration: reg, LeaseEpoch: leaseEpoch}
+		scope = DMLSingleTenant{
+			Tenant:                ref,
+			Registration:          reg,
+			LeaseEpoch:            leaseEpoch,
+			CredentialTenantBound: msg.GetCredentialTenantBound(),
+		}
 	case internalv1.DMLJobScope_DML_JOB_SCOPE_GLOBAL:
 		if msg.Tenant != nil {
 			return DMLJobSpec{}, errors.New("DML tenant is allowed only for SINGLE_TENANT scope")
+		}
+		if msg.GetCredentialTenantBound() {
+			return DMLJobSpec{}, errors.New("DML credential_tenant_bound is allowed only for SINGLE_TENANT scope")
 		}
 		if err := requireUnboundRegistration(msg); err != nil {
 			return DMLJobSpec{}, err
@@ -327,6 +344,9 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 	case internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT:
 		if msg.Tenant != nil {
 			return DMLJobSpec{}, errors.New("DML tenant is allowed only for SINGLE_TENANT scope")
+		}
+		if msg.GetCredentialTenantBound() {
+			return DMLJobSpec{}, errors.New("DML credential_tenant_bound is allowed only for SINGLE_TENANT scope")
 		}
 		if err := requireUnboundRegistration(msg); err != nil {
 			return DMLJobSpec{}, err
@@ -342,10 +362,11 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 	}
 
 	return DMLJobSpec{
-		Scope:         scope,
-		Statement:     stmt,
-		TargetTableID: targetID,
-		FrozenNow:     ids.EpochMicros(msg.GetFrozenNowUnixMicros()),
+		Scope:             scope,
+		Statement:         stmt,
+		TargetNamespaceID: ids.ObjectID(msg.GetTargetNamespaceId()),
+		TargetTableID:     targetID,
+		FrozenNow:         ids.EpochMicros(msg.GetFrozenNowUnixMicros()),
 	}, nil
 }
 
@@ -367,6 +388,19 @@ func requireUnboundRegistration(msg *internalv1.DMLJobSpec) error {
 
 func paramWireSize(entry *internalv1.NamedParamValue) int {
 	return protowire.SizeTag(dmlExecParamsField) + protowire.SizeBytes(proto.Size(entry))
+}
+
+// ParamsWireSize returns the total protobuf wire size of params in a
+// DMLExecPayload, including each entry's field tag and length framing.
+func ParamsWireSize(params []NamedParamValue) int {
+	total := 0
+	for _, p := range params {
+		total += paramWireSize(&internalv1.NamedParamValue{
+			Name:       p.Name,
+			ValueBytes: p.ValueBytes,
+		})
+	}
+	return total
 }
 
 func failedTenantFromProto(msg *internalv1.FailedTenantRef) (JobTenantRef, error) {

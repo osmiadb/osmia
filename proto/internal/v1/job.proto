@@ -138,6 +138,16 @@ message DMLJobSpec {
   //
   // Skip: new message unread by old binaries.
   uint64 lease_epoch = 9;
+  // True when a single-tenant DML job was registered by a tenant-bound JWT,
+  // independent of fence-token binding (registration_scope).
+  //
+  // Skip: new message unread by old binaries.
+  bool credential_tenant_bound = 10;
+  // Namespace ID of target_table_id at registration time, used for ControlJob
+  // namespace ALL/DROP fallback after the target table is dropped.
+  //
+  // Skip: new message unread by old binaries.
+  uint64 target_namespace_id = 11;
 }
 
 // NamedParamValue stores one named parameter bound to a DML job.

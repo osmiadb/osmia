@@ -46,7 +46,23 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			return background.Next{After: retryInterval}, nil
 		}
 	}
+	var dmlTasks []queryprocessor.ActiveDMLTask
+	if cfg.ListShardActiveDMLJobs != nil {
+		dmlTasks, err = cfg.ListShardActiveDMLJobs(ctx, w.shardID)
+		if err != nil {
+			if isLeaderLost(err) {
+				return background.Next{}, nil
+			}
+			return background.Next{After: retryInterval}, nil
+		}
+	}
 	if cfg.IsDiskFull() {
+		if len(dmlTasks) > 0 && cfg.ExecuteDMLChunk != nil {
+			w.mu.Lock()
+			task := pickDMLRoundRobin(dmlTasks, w.lastDML)
+			w.mu.Unlock()
+			return r.runDMLTask(ctx, cfg, w, task, len(dmlTasks) > 1)
+		}
 		return background.Next{After: diskFullWaitInterval}, nil
 	}
 	tasks, err := cfg.ListShardPendingDDL(ctx, w.shardID)
@@ -56,7 +72,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 		return background.Next{After: retryInterval}, nil
 	}
-	if len(tasks) == 0 {
+	if len(tasks) == 0 && len(dmlTasks) == 0 {
 		return background.Next{}, nil
 	}
 
@@ -67,6 +83,16 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{After: foregroundYieldInterval}, nil
 	}
 	w.consecutiveYields = 0
+	runDML := len(dmlTasks) > 0 && (len(tasks) == 0 || w.turnDML)
+	w.turnDML = !runDML
+	if runDML {
+		dmlTask := pickDMLRoundRobin(dmlTasks, w.lastDML)
+		w.mu.Unlock()
+		if cfg.ExecuteDMLChunk == nil {
+			return background.Next{}, nil
+		}
+		return r.runDMLTask(ctx, cfg, w, dmlTask, len(dmlTasks) > 1 || len(tasks) > 0)
+	}
 	task := pickRoundRobin(tasks, w.last)
 	maxRows := w.chunkSizes[task.JobID]
 	if maxRows <= 0 {
@@ -120,7 +146,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		w.mu.Unlock()
 		if out.Done {
 			r.WakeMeta()
-			if len(tasks) == 1 {
+			if len(tasks) == 1 && len(dmlTasks) == 0 {
 				return background.Next{}, nil
 			}
 		}

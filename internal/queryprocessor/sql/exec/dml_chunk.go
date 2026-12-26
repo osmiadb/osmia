@@ -1,0 +1,315 @@
+package exec
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+)
+
+// DMLChunkOptions bounds one single-partition DML job chunk and supplies the
+// resume cursor and frozen NOW() timestamp.
+//
+//exhaustruct:enforce
+type DMLChunkOptions struct {
+	AfterPK       opt.Val[[]byte]
+	MaxRows       int
+	MaxReadBytes  int64
+	MaxWriteBytes int64
+	FrozenNow     time.Time
+}
+
+// DMLChunkResult describes the outcome of executing one single-partition DML
+// job chunk inside a transaction.
+//
+//exhaustruct:enforce
+type DMLChunkResult struct {
+	ProcessedRows uint64
+	LastPK        opt.Val[[]byte]
+	ReachedEnd    bool
+}
+
+var errDMLChunkDone = errors.New("DML chunk limit reached")
+
+// ExecuteDMLChunk executes at most one primary-key-ordered chunk of p (*plan.Update
+// or *plan.Delete) strictly after opts.AfterPK, applying row/index/link writes
+// inside tx while evaluating NOW() as opts.FrozenNow.
+func ExecuteDMLChunk(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, opts DMLChunkOptions) (res DMLChunkResult, retErr error) {
+	if opts.MaxRows <= 0 {
+		return DMLChunkResult{}, fmt.Errorf("execute DML chunk: max rows %d must be positive", opts.MaxRows)
+	}
+	r, env := newRun(Transactional(tx), tx, acct, p, params, lead)
+	defer func() {
+		if cerr := r.cursors.close(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+	env.Now = opts.FrozenNow.Truncate(time.Microsecond)
+	d := newTableDML(tx, r)
+	switch st := p.(type) {
+	case *plan.Update:
+		return d.updateChunk(tx.LookupRange, st, env, opts)
+	case *plan.Delete:
+		return d.deleteChunk(tx.LookupRange, st, env, opts)
+	default:
+		return DMLChunkResult{}, dberr.Internal(fmt.Errorf("execute DML chunk: unsupported plan %T", p))
+	}
+}
+
+func (d *tableDML) chunkSpan(t codec.Table, afterPK opt.Val[[]byte]) (startKey, endKey []byte, err error) {
+	if len(t.Def.OnDeleteEmits) > 0 {
+		return nil, nil, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+	}
+	kt, err := codec.KeyTenant(t.Def, d.tenant)
+	if err != nil {
+		return nil, nil, err
+	}
+	span, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
+	if err != nil {
+		return nil, nil, err
+	}
+	startKey, endKey = span.Start, span.End
+	if pk, hasPK := afterPK.Get(); hasPK {
+		lastKey, kerr := codec.TableRowKeyFromPK(t.Def.ID, kt, pk)
+		if kerr != nil {
+			return nil, nil, kerr
+		}
+		startKey = codec.KeyAfter(lastKey)
+	}
+	return startKey, endKey, nil
+}
+
+func (d *tableDML) scanChunkRows(
+	lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error,
+	t codec.Table,
+	where opt.Val[bind.EvalExpr],
+	env *bind.Env,
+	opts DMLChunkOptions,
+	writeFactor int64,
+	onMatch func(old codec.Row, size int) (estWrite int64, err error),
+) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
+	startKey, endKey, err := d.chunkSpan(t, opts.AfterPK)
+	if err != nil {
+		return opt.None[[]byte](), false, err
+	}
+	reachedEnd = true
+	if bytes.Compare(startKey, endKey) >= 0 {
+		return opt.None[[]byte](), true, nil
+	}
+	var (
+		scannedRows         int
+		readBytes           int64
+		writeBytes          int64
+		lastPKBytes         []byte
+		whereExpr, hasWhere = where.Get()
+	)
+	type candidateRow struct {
+		key  []byte
+		size int64
+	}
+	curStart := startKey
+	for {
+		var batch []candidateRow
+		batchLimit := opts.MaxRows - scannedRows
+		if batchLimit <= 0 {
+			reachedEnd = false
+			break
+		}
+		batchFull := false
+		scanErr := lookupRange(curStart, endKey, func(key, value []byte) error {
+			rowSize := int64(len(key) + len(value))
+			if len(batch) >= batchLimit || ((scannedRows+len(batch)) > 0 && readBytes+rowSize > opts.MaxReadBytes) {
+				batchFull = true
+				return errDMLChunkDone
+			}
+			batch = append(batch, candidateRow{key: bytes.Clone(key), size: rowSize})
+			readBytes += rowSize
+			return nil
+		})
+		if scanErr != nil && !errors.Is(scanErr, errDMLChunkDone) {
+			return opt.None[[]byte](), false, scanErr
+		}
+		if len(batch) == 0 {
+			if batchFull {
+				reachedEnd = false
+			}
+			break
+		}
+		hitWriteLimit := false
+		for i, cand := range batch {
+			if scannedRows > 0 && writeBytes >= opts.MaxWriteBytes {
+				reachedEnd = false
+				hitWriteLimit = true
+				break
+			}
+			if err := d.acct.Pass(int(cand.size)); err != nil {
+				return opt.None[[]byte](), false, err
+			}
+			// Record a point read on each visited row so concurrent writes inside
+			// the scanned chunk boundary abort and retry rather than silently
+			// missing a row that flips into the WHERE predicate.
+			curVal, exists, gerr := d.tx.Get(nil, cand.key)
+			if gerr != nil {
+				return opt.None[[]byte](), false, gerr
+			}
+			if !exists {
+				if i == len(batch)-1 && batchFull {
+					reachedEnd = false
+				}
+				continue
+			}
+			values, rowID, missing, derr := t.DecodeRowWithMissing(cand.key, curVal)
+			if derr != nil {
+				return opt.None[[]byte](), false, derr
+			}
+			old := codec.NewRow(values, cand.key, rowID, false, nil).WithMissing(missing)
+			_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &old)
+			if kerr != nil {
+				return opt.None[[]byte](), false, kerr
+			}
+			scannedRows++
+			lastPKBytes = bytes.Clone(pkBytes)
+			if hasWhere {
+				wv, werr := whereExpr.Eval(old.Values, env)
+				if werr != nil {
+					return opt.None[[]byte](), false, werr
+				}
+				if wv.IsNull() || !wv.AsBool() {
+					continue
+				}
+			}
+			est, merr := onMatch(old, int(cand.size))
+			if merr != nil {
+				return opt.None[[]byte](), false, merr
+			}
+			writeBytes += est * writeFactor
+		}
+		if hitWriteLimit {
+			break
+		}
+		if !batchFull {
+			break
+		}
+		if scannedRows >= opts.MaxRows || writeBytes >= opts.MaxWriteBytes {
+			reachedEnd = false
+			break
+		}
+		curStart = codec.KeyAfter(batch[len(batch)-1].key)
+	}
+	if lastPKBytes != nil {
+		lastPK = opt.Some(lastPKBytes)
+	}
+	return lastPK, reachedEnd, nil
+}
+
+func (d *tableDML) updateChunk(lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Update, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
+	t := d.tables.table(p.Scan.Table.TableRef)
+	set := usedAssignments(p.Optional, env)
+	if len(set) == 0 {
+		return DMLChunkResult{}, dberr.New(reasons.InvalidRequest, "START JOB UPDATE cannot omit every OPTIONAL assignment of SET; send at least one assignment parameter")
+	}
+	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
+	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
+	var (
+		changes []rowwrite.Change
+		pending pendingRaises
+		changed uint64
+	)
+	lastPK, reachedEnd, err := d.scanChunkRows(lookupRange, t, p.Where, env, opts, writeFactor, func(old codec.Row, size int) (int64, error) {
+		row := slices.Clone(old.Values)
+		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
+			return 0, err
+		}
+		filledWO, err := fillWriteOnlyDefaults(row, t.Def, old, p.WriteOnlyDefaults, env)
+		if err != nil {
+			return 0, err
+		}
+		omit := writeOnlyOmitted(t.Def, old)
+		next, err := encodeRowOmit(t, row, p.Generated, omit, env)
+		if err != nil {
+			return 0, err
+		}
+		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
+			return 0, err
+		}
+		publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
+		if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
+			return 0, nil
+		}
+		var rowRaises pendingRaises
+		if publicChanged {
+			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
+				return 0, err
+			}
+		}
+		if err := d.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+			return 0, err
+		}
+		pending.merge(rowRaises)
+		oldCopy := old
+		nextCopy := next
+		changes = append(changes, rowwrite.Change{Old: &oldCopy, New: &nextCopy, N: len(changes)})
+		if publicChanged {
+			changed++
+		}
+		return int64(size + len(nextCopy.Key()) + len(nextCopy.Value())), nil
+	})
+	if err != nil {
+		return DMLChunkResult{}, err
+	}
+	if len(changes) > 0 {
+		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the job changes", changes...); err != nil {
+			return DMLChunkResult{}, err
+		}
+		if err := pending.apply(d.tx); err != nil {
+			return DMLChunkResult{}, err
+		}
+		d.paths.forget()
+		rowwrite.Wrote(d.tx, t)
+	}
+	return DMLChunkResult{
+		ProcessedRows: changed,
+		LastPK:        lastPK,
+		ReachedEnd:    reachedEnd,
+	}, nil
+}
+
+func (d *tableDML) deleteChunk(lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Delete, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
+	t := d.tables.table(p.Scan.Table.TableRef)
+	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
+	var removed []rowwrite.Change
+	lastPK, reachedEnd, err := d.scanChunkRows(lookupRange, t, p.Where, env, opts, writeFactor, func(old codec.Row, size int) (int64, error) {
+		if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
+			return 0, err
+		}
+		oldCopy := old
+		removed = append(removed, rowwrite.Change{Old: &oldCopy, N: len(removed)})
+		return int64(size), nil
+	})
+	if err != nil {
+		return DMLChunkResult{}, err
+	}
+	if len(removed) > 0 {
+		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the job removes", removed...); err != nil {
+			return DMLChunkResult{}, err
+		}
+		d.paths.forget()
+		rowwrite.Wrote(d.tx, t)
+	}
+	return DMLChunkResult{
+		ProcessedRows: uint64(len(removed)),
+		LastPK:        lastPK,
+		ReachedEnd:    reachedEnd,
+	}, nil
+}

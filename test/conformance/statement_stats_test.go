@@ -150,7 +150,7 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 	// StartJob is recorded on its executing shard with UNIMPLEMENTED and reason = NULL.
 	_, jobErr := e.admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 		Tag: "ss.start_job",
-		Sql: "START JOB DELETE FROM ss.items",
+		Sql: "START JOB CROSS TENANT DELETE FROM ss.items",
 	})
 	if connect.CodeOf(jobErr) != connect.CodeUnimplemented {
 		t.Fatalf("StartJob err = %v, want UNIMPLEMENTED", jobErr)

@@ -56,10 +56,11 @@ func FuzzDecodeJobRecord(f *testing.F) {
 			Credential: jobfmt.NoCredential{},
 		},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLCrossTenant{},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 10,
-			FrozenNow:     ids.EpochMicros(100),
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: 0,
+			TargetTableID:     10,
+			FrozenNow:         ids.EpochMicros(100),
 		},
 	}
 	dmlSeed, err := jobfmt.EncodeJobRecord(dmlRec)
@@ -183,10 +184,11 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 			Credential: jobfmt.NoCredential{},
 		},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         jobfmt.DMLCrossTenant{},
-			Statement:     jobfmt.DMLDelete{},
-			TargetTableID: 10,
-			FrozenNow:     ids.EpochMicros(100),
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLDelete{},
+			TargetNamespaceID: 0,
+			TargetTableID:     10,
+			FrozenNow:         ids.EpochMicros(100),
 		},
 	}
 	dmlSeed, err := jobfmt.EncodeJobRecord(dmlRec)

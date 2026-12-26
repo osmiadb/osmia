@@ -356,7 +356,7 @@ func (a *shardApplier) apply(ticket logentry.Ticket, data []byte, cp checkpointe
 				}
 			}
 		} else {
-			if catalogChanged {
+			if catalogChanged || jobOrControl {
 				n.jobs.WakeShard(sh.id, false)
 			}
 			if jobOrControl {

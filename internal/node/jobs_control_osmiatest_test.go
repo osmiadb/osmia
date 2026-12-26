@@ -349,13 +349,15 @@ func TestTenantFenceUnfencePurgeInvokeRealStopBarrier(t *testing.T) {
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{
-				Tenant:       jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid},
-				Registration: jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tok.Sum()},
-				LeaseEpoch:   1,
+				Tenant:                jobfmt.JobTenantRef{TypeID: tn.TypeID(), ID: tid},
+				Registration:          jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: tok.Sum()},
+				LeaseEpoch:            1,
+				CredentialTenantBound: false,
 			},
-			Statement:     jobfmt.DMLUpdate{},
-			TargetTableID: target.ID,
-			FrozenNow:     10,
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: 0,
+			TargetTableID:     target.ID,
+			FrozenNow:         10,
 		},
 	})
 	if err != nil {

@@ -174,10 +174,11 @@ func encodeActiveDML(t *testing.T, jid ids.JobID, scope jobfmt.DMLScope, stmt jo
 		StopSeq:       stopSeq,
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec: jobfmt.DMLJobSpec{
-			Scope:         scope,
-			Statement:     stmt,
-			TargetTableID: target,
-			FrozenNow:     100,
+			Scope:             scope,
+			Statement:         stmt,
+			TargetNamespaceID: 0,
+			TargetTableID:     target,
+			FrozenNow:         100,
 		},
 	})
 	if err != nil {
@@ -442,8 +443,8 @@ func TestTrackerReconcileRebuildsProtectsInflightAndReportsSmallest(t *testing.T
 			t.Fatal(err)
 		}
 		viewData := map[string][]byte{
-			string(kHigh): encodeActiveDML(t, jHigh, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 9}, jobfmt.DMLUpdate{}, 10, 0, 0),
-			string(kLow):  encodeActiveDML(t, jLow, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 12}, jobfmt.DMLInsertSelect{Source: 30}, 10, 0, 0),
+			string(kHigh): encodeActiveDML(t, jHigh, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 9, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, 10, 0, 0),
+			string(kLow):  encodeActiveDML(t, jLow, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 12, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: 30}, 10, 0, 0),
 		}
 		viewFn := emptyView
 		tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
@@ -525,7 +526,7 @@ func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		scope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7}
+		scope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}
 		v := memView{data: map[string][]byte{
 			string(activeHit):   encodeActiveDML(t, jHit, scope, jobfmt.DMLInsertSelect{Source: 10}, 20, 5, 3),
 			string(payloadHit):  []byte("payload"),
@@ -608,7 +609,7 @@ func activeDMLViewAt(t *testing.T, lsn logentry.LSN, ep ids.LeaseEpoch, jobs ...
 		if err != nil {
 			t.Fatal(err)
 		}
-		sc := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep}
+		sc := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep, CredentialTenantBound: false}
 		v.data[string(k)] = encodeActiveDML(t, j, sc, jobfmt.DMLUpdate{}, 10, 0, 0)
 	}
 	return v
@@ -838,7 +839,7 @@ func TestIndeterminateJobHoldsLeaseUntilReconcile(t *testing.T) {
 		return memView{
 			lsn: 9,
 			data: map[string][]byte{
-				string(k6): encodeActiveDML(t, j6, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep5 - 1}, jobfmt.DMLUpdate{}, 20, 0, 0),
+				string(k6): encodeActiveDML(t, j6, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep5 - 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, 20, 0, 0),
 			},
 		}, nil
 	}
@@ -1034,8 +1035,8 @@ func TestReleaseDuringInitialReconcileExcludesKilledJob(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sc1 := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 9}
-		sc2 := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7}
+		sc1 := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 9, CredentialTenantBound: false}
+		sc2 := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 1, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}
 		v := memView{
 			lsn: 5,
 			data: map[string][]byte{
@@ -1243,9 +1244,10 @@ func TestReconcileWrapsCorruptActiveDMLRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	validScope := jobfmt.DMLSingleTenant{
-		Tenant:       jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"},
-		Registration: jobfmt.DMLRegistrationUnbound{},
-		LeaseEpoch:   1,
+		Tenant:                jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"},
+		Registration:          jobfmt.DMLRegistrationUnbound{},
+		LeaseEpoch:            1,
+		CredentialTenantBound: false,
 	}
 	globalScope := jobfmt.DMLGlobal{LeaseEpoch: 1}
 

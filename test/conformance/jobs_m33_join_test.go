@@ -242,11 +242,11 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	// 3. system.statement_stats records execution_count, grpc_code, reason,
 	//    and $name-preserving StatementShapeOf for START JOB statements.
 	const paramTag = "jm.unimpl.param"
-	const wantParamSQL = "START JOB DELETE FROM jm.param WHERE id = $id AND k = ?"
+	const wantParamSQL = "START JOB CROSS TENANT DELETE FROM jm.param WHERE id = $id AND k = ?"
 	for i := int64(1); i <= 2; i++ {
 		_, jerr := admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 			Tag:    paramTag,
-			Sql:    "START JOB DELETE FROM jm.param WHERE id = $id AND k = 1",
+			Sql:    "START JOB CROSS TENANT DELETE FROM jm.param WHERE id = $id AND k = 1",
 			Params: map[string]*osmiav1.Value{"id": int64Value(i)},
 		})
 		if connect.CodeOf(jerr) != connect.CodeUnimplemented {

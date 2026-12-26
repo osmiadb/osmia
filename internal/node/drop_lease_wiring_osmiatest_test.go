@@ -180,10 +180,11 @@ func TestNodeDropCascadeKillsDualTableActiveDMLAndReleasesPartnerLease(t *testin
 			StopSeq:       1,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 			Spec: jobfmt.DMLJobSpec{
-				Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: max(epSrc, epDst)},
-				Statement:     jobfmt.DMLInsertSelect{Source: srcID},
-				TargetTableID: dstID,
-				FrozenNow:     10,
+				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: max(epSrc, epDst), CredentialTenantBound: false},
+				Statement:         jobfmt.DMLInsertSelect{Source: srcID},
+				TargetNamespaceID: 0,
+				TargetTableID:     dstID,
+				FrozenNow:         10,
 			},
 		})
 		if err != nil {
@@ -366,10 +367,11 @@ func TestNodeTermResetProtectsLiveJobAndCancelsRegistration(t *testing.T) {
 				StopSeq:       0,
 				Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 				Spec: jobfmt.DMLJobSpec{
-					Scope:         jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep1},
-					Statement:     jobfmt.DMLUpdate{},
-					TargetTableID: tblID,
-					FrozenNow:     10,
+					Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: ep1, CredentialTenantBound: false},
+					Statement:         jobfmt.DMLUpdate{},
+					TargetNamespaceID: 0,
+					TargetTableID:     tblID,
+					FrozenNow:         10,
 				},
 			})
 			if err != nil {

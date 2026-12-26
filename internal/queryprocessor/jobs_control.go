@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -59,6 +61,9 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 	defer release()
 
 	_, hasTenant := tn.Get()
+	if !hasTenant && fence.Has() {
+		return ControlJobResult{}, dberr.New(reasons.InvalidRequest, "a ControlJob request without a tenant cannot carry a fence_token")
+	}
 	var tenantShard Shard
 	if hasTenant {
 		id, _ := tn.Get()
@@ -97,7 +102,7 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 		if err != nil {
 			return ControlJobResult{}, err
 		}
-		found, err := hasJobOnShard(ctx, tenantShard, owner, jobID)
+		found, err := locateJobOnShard(ctx, tenantShard, owner, tn, false, p.sharedRefs.IsMultiShard(), jobID)
 		if err != nil {
 			return ControlJobResult{}, err
 		}
@@ -105,7 +110,7 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 			return ControlJobResult{}, jobNotFoundErr(jobID)
 		}
 		metaProc, _ := metaProcessorOf(p)
-		return controlJobOnShard(ctx, p, owner, metaProc, tn, parsed, jc, jobID, cap, lp, authSnap)
+		return controlJobOnShard(ctx, p, owner, metaProc, tn, fence, parsed, jc, jobID, cap, lp, authSnap)
 	}
 
 	jobID, err := evalJobControlID(p, ctx, parsed, jc, params)
@@ -114,14 +119,14 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 	}
 	metaProc, hasMeta := metaProcessorOf(p)
 	if !p.sharedRefs.IsMultiShard() {
-		found, err := hasJobOnShard(ctx, nil, metaProc, jobID)
+		found, err := locateJobOnShard(ctx, nil, metaProc, tenant.Key{}, true, false, jobID)
 		if err != nil {
 			return ControlJobResult{}, err
 		}
 		if !found {
 			return ControlJobResult{}, jobNotFoundErr(jobID)
 		}
-		return controlJobOnShard(ctx, p, metaProc, metaProc, tenant.Key{}, parsed, jc, jobID, cap, lp, authSnap)
+		return controlJobOnShard(ctx, p, metaProc, metaProc, tenant.Key{}, fence, parsed, jc, jobID, cap, lp, authSnap)
 	}
 
 	globalShard := p.router.Global()
@@ -131,19 +136,19 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 			globalProc = sp
 		}
 	}
-	metaFound, metaErr := hasJobOnShard(ctx, p.router.Meta(), metaProc, jobID)
+	metaFound, metaErr := locateJobOnShard(ctx, p.router.Meta(), metaProc, tenant.Key{}, true, true, jobID)
 	if metaFound && metaErr == nil {
 		if !hasMeta {
 			return ControlJobResult{}, dberr.New(reasons.LeaderUnavailable, "the meta shard leader is unavailable")
 		}
-		return controlJobOnShard(ctx, p, metaProc, metaProc, tenant.Key{}, parsed, jc, jobID, cap, lp, authSnap)
+		return controlJobOnShard(ctx, p, metaProc, metaProc, tenant.Key{}, fence, parsed, jc, jobID, cap, lp, authSnap)
 	}
-	globalFound, globalErr := hasJobOnShard(ctx, globalShard, globalProc, jobID)
+	globalFound, globalErr := locateJobOnShard(ctx, globalShard, globalProc, tenant.Key{}, false, true, jobID)
 	if globalFound && globalErr == nil {
 		if globalProc == nil {
 			return ControlJobResult{}, dberr.New(reasons.LeaderUnavailable, "the global shard leader is unavailable")
 		}
-		return controlJobOnShard(ctx, p, globalProc, metaProc, tenant.Key{}, parsed, jc, jobID, cap, lp, authSnap)
+		return controlJobOnShard(ctx, p, globalProc, metaProc, tenant.Key{}, fence, parsed, jc, jobID, cap, lp, authSnap)
 	}
 	if errors.Is(metaErr, context.Canceled) || errors.Is(metaErr, context.DeadlineExceeded) {
 		return ControlJobResult{}, metaErr
@@ -201,7 +206,46 @@ func evalJobControlID(p *Processor, ctx context.Context, parsed *syntax.Parsed, 
 	return jid, nil
 }
 
-func hasJobOnShard(ctx context.Context, sh Shard, proc *Processor, jobID ids.JobID) (bool, error) {
+func jobProbeKeys(tn tenant.Key, isMeta, multiShard bool, jobID ids.JobID) ([][]byte, error) {
+	if _, hasTenant := tn.Get(); hasTenant {
+		ktn := keyspaceTenantOf(tn)
+		activeKey, err := keyspace.ActiveDmlJobKey(ktn, jobID)
+		if err != nil {
+			return nil, err
+		}
+		termKey, err := keyspace.TenantJobKey(ktn, jobID)
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{activeKey, termKey}, nil
+	}
+	if isMeta && multiShard {
+		return [][]byte{keyspace.JobKey(jobID)}, nil
+	}
+	activeKey, err := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jobID)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{activeKey, keyspace.JobKey(jobID)}, nil
+}
+
+func locateJobOnShard(ctx context.Context, sh Shard, proc *Processor, tn tenant.Key, isMeta, multiShard bool, jobID ids.JobID) (bool, error) {
+	keysToCheck, err := jobProbeKeys(tn, isMeta, multiShard, jobID)
+	if err != nil {
+		return false, err
+	}
+	checkView := func(v View) (bool, error) {
+		for _, k := range keysToCheck {
+			_, found, gerr := v.Get(k)
+			if gerr != nil {
+				return false, errors.Join(gerr, v.Close())
+			}
+			if found {
+				return true, v.Close()
+			}
+		}
+		return false, v.Close()
+	}
 	if proc != nil {
 		lsn, err := proc.readLSN(ctx)
 		if err != nil {
@@ -214,8 +258,7 @@ func hasJobOnShard(ctx context.Context, sh Shard, proc *Processor, jobID ids.Job
 		if err != nil {
 			return false, snapshots.StateStopped()
 		}
-		_, found, err := v.Get(keyspace.JobKey(jobID))
-		return found, errors.Join(err, v.Close())
+		return checkView(v)
 	}
 	if sh == nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
@@ -233,14 +276,67 @@ func hasJobOnShard(ctx context.Context, sh Shard, proc *Processor, jobID ids.Job
 	if err != nil {
 		return false, snapshots.StateStopped()
 	}
-	_, found, err := v.Get(keyspace.JobKey(jobID))
-	return found, errors.Join(err, v.Close())
+	return checkView(v)
+}
+
+type jobRecordLoc struct {
+	key    []byte
+	active bool
+	ktn    keyspace.Tenant
+}
+
+func readControlJobInTx(tx *txn.Tx, tn tenant.Key, isMeta, multiShard bool, jobID ids.JobID) (jobfmt.JobRecord, jobRecordLoc, bool, error) {
+	if _, hasTenant := tn.Get(); hasTenant {
+		ktn := keyspaceTenantOf(tn)
+		activeKey, err := keyspace.ActiveDmlJobKey(ktn, jobID)
+		if err != nil {
+			return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+		}
+		if raw, found, err := tx.Get(nil, activeKey); err != nil {
+			return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+		} else if found {
+			rec, derr := jobfmt.DecodeJobRecord(raw)
+			return rec, jobRecordLoc{key: activeKey, active: true, ktn: ktn}, derr == nil, derr
+		}
+		termKey, err := keyspace.TenantJobKey(ktn, jobID)
+		if err != nil {
+			return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+		}
+		if raw, found, err := tx.Get(nil, termKey); err != nil {
+			return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+		} else if found {
+			rec, derr := jobfmt.DecodeJobRecord(raw)
+			return rec, jobRecordLoc{key: termKey, active: false, ktn: ktn}, derr == nil, derr
+		}
+		var zero jobfmt.JobRecord
+		return zero, jobRecordLoc{}, false, nil
+	}
+	if !isMeta || !multiShard {
+		activeKey, err := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jobID)
+		if err != nil {
+			return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+		}
+		if raw, found, err := tx.Get(nil, activeKey); err != nil {
+			return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+		} else if found {
+			rec, derr := jobfmt.DecodeJobRecord(raw)
+			return rec, jobRecordLoc{key: activeKey, active: true, ktn: keyspace.NoTenant()}, derr == nil, derr
+		}
+	}
+	jobKey := keyspace.JobKey(jobID)
+	raw, found, err := tx.Get(nil, jobKey)
+	if err != nil || !found {
+		return jobfmt.JobRecord{}, jobRecordLoc{}, false, err
+	}
+	rec, err := jobfmt.DecodeJobRecord(raw)
+	return rec, jobRecordLoc{key: jobKey, active: false, ktn: keyspace.NoTenant()}, err == nil, err
 }
 
 func controlJobOnShard(
 	ctx context.Context,
 	entry, owner, metaProc *Processor,
 	tn tenant.Key,
+	fence fencetoken.Digest,
 	parsed *syntax.Parsed,
 	jc *syntax.JobControl,
 	jobID ids.JobID,
@@ -257,7 +353,7 @@ func controlJobOnShard(
 	}
 	var seen logentry.LSN
 	for {
-		res, found, err := controlJobOnce(ctx, owner, metaProc, tn, parsed, jc, jobID, cap, lp, authSnap, seen)
+		res, found, err := controlJobOnce(ctx, owner, metaProc, tn, fence, parsed, jc, jobID, cap, lp, authSnap, seen)
 		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue
@@ -276,6 +372,7 @@ func controlJobOnce(
 	ctx context.Context,
 	owner, metaProc *Processor,
 	tn tenant.Key,
+	fence fencetoken.Digest,
 	parsed *syntax.Parsed,
 	jc *syntax.JobControl,
 	jobID ids.JobID,
@@ -304,7 +401,12 @@ func controlJobOnce(
 		}
 	}()
 
-	rec, exists, err := readMetaJobInTx(tx, jobID)
+	multiShard := owner.sharedRefs.IsMultiShard()
+	isMeta := owner == metaProc && (!multiShard || owner.router.Meta() == nil || func() bool {
+		mp, ok := owner.router.Meta().Processor()
+		return ok && mp == owner
+	}())
+	rec, loc, exists, err := readControlJobInTx(tx, tn, isMeta, multiShard, jobID)
 	if err != nil || !exists {
 		return ControlJobResult{}, exists, err
 	}
@@ -359,6 +461,7 @@ func controlJobOnce(
 	kind := rec.Spec.Kind()
 	state := rec.State()
 	full := diskfull.IsFull(owner.diskFull)
+	_, hasTenant := tn.Get()
 	switch jc.Op {
 	case syntax.JobControlPause:
 		switch state {
@@ -376,7 +479,11 @@ func controlJobOnce(
 			if err := closeTx(); err != nil {
 				return ControlJobResult{}, true, err
 			}
-			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: stopSeq}, snapCatalog); err != nil {
+			var barrierLSN logentry.LSN
+			if kind == jobfmt.JobKindDDL {
+				barrierLSN = snapCatalog
+			}
+			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: stopSeq}, barrierLSN); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			return ControlJobResult{State: jobfmt.JobStatePaused.String(), Changed: false}, true, nil
@@ -388,15 +495,16 @@ func controlJobOnce(
 					return ControlJobResult{}, true, err
 				}
 				newStopSeq = stop
+			} else if newStopSeq < math.MaxUint64 {
+				newStopSeq++
 			}
 			rec.StopSeq = newStopSeq
 			rec.Status = jobfmt.StatusPaused{}
-			jobKey := keyspace.JobKey(jobID)
 			encoded, err := jobfmt.EncodeJobRecord(rec)
 			if err != nil {
 				return ControlJobResult{}, true, dberr.Internal(err)
 			}
-			if err := tx.Put(jobKey, encoded); err != nil {
+			if err := tx.Put(loc.key, encoded); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			audits, err := jobControlAudits(owner, parsed, tn, jobID)
@@ -410,16 +518,32 @@ func controlJobOnce(
 				privileges: privs,
 				audits:     audits,
 			}
+			sendFn := owner.adj.Commit
+			if hasTenant && fence.Has() {
+				f := fence
+				base := sendFn
+				sendFn = func(c context.Context, creq commitrequest.Request) (commitrequest.Answer, error) {
+					creq.Tenant = sharedrefs.RefTenant(tn)
+					creq.FencePrecondition = &commitrequest.FencePrecondition{Token: f}
+					return base(c, creq)
+				}
+			}
 			txOpen = false
-			cr, err := owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStatePaused})
+			cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStatePaused})
 			if err != nil {
+				if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
+					return ControlJobResult{}, true, owner.fenceError(tn, err)
+				}
 				return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 			}
-			commitLSN := snapCatalog
-			if cr.committed {
-				commitLSN = cr.catalogVersion
+			var barrierLSN logentry.LSN
+			if kind == jobfmt.JobKindDDL {
+				barrierLSN = snapCatalog
+				if cr.committed {
+					barrierLSN = cr.catalogVersion
+				}
 			}
-			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: newStopSeq}, commitLSN); err != nil {
+			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: newStopSeq}, barrierLSN); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			return ControlJobResult{State: jobfmt.JobStatePaused.String(), Changed: true}, true, nil
@@ -456,15 +580,24 @@ func controlJobOnce(
 				return ControlJobResult{}, true, err
 			}
 			newStopSeq = stop
+		} else if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
+			if sc, isSingle := dmlSpec.Scope.(jobfmt.DMLSingleTenant); isSingle {
+				if fence.Has() {
+					sc.Registration = jobfmt.DMLRegistrationBoundTenant{FenceTokenSHA256: fence.Sum()}
+				} else {
+					sc.Registration = jobfmt.DMLRegistrationUnbound{}
+				}
+				dmlSpec.Scope = sc
+				rec.Spec = dmlSpec
+			}
 		}
 		rec.StopSeq = newStopSeq
 		rec.Status = jobfmt.StatusRunning{}
-		jobKey := keyspace.JobKey(jobID)
 		encoded, err := jobfmt.EncodeJobRecord(rec)
 		if err != nil {
 			return ControlJobResult{}, true, dberr.Internal(err)
 		}
-		if err := tx.Put(jobKey, encoded); err != nil {
+		if err := tx.Put(loc.key, encoded); err != nil {
 			return ControlJobResult{}, true, err
 		}
 		audits, err := jobControlAudits(owner, parsed, tn, jobID)
@@ -478,9 +611,22 @@ func controlJobOnce(
 			privileges: privs,
 			audits:     audits,
 		}
+		sendFn := owner.adj.Commit
+		if hasTenant && loc.active {
+			f := fence
+			base := sendFn
+			sendFn = func(c context.Context, creq commitrequest.Request) (commitrequest.Answer, error) {
+				creq.Tenant = sharedrefs.RefTenant(tn)
+				creq.FencePrecondition = &commitrequest.FencePrecondition{Token: f}
+				return base(c, creq)
+			}
+		}
 		txOpen = false
-		_, err = owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateRunning})
+		_, err = owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateRunning})
 		if err != nil {
+			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
+				return ControlJobResult{}, true, owner.fenceError(tn, err)
+			}
 			return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 		}
 		return ControlJobResult{State: jobfmt.JobStateRunning.String(), Changed: true}, true, nil
@@ -491,7 +637,11 @@ func controlJobOnce(
 			if err := closeTx(); err != nil {
 				return ControlJobResult{}, true, err
 			}
-			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, snapCatalog); err != nil {
+			var barrierLSN logentry.LSN
+			if kind == jobfmt.JobKindDDL {
+				barrierLSN = snapCatalog
+			}
+			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: false}, true, nil
@@ -505,21 +655,64 @@ func controlJobOnce(
 		default:
 			return ControlJobResult{}, true, invalidJobStateErr(jc.Op, jobID, state)
 		}
+		var dmlTableToRelease ids.ObjectID
+		termKey := loc.key
 		if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
 			if err := exec.AbortOnlineDDL(tx, ddlSpec.TableID, jobID); err != nil {
 				return ControlJobResult{}, true, err
+			}
+		} else if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML && loc.active {
+			dmlTableToRelease = dmlSpec.TargetTableID
+			payloadKey, perr := keyspace.JobPayloadKey(loc.ktn, jobID)
+			if perr != nil {
+				return ControlJobResult{}, true, dberr.Internal(perr)
+			}
+			cursorKey, cerr := keyspace.JobRowCursorKey(loc.ktn, jobID)
+			if cerr != nil {
+				return ControlJobResult{}, true, dberr.Internal(cerr)
+			}
+			// Always point-read 0x2b(0x02) so concurrent chunk progress conflicts cleanly.
+			rawCur, hasCur, gerr := tx.Get(nil, cursorKey)
+			if gerr != nil {
+				return ControlJobResult{}, true, gerr
+			}
+			if hasCur {
+				cur, derr := jobfmt.DecodeJobRowCursor(rawCur)
+				if derr != nil {
+					return ControlJobResult{}, true, dberr.Internal(derr)
+				}
+				rec.ProcessedRows = cur.ProcessedRows
+			}
+			if derr := tx.Delete(loc.key); derr != nil {
+				return ControlJobResult{}, true, derr
+			}
+			if derr := tx.Delete(payloadKey); derr != nil {
+				return ControlJobResult{}, true, derr
+			}
+			if hasCur {
+				if derr := tx.Delete(cursorKey); derr != nil {
+					return ControlJobResult{}, true, derr
+				}
+			}
+			if loc.ktn.HasTenant() {
+				tk, terr := keyspace.TenantJobKey(loc.ktn, jobID)
+				if terr != nil {
+					return ControlJobResult{}, true, dberr.Internal(terr)
+				}
+				termKey = tk
+			} else {
+				termKey = keyspace.JobKey(jobID)
 			}
 		}
 		if rec.StopSeq < math.MaxUint64 {
 			rec.StopSeq++
 		}
 		rec.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicros(math.MaxInt64)}
-		jobKey := keyspace.JobKey(jobID)
 		placeholder, err := jobfmt.EncodeJobRecord(rec)
 		if err != nil {
 			return ControlJobResult{}, true, dberr.Internal(err)
 		}
-		if err := tx.Put(jobKey, placeholder); err != nil {
+		if err := tx.Put(termKey, placeholder); err != nil {
 			return ControlJobResult{}, true, err
 		}
 		audits, err := jobControlAudits(owner, parsed, tn, jobID)
@@ -533,21 +726,44 @@ func controlJobOnce(
 			privileges: privs,
 			audits:     audits,
 		}
-		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, stampJobSend(owner.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
+		sendFn := stampJobSend(owner.adj.Commit, termKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
 			r := rec
 			r.Status = jobfmt.StatusKilled{FinishedAt: at}
 			return r, nil
-		}), commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateKilled})
+		})
+		if hasTenant && fence.Has() {
+			f := fence
+			base := sendFn
+			sendFn = func(c context.Context, creq commitrequest.Request) (commitrequest.Answer, error) {
+				creq.Tenant = sharedrefs.RefTenant(tn)
+				creq.FencePrecondition = &commitrequest.FencePrecondition{Token: f}
+				return base(c, creq)
+			}
+		}
+		txOpen = false
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateKilled})
 		if err != nil {
+			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
+				return ControlJobResult{}, true, owner.fenceError(tn, err)
+			}
 			return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 		}
-		commitLSN := snapCatalog
-		if cr.committed {
-			commitLSN = cr.catalogVersion
+		var barrierLSN logentry.LSN
+		if kind == jobfmt.JobKindDDL {
+			barrierLSN = snapCatalog
+			if cr.committed {
+				barrierLSN = cr.catalogVersion
+			}
 		}
-		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, commitLSN); err != nil {
+		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
 			return ControlJobResult{}, true, err
+		}
+		if dmlTableToRelease != 0 && owner.leases != nil {
+			if lerr := owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, []ids.ObjectID{dmlTableToRelease}, nil); lerr != nil && owner.logger != nil {
+				owner.logger.Debug(ctx, "table job lease release failed after KILL JOB",
+					slog.Any("job_id", dberr.IdentOf(jobID)),
+					slog.Any("error", leaseSyncErrMsg(lerr)))
+			}
 		}
 		return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: true}, true, nil
 	default:
@@ -556,10 +772,19 @@ func controlJobOnce(
 }
 
 func jobMatchesScope(spec jobfmt.JobSpec, tn tenant.Key) bool {
-	_, hasTenant := tn.Get()
-	switch spec.(type) {
+	tnID, hasTenant := tn.Get()
+	switch sp := spec.(type) {
 	case jobfmt.DDLJobSpec:
 		return !hasTenant
+	case jobfmt.DMLJobSpec:
+		switch sc := sp.Scope.(type) {
+		case jobfmt.DMLSingleTenant:
+			return hasTenant && sc.Tenant.TypeID == tn.TypeID() && sc.Tenant.ID == tnID
+		case jobfmt.DMLGlobal, jobfmt.DMLCrossTenant:
+			return !hasTenant
+		default:
+			return false
+		}
 	default:
 		return false
 	}
@@ -595,6 +820,71 @@ func authorizeJobControlRecord(
 			return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivAlter, sp.NamespaceID)}, canSeeJobs, nil
 		}
 		return false, nil, canSeeJobs, nil
+	case jobfmt.DMLJobSpec:
+		names := catalog.NewNameCache(metaScan)
+		d, found, derr := catalog.Get(func(k []byte) ([]byte, bool, error) {
+			var out []byte
+			var hit bool
+			serr := metaScan(k, codec.KeyAfter(k), func(gk, gv []byte) error {
+				if slices.Equal(gk, k) {
+					out = slices.Clone(gv)
+					hit = true
+				}
+				return nil
+			})
+			return out, hit, serr
+		}).Descriptor(sp.TargetTableID)
+		if derr != nil {
+			return false, nil, canSeeJobs, derr
+		}
+		if !found {
+			// Dropped table fallback: require ALL or DROP on the target namespace.
+			if sp.TargetNamespaceID == 0 {
+				return false, nil, canSeeJobs, nil
+			}
+			schemaName, sfound, serr := names.Schema(sp.TargetNamespaceID)
+			if serr != nil || !sfound {
+				return false, nil, canSeeJobs, serr
+			}
+			schemaTarget := authz.SchemaTarget(schemaName)
+			if authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAll, Target: schemaTarget}) {
+				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivAll, sp.TargetNamespaceID)}, canSeeJobs, nil
+			}
+			if authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: schemaTarget}) {
+				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivDrop, sp.TargetNamespaceID)}, canSeeJobs, nil
+			}
+			return false, nil, canSeeJobs, nil
+		}
+		tbl, isTbl := d.(*catalog.Table)
+		if !isTbl {
+			return false, nil, canSeeJobs, nil
+		}
+		schemaName, objName, _, ofound, oerr := names.Object(sp.TargetNamespaceID, tbl.ID, catalog.KindTable)
+		if oerr != nil || !ofound {
+			return false, nil, canSeeJobs, oerr
+		}
+		target := authz.TableTarget(schemaName, objName)
+		dmlPriv := authz.PrivUpdate
+		if _, isDel := sp.Statement.(jobfmt.DMLDelete); isDel {
+			dmlPriv = authz.PrivDelete
+		}
+		if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: dmlPriv, Target: target}) {
+			return false, nil, canSeeJobs, nil
+		}
+		if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: target}) {
+			return false, nil, canSeeJobs, nil
+		}
+		outPrivs := []idempotency.PrivilegeEntry{
+			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, dmlPriv, sp.TargetNamespaceID, tbl.ID),
+			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivJob, sp.TargetNamespaceID, tbl.ID),
+		}
+		if _, isCross := sp.Scope.(jobfmt.DMLCrossTenant); isCross && tbl.HasTenant() {
+			if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(tbl.TenantTypeID())}) {
+				return false, nil, canSeeJobs, nil
+			}
+			outPrivs = append(outPrivs, idempotency.TenantTypePrivilege(authz.PrivAnyTenant, tbl.TenantTypeID()))
+		}
+		return true, outPrivs, canSeeJobs, nil
 	default:
 		return false, nil, canSeeJobs, nil
 	}

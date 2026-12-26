@@ -164,7 +164,9 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			invalid("Query of DROP OUTBOX", query("DROP OUTBOX FROM GLOBAL"))
 			invalid("Control of PAUSE JOB", control("PAUSE JOB 'j'"))
 			invalid("Control of CREATE TABLE", control("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
-			unbuilt("StartJob of START JOB DELETE with a tenant ID", startJob("a", "START JOB DELETE FROM t WHERE id > 0"))
+			if got := startJobDryRun("a", "START JOB DELETE FROM t WHERE id > 0"); got.code != 0 {
+				t.Errorf("StartJob dry_run of START JOB DELETE with a tenant ID = %v, want a response", got)
+			}
 			if got := startJobDryRun("", "START JOB ALTER TABLE t ADD INDEX (tn)"); got.code != 0 {
 				t.Errorf("StartJob dry_run of START JOB ALTER TABLE ADD INDEX = %v, want a response", got)
 			}
@@ -172,7 +174,9 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 				t.Errorf("StartJob dry_run of START JOB ALTER TABLE ADD CHECK = %v, want a response", got)
 			}
 			unbuilt("StartJob of START JOB CROSS TENANT", startJob("", "START JOB CROSS TENANT DELETE FROM t"))
-			unbuilt("Query of EXPLAIN START JOB DELETE", queryIn("a", "EXPLAIN START JOB DELETE FROM t"))
+			if got := queryIn("a", "EXPLAIN START JOB DELETE FROM t"); got.code != 0 {
+				t.Errorf("Query of EXPLAIN START JOB DELETE = %v, want a response", got)
+			}
 			if got := controlJob("a", "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {
 				t.Errorf("ControlJob of PAUSE JOB with a tenant ID = %v, want NOT_FOUND with OBJECT_NOT_FOUND", got)
 			}

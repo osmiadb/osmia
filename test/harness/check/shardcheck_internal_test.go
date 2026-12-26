@@ -813,7 +813,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 			StartedAt:     1,
 			StopSeq:       0,
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetTableID: 10, FrozenNow: 1},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetNamespaceID: 0, TargetTableID: 10, FrozenNow: 1},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -841,7 +841,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 	cursorTn, _ := keyspace.JobRowCursorKey(tn, jid)
 	stmtTn, _ := keyspace.JobStatementKey(tn, jid)
 	termTn, _ := keyspace.TenantJobKey(tn, jid)
-	singleScope := jobfmt.DMLSingleTenant{Tenant: tRef, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 2}
+	singleScope := jobfmt.DMLSingleTenant{Tenant: tRef, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 2, CredentialTenantBound: false}
 	if vs := check(tenantShard,
 		logentry.TableDelete{Key: activeTn},
 		logentry.TableDelete{Key: payloadTn},

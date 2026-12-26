@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 func putJobRecord(t *testing.T, s *state, rec jobfmt.JobRecord) {
@@ -149,8 +150,13 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 	if got := read(t, systemviews.Jobs, c1); len(got) != 0 {
 		t.Fatalf("mode 1 returned DDL rows: %v", got)
 	}
-	if !slices.Equal(seenModes, []catalog.QueryMode{catalog.ModeNoTenant, catalog.ModeCrossTenant, catalog.ModeTenant}) {
-		t.Fatalf("SystemJobsLookup saw modes %v", seenModes)
+	wantModes := []catalog.QueryMode{
+		catalog.ModeNoTenant, catalog.ModeNoTenant,
+		catalog.ModeCrossTenant, catalog.ModeCrossTenant, catalog.ModeCrossTenant,
+		catalog.ModeTenant, catalog.ModeTenant,
+	}
+	if !slices.Equal(seenModes, wantModes) {
+		t.Fatalf("SystemJobsLookup saw modes %v, want %v", seenModes, wantModes)
 	}
 
 	// Nil SystemJobsLookup fails closed instead of falling back to c.Look.
@@ -228,7 +234,7 @@ func TestSystemJobsErrorsAndAccountCheck(t *testing.T) {
 		t.Fatal("corrupt job record succeeded, want error")
 	}
 
-	if _, err := jobMatchesMode(nil, catalog.ModeNoTenant); err == nil {
+	if _, err := jobMatchesMode(nil, catalog.ModeNoTenant, tenant.Key{}); err == nil {
 		t.Fatal("jobMatchesMode(nil) succeeded, want error")
 	}
 }

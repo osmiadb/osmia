@@ -801,9 +801,19 @@ type DMLJobSpec struct {
 	// cross-tenant DML jobs.
 	//
 	// Skip: new message unread by old binaries.
-	LeaseEpoch    uint64 `protobuf:"varint,9,opt,name=lease_epoch,json=leaseEpoch,proto3" json:"lease_epoch,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	LeaseEpoch uint64 `protobuf:"varint,9,opt,name=lease_epoch,json=leaseEpoch,proto3" json:"lease_epoch,omitempty"`
+	// True when a single-tenant DML job was registered by a tenant-bound JWT,
+	// independent of fence-token binding (registration_scope).
+	//
+	// Skip: new message unread by old binaries.
+	CredentialTenantBound bool `protobuf:"varint,10,opt,name=credential_tenant_bound,json=credentialTenantBound,proto3" json:"credential_tenant_bound,omitempty"`
+	// Namespace ID of target_table_id at registration time, used for ControlJob
+	// namespace ALL/DROP fallback after the target table is dropped.
+	//
+	// Skip: new message unread by old binaries.
+	TargetNamespaceId uint64 `protobuf:"varint,11,opt,name=target_namespace_id,json=targetNamespaceId,proto3" json:"target_namespace_id,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *DMLJobSpec) Reset() {
@@ -895,6 +905,20 @@ func (x *DMLJobSpec) GetFrozenNowUnixMicros() int64 {
 func (x *DMLJobSpec) GetLeaseEpoch() uint64 {
 	if x != nil {
 		return x.LeaseEpoch
+	}
+	return 0
+}
+
+func (x *DMLJobSpec) GetCredentialTenantBound() bool {
+	if x != nil {
+		return x.CredentialTenantBound
+	}
+	return false
+}
+
+func (x *DMLJobSpec) GetTargetNamespaceId() uint64 {
+	if x != nil {
+		return x.TargetNamespaceId
 	}
 	return 0
 }
@@ -1653,7 +1677,7 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"T\n" +
 	"\x0fFailedTenantRef\x12$\n" +
 	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
-	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"\x8d\x04\n" +
+	"\ttenant_id\x18\x02 \x01(\tR\btenantId\"\xf5\x04\n" +
 	"\n" +
 	"DMLJobSpec\x12.\n" +
 	"\x05scope\x18\x01 \x01(\x0e2\x18.internal.v1.DMLJobScopeR\x05scope\x12P\n" +
@@ -1665,7 +1689,10 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\x18bound_fence_token_sha256\x18\a \x01(\fH\x01R\x15boundFenceTokenSha256\x88\x01\x01\x123\n" +
 	"\x16frozen_now_unix_micros\x18\b \x01(\x03R\x13frozenNowUnixMicros\x12\x1f\n" +
 	"\vlease_epoch\x18\t \x01(\x04R\n" +
-	"leaseEpochB\x12\n" +
+	"leaseEpoch\x126\n" +
+	"\x17credential_tenant_bound\x18\n" +
+	" \x01(\bR\x15credentialTenantBound\x12.\n" +
+	"\x13target_namespace_id\x18\v \x01(\x04R\x11targetNamespaceIdB\x12\n" +
 	"\x10_source_table_idB\x1b\n" +
 	"\x19_bound_fence_token_sha256\"F\n" +
 	"\x0fNamedParamValue\x12\x12\n" +

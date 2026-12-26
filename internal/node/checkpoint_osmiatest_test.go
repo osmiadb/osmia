@@ -97,76 +97,6 @@ func (d hookDir) Sync() error {
 	return d.Dir.Sync()
 }
 
-// TestTheApplyBoundsTheCommitLogWhenTheTaskDoesNotRun verifies that the apply
-// fallback bounds pending WAL bytes at four times Config.Amount both when the
-// checkpoint stage is held and when the stage is waiting in step 2 before turn.
-func TestTheApplyBoundsTheCommitLogWhenTheTaskDoesNotRun(t *testing.T) {
-	t.Run("stage_held", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			entries, size := sizedEntries(t, 40)
-			s := openSlowCheckpointAt(t, 4*size)
-			defer pauseBackgroundTasks(s.n.o.Executor)()
-			defer s.n.checkpointer.HoldStage()()
-			limit := 4 * 4 * size
-			var most int64
-			for _, data := range entries[2:] {
-				if err := s.apply(t.Context(), data); err != nil {
-					t.Fatal(err)
-				}
-				synctest.Wait()
-				most = max(most, s.n.checkpointer.Pending())
-			}
-			if most >= limit || most <= limit/2 {
-				t.Errorf("the CommitLog held up to %d bytes that wait for a checkpoint, want under the limit of %d and over half of it", most, limit)
-			}
-			if err := s.n.Close(t.Context(), true); err != nil {
-				t.Fatalf("close the node: %v", err)
-			}
-		})
-	})
-
-	t.Run("stage_waiting_in_step_2", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			entries, size := sizedEntries(t, 40)
-			s := openSlowCheckpointAt(t, 4*size)
-			defer pauseBackgroundTasks(s.n.o.Executor)()
-
-			inStep2 := make(chan struct{})
-			releaseStep2 := make(chan struct{})
-			var enteredOnce, releaseOnce sync.Once
-			endStep2 := func() { releaseOnce.Do(func() { close(releaseStep2) }) }
-			defer endStep2()
-			s.n.checkpointer.SetAfterCutHook(func() {
-				enteredOnce.Do(func() {
-					close(inStep2)
-					<-releaseStep2
-				})
-			})
-			s.n.checkpointer.TriggerNow()
-			<-inStep2
-
-			limit := 4 * 4 * size
-			var most int64
-			for _, data := range entries[2:] {
-				if err := s.apply(t.Context(), data); err != nil {
-					t.Fatal(err)
-				}
-				synctest.Wait()
-				most = max(most, s.n.checkpointer.Pending())
-			}
-			if most >= limit || most <= limit/2 {
-				t.Errorf("the CommitLog held up to %d bytes while stage waited in step 2, want under the limit of %d and over half of it", most, limit)
-			}
-			endStep2()
-			s.n.checkpointer.SetAfterCutHook(nil)
-			s.n.o.Executor.RunUntilQuiet()
-			if err := s.n.Close(t.Context(), true); err != nil {
-				t.Fatalf("close the node: %v", err)
-			}
-		})
-	})
-}
-
 // TestApplyCompletesWhileCommitLogUnlinkSyncBlocks verifies that Checkpointed
 // runs outside applyMu so a CommitLog unlink/dirsync stall does not block
 // shard Apply.
@@ -451,133 +381,6 @@ func appendCommittedToShard(t *testing.T, sh *shardUnit, data []byte) logentry.T
 	return ticket
 }
 
-// TestAfterApplyFallbackAndStageFinishTogether covers a held apply where the
-// stage waits for that ticket while pending bytes grow to 4x Config.Amount,
-// both for one shard and for two shards entering the fallback concurrently.
-func TestAfterApplyFallbackAndStageFinishTogether(t *testing.T) {
-	t.Run("single_shard", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			entries, size := sizedEntries(t, 24)
-			amount := 4 * size
-			s := openSlowCheckpointAt(t, amount)
-			applyEntered := make(chan struct{})
-			releaseApply := make(chan struct{})
-			var enterOnce, releaseOnce sync.Once
-			endApply := func() { releaseOnce.Do(func() { close(releaseApply) }) }
-			defer endApply()
-			beforeHook := func(sh *shardUnit, lsn logentry.LSN) {
-				if sh == s.n.global && lsn == 3 {
-					enterOnce.Do(func() { close(applyEntered) })
-					<-releaseApply
-				}
-			}
-			s.n.hooks.beforeApply.Store(&beforeHook)
-			defer s.n.hooks.beforeApply.Store(nil)
-
-			appendCommittedToShard(t, s.n.global, entries[2])
-			<-applyEntered
-
-			afterCut := make(chan struct{})
-			var cutOnce sync.Once
-			s.n.checkpointer.SetAfterCutHook(func() {
-				cutOnce.Do(func() { close(afterCut) })
-			})
-			s.n.checkpointer.TriggerNow()
-			<-afterCut
-			synctest.Wait()
-
-			// Raise pending bytes past 4 * amount while entry 3 is held.
-			for _, data := range entries[3:] {
-				appendCommittedToShard(t, s.n.global, data)
-			}
-			if got := s.n.checkpointer.Pending(); got < 4*amount {
-				t.Fatalf("pending = %d, want >= %d", got, 4*amount)
-			}
-			endApply()
-			s.n.checkpointer.SetAfterCutHook(nil)
-			s.n.o.Executor.RunUntilQuiet()
-			if got := s.n.checkpointer.Pending(); got != 0 {
-				t.Fatalf("PendingBytes after fallback and stage finished = %d, want 0", got)
-			}
-			if err := s.n.Close(t.Context(), true); err != nil {
-				t.Fatalf("Close: %v", err)
-			}
-		})
-	})
-
-	t.Run("two_shards", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			entries, size := sizedEntries(t, 24)
-			amount := 4 * size
-			h, _, _ := testHalter()
-			n, err := Open(withExecutor(t, Options{
-				FS:               vfs.NewMem(),
-				Dir:              "data",
-				Clock:            clock.NewVirtual(clock.Real{}),
-				Stop:             h.Stop,
-				CheckpointAmount: amount,
-				SegmentSize:      64 << 20,
-			}))
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			sh1 := n.byID[ids.ShardID("shard_1")]
-			if sh1 == nil {
-				t.Fatal("missing shard_1")
-			}
-			enteredGlobal := make(chan struct{})
-			enteredSh1 := make(chan struct{})
-			release := make(chan struct{})
-			var gOnce, sOnce, rOnce sync.Once
-			endHold := func() { rOnce.Do(func() { close(release) }) }
-			defer endHold()
-			beforeHook := func(sh *shardUnit, lsn logentry.LSN) {
-				if sh == n.global && lsn == 1 {
-					gOnce.Do(func() { close(enteredGlobal) })
-					<-release
-				}
-				if sh == sh1 && lsn == 1 {
-					sOnce.Do(func() { close(enteredSh1) })
-					<-release
-				}
-			}
-			n.hooks.beforeApply.Store(&beforeHook)
-			defer n.hooks.beforeApply.Store(nil)
-
-			appendCommittedToShard(t, n.global, entries[0])
-			appendCommittedToShard(t, sh1, entries[0])
-			<-enteredGlobal
-			<-enteredSh1
-
-			afterCut := make(chan struct{})
-			var cutOnce sync.Once
-			n.checkpointer.SetAfterCutHook(func() {
-				cutOnce.Do(func() { close(afterCut) })
-			})
-			n.checkpointer.TriggerNow()
-			<-afterCut
-			synctest.Wait()
-
-			for _, data := range entries[1:] {
-				appendCommittedToShard(t, n.global, data)
-				appendCommittedToShard(t, sh1, data)
-			}
-			if got := n.checkpointer.Pending(); got < 4*amount {
-				t.Fatalf("pending = %d, want >= %d", got, 4*amount)
-			}
-			endHold()
-			n.checkpointer.SetAfterCutHook(nil)
-			n.o.Executor.RunUntilQuiet()
-			if got := n.checkpointer.Pending(); got != 0 {
-				t.Fatalf("PendingBytes after concurrent two-shard fallback and stage = %d, want 0", got)
-			}
-			if err := n.Close(t.Context(), true); err != nil {
-				t.Fatalf("Close: %v", err)
-			}
-		})
-	})
-}
-
 // TestColbuildCheckpointAndInstallSnapshotWithUnappliedEntry verifies that a
 // direct Checkpoint called while holding columnar.AcquireShard finishes even
 // when an entry before the cut is not applied and InstallSnapshot waits for
@@ -721,8 +524,7 @@ func TestCheckpointRequestBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 				for _, data := range extra {
 					appendCommittedToShard(t, n.global, data)
 				}
-				pendingBefore := n.checkpointer.Pending()
-				return n.checkpointer.AfterApply(n.global.id, 4, pendingBefore)
+				return n.checkpointer.AfterApply(n.global.id, 4)
 			},
 		},
 	} {
@@ -889,12 +691,13 @@ func TestAfterCutPutAndDeleteLeaveWALWithinOneHour(t *testing.T) {
 		if !walContains(marker) {
 			t.Fatal("expected deleted marker to sit in the active WAL segment right after checkpoint 1")
 		}
-		if got := n.checkpointer.Pending(); got != 0 {
-			t.Fatalf("PendingBytes after checkpoint 1 = %d, want 0", got)
+		wantPending := gate.EntryBytes(putEntry) + gate.EntryBytes(delEntry)
+		if got := n.checkpointer.Pending(); got != wantPending {
+			t.Fatalf("PendingBytes after checkpoint 1 = %d, want %d (unsealed entries after Cut)", got, wantPending)
 		}
 
 		// Advance 1h with no subsequent writes; checkpoint 2's Cut seals and
-		// must reclaim the segment holding the already-checkpointed delete.
+		// must reclaim the segment holding the post-Cut delete.
 		backgroundtest.RunFor(t, n.o.Executor, vc, time.Hour)
 		n.checkpointer.SetAfterCutHook(nil)
 		if got := cuts.Load(); got < 2 {
@@ -902,6 +705,9 @@ func TestAfterCutPutAndDeleteLeaveWALWithinOneHour(t *testing.T) {
 		}
 		if walContains(marker) {
 			t.Fatal("deleted bytes remained in WAL after 1h")
+		}
+		if got := n.checkpointer.Pending(); got != 0 {
+			t.Fatalf("PendingBytes after checkpoint 2 = %d, want 0", got)
 		}
 	})
 }

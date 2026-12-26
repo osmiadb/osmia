@@ -210,19 +210,14 @@ const (
 	pendingRows      = 16
 )
 
-// osmia_checkpoint_pending_wal_bytes gives the entries that the server
-// applied after its last checkpoint. While it stays under the amount, the
-// server makes no checkpoint. The commit that takes it to the amount starts a
-// checkpoint in the background, and the metric is then under the amount
-// again.
+// osmia_checkpoint_pending_wal_bytes gives the size of the entries that the
+// Journal accepted after the last checkpoint (including entries not yet
+// applied). While it stays under the amount, the server makes no checkpoint.
+// The commit that takes it to the amount starts a checkpoint in the
+// background, and the metric is then under the amount again.
 //
-// The commit of a batch waits until the State Machine applied its entry. The
-// server counts the entry after that apply and before it passes the next
-// entry. So after a commit, the metric counts each entry before the one of
-// the commit, and may not count that one yet. The test therefore does not
-// look for the commit that reaches the amount. It commits a fixed number of
-// batches, so that each entry point makes the same calls, and then waits for
-// the checkpoint.
+// The test commits a fixed number of batches, so that each entry point makes
+// the same calls, and then waits for the checkpoint.
 func TestTheMetricOfTheCheckpointShowsTheEntriesSinceTheLastCheckpoint(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{

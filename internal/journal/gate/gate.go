@@ -16,11 +16,28 @@ package gate
 
 import (
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
+
+// WALCapFactor multiplies the checkpoint start threshold to derive the WAL
+// cap enforced by Gate.
+const WALCapFactor = 3
+
+// WALCapFromStart returns WALCapFactor * start for a positive checkpoint
+// start threshold. It panics if start is not positive or overflows int64.
+func WALCapFromStart(start int64) int64 {
+	if start <= 0 {
+		panic(fmt.Sprintf("gate.WALCapFromStart: start threshold must be positive, got %d", start))
+	}
+	if start > math.MaxInt64/WALCapFactor {
+		panic(fmt.Sprintf("gate.WALCapFromStart: start threshold %d overflows int64", start))
+	}
+	return WALCapFactor * start
+}
 
 // entryHeaderSize matches the fixed per-entry WAL header size in walformat.
 // Keeping this value here lets packages that cannot import walformat share one
@@ -139,6 +156,13 @@ func (g *Gate) Free(n int64) {
 	}
 	g.wal -= n
 	g.maybeOpenLocked()
+}
+
+// SetOnPress sets the callback invoked by Press outside Gate.mu.
+func (g *Gate) SetOnPress(fn func()) {
+	g.mu.Lock()
+	g.onPress = fn
+	g.mu.Unlock()
 }
 
 // Press invokes OnPress outside Gate.mu unless Close has already run.

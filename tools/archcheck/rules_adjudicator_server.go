@@ -23,6 +23,7 @@ var adjudicatorServerComponents = map[string]Component{
 		MayUse: []string{
 			"adjudicator/internal/dropfence",
 			"adjudicator/internal/entrywrites",
+			"adjudicator/internal/journalroom",
 			"adjudicator/internal/ring",
 			"adjudicator/internal/kvcache",
 			"adjudicator/internal/kvstage",
@@ -51,6 +52,11 @@ var adjudicatorServerComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"format/keyspace",
+		},
+	},
+	"adjudicator/internal/journalroom": {
+		MayUse: []string{
+			"format/logentry",
 		},
 	},
 	"adjudicator/internal/ring": {},

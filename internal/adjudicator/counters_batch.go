@@ -3,7 +3,9 @@ package adjudicator
 import (
 	"context"
 	"errors"
+	"fmt"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/journalroom"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -26,23 +28,35 @@ func (r *Alone) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.Co
 	return r.a.counters.takeIfMatch(takes, snapshot, read, r.held(ctx), r.heldBatch(ctx))
 }
 
-type batchAppender func(mutations []logentry.Mutation) (logentry.Ticket, error)
-type batchRunner func(fn func(appendEntry batchAppender) error) error
+type batchOps struct {
+	appendTry func(mutations []logentry.Mutation) (logentry.Appended, error)
+	capture   func() journalroom.Ticket
+	waitRoom  func(opened <-chan struct{}, ticket journalroom.Ticket) error
+}
+type batchRunner func(fn func(ops batchOps) error) error
 
 func (a *Adjudicator) lockedBatch(ctx context.Context) batchRunner {
-	return func(fn func(appendEntry batchAppender) error) error {
+	return func(fn func(ops batchOps) error) error {
 		if err := a.lock(ctx); err != nil {
 			return err
 		}
 		defer a.unlock()
 		var appended logentry.Ticket
-		err := fn(func(mutations []logentry.Mutation) (logentry.Ticket, error) {
-			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-			ticket, err := a.append(ctx, a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
-			if err == nil {
-				appended = ticket
-			}
-			return ticket, err
+		err := fn(batchOps{
+			appendTry: func(mutations []logentry.Mutation) (logentry.Appended, error) {
+				entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+				res, err := appendTry(a, ctx, a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+				if acc, ok := res.(logentry.Accepted); ok && err == nil {
+					appended = acc.Ticket
+				}
+				return res, err
+			},
+			capture: func() journalroom.Ticket {
+				return journalroom.Capture(roomSignals(a, commitrequest.DiskFullAllowInternal))
+			},
+			waitRoom: func(opened <-chan struct{}, ticket journalroom.Ticket) error {
+				return waitRoom(a, ctx, commitrequest.DiskFullAllowInternal, opened, ticket)
+			},
 		})
 		if err == nil && !appended.IsZero() {
 			a.waits.done(appended)
@@ -52,18 +66,26 @@ func (a *Adjudicator) lockedBatch(ctx context.Context) batchRunner {
 }
 
 func (r *Alone) heldBatch(ctx context.Context) batchRunner {
-	return func(fn func(appendEntry batchAppender) error) error {
+	return func(fn func(ops batchOps) error) error {
 		if r.ended || r.away {
 			return errors.New("the run alone ended or does not hold the token of serial, so its statements take no number")
 		}
 		var appended logentry.Ticket
-		err := fn(func(mutations []logentry.Mutation) (logentry.Ticket, error) {
-			entryCatalog, pos := r.a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-			ticket, err := r.a.append(ctx, r.a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
-			if err == nil {
-				appended = ticket
-			}
-			return ticket, err
+		err := fn(batchOps{
+			appendTry: func(mutations []logentry.Mutation) (logentry.Appended, error) {
+				entryCatalog, pos := r.a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+				res, err := appendTry(r.a, ctx, r.a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+				if acc, ok := res.(logentry.Accepted); ok && err == nil {
+					appended = acc.Ticket
+				}
+				return res, err
+			},
+			capture: func() journalroom.Ticket {
+				return journalroom.Capture(roomSignals(r.a, commitrequest.DiskFullAllowInternal))
+			},
+			waitRoom: func(opened <-chan struct{}, ticket journalroom.Ticket) error {
+				return waitRoom(r.a, ctx, commitrequest.DiskFullAllowInternal, opened, ticket)
+			},
 		})
 		if err == nil && !appended.IsZero() {
 			r.a.waits.done(appended)
@@ -198,9 +220,14 @@ func (cs *counters) takeIfMatchOverflow(takes []commitrequest.CounterTake, disti
 	}
 
 	var res commitrequest.CounterTakeOutcome
-	err := runBatch(func(appendEntry batchAppender) error {
+	err := runBatch(func(ops batchOps) error {
 		cs.mu.Lock()
-		defer cs.mu.Unlock()
+		locked := true
+		defer func() {
+			if locked {
+				cs.mu.Unlock()
+			}
+		}()
 		for {
 			for _, d := range distinct {
 				if deleted := cs.deletedAfter(d.mark.Key, snapshot); deleted != 0 {
@@ -253,9 +280,32 @@ func (cs *counters) takeIfMatchOverflow(takes []commitrequest.CounterTake, disti
 				}
 				mutations[i] = logentry.TablePut{Key: d.mark.Key, Value: d.mark.EncodeCounter(val)}
 			}
-			ticket, err := appendEntry(mutations)
+			var roomTicket journalroom.Ticket
+			if ops.capture != nil {
+				roomTicket = ops.capture()
+			}
+			appended, err := ops.appendTry(mutations)
 			if err != nil {
 				return err
+			}
+			var ticket logentry.Ticket
+			switch v := appended.(type) {
+			case logentry.Accepted:
+				ticket = v.Ticket
+			case logentry.Full:
+				// Release counters.mu while waiting for gate room so single-counter
+				// takes can progress, then restart from the first check so any
+				// concurrent allocation or eviction is observed before retrying.
+				cs.mu.Unlock()
+				locked = false
+				if err := ops.waitRoom(v.Opened, roomTicket); err != nil {
+					return err
+				}
+				cs.mu.Lock()
+				locked = true
+				continue
+			default:
+				return fmt.Errorf("append counter batch: unexpected result %T", appended)
 			}
 			lsn := ticket.LSN()
 			for _, d := range distinct {

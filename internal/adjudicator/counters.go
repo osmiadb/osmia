@@ -267,7 +267,7 @@ func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) err
 	if len(mutations) == 0 {
 		return nil
 	}
-	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
 	if err != nil {
 		return err
 	}
@@ -516,7 +516,7 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			wait = laterTicket(wait, a.counters.floorTicketOf())
 			a.unlock()
 		} else {
-			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
 			if err == nil {
 				a.counters.appended(ticket, filled, nil)
 			}

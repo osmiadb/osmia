@@ -18,7 +18,7 @@ import (
 // when yield is true, after an entry that left more of the drop: the
 // Consumer stays dropping across the tries, so that no request between
 // them delivers or settles its events, until the request has its answer.
-func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Request, pre *preloaded, now time.Time, yield bool) (retry bool, err error) {
+func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Request, pre *preloaded, now time.Time, yield bool, policy commitrequest.DiskFullPolicy) (retry bool, err error) {
 	if pre.streams == nil || !req.CatalogChange.IsSome() {
 		return false, nil
 	}
@@ -31,7 +31,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
 				entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-				ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+				ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 				if err != nil {
 					return false, err
 				}
@@ -66,7 +66,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 // retry is true when promoteDue needs state that the cache does not hold,
 // and, when yield is true, after an entry that made the most events of one
 // entry visible: the caller decides again, and promoteDue goes on.
-func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.Time, yield bool) (retry bool, err error) {
+func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.Time, yield bool, policy commitrequest.DiskFullPolicy) (retry bool, err error) {
 	if pre.streams == nil {
 		return false, nil
 	}
@@ -88,7 +88,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 				break
 			}
 			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 			if err != nil {
 				return false, err
 			}

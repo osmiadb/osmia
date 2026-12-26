@@ -309,14 +309,21 @@ func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing
 type fullOnceJournal struct {
 	closeTimeJournal
 	fullNext bool
+	opened   chan struct{}
+	entered  chan struct{}
 }
 
 func (j *fullOnceJournal) Append(ctx context.Context, data []byte) (logentry.Appended, error) {
 	j.mu.Lock()
 	if j.fullNext {
 		j.fullNext = false
+		ch := j.opened
+		ent := j.entered
 		j.mu.Unlock()
-		return logentry.Full{Opened: make(chan struct{})}, nil
+		if ent != nil {
+			close(ent)
+		}
+		return logentry.Full{Opened: ch}, nil
 	}
 	j.mu.Unlock()
 	return j.closeTimeJournal.Append(ctx, data)
@@ -332,35 +339,54 @@ func (j *fullOnceJournal) WaitCommitted(ctx context.Context, ticket logentry.Tic
 	return j.closeTimeJournal.WaitCommitted(ctx, ticket)
 }
 
-func TestAppendFullFailsWithoutAdvancingAppended(t *testing.T) {
-	j := &fullOnceJournal{closeTimeJournal: *newCloseTimeJournal()}
-	a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+func TestAppendFullWaitsAndCancelDoesNotAdvanceAppended(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := &fullOnceJournal{
+			closeTimeJournal: *newCloseTimeJournal(),
+			opened:           make(chan struct{}),
+			entered:          make(chan struct{}),
+		}
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
 
-	ans1 := commit(t, a, write(0, "first"))
-	if ans1.Kind != Committed || ans1.LSN != 1 {
-		t.Fatalf("first commit = %+v, want Committed LSN 1", ans1)
-	}
-	a.Release(ans1.Ticket)
+		ans1 := commit(t, a, write(0, "first"))
+		if ans1.Kind != Committed || ans1.LSN != 1 {
+			t.Fatalf("first commit = %+v, want Committed LSN 1", ans1)
+		}
+		a.Release(ans1.Ticket)
 
-	j.mu.Lock()
-	j.fullNext = true
-	j.mu.Unlock()
+		j.mu.Lock()
+		j.fullNext = true
+		j.mu.Unlock()
 
-	if ans, err := a.Commit(t.Context(), write(1, "blocked")); err == nil {
-		t.Fatalf("Commit on Full journal = %+v, want error", ans)
-	}
-	if a.appended != 1 || a.appendedAtomic.Load() != 1 || a.lastTicket != ans1.Ticket {
-		t.Fatalf("state advanced on Full: appended=%d atomic=%d lastTicket=%+v, want 1/1/%+v",
-			a.appended, a.appendedAtomic.Load(), a.lastTicket, ans1.Ticket)
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := a.Commit(ctx, write(1, "blocked"))
+			errCh <- err
+		}()
+		<-j.entered
+		synctest.Wait()
+		if len(errCh) != 0 {
+			t.Fatalf("Commit returned early while gate was full: %v", <-errCh)
+		}
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Commit canceled while waiting on Full = %v, want context.Canceled", err)
+		}
+		if a.appended != 1 || a.appendedAtomic.Load() != 1 || a.lastTicket != ans1.Ticket {
+			t.Fatalf("state advanced on canceled Full: appended=%d atomic=%d lastTicket=%+v, want 1/1/%+v",
+				a.appended, a.appendedAtomic.Load(), a.lastTicket, ans1.Ticket)
+		}
 
-	ans2 := commit(t, a, write(1, "after"))
-	if ans2.Kind != Committed || ans2.LSN != 2 {
-		t.Fatalf("commit after Full cleared = %+v, want Committed LSN 2", ans2)
-	}
-	if a.appended != 2 || a.appendedAtomic.Load() != 2 || a.lastTicket != ans2.Ticket {
-		t.Fatalf("state after recovery commit: appended=%d atomic=%d lastTicket=%+v, want 2/2/%+v",
-			a.appended, a.appendedAtomic.Load(), a.lastTicket, ans2.Ticket)
-	}
-	a.Release(ans2.Ticket)
+		ans2 := commit(t, a, write(1, "after"))
+		if ans2.Kind != Committed || ans2.LSN != 2 {
+			t.Fatalf("commit after Full cleared = %+v, want Committed LSN 2", ans2)
+		}
+		if a.appended != 2 || a.appendedAtomic.Load() != 2 || a.lastTicket != ans2.Ticket {
+			t.Fatalf("state after recovery commit: appended=%d atomic=%d lastTicket=%+v, want 2/2/%+v",
+				a.appended, a.appendedAtomic.Load(), a.lastTicket, ans2.Ticket)
+		}
+		a.Release(ans2.Ticket)
+	})
 }

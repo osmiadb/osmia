@@ -36,8 +36,9 @@ func (o catalogObserver) OnCatalogApplied(authz.Snapshot, ids.CatalogVersion, ti
 //
 // The step reaches that wait with no hook. A dispatcher makes the due events
 // of its queue visible in entries of at most commitrequest.MaxPromotedEvents
-// events, and gives back the token between them. Once it made some visible, it
-// takes the token again also after the end of its context.
+// events, and gives back the token between them. When Meta ends its context
+// while it waits for the token and holds no drop fence, it returns without
+// taking the token again, so the step ends before the run alone ends.
 func TestMetaAppliesWhileTheLastStepOfADispatcherWaitsForARunAlone(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -151,8 +152,9 @@ func TestMetaAppliesWhileTheLastStepOfADispatcherWaitsForARunAlone(t *testing.T)
 				if _, err := n.router.MetaCatalogVersion(ctx); err != nil {
 					t.Errorf("the check of a credential in the run alone: %v; Meta did not apply its last entry", err)
 				}
-				if isClosed(step) {
-					t.Error("the step of the dispatcher ended before the run alone")
+				synctest.Wait()
+				if !isClosed(step) {
+					t.Error("the step of the dispatcher waited for the run alone after Meta ended it")
 				}
 				alone.End()
 				if err := <-changed; err != nil {

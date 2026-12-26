@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/catobserver"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
@@ -97,11 +98,11 @@ func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, 
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, initialWALShards []ids.ShardID, termClk *termclock.Clock, initMap opt.Val[shardmap.Map], o Options) (*Node, error) {
+func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, initialWALShards []ids.ShardID, termClk *termclock.Clock, initMap opt.Val[shardmap.Map], o Options) (*Node, error) {
 	needsStartupCP := false
 	if durable {
 		var err error
-		needsStartupCP, err = startupNeedsCheckpoint(cl, shards)
+		needsStartupCP, err = startupNeedsCheckpoint(walGate, cl, shards)
 		if err != nil {
 			return nil, err
 		}
@@ -418,10 +419,10 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		Amount:   o.CheckpointAmount,
 		Interval: checkpointTime,
 		PendingBytes: func() int64 {
-			if n.cluster == nil {
+			if walGate == nil {
 				return 0
 			}
-			return n.cluster.PendingBytes()
+			return walGate.WALBytes()
 		},
 		Cut: func() error {
 			if n.cluster == nil {
@@ -437,6 +438,9 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		// the run of the Journal records the error of the stop too.
 		StopOnFailure: func(err error) { n.recordFailure(n.o.Stop(context.Background(), err)) },
 	})
+	if walGate != nil {
+		walGate.SetOnPress(n.checkpointer.RequestAmount)
+	}
 	n.columnar = colbuild.New(colbuild.Config{
 		Clock:         o.Clock,
 		Executor:      o.Executor,
@@ -545,7 +549,10 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	return n, nil
 }
 
-func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) (bool, error) {
+func startupNeedsCheckpoint(walGate *gate.Gate, cl clusterLog, shards []*shardUnit) (bool, error) {
+	if walGate != nil && walGate.WALBytes() > 0 {
+		return true, nil
+	}
 	if cl != nil && cl.PendingBytes() > 0 {
 		return true, nil
 	}

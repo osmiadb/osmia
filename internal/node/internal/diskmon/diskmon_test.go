@@ -549,3 +549,74 @@ func TestUnexpectedStatfsErrorAndConcurrentReads(t *testing.T) {
 		}
 	})
 }
+
+func TestChangedClosesOnEachDiskFullTransition(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	var avail atomic.Uint64
+	avail.Store(10 << 30)
+	fsys := &vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnStatfs: func(vfs.FS, string) (vfs.DiskSpace, error) {
+			return vfs.DiskSpace{Avail: avail.Load(), Total: 10 << 30}, nil
+		},
+	}
+	m := New(Config{
+		FS:            fsys,
+		Dir:           "data",
+		InMemory:      false,
+		Clock:         clk,
+		Logger:        nil,
+		StopOnFailure: func(error) {},
+		KVStores:      nil,
+		RefStepMax:    nil,
+		DataShards:    nil,
+	})
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	ch1 := m.Changed()
+	select {
+	case <-ch1:
+		t.Fatal("Changed closed before any transition")
+	default:
+	}
+	// Refresh with no state change keeps the same open channel.
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if m.Changed() != ch1 {
+		t.Fatal("Changed channel replaced without transition")
+	}
+	// Enter DISK_FULL closes ch1 and exposes a fresh open channel with IsDiskFull()==true.
+	avail.Store(1)
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch1:
+	default:
+		t.Fatal("Changed did not close on entry to DISK_FULL")
+	}
+	if !m.IsDiskFull() {
+		t.Fatal("IsDiskFull() = false after Changed closed on entry")
+	}
+	ch2 := m.Changed()
+	select {
+	case <-ch2:
+		t.Fatal("new Changed channel closed immediately")
+	default:
+	}
+	// Recover closes ch2 and clears IsDiskFull().
+	avail.Store(10 << 30)
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch2:
+	default:
+		t.Fatal("Changed did not close on exit from DISK_FULL")
+	}
+	if m.IsDiskFull() {
+		t.Fatal("IsDiskFull() = true after Changed closed on exit")
+	}
+}

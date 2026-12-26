@@ -59,17 +59,18 @@
 //
 // # Checkpoints
 //
-// When pending CommitLog bytes reach Options.CheckpointAmount, or when
+// When pending WAL bytes in the gate reach Options.CheckpointAmount, or when
 // checkpointTime elapses on the clock of the node after the first
 // uncheckpointed entry, a background stage cuts the CommitLog, waits for
 // shard apply up to the committed LSNs without holding the checkpoint turn,
 // flushes every shard whose AppliedLSN() advanced past its saved LSN, updates
 // saved under the shard apply lock, and notifies ShardLog.Checkpointed outside
 // the apply lock so CommitLog fsyncs and unlinks never block Apply. Direct
-// Checkpoint calls and the apply fallback run cut, flush, and notify without
-// waiting for apply. internal/node/internal/checkpointer owns the triggers,
-// stage, timer task, and turn serializing checkpoints with snapshot installs
-// and Close.
+// Checkpoint calls run cut, flush, and notify without waiting for apply.
+// While pending WAL bytes reach three times Options.CheckpointAmount, new
+// appends wait before entering the Journal without delaying apply.
+// internal/node/internal/checkpointer owns the triggers, stage, timer task,
+// and turn serializing checkpoints with snapshot installs and Close.
 //
 // # Background work
 //
@@ -506,12 +507,18 @@ func open(o Options) (*Node, error) {
 		return nil, errors.Join(err, pool.Close())
 	}
 	var cl clusterLog
+	var walGate *gate.Gate
 	var initialWALShards []ids.ShardID
 	var shardLog func(id ids.ShardID) (journal.Log, error)
+	if o.Journals == nil {
+		walGate = gate.New(gate.Config{
+			WALLimit: opt.Some(gate.WALCapFromStart(o.CheckpointAmount)),
+		})
+	}
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
-		c := mem.NewCluster(gate.New(gate.Config{}))
+		c := mem.NewCluster(walGate)
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
@@ -523,7 +530,7 @@ func open(o Options) (*Node, error) {
 			Metrics:            o.Metrics,
 			Executor:           o.Executor,
 			RetainUntilShipped: o.Backup != nil,
-			Gate:               gate.New(gate.Config{}),
+			Gate:               walGate,
 		})
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
@@ -715,7 +722,7 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, termClk, initMap, o)
+	n, err := startNode(cl, walGate, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, termClk, initMap, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}

@@ -529,10 +529,8 @@ type Adjudicator struct {
 	turn   chan struct{}
 	// waitApplied is the WaitApplied of the Config.
 	waitApplied func(logentry.LSN) <-chan struct{}
-	// diskFull and strictDiskFull mirror Config.IsDiskFull and
-	// Config.StrictClientDiskFullPolicy.
-	diskFull       func() bool
-	strictDiskFull bool
+	// disk enforces DISK_FULL admission and supplies transition wake-ups.
+	disk diskGate
 	// appended is the LSN of the last entry that the Adjudicator appended,
 	// or the floor before the first one. lastTicket holds the Ticket of the
 	// last entry appended in this term, or zero before the first append. Only
@@ -645,8 +643,7 @@ func Start(c Config) *Adjudicator {
 		fences:          newFences(c.Fences),
 		fenceChanged:    c.FenceChanged,
 		waitApplied:     c.WaitApplied,
-		diskFull:        c.IsDiskFull,
-		strictDiskFull:  c.StrictClientDiskFullPolicy,
+		disk:            diskGate{isDiskFull: c.IsDiskFull, changed: c.DiskChanged, strict: c.StrictClientDiskFullPolicy},
 	}
 	if sd, ok := c.SharedData.Get(); ok {
 		a.shared = sharedData{max: sd.MaxBytes, applied: sd.Applied}
@@ -983,10 +980,11 @@ func (a *Adjudicator) end(pre *preloaded, ans commitrequest.Answer) {
 // it takes the token for it, also when ctx ended, when the tries left
 // something to end.
 func (a *Adjudicator) endUnlocked(ctx context.Context, pre *preloaded) {
-	if pre.promoted.IsZero() && len(pre.drops) == 0 {
-		return
+	if !pre.promoted.IsZero() {
+		a.waits.done(pre.promoted)
+		pre.promoted = logentry.Ticket{}
 	}
-	if err := a.lock(context.WithoutCancel(ctx)); err != nil {
+	if len(pre.drops) == 0 || a.lock(context.WithoutCancel(ctx)) != nil {
 		return
 	}
 	a.end(pre, commitrequest.Answer{})
@@ -1051,10 +1049,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
 	}
-	if err := a.checkDiskFullGate(req, fence.Writes()); err != nil {
+	policy, err := a.disk.check(req, fence.Writes())
+	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if retry, err = a.promoteDue(ctx, pre, now, !alone); err != nil || retry {
+	if retry, err = a.promoteDue(ctx, pre, now, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	if !alone {
@@ -1070,7 +1069,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if retry, err := a.detachDropped(ctx, req, pre, now, !alone); err != nil || retry {
+	if retry, err := a.detachDropped(ctx, req, pre, now, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
@@ -1138,7 +1137,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}

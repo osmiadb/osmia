@@ -99,6 +99,10 @@ type Config struct {
 	// IsDiskFull reports whether free disk space is below the write-stop
 	// threshold. Nil means the disk is never treated as full.
 	IsDiskFull func() bool
+	// DiskChanged returns a channel that closes on the next transition into or
+	// out of DISK_FULL. Nil disables disk-change wake-ups while waiting for
+	// room in the Journal.
+	DiskChanged func() <-chan struct{}
 	// StrictClientDiskFullPolicy causes writing requests that are not pure
 	// StreamOp requests and leave DiskFullPolicy unset to fail immediately.
 	StrictClientDiskFullPolicy bool

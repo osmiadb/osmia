@@ -276,7 +276,6 @@ func (a *shardApplier) apply(ticket logentry.Ticket, data []byte, cp checkpointe
 	if sh != n.meta && testport.Enabled {
 		testport.Stall(testport.Clock, testport.WatchApplyHold)
 	}
-	pendingBefore := cp.Pending()
 	sh.applyMu.Lock()
 	if n.stats != nil && decErr == nil {
 		n.stats.PreApplyEntry(sh.id, lsn, e.Mutations)
@@ -369,7 +368,7 @@ func (a *shardApplier) apply(ticket logentry.Ticket, data []byte, cp checkpointe
 	if sh != n.meta {
 		n.columnar.Applied()
 	}
-	return cp.AfterApply(sh.id, lsn, pendingBefore)
+	return cp.AfterApply(sh.id, lsn)
 }
 
 type shardApplyGuard struct{ sh *shardUnit }

@@ -243,6 +243,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		ReadChunk:                  queryprocessor.ReadChunk(state),
 		ReadState:                  stateReader(views),
 		IsDiskFull:                 n.diskMon.IsDiskFull,
+		DiskChanged:                n.diskMon.Changed,
 		StrictClientDiskFullPolicy: true,
 	}
 	if sh != n.meta {

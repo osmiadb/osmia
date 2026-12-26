@@ -11,6 +11,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
+// TableJobLeaseError is re-exported so queryprocessor can reconcile holding
+// Data Shards without importing queryprocessor/ddl directly.
+type TableJobLeaseError = ddl.TableJobLeaseError
+
 // StageOnlineDDL attaches the pending DDL operation described by pl for jobID
 // to the table of pl inside tx.
 func StageOnlineDDL(tx ddl.Txn, pl *plan.DDLJobPlan, jobID ids.JobID) error {

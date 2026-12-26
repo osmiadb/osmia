@@ -31,6 +31,7 @@ func TestDropDeltasLeavesScheduleVersion(t *testing.T) {
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       nil,
 			Leading:            nil,
+			Alone:              nil,
 			View:               nil,
 			WaitCatalogApplied: nil,
 			WaitAppliedLSN:     nil,
@@ -39,6 +40,7 @@ func TestDropDeltasLeavesScheduleVersion(t *testing.T) {
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
 	})
 	schedRaw, err := catalog.EncodeDescriptor(testSchedule(7))
 	if err != nil {
@@ -76,6 +78,7 @@ func TestAcquireGateSerializesSyncShard(t *testing.T) {
 				CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 				CommittedLSN:   nil,
 				Leading:        nil,
+				Alone:          nil,
 				View:           nil,
 				WaitCatalogApplied: func(context.Context) error {
 					catVer.Store(5)
@@ -87,6 +90,7 @@ func TestAcquireGateSerializesSyncShard(t *testing.T) {
 			WakeRetirement:  func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: nil,
 		})
 		release, err := s.AcquireGate("shard_1")
 		if err != nil {
@@ -127,6 +131,7 @@ func TestAcquireGateRejectsUnknownShard(t *testing.T) {
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       nil,
 			Leading:            nil,
+			Alone:              nil,
 			View:               nil,
 			WaitCatalogApplied: nil,
 			WaitAppliedLSN:     nil,
@@ -135,6 +140,7 @@ func TestAcquireGateRejectsUnknownShard(t *testing.T) {
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
 	})
 	release, err := s.AcquireGate("missing")
 	if err == nil || release != nil {

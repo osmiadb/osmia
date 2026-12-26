@@ -10,6 +10,15 @@
 //   - ApplyDelta commits at most one entry per catalog version through
 //     shardcommit.Committer with RetryLoop, skipping definition puts in the
 //     conflict write set so concurrent DML rebuilds instead of aborting.
+//     When a dropped-table catalog sync aborts dropAloneConflictThreshold
+//     times, Build acquires Shard.Alone, refreshes from Alone.LSN(), Leading
+//     returns a Leader adapter ending Alone right after Commit returns, and
+//     End is deferred on every exit path.
+//   - commitCatalog builds req.Snapshot, diff_pending mutations, and
+//     OnDroppedTables kill plans from one unified View per attempt.
+//   - Post-commit drop callbacks (partner 0x29 release) run only after the
+//     Adjudicator entry Ticket and the per-shard sync gate are released, and
+//     cannot fail an already-committed catalog sync.
 //   - Reset drops deltas up to the installed Meta snapshot version and raises
 //     baseVersion, schedules, and drops to that version so lagging Data Shards
 //     catch up via catalog.Diff.
@@ -46,6 +55,21 @@ type catalogDelta struct {
 	mutations  []logentry.Mutation
 }
 
+// DropJobKillPlan carries the conflict reads, write ranges, staged mutations,
+// CommitTime finalizer, and post-commit hook returned by
+// Config.OnDroppedTables. Committed runs after both the Adjudicator entry
+// Ticket and the per-shard sync gate are released and cannot fail the
+// committed catalog sync.
+//
+//exhaustruct:enforce
+type DropJobKillPlan struct {
+	Reads     []commitrequest.Range
+	Writes    []commitrequest.Range
+	Mutations []logentry.Mutation
+	Finalize  func(fin commitrequest.Finalized) ([]logentry.Mutation, error)
+	Committed func(ctx context.Context)
+}
+
 // Shard exposes the Data Shard operations that Syncer needs without importing
 // node internals.
 //
@@ -56,6 +80,7 @@ type Shard struct {
 	CatalogVersion     func() logentry.LSN
 	CommittedLSN       func() logentry.LSN
 	Leading            func() (shardcommit.Leader, error)
+	Alone              func(ctx context.Context) (queryprocessor.Alone, error)
 	View               func() (*statemachine.View, error)
 	WaitCatalogApplied func(ctx context.Context) error
 	WaitAppliedLSN     func(ctx context.Context, target logentry.LSN) error
@@ -72,7 +97,8 @@ type MetaShard struct {
 	CatalogVersion     func() logentry.LSN
 }
 
-// Config configures a Syncer. Every field except BaseVersion is required.
+// Config configures a Syncer. Every field except BaseVersion and
+// OnDroppedTables is required.
 //
 //exhaustruct:enforce
 type Config struct {
@@ -83,6 +109,30 @@ type Config struct {
 	WakeRetirement  func()
 	WakeOutboxRetry func()
 	ConsumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
+	OnDroppedTables func(v *statemachine.View, shardID ids.ShardID, dropped []ids.ObjectID) (DropJobKillPlan, error)
+}
+
+// dropAloneConflictThreshold is the number of OCC aborts after which a drop
+// catalog sync serializes via Shard.Alone so continuous 0x2a writers cannot
+// starve it.
+const dropAloneConflictThreshold = 2
+
+var errAlreadySynced = errors.New("catalog version already synced")
+
+type aloneLeader struct {
+	alone   queryprocessor.Alone
+	release func(logentry.Ticket)
+	end     func()
+}
+
+func (l aloneLeader) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	ans, err := l.alone.Commit(ctx, req)
+	l.end()
+	return ans, err
+}
+
+func (l aloneLeader) Release(ticket logentry.Ticket) {
+	l.release(ticket)
 }
 
 // Syncer replicates committed Meta catalog mutations (NameKey, DescriptorKey,
@@ -98,6 +148,7 @@ type Syncer struct {
 	wakeRetirement  func()
 	wakeOutboxRetry func()
 	consumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
+	onDroppedTables func(v *statemachine.View, shardID ids.ShardID, dropped []ids.ObjectID) (DropJobKillPlan, error)
 
 	mu          sync.Mutex
 	baseVersion logentry.LSN
@@ -139,6 +190,7 @@ func New(cfg Config) *Syncer {
 		wakeRetirement:  cfg.WakeRetirement,
 		wakeOutboxRetry: cfg.WakeOutboxRetry,
 		consumersReady:  cfg.ConsumersReady,
+		onDroppedTables: cfg.OnDroppedTables,
 		baseVersion:     cfg.BaseVersion,
 	}
 }
@@ -417,7 +469,14 @@ func (s *Syncer) syncShard(ctx context.Context, sh Shard, target logentry.LSN) e
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	defer func() { <-gate }()
+	releaseGate := sync.OnceFunc(func() { <-gate })
+	var postCommits []func(context.Context)
+	defer func() {
+		releaseGate()
+		for _, fn := range postCommits {
+			fn(ctx)
+		}
+	}()
 
 	if err := sh.WaitCatalogApplied(ctx); err != nil {
 		return err
@@ -429,19 +488,31 @@ func (s *Syncer) syncShard(ctx context.Context, sh Shard, target logentry.LSN) e
 
 	deltas, ok := s.deltasFor(cur, target)
 	if !ok {
-		if err := s.syncFromDiff(ctx, sh); err != nil {
+		post, err := s.syncFromDiff(ctx, sh)
+		if post != nil {
+			postCommits = append(postCommits, post)
+		}
+		if err != nil {
 			return err
 		}
 		s.prune()
 		return nil
 	}
 	for _, d := range deltas {
-		if err := s.applyDelta(ctx, sh, d.version, d.leaderTime, d.mutations); err != nil {
+		post, err := s.applyDelta(ctx, sh, d.version, d.leaderTime, d.mutations)
+		if post != nil {
+			postCommits = append(postCommits, post)
+		}
+		if err != nil {
 			return err
 		}
 	}
 	if sh.CatalogVersion() < target {
-		if err := s.syncFromDiff(ctx, sh); err != nil {
+		post, err := s.syncFromDiff(ctx, sh)
+		if post != nil {
+			postCommits = append(postCommits, post)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -455,17 +526,21 @@ func (s *Syncer) ApplyDelta(ctx context.Context, shardID ids.ShardID, version lo
 	if !ok {
 		return fmt.Errorf("apply catalog delta to unknown shard %q", shardID)
 	}
-	return s.applyDelta(ctx, sh, version, time.Time{}, mutations)
+	post, err := s.applyDelta(ctx, sh, version, time.Time{}, mutations)
+	if post != nil {
+		post(ctx)
+	}
+	return err
 }
 
 // applyDelta commits the catalog mutations of Meta catalog version version on
 // sh. Definition puts are excluded from the conflict write set so DML that
 // used a definition rebuilds on the new definition instead of aborting.
-func (s *Syncer) applyDelta(ctx context.Context, sh Shard, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation) error {
+func (s *Syncer) applyDelta(ctx context.Context, sh Shard, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation) (func(context.Context), error) {
 	return s.commitCatalog(ctx, sh, sh.CommittedLSN(), version, minCommitTime, mutations, nil, nil)
 }
 
-func (s *Syncer) applyDiff(ctx context.Context, sh Shard, snapshot, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation) error {
+func (s *Syncer) applyDiff(ctx context.Context, sh Shard, snapshot, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation) (func(context.Context), error) {
 	var diffIdx []int
 	var reads []commitrequest.Range
 	for i, m := range mutations {
@@ -484,91 +559,182 @@ func (s *Syncer) applyDiff(ctx context.Context, sh Shard, snapshot, version loge
 	return s.commitCatalog(ctx, sh, snapshot, version, minCommitTime, mutations, reads, diffIdx)
 }
 
-func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation, reads []commitrequest.Range, diffIdx []int) error {
-	writes := make([]commitrequest.Range, 0, len(mutations))
+func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation, reads []commitrequest.Range, diffIdx []int) (func(context.Context), error) {
+	baseWrites := make([]commitrequest.Range, 0, len(mutations))
+	hasDescDelete := false
 	for _, m := range mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
 			def, err := isDefinition(m)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !def {
-				writes = append(writes, commitrequest.Point(m.Key))
+				baseWrites = append(baseWrites, commitrequest.Point(m.Key))
 			}
 		case logentry.TableDelete:
-			writes = append(writes, commitrequest.Point(m.Key))
+			baseWrites = append(baseWrites, commitrequest.Point(m.Key))
+			if bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
+				hasDescDelete = true
+			}
 		case logentry.TableDeleteRange:
-			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+			baseWrites = append(baseWrites, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
 		case logentry.StreamDelete:
-			writes = append(writes, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
+			baseWrites = append(baseWrites, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
 		}
 	}
 	curCatalog := sh.CatalogVersion()
 	if curCatalog >= version {
-		return nil
+		return nil, nil
 	}
 	rewritten, err := rewrittenRows(sh, mutations)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var liquidations []commitrequest.StreamOp
 	if sh.IsGlobal {
 		if liquidations, err = scheduleLiquidations(sh, mutations); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	baseReads := reads
+	baseMutations := slices.Concat(mutations, rewritten)
 	req := commitrequest.Request{
 		Snapshot:           snapshot,
-		Reads:              reads,
-		Writes:             writes,
-		Mutations:          slices.Concat(mutations, rewritten),
+		Reads:              baseReads,
+		Writes:             baseWrites,
+		Mutations:          baseMutations,
 		StreamOps:          liquidations,
 		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
 		MinCommitTime:      minCommitTime,
 		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	}
-	refresh := func() (err error) {
-		if len(diffIdx) == 0 {
-			return nil
+	var (
+		droppedChecked bool
+		dropped        []ids.ObjectID
+		dropCommitted  func(context.Context)
+		postCommit     func(context.Context)
+		alreadySynced  bool
+		nextMinLSN     = snapshot
+		aborts         int
+		activeAlone    queryprocessor.Alone
+	)
+	endAlone := func() {
+		if a := activeAlone; a != nil {
+			activeAlone = nil
+			a.End()
+		}
+	}
+	defer endAlone()
+
+	buildAt := func(ctx context.Context, minLSN logentry.LSN) (built commitrequest.Request, retErr error) {
+		needView := len(diffIdx) > 0 || (s.onDroppedTables != nil && hasDescDelete && (!droppedChecked || len(dropped) > 0))
+		if !needView {
+			req.Snapshot = minLSN
+			return req, nil
+		}
+		if minLSN > 0 && sh.WaitAppliedLSN != nil {
+			if err := sh.WaitAppliedLSN(ctx, minLSN); err != nil {
+				return commitrequest.Request{}, err
+			}
 		}
 		v, err := sh.View()
 		if err != nil {
-			return err
+			return commitrequest.Request{}, err
 		}
-		defer func() { err = errors.Join(err, v.Close()) }()
+		defer func() { retErr = errors.Join(retErr, v.Close()) }()
+		if v.CatalogVersion() >= version {
+			alreadySynced = true
+			return commitrequest.Request{}, nil
+		}
 		for _, idx := range diffIdx {
-			put, ok := req.Mutations[idx].(logentry.TablePut)
+			put, ok := baseMutations[idx].(logentry.TablePut)
 			if !ok {
-				return fmt.Errorf("catalog diff entry %d is %T, want TablePut", idx, req.Mutations[idx])
+				return commitrequest.Request{}, fmt.Errorf("catalog diff entry %d is %T, want TablePut", idx, baseMutations[idx])
 			}
 			raw, found, gerr := v.Get(put.Key)
 			if gerr != nil {
-				return gerr
+				return commitrequest.Request{}, gerr
 			}
 			var existing opt.Val[streamkey.DiffPending]
 			if found {
 				dp, derr := streamkey.DecodeDiffPending(raw)
 				if derr != nil {
-					return derr
+					return commitrequest.Request{}, derr
 				}
 				existing = opt.Some(dp)
 			}
-			req.Mutations[idx] = logentry.TablePut{
+			baseMutations[idx] = logentry.TablePut{
 				Key:   put.Key,
 				Value: streamkey.EncodeDiffPending(streamkey.NextDiffPending(existing)),
 			}
 		}
+		if s.onDroppedTables != nil && hasDescDelete && !droppedChecked {
+			droppedIDs, derr := droppedTableIDs(v, mutations)
+			if derr != nil {
+				return commitrequest.Request{}, derr
+			}
+			dropped = droppedIDs
+			droppedChecked = true
+		}
+		if len(dropped) > 0 && s.onDroppedTables != nil {
+			plan, perr := s.onDroppedTables(v, sh.ID, dropped)
+			if perr != nil {
+				return commitrequest.Request{}, perr
+			}
+			req.Reads = slices.Concat(baseReads, plan.Reads)
+			req.Writes = slices.Concat(baseWrites, plan.Writes)
+			req.Mutations = slices.Concat(baseMutations, plan.Mutations)
+			req.Finalize = plan.Finalize
+			dropCommitted = plan.Committed
+		} else {
+			req.Reads = baseReads
+			req.Writes = baseWrites
+			req.Mutations = baseMutations
+			req.Finalize = nil
+			dropCommitted = nil
+		}
 		req.Snapshot = v.LSN()
-		return nil
+		req.BaseCatalogVersion = ids.CatalogVersion(v.CatalogVersion())
+		return req, nil
 	}
-	_, err = shardcommit.Committer{
-		Leading: sh.Leading,
-		Build:   func(context.Context) (commitrequest.Request, error) { return req, nil },
+
+	committer := shardcommit.Committer{
+		Leading: func() (shardcommit.Leader, error) {
+			adj, lerr := sh.Leading()
+			if lerr != nil {
+				return nil, lerr
+			}
+			if activeAlone != nil {
+				return aloneLeader{alone: activeAlone, release: adj.Release, end: endAlone}, nil
+			}
+			return adj, nil
+		},
+		Build: func(ctx context.Context) (commitrequest.Request, error) {
+			endAlone()
+			minLSN := nextMinLSN
+			if len(dropped) > 0 && aborts >= dropAloneConflictThreshold && sh.Alone != nil {
+				alone, aerr := sh.Alone(ctx)
+				if aerr != nil {
+					return commitrequest.Request{}, aerr
+				}
+				activeAlone = alone
+				minLSN = alone.LSN()
+			}
+			built, berr := buildAt(ctx, minLSN)
+			if berr != nil {
+				alreadySynced = false
+				return commitrequest.Request{}, berr
+			}
+			if alreadySynced {
+				return commitrequest.Request{}, errAlreadySynced
+			}
+			return built, nil
+		},
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			if err := sh.WaitAppliedLSN(ctx, ans.LSN); err != nil {
-				return err
+			if werr := sh.WaitAppliedLSN(ctx, ans.LSN); werr != nil {
+				return werr
 			}
 			// The change can add a Consumer or move where it starts, and the
 			// transition pass backfills it; dropping a Consumer can trigger
@@ -577,37 +743,69 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			if mayTriggerRetirement(mutations) {
 				s.wakeRetirement()
 			}
+			postCommit = dropCommitted
 			return nil
 		},
 		Unknown:      shardcommit.UnknownErr,
 		BeforeCommit: nil,
-	}.CommitRetry(ctx, shardcommit.RetryLoop{
+	}
+	_, err = committer.CommitRetry(ctx, shardcommit.RetryLoop{
 		OnAborted: func(ans commitrequest.Answer) (shardcommit.Outcome, error) {
-			if len(diffIdx) > 0 {
-				if err := refresh(); err != nil {
-					return shardcommit.Stop, err
-				}
-			} else {
-				req.Snapshot = ans.LSN
-			}
+			aborts++
+			nextMinLSN = ans.LSN
 			return shardcommit.Again, nil
 		},
 		OnBuildAgain: func(ctx context.Context, ans commitrequest.Answer) (shardcommit.Outcome, error) {
-			if err := sh.WaitAppliedLSN(ctx, max(sh.CommittedLSN(), ans.Catalog)); err != nil {
-				return shardcommit.Stop, err
+			waitTarget := max(sh.CommittedLSN(), ans.Catalog)
+			if werr := sh.WaitAppliedLSN(ctx, waitTarget); werr != nil {
+				return shardcommit.Stop, werr
 			}
 			cur := sh.CatalogVersion()
 			req.BaseCatalogVersion = ids.CatalogVersion(cur)
-			if cur < version {
-				if err := refresh(); err != nil {
-					return shardcommit.Stop, err
-				}
-				return shardcommit.Again, nil
+			if cur >= version {
+				return shardcommit.Stop, nil
 			}
-			return shardcommit.Stop, nil
+			nextMinLSN = waitTarget
+			return shardcommit.Again, nil
 		},
 	})
-	return err
+	if err != nil {
+		if alreadySynced && errors.Is(err, errAlreadySynced) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return postCommit, nil
+}
+
+func droppedTableIDs(v *statemachine.View, mutations []logentry.Mutation) ([]ids.ObjectID, error) {
+	var out []ids.ObjectID
+	for _, m := range mutations {
+		del, ok := m.(logentry.TableDelete)
+		if !ok || !bytes.HasPrefix(del.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(del.Key)
+		if err != nil {
+			return nil, err
+		}
+		raw, found, err := v.Get(del.Key)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		kind, err := catalog.PeekDescriptorKind(raw)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		if kind == catalog.KindTable {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 func mayTriggerRetirement(mutations []logentry.Mutation) bool {
@@ -842,32 +1040,36 @@ func (s *Syncer) SyncFromDiff(ctx context.Context, shardID ids.ShardID) error {
 	if !ok {
 		return fmt.Errorf("sync catalog diff for unknown shard %q", shardID)
 	}
-	return s.syncFromDiff(ctx, sh)
+	post, err := s.syncFromDiff(ctx, sh)
+	if post != nil {
+		post(ctx)
+	}
+	return err
 }
 
-func (s *Syncer) syncFromDiff(ctx context.Context, sh Shard) (err error) {
+func (s *Syncer) syncFromDiff(ctx context.Context, sh Shard) (post func(context.Context), err error) {
 	if err := s.meta.WaitApplied(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	metaView, err := s.meta.View()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { err = errors.Join(err, metaView.Close()) }()
 
 	if err := sh.WaitCatalogApplied(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	shView, err := sh.View()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	shLSN := shView.LSN()
 	metaVer := metaView.CatalogVersion()
 	metaTime := metaView.LeaderTime()
 	shVer := shView.CatalogVersion()
 	if metaVer == 0 || shVer >= metaVer {
-		return shView.Close()
+		return nil, shView.Close()
 	}
 
 	changes, err := catalog.Diff(metaView.Scan, shView.Scan)
@@ -875,7 +1077,7 @@ func (s *Syncer) syncFromDiff(ctx context.Context, sh Shard) (err error) {
 		err = errors.Join(err, cerr)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	skipDropped := defectOn(defectSyncFromDiffSkipsDroppedSpans)
 	var mutations []logentry.Mutation

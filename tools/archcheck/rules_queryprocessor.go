@@ -8,6 +8,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/inflight",
 			"queryprocessor/internal/interactive",
+			"queryprocessor/internal/joblease",
 			"queryprocessor/internal/keyroute",
 			"queryprocessor/internal/multiview",
 			"queryprocessor/internal/pendingaudit",
@@ -227,6 +228,14 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/sql/exec",
 			"queryprocessor/txn",
 			"queryprocessor/types/tenant",
+		},
+	},
+	"queryprocessor/internal/joblease": {
+		MayUse: []string{
+			"commitrequest",
+			"format/jobfmt",
+			"format/keyspace",
+			"format/logentry",
 		},
 	},
 	"queryprocessor/internal/keyroute": {

@@ -817,7 +817,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		if s.Cascade {
-			b.jobs.expectDropTable(t)
+			b.jobs.expectDropTable(t, b.model.jobLeases[t.ID])
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true

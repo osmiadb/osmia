@@ -72,11 +72,27 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			if err != nil {
 				return nil, err
 			}
-			if def, ok := d.(*catalog.Table); found && ok && len(def.PendingDDL) > 0 {
-				jid := def.PendingDDL[0].DDLHeader().JobID
+			def, ok := d.(*catalog.Table)
+			if !found || !ok {
+				continue
+			}
+			holders, _, leaseShards, err := tableJobHolders(tx, def)
+			if err != nil {
+				return nil, err
+			}
+			if len(leaseShards) > 0 {
+				return nil, &TableJobLeaseError{
+					What:       "DROP SCHEMA",
+					TableID:    def.ID,
+					TableFull:  name + "." + o.name,
+					Shards:     leaseShards,
+					HolderJobs: holders,
+				}
+			}
+			if minJob, hasJob := ids.MinJobID(holders); hasJob {
 				nsIdent := nameIdent("schema", name)
-				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("DROP SCHEMA of the namespace %s conflicts with active DDL job %s on the table %s.%s; wait for the job to finish, kill it, or add CASCADE", nsIdent, dberr.IdentOf(jid), nsIdent, nameIdent("object", o.name)),
-					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(jid)))
+				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("DROP SCHEMA of the namespace %s conflicts with active job %s on the table %s.%s; wait for the job to finish, kill it, or add CASCADE", nsIdent, dberr.IdentOf(minJob), nsIdent, nameIdent("object", o.name)),
+					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(minJob)))
 			}
 		}
 		return nil, dependentsExist(name, objects[0].target, objects[0].name)

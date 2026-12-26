@@ -70,8 +70,49 @@ func shortBatchLimit() time.Duration {
 // up to concurrentRuns runs in all. When b conflicts in each of them, and
 // its last run was short, runBatch runs b alone, so that it commits. When
 // that run was long, runBatch fails with TX_CONFLICT, and does not stop the
-// other commits for the time of a run alone.
+// other commits for the time of a run alone. When a DDL batch fails with
+// *exec.TableJobLeaseError, runBatch reconciles each holding (tableID,
+// shardID) at most once and restarts b from a fresh snapshot if no live job
+// remains.
 func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, error) {
+	reconciled := map[leaseTableShard]bool{}
+	for {
+		results, err := runBatchOnce(p, ctx, b, targetShard)
+		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
+		if !retry {
+			return results, resolved
+		}
+		b.runs = 0
+		b.seen = 0
+		b.conflicted = nil
+		b.limited = false
+	}
+}
+
+type leaseTableShard struct {
+	tableID ids.ObjectID
+	shardID ids.ShardID
+}
+
+func resolveTableJobLeaseErr(p *Processor, ctx context.Context, b *batchRun, err error, reconciled map[leaseTableShard]bool) (retry bool, retErr error) {
+	if !b.hasDDL {
+		return false, err
+	}
+	le, ok := errors.AsType[*exec.TableJobLeaseError](err)
+	if !ok {
+		return false, err
+	}
+	retry, shardJobs, rerr := NewJobCoordinator(p).reconcileLeaseShards(ctx, le.TableID, le.Shards, le.HolderJobs, reconciled)
+	if rerr != nil {
+		return false, rerr
+	}
+	if retry {
+		return true, nil
+	}
+	return false, le.WithJobIDs(shardJobs)
+}
+
+func runBatchOnce(p *Processor, ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, error) {
 	h, hasHandle := inflight.LookupHandle(ctx)
 	results, err := p.runConcurrent(ctx, b, targetShard)
 	for errors.Is(err, errConflict) && b.runs < concurrentRuns {

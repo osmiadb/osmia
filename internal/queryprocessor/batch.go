@@ -656,7 +656,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		}
 		if cr.committed {
 			b.catalogVersion = cr.catalogVersion
-			if err := finishKilledJobs(ctx, p, b.killedJobs, cr.catalogVersion); err != nil {
+			if err := finishDropCascade(ctx, p, b, cr.catalogVersion); err != nil {
 				return nil, err
 			}
 		} else {
@@ -831,7 +831,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		}
 		if cr.committed {
 			b.catalogVersion = cr.catalogVersion
-			if err := finishKilledJobs(ctx, p, b.killedJobs, cr.catalogVersion); err != nil {
+			if err := finishDropCascade(ctx, p, b, cr.catalogVersion); err != nil {
 				return nil, err
 			}
 		} else {

@@ -262,6 +262,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if sh.proc != nil {
 		sh.proc.RecountIdempotencyRecords()
 		sh.proc.ResumeNew()
+		queryprocessor.ResetTableJobLeases(sh.proc)
 	}
 	n.hooks.onBeforeTerm(sh)
 	sh.state.Store(&termState{term: st.Term, adj: adj})
@@ -283,6 +284,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 	err := dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("this node stopped leading shard %s; send the request to the new leader", shardMsg(sh.id)))
 	if sh.proc != nil {
 		sh.proc.EndInProgress(err)
+		queryprocessor.ResetTableJobLeases(sh.proc)
 	}
 	adj.StopWaiting()
 	sh.history.SetSizeObserver(nil)

@@ -175,13 +175,8 @@ func verifyOutcome(t *testing.T, where string, proc contractv1.RpcProcedure, exp
 	case *contractv1.ExpectedWireOutcome_RpcError:
 		verifyRPCError(t, where, want.RpcError, err)
 	case *contractv1.ExpectedWireOutcome_TransportError:
-		if err == nil {
-			t.Fatalf("%s: expected transport_error, got nil", where)
-		}
-		if ce, ok := errors.AsType[*connect.Error](err); ok {
-			if info, hasInfo := extractErrorInfo(t, ce); hasInfo {
-				t.Fatalf("%s: expected transport_error without ErrorInfo, got code=%v info=%+v", where, ce.Code(), info)
-			}
+		if detail := checkTransportError(err); detail != "" {
+			t.Fatalf("%s: %s", where, detail)
 		}
 	case *contractv1.ExpectedWireOutcome_StreamEof:
 		if !errors.Is(err, io.EOF) {
@@ -289,6 +284,42 @@ func captureOutcomeSlots(t *testing.T, where string, proc contractv1.RpcProcedur
 	}
 }
 
+func checkTransportError(err error) string {
+	if err == nil {
+		return "expected transport_error, got nil"
+	}
+	if errors.Is(err, io.EOF) {
+		return "expected transport_error, got clean io.EOF"
+	}
+	if ce, ok := errors.AsType[*connect.Error](err); ok && ce != nil {
+		if ce.IsRemote() {
+			return fmt.Sprintf("expected transport_error, got server status code=%v (err=%v)", ce.Code(), err)
+		}
+		if len(ce.Details()) > 0 {
+			return fmt.Sprintf("expected transport_error without error details, got code=%v (err=%v)", ce.Code(), err)
+		}
+		switch ce.Code() {
+		case connect.CodeUnavailable, connect.CodeInternal, connect.CodeUnknown, connect.CodeCanceled:
+		case connect.CodeInvalidArgument,
+			connect.CodeDeadlineExceeded,
+			connect.CodeNotFound,
+			connect.CodeAlreadyExists,
+			connect.CodePermissionDenied,
+			connect.CodeResourceExhausted,
+			connect.CodeFailedPrecondition,
+			connect.CodeAborted,
+			connect.CodeOutOfRange,
+			connect.CodeUnimplemented,
+			connect.CodeDataLoss,
+			connect.CodeUnauthenticated:
+			return fmt.Sprintf("expected transport_error, got non-transport connect code=%v (err=%v)", ce.Code(), err)
+		default:
+			return fmt.Sprintf("expected transport_error, got non-transport connect code=%v (err=%v)", ce.Code(), err)
+		}
+	}
+	return ""
+}
+
 func checkDefaultFields(msg protoreflect.Message, paths []string) string {
 	for _, p := range paths {
 		parts := strings.Split(p, ".")
@@ -316,6 +347,9 @@ func checkDefaultFields(msg protoreflect.Message, paths []string) string {
 					return fmt.Sprintf("field %s is set, want default value", p)
 				}
 				break
+			}
+			if fd.IsList() || fd.IsMap() {
+				return fmt.Sprintf("repeated or map segment %q cannot be traversed in default_fields path %q", seg, p)
 			}
 			if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
 				return fmt.Sprintf("non-message segment %q in default_fields path %q", seg, p)

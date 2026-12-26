@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -38,6 +39,7 @@ type (
 	interactionID string
 	slotName      string
 	interactionIx int
+	scriptGen     uint64
 )
 
 type procKind uint8
@@ -73,20 +75,22 @@ func classifyProcedure(p contractv1.RpcProcedure) procKind {
 
 var errLimitExceeded = errors.New("surrogate limit exceeded")
 
-func loadScriptFile(path string) (*contractv1.SurrogateScript, error) {
-	info, err := os.Stat(path)
+func loadScriptFile(path string) (_ *contractv1.SurrogateScript, retErr error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if info.Size() > maxScriptBytes {
-		return nil, fmt.Errorf("%w: script size %d exceeds %d", errLimitExceeded, info.Size(), maxScriptBytes)
-	}
-	raw, err := os.ReadFile(path)
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+	raw, err := io.ReadAll(io.LimitReader(f, maxScriptBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > maxScriptBytes {
-		return nil, fmt.Errorf("%w: script size %d exceeds %d", errLimitExceeded, len(raw), maxScriptBytes)
+		return nil, fmt.Errorf("%w: script size exceeds %d", errLimitExceeded, maxScriptBytes)
 	}
 	var script contractv1.SurrogateScript
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(raw, &script); err != nil {
@@ -449,11 +453,12 @@ func (h requestHeaders) headerValues(lowerKey string) []string {
 	return h.values[lowerKey]
 }
 
-// scriptEngine owns the active SurrogateScript, matching cursor, captured key
-// and catalog-version slots, recorded exchanges, violations, and active stream
-// count. All fields are guarded by mu.
-type scriptEngine struct {
-	mu                   sync.Mutex
+// scriptRun owns all mutable state for a single LoadScript or Reset
+// generation so in-flight streams bound to an earlier run never pollute a
+// newer run's exchanges, violations, or slots. Accesses are guarded by the
+// owning scriptEngine's mu.
+type scriptRun struct {
+	gen                  scriptGen
 	script               *contractv1.SurrogateScript
 	consumed             []bool
 	nextStrict           interactionIx
@@ -462,13 +467,34 @@ type scriptEngine struct {
 	latestCatalogVersion opt.Val[string]
 	exchanges            []*contractv1.RecordedExchange
 	violations           []*contractv1.ScriptViolation
-	activeStreams        int
+}
+
+func newScriptRun(gen scriptGen, script *contractv1.SurrogateScript) *scriptRun {
+	var consumed []bool
+	if script != nil {
+		consumed = make([]bool, len(script.GetInteractions()))
+	}
+	return &scriptRun{
+		gen:          gen,
+		script:       script,
+		consumed:     consumed,
+		keySlots:     map[slotName]string{},
+		catalogSlots: map[slotName]string{},
+	}
+}
+
+// scriptEngine owns the active scriptRun and the active stream count across
+// generations. All fields are guarded by mu.
+type scriptEngine struct {
+	mu            sync.Mutex
+	nextGen       scriptGen
+	active        *scriptRun
+	activeStreams int
 }
 
 func newScriptEngine() *scriptEngine {
 	return &scriptEngine{
-		keySlots:     map[slotName]string{},
-		catalogSlots: map[slotName]string{},
+		active: newScriptRun(0, nil),
 	}
 }
 
@@ -479,28 +505,16 @@ func (e *scriptEngine) load(script *contractv1.SurrogateScript) error {
 	cloned := proto.Clone(script).(*contractv1.SurrogateScript)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.script = cloned
-	e.consumed = make([]bool, len(cloned.GetInteractions()))
-	e.nextStrict = 0
-	clear(e.keySlots)
-	clear(e.catalogSlots)
-	e.latestCatalogVersion = opt.None[string]()
-	e.exchanges = nil
-	e.violations = nil
+	e.nextGen++
+	e.active = newScriptRun(e.nextGen, cloned)
 	return nil
 }
 
 func (e *scriptEngine) reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.script = nil
-	e.consumed = nil
-	e.nextStrict = 0
-	clear(e.keySlots)
-	clear(e.catalogSlots)
-	e.latestCatalogVersion = opt.None[string]()
-	e.exchanges = nil
-	e.violations = nil
+	e.nextGen++
+	e.active = newScriptRun(e.nextGen, nil)
 }
 
 func (e *scriptEngine) acquireStream() bool {
@@ -524,17 +538,18 @@ func (e *scriptEngine) releaseStream() {
 func (e *scriptEngine) finish() ([]*contractv1.RecordedExchange, []*contractv1.ScriptViolation) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	exchanges := make([]*contractv1.RecordedExchange, len(e.exchanges))
-	for i, ex := range e.exchanges {
+	run := e.active
+	exchanges := make([]*contractv1.RecordedExchange, len(run.exchanges))
+	for i, ex := range run.exchanges {
 		exchanges[i] = proto.Clone(ex).(*contractv1.RecordedExchange)
 	}
-	violations := make([]*contractv1.ScriptViolation, 0, len(e.violations))
-	for _, v := range e.violations {
+	violations := make([]*contractv1.ScriptViolation, 0, len(run.violations))
+	for _, v := range run.violations {
 		violations = append(violations, proto.Clone(v).(*contractv1.ScriptViolation))
 	}
-	if e.script != nil {
-		for i, it := range e.script.GetInteractions() {
-			if !e.consumed[i] && !it.GetOptional() {
+	if run.script != nil {
+		for i, it := range run.script.GetInteractions() {
+			if !run.consumed[i] && !it.GetOptional() {
 				violations = append(violations, &contractv1.ScriptViolation{
 					InteractionId: it.GetInteractionId(),
 					Procedure:     it.GetProcedure(),
@@ -546,78 +561,92 @@ func (e *scriptEngine) finish() ([]*contractv1.RecordedExchange, []*contractv1.S
 	return exchanges, violations
 }
 
-func (e *scriptEngine) recordViolation(iid interactionID, proc contractv1.RpcProcedure, detail string) {
+func (e *scriptEngine) recordViolation(run *scriptRun, iid interactionID, proc contractv1.RpcProcedure, detail string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.violations = append(e.violations, &contractv1.ScriptViolation{
+	if e.active.gen != run.gen {
+		return
+	}
+	run.violations = append(run.violations, &contractv1.ScriptViolation{
 		InteractionId: string(iid),
 		Procedure:     proc,
 		Detail:        detail,
 	})
 }
 
-func (e *scriptEngine) matchAndCheck(proc contractv1.RpcProcedure, hdrs requestHeaders, checkReq func(*scriptEngine, *contractv1.SurrogateInteraction) string) (*contractv1.SurrogateInteraction, string) {
+func (e *scriptEngine) recordUnmatchedViolation(proc contractv1.RpcProcedure, hdrs requestHeaders, detail string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.active.recordExchangeLocked("", proc, hdrs)
+	e.active.violations = append(e.active.violations, &contractv1.ScriptViolation{
+		Procedure: proc,
+		Detail:    detail,
+	})
+}
 
-	if e.script == nil {
-		e.recordExchangeLocked("", proc, hdrs)
+func (e *scriptEngine) matchAndCheck(proc contractv1.RpcProcedure, hdrs requestHeaders, checkReq func(*scriptRun, *contractv1.SurrogateInteraction) string) (*scriptRun, *contractv1.SurrogateInteraction, string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	run := e.active
+
+	if run.script == nil {
+		run.recordExchangeLocked("", proc, hdrs)
 		detail := fmt.Sprintf("no script loaded for procedure %s", proc)
-		e.violations = append(e.violations, &contractv1.ScriptViolation{Procedure: proc, Detail: detail})
-		return nil, detail
+		run.violations = append(run.violations, &contractv1.ScriptViolation{Procedure: proc, Detail: detail})
+		return run, nil, detail
 	}
 
-	it, ok := e.selectInteractionLocked(proc)
+	it, ok := run.selectInteractionLocked(proc)
 	if !ok {
-		e.recordExchangeLocked("", proc, hdrs)
+		run.recordExchangeLocked("", proc, hdrs)
 		detail := fmt.Sprintf("no matching interaction remaining for procedure %s", proc)
-		e.violations = append(e.violations, &contractv1.ScriptViolation{Procedure: proc, Detail: detail})
-		return nil, detail
+		run.violations = append(run.violations, &contractv1.ScriptViolation{Procedure: proc, Detail: detail})
+		return run, nil, detail
 	}
 
 	iid := interactionID(it.GetInteractionId())
-	e.recordExchangeLocked(iid, proc, hdrs)
+	run.recordExchangeLocked(iid, proc, hdrs)
 
-	if detail := e.checkHeadersLocked(it.GetHeaders(), hdrs); detail != "" {
-		e.violations = append(e.violations, &contractv1.ScriptViolation{
+	if detail := run.checkHeadersLocked(it.GetHeaders(), hdrs); detail != "" {
+		run.violations = append(run.violations, &contractv1.ScriptViolation{
 			InteractionId: string(iid),
 			Procedure:     proc,
 			Detail:        detail,
 		})
-		return nil, detail
+		return run, nil, detail
 	}
 
 	if checkReq != nil {
-		if detail := checkReq(e, it); detail != "" {
-			e.violations = append(e.violations, &contractv1.ScriptViolation{
+		if detail := checkReq(run, it); detail != "" {
+			run.violations = append(run.violations, &contractv1.ScriptViolation{
 				InteractionId: string(iid),
 				Procedure:     proc,
 				Detail:        detail,
 			})
-			return nil, detail
+			return run, nil, detail
 		}
 	}
 
-	e.captureResponseCatalogVersionLocked(it)
-	return it, ""
+	run.captureResponseCatalogVersionLocked(it)
+	return run, it, ""
 }
 
-func (e *scriptEngine) recordExchangeLocked(iid interactionID, proc contractv1.RpcProcedure, hdrs requestHeaders) {
-	e.exchanges = append(e.exchanges, &contractv1.RecordedExchange{
+func (r *scriptRun) recordExchangeLocked(iid interactionID, proc contractv1.RpcProcedure, hdrs requestHeaders) {
+	r.exchanges = append(r.exchanges, &contractv1.RecordedExchange{
 		InteractionId:  string(iid),
 		Procedure:      proc,
 		RequestHeaders: hdrs.snapshot(),
 	})
 }
 
-func (e *scriptEngine) selectInteractionLocked(proc contractv1.RpcProcedure) (*contractv1.SurrogateInteraction, bool) {
-	interactions := e.script.GetInteractions()
-	switch e.script.GetMatchMode() {
+func (r *scriptRun) selectInteractionLocked(proc contractv1.RpcProcedure) (*contractv1.SurrogateInteraction, bool) {
+	interactions := r.script.GetInteractions()
+	switch r.script.GetMatchMode() {
 	case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER:
-		for idx := e.nextStrict; int(idx) < len(interactions); idx++ {
+		for idx := r.nextStrict; int(idx) < len(interactions); idx++ {
 			if interactions[idx].GetProcedure() == proc {
-				e.consumed[idx] = true
-				e.nextStrict = idx + 1
+				r.consumed[idx] = true
+				r.nextStrict = idx + 1
 				return interactions[idx], true
 			}
 			if !interactions[idx].GetOptional() {
@@ -627,8 +656,8 @@ func (e *scriptEngine) selectInteractionLocked(proc contractv1.RpcProcedure) (*c
 		return nil, false
 	case contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO:
 		for i, it := range interactions {
-			if !e.consumed[i] && it.GetProcedure() == proc {
-				e.consumed[i] = true
+			if !r.consumed[i] && it.GetProcedure() == proc {
+				r.consumed[i] = true
 				return it, true
 			}
 		}
@@ -644,8 +673,10 @@ func (e *scriptEngine) selectInteractionLocked(proc contractv1.RpcProcedure) (*c
 // Because SurrogateInteraction carries no capture slot name, matches_slot
 // resolves an already-bound slot to its recorded value, and otherwise binds
 // the slot to the most recent x-osmia-catalog-version response header emitted
-// by an earlier matched interaction.
-func (e *scriptEngine) checkHeadersLocked(exp *contractv1.HeaderExpectation, hdrs requestHeaders) string {
+// by an earlier matched interaction. Scenarios must ensure no interaction
+// emits a different x-osmia-catalog-version between the capturing interaction
+// and a slot's first matches_slot use.
+func (r *scriptRun) checkHeadersLocked(exp *contractv1.HeaderExpectation, hdrs requestHeaders) string {
 	if exp == nil {
 		return ""
 	}
@@ -662,14 +693,14 @@ func (e *scriptEngine) checkHeadersLocked(exp *contractv1.HeaderExpectation, hdr
 		}
 	case *contractv1.HeaderExpectation_MatchesSlot:
 		slot := slotName(rule.MatchesSlot)
-		want, bound := e.catalogSlots[slot]
+		want, bound := r.catalogSlots[slot]
 		if !bound {
-			latest, ok := e.latestCatalogVersion.Get()
+			latest, ok := r.latestCatalogVersion.Get()
 			if !ok {
 				return fmt.Sprintf("catalog version slot %q has no prior x-osmia-catalog-version response", slot)
 			}
 			want = latest
-			e.catalogSlots[slot] = want
+			r.catalogSlots[slot] = want
 		}
 		if len(minVals) != 1 || minVals[0] != want {
 			return fmt.Sprintf("x-osmia-min-catalog-version header does not match slot %q", slot)
@@ -690,7 +721,7 @@ func (e *scriptEngine) checkHeadersLocked(exp *contractv1.HeaderExpectation, hdr
 	return ""
 }
 
-func (e *scriptEngine) captureResponseCatalogVersionLocked(it *contractv1.SurrogateInteraction) {
+func (r *scriptRun) captureResponseCatalogVersionLocked(it *contractv1.SurrogateInteraction) {
 	var hdrs map[string]string
 	switch ex := it.GetExchange().(type) {
 	case *contractv1.SurrogateInteraction_Unary:
@@ -704,56 +735,56 @@ func (e *scriptEngine) captureResponseCatalogVersionLocked(it *contractv1.Surrog
 	}
 	for _, k := range slices.Sorted(maps.Keys(hdrs)) {
 		if strings.EqualFold(k, catalogVersionHeader) && strings.TrimSpace(hdrs[k]) != "" {
-			e.latestCatalogVersion = opt.Some(hdrs[k])
+			r.latestCatalogVersion = opt.Some(hdrs[k])
 		}
 	}
 }
 
-func (e *scriptEngine) checkKeyExpectation(ke *contractv1.KeyExpectation, actual string) string {
+func (e *scriptEngine) checkKeyExpectation(run *scriptRun, ke *contractv1.KeyExpectation, actual string) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.checkKeyExpectationLocked(ke, actual)
+	return run.checkKeyExpectationLocked(ke, actual)
 }
 
-func (e *scriptEngine) checkKeyExpectationLocked(ke *contractv1.KeyExpectation, actual string) string {
+func (r *scriptRun) checkKeyExpectationLocked(ke *contractv1.KeyExpectation, actual string) string {
 	if ke == nil {
 		return ""
 	}
-	switch r := ke.GetRule().(type) {
+	switch rType := ke.GetRule().(type) {
 	case *contractv1.KeyExpectation_MustBeEmpty:
-		if r.MustBeEmpty && actual != "" {
+		if rType.MustBeEmpty && actual != "" {
 			return "expected idempotency_key to be empty"
 		}
 	case *contractv1.KeyExpectation_ExactKey:
-		if actual != r.ExactKey {
+		if actual != rType.ExactKey {
 			return "idempotency_key does not match exact_key"
 		}
 	case *contractv1.KeyExpectation_CaptureAutoSlot:
 		if actual == "" {
-			return fmt.Sprintf("idempotency_key for capture_auto_slot %q must not be empty", r.CaptureAutoSlot)
+			return fmt.Sprintf("idempotency_key for capture_auto_slot %q must not be empty", rType.CaptureAutoSlot)
 		}
 		if _, err := uuid.Parse(actual); err != nil {
-			return fmt.Sprintf("idempotency_key for capture_auto_slot %q is not a valid UUID", r.CaptureAutoSlot)
+			return fmt.Sprintf("idempotency_key for capture_auto_slot %q is not a valid UUID", rType.CaptureAutoSlot)
 		}
-		e.keySlots[slotName(r.CaptureAutoSlot)] = actual
+		r.keySlots[slotName(rType.CaptureAutoSlot)] = actual
 	case *contractv1.KeyExpectation_EqualsSlot:
-		want, ok := e.keySlots[slotName(r.EqualsSlot)]
+		want, ok := r.keySlots[slotName(rType.EqualsSlot)]
 		if !ok {
-			return fmt.Sprintf("idempotency_key slot %q is not captured", r.EqualsSlot)
+			return fmt.Sprintf("idempotency_key slot %q is not captured", rType.EqualsSlot)
 		}
 		if actual != want {
-			return fmt.Sprintf("idempotency_key does not equal slot %q", r.EqualsSlot)
+			return fmt.Sprintf("idempotency_key does not equal slot %q", rType.EqualsSlot)
 		}
 	case *contractv1.KeyExpectation_DiffersFromSlot:
-		prior, ok := e.keySlots[slotName(r.DiffersFromSlot)]
+		prior, ok := r.keySlots[slotName(rType.DiffersFromSlot)]
 		if !ok {
-			return fmt.Sprintf("idempotency_key slot %q is not captured", r.DiffersFromSlot)
+			return fmt.Sprintf("idempotency_key slot %q is not captured", rType.DiffersFromSlot)
 		}
 		if actual == "" {
-			return fmt.Sprintf("idempotency_key for differs_from_slot %q must not be empty", r.DiffersFromSlot)
+			return fmt.Sprintf("idempotency_key for differs_from_slot %q must not be empty", rType.DiffersFromSlot)
 		}
 		if actual == prior {
-			return fmt.Sprintf("idempotency_key must differ from slot %q", r.DiffersFromSlot)
+			return fmt.Sprintf("idempotency_key must differ from slot %q", rType.DiffersFromSlot)
 		}
 	}
 	return ""

@@ -11,10 +11,13 @@
 //     the listening socket is bound and before accepting requests.
 //   - Enforces bounded script size (16 MiB), interaction count (4,096), and
 //     active RPC/stream count (256).
-//   - Records every incoming DatabaseService exchange and every protocol,
-//     header, request, frame, or unconsumed-interaction violation against the
-//     active SurrogateScript.
-//   - Keeps all state in scriptState behind a single mutex; no engine, CLI,
+//   - Records every accepted incoming DatabaseService exchange and every
+//     header, request, frame, unexpected-RPC (including Clone), or
+//     unconsumed-interaction violation against the scriptRun that matched it.
+//     Requests rejected before matching (non-gRPC bidirectional streaming RPCs
+//     and requests exceeding the 256 active-stream limit) are not recorded.
+//   - Keeps all state in scriptEngine behind a single mutex, isolating each
+//     LoadScript/Reset into its own scriptRun generation; no engine, CLI,
 //     error-formatter, or real server packages are imported.
 package main
 

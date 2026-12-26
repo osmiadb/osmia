@@ -3,7 +3,10 @@ package sdkcontract
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -50,19 +53,39 @@ func (c consumeBidiStream) SendHeaders() error { return c.s.SendHeaders() }
 func (c consumeBidiStream) CloseSend() error   { return c.s.CloseSend() }
 func (c consumeBidiStream) Close() error       { return c.s.Close() }
 
+type playerBackend interface {
+	isPlayerBackend()
+}
+
+type realBackend struct {
+	srv *realServer
+}
+
+func (realBackend) isPlayerBackend() {}
+
+type surrogateBackend struct {
+	srv *surrogateServer
+}
+
+func (surrogateBackend) isPlayerBackend() {}
+
+type pendingCatalogCapture struct {
+	where string
+	slot  slotName
+}
+
 type bidiHandle struct {
-	proc   contractv1.RpcProcedure
-	stream bidiStream
-	info   *connect.CallInfo
-	closed bool
+	proc           contractv1.RpcProcedure
+	stream         bidiStream
+	info           *connect.CallInfo
+	pendingCatalog opt.Val[pendingCatalogCapture]
+	closed         bool
 }
 
 type scenarioPlayer struct {
 	t          *testing.T
+	backend    playerBackend
 	clients    rpcClients
-	surrogate  opt.Val[bool]
-	realSrv    *realServer
-	surrSrv    *surrogateServer
 	slots      map[slotName]string
 	streams    map[streamID]*bidiHandle
 	issuedRPCs int
@@ -82,14 +105,19 @@ func playScenario(t *testing.T, pool *suitePool, sc *contractv1.Scenario) {
 		cfg := startupKey{authEnabled: setup.GetStartup().GetAuthEnabled()}
 		var srv *realServer
 		if setup.GetIsolatedProcess() {
-			srv = startRealServer(t, cfg)
+			isoSrv, elapsed, err := startRealServer(t.TempDir(), cfg)
+			if err != nil {
+				t.Fatalf("startRealServer(auth=%v): %v", cfg.authEnabled, err)
+			}
+			srv = isoSrv
+			t.Logf("started osmia --in-memory (auth=%v) at %s in %s", cfg.authEnabled, srv.addr, elapsed)
 			t.Cleanup(func() { srv.stop(t) })
 		} else {
 			srv = pool.acquireReal(t, cfg)
 			srv.clearAndVerifyBoundaryRules(t, t.Context(), "before scenario "+sc.GetId())
 			t.Cleanup(func() { srv.clearAndVerifyBoundaryRules(t, context.Background(), "after scenario "+sc.GetId()) })
 		}
-		player.realSrv = srv
+		player.backend = realBackend{srv: srv}
 		player.clients = srv.clients
 		if tok, ok := srv.adminToken.Get(); ok {
 			player.slots[builtinAdminTokenSlot] = tok
@@ -97,8 +125,7 @@ func playScenario(t *testing.T, pool *suitePool, sc *contractv1.Scenario) {
 		bootstrapRealServer(t, srv, setup)
 	case *contractv1.ServerScript_Surrogate:
 		srv := pool.acquireSurrogate(t)
-		player.surrSrv = srv
-		player.surrogate = opt.Some(true)
+		player.backend = surrogateBackend{srv: srv}
 		clients := srv.clients
 		if scriptUsesTCPClose(b.Surrogate) {
 			clients = newGRPCClients(srv.addr)
@@ -117,24 +144,37 @@ func playScenario(t *testing.T, pool *suitePool, sc *contractv1.Scenario) {
 		t.Fatalf("scenario %q has unsupported server_script backend %T", sc.GetId(), b)
 	}
 
+	defer player.closeStreams()
 	for _, ev := range sc.GetClientTranscript() {
 		player.execEvent(ev)
 	}
+	player.closeStreams()
 
-	for _, h := range player.streams {
-		if !h.closed {
-			_ = h.stream.Close()
-			h.closed = true
+	for _, id := range slices.Sorted(maps.Keys(player.streams)) {
+		if pending, ok := player.streams[id].pendingCatalog.Get(); ok {
+			t.Fatalf("%s: capture_catalog_version_slot %q on open_bidi was never resolved by a recv_bidi", pending.where, pending.slot)
 		}
 	}
 
-	if player.surrSrv != nil {
-		fin, err := player.surrSrv.clients.ctrl.FinishScript(t.Context(), &contractv1.FinishScriptRequest{})
+	switch b := player.backend.(type) {
+	case surrogateBackend:
+		fin, err := b.srv.clients.ctrl.FinishScript(t.Context(), &contractv1.FinishScriptRequest{})
 		if err != nil {
 			t.Fatalf("FinishScript: %v", err)
 		}
 		if len(fin.GetViolations()) > 0 {
 			t.Fatalf("surrogate reported %d script violation(s): %+v", len(fin.GetViolations()), fin.GetViolations())
+		}
+	case realBackend:
+	}
+}
+
+func (p *scenarioPlayer) closeStreams() {
+	for _, id := range slices.Sorted(maps.Keys(p.streams)) {
+		h := p.streams[id]
+		if !h.closed {
+			_ = h.stream.Close()
+			h.closed = true
 		}
 	}
 }
@@ -142,19 +182,13 @@ func playScenario(t *testing.T, pool *suitePool, sc *contractv1.Scenario) {
 func bootstrapRealServer(t *testing.T, srv *realServer, setup *contractv1.RealServerSetup) {
 	t.Helper()
 	if setup.GetFreezeClockAtStart() {
-		h, err := srv.adminCtx(t.Context())
-		if err != nil {
-			t.Fatalf("build admin ctx: %v", err)
-		}
+		h := srv.adminCtx(t.Context())
 		if _, err := srv.clients.test.FreezeClock(h.ctx, &osmiav1.FreezeClockRequest{}); err != nil {
 			t.Fatalf("FreezeClock: %v", err)
 		}
 	}
 	if len(setup.GetCatalogSetup()) > 0 {
-		h, err := srv.adminCtx(t.Context())
-		if err != nil {
-			t.Fatalf("build admin ctx: %v", err)
-		}
+		h := srv.adminCtx(t.Context())
 		if _, err := srv.clients.db.ExecuteCatalogTx(h.ctx, &osmiav1.ExecuteCatalogTxRequest{
 			Statements: setup.GetCatalogSetup(),
 		}); err != nil {
@@ -162,10 +196,7 @@ func bootstrapRealServer(t *testing.T, srv *realServer, setup *contractv1.RealSe
 		}
 	}
 	for i, batch := range setup.GetSeedBatches() {
-		h, err := srv.adminCtx(t.Context())
-		if err != nil {
-			t.Fatalf("build admin ctx: %v", err)
-		}
+		h := srv.adminCtx(t.Context())
 		if _, err := srv.clients.db.ExecuteTx(h.ctx, &osmiav1.ExecuteTxRequest{
 			Tenant: batch.GetTenant(),
 			Steps:  batch.GetSteps(),
@@ -174,10 +205,7 @@ func bootstrapRealServer(t *testing.T, srv *realServer, setup *contractv1.RealSe
 		}
 	}
 	for i, rule := range setup.GetInitialBoundaryRules() {
-		h, err := srv.adminCtx(t.Context())
-		if err != nil {
-			t.Fatalf("build admin ctx: %v", err)
-		}
+		h := srv.adminCtx(t.Context())
 		if _, err := srv.clients.test.AddBoundaryRule(h.ctx, &osmiav1.AddBoundaryRuleRequest{Spec: rule}); err != nil {
 			t.Fatalf("initial_boundary_rules[%d] AddBoundaryRule: %v", i, err)
 		}
@@ -218,9 +246,8 @@ func (p *scenarioPlayer) resolveIdempotencyKey(where, keySlot string) string {
 	return id
 }
 
-func (p *scenarioPlayer) captureCatalogVersion(where string, ev *contractv1.TranscriptEvent, info *connect.CallInfo) {
+func (p *scenarioPlayer) captureCatalogVersionSlot(where string, slot slotName, info *connect.CallInfo) {
 	p.t.Helper()
-	slot := slotName(ev.GetCaptureCatalogVersionSlot())
 	if slot == "" {
 		return
 	}
@@ -229,6 +256,24 @@ func (p *scenarioPlayer) captureCatalogVersion(where string, ev *contractv1.Tran
 		p.t.Fatalf("%s: capture_catalog_version_slot %q expected 1 %s header, got %v", where, slot, catalogVersionHeader, vals)
 	}
 	p.slots[slot] = vals[0]
+}
+
+func (p *scenarioPlayer) execAssertQuiescent(ctx context.Context, forbidden []contractv1.RpcProcedure) error {
+	switch b := p.backend.(type) {
+	case surrogateBackend:
+		fin, err := b.srv.clients.ctrl.FinishScript(ctx, &contractv1.FinishScriptRequest{})
+		if err != nil {
+			return fmt.Errorf("FinishScript for assert_quiescent: %w", err)
+		}
+		if detail := checkQuiescentExchanges(p.issuedRPCs, fin.GetExchanges(), forbidden); detail != "" {
+			return errors.New(detail)
+		}
+		return nil
+	case realBackend:
+		return errors.New("assert_quiescent is only supported on surrogate scenarios")
+	default:
+		return fmt.Errorf("unsupported player backend %T", b)
+	}
 }
 
 func (p *scenarioPlayer) execEvent(ev *contractv1.TranscriptEvent) {
@@ -252,14 +297,8 @@ func (p *scenarioPlayer) execEvent(ev *contractv1.TranscriptEvent) {
 	case *contractv1.TranscriptEvent_TestServiceCall:
 		p.execTestService(where, h, act.TestServiceCall)
 	case *contractv1.TranscriptEvent_AssertQuiescent:
-		if p.surrSrv != nil {
-			fin, err := p.surrSrv.clients.ctrl.FinishScript(p.t.Context(), &contractv1.FinishScriptRequest{})
-			if err != nil {
-				p.t.Fatalf("%s: FinishScript for assert_quiescent: %v", where, err)
-			}
-			if detail := checkQuiescentExchanges(p.issuedRPCs, fin.GetExchanges(), act.AssertQuiescent.GetForbiddenProcedures()); detail != "" {
-				p.t.Fatalf("%s: %s", where, detail)
-			}
+		if err := p.execAssertQuiescent(p.t.Context(), act.AssertQuiescent.GetForbiddenProcedures()); err != nil {
+			p.t.Fatalf("%s: %v", where, err)
 		}
 	default:
 		p.t.Fatalf("%s: unsupported TranscriptEvent action %T", where, act)
@@ -315,8 +354,14 @@ func (p *scenarioPlayer) execUnary(where string, ev *contractv1.TranscriptEvent,
 	default:
 		p.t.Fatalf("%s: unsupported unary payload %T for %s", where, payload, proc)
 	}
-	p.captureCatalogVersion(where, ev, h.info)
-	verifyOutcome(p.t, where, proc, call.GetExpect(), wrapResponse(proc, res), err, p.slots)
+	var wrapped *contractv1.SurrogateResponseMessage
+	if err == nil {
+		wrapped = wrapResponse(proc, res)
+	}
+	if err == nil || len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
+		p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
+	}
+	verifyOutcome(p.t, where, proc, call.GetExpect(), wrapped, err, p.slots)
 }
 
 func (p *scenarioPlayer) execServerStream(where string, ev *contractv1.TranscriptEvent, h contextHolder, call *contractv1.TranscriptServerStreamCall) {
@@ -332,7 +377,9 @@ func (p *scenarioPlayer) execServerStream(where string, ev *contractv1.Transcrip
 		interpolateMessageSlots(p.t, where+".query", req.ProtoReflect(), p.slots)
 		st, err := p.clients.db.Query(h.ctx, req)
 		if err != nil {
-			p.captureCatalogVersion(where, ev, h.info)
+			if len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
+				p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
+			}
 			verifyOutcome(p.t, where+".terminal", proc, call.GetExpectTerminal(), nil, err, p.slots)
 			return
 		}
@@ -343,7 +390,9 @@ func (p *scenarioPlayer) execServerStream(where string, ev *contractv1.Transcrip
 		interpolateMessageSlots(p.t, where+".watch", req.ProtoReflect(), p.slots)
 		st, err := p.clients.db.Watch(h.ctx, req)
 		if err != nil {
-			p.captureCatalogVersion(where, ev, h.info)
+			if len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
+				p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
+			}
 			verifyOutcome(p.t, where+".terminal", proc, call.GetExpectTerminal(), nil, err, p.slots)
 			return
 		}
@@ -387,7 +436,9 @@ func (p *scenarioPlayer) execServerStream(where string, ev *contractv1.Transcrip
 	}
 
 	rawTerm, termErr := recv()
-	p.captureCatalogVersion(where, ev, h.info)
+	if errors.Is(termErr, io.EOF) || len(h.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
+		p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), h.info)
+	}
 	if termErr == nil {
 		p.t.Fatalf("%s: expected terminal outcome, got extra frame %v", where, rawTerm)
 	}
@@ -439,8 +490,11 @@ func (p *scenarioPlayer) execOpenBidi(where string, ev *contractv1.TranscriptEve
 		_ = bs.Close()
 		p.t.Fatalf("%s: SendHeaders on %s: %v", where, proc, err)
 	}
-	p.streams[id] = &bidiHandle{proc: proc, stream: bs, info: h.info}
-	p.captureCatalogVersion(where, ev, h.info)
+	var pending opt.Val[pendingCatalogCapture]
+	if slot := slotName(ev.GetCaptureCatalogVersionSlot()); slot != "" {
+		pending = opt.Some(pendingCatalogCapture{where: where, slot: slot})
+	}
+	p.streams[id] = &bidiHandle{proc: proc, stream: bs, info: h.info, pendingCatalog: pending}
 }
 
 func (p *scenarioPlayer) execSendBidi(where string, send *contractv1.TranscriptSendBidi) {
@@ -495,10 +549,18 @@ func (p *scenarioPlayer) execRecvBidi(where string, ev *contractv1.TranscriptEve
 	default:
 		p.t.Fatalf("%s: unsupported bidi stream %T", where, st)
 	}
-	if errors.Is(err, io.EOF) || msg != nil {
-		p.captureCatalogVersion(where, ev, bh.info)
+	if pending, ok := bh.pendingCatalog.Get(); ok {
+		bh.pendingCatalog = opt.None[pendingCatalogCapture]()
+		p.captureCatalogVersionSlot(pending.where, pending.slot, bh.info)
 	}
-	verifyOutcome(p.t, where, bh.proc, recv.GetExpect(), wrapResponse(bh.proc, msg), err, p.slots)
+	var wrapped *contractv1.SurrogateResponseMessage
+	if err == nil {
+		wrapped = wrapResponse(bh.proc, msg)
+	}
+	if err == nil || errors.Is(err, io.EOF) || len(bh.info.ResponseHeader().Values(catalogVersionHeader)) > 0 {
+		p.captureCatalogVersionSlot(where, slotName(ev.GetCaptureCatalogVersionSlot()), bh.info)
+	}
+	verifyOutcome(p.t, where, bh.proc, recv.GetExpect(), wrapped, err, p.slots)
 }
 
 func (p *scenarioPlayer) execCloseBidi(where string, cl *contractv1.TranscriptCloseBidi) {

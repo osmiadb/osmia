@@ -1,9 +1,14 @@
 package sdkcontract
 
 import (
+	"fmt"
+	"io"
 	"testing"
 
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/code"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	contractv1 "github.com/osmiadb/osmia/internal/gen/osmia/sdkcontract/v1"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -411,4 +416,248 @@ func TestPlayerOutcomeMatchers(t *testing.T) {
 	if checkQuiescentExchanges(1, exchanges, []contractv1.RpcProcedure{contractv1.RpcProcedure_RPC_PROCEDURE_CONTROL}) == "" {
 		t.Fatal("expected quiescent check to reject extra forbidden exchange")
 	}
+
+	// Repeated and map non-leaf segments must return an error, never panic.
+	repeatedMsg := &contractv1.SurrogateResponseMessage{
+		Message: &contractv1.SurrogateResponseMessage_ExecuteTx{
+			ExecuteTx: &osmiav1.ExecuteTxResponse{
+				Results: []*osmiav1.StepResult{{ChangedCount: 1}},
+			},
+		},
+	}
+	if checkDefaultFields(repeatedMsg.ProtoReflect(), []string{"execute_tx.results.changed_count"}) == "" {
+		t.Fatal("expected default_fields error for repeated non-leaf segment")
+	}
+	if checkDefaultFields(repeatedMsg.ProtoReflect(), []string{"execute_tx.results"}) == "" {
+		t.Fatal("expected default_fields error for non-empty leaf list")
+	}
+	emptyRepeatedMsg := &contractv1.SurrogateResponseMessage{
+		Message: &contractv1.SurrogateResponseMessage_ExecuteTx{
+			ExecuteTx: &osmiav1.ExecuteTxResponse{},
+		},
+	}
+	if got := checkDefaultFields(emptyRepeatedMsg.ProtoReflect(), []string{"execute_tx.results"}); got != "" {
+		t.Fatalf("unexpected default_fields error for empty leaf list: %s", got)
+	}
+	mapMsg := &osmiav1.ControlJobRequest{
+		Params: map[string]*osmiav1.Value{"k": {Kind: &osmiav1.Value_StringValue{StringValue: "v"}}},
+	}
+	if checkDefaultFields(mapMsg.ProtoReflect(), []string{"params.string_value"}) == "" {
+		t.Fatal("expected default_fields error for map non-leaf segment")
+	}
+
+	// Strict transport_error matching rejects clean io.EOF and server statuses.
+	detail, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: "LEADER_UNAVAILABLE", Domain: "osmiadb"})
+	if err != nil {
+		t.Fatalf("NewErrorDetail: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		err    error
+		wantOK bool
+	}{
+		{"nil", nil, false},
+		{"io_eof", io.EOF, false},
+		{"wrapped_io_eof", fmt.Errorf("stream ended: %w", io.EOF), false},
+		{"remote_invalid_argument", connect.NewError(connect.CodeInvalidArgument, "bad").WithRemote(), false},
+		{"local_invalid_argument", connect.NewError(connect.CodeInvalidArgument, "bad"), false},
+		{"remote_unavailable", connect.NewError(connect.CodeUnavailable, "down").WithRemote(), false},
+		{"local_unavailable_with_detail", connect.NewError(connect.CodeUnavailable, "down").WithDetail(detail), false},
+		{"local_unavailable", connect.NewError(connect.CodeUnavailable, "conn closed"), true},
+		{"local_internal", connect.NewError(connect.CodeInternal, "stream error: PROTOCOL_ERROR; received from peer"), true},
+		{"local_unknown", connect.NewError(connect.CodeUnknown, "trailers without grpc-status"), true},
+		{"local_canceled", connect.NewError(connect.CodeCanceled, "reset"), true},
+		{"unexpected_eof", io.ErrUnexpectedEOF, true},
+	} {
+		t.Run("transport_error_"+tc.name, func(t *testing.T) {
+			got := checkTransportError(tc.err)
+			if tc.wantOK && got != "" {
+				t.Fatalf("checkTransportError(%v) = %q, want accept", tc.err, got)
+			}
+			if !tc.wantOK && got == "" {
+				t.Fatalf("checkTransportError(%v) accepted, want reject", tc.err)
+			}
+		})
+	}
+
+	// assert_quiescent is rejected on realBackend instead of silently no-oping.
+	realPlayer := &scenarioPlayer{backend: realBackend{}}
+	if err := realPlayer.execAssertQuiescent(t.Context(), []contractv1.RpcProcedure{contractv1.RpcProcedure_RPC_PROCEDURE_EXTEND}); err == nil {
+		t.Fatal("expected execAssertQuiescent on realBackend to return error")
+	}
+}
+
+func TestPlayerOpenBidiCatalogCaptureAndRecvError(t *testing.T) {
+	dependOnSources(t)
+	pool := newSuitePool(t)
+
+	// open_bidi capture_catalog_version_slot resolves on the first Receive().
+	scOpenCapture := &contractv1.Scenario{
+		Id: "player_open_bidi_capture_catalog_version",
+		ServerScript: &contractv1.ServerScript{
+			Backend: &contractv1.ServerScript_Surrogate{
+				Surrogate: &contractv1.SurrogateScript{
+					MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+					Interactions: []*contractv1.SurrogateInteraction{
+						{
+							InteractionId: "tx_1",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION,
+							Exchange: &contractv1.SurrogateInteraction_BidiStream{
+								BidiStream: &contractv1.BidiStreamExchange{
+									ResponseHeaders: map[string]string{"x-osmia-catalog-version": "9"},
+									Steps: []*contractv1.BidiStreamStep{
+										{Step: &contractv1.BidiStreamStep_ExpectClient{
+											ExpectClient: &contractv1.BidiClientFrameMatch{
+												Frame: &contractv1.BidiClientFrameMatch_Transaction{
+													Transaction: &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}},
+												},
+											},
+										}},
+										{Step: &contractv1.BidiStreamStep_SendServer{SendServer: &contractv1.SurrogateResponseMessage{
+											Message: &contractv1.SurrogateResponseMessage_Transaction{Transaction: &osmiav1.TransactionResponse{
+												Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}},
+											}},
+										}}},
+										{Step: &contractv1.BidiStreamStep_ExpectClientHalfClose{ExpectClientHalfClose: true}},
+										{Step: &contractv1.BidiStreamStep_Terminate{Terminate: &contractv1.SurrogateTerminal{
+											Result: &contractv1.SurrogateTerminal_StreamEof{StreamEof: true},
+										}}},
+									},
+								},
+							},
+						},
+						{
+							InteractionId: "info_after_tx",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+							Headers: &contractv1.HeaderExpectation{
+								MinCatalogVersion: &contractv1.HeaderExpectation_MatchesSlot{MatchesSlot: "cv1"},
+							},
+							Exchange: &contractv1.SurrogateInteraction_Unary{
+								Unary: &contractv1.UnaryExchange{
+									Outcome: &contractv1.SurrogateTerminal{
+										Result: &contractv1.SurrogateTerminal_OkUnary{
+											OkUnary: &contractv1.SurrogateResponseMessage{
+												Message: &contractv1.SurrogateResponseMessage_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoResponse{Version: "ok"}},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		ClientTranscript: []*contractv1.TranscriptEvent{
+			{
+				StepId:                    "open_tx",
+				CaptureCatalogVersionSlot: "cv1",
+				Action: &contractv1.TranscriptEvent_OpenBidi{
+					OpenBidi: &contractv1.TranscriptOpenBidi{StreamId: "s1", Procedure: contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION},
+				},
+			},
+			{
+				StepId: "send_begin",
+				Action: &contractv1.TranscriptEvent_SendBidi{
+					SendBidi: &contractv1.TranscriptSendBidi{
+						StreamId: "s1",
+						Frame:    &contractv1.TranscriptSendBidi_Transaction{Transaction: &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}},
+					},
+				},
+			},
+			{
+				StepId: "recv_begun",
+				Action: &contractv1.TranscriptEvent_RecvBidi{
+					RecvBidi: &contractv1.TranscriptRecvBidi{
+						StreamId: "s1",
+						Expect: &contractv1.ExpectedWireOutcome{
+							Expected: &contractv1.ExpectedWireOutcome_OkMessage{OkMessage: &contractv1.SurrogateResponseMessage{
+								Message: &contractv1.SurrogateResponseMessage_Transaction{Transaction: &osmiav1.TransactionResponse{
+									Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}},
+								}},
+							}},
+						},
+					},
+				},
+			},
+			{
+				StepId: "close_send",
+				Action: &contractv1.TranscriptEvent_CloseBidi{CloseBidi: &contractv1.TranscriptCloseBidi{StreamId: "s1", HalfCloseOnly: true}},
+			},
+			{
+				StepId: "recv_eof",
+				Action: &contractv1.TranscriptEvent_RecvBidi{
+					RecvBidi: &contractv1.TranscriptRecvBidi{
+						StreamId: "s1",
+						Expect:   &contractv1.ExpectedWireOutcome{Expected: &contractv1.ExpectedWireOutcome_StreamEof{StreamEof: true}},
+					},
+				},
+			},
+			{
+				StepId:         "verify_captured_cv",
+				RequestHeaders: map[string]string{"x-osmia-min-catalog-version": "$slot:cv1"},
+				Action: &contractv1.TranscriptEvent_UnaryCall{
+					UnaryCall: &contractv1.TranscriptUnaryCall{
+						Procedure: contractv1.RpcProcedure_RPC_PROCEDURE_GET_SERVER_INFO,
+						Request:   &contractv1.UnaryRequestMatch{Payload: &contractv1.UnaryRequestMatch_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoRequest{}}},
+						Expect: &contractv1.ExpectedWireOutcome{
+							Expected: &contractv1.ExpectedWireOutcome_OkMessage{OkMessage: &contractv1.SurrogateResponseMessage{
+								Message: &contractv1.SurrogateResponseMessage_GetServerInfo{GetServerInfo: &osmiav1.GetServerInfoResponse{Version: "ok"}},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	playScenario(t, pool, scOpenCapture)
+
+	// recv_bidi receiving an expected rpc_error with no header does not panic or fail capture.
+	errSpec := &contractv1.RpcErrorSpec{Code: code.Code_ABORTED, Reason: "TX_CONFLICT"}
+	scRecvErr := &contractv1.Scenario{
+		Id: "player_recv_bidi_expected_rpc_error",
+		ServerScript: &contractv1.ServerScript{
+			Backend: &contractv1.ServerScript_Surrogate{
+				Surrogate: &contractv1.SurrogateScript{
+					MatchMode: contractv1.SurrogateMatchMode_SURROGATE_MATCH_MODE_STRICT_ORDER,
+					Interactions: []*contractv1.SurrogateInteraction{
+						{
+							InteractionId: "consume_err",
+							Procedure:     contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME,
+							Exchange: &contractv1.SurrogateInteraction_BidiStream{
+								BidiStream: &contractv1.BidiStreamExchange{
+									Steps: []*contractv1.BidiStreamStep{
+										{Step: &contractv1.BidiStreamStep_Terminate{Terminate: &contractv1.SurrogateTerminal{
+											Result: &contractv1.SurrogateTerminal_RpcError{RpcError: errSpec},
+										}}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		ClientTranscript: []*contractv1.TranscriptEvent{
+			{
+				StepId: "open_consume",
+				Action: &contractv1.TranscriptEvent_OpenBidi{
+					OpenBidi: &contractv1.TranscriptOpenBidi{StreamId: "s", Procedure: contractv1.RpcProcedure_RPC_PROCEDURE_CONSUME},
+				},
+			},
+			{
+				StepId:                    "recv_err",
+				CaptureCatalogVersionSlot: "cv",
+				Action: &contractv1.TranscriptEvent_RecvBidi{
+					RecvBidi: &contractv1.TranscriptRecvBidi{
+						StreamId: "s",
+						Expect: &contractv1.ExpectedWireOutcome{
+							Expected: &contractv1.ExpectedWireOutcome_RpcError{RpcError: errSpec},
+						},
+					},
+				},
+			},
+		},
+	}
+	playScenario(t, pool, scRecvErr)
 }

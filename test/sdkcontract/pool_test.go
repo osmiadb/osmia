@@ -3,6 +3,7 @@ package sdkcontract
 import (
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -98,27 +99,21 @@ func (s *realServer) stop(t *testing.T) {
 	}
 }
 
-func (s *realServer) adminCtx(ctx context.Context) (contextHolder, error) {
+func (s *realServer) adminCtx(ctx context.Context) contextHolder {
 	c, info := connect.NewClientContext(ctx)
 	if tok, ok := s.adminToken.Get(); ok {
 		info.RequestHeader().Set("Authorization", "Bearer "+tok)
 	}
-	return contextHolder{ctx: c, info: info}, nil
+	return contextHolder{ctx: c, info: info}
 }
 
 func (s *realServer) clearAndVerifyBoundaryRules(t *testing.T, ctx context.Context, when string) {
 	t.Helper()
-	h, err := s.adminCtx(ctx)
-	if err != nil {
-		t.Fatalf("%s: build admin context: %v", when, err)
-	}
+	h := s.adminCtx(ctx)
 	if _, err := s.clients.test.ClearBoundaryRules(h.ctx, &osmiav1.ClearBoundaryRulesRequest{}); err != nil {
 		t.Fatalf("%s: ClearBoundaryRules: %v", when, err)
 	}
-	h, err = s.adminCtx(ctx)
-	if err != nil {
-		t.Fatalf("%s: build admin context: %v", when, err)
-	}
+	h = s.adminCtx(ctx)
 	listed, err := s.clients.test.ListBoundaryRules(h.ctx, &osmiav1.ListBoundaryRulesRequest{})
 	if err != nil {
 		t.Fatalf("%s: ListBoundaryRules: %v", when, err)
@@ -128,16 +123,15 @@ func (s *realServer) clearAndVerifyBoundaryRules(t *testing.T, ctx context.Conte
 	}
 }
 
-func startRealServer(t *testing.T, cfg startupKey) *realServer {
-	t.Helper()
+func startRealServer(baseDir string, cfg startupKey) (*realServer, time.Duration, error) {
 	startedAt := clock.Real{}.Now()
 	args := []string{"--in-memory", "--listen", listenAnyPort}
 	var dataDir string
 	if cfg.authEnabled {
-		dataDir = filepath.Join(t.TempDir(), "data")
+		dataDir = filepath.Join(baseDir, "data")
 		args = append(args, "--data-dir", dataDir, "--auth")
 	}
-	// Use context.Background so t.Cleanup can send SIGTERM and wait for a
+	// Use context.Background so Cleanup can send SIGTERM and wait for a
 	// clean exit instead of t.Context cancellation racing in with SIGKILL.
 	p, err := procrunner.Start(context.Background(), procrunner.Command{
 		Path: osmiaBinPath,
@@ -145,25 +139,33 @@ func startRealServer(t *testing.T, cfg startupKey) *realServer {
 		Env:  []string{realGoMemLimitEnv},
 	}, decodeLine)
 	if err != nil {
-		t.Fatalf("start osmia: %v", err)
+		return nil, 0, fmt.Errorf("start osmia: %w", err)
 	}
-	addr := awaitEventAddr(t, p, "server_started", "address")
+	ready := false
+	defer func() {
+		if !ready {
+			_, _ = p.Stop(shutdownWaitLimit)
+		}
+	}()
+	addr, err := awaitEventAddr(p, "server_started", "address")
+	if err != nil {
+		return nil, 0, err
+	}
 	var tok opt.Val[string]
 	if cfg.authEnabled {
 		raw, err := os.ReadFile(filepath.Join(dataDir, "admin-token"))
 		if err != nil {
-			_, _ = p.Stop(shutdownWaitLimit)
-			t.Fatalf("read admin-token: %v", err)
+			return nil, 0, fmt.Errorf("read admin-token: %w", err)
 		}
 		tok = opt.Some(string(raw))
 	}
-	t.Logf("started osmia --in-memory (auth=%v) at %s in %s", cfg.authEnabled, addr, clock.Real{}.Now().Sub(startedAt))
+	ready = true
 	return &realServer{
 		proc:       p,
 		addr:       addr,
 		adminToken: tok,
 		clients:    newGRPCClients(addr),
-	}
+	}, clock.Real{}.Now().Sub(startedAt), nil
 }
 
 type surrogateServer struct {
@@ -185,27 +187,34 @@ func (s *surrogateServer) stop(t *testing.T) {
 	}
 }
 
-func startSurrogateServer(t *testing.T) *surrogateServer {
-	t.Helper()
+func startSurrogateServer() (*surrogateServer, time.Duration, error) {
 	startedAt := clock.Real{}.Now()
 	p, err := procrunner.Start(context.Background(), procrunner.Command{
 		Path: testserverBinPath,
 		Args: []string{"--listen", listenAnyPort},
 	}, decodeLine)
 	if err != nil {
-		t.Fatalf("start osmia-sdk-testserver: %v", err)
+		return nil, 0, fmt.Errorf("start osmia-sdk-testserver: %w", err)
 	}
-	addr := awaitEventAddr(t, p, "testserver_started", "addr")
-	t.Logf("started osmia-sdk-testserver at %s in %s", addr, clock.Real{}.Now().Sub(startedAt))
+	ready := false
+	defer func() {
+		if !ready {
+			_, _ = p.Stop(shutdownWaitLimit)
+		}
+	}()
+	addr, err := awaitEventAddr(p, "testserver_started", "addr")
+	if err != nil {
+		return nil, 0, err
+	}
+	ready = true
 	return &surrogateServer{
 		proc:    p,
 		addr:    addr,
 		clients: newGRPCClients(addr),
-	}
+	}, clock.Real{}.Now().Sub(startedAt), nil
 }
 
-func awaitEventAddr(t *testing.T, p *procrunner.Process[outputLine], event, addrKey string) string {
-	t.Helper()
+func awaitEventAddr(p *procrunner.Process[outputLine], event, addrKey string) (string, error) {
 	match := func(l outputLine) bool {
 		ev, _ := l.fields["event"].(string)
 		return ev == event
@@ -214,14 +223,14 @@ func awaitEventAddr(t *testing.T, p *procrunner.Process[outputLine], event, addr
 		return slices.ContainsFunc(lines, match)
 	})
 	if out != procrunner.Done {
-		t.Fatalf("waiting for %s ended with %v (stdout=%s, stderr=%s)", event, out, joinLines(lines), joinLines(p.Lines(procrunner.Stderr)))
+		return "", fmt.Errorf("waiting for %s ended with %v (stdout=%s, stderr=%s)", event, out, joinLines(lines), joinLines(p.Lines(procrunner.Stderr)))
 	}
 	idx := slices.IndexFunc(lines, match)
 	addr, _ := lines[idx].fields[addrKey].(string)
 	if addr == "" {
-		t.Fatalf("%s line missing %q: %s", event, addrKey, lines[idx].text)
+		return "", fmt.Errorf("%s line missing %q: %s", event, addrKey, lines[idx].text)
 	}
-	return addr
+	return addr, nil
 }
 
 func joinLines(lines []outputLine) string {
@@ -242,16 +251,16 @@ func joinLines(lines []outputLine) string {
 // ServerStartupConfig) and the single standing osmia-sdk-testserver process
 // for one suite subtest.
 type suitePool struct {
-	parent    *testing.T
-	real      map[startupKey]*realServer
-	surrogate *surrogateServer
+	authDataDir string
+	real        map[startupKey]*realServer
+	surrogate   *surrogateServer
 }
 
 func newSuitePool(t *testing.T) *suitePool {
 	t.Helper()
 	p := &suitePool{
-		parent: t,
-		real:   map[startupKey]*realServer{},
+		authDataDir: t.TempDir(),
+		real:        map[startupKey]*realServer{},
 	}
 	t.Cleanup(func() {
 		if p.surrogate != nil {
@@ -271,7 +280,11 @@ func (p *suitePool) acquireReal(t *testing.T, cfg startupKey) *realServer {
 	if srv, ok := p.real[cfg]; ok {
 		return srv
 	}
-	srv := startRealServer(p.parent, cfg)
+	srv, elapsed, err := startRealServer(p.authDataDir, cfg)
+	if err != nil {
+		t.Fatalf("acquireReal(auth=%v): %v", cfg.authEnabled, err)
+	}
+	t.Logf("started osmia --in-memory (auth=%v) at %s in %s", cfg.authEnabled, srv.addr, elapsed)
 	p.real[cfg] = srv
 	return srv
 }
@@ -279,7 +292,12 @@ func (p *suitePool) acquireReal(t *testing.T, cfg startupKey) *realServer {
 func (p *suitePool) acquireSurrogate(t *testing.T) *surrogateServer {
 	t.Helper()
 	if p.surrogate == nil {
-		p.surrogate = startSurrogateServer(p.parent)
+		srv, elapsed, err := startSurrogateServer()
+		if err != nil {
+			t.Fatalf("acquireSurrogate: %v", err)
+		}
+		t.Logf("started osmia-sdk-testserver at %s in %s", srv.addr, elapsed)
+		p.surrogate = srv
 	}
 	return p.surrogate
 }

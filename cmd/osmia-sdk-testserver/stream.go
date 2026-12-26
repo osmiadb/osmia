@@ -63,12 +63,12 @@ func (h *surrogateHandler) handleServerStream(
 	defer h.engine.releaseStream()
 
 	hdrs := headersFromContext(ctx)
-	it, detail := h.engine.matchAndCheck(proc, hdrs, func(e *scriptEngine, matched *contractv1.SurrogateInteraction) string {
+	_, it, detail := h.engine.matchAndCheck(proc, hdrs, func(run *scriptRun, matched *contractv1.SurrogateInteraction) string {
 		ex := matched.GetServerStream()
 		if ex == nil {
 			return "matched interaction is not server_stream"
 		}
-		return checkUnaryRequestLocked(e, proc, ex.GetRequest(), meta, actual)
+		return checkUnaryRequestLocked(run, proc, ex.GetRequest(), meta, actual)
 	})
 	if detail != "" {
 		return scriptMismatchError(detail)
@@ -139,7 +139,7 @@ func (h *surrogateHandler) handleBidiStream(
 	defer h.engine.releaseStream()
 
 	hdrs := headersFromContext(ctx)
-	it, detail := h.engine.matchAndCheck(proc, hdrs, func(_ *scriptEngine, matched *contractv1.SurrogateInteraction) string {
+	run, it, detail := h.engine.matchAndCheck(proc, hdrs, func(_ *scriptRun, matched *contractv1.SurrogateInteraction) string {
 		if matched.GetBidiStream() == nil {
 			return "matched interaction is not bidi_stream"
 		}
@@ -178,12 +178,12 @@ func (h *surrogateHandler) handleBidiStream(
 				} else {
 					msg = fmt.Sprintf("step %d: failed reading client frame", i)
 				}
-				h.engine.recordViolation(iid, proc, msg)
+				h.engine.recordViolation(run, iid, proc, msg)
 				return scriptMismatchError(msg)
 			}
-			if d := h.checkBidiClientFrame(proc, st.ExpectClient, frame); d != "" {
+			if d := h.checkBidiClientFrame(run, proc, st.ExpectClient, frame); d != "" {
 				msg := fmt.Sprintf("step %d: %s", i, d)
-				h.engine.recordViolation(iid, proc, msg)
+				h.engine.recordViolation(run, iid, proc, msg)
 				return scriptMismatchError(msg)
 			}
 		case *contractv1.BidiStreamStep_ExpectClientHalfClose:
@@ -203,7 +203,7 @@ func (h *surrogateHandler) handleBidiStream(
 			} else {
 				msg = fmt.Sprintf("step %d: error while awaiting client half-close", i)
 			}
-			h.engine.recordViolation(iid, proc, msg)
+			h.engine.recordViolation(run, iid, proc, msg)
 			return scriptMismatchError(msg)
 		case *contractv1.BidiStreamStep_SendServer:
 			msg, err := unwrapResponseMessage(proc, st.SendServer)
@@ -222,7 +222,7 @@ func (h *surrogateHandler) handleBidiStream(
 	return nil
 }
 
-func (h *surrogateHandler) checkBidiClientFrame(proc contractv1.RpcProcedure, want *contractv1.BidiClientFrameMatch, actual proto.Message) string {
+func (h *surrogateHandler) checkBidiClientFrame(run *scriptRun, proc contractv1.RpcProcedure, want *contractv1.BidiClientFrameMatch, actual proto.Message) string {
 	switch proc {
 	case contractv1.RpcProcedure_RPC_PROCEDURE_TRANSACTION:
 		txReq, ok := actual.(*osmiav1.TransactionRequest)
@@ -234,7 +234,7 @@ func (h *surrogateHandler) checkBidiClientFrame(proc contractv1.RpcProcedure, wa
 			if begin == nil {
 				return "expected transaction.begin frame for begin_idempotency_key"
 			}
-			if d := h.engine.checkKeyExpectation(want.GetBeginIdempotencyKey(), begin.GetIdempotencyKey()); d != "" {
+			if d := h.engine.checkKeyExpectation(run, want.GetBeginIdempotencyKey(), begin.GetIdempotencyKey()); d != "" {
 				return d
 			}
 		}

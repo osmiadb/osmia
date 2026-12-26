@@ -100,7 +100,6 @@ func (h *controlHandler) Reset(_ context.Context, _ *contractv1.ResetRequest) (*
 }
 
 type surrogateHandler struct {
-	osmiav1connect.UnimplementedDatabaseServiceHandler
 	engine *scriptEngine
 }
 
@@ -188,12 +187,12 @@ func (h *surrogateHandler) handleUnary(
 	defer h.engine.releaseStream()
 
 	hdrs := headersFromContext(ctx)
-	it, detail := h.engine.matchAndCheck(proc, hdrs, func(e *scriptEngine, matched *contractv1.SurrogateInteraction) string {
+	_, it, detail := h.engine.matchAndCheck(proc, hdrs, func(run *scriptRun, matched *contractv1.SurrogateInteraction) string {
 		ex := matched.GetUnary()
 		if ex == nil {
 			return "matched interaction is not unary"
 		}
-		return checkUnaryRequestLocked(e, proc, ex.GetRequest(), meta, actual)
+		return checkUnaryRequestLocked(run, proc, ex.GetRequest(), meta, actual)
 	})
 	if detail != "" {
 		return nil, scriptMismatchError(detail)
@@ -225,11 +224,11 @@ func (h *surrogateHandler) handleUnary(
 	}
 }
 
-func checkUnaryRequestLocked(e *scriptEngine, proc contractv1.RpcProcedure, want *contractv1.UnaryRequestMatch, meta unaryMeta, actual proto.Message) string {
+func checkUnaryRequestLocked(run *scriptRun, proc contractv1.RpcProcedure, want *contractv1.UnaryRequestMatch, meta unaryMeta, actual proto.Message) string {
 	if want == nil {
 		return ""
 	}
-	if d := e.checkKeyExpectationLocked(want.GetIdempotencyKey(), meta.idempotencyKey); d != "" {
+	if d := run.checkKeyExpectationLocked(want.GetIdempotencyKey(), meta.idempotencyKey); d != "" {
 		return d
 	}
 	if want.GetCheckTenant() && !proto.Equal(want.GetTenant(), meta.tenant) {
@@ -437,4 +436,14 @@ func (h *surrogateHandler) GetServerInfo(ctx context.Context, req *osmiav1.GetSe
 		return nil, err
 	}
 	return res.(*osmiav1.GetServerInfoResponse), nil
+}
+
+func (h *surrogateHandler) Clone(ctx context.Context, _ *osmiav1.CloneRequest, _ osmiav1connect.DatabaseServiceCloneServerStream) error {
+	if !h.engine.acquireStream() {
+		return connect.NewError(connect.CodeResourceExhausted, "active stream limit exceeded")
+	}
+	defer h.engine.releaseStream()
+	const detail = "unexpected DatabaseService.Clone RPC"
+	h.engine.recordUnmatchedViolation(contractv1.RpcProcedure_RPC_PROCEDURE_UNSPECIFIED, headersFromContext(ctx), detail)
+	return scriptMismatchError(detail)
 }

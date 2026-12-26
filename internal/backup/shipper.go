@@ -146,9 +146,17 @@ const (
 	subsysCount
 )
 
+// baseCut is the instant at which a base checkpoint was cut. The periodic and
+// cooldown cadence is measured from it, so it is read once, before the
+// checkpoint is held: the upload takes time, and the destination can show the
+// manifest before its Put returns, or when its Put fails.
+type baseCut struct {
+	wall time.Time
+	mono time.Time
+}
+
 type baseRecord struct {
-	cutWall   time.Time
-	cutMono   time.Time
+	cut       baseCut
 	liveBytes int64
 }
 
@@ -493,8 +501,8 @@ func (s *Shipper) baseDueLocked(shard ids.ShardID, now, mono time.Time) (due, ad
 	if s.forceBaseAdvance[shard] {
 		return true, true
 	}
-	wallElapsed := now.Sub(last.cutWall)
-	monoElapsed := mono.Sub(last.cutMono)
+	wallElapsed := now.Sub(last.cut.wall)
+	monoElapsed := mono.Sub(last.cut.mono)
 	if wallElapsed >= s.basePeriodic || monoElapsed >= s.basePeriodic {
 		return true, false
 	}

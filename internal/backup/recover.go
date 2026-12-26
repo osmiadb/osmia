@@ -276,8 +276,7 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			var latestBaseLSN logentry.LSN
 			if b, ok := r.latestBase[shard]; ok {
 				s.lastBase[shard] = baseRecord{
-					cutWall:   b.cutTime,
-					cutMono:   mono,
+					cut:       baseCut{wall: b.cutTime, mono: mono},
 					liveBytes: b.liveBytes,
 				}
 				latestBaseLSN = b.lsn

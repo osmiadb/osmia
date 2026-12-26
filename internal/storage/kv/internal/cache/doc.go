@@ -17,16 +17,17 @@
 // So a block is read once, however many readers miss it at the same time.
 // The cache starts no goroutine.
 //
-// Get returns a Handle. A block that a Handle holds stays in the cache: the
-// cache does not drop it, and does not give its memory to another block.
-// The reader calls Release when it no longer reads the bytes.
+// Get returns the immutable bytes of a block. The caller must not change them.
+// Eviction removes the selected block from the cache even if a reader still
+// holds its slice; that slice stays valid until the reader stops using it,
+// and its memory is no longer counted in Cache.Bytes.
 //
 // Peek reads a block for a walk that should not change the cache, such as
-// the background work of the storage engine. It returns a copy of a block
-// that the cache holds, and reads a missing block with the read function of
-// the caller. It keeps nothing, so the walk drops no block that readers use,
-// and its reads change neither the queues nor the counts of the hits and the
-// misses.
+// the background work of the storage engine. On a hit, it returns the cached
+// immutable bytes without copying them. On a miss, it reads the block with
+// the read function of the caller. It keeps nothing, so the walk drops no
+// block that readers use, and its reads change neither the queues, the hit
+// counters, nor the counts of hits and misses.
 //
 // The cache counts the bytes of a block and a fixed charge for each block,
 // which covers the bookkeeping of the block and of one key in the list of
@@ -35,36 +36,35 @@
 // block lives in a byte slice of its own, which holds no pointers, so the
 // garbage collector does not walk it.
 //
-// When a new block does not fit, the cache drops blocks that no Handle
-// holds. When the blocks that Handles hold leave no room, the new block is
-// not kept: Get returns it in a Handle that holds no room in the cache. A
-// block whose charge is more than a tenth of the budget is never kept. Such
-// a block would push out the whole first queue below by itself, and a block
-// can be many MiB when it holds a large value inline.
+// When a new block does not fit, the cache drops old blocks, including blocks
+// that readers are still reading. A block whose charge is more than a tenth
+// of the budget is never kept. Such a block would push out the whole first
+// queue below by itself, and a block can be many MiB when it holds a large
+// value inline.
 //
 // # The choice of the block to drop
 //
 // The cache has two queues of blocks and a list of keys. A new block enters
-// the first queue. A block that a reader gets a second time while it is in
-// the first queue moves to the main queue. When a block leaves the first
-// queue, its key enters the list of recent keys, and the block is dropped. A
-// block whose key is in that list enters the main queue when it is read
-// again. The list holds at most as many keys as the cache holds blocks, and
-// drops its oldest key first.
+// the first queue. A Get hit records a hit counter on the block under the
+// shared read lock (capped at three). When a block reaches the oldest end of
+// the first queue, a block with at least one recorded hit moves to the main
+// queue with its counter decremented by one; otherwise its key enters the list
+// of recent keys and the block is dropped. A block whose key is in that list
+// enters the main queue when it is read again. The list holds at most as many
+// keys as the cache holds blocks, and drops its oldest key first.
 //
-// To make room, the cache drops from the first queue while that queue holds
-// a tenth of the budget or more, or while the main queue holds no block that
-// it can drop. Else it takes the oldest block of the main queue. A block of
-// the main queue that readers got since it last reached the end gets another
-// round, up to three rounds. Otherwise it is dropped.
+// To make room, the cache takes from the first queue while that queue holds
+// a tenth of the budget or more, or while the main queue holds no block. Else
+// it takes the oldest block of the main queue. A block of the main queue with
+// a non-zero hit counter gets another round with its counter decremented by
+// one. Otherwise it is dropped.
 //
-// A block that a Handle holds is in no queue. On its last Release, it goes to
-// the newest end of its queue. So one walk over all the data passes through
-// the first queue only, and does not push out the blocks of the main queue
-// that readers use again and again.
+// One walk over all the data therefore passes through the first queue only,
+// and does not push out the blocks of the main queue that readers use again
+// and again.
 //
-// The choice depends only on the order of the calls of Get and Release. It
-// does not depend on the order of a map, on time, or on random numbers.
+// The choice depends only on the order of the calls of Get. It does not
+// depend on the order of a map, on time, or on random numbers.
 //
 // # Metrics
 //

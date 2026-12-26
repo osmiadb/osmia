@@ -11,9 +11,10 @@ import (
 // seeks each source to the start of its range. A source that seeks near
 // the place where it is keeps the blocks that it holds, so the reads of
 // ranges in the order of their keys move forward through the data files,
-// and read each block once. A Cursor is for one goroutine. It holds blocks
-// in the cache, and the files of its sources, until Close, which must come
-// before the Close of its snapshot.
+// and read each block once. A Cursor is for one goroutine. It retains the
+// block slices on the paths of its sources, which the cache may drop
+// meanwhile, and holds the files of its sources, until Close, which must
+// come before the Close of its snapshot.
 type Cursor struct {
 	s *Snapshot
 	w walker

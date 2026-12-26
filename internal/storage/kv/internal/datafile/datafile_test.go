@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"os"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -176,6 +177,39 @@ func TestAnIteratorStopsAfterItsLastItemAndAfterClose(t *testing.T) {
 	}
 }
 
+// A closed iterator keeps no block of its path, so that the memory of a block
+// that the cache dropped can be taken back.
+func TestAClosedIteratorKeepsNoBlock(t *testing.T) {
+	r := mustOpen(t, write(t, randomItems(rand.New(rand.NewPCG(9, 9)), 200), testOptions()))
+	if r.tail.Height < 2 {
+		t.Fatalf("the index has the height %d, want 2 or more, so that the path has index blocks under the root", r.tail.Height)
+	}
+	it := r.Iter(base.Range{Upper: base.NoUpper()})
+	if !it.First() {
+		t.Fatalf("First returned false, err=%v", it.Err())
+	}
+	zero := func(v any) bool { return reflect.ValueOf(v).IsZero() }
+	for l, f := range it.frames {
+		if zero(f.idx) {
+			t.Fatalf("the frame %d holds no block before Close", l)
+		}
+	}
+	if zero(it.data) {
+		t.Fatal("the iterator holds no data block before Close")
+	}
+	if err := it.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for l, f := range it.frames {
+		if !zero(f) {
+			t.Errorf("the frame %d keeps its block after Close", l)
+		}
+	}
+	if !zero(it.data) {
+		t.Error("the iterator keeps its data block after Close")
+	}
+}
+
 func TestIterClosedIsSeparateFromIOErr(t *testing.T) {
 	items := randomItems(rand.New(rand.NewPCG(7, 7)), 30)
 	fsys := newOpFS()
@@ -303,12 +337,11 @@ func dataBlocks(t *testing.T, r *Reader) []block.Handle {
 				out = append(out, h)
 				continue
 			}
-			child, blk, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
+			child, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			walk(child, level+1)
-			blk.Release()
 		}
 	}
 	walk(r.root, 1)
@@ -333,7 +366,7 @@ func TestWithShortSeparatorsOnlyABlockOfOneItemIsLargerThanTheTarget(t *testing.
 	r := mustOpen(t, write(t, items, testOptions()))
 	large := 0
 	for _, h := range dataBlocks(t, r) {
-		d, blk, err := r.readData(h, uint64(r.f.Size()), FillCache{})
+		d, err := r.readData(h, uint64(r.f.Size()), FillCache{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -343,7 +376,6 @@ func TestWithShortSeparatorsOnlyABlockOfOneItemIsLargerThanTheTarget(t *testing.
 				t.Errorf("a data block of %d bytes, larger than the target of %d, has %d items, want 1", h.Size, target, d.Len())
 			}
 		}
-		blk.Release()
 	}
 	if large != 2 {
 		t.Errorf("the file has %d data blocks larger than the target, want 2: one for each large item", large)

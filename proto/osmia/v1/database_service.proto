@@ -147,7 +147,7 @@ message QueryResponse {
 enum WatchState {
   WATCH_STATE_UNSPECIFIED = 0;
   WATCH_STATE_WATCHING = 1;    // Initial evaluation completed and the stream is waiting for a change.
-  WATCH_STATE_HEARTBEAT = 2;   // Periodic keepalive sent while waiting; watermark is empty.
+  WATCH_STATE_HEARTBEAT = 2;   // Periodic keepalive sent while waiting.
   WATCH_STATE_CHANGED = 3;     // A relevant change occurred; watermark holds the applied position.
 }
 
@@ -164,7 +164,7 @@ message WatchRequest {
 
 message WatchResponse {
   WatchState state = 1;
-  string watermark = 2;        // Empty for WATCH_STATE_HEARTBEAT.
+  string watermark = 2;        // For WATCH_STATE_HEARTBEAT the value has no meaning yet. It can be empty. A client ignores it.
 }
 
 message TransactionRequest {

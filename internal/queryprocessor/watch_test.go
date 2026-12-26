@@ -330,7 +330,7 @@ func TestRunWatchPhase1ReleasesSlotAndViewAndEmits30sHeartbeats(t *testing.T) {
 		}
 		mu.Unlock()
 
-		// 30s emits HEARTBEAT #1 with empty watermark and resets the timer.
+		// 30s emits HEARTBEAT #1 and resets the timer.
 		<-clock.NewElapsedTimer(1 * time.Second).C()
 		<-sentHB1
 		// 60s emits HEARTBEAT #2.
@@ -351,8 +351,8 @@ func TestRunWatchPhase1ReleasesSlotAndViewAndEmits30sHeartbeats(t *testing.T) {
 			t.Fatalf("frame[0] = %+v, want WATCHING with watermark", frames[0])
 		}
 		for i := 1; i <= 2; i++ {
-			if frames[i].State != WatchStateHeartbeat || frames[i].Watermark != "" {
-				t.Fatalf("frame[%d] = %+v, want HEARTBEAT with empty watermark", i, frames[i])
+			if frames[i].State != WatchStateHeartbeat {
+				t.Fatalf("frame[%d] = %+v, want HEARTBEAT", i, frames[i])
 			}
 		}
 	})

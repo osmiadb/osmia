@@ -1054,6 +1054,9 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 	if err := m.applyJobRowCursorMutations(shard, ch.JobData); err != nil {
 		return err
 	}
+	for _, r := range ch.Ranges {
+		m.deleteJobRowCursorsInRange(shard, r)
+	}
 	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {
 		written := ch.Entries[key]
 		kb := []byte(key)

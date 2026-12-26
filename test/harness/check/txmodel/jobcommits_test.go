@@ -1283,3 +1283,49 @@ func TestCheckRowWritesRejectsForegroundJobKeys(t *testing.T) {
 		t.Fatalf("total TX-2 violations = %d, want 4", total)
 	}
 }
+
+func TestPurgeDropsModelRowCursor(t *testing.T) {
+	m, _, _ := seedBaseModel(t, chunkBase())
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000260")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kt := keyspace.ForTenant(7, "a")
+	ck, err := keyspace.JobRowCursorKey(kt, jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cv, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 0, ProcessedRows: 1, PrimaryKey: []byte{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := keyspace.JobDataSpan(kt.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sh1 = ids.ShardID("shard_1")
+	const sh2 = ids.ShardID("shard_2")
+	apply := func(lsn logentry.LSN, sh ids.ShardID, mut logentry.Mutation) {
+		t.Helper()
+		ch, derr := m.Decode(logentry.Entry{LSN: lsn, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: []logentry.Mutation{mut}})
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if aerr := m.ApplyOnShard(opt.Some(sh), lsn, ch, nil); aerr != nil {
+			t.Fatal(aerr)
+		}
+	}
+	apply(2, sh1, logentry.TablePut{Key: ck, Value: cv})
+	if len(m.jobRowCursors) != 1 {
+		t.Fatalf("after TablePut: got %d row cursors, want 1", len(m.jobRowCursors))
+	}
+	// A delete range on another shard must not remove shard_1's cursor.
+	apply(3, sh2, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
+	if len(m.jobRowCursors) != 1 {
+		t.Fatalf("after other-shard TableDeleteRange: got %d row cursors, want 1", len(m.jobRowCursors))
+	}
+	apply(4, sh1, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
+	if len(m.jobRowCursors) != 0 {
+		t.Fatalf("after purge TableDeleteRange: got %d row cursors, want 0", len(m.jobRowCursors))
+	}
+}

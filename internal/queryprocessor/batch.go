@@ -327,35 +327,44 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 	return results, meta, nil
 }
 
+type stoppedCrossJob struct {
+	jobID         ids.JobID
+	processed     uint64
+	stopSeq       uint64
+	pausedByBatch bool
+}
+
+func lookupStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID) (stoppedCrossJob, bool) {
+	for _, e := range list {
+		if e.jobID == jobID {
+			return e, true
+		}
+	}
+	return stoppedCrossJob{}, false
+}
+
+func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, folded crossTenantFoldResult) []stoppedCrossJob {
+	for i := range list {
+		if list[i].jobID == jobID {
+			list[i].processed = folded.processed
+			list[i].stopSeq = folded.stopSeq
+			list[i].pausedByBatch = list[i].pausedByBatch || folded.pausedByBatch
+			return list
+		}
+	}
+	return append(list, stoppedCrossJob{
+		jobID:         jobID,
+		processed:     folded.processed,
+		stopSeq:       folded.stopSeq,
+		pausedByBatch: folded.pausedByBatch,
+	})
+}
+
 // batchRun is a batch that ExecuteTx runs: the account of its request, its
 // steps, the steps parsed, and the check of its results before the commit,
 // or nil. The transaction of a run knows each statement by its index, so
 // the first read that conflicted belongs to the first statement that met a
 // conflict.
-type stoppedCrossJob struct {
-	jobID     ids.JobID
-	processed uint64
-}
-
-func lookupStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID) (uint64, bool) {
-	for _, e := range list {
-		if e.jobID == jobID {
-			return e.processed, true
-		}
-	}
-	return 0, false
-}
-
-func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, processed uint64) []stoppedCrossJob {
-	for i := range list {
-		if list[i].jobID == jobID {
-			list[i].processed = processed
-			return list
-		}
-	}
-	return append(list, stoppedCrossJob{jobID: jobID, processed: processed})
-}
-
 type batchRun struct {
 	req    *account.Request
 	parsed []*syntax.Parsed
@@ -403,23 +412,24 @@ type batchRun struct {
 	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, fence
 	// its Fence, and fenceCaller the lazy resolver for the validated caller
 	// identity of FENCE TENANT.
-	readOnly, dryRun bool
-	fence            fencetoken.Digest
-	fenceCaller      func() (keyspace.FenceCaller, error)
-	minWatermark     string
-	setWatermark     func(string)
-	watermark        string
-	wmChecked        bool
-	minLSN           logentry.LSN
-	minCatVer        logentry.LSN
-	auth             BatchAuth
-	prebound         []preboundStep
-	preboundVersion  logentry.LSN
-	privs            []idempotency.PrivilegeEntry
-	nonLifecycle     bool
-	killedJobs       []killedJobEntry
-	stoppedCrossJobs []stoppedCrossJob
-	tenant           tenantTxAccum
+	readOnly, dryRun     bool
+	fence                fencetoken.Digest
+	fenceCaller          func() (keyspace.FenceCaller, error)
+	minWatermark         string
+	setWatermark         func(string)
+	watermark            string
+	wmChecked            bool
+	minLSN               logentry.LSN
+	minCatVer            logentry.LSN
+	auth                 BatchAuth
+	prebound             []preboundStep
+	preboundVersion      logentry.LSN
+	privs                []idempotency.PrivilegeEntry
+	nonLifecycle         bool
+	killedJobs           []killedJobEntry
+	stoppedCrossJobs     []stoppedCrossJob
+	pendingStopCrossJobs []ids.JobID
+	tenant               tenantTxAccum
 }
 
 // page returns the page of the step i of b.
@@ -599,6 +609,11 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		if err != nil {
 			return nil, abort(tx, err)
 		}
+		if len(b.pendingStopCrossJobs) > 0 {
+			jobIDs := slices.Clone(b.pendingStopCrossJobs)
+			b.pendingStopCrossJobs = nil
+			return nil, abort(tx, &crossTenantDropStopError{jobIDs: jobIDs})
+		}
 		p.batchHold.Wait()
 		if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok && !tx.WroteNothing() {
 			if err := p.catchUpCatalog(ctx, shardID); err != nil {
@@ -768,6 +783,11 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err != nil {
 			return nil, abort(tx, err)
 		}
+		if len(b.pendingStopCrossJobs) > 0 {
+			jobIDs := slices.Clone(b.pendingStopCrossJobs)
+			b.pendingStopCrossJobs = nil
+			return nil, abort(tx, &crossTenantDropStopError{jobIDs: jobIDs})
+		}
 		// The commit of the run ends the run. When it answers BuildAgain,
 		// the request built again goes to the Adjudicator as a commit that
 		// does not run alone: it checks the reads again, and a conflict
@@ -919,6 +939,7 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 	b.privs = nil
 	b.nonLifecycle = false
 	b.killedJobs = nil
+	b.pendingStopCrossJobs = nil
 	if len(b.reuse) != len(b.steps) {
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}

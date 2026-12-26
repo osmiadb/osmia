@@ -401,7 +401,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 	}
 	tt := tbl.TenantTypeID()
 	owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tt)
-	work, err := nextBucketWork(s.Scan, owned, task.TableID, tt, task.JobID)
+	work, err := nextBucketWork(s.Scan, owned, task.TableID, tt, task.JobID, true)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -421,16 +421,18 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 	}()
 
 	var (
-		progKey         []byte
-		bucketProcessed uint64
-		nextProcessed   uint64
-		reportProcessed uint64
-		nextCursor      jobfmt.ProgressCursor
-		backfillWrites  []commitrequest.Range
-		reachedShardEnd bool
-		commitCursorKey []byte
-		commitCursorVal []byte
-		delCursorKey    []byte
+		progKey           []byte
+		bucketProcessed   uint64
+		nextProcessed     uint64
+		reportProcessed   uint64
+		nextCursor        jobfmt.ProgressCursor
+		backfillWrites    []commitrequest.Range
+		reachedShardEnd   bool
+		commitCursorKey   []byte
+		commitCursorVal   []byte
+		delCursorKey      []byte
+		legacyMoveFromKey []byte
+		legacyDoneThrough uint16
 	)
 
 	switch w := work.(type) {
@@ -441,8 +443,10 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
 			return classifyChunkError(gerr, maxRows)
 		}
-		if _, _, rerr := firstRowInSpan(tx.LookupRange, w.rangeStart, w.rangeEnd); rerr != nil {
+		if found, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd); rerr != nil {
 			return classifyChunkError(rerr, maxRows)
+		} else if found {
+			return ChunkConflict{}, nil
 		}
 		entries, eerr := scanJobProgressOnView(s.Scan, tt, task.JobID)
 		if eerr != nil {
@@ -469,6 +473,13 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 			tenantID = tw.tenantID
 			kt = keyspace.ForTenant(tt, tenantID)
 			legacyPK = tw.legacyPK
+			legacyMoveFromKey = tw.legacyMoveFromKey
+			legacyDoneThrough = tw.legacyDoneThrough
+			if len(legacyMoveFromKey) > 0 {
+				if _, _, gerr := tx.Get(nil, legacyMoveFromKey); gerr != nil {
+					return classifyChunkError(gerr, maxRows)
+				}
+			}
 			if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
 				return classifyChunkError(gerr, maxRows)
 			}
@@ -517,8 +528,10 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 			if _, _, gerr := tx.Get(nil, progKey); gerr != nil {
 				return classifyChunkError(gerr, maxRows)
 			}
-			if _, _, rerr := firstRowInSpan(tx.LookupRange, tw.gapStart, tw.gapEnd); rerr != nil {
+			if found, rerr := checkEmptySpanInTx(tx, tw.gapStart, tw.gapEnd); rerr != nil {
 				return classifyChunkError(rerr, maxRows)
+			} else if found {
+				return ChunkConflict{}, nil
 			}
 			tSpan, serr := codec.TableRowSpan(task.TableID, kt.Scope())
 			if serr != nil {
@@ -556,12 +569,16 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 					if !exists {
 						return nil
 					}
-					values, rowID, missing, derr := ct.DecodeRowWithMissing(key, curVal)
+					st, derr := ct.DecodeStored(key, curVal)
 					if derr != nil {
 						return derr
 					}
-					row := codec.NewRow(values, key, rowID, false, nil).WithMissing(missing)
-					rowKT, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &row)
+					row, derr := st.Row(nil, backfill.need())
+					if derr != nil {
+						return derr
+					}
+					oldRow := row.Row()
+					rowKT, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &oldRow)
 					if kerr != nil {
 						return kerr
 					}
@@ -612,6 +629,20 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		}
 	} else if len(delCursorKey) > 0 {
 		if err := tx.Delete(delCursorKey); err != nil {
+			return classifyChunkError(err, maxRows)
+		}
+	}
+	if len(legacyMoveFromKey) > 0 {
+		encodedOld, eerr := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+			JobID:         task.JobID,
+			StopSeq:       task.Expected.StopSeq,
+			ProcessedRows: 0,
+			Cursor:        jobfmt.CursorBucketDone{ThroughBucket: legacyDoneThrough},
+		})
+		if eerr != nil {
+			return nil, eerr
+		}
+		if err := tx.Put(legacyMoveFromKey, encodedOld); err != nil {
 			return classifyChunkError(err, maxRows)
 		}
 	}

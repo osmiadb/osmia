@@ -64,28 +64,29 @@ func killJobsOnDrop(
 			}
 			*stepPrivs = append(*stepPrivs, idempotency.AdminPrivilege())
 		}
-		var needStop []ids.JobID
 		if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
 			if _, cross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); cross {
-				folded, alreadyStopped := lookupStoppedCrossJob(b.stoppedCrossJobs, jid)
-				if !alreadyStopped {
-					needStop = append(needStop, jid)
-				} else {
-					if folded > rec.ProcessedRows {
-						rec.ProcessedRows = folded
-					}
-					payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
-					if perr != nil {
-						return dberr.Internal(perr)
-					}
-					if derr := tx.Delete(payloadKey); derr != nil {
-						return derr
+				if !b.dryRun {
+					stopped, alreadyStopped := lookupStoppedCrossJob(b.stoppedCrossJobs, jid)
+					stillStopped := alreadyStopped &&
+						(rec.State() == jobfmt.JobStatePaused || rec.State() == jobfmt.JobStateFailed) &&
+						rec.StopSeq == stopped.stopSeq
+					if !stillStopped {
+						if !slices.Contains(b.pendingStopCrossJobs, jid) {
+							b.pendingStopCrossJobs = append(b.pendingStopCrossJobs, jid)
+						}
+					} else if stopped.processed > rec.ProcessedRows {
+						rec.ProcessedRows = stopped.processed
 					}
 				}
+				payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+				if perr != nil {
+					return dberr.Internal(perr)
+				}
+				if derr := tx.Delete(payloadKey); derr != nil {
+					return derr
+				}
 			}
-		}
-		if len(needStop) > 0 {
-			return &crossTenantDropStopError{jobIDs: needStop}
 		}
 		if rec.StopSeq < math.MaxUint64 {
 			rec.StopSeq++

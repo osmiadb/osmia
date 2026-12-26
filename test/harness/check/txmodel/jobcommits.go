@@ -338,9 +338,20 @@ func (m *Model) applyJobRowCursorMutations(shard opt.Val[ids.ShardID], muts []lo
 				continue
 			}
 			delete(m.jobRowCursors, shardProgressKey{shard: shard, key: string(mm.Key)})
+		case logentry.TableDeleteRange:
+			m.deleteJobRowCursorsInRange(shard, mm)
 		}
 	}
 	return nil
+}
+
+func (m *Model) deleteJobRowCursorsInRange(shard opt.Val[ids.ShardID], r logentry.TableDeleteRange) {
+	sp := keyspace.Span{Start: r.Lower, End: r.Upper}
+	for _, pk := range slices.SortedFunc(maps.Keys(m.jobRowCursors), compareShardProgressKey) {
+		if pk.shard == shard && sp.Contains([]byte(pk.key)) {
+			delete(m.jobRowCursors, pk)
+		}
+	}
 }
 
 // JobRecord returns the latest committed Meta job record for jid, if known.

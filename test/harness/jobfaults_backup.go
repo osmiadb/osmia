@@ -3,7 +3,6 @@
 package harness
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,10 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/jobfmt"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/node"
@@ -214,7 +210,7 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	mem := vfs.NewMem()
 	allShards := node.AllShardIDs()
 	layers := make(map[ids.ShardID]history.Model, len(allShards))
-	progressByShard := make(map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress, len(allShards))
+	progressByShard := make(map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress, len(allShards))
 	for _, sid := range allShards {
 		dst := filepath.Join(name, string(sid))
 		if err := cloneCopyShardToMem(node.ShardDir(dataDir, sid), mem, dst); err != nil {
@@ -230,27 +226,12 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 			return fmt.Errorf("%s read shard %q model: %w", name, sid, err)
 		}
 		layers[sid] = ly
-		for k, v := range ly.Tables {
-			kb := []byte(k)
-			if !bytes.HasPrefix(kb, keys.JobProgress.Tag()) {
-				continue
-			}
-			_, _, keyJID, kerr := keyspace.DecodeJobProgressKey(kb)
-			if kerr != nil {
-				return fmt.Errorf("%s decode job_progress key on %q: %w", name, sid, kerr)
-			}
-			prog, derr := jobfmt.DecodeJobProgress([]byte(v))
-			if derr != nil {
-				return fmt.Errorf("%s decode job_progress value on %q: %w", name, sid, derr)
-			}
-			jid := prog.JobID
-			if jid.IsZero() {
-				jid = keyJID
-			}
-			if progressByShard[sid] == nil {
-				progressByShard[sid] = map[ids.JobID]jobfmt.JobProgress{}
-			}
-			progressByShard[sid][jid] = prog
+		sp, perr := jobcheck.ExtractShardProgress(ly.Tables)
+		if perr != nil {
+			return fmt.Errorf("%s extract job progress on %q: %w", name, sid, perr)
+		}
+		if len(sp) > 0 {
+			progressByShard[sid] = sp
 		}
 	}
 	merged, mergeVs := check.MergeShardLayers(layers)

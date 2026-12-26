@@ -619,7 +619,7 @@ func TestCrossTenantDMLPhaseScopedFailedTenantStaleStopSeqAndRenameSwap(t *testi
 	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, fmt.Sprintf("RESUME JOB '%s'", j1), nil, internalcap.MintLoopbackJob()); err != nil {
 		t.Fatal(err)
 	}
-	outStale, err := coord.FailCrossTenantDMLJob(t.Context(), j1, 0, reasons.Internal, "stale", opt.None[jobfmt.JobTenantRef]())
+	outStale, err := coord.failCrossTenantDMLJob(t.Context(), j1, 0, reasons.Internal, "stale", opt.None[jobfmt.JobTenantRef]())
 	if err != nil || outStale != (DMLChunkStopped{}) {
 		t.Fatalf("stale fail on RUNNING job with StopSeq>0 = (%#v, %v), want DMLChunkStopped", outStale, err)
 	}

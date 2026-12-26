@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
 var errFirstRowFound = errors.New("first row found")
@@ -216,11 +218,13 @@ type bucketWorkEmptySpan struct {
 }
 
 type bucketWorkResumeTenant struct {
-	bucket          uint16
-	progKey         []byte
-	bucketProcessed uint64
-	tenantID        string
-	legacyPK        []byte
+	bucket            uint16
+	progKey           []byte
+	bucketProcessed   uint64
+	tenantID          string
+	legacyPK          []byte
+	legacyMoveFromKey []byte
+	legacyDoneThrough uint16
 }
 
 type bucketWorkStartTenant struct {
@@ -243,7 +247,7 @@ func firstRowInSpan(
 ) ([]byte, bool, error) {
 	var foundKey []byte
 	var found bool
-	if string(lower) >= string(upper) {
+	if bytes.Compare(lower, upper) >= 0 {
 		return nil, false, nil
 	}
 	err := scan(lower, upper, func(key, _ []byte) error {
@@ -258,12 +262,25 @@ func firstRowInSpan(
 	return foundKey, found, err
 }
 
+// checkEmptySpanInTx records [lower, upper) in tx's OCC read set and reports
+// whether any key now exists in that range.
+func checkEmptySpanInTx(tx *txn.Tx, lower, upper []byte) (bool, error) {
+	if bytes.Compare(lower, upper) >= 0 {
+		return false, nil
+	}
+	_, found, err := firstRowInSpan(func(lo, hi []byte, fn func(key, value []byte) error) error {
+		return tx.Scan(nil, lo, hi, fn)
+	}, lower, upper)
+	return found, err
+}
+
 func nextBucketWork(
 	scan func(lower, upper []byte, fn func(key, value []byte) error) error,
 	owned []uint16,
 	tableID ids.ObjectID,
 	tt ids.TenantTypeID,
 	jobID ids.JobID,
+	allowLegacyBucket0 bool,
 ) (bucketWork, error) {
 	entries, err := scanJobProgressOnView(scan, tt, jobID)
 	if err != nil {
@@ -276,6 +293,28 @@ func nextBucketWork(
 		byBucket[e.bucket] = e
 	}
 	intervals := bucketDoneIntervals(entries)
+	if allowLegacyBucket0 {
+		if e0, has0 := byBucket[0]; has0 {
+			if cur0, isAR := e0.prog.Cursor.(jobfmt.CursorAfterRow); isAR && len(cur0.PrimaryKey) > 0 {
+				if tid, hasTID := cur0.TenantID.Get(); hasTID {
+					targetBucket := keyspace.BucketOf(tt, tid)
+					if targetBucket > 0 && slices.Contains(owned, targetBucket) && !isBucketDone(targetBucket, intervals) {
+						if _, hasTarget := byBucket[targetBucket]; !hasTarget {
+							return bucketWorkResumeTenant{
+								bucket:            targetBucket,
+								progKey:           keyspace.JobProgressKey(tt, targetBucket, jobID),
+								bucketProcessed:   e0.prog.ProcessedRows,
+								tenantID:          tid,
+								legacyPK:          cur0.PrimaryKey,
+								legacyMoveFromKey: e0.key,
+								legacyDoneThrough: targetBucket - 1,
+							}, nil
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, run := range contiguousBucketRuns(owned) {
 		lo, hi := run[0], run[1]
 		for b := lo; b < hi; {

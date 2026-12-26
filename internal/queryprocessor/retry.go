@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -92,9 +93,12 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 			for _, jid := range stopErr.jobIDs {
 				folded, ferr := pauseAndFoldCrossTenantDML(coord, ctx, jid)
 				if ferr != nil {
-					return nil, ferr
+					rerr := resumePausedCrossJobsOnBatchFail(p, coord, ctx, b.stoppedCrossJobs, ferr)
+					return nil, errors.Join(ferr, rerr)
 				}
-				b.stoppedCrossJobs = setStoppedCrossJob(b.stoppedCrossJobs, jid, folded)
+				if folded.found {
+					b.stoppedCrossJobs = setStoppedCrossJob(b.stoppedCrossJobs, jid, folded)
+				}
 			}
 			b.runs = 0
 			b.seen = 0
@@ -104,6 +108,10 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 		}
 		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
 		if !retry {
+			if resolved != nil && len(b.stoppedCrossJobs) > 0 {
+				rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, b.stoppedCrossJobs, resolved)
+				return nil, errors.Join(resolved, rerr)
+			}
 			return results, resolved
 		}
 		b.runs = 0
@@ -111,6 +119,25 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 		b.conflicted = nil
 		b.limited = false
 	}
+}
+
+func resumePausedCrossJobsOnBatchFail(p *Processor, coord *JobCoordinator, ctx context.Context, stopped []stoppedCrossJob, batchErr error) error {
+	if isLeaderLost(batchErr) || diskfull.IsFull(p.diskFull) {
+		return nil
+	}
+	if de, ok := errors.AsType[*dberr.Error](batchErr); ok && de.Reason() == reasons.CommitResultUnknown {
+		return nil
+	}
+	var errs []error
+	for _, s := range stopped {
+		if !s.pausedByBatch {
+			continue
+		}
+		if rerr := resumeCrossTenantDMLIfAtStopSeq(coord, context.WithoutCancel(ctx), s.jobID, s.stopSeq); rerr != nil {
+			errs = append(errs, rerr)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type leaseTableShard struct {

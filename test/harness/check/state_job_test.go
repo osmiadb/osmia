@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
+	"github.com/osmiadb/osmia/test/harness/check/jobcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -267,8 +268,10 @@ func TestStateAddColumnPausedHalfwayAndCursorEnforcement(t *testing.T) {
 				Cursor: jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1},
 			}
 			progRaw, _ := jobfmt.EncodeJobProgress(prog)
-			progByShard := map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress{
-				shardmap.GlobalID: {jid: prog},
+			progByShard := map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress{
+				shardmap.GlobalID: {
+					jid: {Buckets: []jobcheck.BucketProgress{{Bucket: 0, Progress: prog}}},
+				},
 			}
 			nameRaw, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: tableID})
 			if err != nil {

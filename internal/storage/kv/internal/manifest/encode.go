@@ -71,6 +71,9 @@ func (s *State) Encode() []byte {
 	return le.AppendUint32(b, block.Checksum(b))
 }
 
+// EncodedSize returns the exact byte length of Encode.
+func (s *State) EncodedSize() int { return s.size() }
+
 // size returns the size of the manifest of the state.
 func (s *State) size() int {
 	applied, _ := s.applied.Get()

@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,7 +17,72 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
+
+// enforcingSpaceFS enforces real syscall.ENOSPC on file writes that exceed its
+// remaining free space when enforce is on. Removed files are not credited back
+// so concurrent free space stays pinned at the test budget.
+type enforcingSpaceFS struct {
+	vfstest.HookFS
+	mu      sync.Mutex
+	avail   uint64
+	enforce bool
+}
+
+func newEnforcingSpaceFS(avail uint64) *enforcingSpaceFS {
+	s := &enforcingSpaceFS{avail: avail}
+	s.HookFS = vfstest.HookFS{
+		Base:     vfs.NewMem(),
+		OnStatfs: s.statfs,
+		OnCreate: s.create,
+	}
+	return s
+}
+
+func (s *enforcingSpaceFS) statfs(vfs.FS, string) (vfs.DiskSpace, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return vfs.DiskSpace{Total: 1 << 40, Avail: s.avail}, nil
+}
+
+func (s *enforcingSpaceFS) create(base vfs.FS, name string) (vfs.File, error) {
+	f, err := base.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	return &vfstest.HookFile{
+		Base: f,
+		OnWrite: func(bf vfs.File, p []byte) (int, error) {
+			s.mu.Lock()
+			if s.enforce && uint64(len(p)) > s.avail {
+				s.mu.Unlock()
+				return 0, syscall.ENOSPC
+			}
+			enforce := s.enforce
+			s.mu.Unlock()
+			n, err := bf.Write(p)
+			if enforce && n > 0 {
+				s.mu.Lock()
+				s.avail -= min(s.avail, uint64(n))
+				s.mu.Unlock()
+			}
+			return n, err
+		},
+	}, nil
+}
+
+func (s *enforcingSpaceFS) set(avail uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.avail = avail
+}
+
+func (s *enforcingSpaceFS) setEnforce(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enforce = on
+}
 
 func kvValueDiskBytes(t *testing.T, fsys vfs.FS, dir string) uint64 {
 	t.Helper()
@@ -187,22 +255,25 @@ func TestNoRoomFlushReclaimsRangeDeletion(t *testing.T) {
 	}
 }
 
-// TestDeadValueFilesReclaimedWithZeroFreeSpace verifies at product thresholds
-// that 256 MiB of unreferenced value files are deleted with 0 B free both when
-// level 0 has fewer than 2 runs (RowValue) and at 20 h with 2 level-0 runs
+// TestDeadValueFilesReclaimedWithManifestFreeSpace verifies at product
+// thresholds that 256 MiB of unreferenced value files are kept without error
+// at 0 B free (real ENOSPC enforcement) and deleted with only 4 KiB free both
+// when level 0 has fewer than 2 runs (RowValue) and at 20 h with 2 level-0 runs
 // when RowUrgent selects value files stamped by a range deletion.
-func TestDeadValueFilesReclaimedWithZeroFreeSpace(t *testing.T) {
+func TestDeadValueFilesReclaimedWithManifestFreeSpace(t *testing.T) {
 	const (
-		numKeys   = 1024
-		valueSize = 256 << 10
+		numKeys      = 1024
+		valueSize    = 256 << 10
+		manifestFree = 4 << 10
 	)
 	payload := bytes.Repeat([]byte("d"), valueSize)
 
 	t.Run("fewer than 2 level-0 runs", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			fsys := newSpaceFS(1 << 40)
+			fsys := newEnforcingSpaceFS(1 << 40)
 			f := base.LoadFixed(0)
-			s, ex, v := openOwned(t, fsys, f, nil)
+			var broken atomic.Pointer[error]
+			s, ex, v := openOwned(t, fsys, f, func(err error) { broken.Store(&err) })
 
 			b1 := &kv.Batch{}
 			for i := range numKeys {
@@ -241,28 +312,44 @@ func TestDeadValueFilesReclaimedWithZeroFreeSpace(t *testing.T) {
 				t.Fatalf("mergeLevel0 did not run; stats=%+v", stats(t, s))
 			}
 			if st := stats(t, s); st.Level0Runs >= 2 || st.ValueFiles == 0 {
-				t.Fatalf("before zero-free check, stats = %+v, want Level0Runs < 2 and dead value files", st)
+				t.Fatalf("before free-space check, stats = %+v, want Level0Runs < 2 and dead value files", st)
 			}
 			if got := kvValueDiskBytes(t, fsys, "kv"); got < 256<<20 {
-				t.Fatalf("before zero-free check, value bytes = %d, want >= %d", got, uint64(256<<20))
+				t.Fatalf("before free-space check, value bytes = %d, want >= %d", got, uint64(256<<20))
 			}
 
+			// At 0 B free with real ENOSPC enforcement, no manifest switch runs and the engine stays healthy.
+			fsys.setEnforce(true)
 			fsys.set(0)
 			backgroundtest.RunFor(t, ex, v, time.Minute)
+			if err := s.Broken(); err != nil || broken.Load() != nil {
+				t.Fatalf("at 0 B free, store broke: s.Broken=%v callback=%v", err, broken.Load())
+			}
+			if st := stats(t, s); st.ValueFiles != 4 {
+				t.Fatalf("at 0 B free, ValueFiles = %d, want 4", st.ValueFiles)
+			}
+
+			// With only 4 KiB free (manifest size, far below 256 MiB), all 4 dead value files are reclaimed.
+			fsys.set(manifestFree)
+			backgroundtest.RunFor(t, ex, v, time.Minute)
+			if err := s.Broken(); err != nil || broken.Load() != nil {
+				t.Fatalf("at 4 KiB free, store broke: s.Broken=%v callback=%v", err, broken.Load())
+			}
 			if got := kvValueDiskBytes(t, fsys, "kv"); got != 0 {
-				t.Fatalf("after 1 m at 0 B free, value bytes = %d, want 0 (stats=%+v)", got, stats(t, s))
+				t.Fatalf("after 1 m at 4 KiB free, value bytes = %d, want 0 (stats=%+v)", got, stats(t, s))
 			}
 			if st := stats(t, s); st.ValueFiles != 0 {
-				t.Fatalf("after 1 m at 0 B free, ValueFiles = %d, want 0", st.ValueFiles)
+				t.Fatalf("after 1 m at 4 KiB free, ValueFiles = %d, want 0", st.ValueFiles)
 			}
 		})
 	})
 
 	t.Run("20h RowUrgent with 2 level-0 runs", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			fsys := newSpaceFS(1 << 40)
+			fsys := newEnforcingSpaceFS(1 << 40)
 			f := base.LoadFixed(0)
-			s, ex, v := openOwned(t, fsys, f, nil)
+			var broken atomic.Pointer[error]
+			s, ex, v := openOwned(t, fsys, f, func(err error) { broken.Store(&err) })
 
 			b1 := &kv.Batch{}
 			for i := range numKeys {
@@ -316,6 +403,7 @@ func TestDeadValueFilesReclaimedWithZeroFreeSpace(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			fsys.setEnforce(true)
 			fsys.set(0)
 			st := stats(t, s)
 			if st.Level0Runs != 2 || st.ValueFiles != 4 || st.DeletedDataFiles != 4 {
@@ -325,13 +413,27 @@ func TestDeadValueFilesReclaimedWithZeroFreeSpace(t *testing.T) {
 				t.Fatalf("before 20h urgent check, value bytes = %d, want >= %d", got, uint64(256<<20))
 			}
 
+			// At 0 B free with real ENOSPC enforcement, RowUrgent reports NoRoom cleanly without breaking the store.
 			backgroundtest.RunFor(t, ex, v, f.RewriteUrgentAge+time.Minute)
+			if err := s.Broken(); err != nil || broken.Load() != nil {
+				t.Fatalf("at 20h with 0 B free, store broke: s.Broken=%v callback=%v", err, broken.Load())
+			}
+			if st := stats(t, s); st.ValueFiles != 4 {
+				t.Fatalf("at 20h with 0 B free, ValueFiles = %d, want 4", st.ValueFiles)
+			}
+
+			// With only 4 KiB free, all 4 urgent dead value files are reclaimed.
+			fsys.set(manifestFree)
+			backgroundtest.RunFor(t, ex, v, time.Minute)
+			if err := s.Broken(); err != nil || broken.Load() != nil {
+				t.Fatalf("at 20h with 4 KiB free, store broke: s.Broken=%v callback=%v", err, broken.Load())
+			}
 			if got := kvValueDiskBytes(t, fsys, "kv"); got != 0 {
-				t.Fatalf("at 20h with 0 B free, value bytes = %d, want 0 (stats=%+v)", got, stats(t, s))
+				t.Fatalf("at 20h with 4 KiB free, value bytes = %d, want 0 (stats=%+v)", got, stats(t, s))
 			}
 			st = stats(t, s)
 			if st.ValueFiles != 0 || st.Level0Runs != 2 {
-				t.Fatalf("at 20h with 0 B free, stats = %+v, want ValueFiles=0 Level0Runs=2", st)
+				t.Fatalf("at 20h with 4 KiB free, stats = %+v, want ValueFiles=0 Level0Runs=2", st)
 			}
 		})
 	})

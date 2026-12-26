@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -218,13 +219,9 @@ func waitUntilBubble(t *testing.T, cond func() bool, msg string) {
 
 type ddlSeatCheckAuth struct {
 	BatchAuth
-	sawHasSeats atomic.Bool
 }
 
 func (a *ddlSeatCheckAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
-	if tx.Account().HasSeats() {
-		a.sawHasSeats.Store(true)
-	}
 	if err := tx.Account().PassRows(int(seats.HeavyAfter), 0); err != nil {
 		return nil, err
 	}
@@ -263,8 +260,8 @@ func TestAloneBatchAndDDLBypassHeldSeat(t *testing.T) {
 		if err := <-ddlDone; err != nil {
 			t.Fatalf("ExecuteCatalogTx failed: %v", err)
 		}
-		if ddlAuth.sawHasSeats.Load() {
-			t.Fatal("ExecuteCatalogTx unexpectedly enabled seats")
+		if sn := pool.Snapshot(); sn.Waiting != 0 || sn.Running != 1 {
+			t.Fatalf("seat snapshot after ExecuteCatalogTx = %+v, want Running=1 Waiting=0", sn)
 		}
 
 		aloneSteps := []Step{step("INSERT INTO dst (id, grp, payload) SELECT id, grp, payload FROM big")}
@@ -357,6 +354,51 @@ func TestInteractiveSeatReleaseKillAbortAndSaveNumbers(t *testing.T) {
 				t.Fatalf("heavy query count = %v, want 5000", res.Rows)
 			}
 			close(resume)
+			if err := <-txDone; err != nil {
+				t.Fatalf("interactive tx err: %v", err)
+			}
+		})
+	})
+
+	t.Run("reset_turn_per_step", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			pool := seats.NewPool(clk, 1)
+			p, _ := startSeatedProcessor(t, clk, pool, 0, 0)
+			batch(t, p, step("CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"))
+			insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+
+			step1Done := make(chan struct{})
+			runStep2 := make(chan struct{})
+			step2Done := make(chan error, 1)
+			txDone := make(chan error, 1)
+			go func() {
+				txDone <- p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+					if _, err := it.Execute(step("SELECT count(*) FROM big")); err != nil {
+						return Rollback, err
+					}
+					close(step1Done)
+					<-runStep2
+					// 1500 rows crosses passWork (1024) so Turn.Step runs, while
+					// staying below HeavyAfter (4096) so a reset turn stays light.
+					res, err := it.Execute(step("SELECT count(*) FROM big WHERE id <= 1500"))
+					if err == nil && (len(res.Rows) != 1 || res.Rows[0][0].AsInt64() != 1500) {
+						err = fmt.Errorf("unexpected step 2 count %v", res.Rows)
+					}
+					step2Done <- err
+					return Rollback, err
+				})
+			}()
+			<-step1Done
+			releaseSeat := holdOnlySeat(t, p, pool)
+			close(runStep2)
+			waitUntilBubble(t, func() bool { return len(step2Done) == 1 }, "light interactive step 2 queued after heavy step 1")
+			if err := <-step2Done; err != nil {
+				releaseSeat()
+				drainErr(t, "interactive tx", txDone)
+				t.Fatalf("light interactive step 2 err: %v", err)
+			}
+			releaseSeat()
 			if err := <-txDone; err != nil {
 				t.Fatalf("interactive tx err: %v", err)
 			}
@@ -840,6 +882,450 @@ func TestCounterWaitHookYieldReseatAndFastPath(t *testing.T) {
 				t.Fatalf("cached fast-path TakeNumber dropped seat %d times, want 0", got)
 			}
 		})
+	})
+
+	t.Run("leader_read_yields_on_wait_applied", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			pool := seats.NewPool(clk, 1)
+			p, ta := startSeatedProcessor(t, clk, pool, 0, 0)
+			spy := &hookSpyAdjudicator{testAdjudicator: ta}
+			p.adj = spy
+
+			bs := &blockingWaitStorage{
+				Storage: p.storage,
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			p.storage = bs
+
+			batch(t, p,
+				step("CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"),
+				step("CREATE TABLE ai_read (id INT64 AUTO_INCREMENT, v STRING, PRIMARY KEY (id))"),
+			)
+			insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+
+			spy.takeCalls.Store(0)
+			spy.mu.Lock()
+			spy.onTake = func(call int, _ context.Context) {
+				if call == 1 {
+					bs.armed.Store(true)
+				}
+			}
+			spy.mu.Unlock()
+
+			insDone := make(chan error, 1)
+			go func() {
+				_, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+					step("SELECT count(*) FROM big"),
+					step("INSERT INTO ai_read (v) VALUES ('x')"),
+				}, nil, nil)
+				insDone <- err
+			}()
+			<-bs.entered
+			waitUntilBubble(t, func() bool { return pool.Snapshot().Running == 0 }, "leader.read waitApplied did not yield seat")
+
+			qDone := make(chan error, 1)
+			go func() {
+				res := &queryRows{}
+				err := p.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM big", nil, res)
+				if err == nil && (len(res.Rows) != 1 || res.Rows[0][0].AsInt64() != 5000) {
+					err = fmt.Errorf("unexpected count %v", res.Rows)
+				}
+				qDone <- err
+			}()
+			waitUntilBubble(t, func() bool { return len(qDone) == 1 }, "heavy query blocked while leader.read waited in waitApplied")
+			if err := <-qDone; err != nil {
+				close(bs.release)
+				drainErr(t, "insert batch", insDone)
+				t.Fatalf("heavy query during leader.read wait failed: %v", err)
+			}
+			close(bs.release)
+			if err := <-insDone; err != nil {
+				t.Fatalf("insert batch err: %v", err)
+			}
+			if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+				t.Fatalf("final seat snapshot = %+v, want Running=0 Waiting=0", sn)
+			}
+		})
+	})
+
+	t.Run("take_row_id_yields_on_wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			pool := seats.NewPool(clk, 1)
+			p, ta := startSeatedProcessor(t, clk, pool, 2, 1)
+			spy := &hookSpyAdjudicator{testAdjudicator: ta}
+			p.adj = spy
+
+			batch(t, p,
+				step("CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"),
+				step("CREATE TABLE r1 (id INT64, v INT64, PRIMARY KEY (id))"),
+				step("CREATE TABLE r2 (id INT64, v INT64, PRIMARY KEY (id))"),
+				step("CREATE TABLE rid3 (id INT64, v STRING, PRIMARY KEY (id))"),
+			)
+			insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+
+			// Leave two dirty row_id_counter entries in cs.held so TakeRowID on rid3 forces flush -> a.lock.
+			tx1, err := p.confirmedSnapshot(t.Context(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dirtyTx := p.newTxWithShared(tx1, nil, newRequest(t.Context(), tenant.Key{}))
+			if _, err := execute(dirtyTx, p.plans, 0, mustParse(t, "INSERT INTO r1 (id, v) VALUES (1, 1)"), step("INSERT INTO r1 (id, v) VALUES (1, 1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := execute(dirtyTx, p.plans, 1, mustParse(t, "INSERT INTO r2 (id, v) VALUES (1, 1)"), step("INSERT INTO r2 (id, v) VALUES (1, 1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dirtyTx.Close() }()
+
+			alone, err := ta.Adjudicator.Alone(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			var once sync.Once
+			spy.takeCalls.Store(0)
+			spy.autoTakes.Store(0)
+			spy.rowIDTakes.Store(0)
+			spy.mu.Lock()
+			spy.onTake = func(call int, _ context.Context) {
+				if call == 1 {
+					once.Do(func() { close(entered) })
+				}
+			}
+			spy.mu.Unlock()
+
+			insDone := make(chan error, 1)
+			go func() {
+				_, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+					step("SELECT count(*) FROM big"),
+					step("INSERT INTO rid3 (id, v) VALUES (1, 'x')"),
+				}, nil, nil)
+				insDone <- err
+			}()
+			<-entered
+			waitUntilBubble(t, func() bool { return pool.Snapshot().Running == 0 }, "TakeRowID wait did not yield seat")
+
+			qDone := make(chan error, 1)
+			go func() {
+				res := &queryRows{}
+				qDone <- p.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM big", nil, res)
+			}()
+			waitUntilBubble(t, func() bool { return len(qDone) == 1 }, "heavy query blocked while TakeRowID waited for serial token")
+			if err := <-qDone; err != nil {
+				alone.End()
+				drainErr(t, "insert batch", insDone)
+				t.Fatalf("heavy query during TakeRowID wait failed: %v", err)
+			}
+			alone.End()
+			if err := <-insDone; err != nil {
+				t.Fatalf("insert batch err: %v", err)
+			}
+			if gotAuto, gotRowID := spy.autoTakes.Load(), spy.rowIDTakes.Load(); gotAuto != 0 || gotRowID != 1 {
+				t.Fatalf("TakeNumber calls = (auto=%d, rowID=%d), want (0, 1)", gotAuto, gotRowID)
+			}
+		})
+	})
+}
+
+type blockingWaitStorage struct {
+	Storage
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingWaitStorage) Wait(lsn logentry.LSN) <-chan struct{} {
+	if s.armed.CompareAndSwap(true, false) {
+		s.once.Do(func() { close(s.entered) })
+		return s.release
+	}
+	return s.Storage.Wait(lsn)
+}
+
+type lateCommitAdj struct {
+	*testAdjudicator
+	before func()
+	n      atomic.Int64
+}
+
+func (a *lateCommitAdj) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if a.n.Add(1) == 1 && a.before != nil {
+		a.before()
+	}
+	return a.testAdjudicator.Commit(ctx, req)
+}
+
+func TestBatchLateReturningFinalizeDetachesSeat(t *testing.T) {
+	emitSteps := []Step{
+		step("SELECT count(*) FROM big"),
+		step("EMIT INTO s (type) VALUES (b.payload || b.payload || b.payload || b.payload || b.payload || b.payload || b.payload || b.payload) FROM big AS b WHERE b.id <= 3000 RETURNING lower(type || CAST(_seq AS STRING)) AS k"),
+	}
+	setup := func(t *testing.T) (*Processor, *testAdjudicator, *seats.Pool) {
+		t.Helper()
+		clk := clock.NewVirtual(clock.Real{})
+		pool := seats.NewPool(clk, 1)
+		p, ta := startSeatedProcessor(t, clk, pool, 0, 0)
+		batch(t, p,
+			step("CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"),
+			step("CREATE TABLE tiny (id INT64, PRIMARY KEY (id))"),
+			step("CREATE STREAM s (type Nullable(STRING))"),
+		)
+		insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+		return p, ta, pool
+	}
+
+	t.Run("no_seat_leak_after_finalize", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p, _, pool := setup(t)
+			if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, emitSteps, nil, nil); err != nil {
+				t.Fatalf("heavy emit batch err: %v", err)
+			}
+			if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+				t.Fatalf("seat leak after late-RETURNING batch returned: %+v", sn)
+			}
+		})
+	})
+
+	t.Run("finalize_does_not_reacquire_or_stall_commits", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p, ta, pool := setup(t)
+			var holder seats.Turn
+			holder.Enable(pool, seats.NewStatement())
+			entered := make(chan struct{})
+			p.adj = &lateCommitAdj{
+				testAdjudicator: ta,
+				before: func() {
+					if err := holder.Step(t.Context(), seats.HeavyAfter, nil); err != nil {
+						panic(err)
+					}
+					close(entered)
+				},
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := p.ExecuteTx(t.Context(), tenant.Key{}, emitSteps, nil, nil)
+				done <- err
+			}()
+			<-entered
+			waitUntilBubble(t, func() bool { return len(done) == 1 }, "heavy batch blocked waiting for seat inside Finalize while holding serial token")
+			if sn := pool.Snapshot(); sn.Waiting != 0 || sn.Running != 1 {
+				holder.Release()
+				drainErr(t, "heavy emit batch", done)
+				t.Fatalf("seat snapshot during held Commit = %+v, want Running=1 Waiting=0", sn)
+			}
+
+			short := make(chan error, 1)
+			go func() {
+				_, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO tiny (id) VALUES (1)")}, nil, nil)
+				short <- err
+			}()
+			waitUntilBubble(t, func() bool { return len(short) == 1 }, "light 1-row INSERT blocked while heavy batch finalized")
+			holder.Release()
+			if err := <-done; err != nil {
+				t.Fatalf("heavy emit batch err: %v", err)
+			}
+			if err := <-short; err != nil {
+				t.Fatalf("light 1-row INSERT err: %v", err)
+			}
+			if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+				t.Fatalf("final seat snapshot = %+v, want Running=0 Waiting=0", sn)
+			}
+		})
+	})
+}
+
+func TestUncommittedBatchUsesSeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		pool := seats.NewPool(clk, 1)
+		p, _ := startSeatedProcessor(t, clk, pool, 0, 0)
+		batch(t, p, step("CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"))
+		insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+
+		releaseSeat := holdOnlySeat(t, p, pool)
+		released := false
+		defer func() {
+			if !released {
+				releaseSeat()
+			}
+		}()
+
+		roDone := make(chan error, 1)
+		go func() {
+			res, _, err := p.ExecuteBatch(t.Context(), Batch{
+				Steps:    []Step{step("SELECT count(*) FROM big")},
+				ReadOnly: true,
+				Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err == nil && (len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 5000) {
+				err = fmt.Errorf("unexpected read-only batch result %v", res)
+			}
+			roDone <- err
+		}()
+		waitUntilBubble(t, func() bool { return pool.Snapshot().Waiting == 1 }, "read-only batch did not queue for seat")
+
+		sq := &queryRows{}
+		if err := p.Query(t.Context(), tenant.Key{}, "SELECT kind, state FROM system.queries", nil, sq); err != nil {
+			t.Fatalf("query system.queries: %v", err)
+		}
+		found := false
+		for _, row := range sq.Rows {
+			if row[0].AsString() == "BATCH_TX" && row[1].AsString() == "WAITING" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("system.queries did not show WAITING BATCH_TX for read-only batch: %v", sq.Rows)
+		}
+		released = true
+		releaseSeat()
+		if err := <-roDone; err != nil {
+			t.Fatalf("read-only batch err: %v", err)
+		}
+		if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+			t.Fatalf("final seat snapshot = %+v, want Running=0 Waiting=0", sn)
+		}
+	})
+}
+
+func TestBatchSetsWaitingInSystemQueries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		pool := seats.NewPool(clk, 1)
+		p, _ := startSeatedProcessor(t, clk, pool, 0, 0)
+		batch(t, p,
+			step("CREATE TABLE big (id INT64, grp INT64, payload STRING, PRIMARY KEY (id))"),
+			step("CREATE TABLE out (id INT64, PRIMARY KEY (id))"),
+		)
+		insertHeavyRows(t, p, tenant.Key{}, "big", 5000, 1)
+
+		releaseSeat := holdOnlySeat(t, p, pool)
+		released := false
+		defer func() {
+			if !released {
+				releaseSeat()
+			}
+		}()
+
+		bDone := make(chan error, 1)
+		go func() {
+			_, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+				step("SELECT count(*) FROM big"),
+				step("INSERT INTO out (id) VALUES (1)"),
+			}, nil, nil)
+			bDone <- err
+		}()
+		waitUntilBubble(t, func() bool { return pool.Snapshot().Waiting == 1 }, "concurrent batch did not queue for seat")
+
+		sq := &queryRows{}
+		if err := p.Query(t.Context(), tenant.Key{}, "SELECT kind, state FROM system.queries", nil, sq); err != nil {
+			t.Fatalf("query system.queries: %v", err)
+		}
+		found := false
+		for _, row := range sq.Rows {
+			if row[0].AsString() == "BATCH_TX" && row[1].AsString() == "WAITING" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("system.queries did not show WAITING BATCH_TX: %v", sq.Rows)
+		}
+		released = true
+		releaseSeat()
+		if err := <-bDone; err != nil {
+			t.Fatalf("concurrent batch err: %v", err)
+		}
+		if sn := pool.Snapshot(); sn.Running != 0 || sn.Waiting != 0 {
+			t.Fatalf("final seat snapshot = %+v, want Running=0 Waiting=0", sn)
+		}
+	})
+}
+
+type checkSeatOnGetTx struct {
+	*txn.Tx
+	pool    *seats.Pool
+	arm     atomic.Bool
+	checked atomic.Bool
+	running atomic.Int64
+}
+
+func (tx *checkSeatOnGetTx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	if tx.arm.CompareAndSwap(true, false) {
+		tx.running.Store(int64(tx.pool.Snapshot().Running))
+		tx.checked.Store(true)
+	}
+	return tx.Tx.Get(src, key)
+}
+
+func TestMixedUpsertMismatchReseatsBeforeReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		pool := seats.NewPool(clk, 1)
+		p, ta := startSeatedProcessor(t, clk, pool, 0, 0)
+		spy := &hookSpyAdjudicator{testAdjudicator: ta}
+		p.adj = spy
+
+		batch(t, p, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, tag INT64, PRIMARY KEY (k), INDEX (tag))"))
+		batch(t, p, step("INSERT INTO seqs (k, seq, tag) VALUES ('u1', 1, 7)"))
+
+		s, err := p.confirmedSnapshot(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := p.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		tx.Account().EnableSeats(pool, seats.NewStatement())
+		if err := tx.Account().PassRows(int(seats.HeavyAfter), 0); err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Account().FinishStatement()
+
+		wtx := &checkSeatOnGetTx{Tx: tx, pool: pool}
+		var bumped atomic.Bool
+		spy.mu.Lock()
+		spy.onTakeIfMatch = func(ctx context.Context) {
+			if bumped.CompareAndSwap(false, true) {
+				def := definitionIn(t, s, "seqs")
+				ct := codec.Table{TableRef: catalog.TableRef{Def: def, Name: "public.seqs"}}
+				mk, merr := rowwrite.TenantCounter(ct, def.Columns[1])
+				if merr != nil {
+					panic(merr)
+				}
+				plainCtx := t.Context()
+				for range 7 {
+					if _, terr := ta.TakeNumber(plainCtx, mk, rowwrite.CounterLimit(def.Columns[1]), 0, s.LSN(), p.txLeader(nil).read(plainCtx, mk.Key)); terr != nil {
+						panic(terr)
+					}
+				}
+				// Simulate a slow-path yield inside TakeNumbersIfMatch before it returns mismatch.
+				commitrequest.RunWaitHook(ctx)
+				wtx.arm.Store(true)
+			}
+		}
+		spy.mu.Unlock()
+
+		stmt, err := tx.BeginStatement(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err := p.plans.LookupPlan(tx, mustParse(t, "INSERT INTO seqs (k, tag) VALUES ('u1', 7), ('i1', 7) ON CONFLICT (k) DO UPDATE SET seq = 3"), bind.Request{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := exec.Execute(wtx, stmt, cp.Bound.Plan, nil, p.lead); err != nil {
+			t.Fatalf("mixed upsert err: %v", err)
+		}
+		if !bumped.Load() || spy.takeIfMatchCall.Load() != 2 {
+			t.Fatalf("expected mismatch replay: bumped=%t takeIfMatchCalls=%d, want true and 2", bumped.Load(), spy.takeIfMatchCall.Load())
+		}
+		if !wtx.checked.Load() || wtx.running.Load() != 1 {
+			t.Fatalf("replay attempt 1 row 0 Get ran with checked=%t running=%d, want checked=true running=1", wtx.checked.Load(), wtx.running.Load())
+		}
 	})
 }
 

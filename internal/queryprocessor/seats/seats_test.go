@@ -479,9 +479,13 @@ func TestWaitObserverAndResetPreservesWaitDuration(t *testing.T) {
 		if w.Units() != 0 || w.Heavy() || w.NeedsCheck() || w.WaitDuration() != 15*time.Millisecond {
 			t.Fatalf("after Reset: units=%d heavy=%t need=%t wait=%v", w.Units(), w.Heavy(), w.NeedsCheck(), w.WaitDuration())
 		}
-		// Uncontended second statement must not emit a bogus observation.
+		// Re-attach for the uncontended second statement; it must not emit a bogus observation.
+		w.Enable(p, NewStatement())
 		if err := w.Step(t.Context(), HeavyAfter, nil); err != nil {
 			t.Fatal(err)
+		}
+		if !w.Held() {
+			t.Fatal("uncontended second statement did not acquire a seat after Enable")
 		}
 		w.FinishStatement()
 		if len(observed) != 1 {

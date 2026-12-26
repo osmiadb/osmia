@@ -176,11 +176,6 @@ func (t *Transaction) EnableSeats(pool *seats.Pool, stmt *seats.Statement) {
 	t.turn.Enable(pool, stmt)
 }
 
-// HasSeats reports whether t is opted into a heavy-statement seat Pool.
-func (t *Transaction) HasSeats() bool {
-	return t.turn.Enabled()
-}
-
 // ResetTurn clears per-statement work units and heavy state while preserving
 // cumulative WaitDuration. Only the top-level statement owner calls ResetTurn
 // at statement start; Transaction.Statement never calls it.
@@ -201,8 +196,10 @@ func (t *Transaction) ReleaseTurn() {
 	t.turn.Release()
 }
 
-// FinishStatement releases any held seat and records the statement's wait
-// duration on the pool's observer if the statement waited for a seat.
+// FinishStatement releases any held seat, records the statement's wait
+// duration on the pool's observer if the statement waited for a seat, and
+// detaches t from its Pool and Statement while preserving WaitDuration. A
+// caller starting another statement re-attaches with EnableSeats.
 func (t *Transaction) FinishStatement() {
 	t.turn.FinishStatement()
 }

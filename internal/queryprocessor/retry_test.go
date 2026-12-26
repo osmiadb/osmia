@@ -328,10 +328,11 @@ func (a *countingAloneAdj) Alone(ctx context.Context) (Alone, error) {
 	return a.testAdjudicator.Alone(ctx)
 }
 
-// seatEnablingAuth gives each run of a batch a seat account, and makes the
-// run waitOn, counted from 1, wait for a seat at its statement of the kind
-// waitAt.
-type seatEnablingAuth struct {
+// seatWaitingAuth makes the run waitOn, counted from 1, wait for a seat at
+// its statement of the kind waitAt using the Processor's seat pool. For
+// FENCE TENANT, which runs during admitBatch before batch seating starts, it
+// temporarily attaches pool solely to inject a pre-run wait.
+type seatWaitingAuth struct {
 	BatchAuth
 	adj     *countingAloneAdj
 	pool    *seats.Pool
@@ -341,27 +342,23 @@ type seatEnablingAuth struct {
 	lastTx  *account.Transaction
 }
 
-func (a *seatEnablingAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
+func (a *seatWaitingAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
 	if !a.adj.alone.Load() {
 		if a.lastTx != tx.Account() {
 			a.attempt.Add(1)
 			a.lastTx = tx.Account()
-			a.lastTx.EnableSeats(a.pool, seats.NewStatement())
 		}
 		if a.attempt.Load() == a.waitOn && kind == a.waitAt {
+			if kind == statements.FenceTenant {
+				a.lastTx.EnableSeats(a.pool, seats.NewStatement())
+				defer a.lastTx.FinishStatement()
+			}
 			if err := a.lastTx.PassRows(int(seats.HeavyAfter), 0); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return a.BatchAuth.stmtAuthFor(ctx, az, tx, kind)
-}
-
-func (a *seatEnablingAuth) releaseLast() {
-	if a.lastTx != nil {
-		a.lastTx.ReleaseTurn()
-		a.lastTx = nil
-	}
 }
 
 func TestShortBatchDecision(t *testing.T) {
@@ -508,6 +505,7 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				}
 
 				pool := seats.NewPool(clk, 1)
+				l.seats = pool
 				holder := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
 				holder.EnableSeats(pool, seats.NewStatement())
 				if err := holder.PassRows(int(seats.HeavyAfter), 0); err != nil {
@@ -515,7 +513,7 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				}
 				defer holder.ReleaseTurn()
 
-				auth := &seatEnablingAuth{
+				auth := &seatWaitingAuth{
 					BatchAuth: DataBatch(internalcap.MintLoopbackDataTx()),
 					adj:       adj,
 					pool:      pool,
@@ -524,7 +522,6 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				}
 				fit := func([]exec.Result) error {
 					if !adj.alone.Load() {
-						auth.releaseLast()
 						if err := commitOne(addTen); err != nil {
 							return err
 						}

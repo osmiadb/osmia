@@ -426,12 +426,9 @@ func runWatchPhase1(
 			minLSN = max(minLSN, refLSN)
 		}
 	}
-	var seatStmt *seats.Statement
-	if sp.seats != nil {
-		seatStmt = seats.NewStatement()
-		inFlightHandle.SetWaiting(seatStmt.IsWaiting)
-		defer inFlightHandle.SetWaiting(nil)
-	}
+	seatStmt := seats.NewStatement()
+	inFlightHandle.SetWaiting(seatStmt.IsWaiting)
+	defer inFlightHandle.SetWaiting(nil)
 	p1c := watchPhase1Ctx{
 		sp:       sp,
 		targetID: targetID,
@@ -604,10 +601,8 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 						testport.StallContext(ctx, testport.Clock, testport.WatchPhase1Hold)
 					}
 					func() {
-						if sp.seats != nil {
-							q.Account().EnableSeats(sp.seats, p1c.seatStmt)
-							defer q.Account().FinishStatement()
-						}
+						q.Account().EnableSeats(sp.seats, p1c.seatStmt)
+						defer q.Account().FinishStatement()
 						_, runErr = exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{})
 					}()
 					if runErr == nil {

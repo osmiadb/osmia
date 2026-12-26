@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -26,6 +27,8 @@ type leaderAllocator struct {
 	gaveIDs      bool
 	counters     map[string]*counterUse
 	counterOrder []*counterUse
+	waitCtx      context.Context
+	waitAcct     *account.Transaction
 }
 
 // Leader gives a transaction what the leader gives outside the snapshot: the
@@ -69,12 +72,13 @@ type counterUse struct {
 // that deleted the counter took its floor away.
 func (u *counterUse) idle() bool { return u.taken == 0 && u.floor == 0 }
 
-func waitHookCtx(t *Tx) context.Context {
-	ctx := t.acct.Request().Context()
-	if !t.acct.HasSeats() {
-		return ctx
+func (a *leaderAllocator) waitHookCtx(acct *account.Transaction) context.Context {
+	if a.waitCtx != nil && a.waitAcct == acct {
+		return a.waitCtx
 	}
-	return commitrequest.WithWaitHook(ctx, t.acct.Yield)
+	a.waitAcct = acct
+	a.waitCtx = commitrequest.WithWaitHook(acct.Request().Context(), acct.Yield)
+	return a.waitCtx
 }
 
 // TakeNumber returns the next number of the counter of the mark m, which
@@ -96,7 +100,7 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := t.alloc.lead.TakeNumber(waitHookCtx(t), m, limit, u.floor, t.snaps.LSN())
+	n, err := t.alloc.lead.TakeNumber(t.alloc.waitHookCtx(t.acct), m, limit, u.floor, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, counterDeletedErr(err)
 	}
@@ -188,7 +192,7 @@ func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, e
 		return 0, err
 	}
 	u.internal = true
-	n, err := t.alloc.lead.TakeNumber(waitHookCtx(t), m, math.MaxUint64, 0, t.snaps.LSN())
+	n, err := t.alloc.lead.TakeNumber(t.alloc.waitHookCtx(t.acct), m, math.MaxUint64, 0, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the row ID counter of the table; run the transaction again from its begin"), err)
 	}

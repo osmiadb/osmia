@@ -367,9 +367,6 @@ func (t *Turn) Enable(pool *Pool, stmt *Statement) {
 	t.stmt = stmt
 }
 
-// Enabled reports whether t is attached to a Pool.
-func (t *Turn) Enabled() bool { return t.pool != nil }
-
 // Heavy reports whether t has reached HeavyAfter or inherited heavy state from
 // a ForkJoin parent.
 func (t *Turn) Heavy() bool { return t.heavy }
@@ -500,8 +497,11 @@ func (t *Turn) Reset() {
 	t.stmtWaitStart = t.wait
 }
 
-// FinishStatement releases any held seat. If the goroutine of t waited for a
-// seat in this statement, it records that wait on the pool's observer.
+// FinishStatement releases any held seat, records the statement's wait on the
+// pool's observer if the goroutine of t waited for a seat in this statement,
+// and detaches t from its Pool and Statement so later calls on the account
+// never re-acquire or leak a seat. WaitDuration is preserved. A caller
+// starting another statement re-attaches with Enable.
 func (t *Turn) FinishStatement() {
 	t.Release()
 	if t.pool != nil && t.stmtWaited {
@@ -509,6 +509,7 @@ func (t *Turn) FinishStatement() {
 		t.stmtWaited = false
 		t.stmtWaitStart = t.wait
 	}
+	t.pool, t.stmt, t.needSeat = nil, nil, false
 }
 
 // Part returns a child Turn for one ForkJoin worker sharing t's Pool and

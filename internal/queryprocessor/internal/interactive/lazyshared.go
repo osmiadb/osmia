@@ -94,14 +94,8 @@ func (l *lazyShared) verify(key []byte) error {
 }
 
 func (l *lazyShared) catchUp(ver logentry.LSN) (*snapshots.Handle, error) {
-	if l.yield != nil {
-		l.yield()
-	}
 	if err := l.catch(l.ctx, ver, shardmap.GlobalID); err != nil {
 		return nil, err
-	}
-	if l.yield != nil {
-		l.yield()
 	}
 	if _, err := l.ref.Ref().ReadIndex(l.ctx); err != nil {
 		return nil, err

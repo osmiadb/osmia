@@ -795,17 +795,14 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 }
 
 func enableBatchSeats(ctx context.Context, pool *seats.Pool, tx *txn.Tx, hasDDL bool) func() {
-	if hasDDL || pool == nil {
+	if hasDDL {
 		return tx.Account().FinishStatement
 	}
-	var h *inflight.Handle
-	var hasHandle bool
-	if !tx.Account().HasSeats() {
-		stmt := seats.NewStatement()
-		tx.Account().EnableSeats(pool, stmt)
-		if h, hasHandle = inflight.LookupHandle(ctx); hasHandle {
-			h.SetWaiting(stmt.IsWaiting)
-		}
+	stmt := seats.NewStatement()
+	tx.Account().EnableSeats(pool, stmt)
+	h, hasHandle := inflight.LookupHandle(ctx)
+	if hasHandle {
+		h.SetWaiting(stmt.IsWaiting)
 	}
 	return func() {
 		tx.Account().FinishStatement()

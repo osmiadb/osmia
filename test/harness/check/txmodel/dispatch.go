@@ -180,7 +180,7 @@ type DataShardCommitInput struct {
 //
 // Meta Shard entries, nil Model, nil Changes, unknown tables in table-keyed
 // range deletes, undecodable job records or job_data keys, and entries carrying
-// job keys (0x06/0x27/0x28/0x2a/0x2b) that match no class return an error
+// job keys (0x06/0x27/0x28/0x29/0x2a/0x2b) that match no class return an error
 // instead of falling through to ForegroundSQL.
 func DispatchDataShardCommit(in DataShardCommitInput) (DataShardCommitClass, error) {
 	if in.Shard == shardmap.MetaID {
@@ -238,7 +238,7 @@ func DispatchDataShardCommit(in DataShardCommitInput) (DataShardCommitClass, err
 
 func hasAnyJobKey(ch *EntryChanges) bool {
 	return len(ch.Jobs) > 0 || len(ch.JobProgress) > 0 || len(ch.TenantJobs) > 0 ||
-		len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0
+		len(ch.JobLeases) > 0 || len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0
 }
 
 func hasRowOrStreamMutation(ch *EntryChanges) bool {

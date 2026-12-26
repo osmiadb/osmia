@@ -1083,6 +1083,18 @@ func TestDispatchDataShardCommitDisjointClasses(t *testing.T) {
 	unknownSpan := mustSpan(tablekey.TableRowSpan(77, tn.Scope()))
 	unknownIdxSpan := mustSpan(tablekey.IndexEntrySpan(77, 1, tn.Scope()))
 	badJobDataKey := append(mustKey(keyspace.JobDataPrefix(tn)), 0x99)
+	leaseKey := keyspace.TableJobLeaseKey(tblID, tenantShard)
+	leaseVal, err := keyspace.EncodeTableJobLeaseEpoch(ids.LeaseEpoch(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustDecode := func(muts ...logentry.Mutation) *EntryChanges {
+		c, derr := m.Decode(logentry.Entry{LSN: 2, Mutations: muts})
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		return c
+	}
 	errCases := []struct {
 		name    string
 		model   *Model
@@ -1123,6 +1135,8 @@ func TestDispatchDataShardCommitDisjointClasses(t *testing.T) {
 			c.Jobs = []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: makeDMLRec(jobfmt.DMLGlobal{LeaseEpoch: 1}, jobfmt.StatusRunning{})}}
 			return c
 		}(), "matching no job class"},
+		{"job_lease_put_0x29_fails_closed", m, tenantShard, mustDecode(logentry.TablePut{Key: leaseKey, Value: leaseVal}), "matching no job class"},
+		{"job_lease_delete_0x29_fails_closed", m, tenantShard, mustDecode(logentry.TableDelete{Key: leaseKey}), "matching no job class"},
 		{"job_data_delete_with_row_fails_closed", m, tenantShard, func() *EntryChanges {
 			c := NewEntryChanges()
 			c.JobData = []logentry.Mutation{logentry.TableDelete{Key: stmtKey}}

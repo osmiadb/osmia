@@ -24,11 +24,17 @@ const (
 )
 
 // appliedWriteSet wraps writeSet with the live deduplicated key-byte count
-// maintained for applied segments. Pending segments use writeSet directly and
+// maintained for applied segments. Pending segments use pendingWriteSet and
 // account for retained bytes per live pendingRecord on pendingSegment.
 type appliedWriteSet struct {
 	writeSet
 	keyBytes int64
+}
+
+// pendingWriteSet wraps writeSet with the mutators of pending segments, which
+// keep no key-byte count in the write set.
+type pendingWriteSet struct {
+	writeSet
 }
 
 // writeSet indexes deduplicated point keys in an arena-backed pointIndex and
@@ -93,7 +99,7 @@ func (ws *appliedWriteSet) addRange(pa *chunkedArena, sa *spanArena, r keyrange.
 
 // addOwnedRange inserts r whose key bytes already live in pa (at preOff when
 // prePoint is true) or sa.
-func (ws *writeSet) addOwnedRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, preOff uint32, prePoint bool, lsn logentry.LSN) {
+func (ws *pendingWriteSet) addOwnedRange(pa *chunkedArena, sa *spanArena, r keyrange.Range, preOff uint32, prePoint bool, lsn logentry.LSN) {
 	if r.Empty() {
 		return
 	}
@@ -154,7 +160,7 @@ func (ws *writeSet) addPoint(pa *chunkedArena, sa *spanArena, key []byte, preOff
 }
 
 // deleteIfLSN removes r only when its stored LSN equals lsn.
-func (ws *writeSet) deleteIfLSN(a *chunkedArena, r keyrange.Range, lsn logentry.LSN) {
+func (ws *pendingWriteSet) deleteIfLSN(a *chunkedArena, r keyrange.Range, lsn logentry.LSN) {
 	if r.Empty() {
 		return
 	}
@@ -233,6 +239,27 @@ func (ws *writeSet) checkInvariants(name string, a *chunkedArena) error {
 	}
 	if err := ws.spans.CheckInvariants(); err != nil {
 		return fmt.Errorf("%s spans: %w", name, err)
+	}
+	return nil
+}
+
+// storedKeyBytes returns the sum of the key sizes of every point and range in
+// ws, counted from the indexes themselves.
+func (ws *writeSet) storedKeyBytes() int64 {
+	total := ws.points.storedKeyBytes()
+	ws.spans.AnyOverlapAfter(keyrange.Range{}, 0, func(r keyrange.Range) bool {
+		total += r.Size()
+		return false
+	}, nil)
+	return total
+}
+
+func (ws *appliedWriteSet) checkInvariants(name string, a *chunkedArena) error {
+	if err := ws.writeSet.checkInvariants(name, a); err != nil {
+		return err
+	}
+	if got := ws.storedKeyBytes(); got != ws.keyBytes {
+		return fmt.Errorf("%s keyBytes=%d want %d", name, ws.keyBytes, got)
 	}
 	return nil
 }
@@ -325,8 +352,8 @@ type pendingSegment struct {
 	term           logentry.Term
 	maxLSN         logentry.LSN
 	firstAt        time.Time
-	conflict       writeSet
-	backfill       writeSet
+	conflict       pendingWriteSet
+	backfill       pendingWriteSet
 	records        []pendingRecord
 	head           int
 	conflictPoints []pendingPoint
@@ -479,7 +506,7 @@ func pointRangeOf(k []byte) keyrange.Range {
 	return keyrange.Range{Lower: u[:len(k)], Upper: u}
 }
 
-func appendPendingSlice(ps *pendingSegment, pts *[]pendingPoint, spans *[]keyrange.Range, ws *writeSet, lsn logentry.LSN, src []commitrequest.Range) (pStart, pLen, sStart, sLen uint32, keyBytes int64) {
+func appendPendingSlice(ps *pendingSegment, pts *[]pendingPoint, spans *[]keyrange.Range, ws *pendingWriteSet, lsn logentry.LSN, src []commitrequest.Range) (pStart, pLen, sStart, sLen uint32, keyBytes int64) {
 	pStart = uint32(len(*pts))
 	sStart = uint32(len(*spans))
 	for _, w := range src {

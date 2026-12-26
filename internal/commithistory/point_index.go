@@ -794,6 +794,25 @@ func (n *pointNode) anyPointInRangeAfter(a *chunkedArena, lower, upper []byte, h
 	return false
 }
 
+// storedKeyBytes returns the sum of the lengths of the keys in p.
+func (p *pointIndex) storedKeyBytes() int64 {
+	if p.root == nil {
+		return 0
+	}
+	return p.root.storedKeyBytes()
+}
+
+func (n *pointNode) storedKeyBytes() int64 {
+	var total int64
+	for _, l := range n.lens {
+		total += int64(l)
+	}
+	for _, ch := range n.children {
+		total += ch.storedKeyBytes()
+	}
+	return total
+}
+
 func (p *pointIndex) checkInvariants(a *chunkedArena) error {
 	if p.root == nil {
 		if p.count != 0 || p.heapBytes != 0 {

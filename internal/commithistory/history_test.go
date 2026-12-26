@@ -1916,6 +1916,13 @@ func TestCommitHistoryOutOfOrderPendingAndIncrementalHeapInvariant(t *testing.T)
 	// Draining through LSN 6 must not stop at segment 0's remaining LSN 10.
 	h.AddApplied(logentry.NewTicket(1, 5), []Range{k5})
 	h.AddApplied(logentry.NewTicket(2, 6), []Range{k6})
+	for i := range h.pending {
+		for _, rec := range h.pending[i].records[h.pending[i].head:] {
+			if rec.lsn <= 6 {
+				t.Fatalf("pending segment %d still holds lsn=%d after draining through 6", i, rec.lsn)
+			}
+		}
+	}
 	if r, _, ok := h.CheckConflict(0, 5, []Range{k6}); !ok || r != Conflict {
 		t.Fatalf("CheckConflict(5, k6) = (%v, %t), want Conflict", r, ok)
 	}
@@ -1926,6 +1933,10 @@ func TestCommitHistoryOutOfOrderPendingAndIncrementalHeapInvariant(t *testing.T)
 		t.Fatalf("CheckWatch(5, k6) = %v, want WatchHistoryChanged", got)
 	}
 	h.AddApplied(logentry.NewTicket(1, 10), []Range{k10})
+	// The pending write of LSN 6 must have reached the applied conflict set.
+	if r, _, ok := h.CheckConflict(0, 5, []Range{k6}); !ok || r != Conflict {
+		t.Fatalf("CheckConflict(5, k6) after draining 10 = (%v, %t), want Conflict", r, ok)
+	}
 	if len(h.pending) != 0 || h.pendingOverlapping {
 		t.Fatalf("after draining all pending: len=%d overlapping=%t, want 0 and false", len(h.pending), h.pendingOverlapping)
 	}
@@ -1947,5 +1958,68 @@ func TestCommitHistoryOutOfOrderPendingAndIncrementalHeapInvariant(t *testing.T)
 	h.pendingHeapBytes--
 	if err := h.CheckInvariants(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCommitHistoryResetsKeepHeapTotals(t *testing.T) {
+	build := func() *CommitHistory {
+		h := NewCommitHistory(0)
+		h.Add(1, []Range{Point([]byte("\x01applied"))})
+		h.RecordPending(logentry.NewTicket(1, 5), []Range{Point([]byte("\x01pending"))})
+		if h.appliedHeapBytes == 0 || h.pendingHeapBytes == 0 {
+			t.Fatalf("heap totals = (%d, %d), want both non-zero", h.appliedHeapBytes, h.pendingHeapBytes)
+		}
+		return h
+	}
+
+	h := build()
+	h.ResetWatchFloor(2)
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatalf("after ResetWatchFloor: %v", err)
+	}
+	want := int64(cap(h.pending)) * pendingSegmentBytes
+	for i := range h.pending {
+		want += h.pending[i].heapBytes()
+	}
+	if got := h.Memory(); want == 0 || got != want {
+		t.Fatalf("Memory after ResetWatchFloor = %d, want %d (non-zero)", got, want)
+	}
+
+	h = build()
+	h.ResetFloor(2)
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatalf("after ResetFloor: %v", err)
+	}
+	if got := h.Memory(); got != 0 {
+		t.Fatalf("Memory after ResetFloor = %d, want 0", got)
+	}
+}
+
+func TestCommitHistoryPointSpillReplacesPointBytes(t *testing.T) {
+	h := NewCommitHistory(0)
+	k := Point([]byte("\x01abc"))
+	h.Add(1, []Range{k})
+	// The LSN delta does not fit the point index, so k moves into the spans.
+	h.Add(1+1<<33, []Range{k})
+	if got, want := h.Size(), int64(len(k.Lower)); got != want {
+		t.Fatalf("Size after spill = %d, want %d", got, want)
+	}
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitHistoryCheckInvariantsRecountsStoredKeys(t *testing.T) {
+	h := NewCommitHistory(0)
+	h.Add(1, []Range{Point([]byte("\x01point")), {Lower: []byte("\x01m"), Upper: []byte("\x01p")}})
+	if err := h.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+	// Drift every counter together, so only a count of the stored keys differs.
+	h.segments[0].conflict.keyBytes++
+	h.segments[0].keyBytes++
+	h.appliedKeyBytes++
+	if err := h.CheckInvariants(); err == nil {
+		t.Fatal("CheckInvariants accepted a keyBytes counter that differs from the stored keys")
 	}
 }

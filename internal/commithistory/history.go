@@ -15,6 +15,14 @@
 //     per apply without superseding pending writes across LSNs, so failover
 //     replacement of a later pending entry never loses an earlier applied
 //     write's conflict or backfill ranges.
+//   - appliedHeapBytes and pendingHeapBytes equal the sums of the heap bytes of
+//     the applied and pending segments. Every mutation of a segment adjusts
+//     its total, and a reset that discards segments zeroes it.
+//   - When pendingOverlapping is false, the maxLSN of each pending segment is
+//     <= the first live LSN of the next pending segment. So a drain stops at
+//     the first segment whose first live LSN is past its target, because no
+//     later segment holds a record at or before the target. When it is true,
+//     the drain visits every pending segment.
 //   - The sum of key bytes across applied segments and pending segments never
 //     exceeds max (except transiently inside a mutating call before
 //     evictToBudgetLocked returns).

@@ -412,7 +412,107 @@ func TestAppendAllowedOpContinuesWaitingAcrossDiskTransitions(t *testing.T) {
 }
 
 func TestWaitRejectsNilOpened(t *testing.T) {
-	if err := Wait(t.Context(), Signals{}, nil, Ticket{}); err == nil {
+	if err := Wait(t.Context(), Signals{}, nil); err == nil {
 		t.Fatal("Wait(nil opened) succeeded, want error")
+	}
+}
+
+// When opened closes simultaneously with DISK_FULL, TermDone, or ctx
+// cancellation before select executes, the re-checks in the opened arm must
+// return the exact error without retrying try.
+func TestOpenedArmRechecksSignals(t *testing.T) {
+	t.Run("disk_full", func(t *testing.T) {
+		for _, directWait := range []bool{false, true} {
+			name := "append"
+			if directWait {
+				name = "wait"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					opened, attempts, full := make(chan struct{}), 0, false
+					sig := Signals{CheckDiskFull: func() error {
+						if full {
+							return diskFullErr()
+						}
+						full = true
+						close(opened)
+						return nil
+					}}
+					var err error
+					if directWait {
+						err = Wait(t.Context(), sig, opened)
+					} else {
+						_, err = Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
+							if attempts++; attempts > 1 {
+								return logentry.Accepted{Ticket: logentry.NewTicket(1, 1)}, nil
+							}
+							return logentry.Full{Opened: opened}, nil
+						})
+					}
+					wantReason(t, err, reasons.DiskFull)
+					if !directWait && attempts != 1 {
+						t.Fatalf("attempts = %d, want 1", attempts)
+					}
+				})
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		term bool
+	}{
+		{name: "term_done", term: true},
+		{name: "ctx_canceled", term: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, directWait := range []bool{false, true} {
+				mode := "append"
+				if directWait {
+					mode = "wait"
+				}
+				t.Run(mode, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						for i := range 128 {
+							opened, done, attempts := make(chan struct{}), make(chan struct{}), 0
+							ctx, cancel := context.WithCancel(t.Context())
+							fired := false
+							sig := Signals{TermDone: done, CheckDiskFull: func() error {
+								if !fired {
+									fired = true
+									close(opened)
+									if tc.term {
+										close(done)
+									} else {
+										cancel()
+									}
+								}
+								return nil
+							}}
+							var err error
+							if directWait {
+								err = Wait(ctx, sig, opened)
+							} else {
+								_, err = Append(ctx, sig, func(context.Context) (logentry.Appended, error) {
+									if attempts++; attempts > 1 {
+										return logentry.Accepted{Ticket: logentry.NewTicket(1, 1)}, nil
+									}
+									return logentry.Full{Opened: opened}, nil
+								})
+							}
+							cancel()
+							if tc.term {
+								wantReason(t, err, reasons.LeaderUnavailable)
+							} else if !errors.Is(err, context.Canceled) {
+								t.Fatalf("run %d: err = %v, want context.Canceled", i, err)
+							}
+							if !directWait && attempts != 1 {
+								t.Fatalf("run %d: attempts = %d, want 1", i, attempts)
+							}
+						}
+					})
+				})
+			}
+		})
 	}
 }

@@ -72,7 +72,7 @@ func newJournalRun(n *Node, sh *shardUnit) *journalRun {
 }
 
 // start starts the run of the Journal of r as a stage of the executor, using
-// cp to observe pending bytes and report applied entries.
+// cp to report applied entries.
 func (r *journalRun) start(cp checkpointer.Applier) {
 	r.cp = cp
 	r.stage = r.applier.n.o.Executor.Stage("journal run of "+string(r.applier.sh.id), r.run, r.caughtUp)
@@ -368,7 +368,8 @@ func (a *shardApplier) apply(ticket logentry.Ticket, data []byte, cp checkpointe
 	if sh != n.meta {
 		n.columnar.Applied()
 	}
-	return cp.AfterApply(sh.id, lsn)
+	cp.AfterApply(sh.id, lsn)
+	return nil
 }
 
 type shardApplyGuard struct{ sh *shardUnit }

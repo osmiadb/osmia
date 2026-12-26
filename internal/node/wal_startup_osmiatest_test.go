@@ -172,7 +172,7 @@ func TestWALCrashCopyStartupCheckpointAfterReplay(t *testing.T) {
 		if got := n.uptime.Now(); got < time.Duration(i+1)*uptime {
 			t.Fatalf("restart %d: cumulative uptime = %s, want >= %s", i, got, time.Duration(i+1)*uptime)
 		}
-		if got := n.cluster.PendingBytes(); got != 0 {
+		if got := n.checkpointer.Pending(); got != 0 {
 			t.Fatalf("restart %d: PendingBytes = %d, want 0", i, got)
 		}
 		if err := n.Close(t.Context(), false); err != nil {
@@ -227,7 +227,7 @@ func TestTheReplayOfALargeCommitLogWaitsForNoCheckpoint(t *testing.T) {
 		}
 		s.open()
 		n.o.Executor.RunUntilQuiet()
-		if got := n.cluster.PendingBytes(); got != 0 {
+		if got := n.checkpointer.Pending(); got != 0 {
 			t.Errorf("%d bytes wait for a checkpoint after the replay, want 0", got)
 		}
 		if err := n.Close(t.Context(), true); err != nil {

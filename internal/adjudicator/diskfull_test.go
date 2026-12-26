@@ -89,8 +89,8 @@ func TestDiskFullGatePoliciesStrictModeAndDefects(t *testing.T) {
 
 func TestIsPureStreamOpRejectsFinalizeAndCatalogChange(t *testing.T) {
 	e := newStreamEnv(0)
-	e.a.disk.strict = true
-	e.a.disk.isDiskFull = func() bool { return false }
+	e.a.appender.disk.strict = true
+	e.a.appender.disk.isDiskFull = func() bool { return false }
 	trunc := commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(testTenantType, "a")}
 
 	withFinalize := Request{
@@ -116,8 +116,8 @@ func TestIsPureStreamOpRejectsFinalizeAndCatalogChange(t *testing.T) {
 
 func TestIsPureStreamOpRejectsFenceWrite(t *testing.T) {
 	e := newStreamEnv(0)
-	e.a.disk.strict = true
-	e.a.disk.isDiskFull = func() bool { return false }
+	e.a.appender.disk.strict = true
+	e.a.appender.disk.isDiskFull = func() bool { return false }
 	tn := keyspace.ForTenant(testTenantType, "a")
 
 	req := Request{
@@ -134,7 +134,7 @@ func TestIsPureStreamOpRejectsFenceWrite(t *testing.T) {
 
 func TestHeldOutboxDeliveryRespondsBeforeDiskFull(t *testing.T) {
 	rcv := newOutboxEnv("shard_2", 0)
-	rcv.a.disk.isDiskFull = func() bool { return true }
+	rcv.a.appender.disk.isDiskFull = func() bool { return true }
 	set := newTestSet()
 	set.outboxPaused = true
 	rcv.a.streams.cons.set = set
@@ -168,7 +168,7 @@ func TestDiskFullRejectsBeforePromoteDue(t *testing.T) {
 		t.Fatalf("seed scheduled event = %+v, want Committed", ans)
 	}
 	e.clk.now = t0.Add(time.Second)
-	e.a.disk.isDiskFull = func() bool { return true }
+	e.a.appender.disk.isDiskFull = func() bool { return true }
 	last := e.j.last
 
 	emitReq := Request{
@@ -226,8 +226,8 @@ func TestMutationlessFenceWritePassesThroughDiskFullGate(t *testing.T) {
 func TestUnsetPureStreamOpUsesDefaultDiskFullPolicy(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		e := newStreamEnv(0)
-		e.a.disk.strict = strict
-		e.a.disk.isDiskFull = func() bool { return true }
+		e.a.appender.disk.strict = strict
+		e.a.appender.disk.isDiskFull = func() bool { return true }
 		last := e.j.last
 
 		emitReq := Request{

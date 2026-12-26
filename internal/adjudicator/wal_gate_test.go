@@ -100,8 +100,8 @@ func TestEndUnlockedWithPromotedTicketDoesNotWaitForGatedWriter(t *testing.T) {
 		// call endUnlocked with no drop fences while serial is held by the
 		// gated writer.
 		promoted := logentry.NewTicket(1, 99)
-		a.waits.handOver(t.Context())
-		a.waits.handedOver(promoted, true)
+		a.appender.waits.handOver(t.Context())
+		a.appender.waits.handedOver(promoted, true)
 
 		pre := preloaded{promoted: promoted}
 		endDone := make(chan struct{})
@@ -121,9 +121,9 @@ func TestEndUnlockedWithPromotedTicketDoesNotWaitForGatedWriter(t *testing.T) {
 		if err := wEnd.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		a.waits.mu.Lock()
-		_, stillTracked := a.waits.byTicket[promoted]
-		a.waits.mu.Unlock()
+		a.appender.waits.mu.Lock()
+		_, stillTracked := a.appender.waits.byTicket[promoted]
+		a.appender.waits.mu.Unlock()
 		if stillTracked {
 			t.Fatal("endUnlocked did not clear promoted ticket from waits.byTicket")
 		}
@@ -349,7 +349,10 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 			})
 			<-j.entered
 			synctest.Wait()
-			a.StopWaiting()
+			stopped := a.StopWaiting()
+			if len(stopped) != 1 {
+				t.Fatalf("StopWaiting returned %d contexts, want 1", len(stopped))
+			}
 			if err := w.Wait(); err != nil {
 				t.Fatal(err)
 			}

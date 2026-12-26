@@ -5,7 +5,7 @@
 //   - Two handles separate control from apply: *Checkpointer exposes Start,
 //     Close, Acquire, MarkSnapshotInstalled, Pending, RequestAmount, SetDue,
 //     TriggerAfterReplay, TriggerNow, and Checkpoint, while Applier exposes
-//     only Pending and AfterApply to the journal apply loop.
+//     only AfterApply to the journal apply loop.
 //   - Each checkpoint follows four steps:
 //     1. In Checkpoint and runStageCycle, consume dueAt, amountDue, and
 //     timeDue under dueMu, read each shard's CommittedLSN as target, and call
@@ -86,8 +86,7 @@ var closedChan = func() chan struct{} {
 
 // Applier is the apply-path handle of a Checkpointer exposed to journalRun.
 type Applier interface {
-	Pending() int64
-	AfterApply(id ids.ShardID, lsn logentry.LSN) error
+	AfterApply(id ids.ShardID, lsn logentry.LSN)
 }
 
 // ApplyGuard represents an acquired shard apply lock and grants access to the
@@ -247,14 +246,13 @@ func (c *Checkpointer) Pending() int64 {
 // replay tracking for shard id at applied lsn. Outside startup replay, when
 // pending WAL bytes reach Config.Amount, it requests an amount-driven check on
 // the background stage. It never runs a checkpoint inline or waits for one.
-func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN) error {
+func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN) {
 	c.SetDue()
 	replaying := c.markStartupApplied(id, lsn)
 	if replaying || c.pendingBytes() < c.amount {
-		return nil
+		return
 	}
 	c.requestAmount()
-	return nil
 }
 
 // RequestAmount marks an amount-driven checkpoint due and wakes the background

@@ -1589,9 +1589,9 @@ func TestCommitThatFailsAfterTheAppendLeavesNoWait(t *testing.T) {
 	if _, err := e.do(t, acme, time.Time{}, e.emitTo(shopT, outboxTarget, 10)); err == nil || !strings.Contains(err.Error(), "got the LSN") {
 		t.Fatalf("the commit whose entry got another LSN = %v, want an error that names the LSN", err)
 	}
-	e.a.waits.mu.Lock()
-	left := len(e.a.waits.byTicket)
-	e.a.waits.mu.Unlock()
+	e.a.appender.waits.mu.Lock()
+	left := len(e.a.appender.waits.byTicket)
+	e.a.appender.waits.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("%d waits for entries stay after the failed commit, want 0", left)
 	}

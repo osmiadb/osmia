@@ -352,9 +352,6 @@ func (sh *shardUnit) catalogVersion() logentry.LSN {
 // clusterLog holds the Journals of the shards of a node: a CommitLog on the
 // disk, or a Cluster in memory for --in-memory.
 type clusterLog interface {
-	// PendingBytes returns the bytes of the entries that wait for a
-	// checkpoint.
-	PendingBytes() int64
 	// Cut rotates the active segment when it holds entries so entries
 	// committed before Cut sit in sealed segments.
 	Cut() error

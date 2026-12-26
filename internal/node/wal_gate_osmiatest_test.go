@@ -410,6 +410,10 @@ func TestWALGateDDLAndKillQueryCompleteAfterRelease(t *testing.T) {
 			return nil
 		})
 		synctest.Wait()
+		if len(targetDone) != 0 || len(dropDone) != 0 || len(truncDone) != 0 || len(killDone) != 0 {
+			t.Fatalf("expected target/DROP/TRUNCATE/KILL waiting before release (target=%d drop=%d trunc=%d kill=%d)",
+				len(targetDone), len(dropDone), len(truncDone), len(killDone))
+		}
 
 		releaseCP()
 		if err := wTarget.Wait(); err != nil {
@@ -498,8 +502,9 @@ func TestWALGateReserveClosedCutWaitsAndSucceeds(t *testing.T) {
 }
 
 // Scenario 7: a checkpoint starts with almost no pending bytes, and 3 * amount
-// bytes enter and apply after its cut and before turn; waiting writers commit
-// and the next checkpoint runs without advancing the timer.
+// bytes enter and apply after its cut and before turn; a small waiting writer
+// stays blocked until the next checkpoint runs without advancing the timer,
+// and then commits.
 func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entries, size := sizedEntries(t, 40)
@@ -525,50 +530,84 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 		var cuts atomic.Int32
 		afterCutEntered := make(chan struct{})
 		proceedToTurn := make(chan struct{})
-		var waitingErr error
+		releaseCut2 := make(chan struct{})
+		var cut1Once, cut2Once sync.Once
+		endCut1 := func() { cut1Once.Do(func() { close(proceedToTurn) }) }
+		endCut2 := func() { cut2Once.Do(func() { close(releaseCut2) }) }
+		defer endCut1()
+		defer endCut2()
+
+		var beforeCut1 int64
+		var waitingErr, hookErr error
 		n.checkpointer.SetAfterCutHook(func() {
-			if cuts.Add(1) != 1 {
-				return
+			switch cuts.Add(1) {
+			case 1:
+				// Between Cut and turn: record pre-existing pending bytes and
+				// add >= capBytes more so pending stays >= capBytes even after
+				// checkpoint #1 frees entries[0]. Stop below capBytes first,
+				// then send one entry that carries the remaining bytes because
+				// Gate.Take accepts any single entry while wal < capBytes.
+				beforeCut1 = n.checkpointer.Pending()
+				var lastLSN logentry.LSN
+				entryCost := size + 16
+				next := 1
+				for next < len(entries) && n.checkpointer.Pending()+entryCost < capBytes {
+					tk := appendCommittedToShard(t, n.global, entries[next])
+					lastLSN = tk.LSN()
+					next++
+				}
+				if rem := capBytes - (n.checkpointer.Pending() - beforeCut1); rem > 0 {
+					fill, err := logentry.EncodeEntry(logentry.Entry{
+						LeaderTime: time.Unix(1_700_000_050, 0),
+						Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("cap-fill"), Value: []byte(strings.Repeat("x", int(rem)))}},
+					})
+					if err != nil {
+						hookErr = err
+						close(afterCutEntered)
+						return
+					}
+					tk := appendCommittedToShard(t, n.global, fill)
+					lastLSN = tk.LSN()
+				}
+				if lastLSN != 0 {
+					<-n.global.machine.Views().Wait(lastLSN)
+				}
+				close(afterCutEntered)
+				<-proceedToTurn
+			case 2:
+				<-releaseCut2
 			}
-			// Between Cut and turn: fill to >= 3 * amount and apply all of them.
-			var lastLSN logentry.LSN
-			for i := 1; n.checkpointer.Pending() < capBytes && i < len(entries); i++ {
-				tk := appendCommittedToShard(t, n.global, entries[i])
-				lastLSN = tk.LSN()
-			}
-			<-n.global.machine.Views().Wait(lastLSN)
-			close(afterCutEntered)
-			<-proceedToTurn
 		})
 		defer n.checkpointer.SetAfterCutHook(nil)
 
 		n.checkpointer.TriggerNow()
 		<-afterCutEntered
-		if got := n.checkpointer.Pending(); got < capBytes {
-			close(proceedToTurn)
-			t.Fatalf("pending between cut and turn = %d, want >= %d", got, capBytes)
+		if hookErr != nil {
+			t.Fatal(hookErr)
+		}
+		if got := n.checkpointer.Pending() - beforeCut1; got < capBytes {
+			t.Fatalf("added pending between cut and turn = %d (total=%d before=%d), want >= %d",
+				got, n.checkpointer.Pending(), beforeCut1, capBytes)
 		}
 
-		// Queue a waiting batch of >= amount bytes behind the full gate BEFORE
-		// checkpoint #1 takes turn.
-		var muts []logentry.Mutation
-		for _, data := range entries[len(entries)-8:] {
-			dec, derr := logentry.DecodeEntry(1, data)
-			if derr != nil {
-				close(proceedToTurn)
-				t.Fatal(derr)
-			}
-			muts = append(muts, dec.Mutations...)
+		// Queue a single small waiting write (< amount) behind the full gate
+		// BEFORE checkpoint #1 takes turn, so its own AfterApply cannot start
+		// checkpoint #2.
+		dec, derr := logentry.DecodeEntry(1, entries[len(entries)-1])
+		if derr != nil {
+			t.Fatal(derr)
 		}
 		if n.global.run.isClosed() {
 			t.Fatalf("global journalRun exited: %v", n.failureErr())
 		}
+		writerDone := make(chan struct{})
 		waiters := testworkers.Start(1, func(int) error {
+			defer close(writerDone)
 			ans, err := n.global.currentAdj().Commit(t.Context(), commitrequest.Request{
 				Snapshot:           n.global.log.CommittedLSN(),
 				BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
 				MinCommitTime:      time.Unix(1_700_000_100, 0),
-				Mutations:          muts,
+				Mutations:          dec.Mutations,
 				DiskFullPolicy:     commitrequest.DiskFullRejectClient,
 			})
 			if err != nil {
@@ -583,7 +622,23 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 			return nil
 		})
 		synctest.Wait()
-		close(proceedToTurn)
+		select {
+		case <-writerDone:
+			t.Fatal("waiting writer returned while gate was full before checkpoint #1 took turn")
+		default:
+		}
+
+		endCut1()
+		synctest.Wait()
+		if got := cuts.Load(); got < 2 {
+			t.Fatalf("cuts = %d without advancing timer (pending=%d amount=%d cap=%d), want >= 2", got, n.checkpointer.Pending(), amount, capBytes)
+		}
+		select {
+		case <-writerDone:
+			t.Fatal("waiting writer committed before checkpoint #2 completed")
+		default:
+		}
+		endCut2()
 
 		if err := waiters.Wait(); err != nil {
 			t.Fatal(err)
@@ -596,14 +651,121 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 		}
 		synctest.Wait()
 		n.o.Executor.RunUntilQuiet()
-		if got := cuts.Load(); got < 2 {
-			t.Fatalf("cuts = %d without advancing timer (pending=%d amount=%d cap=%d), want >= 2", got, n.checkpointer.Pending(), amount, capBytes)
-		}
 		if !clk.Now().Equal(startTime) {
 			t.Fatalf("clock moved from %v to %v", startTime, clk.Now())
 		}
-		if got := n.checkpointer.Pending(); got != 0 {
-			t.Fatalf("final Pending = %d, want 0", got)
+		if got := n.checkpointer.Pending(); got == 0 || got >= amount {
+			t.Fatalf("final Pending = %d (amount=%d), want only the small waiting entry in (0, %d)", got, amount, amount)
+		}
+		if got := cuts.Load(); got != 2 {
+			t.Fatalf("cuts = %d, want 2 (small writer must not trigger a third checkpoint)", got)
+		}
+	})
+}
+
+// Press callback wiring: when the gate fills while shard apply is held (so
+// AfterApply never calls requestAmount), a gated writer hitting Full invokes
+// Gate.Press -> RequestAmount and starts the checkpoint before apply releases.
+func TestWALGatePressStartsCheckpointWhileApplyIsHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entries, size := sizedEntries(t, 40)
+		amount := 4 * size
+		capBytes := 3 * amount
+		n, _, _, _ := openWALGateNode(t, vfs.NewMem(), amount)
+		if err := n.checkpointer.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		hold := n.global.log.CommittedLSN() + 1
+		applyEntered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce, relOnce sync.Once
+		endApply := func() { relOnce.Do(func() { close(release) }) }
+		defer endApply()
+		before := func(sh *shardUnit, lsn logentry.LSN) {
+			if sh == n.global && lsn == hold {
+				enterOnce.Do(func() { close(applyEntered) })
+				<-release
+			}
+		}
+		n.hooks.beforeApply.Store(&before)
+		defer n.hooks.beforeApply.Store(nil)
+
+		var cuts atomic.Int32
+		n.checkpointer.SetAfterCutHook(func() { cuts.Add(1) })
+		defer n.checkpointer.SetAfterCutHook(nil)
+
+		// Fill walGate to >= capBytes with raw appends while apply is held.
+		// Every raw append must be Accepted (never Full), so Gate.Press has
+		// not fired yet.
+		for i := 0; n.checkpointer.Pending() < capBytes; i++ {
+			if i >= len(entries) {
+				t.Fatalf("ran out of entries before reaching cap %d (pending=%d)", capBytes, n.checkpointer.Pending())
+			}
+			res, err := n.global.log.Append(t.Context(), entries[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := res.(logentry.Accepted); !ok {
+				t.Fatalf("raw append %d returned %T while filling below cap %d", i, res, capBytes)
+			}
+			if i == 0 {
+				<-applyEntered
+			}
+		}
+		synctest.Wait()
+		if got := cuts.Load(); got != 0 {
+			t.Fatalf("cuts before gated writer hit Full = %d, want 0", got)
+		}
+
+		dec, err := logentry.DecodeEntry(1, entries[len(entries)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var commitErr error
+		writerDone := make(chan struct{})
+		w := testworkers.Start(1, func(int) error {
+			defer close(writerDone)
+			ans, err := n.global.currentAdj().Commit(t.Context(), commitrequest.Request{
+				Snapshot:           n.global.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
+				MinCommitTime:      time.Unix(1_700_000_100, 0),
+				Mutations:          dec.Mutations,
+				DiskFullPolicy:     commitrequest.DiskFullRejectClient,
+			})
+			if err != nil {
+				commitErr = err
+				return nil
+			}
+			if ans.Kind != commitrequest.Committed || ans.Ticket.LSN() == 0 {
+				commitErr = fmt.Errorf("gated commit answer = %+v, want Committed", ans)
+				return nil
+			}
+			<-n.global.run.waitPassed(ans.Ticket.LSN())
+			return nil
+		})
+		synctest.Wait()
+		cutsWhileHeld := cuts.Load()
+		select {
+		case <-writerDone:
+			t.Fatal("gated writer returned while apply and checkpoint were held")
+		default:
+		}
+		if cutsWhileHeld != 1 {
+			t.Fatalf("cuts while apply was held = %d, want 1 (Gate.Press -> RequestAmount)", cutsWhileHeld)
+		}
+
+		endApply()
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if commitErr != nil {
+			t.Fatalf("gated writer err = %v", commitErr)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if got := n.checkpointer.Pending(); got == 0 || got >= amount {
+			t.Fatalf("final Pending = %d, want only the gated writer entry in (0, %d)", got, amount)
 		}
 	})
 }

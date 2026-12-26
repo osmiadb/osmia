@@ -46,7 +46,7 @@ func TestWALRecoveryAfterFlushWithoutCheckpointedZeroWrites(t *testing.T) {
 		t.Fatalf("Open 2: %v", err)
 	}
 	n.o.Executor.RunUntilQuiet()
-	if got := n.cluster.PendingBytes(); got != 0 {
+	if got := n.checkpointer.Pending(); got != 0 {
 		t.Fatalf("after zero-write startup recovery, PendingBytes = %d, want 0", got)
 	}
 	after := walFiles(t, filepath.Join(dir, WALDir))
@@ -94,7 +94,7 @@ func TestWALBoundAcrossShortCrashLoopsCrossingOneHour(t *testing.T) {
 		if got := n.uptime.Now(); got < time.Duration(i+1)*uptime {
 			t.Fatalf("restart %d: cumulative uptime = %s, want >= %s", i, got, time.Duration(i+1)*uptime)
 		}
-		if got := n.cluster.PendingBytes(); got != 0 {
+		if got := n.checkpointer.Pending(); got != 0 {
 			t.Fatalf("restart %d: PendingBytes = %d, want 0", i, got)
 		}
 		if err := n.Close(t.Context(), false); err != nil {

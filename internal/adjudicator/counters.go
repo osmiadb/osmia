@@ -191,8 +191,8 @@ func (a *Adjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limi
 }
 
 // TakeNumber is Adjudicator.TakeNumber for a statement of the run alone r.
-// The run holds the token of serial, so an entry that makes room is
-// appended at once. It fails after the end of the run.
+// The run holds the token of serial, so an entry that makes room waits only
+// for the Journal gate when it is full. It fails after the end of the run.
 func (r *Alone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	return r.a.counters.take(m, limit, floor, snapshot, read, r.held(ctx))
 }
@@ -267,12 +267,12 @@ func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) err
 	if len(mutations) == 0 {
 		return nil
 	}
-	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
+	ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
 	if err != nil {
 		return err
 	}
 	a.counters.appended(ticket, filled, nil)
-	a.waits.done(ticket)
+	a.appender.waits.done(ticket)
 	return nil
 }
 
@@ -516,7 +516,7 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			wait = laterTicket(wait, a.counters.floorTicketOf())
 			a.unlock()
 		} else {
-			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
+			ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
 			if err == nil {
 				a.counters.appended(ticket, filled, nil)
 			}
@@ -530,11 +530,11 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 	if wait.IsZero() {
 		return nil
 	}
-	wctx, stop := a.waits.until(ctx)
-	err := a.journal.WaitCommitted(wctx, wait)
+	wctx, stop := a.appender.waits.until(ctx)
+	err := a.appender.journal.WaitCommitted(wctx, wait)
 	stop()
 	if own {
-		a.waits.done(wait)
+		a.appender.waits.done(wait)
 	}
 	switch {
 	case err == nil:

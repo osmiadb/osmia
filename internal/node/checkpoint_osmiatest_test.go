@@ -524,7 +524,8 @@ func TestCheckpointRequestBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 				for _, data := range extra {
 					appendCommittedToShard(t, n.global, data)
 				}
-				return n.checkpointer.AfterApply(n.global.id, 4)
+				n.checkpointer.AfterApply(n.global.id, 4)
+				return nil
 			},
 		},
 	} {

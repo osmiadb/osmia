@@ -195,9 +195,9 @@ func TestAnAlterOfTheTenantLimitConvergesInBoundedSteps(t *testing.T) {
 	e.run(t, expire)
 	c.DeadLetterMaxSizePerTenant = opt.Some(smallSize)
 	e.alter(t, c)
-	before := e.a.appended
-	if ans := e.mustCommit(t, expire); !ans.More || e.a.appended != before {
-		t.Fatalf("the first step = %+v, appended %d after %d, want more work and no entry: its tenants are within the limit", ans, e.a.appended, before)
+	before := e.a.appender.appended
+	if ans := e.mustCommit(t, expire); !ans.More || e.a.appender.appended != before {
+		t.Fatalf("the first step = %+v, appended %d after %d, want more work and no entry: its tenants are within the limit", ans, e.a.appender.appended, before)
 	}
 	if ans := e.mustCommit(t, expire); !ans.More {
 		t.Fatalf("the second step = %+v, want more work: it stops at the most changes of an entry", ans)

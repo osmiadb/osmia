@@ -196,9 +196,7 @@ func TestAfterApplyWakesTheTaskAtTheAmount(t *testing.T) {
 			before := made.Load()
 			// Hold turn across AfterApply so any inline checkpoint would block.
 			release := cp.Acquire()
-			if err := cp.AfterApply(ids.ShardID("global"), 1); err != nil {
-				t.Fatal(err)
-			}
+			cp.AfterApply(ids.ShardID("global"), 1)
 			if made.Load() != before {
 				t.Fatalf("%s: AfterApply made a checkpoint", c.name)
 			}
@@ -234,9 +232,7 @@ func TestTheTaskWaitsForAnApplyWhenACheckpointLeavesTheAmount(t *testing.T) {
 		cp := amountCheckpointer(t, ex, clk, &pending, 150, &made)
 		cp.Start()
 		for want := int64(1); want <= 2; want++ {
-			if err := cp.AfterApply(ids.ShardID("global"), logentry.LSN(want)); err != nil {
-				t.Fatal(err)
-			}
+			cp.AfterApply(ids.ShardID("global"), logentry.LSN(want))
 			ex.RunUntilQuiet()
 			if got := made.Load(); got != want {
 				t.Fatalf("after %d applies, %d checkpoints are made, want %d", want, got, want)
@@ -292,9 +288,7 @@ func TestTheTaskDoesNotSpinWhenCommittedEntryKeepsPendingAtAmount(t *testing.T) 
 			}
 		})
 
-		if err := cp.AfterApply(ids.ShardID("global"), 0); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 0)
 		ex.RunUntilQuiet()
 		if got := made.Load(); got != 1 {
 			t.Fatalf("after stage checkpoint with committed>saved and pending>=amount, made = %d, want 1", got)
@@ -664,9 +658,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 		if err := m1.Apply(1, encode("a")); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.AfterApply(ids.ShardID("global"), 1); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 1)
 		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
 			t.Fatalf("due after partial replay = %v, want %v", got, want)
 		}
@@ -674,9 +666,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 		if err := m1.Apply(2, encode("b")); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.AfterApply(ids.ShardID("global"), 2); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 2)
 		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
 			t.Fatalf("due while shard_1 still lags = %v, want %v", got, want)
 		}
@@ -743,9 +733,7 @@ func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 		cp.TriggerAfterReplay()
 		release := cp.Acquire()
 		for lsn := logentry.LSN(1); lsn <= 3; lsn++ {
-			if err := cp.AfterApply(ids.ShardID("global"), lsn); err != nil {
-				t.Fatal(err)
-			}
+			cp.AfterApply(ids.ShardID("global"), lsn)
 		}
 		if made != 0 {
 			t.Fatalf("AfterApply ran %d inline checkpoints while turn was held, want 0", made)
@@ -807,9 +795,7 @@ func TestCheckpointOutsideTaskWakesTaskForRearmedDeadline(t *testing.T) {
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.AfterApply(ids.ShardID("global"), 1); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 1)
 		ex.RunUntilQuiet()
 		if _, err := clk.Advance(31 * time.Minute); err != nil {
 			t.Fatal(err)
@@ -837,17 +823,13 @@ func TestCheckpointClearsStaleAmountDue(t *testing.T) {
 		var made atomic.Int64
 		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
 
-		if err := cp.AfterApply(ids.ShardID("global"), 1); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 1)
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
 		cp.Start()
 		pending.Store(99)
-		if err := cp.AfterApply(ids.ShardID("global"), 2); err != nil {
-			t.Fatal(err)
-		}
+		cp.AfterApply(ids.ShardID("global"), 2)
 		ex.RunUntilQuiet()
 		if got := made.Load(); got != 1 {
 			t.Fatalf("after Checkpoint cleared pending and next apply had pending=99 (<100), made = %d checkpoints, want 1", got)

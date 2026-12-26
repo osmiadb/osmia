@@ -31,11 +31,11 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
 				entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-				ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
+				ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 				if err != nil {
 					return false, err
 				}
-				a.waits.done(ticket)
+				a.appender.waits.done(ticket)
 				a.streams.commit(ticket.LSN(), nil, run)
 				a.hist.RecordPending(ticket, run.writes())
 				if yield && !done {
@@ -88,12 +88,12 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 				break
 			}
 			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
+			ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 			if err != nil {
 				return false, err
 			}
 			if !pre.promoted.IsZero() {
-				a.waits.done(pre.promoted)
+				a.appender.waits.done(pre.promoted)
 			}
 			pre.promoted = ticket
 			a.streams.commit(ticket.LSN(), nil, run)

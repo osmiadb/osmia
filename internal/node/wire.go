@@ -102,7 +102,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	needsStartupCP := false
 	if durable {
 		var err error
-		needsStartupCP, err = startupNeedsCheckpoint(walGate, cl, shards)
+		needsStartupCP, err = startupNeedsCheckpoint(walGate, shards)
 		if err != nil {
 			return nil, err
 		}
@@ -549,11 +549,8 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	return n, nil
 }
 
-func startupNeedsCheckpoint(walGate *gate.Gate, cl clusterLog, shards []*shardUnit) (bool, error) {
+func startupNeedsCheckpoint(walGate *gate.Gate, shards []*shardUnit) (bool, error) {
 	if walGate != nil && walGate.WALBytes() > 0 {
-		return true, nil
-	}
-	if cl != nil && cl.PendingBytes() > 0 {
 		return true, nil
 	}
 	for _, sh := range shards {

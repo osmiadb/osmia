@@ -374,18 +374,18 @@ func TestAppendFullWaitsAndCancelDoesNotAdvanceAppended(t *testing.T) {
 		if err := <-errCh; !errors.Is(err, context.Canceled) {
 			t.Fatalf("Commit canceled while waiting on Full = %v, want context.Canceled", err)
 		}
-		if a.appended != 1 || a.appendedAtomic.Load() != 1 || a.lastTicket != ans1.Ticket {
+		if a.appender.appended != 1 || a.appender.appendedAtomic.Load() != 1 || a.appender.lastTicket != ans1.Ticket {
 			t.Fatalf("state advanced on canceled Full: appended=%d atomic=%d lastTicket=%+v, want 1/1/%+v",
-				a.appended, a.appendedAtomic.Load(), a.lastTicket, ans1.Ticket)
+				a.appender.appended, a.appender.appendedAtomic.Load(), a.appender.lastTicket, ans1.Ticket)
 		}
 
 		ans2 := commit(t, a, write(1, "after"))
 		if ans2.Kind != Committed || ans2.LSN != 2 {
 			t.Fatalf("commit after Full cleared = %+v, want Committed LSN 2", ans2)
 		}
-		if a.appended != 2 || a.appendedAtomic.Load() != 2 || a.lastTicket != ans2.Ticket {
+		if a.appender.appended != 2 || a.appender.appendedAtomic.Load() != 2 || a.appender.lastTicket != ans2.Ticket {
 			t.Fatalf("state after recovery commit: appended=%d atomic=%d lastTicket=%+v, want 2/2/%+v",
-				a.appended, a.appendedAtomic.Load(), a.lastTicket, ans2.Ticket)
+				a.appender.appended, a.appender.appendedAtomic.Load(), a.appender.lastTicket, ans2.Ticket)
 		}
 		a.Release(ans2.Ticket)
 	})

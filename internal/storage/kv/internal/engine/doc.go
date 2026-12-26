@@ -126,7 +126,10 @@
 // memtables hold at least half of the limit, and OnFreed runs outside all
 // locks after every flush and when a store closes or breaks. On the first
 // break of any store in a Pool or when Pool.Close runs, HasRoom returns true
-// and OnFreed runs so waiters do not hang.
+// and OnFreed runs so waiters do not hang. A break can happen in any call,
+// also under a lock, so no call of an open Engine delivers it: its owner
+// waits on Broken and calls NotifyBroken of the Pool. Open and Close of the
+// Engine, which can run without such an owner, deliver it themselves.
 //
 // A batch with a delete of a range asks for no freeze. The range deletions
 // of the active memtable stay in it with the other writes until the next

@@ -58,6 +58,9 @@ func TestDynamicMemtableLimitStressAndRetryBound(t *testing.T) {
 			lowLimit     = int64(128 << 10)
 			memtableSize = int64(4 << 20)
 			maxEntryLen  = int64(399 << 10)
+			// liveKeys bounds the live rows of a store, which the checks of
+			// the test build read whole again and again.
+			liveKeys = 8
 		)
 		var limit atomic.Int64
 		limit.Store(highLimit)
@@ -120,7 +123,7 @@ func TestDynamicMemtableLimitStressAndRetryBound(t *testing.T) {
 					<-full.Opened
 				}
 				var b kv.Batch
-				b.Set(fmt.Appendf(nil, "k%d-%04d", id, j), payload)
+				b.Set(fmt.Appendf(nil, "k%d-%d", id, j%liveKeys), payload)
 				if err := stores[id].Write(&b); err != nil {
 					g.Applied(entryBytes)
 					return err

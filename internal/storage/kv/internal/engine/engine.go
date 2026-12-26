@@ -204,7 +204,9 @@ func Open(o Options) (*Engine, error) {
 	defer func() {
 		if !openOK {
 			cancelBroken()
-			notifyIfBroken(e)
+			if e.pool != nil && e.fs.Err() != nil {
+				e.pool.NotifyBroken()
+			}
 		}
 	}()
 	e.fs = disk.New(o.FS, e.brokenBy)
@@ -346,7 +348,6 @@ func (e *Engine) ReserveWrite() (*Reservation, error) {
 	m, allowFull, froze, err := e.versions.reserveAttempt()
 	if err != nil {
 		e.writeMu.Unlock()
-		notifyIfBroken(e)
 		return nil, err
 	}
 	if froze {
@@ -389,7 +390,6 @@ func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()
 	}
 	r.ended = true
 	e := r.e
-	defer notifyIfBroken(e)
 	defer e.writeMu.Unlock()
 	if err := checkKeys(ops); err != nil {
 		if e.versions.endReservation() {
@@ -546,8 +546,6 @@ func (e *Engine) Step() (bool, error) {
 	e.steps.unlock()
 	if r.Kind == StepFlush && err == nil {
 		e.pool.mem.notifyFreed()
-	} else if err != nil {
-		notifyIfBroken(e)
 	}
 	return r.Ran(), err
 }

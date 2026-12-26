@@ -36,8 +36,7 @@ type memPool struct {
 	used    int64
 	// broken becomes true when any store of the pool breaks or the pool
 	// closes, after which hasRoom always returns true. notifyPending stays
-	// true between setBroken and the single outside-locks OnFreed call in
-	// notifyBroken.
+	// true between setBroken and the single OnFreed call of notifyBroken.
 	broken        bool
 	notifyPending bool
 	onFreed       []func()
@@ -180,8 +179,7 @@ func (p *memPool) notifyFreed() {
 }
 
 // setBroken disables further memory gating without invoking OnFreed
-// callbacks so callers that break under an Engine lock can fire notifyBroken
-// only after releasing all locks.
+// callbacks, because a break can happen under an Engine lock.
 func (p *memPool) setBroken() {
 	p.mu.Lock()
 	if !p.broken {
@@ -204,14 +202,6 @@ func (p *memPool) notifyBroken() {
 	p.mu.Unlock()
 	for _, fn := range cbs {
 		fn()
-	}
-}
-
-// notifyIfBroken calls notifyBroken when e has a pool and e.fs has broken.
-// Callers must hold no Engine locks.
-func notifyIfBroken(e *Engine) {
-	if e.pool != nil && e.fs.Err() != nil {
-		e.pool.mem.notifyBroken()
 	}
 }
 

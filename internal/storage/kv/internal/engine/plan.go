@@ -68,8 +68,6 @@ func (e *Engine) StepIfRoom() (Result, error) {
 	e.steps.unlock()
 	if r.Kind == StepFlush && err == nil {
 		e.pool.mem.notifyFreed()
-	} else if err != nil {
-		notifyIfBroken(e)
 	}
 	return r, err
 }
@@ -90,8 +88,6 @@ func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
 	e.steps.unlock()
 	if r.Kind == StepFlush && err == nil {
 		e.pool.mem.notifyFreed()
-	} else if err != nil {
-		notifyIfBroken(e)
 	}
 	return r, err
 }

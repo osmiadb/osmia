@@ -64,11 +64,19 @@ func (p *Pool) Files() *filepool.Pool { return p.files }
 // all stores attached to the Pool.
 func (p *Pool) PinnedMemoryBytes() int64 { return p.pins.Memory() }
 
+// NotifyBroken disables memory gating and calls each function of OnFreed,
+// once for the life of the Pool. The break of an engine only disables the
+// gating, because it can happen under a lock. The owner of a broken engine
+// calls NotifyBroken while it holds no lock of the engine.
+func (p *Pool) NotifyBroken() {
+	p.mem.setBroken()
+	p.mem.notifyBroken()
+}
+
 // Close disables memory gating, wakes registered listeners, and closes the
 // pool of open files when NewPool made it.
 func (p *Pool) Close() error {
-	p.mem.setBroken()
-	p.mem.notifyBroken()
+	p.NotifyBroken()
 	if !p.ownsFiles {
 		return nil
 	}

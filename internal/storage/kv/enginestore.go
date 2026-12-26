@@ -442,7 +442,12 @@ func (s *EngineStore) ran(r engine.Result, held bool) {
 // before each pass, also before the first: a memtable freezes only in a
 // call that wakes the stage, and a pass that no wake asked for would report
 // work that the stage does not hold.
+//
+// The end of the loop is the one place that tells the Pool of a break of the
+// Store: every break closes the channel Broken, which ends the loop, and the
+// loop holds no lock there.
 func (s *EngineStore) flushLoop(ctx context.Context) error {
+	defer s.notifyBreak()
 	for {
 		//detcheck:allow the stage of the flushes waits for its next wake, the break, or its stop
 		select {
@@ -463,6 +468,15 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 		if err != nil {
 			return nil
 		}
+	}
+}
+
+// notifyBreak tells the Pool that the Store broke, so that the writers that
+// wait for memtable room do not hang. It does nothing while the Store did not
+// break. The caller holds no lock.
+func (s *EngineStore) notifyBreak() {
+	if s.e.Failure() != nil {
+		s.pool.ep.NotifyBroken()
 	}
 }
 

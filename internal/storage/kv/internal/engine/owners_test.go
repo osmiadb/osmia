@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"errors"
 	"io/fs"
 	"slices"
 	"sync/atomic"
@@ -405,58 +404,4 @@ func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
 			t.Fatal("MakeRoom did not freeze eligible store without a frozen memtable")
 		}
 	})
-}
-
-func TestOnFreedRunsOutsideEngineLocksOnBreak(t *testing.T) {
-	var fail atomic.Bool
-	fsys := &vfstest.HookFS{Base: vfs.NewMem(), OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
-		f, err := base.Create(name)
-		if err != nil {
-			return nil, err
-		}
-		return &vfstest.HookFile{Base: f, OnSync: func(b vfs.File) error {
-			if fail.Load() {
-				return errors.New("injected sync failure")
-			}
-			return b.Sync()
-		}}, nil
-	}}
-	e := mustOpen(t, options(fsys, testFixed(), nil))
-	mustWrite(t, e, "", set("a", "1"))
-	if err := e.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	var calls int
-	e.pool.OnFreed(func() {
-		calls++
-		if !e.steps.mu.TryLock() {
-			t.Error("stepGate.mu held during OnFreed on break")
-		} else {
-			e.steps.mu.Unlock()
-		}
-		if !e.spill.mu.TryLock() {
-			t.Error("spillGate.mu held during OnFreed on break")
-		} else {
-			e.spill.mu.Unlock()
-		}
-		if !e.versions.mu.TryLock() {
-			t.Error("versionState.mu held during OnFreed on break")
-		} else {
-			e.versions.mu.Unlock()
-		}
-		if !e.writeMu.TryLock() {
-			t.Error("writeMu held during OnFreed on break")
-		} else {
-			e.writeMu.Unlock()
-		}
-	})
-	fail.Store(true)
-	_, err := e.Step()
-	if err == nil {
-		t.Fatal("Step succeeded despite injected sync failure")
-	}
-	if calls != 1 {
-		t.Fatalf("OnFreed called %d times on break, want 1", calls)
-	}
-	_ = e.Close()
 }

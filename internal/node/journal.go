@@ -26,12 +26,6 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// journalRun is the run of the Journal of a shard, a stage of the executor
-// of the node: Run passes the committed entries of the shard to the
-// shardApplier. The stage has caught up when Apply returned for each
-// committed entry. So the checkpoint that the Apply of an entry can make is
-// part of the stage, and the publication of the entry by the State Machine
-// is not the end of it.
 // applyGate selects how shardApplier.apply interacts with the node's WAL and
 // memory gate for one entry.
 type applyGate interface {
@@ -77,6 +71,12 @@ func (c *replayCursor) closeReplay() {
 	}
 }
 
+// journalRun is the run of the Journal of a shard, a stage of the executor
+// of the node: Run passes the committed entries of the shard to the
+// shardApplier. The stage has caught up when Apply returned for each
+// committed entry. So the checkpoint that the Apply of an entry can make is
+// part of the stage, and the publication of the entry by the State Machine
+// is not the end of it.
 type journalRun struct {
 	applier shardApplier
 	cp      checkpointer.Applier

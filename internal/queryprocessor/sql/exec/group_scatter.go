@@ -108,10 +108,15 @@ func plainOpt(x opt.Val[bind.EvalExpr]) bool {
 // groupShards returns the error of the first view in the order of views
 // whose part fails.
 func (ge *groupExecutor) groupShards(n *plan.Group, env *bind.Env, views []ShardView, mergers []bind.Merger, all *groups) error {
+	ge.acct.Transaction().Yield()
+	for i := range views {
+		views[i].Account.InheritTurn(ge.acct.Transaction())
+	}
 	parts := make([]groups, len(views))
 	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
+		defer views[i].Account.FinishStatement()
 		sr, senv := onShard(views[i], ge.lead, ge.excludingFenced, env)
 		accts[i] = sr.acct
 		parts[i] = newGroups(sr.acct)
@@ -221,11 +226,16 @@ func scanOf(n plan.Node) *plan.Scan {
 // topShards returns the error of the first view in the order of views
 // whose part fails.
 func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
+	se.acct.Transaction().Yield()
+	for i := range views {
+		views[i].Account.InheritTurn(se.acct.Transaction())
+	}
 	parts := make([][]held, len(views))
 	sizes := make([][]int, len(views))
 	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
+		defer views[i].Account.FinishStatement()
 		sr, senv := onShard(views[i], se.lead, se.excludingFenced, env)
 		accts[i] = sr.acct
 		var err error
@@ -241,10 +251,22 @@ func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []
 		}
 	}
 	all := slices.Concat(sizes...)
-	slices.SortFunc(all, func(a, b int) int { return cmp.Compare(b, a) })
+	var allFailed error
+	slices.SortFunc(all, func(a, b int) int {
+		if allFailed == nil {
+			allFailed = se.acct.Pass(0)
+		}
+		return cmp.Compare(b, a)
+	})
+	if allFailed != nil {
+		return nil, allFailed
+	}
 	for i, size := range all {
 		if int64(i) == k {
 			break
+		}
+		if err := se.acct.Pass(0); err != nil {
+			return nil, err
 		}
 		if err := scope.Hold(size); err != nil {
 			return nil, err
@@ -266,6 +288,9 @@ func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []
 			id, _ := kt.Get()
 			prefix, err := tablekey.TableRowPrefix(def.ID, keyspace.ForTenant(def.TenantTypeID(), id))
 			if err != nil {
+				return nil, err
+			}
+			if err := se.acct.Pass(len(prefix)); err != nil {
 				return nil, err
 			}
 			rows = append(rows, part{held: h, tenant: prefix})

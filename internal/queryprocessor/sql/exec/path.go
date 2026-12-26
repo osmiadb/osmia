@@ -474,6 +474,9 @@ func (pf *pathFollower) projectBatch(rows [][]types.Value, sizes []int, orderVal
 		if err != nil || !more {
 			return false, err
 		}
+		if err := pf.acct.Pass(0); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

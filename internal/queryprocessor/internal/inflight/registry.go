@@ -97,12 +97,14 @@ func (k Kind) String() string {
 	return fmt.Sprintf("UNKNOWN_KIND_%d", k)
 }
 
-// ExecState reports whether an execution is actively running on the server or
-// waiting for the next client message in an interactive transaction.
+// ExecState reports whether an execution is actively running on the server,
+// waiting for a heavy-statement seat, or waiting for the next client message
+// in an interactive transaction.
 type ExecState uint8
 
 const (
 	ExecRunning ExecState = iota + 1
+	ExecWaiting
 	ExecIdle
 )
 
@@ -111,6 +113,8 @@ func (s ExecState) String() string {
 	switch s {
 	case ExecRunning:
 		return "RUNNING"
+	case ExecWaiting:
+		return "WAITING"
 	case ExecIdle:
 		return "IDLE"
 	}
@@ -359,6 +363,7 @@ type Handle struct {
 	mu            sync.Mutex
 	state         state
 	execState     ExecState
+	waiting       func() bool
 	stmt          opt.Val[syntax.NormalizedSQL]
 	stmtTruncated bool
 	attemptDone   chan struct{}
@@ -376,6 +381,7 @@ func (h *Handle) ParentCtx() context.Context { return h.parent }
 
 // SetState updates the reported execution state unless h is closed.
 // Transitioning to ExecIdle preserves the last recorded statement.
+// ExecWaiting is derived at snapshot time from SetWaiting and is ignored here.
 func (h *Handle) SetState(s ExecState) {
 	if s != ExecRunning && s != ExecIdle {
 		return
@@ -383,6 +389,16 @@ func (h *Handle) SetState(s ExecState) {
 	h.mu.Lock()
 	if h.state != stateClosed {
 		h.execState = s
+	}
+	h.mu.Unlock()
+}
+
+// SetWaiting registers fn to report whether h waits for a heavy-statement seat
+// with no part currently computing. Passing nil clears the predicate.
+func (h *Handle) SetWaiting(fn func() bool) {
+	h.mu.Lock()
+	if h.state != stateClosed {
+		h.waiting = fn
 	}
 	h.mu.Unlock()
 }
@@ -639,19 +655,26 @@ func (h *Handle) kill(ctx context.Context, onWin func()) (bool, error) {
 
 func (h *Handle) snapshot() (Snapshot, bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.state == stateClosed {
+		h.mu.Unlock()
 		return Snapshot{}, false
 	}
-	return Snapshot{
+	execState := h.execState
+	waiting := h.waiting
+	snap := Snapshot{
 		ID:                 h.id,
 		Kind:               h.kind,
 		Principal:          h.principal,
 		Tenant:             h.tenant,
 		Tag:                h.tag,
 		StartedAt:          h.startedAt,
-		State:              h.execState,
+		State:              execState,
 		Statement:          h.stmt,
 		StatementTruncated: h.stmtTruncated,
-	}, true
+	}
+	h.mu.Unlock()
+	if snap.State == ExecRunning && waiting != nil && waiting() {
+		snap.State = ExecWaiting
+	}
+	return snap, true
 }

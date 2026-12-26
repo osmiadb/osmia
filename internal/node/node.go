@@ -219,6 +219,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -397,6 +398,7 @@ type Node struct {
 	catalogs *catalog.Versions
 	// inFlight tracks active queries and transactions; watches tracks active Watch streams.
 	inFlight   *queryprocessor.InFlightRegistry
+	seats      *seats.Pool
 	watches    *watchreg.Registry
 	holding    atomic.Bool
 	shards     []*shardUnit
@@ -884,6 +886,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		PendingAudits: n.meta.pendingAudits,
 		DiskFull:      n.diskMon.IsDiskFull,
 		InFlight:      n.inFlight,
+		Seats:         n.seats,
 		Stats:         n.stats.Recorder(shardmap.MetaID),
 	})
 	if err != nil {
@@ -955,6 +958,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			PendingAudits: sh.pendingAudits,
 			DiskFull:      n.diskMon.IsDiskFull,
 			InFlight:      n.inFlight,
+			Seats:         n.seats,
 			Stats:         n.stats.Recorder(sh.id),
 		})
 		if err != nil {

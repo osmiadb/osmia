@@ -254,9 +254,12 @@ type MultiView struct {
 
 var _ exec.ShardedSnapshotContext = (*MultiView)(nil)
 
-// Close releases all snapshot registry entries, the catalog version, and all
-// underlying shard views.
+// Close releases all snapshot registry entries, the catalog version, any held
+// heavy-statement seat, and all underlying shard views.
 func (mv *MultiView) Close() error {
+	if mv.acct != nil {
+		mv.acct.ReleaseTurn()
+	}
 	mv.cancel()
 	if mv.snapEntry != nil {
 		mv.snapshots.Release(mv.snapEntry)
@@ -286,7 +289,7 @@ func (mv *MultiView) ShardViews() []exec.ShardView {
 	}
 	views := make([]exec.ShardView, len(mv.dataShards))
 	for i, sn := range mv.dataShards {
-		acct := mv.acct.Request().Transaction(mv.checkExpired)
+		acct := mv.acct.Part(mv.checkExpired)
 		views[i] = exec.ShardView{Account: acct, Txn: &MultiView{
 			router: mv.router, ctx: mv.ctx, cancel: mv.cancel,
 			meta: mv.meta, global: mv.global, shared: mv.shared,
@@ -323,6 +326,7 @@ type ScatterDeps struct {
 	Lead                 exec.Leader
 	Prepare              func(tx *MetaBindView) (PreparedScatter, error)
 	NewStatement         func(tx *account.Transaction) (*account.Statement, error)
+	EnableSeats          func(tx *account.Transaction)
 	MinCatalogVersion    func(ctx context.Context) (logentry.LSN, bool)
 	ReportCatalogVersion func(ctx context.Context, ver logentry.LSN)
 }
@@ -542,6 +546,9 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		mv.snapEntry = deps.Snapshots.Track(metaSnap.lsn, metaSnap.taken, snapshots.HolderQuery, mv.expire)
 		mv.watchShards()
 
+		if deps.EnableSeats != nil {
+			deps.EnableSeats(mv.acct)
+		}
 		st, err := deps.NewStatement(mv.acct)
 		var tokens exec.PageTokens
 		if err == nil {

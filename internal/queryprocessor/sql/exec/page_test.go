@@ -306,15 +306,15 @@ func (l *pageTestLeader) NewV4() uuid.UUID {
 
 func (l *pageTestLeader) Server() sysview.Server { return sysview.Server{} }
 
-func (l *pageTestLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan) sysview.LookupFunc {
+func (l *pageTestLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.LookupFunc {
 	return nil
 }
 
-func (l *pageTestLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan) sysview.ShardLookupFunc {
+func (l *pageTestLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.ShardLookupFunc {
 	return nil
 }
 
-func (l *pageTestLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan) sysview.JobsLookupFunc {
+func (l *pageTestLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.JobsLookupFunc {
 	return nil
 }
 

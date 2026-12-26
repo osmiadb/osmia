@@ -607,6 +607,8 @@ func classifyStatementErr(err, ctxErr error) (code uint32, reason opt.Val[string
 type countingRows struct {
 	out   exec.Rows
 	count uint64
+	yield func()
+	acct  *account.Transaction
 }
 
 func (c *countingRows) Columns(cols []exec.Column) error {
@@ -614,9 +616,15 @@ func (c *countingRows) Columns(cols []exec.Column) error {
 }
 
 func (c *countingRows) Row(row []types.Value) error {
+	if c.yield != nil {
+		c.yield()
+	}
 	if err := c.out.Row(row); err != nil {
 		return err
 	}
 	c.count++
+	if c.acct != nil {
+		return c.acct.PassRows(0, 0)
+	}
 	return nil
 }

@@ -117,6 +117,9 @@ func (r *run) query(p plan.Plan, env *bind.Env, page PageRequest, out Rows) (Pag
 			if err := out.Row(row); err != nil {
 				return PageTokens{}, err
 			}
+			if err := r.acct.Pass(0); err != nil {
+				return PageTokens{}, err
+			}
 		}
 		return PageTokens{}, nil
 	}
@@ -581,6 +584,11 @@ func (pe *pageExecutor) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (
 				if err := out.Row(proj); err != nil {
 					return access.PageStop, err
 				}
+				// The scan counts the row. This call takes a seat again
+				// after a yield of out, before the scan reads on.
+				if err := pe.acct.PassRows(0, 0); err != nil {
+					return access.PageStop, err
+				}
 				break
 			}
 			sz := account.CollectedRowSize(proj)
@@ -622,6 +630,9 @@ func (pe *pageExecutor) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (
 		for i, proj := range rows {
 			scope.ReleaseBytes(sizes[i])
 			if err := out.Row(proj); err != nil {
+				return 0, PageTokens{}, err
+			}
+			if err := pe.acct.Pass(0); err != nil {
 				return 0, PageTokens{}, err
 			}
 		}
@@ -828,6 +839,9 @@ func (pe *pageExecutor) runHeapPage(pp *plan.PagePlan, scan func(scanAcct *accou
 			}
 			heapScope.ReleaseBytes(item.size)
 			if err := out.Row(proj); err != nil {
+				return 0, PageTokens{}, err
+			}
+			if err := pe.acct.Pass(0); err != nil {
 				return 0, PageTokens{}, err
 			}
 		}

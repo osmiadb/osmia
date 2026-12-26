@@ -49,7 +49,8 @@
 // step whose time grows with the size of its values, so that the evaluation
 // of one row is counted too. After a fixed amount of work, Pass and PassRows
 // check that the request was not canceled, and that the transaction has not
-// held its snapshot past its limit.
+// held its snapshot past its limit. Only a check starts that amount again: a
+// loop that yields its seat or starts a ForkJoin in each turn still checks.
 //
 // An account is not safe for concurrent use.
 package account
@@ -57,11 +58,13 @@ package account
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -153,11 +156,105 @@ type Transaction struct {
 	// writes and reads are the counts of the writes and of the record of
 	// the reads.
 	writes, reads int64
-	// work is the work of the loops since the last check.
+	// work is the work of the loops since the last check. Only a check
+	// resets it, so no other method can put off the next check.
 	work int
+	// handed is the part of work that turn already counts.
+	handed int
+	// turn tracks heavy-statement seat admission and wait duration when
+	// enabled by EnableSeats.
+	turn seats.Turn
 	// err is the first failure of the transaction: a growth over a limit,
 	// the end of the snapshot, or the cancellation of the request.
 	err error
+}
+
+// EnableSeats opts t into heavy-statement seat admission on pool, reporting
+// wait and compute counts to stmt. Calling EnableSeats with a nil pool is a
+// no-op.
+func (t *Transaction) EnableSeats(pool *seats.Pool, stmt *seats.Statement) {
+	t.turn.Enable(pool, stmt)
+}
+
+// ResetTurn clears per-statement work units and heavy state while preserving
+// cumulative WaitDuration. Only the top-level statement owner calls ResetTurn
+// at statement start; Transaction.Statement never calls it.
+func (t *Transaction) ResetTurn() {
+	t.work, t.handed = 0, 0
+	t.turn.Reset()
+}
+
+// Yield releases any held seat before a non-disk wait and marks a heavy turn
+// so the very next Pass immediately re-acquires a seat before doing more work.
+func (t *Transaction) Yield() {
+	t.turn.Yield()
+}
+
+// ReleaseTurn releases any held seat without requesting immediate
+// re-acquisition. It is safe to call more than once.
+func (t *Transaction) ReleaseTurn() {
+	t.turn.Release()
+}
+
+// FinishStatement releases any held seat and records the statement's wait
+// duration on the pool's observer if the statement waited for a seat.
+func (t *Transaction) FinishStatement() {
+	t.turn.FinishStatement()
+}
+
+// WaitDuration returns the cumulative time that the goroutine of t spent
+// waiting for a heavy-statement seat, across the statements of this
+// transaction attempt. It excludes the waits of the parallel ForkJoin children
+// of t, which overlap each other.
+func (t *Transaction) WaitDuration() time.Duration {
+	return t.turn.WaitDuration()
+}
+
+// WorkUnits returns the cumulative work units recorded in the current
+// statement, including units buffered since the last check.
+func (t *Transaction) WorkUnits() seats.Units {
+	return t.turn.Units() + seats.Units(t.work-t.handed)
+}
+
+// Part returns a child Transaction sharing t's Request, Pool, and Statement
+// tracker and inheriting t's heavy state for a ForkJoin worker.
+func (t *Transaction) Part(expired func() error) *Transaction {
+	t.handWork()
+	return &Transaction{req: t.req, expired: expired, turn: t.turn.Part()}
+}
+
+// InheritTurn copies parent's Pool, Statement tracker, and heavy state into t
+// before a ForkJoin worker starts.
+func (t *Transaction) InheritTurn(parent *Transaction) {
+	if parent == nil {
+		return
+	}
+	parent.handWork()
+	t.turn.InheritFrom(&parent.turn)
+}
+
+func (t *Transaction) mergeTurn(child *Transaction) {
+	if child == nil {
+		return
+	}
+	child.handWork()
+	t.turn.MergeFrom(&child.turn)
+}
+
+// handWork counts in turn the work that turn does not yet count, so that a
+// ForkJoin sees the heavy state of its parent and the units of its child. It
+// leaves the work since the last check as it is.
+func (t *Transaction) handWork() {
+	t.turn.AddUnits(seats.Units(t.work - t.handed))
+	t.handed = t.work
+}
+
+// takeWork returns the work that turn does not yet count, and starts the work
+// since the last check again.
+func (t *Transaction) takeWork() seats.Units {
+	u := seats.Units(t.work - t.handed)
+	t.work, t.handed = 0, 0
+	return u
 }
 
 // Request returns the account of the request of t.
@@ -190,18 +287,32 @@ func (t *Transaction) Pass(size int) error {
 }
 
 // PassRows counts rows turns of a loop that handles bytes bytes together.
-// After passWork units of work, PassRows checks t as Check does. It returns
-// the first failure of t, at once when t failed before. Non-positive rows or
-// bytes count as 0.
+// After passWork units of work (or immediately when a heavy turn yielded),
+// PassRows checks t as Check does and steps the heavy-statement Turn with the
+// elapsed work units. It returns the first failure of t, at once when t failed
+// before. Non-positive rows or bytes count as 0.
 func (t *Transaction) PassRows(rows, bytes int) error {
 	if t.err != nil {
 		return t.err
 	}
-	if t.work += max(rows, 0) + max(bytes, 0)/passUnitBytes; t.work < passWork {
+	t.work += max(rows, 0) + max(bytes, 0)/passUnitBytes
+	if t.turn.NeedsCheck() {
+		if err := t.turn.Step(t.req.ctx, t.takeWork(), t.Check); err != nil {
+			return t.fail(err)
+		}
 		return nil
 	}
-	t.work = 0
-	return t.Check()
+	if t.work < passWork {
+		return nil
+	}
+	work := t.takeWork()
+	if err := t.Check(); err != nil {
+		return err
+	}
+	if err := t.turn.Step(t.req.ctx, work, t.Check); err != nil {
+		return t.fail(err)
+	}
+	return nil
 }
 
 // fail keeps err as the failure of t, unless t failed before, and returns
@@ -452,15 +563,18 @@ func (s *Statement) PageScannedBytes() uint64 {
 	return s.root().pageScannedBytes
 }
 
-// MergeShard folds the per-execution counters of a finished shard child
-// statement into the root Statement of s: summing scannedBytes and taking the
-// maximum of maxValueBytes and orderKeyPeak. Callers must call it after all
-// shard goroutines have joined, and never with child on the same root as s.
+// MergeShard folds the per-execution counters and heavy-statement work units
+// of a finished shard child statement into the root Statement of s: summing
+// scannedBytes and work units (without adding overlapping child wait durations),
+// and taking the maximum of maxValueBytes and orderKeyPeak. Callers must call
+// it after all shard goroutines have joined, and never with child on the same
+// root as s.
 func (s *Statement) MergeShard(child *Statement) {
 	whole, cw := s.root(), child.root()
 	whole.scannedBytes += cw.scannedBytes
 	whole.maxValueBytes = max(whole.maxValueBytes, cw.maxValueBytes)
 	whole.orderKeyPeak = max(whole.orderKeyPeak, cw.orderKeyPeak)
+	whole.tx.mergeTurn(cw.tx)
 }
 
 // RecordPageOrderKey records the ORDER BY key of one row of a page, of

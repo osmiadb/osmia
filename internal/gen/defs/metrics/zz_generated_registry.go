@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaStatementStatsPeriodPairs, OsmiaStatementStatsBytes, OsmiaTenantStatsPeriodTenants, OsmiaTenantStatsBytes, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobs, OsmiaJobRecordsBytes, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaTableTtlDeletedRowsTotal, OsmiaTableTtlClearedColumnsTotal, OsmiaTableTtlSkippedRowsTotal, OsmiaTableTtlOldestOverdueSeconds, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaWatchesActive, OsmiaWatchReadRecordBytes, OsmiaWatchEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaCompletedEvents, OsmiaCompletedSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds, OsmiaTestBoundaryRules}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaHeavyStatementSeats, OsmiaHeavyStatementsRunning, OsmiaHeavyStatementsWaiting, OsmiaHeavyStatementWaitSeconds, OsmiaStatementStatsPeriodPairs, OsmiaStatementStatsBytes, OsmiaTenantStatsPeriodTenants, OsmiaTenantStatsBytes, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobs, OsmiaJobRecordsBytes, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaTableTtlDeletedRowsTotal, OsmiaTableTtlClearedColumnsTotal, OsmiaTableTtlSkippedRowsTotal, OsmiaTableTtlOldestOverdueSeconds, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaWatchesActive, OsmiaWatchReadRecordBytes, OsmiaWatchEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaCompletedEvents, OsmiaCompletedSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds, OsmiaTestBoundaryRules}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -716,6 +716,102 @@ func (r *Registry) RegisterOsmiaQueriesActiveFunc(f func(add func(kind string, n
 		return f(func(kind string, n float64) { add(n, kind) })
 	}})
 }
+
+// OsmiaHeavyStatementSeatsMetric is the gauge osmia_heavy_statement_seats in a Registry.
+type OsmiaHeavyStatementSeatsMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaHeavyStatementSeats registers the gauge osmia_heavy_statement_seats in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementSeats() (*OsmiaHeavyStatementSeatsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_heavy_statement_seats", Help: "The number of seats of the node for heavy statements that compute at the same time"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaHeavyStatementSeatsMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaHeavyStatementSeatsMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaHeavyStatementSeatsFunc registers the gauge osmia_heavy_statement_seats in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementSeatsFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_heavy_statement_seats", "The number of seats of the node for heavy statements that compute at the same time", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaHeavyStatementsRunningMetric is the gauge osmia_heavy_statements_running in a Registry.
+type OsmiaHeavyStatementsRunningMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaHeavyStatementsRunning registers the gauge osmia_heavy_statements_running in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementsRunning() (*OsmiaHeavyStatementsRunningMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_heavy_statements_running", Help: "The number of heavy statement goroutines that hold a seat and compute"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaHeavyStatementsRunningMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaHeavyStatementsRunningMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaHeavyStatementsRunningFunc registers the gauge osmia_heavy_statements_running in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementsRunningFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_heavy_statements_running", "The number of heavy statement goroutines that hold a seat and compute", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaHeavyStatementsWaitingMetric is the gauge osmia_heavy_statements_waiting in a Registry.
+type OsmiaHeavyStatementsWaitingMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaHeavyStatementsWaiting registers the gauge osmia_heavy_statements_waiting in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementsWaiting() (*OsmiaHeavyStatementsWaitingMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_heavy_statements_waiting", Help: "The number of heavy statement goroutines that wait for a seat"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaHeavyStatementsWaitingMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaHeavyStatementsWaitingMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaHeavyStatementsWaitingFunc registers the gauge osmia_heavy_statements_waiting in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementsWaitingFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_heavy_statements_waiting", "The number of heavy statement goroutines that wait for a seat", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaHeavyStatementWaitSecondsMetric is the histogram osmia_heavy_statement_wait_seconds in a Registry.
+type OsmiaHeavyStatementWaitSecondsMetric struct {
+	v *prometheus.HistogramVec
+}
+
+// RegisterOsmiaHeavyStatementWaitSeconds registers the histogram osmia_heavy_statement_wait_seconds in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaHeavyStatementWaitSeconds() (*OsmiaHeavyStatementWaitSecondsMetric, error) {
+	v := prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "osmia_heavy_statement_wait_seconds", Help: "The time for which a heavy statement goroutine waited for a seat in one statement", Buckets: prometheus.DefBuckets}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaHeavyStatementWaitSecondsMetric{v: v}, nil
+}
+
+// Observe adds the value n to the series with the labels.
+func (m *OsmiaHeavyStatementWaitSecondsMetric) Observe(n float64) { m.v.WithLabelValues().Observe(n) }
 
 // OsmiaStatementStatsPeriodPairsMetric is the gauge osmia_statement_stats_period_pairs in a Registry.
 type OsmiaStatementStatsPeriodPairsMetric struct {

@@ -383,8 +383,12 @@ func (q *SingleView) Expire(err error) {
 	}
 }
 
-// Close closes q's open cursors and snapshots and returns any close error.
+// Close closes q's open cursors and snapshots, releases any held
+// heavy-statement seat, and returns any close error.
 func (q *SingleView) Close() error {
+	if q.acct != nil {
+		q.acct.ReleaseTurn()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.view != nil {

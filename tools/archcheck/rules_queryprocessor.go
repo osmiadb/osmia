@@ -18,6 +18,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/internal/snapshots",
 			"queryprocessor/internal/stepbind",
 			"queryprocessor/internal/watchscan",
+			"queryprocessor/seats",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/plan",
 			"queryprocessor/sql/bind",
@@ -269,6 +270,7 @@ var queryprocessorComponents = map[string]Component{
 		MayTestUse: []string{
 			"queryprocessor/access",
 			"queryprocessor/access/source",
+			"queryprocessor/seats",
 		},
 	},
 	"queryprocessor/internal/plancache": {
@@ -427,8 +429,10 @@ var queryprocessorComponents = map[string]Component{
 		},
 	},
 	"queryprocessor/auth/jose": {},
+	"queryprocessor/seats":     {},
 	"queryprocessor/account": {
 		MayUse: []string{
+			"queryprocessor/seats",
 			"queryprocessor/types",
 			"queryprocessor/types/tenant",
 		},

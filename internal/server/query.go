@@ -60,6 +60,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	out := &queryParts{stream: stream}
 	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
 	ctx = queryprocessor.WithWatermarkReport(ctx, out.setWatermark)
+	ctx = queryprocessor.WithYieldReport(ctx, out.setYield)
 	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out, qc)
 	if err != nil {
 		return s.recordIfAuthFailure(err)
@@ -83,6 +84,8 @@ type queryParts struct {
 	cols []queryprocessor.Column
 	// watermark is attached only to the final response frame after execution succeeds.
 	watermark string
+	// yield releases any held heavy-statement seat before blocking on stream.Send.
+	yield func()
 }
 
 var _ queryprocessor.Rows = (*queryParts)(nil)
@@ -118,6 +121,10 @@ func (p *queryParts) setWatermark(wm string) {
 	p.watermark = wm
 }
 
+func (p *queryParts) setYield(fn func()) {
+	p.yield = fn
+}
+
 // flush sends the part that has rows, the first part when nothing was sent,
 // or a final frame carrying pagination tokens or the response watermark.
 func (p *queryParts) flush() error {
@@ -132,6 +139,9 @@ func (p *queryParts) flush() error {
 
 // send sends the part, and starts the next one.
 func (p *queryParts) send() error {
+	if p.yield != nil {
+		p.yield()
+	}
 	if err := p.stream.Send(p.part); err != nil {
 		return err
 	}

@@ -375,15 +375,15 @@ type viewLeader struct {
 	mv *MultiView
 }
 
-func (l viewLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan) sysview.LookupFunc {
+func (l viewLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.LookupFunc {
 	return l.mv.SystemLookup
 }
 
-func (l viewLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan) sysview.ShardLookupFunc {
+func (l viewLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.ShardLookupFunc {
 	return l.mv.SystemShardLookup
 }
 
-func (l viewLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan) sysview.JobsLookupFunc {
+func (l viewLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan, func()) sysview.JobsLookupFunc {
 	return l.mv.SystemJobsLookup
 }
 
@@ -487,7 +487,7 @@ func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte
 	if mv.global != nil {
 		return mv.scanSingle(mv.global, lower, upper, fn)
 	}
-	return scanTempShard(mv.ctx, mv.acct, mv.router.Global(), lower, upper, fn)
+	return scanTempShard(mv.ctx, mv.acct, nil, mv.router.Global(), lower, upper, fn)
 }
 
 func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []byte) error, skip ids.ShardID) error {
@@ -516,20 +516,24 @@ func (mv *MultiView) lookupEachDataShard(lower, upper []byte, skip ids.ShardID, 
 			}
 			continue
 		}
-		if err := scanTempShard(mv.ctx, mv.acct, sh, lower, upper, fnOf(sh.ID())); err != nil {
+		if err := scanTempShard(mv.ctx, mv.acct, nil, sh, lower, upper, fnOf(sh.ID())); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func scanTempShard(ctx context.Context, acct *account.Transaction, sh Shard, lower, upper []byte, fn func(key, value []byte) error) error {
+func scanTempShard(ctx context.Context, acct *account.Transaction, yield func(), sh Shard, lower, upper []byte, fn func(key, value []byte) error) error {
 	var check func() error
 	if acct != nil {
 		check = acct.Check
 		if err := check(); err != nil {
 			return err
 		}
+		acct.Yield()
+	}
+	if yield != nil {
+		yield()
 	}
 	sn, err := openTempShardSnapshot(ctx, sh)
 	if err != nil {
@@ -562,8 +566,10 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 }
 
 // SystemShardLookupFunc builds a sysview.ShardLookupFunc reading tn's local
-// shard via localLook and all other shards via temporary snapshots.
-func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
+// shard via localLook and all other shards via temporary snapshots. yield,
+// when non-nil, releases any held heavy-statement seat before waiting on a
+// remote shard's snapshot.
+func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.ShardLookupFunc {
 	localID := router.Global().ID()
 	if id, ok := tn.Get(); ok {
 		if sh, err := router.ShardForTenant(tn.TypeID(), id); err == nil {
@@ -585,7 +591,7 @@ func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, lo
 				}
 				continue
 			}
-			if err := scanTempShard(ctx, nil, sh, lower, upper, each); err != nil {
+			if err := scanTempShard(ctx, nil, yield, sh, lower, upper, each); err != nil {
 				return err
 			}
 		}
@@ -597,8 +603,9 @@ func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, lo
 // tenant-local query execution: ModeTenant reads only localLook on the target
 // Tenant Shard, ModeNoTenant reads Meta and Global with zero Tenant Shard
 // scans, and ModeCrossTenant reads Meta, Global, and all Data Shards, each
-// shard at most once.
-func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc {
+// shard at most once. yield, when non-nil, releases any held heavy-statement
+// seat before waiting on a remote shard's snapshot.
+func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.JobsLookupFunc {
 	localShard := router.Global()
 	if id, ok := tn.Get(); ok {
 		if sh, err := router.ShardForTenant(tn.TypeID(), id); err == nil {
@@ -620,7 +627,7 @@ func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, loc
 				}
 				continue
 			}
-			if err := scanTempShard(ctx, nil, sh, lower, upper, each); err != nil {
+			if err := scanTempShard(ctx, nil, yield, sh, lower, upper, each); err != nil {
 				return err
 			}
 		}
@@ -629,8 +636,10 @@ func SystemJobsLookupFunc(router Router, ctx context.Context, tn tenant.Key, loc
 }
 
 // SystemLookupFunc builds a sysview.LookupFunc aggregating table sizes across
-// relevant shards without recording conflict reads.
-func SystemLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
+// relevant shards without recording conflict reads. yield, when non-nil,
+// releases any held heavy-statement seat before waiting on a remote shard's
+// snapshot.
+func SystemLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.LookupFunc {
 	localID := router.Global().ID()
 	if id, ok := tn.Get(); ok {
 		if sh, err := router.ShardForTenant(tn.TypeID(), id); err == nil {
@@ -659,7 +668,7 @@ func SystemLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLo
 				}
 				continue
 			}
-			if err := scanTempShard(ctx, nil, sh, lower, upper, fn); err != nil {
+			if err := scanTempShard(ctx, nil, yield, sh, lower, upper, fn); err != nil {
 				return err
 			}
 		}

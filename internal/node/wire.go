@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -117,6 +119,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			dataShards = append(dataShards, sh)
 		}
 	}
+	seatPool := seats.NewPool(o.Clock, max(1, runtime.GOMAXPROCS(0)/2))
 	n := &Node{
 		cluster:          cl,
 		pool:             pool,
@@ -124,6 +127,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		colCache:         colCache,
 		catalogs:         catalog.NewVersions(),
 		inFlight:         queryprocessor.NewInFlightRegistry(),
+		seats:            seatPool,
 		shards:           shards,
 		byID:             byID,
 		meta:             byID[shardmap.MetaID],
@@ -482,6 +486,17 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
 		metrics.ObserveTenantStats(o.Metrics, n.stats.TenantMetrics)
 		metrics.ObserveJobs(o.Metrics, func() ([]metrics.JobShardStats, error) { return jobMetrics(n) })
+		seatPool.SetWaitObserver(func(d time.Duration) {
+			metrics.RecordHeavyStatementWait(o.Metrics, d)
+		})
+		metrics.ObserveHeavyStatements(o.Metrics, func() metrics.HeavyStatements {
+			sn := seatPool.Snapshot()
+			return metrics.HeavyStatements{
+				Seats:   sn.Seats,
+				Running: sn.Running,
+				Waiting: sn.Waiting,
+			}
+		})
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()

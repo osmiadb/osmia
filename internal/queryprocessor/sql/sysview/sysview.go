@@ -236,6 +236,67 @@ type Server struct {
 	TenantStatsStreams func() ([]TenantStatsStream, error)
 }
 
+// WithYield returns a copy of s whose non-nil callbacks invoke yield before
+// running so a heavy statement releases its seat before waiting on node locks
+// or opening shard snapshots.
+func (s Server) WithYield(yield func()) Server {
+	if yield == nil {
+		return s
+	}
+	if s.DiskFree != nil {
+		fn := s.DiskFree
+		s.DiskFree = func() (opt.Val[uint64], error) { yield(); return fn() }
+	}
+	if s.DiskWriteStopBytes != nil {
+		fn := s.DiskWriteStopBytes
+		s.DiskWriteStopBytes = func() uint64 { yield(); return fn() }
+	}
+	if s.DiskSpaceLow != nil {
+		fn := s.DiskSpaceLow
+		s.DiskSpaceLow = func() bool { yield(); return fn() }
+	}
+	if s.BackupStats != nil {
+		fn := s.BackupStats
+		s.BackupStats = func() (uint64, opt.Val[time.Duration]) { yield(); return fn() }
+	}
+	if s.ConsumerWorkers != nil {
+		fn := s.ConsumerWorkers
+		s.ConsumerWorkers = func(id catalog.ObjectID) uint64 { yield(); return fn(id) }
+	}
+	if s.OutboxLastError != nil {
+		fn := s.OutboxLastError
+		s.OutboxLastError = func(shardID ids.ShardID, g outboxkey.OutboxGroup) (string, bool) {
+			yield()
+			return fn(shardID, g)
+		}
+	}
+	if s.TokenLastUsed != nil {
+		fn := s.TokenLastUsed
+		s.TokenLastUsed = func(id catalog.ObjectID) (time.Time, bool) { yield(); return fn(id) }
+	}
+	if s.TokenIssuerStats != nil {
+		fn := s.TokenIssuerStats
+		s.TokenIssuerStats = func() []TokenIssuerStat { yield(); return fn() }
+	}
+	if s.Queries != nil {
+		fn := s.Queries
+		s.Queries = func() []QueryStat { yield(); return fn() }
+	}
+	if s.Watches != nil {
+		fn := s.Watches
+		s.Watches = func() []WatchStat { yield(); return fn() }
+	}
+	if s.StatementStatsStreams != nil {
+		fn := s.StatementStatsStreams
+		s.StatementStatsStreams = func() ([]StatementStatsStream, error) { yield(); return fn() }
+	}
+	if s.TenantStatsStreams != nil {
+		fn := s.TenantStatsStreams
+		s.TenantStatsStreams = func() ([]TenantStatsStream, error) { yield(); return fn() }
+	}
+	return s
+}
+
 // QueryTenant pairs a tenant key with the snapshot tenant type name recorded
 // when the query started.
 type QueryTenant struct {

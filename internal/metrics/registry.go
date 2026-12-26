@@ -105,6 +105,9 @@ type Registry struct {
 	// --in-memory mode. It is registered on demand by ObserveTestBoundaryRules.
 	testBoundaryRules      atomic.Pointer[func() int]
 	testBoundaryRegistered atomic.Bool
+	// heavyStatements gives the node-wide values of osmia_heavy_statement_*.
+	heavyStatements atomic.Pointer[func() HeavyStatements]
+	heavyWait       *metrics.OsmiaHeavyStatementWaitSecondsMetric
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -262,6 +265,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := registerTableTTL(r); err != nil {
+		return nil, err
+	}
+	if err := registerHeavy(r); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

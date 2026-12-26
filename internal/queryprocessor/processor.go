@@ -122,6 +122,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"time"
 	"uuid"
@@ -147,6 +148,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
@@ -328,6 +330,9 @@ type Config struct {
 	// Stats, when non-nil, receives one StatementSample per executed SQL
 	// statement on this shard.
 	Stats StatsRecorder
+	// Seats shares the node-wide FIFO heavy-statement seat pool across shards.
+	// When nil, Start allocates a private pool with max(1, GOMAXPROCS/2) seats.
+	Seats *seats.Pool
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -346,6 +351,7 @@ type Processor struct {
 	records       *idempotency.Counter
 	slots         *slotgate.Gate
 	inFlight      *InFlightRegistry
+	seats         *seats.Pool
 	auth          authorizer
 	logger        *logging.Logger
 	pendingAudits *PendingAudits
@@ -414,6 +420,10 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if inFlight == nil {
 		inFlight = NewInFlightRegistry()
 	}
+	seatPool := c.Seats
+	if seatPool == nil {
+		seatPool = seats.NewPool(c.Clock, max(1, runtime.GOMAXPROCS(0)/2))
+	}
 	srv := c.Server
 	if srv.Queries == nil {
 		srv.Queries = sysviewQueries(inFlight)
@@ -427,6 +437,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		records:       idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:         slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
 		inFlight:      inFlight,
+		seats:         seatPool,
 		logger:        c.Logger,
 		pendingAudits: c.PendingAudits,
 		diskFull: func() bool {
@@ -440,14 +451,14 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,
 		server: srv,
-		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
-			return multiview.SystemLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
+		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.LookupFunc {
+			return multiview.SystemLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook, yield)
 		},
-		sysShard: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
-			return multiview.SystemShardLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
+		sysShard: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.ShardLookupFunc {
+			return multiview.SystemShardLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook, yield)
 		},
-		sysJobs: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc {
-			return multiview.SystemJobsLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
+		sysJobs: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.JobsLookupFunc {
+			return multiview.SystemJobsLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook, yield)
 		},
 	})
 	p.catalogs = catalogs
@@ -646,6 +657,7 @@ type reader struct {
 }
 
 func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) {
+	tx.ResetTurn()
 	st := tx.Statement()
 	if r.held > 0 {
 		if err := st.Hold(r.held); err != nil {
@@ -670,34 +682,34 @@ func newReader(journal Journal, storage Storage, now func() time.Time, lead exec
 type services struct {
 	v7        func() uuid.UUID
 	server    sysview.Server
-	sysLookup func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
-	sysShard  func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
-	sysJobs   func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc
+	sysLookup func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.LookupFunc
+	sysShard  func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.ShardLookupFunc
+	sysJobs   func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.JobsLookupFunc
 }
 
 func (s services) NewV7() uuid.UUID       { return s.v7() }
 func (services) NewV4() uuid.UUID         { return uuid.NewV4() }
 func (s services) Server() sysview.Server { return s.server }
 
-func (s services) SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
+func (s services) SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.LookupFunc {
 	if s.sysLookup == nil {
 		return nil
 	}
-	return s.sysLookup(ctx, tn, localLook)
+	return s.sysLookup(ctx, tn, localLook, yield)
 }
 
-func (s services) SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
+func (s services) SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.ShardLookupFunc {
 	if s.sysShard == nil {
 		return nil
 	}
-	return s.sysShard(ctx, tn, localLook)
+	return s.sysShard(ctx, tn, localLook, yield)
 }
 
-func (s services) SystemJobsLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc {
+func (s services) SystemJobsLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.JobsLookupFunc {
 	if s.sysJobs == nil {
 		return nil
 	}
-	return s.sysJobs(ctx, tn, localLook)
+	return s.sysJobs(ctx, tn, localLook, yield)
 }
 
 func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshots.Handle, error) {

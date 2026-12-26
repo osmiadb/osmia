@@ -160,6 +160,59 @@ func TestListSortsByStartedAtThenIDAndIdleRetainsStatement(t *testing.T) {
 	}
 }
 
+func TestHandleSetWaitingReportsWaitingState(t *testing.T) {
+	reg := New()
+	_, h, err := reg.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	if ExecWaiting.String() != "WAITING" {
+		t.Fatalf("ExecWaiting.String() = %q, want WAITING", ExecWaiting.String())
+	}
+	waiting := false
+	h.SetWaiting(func() bool { return waiting })
+
+	snaps := reg.List()
+	if len(snaps) != 1 || snaps[0].State != ExecRunning {
+		t.Fatalf("state while not waiting = %+v, want RUNNING", snaps)
+	}
+	waiting = true
+	snaps = reg.List()
+	if len(snaps) != 1 || snaps[0].State != ExecWaiting {
+		t.Fatalf("state while waiting = %+v, want WAITING", snaps)
+	}
+	h.SetState(ExecIdle)
+	snaps = reg.List()
+	if len(snaps) != 1 || snaps[0].State != ExecIdle {
+		t.Fatalf("IDLE overridden by waiting predicate: %+v", snaps)
+	}
+}
+
+func TestSetStateIgnoresExecWaiting(t *testing.T) {
+	reg := New()
+	_, h, err := reg.Register(t.Context(), Entry{Kind: KindInteractiveTx, StartedAt: time.Unix(1, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	h.SetState(ExecWaiting)
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].State != ExecRunning {
+		t.Fatalf("SetState(ExecWaiting) from RUNNING = %+v, want RUNNING", snaps)
+	}
+	h.SetState(ExecIdle)
+	h.SetState(ExecWaiting)
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].State != ExecIdle {
+		t.Fatalf("SetState(ExecWaiting) from IDLE = %+v, want IDLE", snaps)
+	}
+	h.SetState(ExecState(0))
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].State != ExecIdle {
+		t.Fatalf("SetState(0) from IDLE = %+v, want IDLE", snaps)
+	}
+}
+
 func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 	t.Run("retryable abort without kill returns to Running", func(t *testing.T) {
 		reg := New()

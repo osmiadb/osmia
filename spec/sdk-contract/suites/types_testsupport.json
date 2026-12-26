@@ -1248,7 +1248,7 @@
     },
     {
       "id": "tt_scalar_and_composite_roundtrip_real",
-      "description": "Real in-memory server round-trips high-precision negative DECIMAL with trailing scale, UTC TIMESTAMP (truncating sub-microsecond nanoseconds to microseconds), DATE, positive and negative INTERVAL, and composite Struct values without loss.",
+      "description": "Real in-memory server round-trips high-precision negative DECIMAL with trailing scale, UTC TIMESTAMP (truncating sub-microsecond nanoseconds to microseconds), DATE, positive and negative INTERVAL, and composite Struct values without loss, inserting row 1 via ExecuteTx parameters and seeding row 2 with sub-microsecond nanoseconds.",
       "server_script": {
         "real_in_memory": {
           "catalog_setup": [
@@ -1262,46 +1262,6 @@
           "seed_batches": [
             {
               "steps": [
-                {
-                  "sql": "INSERT INTO sc_tt_scal.values_rt (id, d, ts, dt, iv, st) VALUES (1, $d, $ts, $dt, $iv, $st)",
-                  "params": {
-                    "d": {
-                      "decimal_value": "-12345678901234567890123456789012.345000"
-                    },
-                    "ts": {
-                      "timestamp_value": "2026-07-15T12:34:56.123456Z"
-                    },
-                    "dt": {
-                      "date_value": {
-                        "year": 2026,
-                        "month": 2,
-                        "day": 28
-                      }
-                    },
-                    "iv": {
-                      "interval_value": "93630.500123s"
-                    },
-                    "st": {
-                      "struct_value": {
-                        "fields": [
-                          {
-                            "decimal_value": "12.30"
-                          },
-                          {
-                            "date_value": {
-                              "year": 2026,
-                              "month": 1,
-                              "day": 15
-                            }
-                          },
-                          {
-                            "interval_value": "90.250000s"
-                          }
-                        ]
-                      }
-                    }
-                  }
-                },
                 {
                   "sql": "INSERT INTO sc_tt_scal.values_rt (id, d, ts, dt, iv, st) VALUES (2, $d, $ts, $dt, $iv, $st)",
                   "params": {
@@ -1348,6 +1308,71 @@
         }
       },
       "client_transcript": [
+        {
+          "step_id": "insert_row_1",
+          "client_id": "client_1",
+          "unary_call": {
+            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
+            "request": {
+              "execute_tx": {
+                "steps": [
+                  {
+                    "sql": "INSERT INTO sc_tt_scal.values_rt (id, d, ts, dt, iv, st) VALUES (1, $d, $ts, $dt, $iv, $st)",
+                    "params": {
+                      "d": {
+                        "decimal_value": "-12345678901234567890123456789012.345000"
+                      },
+                      "ts": {
+                        "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                      },
+                      "dt": {
+                        "date_value": {
+                          "year": 2026,
+                          "month": 2,
+                          "day": 28
+                        }
+                      },
+                      "iv": {
+                        "interval_value": "93630.500123s"
+                      },
+                      "st": {
+                        "struct_value": {
+                          "fields": [
+                            {
+                              "decimal_value": "12.30"
+                            },
+                            {
+                              "date_value": {
+                                "year": 2026,
+                                "month": 1,
+                                "day": 15
+                              }
+                            },
+                            {
+                              "interval_value": "90.250000s"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "expect": {
+              "ok_message": {
+                "execute_tx": {
+                  "results": [
+                    {
+                      "changed_count": "1"
+                    }
+                  ]
+                }
+              }
+            },
+            "idempotency_key_slot": "k_scal_1"
+          }
+        },
         {
           "step_id": "q_scalars",
           "client_id": "client_1",
@@ -1484,14 +1509,65 @@
         }
       ],
       "sdk_expectations": {
-        "operation": {
-          "kind": "QueryAll",
-          "steps": [
-            {
-              "sql": "SELECT id, d, ts, dt, iv, st FROM sc_tt_scal.values_rt ORDER BY id"
+        "operations": [
+          {
+            "kind": "ExecuteTx",
+            "steps": [
+              {
+                "sql": "INSERT INTO sc_tt_scal.values_rt (id, d, ts, dt, iv, st) VALUES (1, $d, $ts, $dt, $iv, $st)",
+                "params": {
+                  "d": {
+                    "decimal_value": "-12345678901234567890123456789012.345000"
+                  },
+                  "ts": {
+                    "timestamp_value": "2026-07-15T12:34:56.123456Z"
+                  },
+                  "dt": {
+                    "date_value": {
+                      "year": 2026,
+                      "month": 2,
+                      "day": 28
+                    }
+                  },
+                  "iv": {
+                    "interval_value": "93630.500123s"
+                  },
+                  "st": {
+                    "struct_value": {
+                      "fields": [
+                        {
+                          "decimal_value": "12.30"
+                        },
+                        {
+                          "date_value": {
+                            "year": 2026,
+                            "month": 1,
+                            "day": 15
+                          }
+                        },
+                        {
+                          "interval_value": "90.250000s"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "expect": {
+              "expected_changed_count": "1",
+              "check_counts": true
             }
-          ]
-        },
+          },
+          {
+            "kind": "QueryAll",
+            "steps": [
+              {
+                "sql": "SELECT id, d, ts, dt, iv, st FROM sc_tt_scal.values_rt ORDER BY id"
+              }
+            ]
+          }
+        ],
         "outcome": {
           "expected_rows": [
             {
@@ -3811,7 +3887,7 @@
     },
     {
       "id": "tt_consume_missing_required_column_nak_surrogate",
-      "description": "When a required column is missing from DeliveredMessage.columns, Consume fails decoding without zero-filling or invoking the handler and sends NAK with REASON and no DELAY.",
+      "description": "For receiver record (order_id STRING, amount INT64), when required column amount is missing from DeliveredMessage.columns, Consume fails decoding without zero-filling or invoking the handler and sends NAK with REASON and no DELAY.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -4078,6 +4154,14 @@
           "consumer_concurrency": 1,
           "consumer_handler_mode": "decode_order_amount_ack"
         },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
         "outcome": {
           "expected_callback_runs": 0,
           "check_callback_runs": true
@@ -4086,7 +4170,7 @@
     },
     {
       "id": "tt_consume_column_type_mismatch_nak_surrogate",
-      "description": "When a DeliveredMessage column type does not match the expected receiver field type, Consume fails decoding without invoking the handler and sends NAK with REASON and no DELAY.",
+      "description": "For receiver record (order_id STRING, amount INT64), when DeliveredMessage column amount has type STRING instead of INT64, Consume fails decoding without invoking the handler and sends NAK with REASON and no DELAY.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -4367,6 +4451,14 @@
           "consumer_concurrency": 1,
           "consumer_handler_mode": "decode_order_amount_ack"
         },
+        "driver_steps": [
+          {
+            "advance_until_next_rpc": {
+              "step": "0.05s",
+              "max_total": "5s"
+            }
+          }
+        ],
         "outcome": {
           "expected_callback_runs": 0,
           "check_callback_runs": true
@@ -4918,11 +5010,10 @@
     },
     {
       "id": "tt_testservice_clock_freeze_get_advance_real",
-      "description": "Isolated real in-memory server with freeze_clock_at_start verifies FreezeClock stops SQL NOW() progression (0s delta), GetClock reads the frozen clock, and AdvanceClock(10s) moves SQL NOW() by exactly 10s.",
+      "description": "Isolated real in-memory server calls FreezeClock explicitly and verifies SQL NOW() does not advance (0s delta), then calls AdvanceClock(10s) and verifies SQL NOW() advances by exactly 10s. GetClock calls exercise the RPC without asserting the returned clock payload.",
       "server_script": {
         "real_in_memory": {
           "isolated_process": true,
-          "freeze_clock_at_start": true,
           "catalog_setup": [
             {
               "sql": "CREATE SCHEMA sc_tt_clk"
@@ -4934,6 +5025,13 @@
         }
       },
       "client_transcript": [
+        {
+          "step_id": "freeze_start",
+          "client_id": "admin",
+          "test_service_call": {
+            "freeze_clock": {}
+          }
+        },
         {
           "step_id": "get_frozen_1",
           "client_id": "admin",
@@ -5048,7 +5146,7 @@
             "procedure": "RPC_PROCEDURE_QUERY",
             "request": {
               "query": {
-                "sql": "SELECT (SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS frozen_diff, (SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS advanced_diff"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '0 seconds' AS frozen, ((SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '10 seconds' AS advanced"
               }
             },
             "expect_frames": [
@@ -5056,22 +5154,22 @@
                 "query": {
                   "columns": [
                     {
-                      "name": "frozen_diff",
-                      "type": "Nullable(INTERVAL)"
+                      "name": "frozen",
+                      "type": "Nullable(BOOL)"
                     },
                     {
-                      "name": "advanced_diff",
-                      "type": "Nullable(INTERVAL)"
+                      "name": "advanced",
+                      "type": "Nullable(BOOL)"
                     }
                   ],
                   "rows": [
                     {
                       "values": [
                         {
-                          "interval_value": "0s"
+                          "bool_value": true
                         },
                         {
-                          "interval_value": "10s"
+                          "bool_value": true
                         }
                       ]
                     }
@@ -5088,6 +5186,10 @@
       ],
       "sdk_expectations": {
         "operations": [
+          {
+            "kind": "FreezeClock",
+            "client_id": "admin"
+          },
           {
             "kind": "GetClock",
             "client_id": "admin"
@@ -5145,7 +5247,7 @@
             "client_id": "client_1",
             "steps": [
               {
-                "sql": "SELECT (SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS frozen_diff, (SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1) AS advanced_diff"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '0 seconds' AS frozen, ((SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '10 seconds' AS advanced"
               }
             ]
           }
@@ -5155,10 +5257,10 @@
             {
               "values": [
                 {
-                  "interval_value": "0s"
+                  "bool_value": true
                 },
                 {
-                  "interval_value": "10s"
+                  "bool_value": true
                 }
               ]
             }
@@ -5170,7 +5272,7 @@
     },
     {
       "id": "tt_testservice_advance_clock_to_target_real",
-      "description": "Isolated real in-memory server verifies the advance-to-target helper: reads the frozen clock via GetClock, computes delta = target - frozen_now for target = frozen_now + 45s, invokes AdvanceClock(delta), and confirms SQL NOW() advances by exactly 45s.",
+      "description": "Isolated real in-memory server with freeze_clock_at_start verifies the advance-to-target helper: calls GetClock as a workflow step before AdvanceClockTo(target = frozen_now + 45s) and confirms via SQL NOW() that the clock advances by exactly 45s (GetClock response payload itself is not asserted).",
       "server_script": {
         "real_in_memory": {
           "isolated_process": true,
@@ -5272,7 +5374,7 @@
             "procedure": "RPC_PROCEDURE_QUERY",
             "request": {
               "query": {
-                "sql": "SELECT (SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1) AS diff"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1)) = INTERVAL '45 seconds' AS at_target"
               }
             },
             "expect_frames": [
@@ -5280,15 +5382,15 @@
                 "query": {
                   "columns": [
                     {
-                      "name": "diff",
-                      "type": "Nullable(INTERVAL)"
+                      "name": "at_target",
+                      "type": "Nullable(BOOL)"
                     }
                   ],
                   "rows": [
                     {
                       "values": [
                         {
-                          "interval_value": "45s"
+                          "bool_value": true
                         }
                       ]
                     }
@@ -5349,7 +5451,7 @@
             "client_id": "client_1",
             "steps": [
               {
-                "sql": "SELECT (SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1) AS diff"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1)) = INTERVAL '45 seconds' AS at_target"
               }
             ]
           }
@@ -5359,7 +5461,7 @@
             {
               "values": [
                 {
-                  "interval_value": "45s"
+                  "bool_value": true
                 }
               ]
             }

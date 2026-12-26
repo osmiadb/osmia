@@ -204,14 +204,16 @@ runs:
           # and tools/defgen 807 seconds, one run of internal/adjudicator
           # took 830 seconds, with four CPUs,
           # internal/queryprocessor/sql/exec took 891 seconds beside
-          # internal/node, and test/sdkcontract spawns osmia --in-memory and
-          # osmia-sdk-testserver child processes across all suites. So a
-          # pass runs the tests of internal/storage 3 times with each -cpu,
-          # those of internal/adjudicator, internal/queryprocessor,
-          # internal/queryprocessor/sql/exec, and test/querygen once, and
-          # test/sdkcontract 5 times with each -cpu in its own part: three
-          # tests of internal/queryprocessor hold 64 MiB or more to check
-          # the limit statement_memory.
+          # internal/node, and with -count=5 and -cpu 1,4,
+          # test/sdkcontract took 366 to 410 seconds locally on 24 cores
+          # (about 6.5 minutes on 4 pinned CPUs) as it spawns osmia
+          # --in-memory and osmia-sdk-testserver child processes across all
+          # suites. So a pass runs the tests of internal/storage 3 times
+          # with each -cpu, those of internal/adjudicator,
+          # internal/queryprocessor, internal/queryprocessor/sql/exec, and
+          # test/querygen once (three tests of internal/queryprocessor hold
+          # 64 MiB or more to check the limit statement_memory), and
+          # test/sdkcontract 5 times with each -cpu in its own part.
           units)
             list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/internal/queryprocessor/sql/exec$' -e '/test/querygen$' -e '/test/sdkcontract$')
             mapfile -t packages <<< "$list"

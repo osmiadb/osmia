@@ -36,22 +36,22 @@ func TestSystemJobsThreeModesExcludingFencedAndMetrics(t *testing.T) {
 		t.Fatal("StartJob returned empty job_id")
 	}
 
-	// Verify schema matches defs/systemviews.txtpb (16 columns).
+	// Verify schema matches defs/systemviews.txtpb (18 columns).
 	wantCols := viewColumns(systemviews.Jobs)
-	if len(wantCols) != 16 {
-		t.Fatalf("system.jobs column count = %d, want 16", len(wantCols))
+	if len(wantCols) != 18 {
+		t.Fatalf("system.jobs column count = %d, want 18", len(wantCols))
 	}
 
 	// Mode 1: tenant-scoped query sees zero DDL jobs.
 	got1, res1 := e.admin.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("t1"), Sql: fmt.Sprintf("SELECT * FROM system.jobs WHERE id = '%s'", jobID)})
-	if got1.code != 0 || len(res1.GetColumns()) != 16 || len(res1.GetRows()) != 0 {
-		t.Fatalf("mode 1 system.jobs = (%v, %d cols, %d rows), want (OK, 16 cols, 0 rows)", got1, len(res1.GetColumns()), len(res1.GetRows()))
+	if got1.code != 0 || len(res1.GetColumns()) != 18 || len(res1.GetRows()) != 0 {
+		t.Fatalf("mode 1 system.jobs = (%v, %d cols, %d rows), want (OK, 18 cols, 0 rows)", got1, len(res1.GetColumns()), len(res1.GetRows()))
 	}
 
 	// Mode 2: no-tenant query sees the Meta DDL job with tenant_type/tenant NULL.
 	cols2, rows2 := queryRowsMap(t, e.admin, fmt.Sprintf("SELECT * FROM system.jobs WHERE id = '%s'", jobID))
-	if len(cols2) != 16 || len(rows2) != 1 {
-		t.Fatalf("mode 2 system.jobs = (%d cols, %d rows), want (16 cols, 1 row)", len(cols2), len(rows2))
+	if len(cols2) != 18 || len(rows2) != 1 {
+		t.Fatalf("mode 2 system.jobs = (%d cols, %d rows), want (18 cols, 1 row)", len(cols2), len(rows2))
 	}
 	r := rows2[0]
 	if r["kind"].GetStringValue() != "DDL" || r["object_type"].GetStringValue() != "TABLE" {
@@ -63,11 +63,16 @@ func TestSystemJobsThreeModesExcludingFencedAndMetrics(t *testing.T) {
 	if _, isNull := r["tenant"].GetKind().(*osmiav1.Value_Null); !isNull {
 		t.Fatalf("mode 2 DDL job tenant = %v, want NULL", r["tenant"])
 	}
+	for _, name := range []string{"failed_tenant_type", "failed_tenant"} {
+		if _, isNull := r[name].GetKind().(*osmiav1.Value_Null); !isNull {
+			t.Fatalf("mode 2 DDL job %s = %v, want NULL", name, r[name])
+		}
+	}
 
 	// Mode 3: CROSS TENANT sees the Meta DDL job as well.
 	cols3, rows3 := queryRowsMap(t, e.admin, fmt.Sprintf("CROSS TENANT SELECT * FROM system.jobs WHERE id = '%s'", jobID))
-	if len(cols3) != 16 || len(rows3) != 1 {
-		t.Fatalf("mode 3 system.jobs = (%d cols, %d rows), want (16 cols, 1 row)", len(cols3), len(rows3))
+	if len(cols3) != 18 || len(rows3) != 1 {
+		t.Fatalf("mode 3 system.jobs = (%d cols, %d rows), want (18 cols, 1 row)", len(cols3), len(rows3))
 	}
 	if rows3[0]["id"].GetUuidValue() != jobID {
 		t.Fatalf("mode 3 row id = %q, want %q", rows3[0]["id"].GetUuidValue(), jobID)

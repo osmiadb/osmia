@@ -60,12 +60,12 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				values(str("system"), boolValue(true)),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.columns", nil, viewColumns(systemviews.Columns), []*osmiav1.Row{
-				values(str("public"), str("TABLE"), str("docs"), str("tenant_id"), u64(1), str("public.tk_string"), boolValue(false), null(), null(), boolValue(false)),
-				values(str("public"), str("TABLE"), str("docs"), str("id"), u64(2), str("INT64"), boolValue(false), null(), null(), boolValue(false)),
-				values(str("public"), str("TABLE"), str("docs"), str("total"), u64(3), str("Nullable(DECIMAL(12, 2))"), boolValue(true), null(), null(), boolValue(false)),
-				values(str("public"), str("TABLE"), str("docs"), str("tags"), u64(4), str("Array(STRING)"), boolValue(false), null(), null(), boolValue(false)),
-				values(str("public"), str("TABLE"), str("plans"), str("id"), u64(1), str("INT64"), boolValue(false), null(), null(), boolValue(false)),
-				values(str("public"), str("TABLE"), str("plans"), str("name"), u64(2), str("STRING"), boolValue(false), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("docs"), str("tenant_id"), u64(1), str("public.tk_string"), boolValue(false), null(), null(), boolValue(false), null(), null()),
+				values(str("public"), str("TABLE"), str("docs"), str("id"), u64(2), str("INT64"), boolValue(false), null(), null(), boolValue(false), null(), null()),
+				values(str("public"), str("TABLE"), str("docs"), str("total"), u64(3), str("Nullable(DECIMAL(12, 2))"), boolValue(true), null(), null(), boolValue(false), null(), null()),
+				values(str("public"), str("TABLE"), str("docs"), str("tags"), u64(4), str("Array(STRING)"), boolValue(false), null(), null(), boolValue(false), null(), null()),
+				values(str("public"), str("TABLE"), str("plans"), str("id"), u64(1), str("INT64"), boolValue(false), null(), null(), boolValue(false), null(), null()),
+				values(str("public"), str("TABLE"), str("plans"), str("name"), u64(2), str("STRING"), boolValue(false), null(), null(), boolValue(false), null(), null()),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
 				values(str("public"), str("TABLE"), str("docs"), str("tags"), boolValue(true), u64(1)),
@@ -77,8 +77,8 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				values(str("public"), str("TABLE"), str("plans"), str("_name_id_key"), str("UNIQUE"), arrayValue(str("name"), str("id")), null(), u64(1)),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.tables", nil, viewColumns(systemviews.Tables), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("TENANT"), str("public.tk_string"), str("tenant_id")),
-				values(str("public"), str("plans"), str("GLOBAL"), null(), null()),
+				values(str("public"), str("docs"), str("TENANT"), str("public.tk_string"), str("tenant_id"), null()),
+				values(str("public"), str("plans"), str("GLOBAL"), null(), null(), null()),
 			}, false)
 			stats := viewColumns(systemviews.TableStats)
 			cl.checkView(t, "SELECT schema_name, table_name, scope, row_count > 0, size_bytes > 0 FROM system.table_stats", nil,
@@ -124,7 +124,7 @@ func TestSystemViewsListTheStreamsAndTheQueues(t *testing.T) {
 			)
 			str, u64, null, no := stringValue, uint64Value, nullValue, boolValue(false)
 			column := func(objectType, object, name string, pos uint64, typ string, def, gen *osmiav1.Value) *osmiav1.Row {
-				return values(str("public"), str(objectType), str(object), str(name), u64(pos), str(typ), no, def, gen, no)
+				return values(str("public"), str(objectType), str(object), str(name), u64(pos), str(typ), no, def, gen, no, null(), null())
 			}
 			cl.checkView(t, "SELECT * FROM system.columns", nil, viewColumns(systemviews.Columns), []*osmiav1.Row{
 				column("QUEUE", "tasks", "org", 1, "public.tk_int64", null(), null()),

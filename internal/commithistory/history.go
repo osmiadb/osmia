@@ -408,29 +408,6 @@ func (c *CommitHistory) appliedTargetLocked(lsn logentry.LSN, term logentry.Term
 	return len(c.segments) - 1
 }
 
-func estimateNewRanges(a *chunkedArena, ws *writeSet, rs []commitrequest.Range) int64 {
-	var est int64
-	for _, w := range rs {
-		r := keyrange.Of(w)
-		if r.Empty() || ws.hasExactAtLeast(a, r, 0) {
-			continue
-		}
-		est += r.Size()
-	}
-	return est
-}
-
-func estimateNewKeyRanges(a *chunkedArena, ws *writeSet, rs []keyrange.Range) int64 {
-	var est int64
-	for _, r := range rs {
-		if r.Empty() || ws.hasExactAtLeast(a, r, 0) {
-			continue
-		}
-		est += r.Size()
-	}
-	return est
-}
-
 func (c *CommitHistory) insertConflictRangesLocked(seg *segment, lsn logentry.LSN, writes []commitrequest.Range) {
 	beforeHeap := seg.heapBytes()
 	var delta int64
@@ -517,12 +494,6 @@ func (c *CommitHistory) cleanupIfEmptySegmentLocked(idx int) {
 	}
 }
 
-func pointRangeOf(k []byte) keyrange.Range {
-	u := make([]byte, len(k)+1)
-	copy(u, k)
-	return keyrange.Range{Lower: u[:len(k)], Upper: u}
-}
-
 func (c *CommitHistory) drainPendingThroughLocked(targetLSN logentry.LSN, matchTerm logentry.Term, hasMatch bool) (matchedConflict, matchedBackfill []keyrange.Range) {
 	anyEmpty := false
 	for i := range c.pending {
@@ -574,34 +545,6 @@ func (c *CommitHistory) drainPendingThroughLocked(targetLSN logentry.LSN, matchT
 		c.compactEmptyPendingLocked()
 	}
 	return matchedConflict, matchedBackfill
-}
-
-func appendPendingSlice(ps *pendingSegment, pts *[]pendingPoint, spans *[]keyrange.Range, ws *writeSet, lsn logentry.LSN, src []commitrequest.Range) (pStart, pLen, sStart, sLen uint32, keyBytes int64) {
-	pStart = uint32(len(*pts))
-	sStart = uint32(len(*spans))
-	for _, w := range src {
-		r := keyrange.Of(w)
-		if r.Empty() {
-			continue
-		}
-		if r.IsPoint() && len(r.Lower) <= maxPointKeyLen && ws.points.canHoldLSN(lsn) && ps.arena.canAlloc(len(r.Lower)) {
-			off := ps.arena.alloc(r.Lower)
-			ws.addOwnedRange(&ps.arena, &ps.spanArena, r, off, true, lsn)
-			*pts = append(*pts, pendingPoint{off: off, length: uint16(len(r.Lower))})
-			keyBytes += int64(len(r.Lower))
-			pLen++
-			continue
-		}
-		owned := keyrange.Range{
-			Lower: ps.spanArena.cloneOptional(r.Lower),
-			Upper: ps.spanArena.cloneOptional(r.Upper),
-		}
-		ws.addOwnedRange(&ps.arena, &ps.spanArena, owned, 0, false, lsn)
-		*spans = append(*spans, owned)
-		keyBytes += owned.Size()
-		sLen++
-	}
-	return pStart, pLen, sStart, sLen, keyBytes
 }
 
 func (c *CommitHistory) pendingTargetLocked(term logentry.Term, lsn logentry.LSN, now time.Time, addRanges int, addBytes int64) *pendingSegment {

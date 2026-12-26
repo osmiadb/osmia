@@ -509,16 +509,16 @@ func jobHintFromRecord(lsn logentry.LSN, jid ids.JobID, tn keyspace.Tenant, rec 
 	}
 	switch sc := dml.Scope.(type) {
 	case jobfmt.DMLSingleTenant:
-		var reg opt.Val[JobRegistrationScope]
+		var reg JobRegistrationScope
 		switch r := sc.Registration.(type) {
 		case jobfmt.DMLRegistrationUnbound:
-			reg = opt.Some[JobRegistrationScope](JobRegistrationUnbound{})
+			reg = JobRegistrationUnbound{}
 		case jobfmt.DMLRegistrationBoundTenant:
 			d, err := FenceTokenDigestFromSHA256(r.FenceTokenSHA256)
 			if err != nil {
 				return walJobHint{}, fmt.Errorf("invalid bound fence digest: %w", err)
 			}
-			reg = opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: d})
+			reg = JobRegistrationBoundTenant{Digest: d}
 		default:
 			return walJobHint{}, fmt.Errorf("unknown DML registration scope %T", sc.Registration)
 		}
@@ -553,18 +553,17 @@ func sameDMLScopeAndStatement(want JobDMLSpec, gotScope JobDMLScope, gotStmt Job
 		if !ok {
 			return false
 		}
-		if wreg, hasWReg := ws.Registration.Get(); hasWReg {
-			greg, hasGReg := gs.Registration.Get()
-			if !hasGReg {
+		if ws.Registration != nil {
+			if gs.Registration == nil {
 				return false
 			}
-			switch wr := wreg.(type) {
+			switch wr := ws.Registration.(type) {
 			case JobRegistrationUnbound:
-				if _, ok := greg.(JobRegistrationUnbound); !ok {
+				if _, ok := gs.Registration.(JobRegistrationUnbound); !ok {
 					return false
 				}
 			case JobRegistrationBoundTenant:
-				gr, ok := greg.(JobRegistrationBoundTenant)
+				gr, ok := gs.Registration.(JobRegistrationBoundTenant)
 				if !ok || gr.Digest != wr.Digest {
 					return false
 				}

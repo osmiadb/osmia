@@ -38,9 +38,9 @@ type JobDMLScope interface {
 }
 
 // JobDMLSingleTenant is a background DML job scoped to one tenant, optionally
-// carrying its registration fence-binding state.
+// carrying its registration fence-binding state (nil when unspecified).
 type JobDMLSingleTenant struct {
-	Registration opt.Val[JobRegistrationScope]
+	Registration JobRegistrationScope
 }
 
 func (JobDMLSingleTenant) jobDMLScope() {}
@@ -399,16 +399,15 @@ func encodeJobStartInvokeWire(seq, mark int, k JobStartInvokeRecord) (jobStartIn
 	switch sc := spec.Scope.(type) {
 	case JobDMLSingleTenant:
 		dw.Scope = jobWireScopeSingleTenant
-		if reg, hasReg := sc.Registration.Get(); hasReg {
-			switch r := reg.(type) {
-			case JobRegistrationUnbound:
-				w.RegistrationScope = jobWireRegUnbound
-			case JobRegistrationBoundTenant:
-				w.RegistrationScope = jobWireRegBoundTenant
-				w.BoundFenceDigest = r.Digest.String()
-			default:
-				return jobStartInvokeWire{}, fmt.Errorf("job start invoke record has unknown registration scope %T", reg)
-			}
+		switch r := sc.Registration.(type) {
+		case nil:
+		case JobRegistrationUnbound:
+			w.RegistrationScope = jobWireRegUnbound
+		case JobRegistrationBoundTenant:
+			w.RegistrationScope = jobWireRegBoundTenant
+			w.BoundFenceDigest = r.Digest.String()
+		default:
+			return jobStartInvokeWire{}, fmt.Errorf("job start invoke record has unknown registration scope %T", sc.Registration)
 		}
 	case JobDMLGlobal:
 		dw.Scope = jobWireScopeGlobal
@@ -459,7 +458,7 @@ func decodeJobStartInvokeWire(w jobStartInvokeWire) (JobStartInvokeRecord, error
 		}
 		return k, nil
 	}
-	var reg opt.Val[JobRegistrationScope]
+	var reg JobRegistrationScope
 	switch w.RegistrationScope {
 	case "":
 		if w.BoundFenceDigest != "" {
@@ -469,7 +468,7 @@ func decodeJobStartInvokeWire(w jobStartInvokeWire) (JobStartInvokeRecord, error
 		if w.BoundFenceDigest != "" {
 			return JobStartInvokeRecord{}, errors.New("job start invoke record with UNBOUND registration_scope must not set bound_fence_digest")
 		}
-		reg = opt.Some[JobRegistrationScope](JobRegistrationUnbound{})
+		reg = JobRegistrationUnbound{}
 	case jobWireRegBoundTenant:
 		if w.BoundFenceDigest == "" {
 			return JobStartInvokeRecord{}, errors.New("job start invoke record with BOUND_TENANT registration_scope requires bound_fence_digest")
@@ -478,7 +477,7 @@ func decodeJobStartInvokeWire(w jobStartInvokeWire) (JobStartInvokeRecord, error
 		if err != nil {
 			return JobStartInvokeRecord{}, fmt.Errorf("job start invoke record: %w", err)
 		}
-		reg = opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: d})
+		reg = JobRegistrationBoundTenant{Digest: d}
 	default:
 		return JobStartInvokeRecord{}, fmt.Errorf("job start invoke record has invalid registration_scope %q", w.RegistrationScope)
 	}
@@ -487,12 +486,12 @@ func decodeJobStartInvokeWire(w jobStartInvokeWire) (JobStartInvokeRecord, error
 	case jobWireScopeSingleTenant:
 		scope = JobDMLSingleTenant{Registration: reg}
 	case jobWireScopeGlobal:
-		if reg.IsSome() {
+		if reg != nil {
 			return JobStartInvokeRecord{}, errors.New("job start invoke record allows registration_scope only for SINGLE_TENANT DML jobs")
 		}
 		scope = JobDMLGlobal{}
 	case jobWireScopeCrossTenant:
-		if reg.IsSome() {
+		if reg != nil {
 			return JobStartInvokeRecord{}, errors.New("job start invoke record allows registration_scope only for SINGLE_TENANT DML jobs")
 		}
 		scope = JobDMLCrossTenant{}
@@ -745,16 +744,14 @@ func validateJobDMLSpec(spec JobDMLSpec, tenant opt.Val[TenantRef]) error {
 		if !tenant.IsSome() {
 			return errors.New("SINGLE_TENANT DML job start invoke record requires tenant")
 		}
-		if reg, hasReg := sc.Registration.Get(); hasReg {
-			switch r := reg.(type) {
-			case JobRegistrationUnbound:
-			case JobRegistrationBoundTenant:
-				if r.Digest.IsZero() {
-					return errors.New("job start invoke record: fence token digest is all zeros")
-				}
-			default:
-				return fmt.Errorf("job start invoke record has invalid registration_scope %T", reg)
+		switch r := sc.Registration.(type) {
+		case nil, JobRegistrationUnbound:
+		case JobRegistrationBoundTenant:
+			if r.Digest.IsZero() {
+				return errors.New("job start invoke record: fence token digest is all zeros")
 			}
+		default:
+			return fmt.Errorf("job start invoke record has invalid registration_scope %T", sc.Registration)
 		}
 	case JobDMLGlobal:
 		if tenant.IsSome() {

@@ -317,7 +317,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 				CallID: 1, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
 				Tenant: opt.Some(TenantRef{Type: "public.ws", ID: "t1"}),
 				DMLSpec: opt.Some(JobDMLSpec{
-					Scope:       JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: digA})},
+					Scope:       JobDMLSingleTenant{Registration: JobRegistrationBoundTenant{Digest: digA}},
 					Statement:   JobDMLUpdate{},
 					TargetTable: "public.items",
 				}),
@@ -333,7 +333,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 				CallID: 2, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
 				Tenant: opt.Some(TenantRef{Type: "public.ws", ID: "t2"}),
 				DMLSpec: opt.Some(JobDMLSpec{
-					Scope:       JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationUnbound{})},
+					Scope:       JobDMLSingleTenant{Registration: JobRegistrationUnbound{}},
 					Statement:   JobDMLInsertSelect{SourceTable: "public.src"},
 					TargetTable: "public.dst",
 				}),
@@ -347,7 +347,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 				CallID: 3, Worker: 0, Life: 0, Protocol: JobProtocolGRPC,
 				Tenant: opt.Some(TenantRef{Type: "public.ws", ID: "t1"}),
 				DMLSpec: opt.Some(JobDMLSpec{
-					Scope:       JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: digA})},
+					Scope:       JobDMLSingleTenant{Registration: JobRegistrationBoundTenant{Digest: digA}},
 					Statement:   JobDMLDelete{},
 					TargetTable: "public.items",
 				}),
@@ -413,7 +413,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 
 	// Reject invalid sealed shapes on MarshalJSON.
 	invalid := []JobRecord{
-		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", Tenant: opt.Some(TenantRef{Type: "ws", ID: "t1"}), DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLSingleTenant{Registration: opt.Some[JobRegistrationScope](JobRegistrationBoundTenant{Digest: FenceTokenDigest{}})}, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
+		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", Tenant: opt.Some(TenantRef{Type: "ws", ID: "t1"}), DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLSingleTenant{Registration: JobRegistrationBoundTenant{Digest: FenceTokenDigest{}}}, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
 		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB INSERT INTO t SELECT * FROM s", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLGlobal{}, Statement: JobDMLInsertSelect{SourceTable: ""}, TargetTable: "t"})}},
 		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: nil, Statement: JobDMLUpdate{}, TargetTable: "t"})}},
 		{Seq: 0, PrefixMark: 1, Kind: JobStartInvokeRecord{CallID: 1, Protocol: JobProtocolGRPC, SQL: "START JOB UPDATE t SET x=1", DMLSpec: opt.Some(JobDMLSpec{Scope: JobDMLGlobal{}, Statement: nil, TargetTable: "t"})}},

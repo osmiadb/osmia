@@ -519,6 +519,41 @@ func TestTTLRenameColumnAndRenameField(t *testing.T) {
 	}
 }
 
+// A table with a column TTL and no row TTL depends on the targets of a two-hop
+// path in the same way as a table with a row TTL.
+func TestColumnOnlyTTLAcrossTwoHops(t *testing.T) {
+	s := newTTLSchema(t,
+		"CREATE TABLE grand (id INT64, meta Struct(at TIMESTAMP, keep INT64), PRIMARY KEY (id))",
+		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
+		"CREATE TABLE child (id INT64, pid INT64, memo Nullable(STRING) TTL (p.gp.meta.at) SET NULL, PRIMARY KEY (id), LINK p (pid) TO parent)",
+	)
+	wantChild := map[string]string{"objectType": "TABLE", "objectName": "public.child"}
+	for _, sql := range []string{
+		"ALTER TABLE child DROP LINK p",
+		"ALTER TABLE parent DROP LINK gp",
+		"ALTER TABLE grand DROP COLUMN meta",
+		"ALTER TABLE grand ALTER COLUMN meta DROP FIELD at",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := s.alter(sql)
+			wantError(t, sql, err, reasons.DependentsExist, wantChild)
+		})
+	}
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"ALTER TABLE grand RENAME COLUMN meta TO info", "p.gp.info.at"},
+		{"ALTER TABLE grand ALTER COLUMN info RENAME FIELD at TO deadline", "p.gp.info.deadline"},
+	} {
+		s.apply(tc.sql)
+		spec, ok := columnNamed(t, s.tabs["child"], "memo").TTL.Get()
+		if !ok || spec.Expr.SQL != tc.want {
+			t.Fatalf("after %q, memo TTL = (%+v, %t), want %q", tc.sql, spec, ok, tc.want)
+		}
+	}
+}
+
 func TestTTLAfterAddEnforcedLink(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE parent (id INT64, PRIMARY KEY (id))",

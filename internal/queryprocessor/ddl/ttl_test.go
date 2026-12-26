@@ -40,7 +40,7 @@ func wantDDLError(t *testing.T, what string, err error, want reasons.Error, meta
 	}
 }
 
-func makeTTLChain(t *testing.T, tx *memTxn, nsGrand, nsParent, nsChild catalog.ObjectID, sGrand, sParent, sChild string) (grandID, parentID, childID catalog.ObjectID) {
+func makeTTLChain(t *testing.T, tx *memTxn, nsGrand, nsParent, nsChild catalog.ObjectID, sGrand, sParent, sChild string, place func(*catalog.Table, catalog.TableTTLSpec)) (grandID, parentID, childID catalog.ObjectID) {
 	t.Helper()
 	mustName := func(kind dberr.ConstMsg, s string) types.ValidName {
 		vn, err := types.ParseName(kind, s)
@@ -71,7 +71,7 @@ func makeTTLChain(t *testing.T, tx *memTxn, nsGrand, nsParent, nsChild catalog.O
 	cpid, _ := child.AddColumn("pid", types.Of(types.Int64))
 	_ = child.SetPrimaryKey("_pkey", []catalog.ColumnID{cid})
 	pLinkID, _ := child.AddLink(catalog.NewLink(mustName("link", "p"), []catalog.ColumnID{cpid}, parent.ID, mustName("schema", sParent), mustName("table", "parent"), false, 0))
-	child.RowTTL = opt.Some(catalog.TableTTLSpec{
+	place(child, catalog.TableTTLSpec{
 		Expr:                catalog.Expression{SQL: "p.gp.exp"},
 		ReferencedColumnIDs: []catalog.ColumnID{cpid},
 		LinkedRefs: []catalog.LinkedTableColumnRef{
@@ -85,12 +85,35 @@ func makeTTLChain(t *testing.T, tx *memTxn, nsGrand, nsParent, nsChild catalog.O
 	return grand.ID, parent.ID, child.ID
 }
 
+// rowTTL declares spec as the row TTL of child.
+func rowTTL(child *catalog.Table, spec catalog.TableTTLSpec) {
+	child.RowTTL = opt.Some(spec)
+}
+
+// columnOnlyTTL declares spec as the TTL of a column of child, which has no row
+// TTL.
+func columnOnlyTTL(child *catalog.Table, spec catalog.TableTTLSpec) {
+	memo, _ := child.AddColumn("memo", types.Of(types.String))
+	pos, _ := child.ColumnIndex(memo)
+	child.Columns[pos].TTL = opt.Some(catalog.ColumnTTLSpec{
+		Expr:                spec.Expr,
+		SetExpr:             catalog.Expression{SQL: "''"},
+		ReferencedColumnIDs: spec.ReferencedColumnIDs,
+		LinkedRefs:          spec.LinkedRefs,
+	})
+}
+
 func TestDropTableRejectsTTLTargetDependents(t *testing.T) {
+	t.Run("row TTL", func(t *testing.T) { testDropTableRejectsTTLTargetDependents(t, rowTTL) })
+	t.Run("column TTL only", func(t *testing.T) { testDropTableRejectsTTLTargetDependents(t, columnOnlyTTL) })
+}
+
+func testDropTableRejectsTTLTargetDependents(t *testing.T, place func(*catalog.Table, catalog.TableTTLSpec)) {
 	tx := newMemTxn()
 	if err := CreateNamespace(tx, "public", &catalog.Namespace{ID: catalog.PublicID}); err != nil {
 		t.Fatal(err)
 	}
-	grandID, parentID, childID := makeTTLChain(t, tx, catalog.PublicID, catalog.PublicID, catalog.PublicID, "public", "public", "public")
+	grandID, parentID, childID := makeTTLChain(t, tx, catalog.PublicID, catalog.PublicID, catalog.PublicID, "public", "public", "public", place)
 
 	_, err := DropTable(tx, catalog.PublicID, "parent", "public.parent", parentID, false)
 	wantDDLError(t, "DROP TABLE parent", err, reasons.DependentsExist, map[string]string{
@@ -122,7 +145,7 @@ func TestDropSchemaCascadeCoDropsTTLTableAndInSchemaTargets(t *testing.T) {
 	if err := CreateNamespace(tx, "app", &catalog.Namespace{ID: nsID}); err != nil {
 		t.Fatal(err)
 	}
-	grandID, parentID, childID := makeTTLChain(t, tx, nsID, nsID, nsID, "app", "app", "app")
+	grandID, parentID, childID := makeTTLChain(t, tx, nsID, nsID, nsID, "app", "app", "app", rowTTL)
 
 	// Also add a self-linked TTL table in the same schema.
 	mustName := func(kind dberr.ConstMsg, s string) types.ValidName {
@@ -171,7 +194,7 @@ func TestDropSchemaCascadeRejectsCrossSchemaTTLDependent(t *testing.T) {
 	if err := CreateNamespace(tx, "ext", &catalog.Namespace{ID: extNS}); err != nil {
 		t.Fatal(err)
 	}
-	makeTTLChain(t, tx, appNS, appNS, extNS, "app", "app", "ext")
+	makeTTLChain(t, tx, appNS, appNS, extNS, "app", "app", "ext", rowTTL)
 
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	_, err := DropNamespace(tx, acct, appNS, "app", true)

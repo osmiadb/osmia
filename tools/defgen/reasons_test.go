@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/version"
 	"github.com/osmiadb/osmia/tools/defgen/internal/emitspec"
 )
 
@@ -17,13 +18,13 @@ func TestChangeInTheListOfErrors(t *testing.T) {
 	t.Parallel()
 	dir := generatedTree(t)
 	files, _ := schemasOf(t, dir)
-	_, before, err := emitBundle(os.DirFS(dir), files)
+	_, before, err := emitBundle(os.DirFS(dir), files, version.String())
 	if err != nil {
 		t.Fatalf("emitBundle before edit: %v", err)
 	}
 	replace(t, dir, reasonsPath, "retry: RETRY_IF_IDEMPOTENCY_KEY", "retry: RETRY_NEVER")
 	files, _ = schemasOf(t, dir)
-	_, after, err := emitBundle(os.DirFS(dir), files)
+	_, after, err := emitBundle(os.DirFS(dir), files, version.String())
 	if err != nil {
 		t.Fatalf("emitBundle after retry edit: %v", err)
 	}
@@ -67,6 +68,11 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 			want: "defs/reasons.txtpb: error 1: the field retry must be a value of osmia.defs.v1.Retry other than the zero value",
 		},
 		{
+			name: "an error with RETRY_SAFE_OR_IDEMPOTENT",
+			edit: edit(reasonsPath, "  retry: RETRY_ALWAYS\n", "  retry: RETRY_SAFE_OR_IDEMPOTENT\n"),
+			want: "defs/reasons.txtpb: error 1: the field retry must be RETRY_ALWAYS, RETRY_IF_IDEMPOTENCY_KEY, RETRY_WITH_NEW_TOKEN, or RETRY_NEVER, not RETRY_SAFE_OR_IDEMPOTENT",
+		},
+		{
 			name: "an error with no situation",
 			edit: edit(reasonsPath, `situation: "The server is starting or stopping, or there is no leader"`, `situation: ""`),
 			want: "defs/reasons.txtpb: error 2: the field situation is empty",
@@ -100,6 +106,11 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 			name: "a reason that gives an identifier of the Go code",
 			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "ERROR"`),
 			want: "defs/reasons.txtpb: the reason ERROR gives the Go identifier Error, which the Go code of the list also gives",
+		},
+		{
+			name: "a reason that gives an identifier of the fallback API",
+			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "CODE_FALLBACK"`),
+			want: "defs/reasons.txtpb: the reason CODE_FALLBACK gives the Go identifier CodeFallback, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives the identifier of an error with no reason",
@@ -172,14 +183,64 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 			want: "defs/reasons.txtpb: the value osmia.defs.v1.RETRY_NEVER must have a leading comment of one line",
 		},
 		{
-			name: "a schema without a value of Retry that the retry for a gRPC code alone uses",
-			edit: edit(reasonsSchemaFile, "RETRY_IF_IDEMPOTENCY_KEY = 2;", "RETRY_IF_KEY = 2;"),
-			want: "defs/reasons.txtpb: the retry RETRY_IF_IDEMPOTENCY_KEY for a gRPC code alone is not a value of the enum Retry other than the zero value",
+			name: "a missing other_code_fallback",
+			edit: edit(reasonsPath, "other_code_fallback: RETRY_NEVER\n", ""),
+			want: "defs/reasons.txtpb: the field other_code_fallback must be a value of osmia.defs.v1.Retry other than the zero value",
 		},
 		{
-			name: "a schema without the value of Retry for the other gRPC codes",
-			edit: edit(reasonsSchemaFile, "RETRY_NEVER = 4;", "RETRY_NO = 4;"),
-			want: "defs/reasons.txtpb: the retry RETRY_NEVER for a gRPC code alone is not a value of the enum Retry other than the zero value",
+			name: "other_code_fallback with RETRY_WITH_NEW_TOKEN",
+			edit: edit(reasonsPath, "other_code_fallback: RETRY_NEVER", "other_code_fallback: RETRY_WITH_NEW_TOKEN"),
+			want: "defs/reasons.txtpb: the field other_code_fallback must be RETRY_ALWAYS, RETRY_SAFE_OR_IDEMPOTENT, RETRY_IF_IDEMPOTENCY_KEY, or RETRY_NEVER, not RETRY_WITH_NEW_TOKEN",
+		},
+		{
+			name: "empty code_fallbacks",
+			edit: edit(reasonsPath, "code_fallbacks {\n  code: ABORTED\n  retry: RETRY_ALWAYS\n}\ncode_fallbacks {\n  code: UNAVAILABLE\n  retry: RETRY_SAFE_OR_IDEMPOTENT\n}\ncode_fallbacks {\n  code: UNKNOWN\n  retry: RETRY_IF_IDEMPOTENCY_KEY\n}\ncode_fallbacks {\n  code: DEADLINE_EXCEEDED\n  retry: RETRY_IF_IDEMPOTENCY_KEY\n}\n", ""),
+			want: "defs/reasons.txtpb: the field code_fallbacks is empty",
+		},
+		{
+			name: "a code fallback with the gRPC code OK",
+			edit: edit(reasonsPath, "code_fallbacks {\n  code: ABORTED\n", "code_fallbacks {\n  code: OK\n"),
+			want: "defs/reasons.txtpb: code fallback 1: the field code must be a gRPC code other than OK",
+		},
+		{
+			name: "a code fallback with a duplicate gRPC code",
+			edit: edit(reasonsPath, "code_fallbacks {\n  code: UNKNOWN\n", "code_fallbacks {\n  code: ABORTED\n"),
+			want: "defs/reasons.txtpb: code fallback 3: the gRPC code ABORTED is not unique; code fallback 1 has it",
+		},
+		{
+			name: "a code fallback with no retry",
+			edit: edit(reasonsPath, "code_fallbacks {\n  code: ABORTED\n  retry: RETRY_ALWAYS\n}", "code_fallbacks {\n  code: ABORTED\n}"),
+			want: "defs/reasons.txtpb: code fallback 1: the field retry must be a value of osmia.defs.v1.Retry other than the zero value",
+		},
+		{
+			name: "a code fallback with RETRY_WITH_NEW_TOKEN",
+			edit: edit(reasonsPath, "code_fallbacks {\n  code: UNAVAILABLE\n  retry: RETRY_SAFE_OR_IDEMPOTENT\n}", "code_fallbacks {\n  code: UNAVAILABLE\n  retry: RETRY_WITH_NEW_TOKEN\n}"),
+			want: "defs/reasons.txtpb: code fallback 2: the field retry must be RETRY_ALWAYS, RETRY_SAFE_OR_IDEMPOTENT, RETRY_IF_IDEMPOTENCY_KEY, or RETRY_NEVER, not RETRY_WITH_NEW_TOKEN",
+		},
+		{
+			name: "a schema with no field for code_fallbacks",
+			edit: edit(reasonsSchemaFile, "repeated CodeFallback code_fallbacks = 4;", "repeated CodeFallback fallbacks = 4;"),
+			want: "defs/reasons.txtpb: the message osmia.defs.v1.ReasonList must have the field code_fallbacks, a repeated message",
+		},
+		{
+			name: "a schema with no field for other_code_fallback",
+			edit: edit(reasonsSchemaFile, "Retry other_code_fallback = 5;", "Retry fallback_other = 5;"),
+			want: "defs/reasons.txtpb: the message osmia.defs.v1.ReasonList must have the field other_code_fallback, a enum",
+		},
+		{
+			name: "a schema whose code fallback code is not google.rpc.Code",
+			edit: edit(reasonsSchemaFile, "message CodeFallback {\n  // The gRPC code. It must not be OK, and must be unique in code_fallbacks.\n  google.rpc.Code code = 1;", "message CodeFallback {\n  // The gRPC code. It must not be OK, and must be unique in code_fallbacks.\n  Retry code = 1;"),
+			want: "defs/reasons.txtpb: the field osmia.defs.v1.CodeFallback.code must be a google.rpc.Code, not a osmia.defs.v1.Retry",
+		},
+		{
+			name: "a schema whose code fallback retry is not osmia.defs.v1.Retry",
+			edit: edit(reasonsSchemaFile, "message CodeFallback {\n  // The gRPC code. It must not be OK, and must be unique in code_fallbacks.\n  google.rpc.Code code = 1;\n  // When the official SDK sends the request again.\n  Retry retry = 2;", "message CodeFallback {\n  // The gRPC code. It must not be OK, and must be unique in code_fallbacks.\n  google.rpc.Code code = 1;\n  // When the official SDK sends the request again.\n  google.rpc.Code retry = 2;"),
+			want: "defs/reasons.txtpb: the field osmia.defs.v1.CodeFallback.retry must be a osmia.defs.v1.Retry, not a google.rpc.Code",
+		},
+		{
+			name: "a schema whose other_code_fallback is not osmia.defs.v1.Retry",
+			edit: edit(reasonsSchemaFile, "Retry other_code_fallback = 5;", "google.rpc.Code other_code_fallback = 5;"),
+			want: "defs/reasons.txtpb: the field osmia.defs.v1.ReasonList.other_code_fallback must be a osmia.defs.v1.Retry, not a google.rpc.Code",
 		},
 		{
 			name: "a schema with no field for the situation",

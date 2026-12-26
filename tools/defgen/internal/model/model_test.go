@@ -127,19 +127,26 @@ func TestLoadEmptyDefs(t *testing.T) {
 	})
 }
 
-func TestCodeFallbacks(t *testing.T) {
-	if got := codeFallbackCount(); got != 4 {
-		t.Fatalf("codeFallbackCount() = %d, want 4", got)
+func TestRetrySubsetsAreDisjointWhereRequired(t *testing.T) {
+	cases := []struct {
+		name     string
+		wantErr  bool
+		wantFall bool
+	}{
+		{"RETRY_UNSPECIFIED", false, false},
+		{"RETRY_ALWAYS", true, true},
+		{"RETRY_IF_IDEMPOTENCY_KEY", true, true},
+		{"RETRY_WITH_NEW_TOKEN", true, false},
+		{"RETRY_NEVER", true, true},
+		{"RETRY_SAFE_OR_IDEMPOTENT", false, true},
 	}
-	seen := map[string]bool{}
-	for _, fb := range codeFallbacks {
-		if fb.code == "" || fb.code == "OK" || fb.retry == "" {
-			t.Errorf("invalid fallback entry %+v", fb)
+	for _, tc := range cases {
+		if got := isErrorRetry(tc.name); got != tc.wantErr {
+			t.Errorf("isErrorRetry(%q) = %v, want %v", tc.name, got, tc.wantErr)
 		}
-		if seen[fb.code] {
-			t.Errorf("duplicate fallback gRPC code %q", fb.code)
+		if got := isFallbackRetry(tc.name); got != tc.wantFall {
+			t.Errorf("isFallbackRetry(%q) = %v, want %v", tc.name, got, tc.wantFall)
 		}
-		seen[fb.code] = true
 	}
 }
 

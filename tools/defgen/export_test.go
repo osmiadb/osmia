@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/version"
 	"github.com/osmiadb/osmia/tools/defgen/internal/emitspec"
 	"github.com/osmiadb/osmia/tools/defgen/internal/emittm"
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
@@ -22,7 +23,7 @@ import (
 
 func exportRepoOutputs(t *testing.T) outputs {
 	t.Helper()
-	_, got, err := emitBundle(os.DirFS(repoDir), repoSchemas)
+	_, got, err := emitBundle(os.DirFS(repoDir), repoSchemas, version.String())
 	if err != nil {
 		t.Fatalf("emitBundle failed: %v", err)
 	}
@@ -304,7 +305,7 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 	replace(t, dir, "defs/reservedwords.txtpb", "words {\n  name: \"ALL\"\n}", "words {\n  name: \"ALL\"\n}\nretired: \"OLD_RESERVED_WORD\"")
 
 	files, _ := schemasOf(t, dir)
-	_, got, err := emitBundle(os.DirFS(dir), files)
+	_, got, err := emitBundle(os.DirFS(dir), files, version.String())
 	if err != nil {
 		t.Fatalf("emitBundle: %v", err)
 	}
@@ -328,12 +329,18 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 			t.Errorf("%s is missing list %q", emitspec.FileName, name)
 		}
 	}
+	if spec.SchemaVersion != emitspec.SchemaVersion {
+		t.Errorf("schema_version = %d, want %d", spec.SchemaVersion, emitspec.SchemaVersion)
+	}
+	if spec.Version != version.String() {
+		t.Errorf("version = %q, want %q", spec.Version, version.String())
+	}
 	reasonsMap, ok := spec.Lists["reasons"].(map[string]any)
 	if !ok {
 		t.Fatalf("lists.reasons = %T, want map[string]any", spec.Lists["reasons"])
 	}
-	if gotOther, _ := reasonsMap["other_code_fallback"].(string); gotOther != model.OtherCodeFallback {
-		t.Errorf("lists.reasons.other_code_fallback = %q, want %q", gotOther, model.OtherCodeFallback)
+	if gotOther, _ := reasonsMap["other_code_fallback"].(string); gotOther != "RETRY_NEVER" {
+		t.Errorf("lists.reasons.other_code_fallback = %q, want RETRY_NEVER", gotOther)
 	}
 	bundle, err := model.Load(os.DirFS(dir), files)
 	if err != nil {
@@ -343,15 +350,24 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 	if !ok {
 		t.Fatal("bundle missing reasons list")
 	}
+	wantPairs := []struct{ code, retry string }{
+		{"ABORTED", "RETRY_ALWAYS"},
+		{"UNAVAILABLE", "RETRY_SAFE_OR_IDEMPOTENT"},
+		{"UNKNOWN", "RETRY_IF_IDEMPOTENCY_KEY"},
+		{"DEADLINE_EXCEEDED", "RETRY_IF_IDEMPOTENCY_KEY"},
+	}
 	fbs, _ := reasonsMap["code_fallbacks"].([]any)
 	wantFallbacks := reasons.Fallbacks()
-	if len(fbs) != len(wantFallbacks) {
-		t.Errorf("len(lists.reasons.code_fallbacks) = %d, want %d", len(fbs), len(wantFallbacks))
+	if len(fbs) != len(wantFallbacks) || len(fbs) != len(wantPairs) {
+		t.Errorf("len(lists.reasons.code_fallbacks) = %d, model = %d, want %d", len(fbs), len(wantFallbacks), len(wantPairs))
 	} else {
 		for i, rawFB := range fbs {
 			fb, _ := rawFB.(map[string]any)
 			if fb["code"] != wantFallbacks[i].Code() || fb["retry"] != wantFallbacks[i].Retry().Name() {
 				t.Errorf("lists.reasons.code_fallbacks[%d] = %v, want (%s, %s)", i, fb, wantFallbacks[i].Code(), wantFallbacks[i].Retry().Name())
+			}
+			if fb["code"] != wantPairs[i].code || fb["retry"] != wantPairs[i].retry {
+				t.Errorf("lists.reasons.code_fallbacks[%d] = %v, want (%s, %s)", i, fb, wantPairs[i].code, wantPairs[i].retry)
 			}
 		}
 	}
@@ -450,6 +466,28 @@ func TestExportDeterministicAndCLI(t *testing.T) {
 	if code := run([]string{"-check", "-export", t.TempDir()}, &usageOut); code != exitUsage {
 		t.Errorf("run(-check -export) = %d, want %d", code, exitUsage)
 	}
+	for _, args := range [][]string{
+		{"-version", "1.2.3"},
+		{"-version", "0.0.0"},
+		{"-version", ""},
+		{"-check", "-version", "1.2.3"},
+		{"-export", "", "-version", "1.2.3"},
+	} {
+		usageOut.Reset()
+		if code := run(args, &usageOut); code != exitUsage || !strings.Contains(usageOut.String(), "-version requires -export") {
+			t.Errorf("run(%v) = (%d, %q), want (%d, mentioning -version requires -export)", args, code, usageOut.String(), exitUsage)
+		}
+	}
+	for _, bad := range []string{"", "v1.2.3", "01.2.3", "1.02.3", "1.2.03", "1.2", "1.2.3.4", "1.2.3-rc.1", "1.2.3+meta", "1.a.3", " 1.2.3", "1.2.3 "} {
+		badOutDir := filepath.Join(t.TempDir(), "badver")
+		usageOut.Reset()
+		if code := run([]string{"-export", badOutDir, "-version", bad}, &usageOut); code != exitUsage || !strings.Contains(usageOut.String(), "invalid -version") {
+			t.Errorf("run(-export -version %q) = (%d, %q), want (%d, mentioning invalid -version)", bad, code, usageOut.String(), exitUsage)
+		}
+		if _, err := os.Stat(badOutDir); !os.IsNotExist(err) {
+			t.Errorf("run(-export -version %q) created output dir: err=%v", bad, err)
+		}
+	}
 
 	outDir := filepath.Join(t.TempDir(), "exported")
 	code, out := runDefgen(t, freshDir, "-export", outDir)
@@ -463,6 +501,49 @@ func TestExportDeterministicAndCLI(t *testing.T) {
 		}
 		if len(data) == 0 {
 			t.Errorf("exported %s is empty", name)
+		}
+	}
+	var defaultSpec emitspec.SpecExport
+	defaultRaw, err := os.ReadFile(filepath.Join(outDir, emitspec.FileName))
+	if err != nil {
+		t.Fatalf("read default %s: %v", emitspec.FileName, err)
+	}
+	if err := json.Unmarshal(defaultRaw, &defaultSpec); err != nil {
+		t.Fatalf("unmarshal default %s: %v", emitspec.FileName, err)
+	}
+	if defaultSpec.SchemaVersion != emitspec.SchemaVersion || defaultSpec.Version != version.String() {
+		t.Errorf("default export header = (schema_version=%d, version=%q), want (%d, %q)", defaultSpec.SchemaVersion, defaultSpec.Version, emitspec.SchemaVersion, version.String())
+	}
+
+	verDir1 := filepath.Join(t.TempDir(), "ver1")
+	verDir2 := filepath.Join(t.TempDir(), "ver2")
+	for _, d := range []string{verDir1, verDir2} {
+		code, out = runDefgen(t, freshDir, "-export", d, "-version", "1.2.3")
+		if code != 0 {
+			t.Fatalf("defgen -export -version 1.2.3 failed with %d:\n%s", code, out)
+		}
+	}
+	verRaw1, err := os.ReadFile(filepath.Join(verDir1, emitspec.FileName))
+	if err != nil {
+		t.Fatalf("read ver1 %s: %v", emitspec.FileName, err)
+	}
+	verRaw2, err := os.ReadFile(filepath.Join(verDir2, emitspec.FileName))
+	if err != nil {
+		t.Fatalf("read ver2 %s: %v", emitspec.FileName, err)
+	}
+	if !bytes.Equal(verRaw1, verRaw2) {
+		t.Errorf("versioned %s output is not byte-identical across runs", emitspec.FileName)
+	}
+	var verSpec emitspec.SpecExport
+	if err := json.Unmarshal(verRaw1, &verSpec); err != nil {
+		t.Fatalf("unmarshal versioned %s: %v", emitspec.FileName, err)
+	}
+	if verSpec.SchemaVersion != emitspec.SchemaVersion || verSpec.Version != "1.2.3" {
+		t.Errorf("versioned export header = (schema_version=%d, version=%q), want (%d, %q)", verSpec.SchemaVersion, verSpec.Version, emitspec.SchemaVersion, "1.2.3")
+	}
+	for _, valid := range []string{"0.0.0", "0.1.0", "2.10.30"} {
+		if !isCanonicalSemVer(valid) {
+			t.Errorf("isCanonicalSemVer(%q) = false, want true", valid)
 		}
 	}
 

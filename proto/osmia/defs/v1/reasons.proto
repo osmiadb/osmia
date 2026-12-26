@@ -15,6 +15,20 @@ message ReasonList {
   // again. An old program, an alert, or a dashboard would read a new item
   // with such a name with the meaning of the old item.
   repeated string retired = 3;
+  // The fallback retry policies for gRPC codes when the error is not listed
+  // in errors, or when the response has no matching reason and code pair.
+  repeated CodeFallback code_fallbacks = 4;
+  // The fallback retry policy for gRPC codes not listed in code_fallbacks.
+  Retry other_code_fallback = 5;
+}
+
+// CodeFallback pairs a gRPC code with the fallback Retry policy used when no
+// entry in errors matches the response's reason and code pair.
+message CodeFallback {
+  // The gRPC code. It must not be OK, and must be unique in code_fallbacks.
+  google.rpc.Code code = 1;
+  // When the official SDK sends the request again.
+  Retry retry = 2;
 }
 
 // Reason is one error that the server returns.
@@ -42,6 +56,8 @@ enum Retry {
   RETRY_WITH_NEW_TOKEN = 3;
   // Does not retry
   RETRY_NEVER = 4;
+  // Retries when the request has an `idempotency_key`, is read-only or `dry_run`, or calls `Extend`, `Watch`, or `Consume`; does not retry `Control` or `ControlJob`
+  RETRY_SAFE_OR_IDEMPOTENT = 5;
 }
 
 // MetadataField is one field of the metadata of google.rpc.ErrorInfo.

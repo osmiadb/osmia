@@ -22,6 +22,9 @@ import (
 // FileName is the output file name of the generated JSON specification bundle.
 const FileName = "osmia-spec.json"
 
+// SchemaVersion is the schema version of osmia-spec.json.
+const SchemaVersion uint32 = 1
+
 const (
 	publicAPIPackage = "osmia.v1"
 	testServiceProto = "osmia/v1/test_service.proto"
@@ -29,9 +32,11 @@ const (
 
 // SpecExport is the top-level osmia-spec.json structure.
 type SpecExport struct {
-	Lists map[string]any `json:"lists"`
-	Enums []EnumExport   `json:"enums"`
-	API   APIExport      `json:"api"`
+	SchemaVersion uint32         `json:"schema_version"`
+	Version       string         `json:"version"`
+	Lists         map[string]any `json:"lists"`
+	Enums         []EnumExport   `json:"enums"`
+	API           APIExport      `json:"api"`
 }
 
 // APIExport describes the public osmia.v1 protobuf contract.
@@ -95,12 +100,6 @@ type EnumExport struct {
 	Values      []EnumValueExport `json:"values"`
 }
 
-// CodeFallbackExport pairs a gRPC code name with its fallback retry policy.
-type CodeFallbackExport struct {
-	Code  string `json:"code"`
-	Retry string `json:"retry"`
-}
-
 // EnumValueExport describes one protobuf enum value.
 type EnumValueExport struct {
 	Name        string `json:"name"`
@@ -109,8 +108,8 @@ type EnumValueExport struct {
 	Description string `json:"description,omitempty"`
 }
 
-// Emit builds osmia-spec.json bytes from b.
-func Emit(b *model.Bundle) ([]byte, error) {
+// Emit builds osmia-spec.json bytes from b with the given SemVer version.
+func Emit(b *model.Bundle, specVersion string) ([]byte, error) {
 	if !b.HasSchemas() {
 		return nil, fmt.Errorf("missing compiled protobuf schemas for %s", FileName)
 	}
@@ -139,21 +138,6 @@ func Emit(b *model.Bundle) ([]byte, error) {
 		if err := json.Unmarshal(rawBytes, &val); err != nil {
 			return nil, fmt.Errorf("%s: decode json: %w", doc.Path(), err)
 		}
-		if doc.Name() == "reasons" {
-			if r, ok := b.Reasons(); ok {
-				m, ok := val.(map[string]any)
-				if !ok {
-					return nil, fmt.Errorf("%s: decoded json is %T, want object", doc.Path(), val)
-				}
-				fallbacks := r.Fallbacks()
-				fbs := make([]CodeFallbackExport, 0, len(fallbacks))
-				for _, fb := range fallbacks {
-					fbs = append(fbs, CodeFallbackExport{Code: fb.Code(), Retry: fb.Retry().Name()})
-				}
-				m["code_fallbacks"] = fbs
-				m["other_code_fallback"] = r.FallbackOther().Name()
-			}
-		}
 		exportedLists[doc.Name()] = val
 	}
 
@@ -172,9 +156,11 @@ func Emit(b *model.Bundle) ([]byte, error) {
 	}
 
 	out, err := json.MarshalIndent(SpecExport{
-		Lists: exportedLists,
-		Enums: exportedEnums,
-		API:   api,
+		SchemaVersion: SchemaVersion,
+		Version:       specVersion,
+		Lists:         exportedLists,
+		Enums:         exportedEnums,
+		API:           api,
 	}, "", "  ")
 	if err != nil {
 		return nil, err

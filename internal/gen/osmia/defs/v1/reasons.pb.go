@@ -36,6 +36,8 @@ const (
 	Retry_RETRY_WITH_NEW_TOKEN Retry = 3
 	// Does not retry
 	Retry_RETRY_NEVER Retry = 4
+	// Retries when the request has an `idempotency_key`, is read-only or `dry_run`, or calls `Extend`, `Watch`, or `Consume`; does not retry `Control` or `ControlJob`
+	Retry_RETRY_SAFE_OR_IDEMPOTENT Retry = 5
 )
 
 // Enum value maps for Retry.
@@ -46,6 +48,7 @@ var (
 		2: "RETRY_IF_IDEMPOTENCY_KEY",
 		3: "RETRY_WITH_NEW_TOKEN",
 		4: "RETRY_NEVER",
+		5: "RETRY_SAFE_OR_IDEMPOTENT",
 	}
 	Retry_value = map[string]int32{
 		"RETRY_UNSPECIFIED":        0,
@@ -53,6 +56,7 @@ var (
 		"RETRY_IF_IDEMPOTENCY_KEY": 2,
 		"RETRY_WITH_NEW_TOKEN":     3,
 		"RETRY_NEVER":              4,
+		"RETRY_SAFE_OR_IDEMPOTENT": 5,
 	}
 )
 
@@ -94,9 +98,14 @@ type ReasonList struct {
 	// The names that items of the list had before, and that no item can take
 	// again. An old program, an alert, or a dashboard would read a new item
 	// with such a name with the meaning of the old item.
-	Retired       []string `protobuf:"bytes,3,rep,name=retired,proto3" json:"retired,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Retired []string `protobuf:"bytes,3,rep,name=retired,proto3" json:"retired,omitempty"`
+	// The fallback retry policies for gRPC codes when the error is not listed
+	// in errors, or when the response has no matching reason and code pair.
+	CodeFallbacks []*CodeFallback `protobuf:"bytes,4,rep,name=code_fallbacks,json=codeFallbacks,proto3" json:"code_fallbacks,omitempty"`
+	// The fallback retry policy for gRPC codes not listed in code_fallbacks.
+	OtherCodeFallback Retry `protobuf:"varint,5,opt,name=other_code_fallback,json=otherCodeFallback,proto3,enum=osmia.defs.v1.Retry" json:"other_code_fallback,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ReasonList) Reset() {
@@ -150,6 +159,76 @@ func (x *ReasonList) GetRetired() []string {
 	return nil
 }
 
+func (x *ReasonList) GetCodeFallbacks() []*CodeFallback {
+	if x != nil {
+		return x.CodeFallbacks
+	}
+	return nil
+}
+
+func (x *ReasonList) GetOtherCodeFallback() Retry {
+	if x != nil {
+		return x.OtherCodeFallback
+	}
+	return Retry_RETRY_UNSPECIFIED
+}
+
+// CodeFallback pairs a gRPC code with the fallback Retry policy used when no
+// entry in errors matches the response's reason and code pair.
+type CodeFallback struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The gRPC code. It must not be OK, and must be unique in code_fallbacks.
+	Code code.Code `protobuf:"varint,1,opt,name=code,proto3,enum=google.rpc.Code" json:"code,omitempty"`
+	// When the official SDK sends the request again.
+	Retry         Retry `protobuf:"varint,2,opt,name=retry,proto3,enum=osmia.defs.v1.Retry" json:"retry,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CodeFallback) Reset() {
+	*x = CodeFallback{}
+	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CodeFallback) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CodeFallback) ProtoMessage() {}
+
+func (x *CodeFallback) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CodeFallback.ProtoReflect.Descriptor instead.
+func (*CodeFallback) Descriptor() ([]byte, []int) {
+	return file_osmia_defs_v1_reasons_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *CodeFallback) GetCode() code.Code {
+	if x != nil {
+		return x.Code
+	}
+	return code.Code(0)
+}
+
+func (x *CodeFallback) GetRetry() Retry {
+	if x != nil {
+		return x.Retry
+	}
+	return Retry_RETRY_UNSPECIFIED
+}
+
 // Reason is one error that the server returns.
 type Reason struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -168,7 +247,7 @@ type Reason struct {
 
 func (x *Reason) Reset() {
 	*x = Reason{}
-	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[1]
+	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -180,7 +259,7 @@ func (x *Reason) String() string {
 func (*Reason) ProtoMessage() {}
 
 func (x *Reason) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[1]
+	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -193,7 +272,7 @@ func (x *Reason) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Reason.ProtoReflect.Descriptor instead.
 func (*Reason) Descriptor() ([]byte, []int) {
-	return file_osmia_defs_v1_reasons_proto_rawDescGZIP(), []int{1}
+	return file_osmia_defs_v1_reasons_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Reason) GetName() string {
@@ -246,7 +325,7 @@ type MetadataField struct {
 
 func (x *MetadataField) Reset() {
 	*x = MetadataField{}
-	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[2]
+	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -258,7 +337,7 @@ func (x *MetadataField) String() string {
 func (*MetadataField) ProtoMessage() {}
 
 func (x *MetadataField) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[2]
+	mi := &file_osmia_defs_v1_reasons_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -271,7 +350,7 @@ func (x *MetadataField) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetadataField.ProtoReflect.Descriptor instead.
 func (*MetadataField) Descriptor() ([]byte, []int) {
-	return file_osmia_defs_v1_reasons_proto_rawDescGZIP(), []int{2}
+	return file_osmia_defs_v1_reasons_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *MetadataField) GetName() string {
@@ -313,12 +392,17 @@ var File_osmia_defs_v1_reasons_proto protoreflect.FileDescriptor
 
 const file_osmia_defs_v1_reasons_proto_rawDesc = "" +
 	"\n" +
-	"\x1bosmia/defs/v1/reasons.proto\x12\rosmia.defs.v1\x1a\x15google/rpc/code.proto\"\x9c\x01\n" +
+	"\x1bosmia/defs/v1/reasons.proto\x12\rosmia.defs.v1\x1a\x15google/rpc/code.proto\"\xa6\x02\n" +
 	"\n" +
 	"ReasonList\x12-\n" +
 	"\x06errors\x18\x01 \x03(\v2\x15.osmia.defs.v1.ReasonR\x06errors\x12E\n" +
 	"\x0fmetadata_fields\x18\x02 \x03(\v2\x1c.osmia.defs.v1.MetadataFieldR\x0emetadataFields\x12\x18\n" +
-	"\aretired\x18\x03 \x03(\tR\aretired\"\x8c\x01\n" +
+	"\aretired\x18\x03 \x03(\tR\aretired\x12B\n" +
+	"\x0ecode_fallbacks\x18\x04 \x03(\v2\x1b.osmia.defs.v1.CodeFallbackR\rcodeFallbacks\x12D\n" +
+	"\x13other_code_fallback\x18\x05 \x01(\x0e2\x14.osmia.defs.v1.RetryR\x11otherCodeFallback\"`\n" +
+	"\fCodeFallback\x12$\n" +
+	"\x04code\x18\x01 \x01(\x0e2\x10.google.rpc.CodeR\x04code\x12*\n" +
+	"\x05retry\x18\x02 \x01(\x0e2\x14.osmia.defs.v1.RetryR\x05retry\"\x8c\x01\n" +
 	"\x06Reason\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12$\n" +
 	"\x04code\x18\x02 \x01(\x0e2\x10.google.rpc.CodeR\x04code\x12\x1c\n" +
@@ -329,13 +413,14 @@ const file_osmia_defs_v1_reasons_proto_rawDesc = "" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x18\n" +
 	"\areasons\x18\x03 \x03(\tR\areasons\x12*\n" +
 	"\x11errors_with_field\x18\x04 \x01(\tR\x0ferrorsWithField\x12\x16\n" +
-	"\x06values\x18\x05 \x03(\tR\x06values*y\n" +
+	"\x06values\x18\x05 \x03(\tR\x06values*\x97\x01\n" +
 	"\x05Retry\x12\x15\n" +
 	"\x11RETRY_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fRETRY_ALWAYS\x10\x01\x12\x1c\n" +
 	"\x18RETRY_IF_IDEMPOTENCY_KEY\x10\x02\x12\x18\n" +
 	"\x14RETRY_WITH_NEW_TOKEN\x10\x03\x12\x0f\n" +
-	"\vRETRY_NEVER\x10\x04B\xb3\x01\n" +
+	"\vRETRY_NEVER\x10\x04\x12\x1c\n" +
+	"\x18RETRY_SAFE_OR_IDEMPOTENT\x10\x05B\xb3\x01\n" +
 	"\x11com.osmia.defs.v1B\fReasonsProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (
@@ -351,24 +436,29 @@ func file_osmia_defs_v1_reasons_proto_rawDescGZIP() []byte {
 }
 
 var file_osmia_defs_v1_reasons_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_osmia_defs_v1_reasons_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_osmia_defs_v1_reasons_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_osmia_defs_v1_reasons_proto_goTypes = []any{
 	(Retry)(0),            // 0: osmia.defs.v1.Retry
 	(*ReasonList)(nil),    // 1: osmia.defs.v1.ReasonList
-	(*Reason)(nil),        // 2: osmia.defs.v1.Reason
-	(*MetadataField)(nil), // 3: osmia.defs.v1.MetadataField
-	(code.Code)(0),        // 4: google.rpc.Code
+	(*CodeFallback)(nil),  // 2: osmia.defs.v1.CodeFallback
+	(*Reason)(nil),        // 3: osmia.defs.v1.Reason
+	(*MetadataField)(nil), // 4: osmia.defs.v1.MetadataField
+	(code.Code)(0),        // 5: google.rpc.Code
 }
 var file_osmia_defs_v1_reasons_proto_depIdxs = []int32{
-	2, // 0: osmia.defs.v1.ReasonList.errors:type_name -> osmia.defs.v1.Reason
-	3, // 1: osmia.defs.v1.ReasonList.metadata_fields:type_name -> osmia.defs.v1.MetadataField
-	4, // 2: osmia.defs.v1.Reason.code:type_name -> google.rpc.Code
-	0, // 3: osmia.defs.v1.Reason.retry:type_name -> osmia.defs.v1.Retry
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	3, // 0: osmia.defs.v1.ReasonList.errors:type_name -> osmia.defs.v1.Reason
+	4, // 1: osmia.defs.v1.ReasonList.metadata_fields:type_name -> osmia.defs.v1.MetadataField
+	2, // 2: osmia.defs.v1.ReasonList.code_fallbacks:type_name -> osmia.defs.v1.CodeFallback
+	0, // 3: osmia.defs.v1.ReasonList.other_code_fallback:type_name -> osmia.defs.v1.Retry
+	5, // 4: osmia.defs.v1.CodeFallback.code:type_name -> google.rpc.Code
+	0, // 5: osmia.defs.v1.CodeFallback.retry:type_name -> osmia.defs.v1.Retry
+	5, // 6: osmia.defs.v1.Reason.code:type_name -> google.rpc.Code
+	0, // 7: osmia.defs.v1.Reason.retry:type_name -> osmia.defs.v1.Retry
+	8, // [8:8] is the sub-list for method output_type
+	8, // [8:8] is the sub-list for method input_type
+	8, // [8:8] is the sub-list for extension type_name
+	8, // [8:8] is the sub-list for extension extendee
+	0, // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_osmia_defs_v1_reasons_proto_init() }
@@ -382,7 +472,7 @@ func file_osmia_defs_v1_reasons_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_defs_v1_reasons_proto_rawDesc), len(file_osmia_defs_v1_reasons_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   3,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

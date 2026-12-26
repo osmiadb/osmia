@@ -71,20 +71,20 @@ type modelEntry struct {
 func TestHistoryPendingCountAndHotKeyQueueCompaction(t *testing.T) {
 	h := NewCommitHistoryWithBudget(0, 10)
 	h.RecordPending(logentry.NewTicket(1, 1), points("\x01a", "\x01b"))
-	if h.Size() != 4 || h.conflict.limited != 0 || h.pendingCountLocked() != 1 {
-		t.Fatalf("after 4B pending: size=%d limited=%d pending=%d, want 4, 0, 1", h.Size(), h.conflict.limited, h.pendingCountLocked())
+	if h.Size() != 4 || h.conflict.limited != 0 || pendingCount(h.pending) != 1 {
+		t.Fatalf("after 4B pending: size=%d limited=%d pending=%d, want 4, 0, 1", h.Size(), h.conflict.limited, pendingCount(h.pending))
 	}
 	h.RecordPending(logentry.NewTicket(1, 2), points("\x01cdefg"))
-	if h.Size() != 10 || h.conflict.limited != 0 || h.pendingCountLocked() != 2 {
-		t.Fatalf("after 10B pending: size=%d limited=%d pending=%d, want 10, 0, 2", h.Size(), h.conflict.limited, h.pendingCountLocked())
+	if h.Size() != 10 || h.conflict.limited != 0 || pendingCount(h.pending) != 2 {
+		t.Fatalf("after 10B pending: size=%d limited=%d pending=%d, want 10, 0, 2", h.Size(), h.conflict.limited, pendingCount(h.pending))
 	}
 	h.RecordPending(logentry.NewTicket(1, 3), points("\x01g"))
 	if h.Size() > 10 || h.conflict.limited < 1 {
-		t.Fatalf("after 12B pending: size=%d limited=%d pending=%d, want size<=10 and limited>=1", h.Size(), h.conflict.limited, h.pendingCountLocked())
+		t.Fatalf("after 12B pending: size=%d limited=%d pending=%d, want size<=10 and limited>=1", h.Size(), h.conflict.limited, pendingCount(h.pending))
 	}
 	h.RecordPending(logentry.NewTicket(1, 4), points("\x01hijklmnopq"))
-	if h.Size() != 0 || h.conflict.limited != 4 || h.backfill.limited != 4 || h.pendingCountLocked() != 0 {
-		t.Fatalf("after 11B entry: size=%d limited=(%d,%d) pending=%d, want 0, (4,4), 0", h.Size(), h.conflict.limited, h.backfill.limited, h.pendingCountLocked())
+	if h.Size() != 0 || h.conflict.limited != 4 || h.backfill.limited != 4 || pendingCount(h.pending) != 0 {
+		t.Fatalf("after 11B entry: size=%d limited=(%d,%d) pending=%d, want 0, (4,4), 0", h.Size(), h.conflict.limited, h.backfill.limited, pendingCount(h.pending))
 	}
 
 	hot := NewCommitHistory(0)
@@ -100,18 +100,18 @@ func TestHistoryPendingCountAndHotKeyQueueCompaction(t *testing.T) {
 		memory = max(memory, hot.memoryLocked())
 	}
 	wantSize := int64(len("the-hot-key"))
-	if hot.Size() != wantSize || hot.conflict.limited != 0 || hot.pendingCountLocked() != 0 {
-		t.Fatalf("history size=%d limited=%d pending=%d, want %d, 0, 0", hot.Size(), hot.conflict.limited, hot.pendingCountLocked(), wantSize)
+	if hot.Size() != wantSize || hot.conflict.limited != 0 || pendingCount(hot.pending) != 0 {
+		t.Fatalf("history size=%d limited=%d pending=%d, want %d, 0, 0", hot.Size(), hot.conflict.limited, pendingCount(hot.pending), wantSize)
 	}
 	if segs != 1 || memory > 8192 {
 		t.Fatalf("segments reached %d and memory %d bytes, want 1 and at most 8192", segs, memory)
 	}
 }
 
-func (c *CommitHistory) pendingCountLocked() int {
+func pendingCount(segments []pendingSegment) int {
 	total := 0
-	for i := range c.pending {
-		total += c.pending[i].liveCount()
+	for i := range segments {
+		total += segments[i].liveCount()
 	}
 	return total
 }

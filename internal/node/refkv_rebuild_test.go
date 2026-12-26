@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
-	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -88,7 +87,7 @@ func TestRebuildCopiesEveryRowDataSpanOfASharedTable(t *testing.T) {
 	}
 	slices.SortFunc(rows, func(a, b stateEntry) int { return bytes.Compare(a.key, b.key) })
 
-	store, err := refkv.Open(vfs.NewMem(), refkv.Dir, kv.Options{Clock: clock.Real{}}, sortedState(rows), memlimit.NewBudget(0).Reservation())
+	store, err := refkv.Open(vfs.NewMem(), refkv.Dir, kv.Options{Clock: clock.Real{}}, sortedState(rows))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

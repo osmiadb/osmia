@@ -388,7 +388,7 @@ func startControlled(t *testing.T, args []string) (*process, func(req string)) {
 
 // startAsked starts the test-only osmia binary as startControlled does. Its
 // function also returns the response to the request.
-func startAsked(t *testing.T, args []string) (*process, func(req string) map[string]any) {
+func startAsked(t *testing.T, args []string, env ...string) (*process, func(req string) map[string]any) {
 	t.Helper()
 	if slices.Contains(args, "--in-memory") {
 		recordServerConfig(t, configInMemory)
@@ -396,7 +396,8 @@ func startAsked(t *testing.T, args []string) (*process, func(req string) map[str
 		recordServerConfig(t, configSingleNode)
 	}
 	ln, path := listenControl(t)
-	p := startOsmiaTest(t, args, []string{controlEnv + "=" + path})
+	childEnv := append(slices.Clone(env), controlEnv+"="+path)
+	p := startOsmiaTest(t, args, childEnv)
 	conn := acceptFrom(t, ln, p)
 	t.Cleanup(func() {
 		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, syscall.EPIPE) {

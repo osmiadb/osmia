@@ -204,3 +204,46 @@ func TestMemtablesFloorByBudget(t *testing.T) {
 		t.Fatalf("512 MiB budget with 64 MiB reservation: memtables limit = %d, want ~88.6 MiB", got)
 	}
 }
+
+func TestHistoryLimitByBudget(t *testing.T) {
+	const mib = int64(1 << 20)
+	for _, n := range []int64{0, -1, math.MaxInt64} {
+		b := NewBudget(n)
+		if lim := b.HistoryLimit(); lim.IsSome() {
+			t.Fatalf("NewBudget(%d).HistoryLimit() = %v, want None", n, lim)
+		}
+	}
+	for _, tc := range []struct {
+		budget int64
+		want   int64
+	}{
+		{budget: 64 * mib, want: 16 * mib},
+		{budget: 128 * mib, want: 16 * mib},
+		{budget: 256 * mib, want: 32 * mib},
+		{budget: 512 * mib, want: 64 * mib},
+		{budget: 1024 * mib, want: 128 * mib},
+		{budget: 2048 * mib, want: 256 * mib},
+	} {
+		b := NewBudget(tc.budget)
+		got, ok := b.HistoryLimit().Get()
+		if !ok || got != tc.want {
+			t.Fatalf("budget %d: HistoryLimit() = (%d, %t), want (%d, true)", tc.budget, got, ok, tc.want)
+		}
+	}
+	// A full 64 MiB history reservation at G = 512 MiB leaves ~88.6 MiB for memtables.
+	b := NewBudget(512 * mib)
+	histCap, ok := b.HistoryLimit().Get()
+	if !ok {
+		t.Fatal("512 MiB budget returned no HistoryLimit")
+	}
+	r := b.Reservation()
+	r.Set(histCap)
+	got := b.Memtables().Limit()
+	r.Close()
+	memShare := int64(128 * mib)
+	pooled := int64(208 * mib)
+	wantExact := memShare - int64(float64(memShare)*(float64(histCap)/float64(pooled)))
+	if got != wantExact {
+		t.Fatalf("512 MiB budget with full HistoryLimit (%d): memtables limit = %d, want %d (~88.6 MiB)", histCap, got, wantExact)
+	}
+}

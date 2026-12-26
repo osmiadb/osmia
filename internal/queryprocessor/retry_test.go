@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -577,5 +578,41 @@ func TestBatchSeatWaitSubtractedFromFallbackAndFailLong(t *testing.T) {
 				wantN(10*concurrentRuns + 1)
 			})
 		})
+	}
+}
+
+// A batch exceeding short_batch_limit whose commit encounters HistoryLimit on
+// every attempt fails with TX_CONFLICT after concurrentRuns attempts and
+// increments osmia_tx_history_limit_conflicts_total{kind="BATCH_TX"}.
+func TestLongBatchHistoryLimitFailsWithTxConflict(t *testing.T) {
+	clk := &fixedClock{t0}
+	metrics := newRecordedMetrics()
+	l := startW(t, clk, metrics)
+	base := &countingAloneAdj{testAdjudicator: l.adj.(*testAdjudicator)}
+	l.adj = &abortingAdjudicator{
+		Adjudicator: base,
+		reason:      commitrequest.HistoryLimit,
+		last:        func() logentry.LSN { return mustReadLSN(t, l.journal) },
+	}
+	runs := 0
+	fit := func([]exec.Result) error {
+		runs++
+		clk.now = clk.now.Add(shortBatch)
+		return nil
+	}
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{addOne}, fit, nil)
+	wantReason(t, "long batch under history drop", err, reasons.TxConflict)
+	if runs != concurrentRuns {
+		t.Fatalf("runs = %d, want %d", runs, concurrentRuns)
+	}
+	if got := base.aloneCalls.Load(); got != 0 {
+		t.Fatalf("Adjudicator.Alone called %d times, want 0", got)
+	}
+	if metrics.conflicts[kindBatch] != concurrentRuns || metrics.limited[kindBatch] != concurrentRuns {
+		t.Fatalf("metrics conflicts=%v limited=%v, want %d and %d for %s",
+			metrics.conflicts, metrics.limited, concurrentRuns, concurrentRuns, kindBatch)
+	}
+	if got := nOfW(t, l); !types.Equal(got, i64(0)) {
+		t.Fatalf("n = %v, want 0 (no writes committed)", got)
 	}
 }

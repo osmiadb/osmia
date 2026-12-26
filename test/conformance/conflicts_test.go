@@ -22,9 +22,9 @@ const faultBatchHold = "batch_hold"
 // startControlledIn starts the test-only osmia binary for the configuration
 // cf, as startIn starts the release binary. It returns the server, and the
 // function that sends a request on the control connection.
-func startControlledIn(t *testing.T, cf configuration) (*osmiaServer, func(req string)) {
+func startControlledIn(t *testing.T, cf configuration, env ...string) (*osmiaServer, func(req string)) {
 	t.Helper()
-	s, ask := startAskedIn(t, cf)
+	s, ask := startAskedIn(t, cf, env...)
 	return s, func(req string) {
 		t.Helper()
 		ask(req)
@@ -34,7 +34,7 @@ func startControlledIn(t *testing.T, cf configuration) (*osmiaServer, func(req s
 // startAskedIn starts the test-only osmia binary as startControlledIn does.
 // Its function that sends a request on the control connection also returns
 // the response.
-func startAskedIn(t *testing.T, cf configuration) (*osmiaServer, func(req string) map[string]any) {
+func startAskedIn(t *testing.T, cf configuration, env ...string) (*osmiaServer, func(req string) map[string]any) {
 	t.Helper()
 	recordServerConfig(t, cf)
 	args := []string{"--listen", listenAnyPort}
@@ -46,7 +46,7 @@ func startAskedIn(t *testing.T, cf configuration) (*osmiaServer, func(req string
 	case configHighAvailability:
 		t.Fatalf("startControlledIn has no server for the configuration %q", cf)
 	}
-	p, ask := startAsked(t, args)
+	p, ask := startAsked(t, args, env...)
 	ask(`{"op":"resume"}`)
 	return awaitServer(t, p), ask
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -18,8 +17,7 @@ import (
 // until Store.apply has recorded the entry's write ranges in s.history, so a
 // woken waiter never observes a clean gap before history.Add executes.
 func TestStoreWaitWakesAfterHistoryAdd(t *testing.T) {
-	budget := memlimit.NewBudget(0)
-	store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 1}, budget.Reservation())
+	store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 1})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

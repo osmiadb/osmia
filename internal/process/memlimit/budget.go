@@ -4,6 +4,8 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The parts of the working memory budget of a node that its pools take: a
@@ -34,6 +36,12 @@ const (
 	ChunksFloor = 4 << 20
 	// CachesFloor holds the warm part of the caches of a few Adjudicators.
 	CachesFloor = 8 << 20
+	// HistoryDivisor is the divisor of the node-wide cap on counted heap bytes
+	// across all commit histories.
+	HistoryDivisor = 8
+	// HistoryFloor is the smallest node-wide cap on counted heap bytes across
+	// all commit histories when a budget is set.
+	HistoryFloor = 16 << 20
 )
 
 // Budget splits the working memory budget of a node into the pools that all
@@ -41,18 +49,19 @@ const (
 // caches of the Adjudicators. Each pool has a limit, which is its part of the
 // budget, and which the pool keeps by evicting or flushing what it holds.
 //
-// The memory that no pool can give back, such as the history of the
-// committed writes, is a reservation. A reservation takes from the limit of
-// each pool in proportion to its part, so that the pools and the
-// reservations together stay within the sum of the parts. A reservation
-// never makes its owner drop anything: only the pools give memory back. The
-// limit of a pool never goes below its floor. The pool of the caches can
-// pass its limit, because an owner that is within its own part gives nothing
-// back; see Class.OverPart.
+// Memory accounted outside the pools, such as the commit histories, is a
+// reservation. A reservation takes from the limit of each pool in proportion
+// to its part, so that the pools and the reservations together stay within the
+// sum of the parts. A reservation does not itself evict its owner; commit
+// histories enforce their own node-wide cap via HistoryLimit. The limit of a
+// pool never goes below its floor. The pool of the caches can pass its limit,
+// because an owner that is within its own part gives nothing back; see
+// Class.OverPart.
 //
 // The methods of a nil Budget, of its nil Classes, and of their nil Accounts
 // are safe: a nil Class has no limit, and a nil Account counts nothing.
 type Budget struct {
+	total    int64
 	pooled   int64
 	reserved tally
 	// memtables, chunks, and caches are the pools.
@@ -85,7 +94,7 @@ func NewBudget(memoryBudget int64) *Budget {
 	if memoryBudget <= 0 || memoryBudget == math.MaxInt64 {
 		return nil
 	}
-	b := &Budget{}
+	b := &Budget{total: memoryBudget}
 	class := func(divisor, floor int64) *Class {
 		c := &Class{b: b, share: max(memoryBudget/divisor, floor), floor: floor}
 		b.pooled += c.share
@@ -140,6 +149,15 @@ func (b *Budget) Reserved() int64 {
 		return 0
 	}
 	return b.reserved.bytes.Load()
+}
+
+// HistoryLimit returns the node-wide cap on counted heap bytes across all
+// commit histories for b, or opt.None when there is no budget.
+func (b *Budget) HistoryLimit() opt.Val[int64] {
+	if b == nil {
+		return opt.None[int64]()
+	}
+	return opt.Some(max(b.total/HistoryDivisor, HistoryFloor))
 }
 
 // Limit returns the limit of c now: its part of the budget, less its part of

@@ -29,19 +29,21 @@
 //   - Applied segments whose newest monotonic publish time is strictly older
 //     than Window (330 s) are dropped on writes and by Pool's 30 s Maintenance
 //     trim task.
-//   - Dropping an applied segment (by age or by shard cap) raises limited on
-//     conflict, watchOnly, and backfill to max(limited, segment.maxLSN).
-//   - Dropping a pending segment by shard cap raises limited on conflict and
-//     backfill (AddApplied derives all watchOnly writes at apply time).
+//   - Dropping an applied segment (by age, shard cap, or node cap) raises
+//     limited on conflict, watchOnly, and backfill to max(limited, segment.maxLSN).
+//   - Dropping a pending segment (by shard cap or node cap) raises limited on
+//     conflict and backfill (AddApplied derives all watchOnly writes at apply time).
 //   - A late pending record whose ticket is absent from a full 64-entry
 //     appliedTail ring and older than the ring's oldest LSN raises limited on
 //     conflict and backfill to max(limited, lsn).
 //   - ResetWatchFloor and ResetFloor raise floor rather than limited.
 //     DropTermPending drops unapplied entries of an ended term without raising
 //     limited.
-//   - Lock ordering: callers hold CommitHistory.mu as a leaf lock; SetSizeObserver
-//     callbacks run under mu and must not block or call back into
-//     CommitHistory. Pool.mu is never held while calling CommitHistory.Trim.
+//   - Lock ordering: Pool.mu -> CommitHistory.mu -> memlimit.Account.mu;
+//     SetSizeObserver callbacks run under mu and must not block or call back
+//     into CommitHistory or its Pool. Read and write releases of
+//     CommitHistory.mu run Pool.relieve after the release when the Pool is over
+//     its limit, and Pool.mu is never held across Trim.
 //   - The package performs no map iteration or randomness. Monotonic time is
 //     clamped non-decreasing under mu so non-monotonic injected clocks never
 //     reorder segment ages.
@@ -50,7 +52,7 @@ package commithistory
 import (
 	"fmt"
 	"sort"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -152,7 +154,7 @@ func WithClock(now func() time.Time) Option {
 // leader OCC validation, post-apply Watch invalidation, and non-conflicting
 // backfill overlap detection.
 type CommitHistory struct {
-	mu                 sync.RWMutex
+	mu                 historyMutex
 	segments           []segment
 	pending            []pendingSegment
 	conflict           laneBounds
@@ -175,6 +177,8 @@ type CommitHistory struct {
 	appliedHead        int
 	endedTerm          logentry.Term
 	mem                *memlimit.Account
+	countedBytes       atomic.Int64
+	hasDroppable       atomic.Bool
 	onSize             func(int64)
 }
 
@@ -243,17 +247,29 @@ func (c *CommitHistory) memoryLocked() int64 {
 		c.pendingHeapBytes
 }
 
-func (c *CommitHistory) chargeLocked() {
-	c.mem.Set(c.memoryLocked())
-}
-
 func (c *CommitHistory) finishMutationLocked(prev int64) {
-	c.chargeLocked()
+	mem := c.memoryLocked()
+	delta := mem - c.countedBytes.Swap(mem)
+	c.hasDroppable.Store(len(c.segments) > 0 || len(c.pending) > 0)
+	c.mem.Set(mem)
+	if p := c.mu.pool; p != nil && delta != 0 {
+		p.addUsed(delta)
+	}
 	if c.onSize != nil {
 		if sz := c.totalSizeLocked(); sz != prev {
 			c.onSize(sz)
 		}
 	}
+}
+
+func (c *CommitHistory) mutate(fn func()) {
+	c.mu.Lock()
+	prev := c.totalSizeLocked()
+	defer func() {
+		c.finishMutationLocked(prev)
+		c.mu.Unlock()
+	}()
+	fn()
 }
 
 func (c *CommitHistory) dropAppliedPrefixLocked(n int) {
@@ -329,6 +345,27 @@ func (c *CommitHistory) trimExpiredLocked(now time.Time) {
 	}
 }
 
+func (c *CommitHistory) dropOldestLocked(applied bool) {
+	if applied {
+		seg := c.segments[0]
+		c.appliedKeyBytes -= seg.keyBytes
+		if !seg.empty() {
+			c.conflict.limited = max(c.conflict.limited, seg.maxLSN)
+			c.watchOnly.limited = max(c.watchOnly.limited, seg.maxLSN)
+			c.backfill.limited = max(c.backfill.limited, seg.maxLSN)
+		}
+		c.dropAppliedPrefixLocked(1)
+		return
+	}
+	ps := c.pending[0]
+	c.pendingKeyBytes -= ps.keyBytes
+	if ps.rangeCount > 0 {
+		c.conflict.limited = max(c.conflict.limited, ps.maxLSN)
+		c.backfill.limited = max(c.backfill.limited, ps.maxLSN)
+	}
+	c.dropPendingPrefixLocked(1)
+}
+
 func (c *CommitHistory) evictToBudgetLocked() {
 	for c.totalSizeLocked() > c.max {
 		hasApplied := len(c.segments) > 0
@@ -336,35 +373,14 @@ func (c *CommitHistory) evictToBudgetLocked() {
 		if !hasApplied && !hasPending {
 			break
 		}
-		if hasApplied && (!hasPending || c.segments[0].maxLSN <= c.pending[0].maxLSN) {
-			seg := c.segments[0]
-			c.appliedKeyBytes -= seg.keyBytes
-			if !seg.empty() {
-				c.conflict.limited = max(c.conflict.limited, seg.maxLSN)
-				c.watchOnly.limited = max(c.watchOnly.limited, seg.maxLSN)
-				c.backfill.limited = max(c.backfill.limited, seg.maxLSN)
-			}
-			c.dropAppliedPrefixLocked(1)
-			continue
-		}
-		ps := c.pending[0]
-		c.pendingKeyBytes -= ps.keyBytes
-		if ps.rangeCount > 0 {
-			c.conflict.limited = max(c.conflict.limited, ps.maxLSN)
-			c.backfill.limited = max(c.backfill.limited, ps.maxLSN)
-		}
-		c.dropPendingPrefixLocked(1)
+		c.dropOldestLocked(hasApplied && (!hasPending || c.segments[0].maxLSN <= c.pending[0].maxLSN))
 	}
 }
 
 // Trim drops applied segments strictly older than the retention window and
 // raises limited for conflict, watchOnly, and backfill under mu.
 func (c *CommitHistory) Trim() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	c.trimExpiredLocked(c.nowLocked())
+	c.mutate(func() { c.trimExpiredLocked(c.nowLocked()) })
 }
 
 func (c *CommitHistory) recordAppliedTicketLocked(ticket logentry.Ticket) {
@@ -401,7 +417,7 @@ func (c *CommitHistory) appliedTargetLocked(lsn logentry.LSN, term logentry.Term
 	if n := len(c.segments); n > 0 {
 		last := &c.segments[n-1]
 		spanOK := now.Sub(last.firstAt) < c.segSpan
-		sizeOK := last.empty() || estBytes == 0 || last.keyBytes+estBytes <= c.segBytes
+		sizeOK := last.empty() || estBytes == 0 || last.keyBytes+estBytes <= c.mu.pool.effectiveSegBytes(c.segBytes)
 		if spanOK && sizeOK {
 			return n - 1
 		}
@@ -416,7 +432,24 @@ func (c *CommitHistory) appliedTargetLocked(lsn logentry.LSN, term logentry.Term
 	return len(c.segments) - 1
 }
 
-func (c *CommitHistory) insertConflictRangesLocked(seg *segment, lsn logentry.LSN, writes []commitrequest.Range) {
+func (c *CommitHistory) insertKeyRangesLocked(seg *segment, lsn logentry.LSN, ws *appliedWriteSet, supersedeWatch bool, writes []keyrange.Range) {
+	beforeHeap := seg.heapBytes()
+	var delta int64
+	for _, r := range writes {
+		if r.Empty() {
+			continue
+		}
+		delta += ws.addRange(&seg.arena, &seg.spanArena, r, lsn)
+		if supersedeWatch {
+			delta += seg.watchOnly.supersedeAtMost(&seg.arena, r, lsn)
+		}
+	}
+	seg.keyBytes += delta
+	c.appliedKeyBytes += delta
+	c.appliedHeapBytes += seg.heapBytes() - beforeHeap
+}
+
+func (c *CommitHistory) insertRangesLocked(seg *segment, lsn logentry.LSN, ws *appliedWriteSet, supersedeWatch bool, writes []commitrequest.Range) {
 	beforeHeap := seg.heapBytes()
 	var delta int64
 	for _, w := range writes {
@@ -424,52 +457,10 @@ func (c *CommitHistory) insertConflictRangesLocked(seg *segment, lsn logentry.LS
 		if r.Empty() {
 			continue
 		}
-		delta += seg.conflict.addRange(&seg.arena, &seg.spanArena, r, lsn)
-		delta += seg.watchOnly.supersedeAtMost(&seg.arena, r, lsn)
-	}
-	seg.keyBytes += delta
-	c.appliedKeyBytes += delta
-	c.appliedHeapBytes += seg.heapBytes() - beforeHeap
-}
-
-func (c *CommitHistory) insertConflictKeyRangesLocked(seg *segment, lsn logentry.LSN, writes []keyrange.Range) {
-	beforeHeap := seg.heapBytes()
-	var delta int64
-	for _, r := range writes {
-		if r.Empty() {
-			continue
+		delta += ws.addRange(&seg.arena, &seg.spanArena, r, lsn)
+		if supersedeWatch {
+			delta += seg.watchOnly.supersedeAtMost(&seg.arena, r, lsn)
 		}
-		delta += seg.conflict.addRange(&seg.arena, &seg.spanArena, r, lsn)
-		delta += seg.watchOnly.supersedeAtMost(&seg.arena, r, lsn)
-	}
-	seg.keyBytes += delta
-	c.appliedKeyBytes += delta
-	c.appliedHeapBytes += seg.heapBytes() - beforeHeap
-}
-
-func (c *CommitHistory) insertBackfillRangesLocked(seg *segment, lsn logentry.LSN, writes []commitrequest.Range) {
-	beforeHeap := seg.heapBytes()
-	var delta int64
-	for _, w := range writes {
-		r := keyrange.Of(w)
-		if r.Empty() {
-			continue
-		}
-		delta += seg.backfill.addRange(&seg.arena, &seg.spanArena, r, lsn)
-	}
-	seg.keyBytes += delta
-	c.appliedKeyBytes += delta
-	c.appliedHeapBytes += seg.heapBytes() - beforeHeap
-}
-
-func (c *CommitHistory) insertBackfillKeyRangesLocked(seg *segment, lsn logentry.LSN, writes []keyrange.Range) {
-	beforeHeap := seg.heapBytes()
-	var delta int64
-	for _, r := range writes {
-		if r.Empty() {
-			continue
-		}
-		delta += seg.backfill.addRange(&seg.arena, &seg.spanArena, r, lsn)
 	}
 	seg.keyBytes += delta
 	c.appliedKeyBytes += delta
@@ -562,7 +553,7 @@ func (c *CommitHistory) pendingTargetLocked(term logentry.Term, lsn logentry.LSN
 			last.maxLSN <= lsn &&
 			now.Sub(last.firstAt) < c.segSpan &&
 			(last.rangeCount == 0 || last.rangeCount+addRanges <= maxPendingRanges) &&
-			(last.keyBytes == 0 || last.keyBytes+addBytes <= c.segBytes) {
+			(last.keyBytes == 0 || last.keyBytes+addBytes <= c.mu.pool.effectiveSegBytes(c.segBytes)) {
 			return last
 		}
 	}
@@ -597,92 +588,90 @@ func (c *CommitHistory) RecordPendingWithBackfill(ticket logentry.Ticket, confli
 	if ticket.IsZero() || ticket.LSN() == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	now := c.nowLocked()
-	c.trimExpiredLocked(now)
-	if ticket.Term() != 0 && ticket.Term() <= c.endedTerm {
-		return
-	}
-	lsn := ticket.LSN()
-	if lsn <= c.appliedLSN {
-		if !c.consumeAppliedTicketLocked(ticket) {
-			if len(c.appliedTail) == appliedTailCap && lsn < c.appliedTail[c.appliedHead].ticket.LSN() {
-				c.conflict.limited = max(c.conflict.limited, lsn)
-				c.backfill.limited = max(c.backfill.limited, lsn)
+	c.mutate(func() {
+		now := c.nowLocked()
+		c.trimExpiredLocked(now)
+		if ticket.Term() != 0 && ticket.Term() <= c.endedTerm {
+			return
+		}
+		lsn := ticket.LSN()
+		if lsn <= c.appliedLSN {
+			if !c.consumeAppliedTicketLocked(ticket) {
+				if len(c.appliedTail) == appliedTailCap && lsn < c.appliedTail[c.appliedHead].ticket.LSN() {
+					c.conflict.limited = max(c.conflict.limited, lsn)
+					c.backfill.limited = max(c.backfill.limited, lsn)
+				}
+				return
 			}
+			if len(conflictWrites) == 0 && len(backfillWrites) == 0 {
+				return
+			}
+			if lsn <= c.conflict.limited && lsn <= c.backfill.limited &&
+				(len(c.segments) == 0 || c.segments[0].minLSN > lsn) {
+				return
+			}
+			est := int64(0)
+			if len(c.segments) > 0 {
+				last := &c.segments[len(c.segments)-1]
+				est = estimateNewRanges(&last.arena, &last.conflict.writeSet, conflictWrites) +
+					estimateNewRanges(&last.arena, &last.backfill.writeSet, backfillWrites)
+			}
+			idx := c.appliedTargetLocked(lsn, ticket.Term(), now, est)
+			seg := &c.segments[idx]
+			seg.touch(lsn, ticket.Term(), now)
+			if len(conflictWrites) > 0 {
+				c.insertRangesLocked(seg, lsn, &seg.conflict, true, conflictWrites)
+			}
+			if len(backfillWrites) > 0 {
+				c.insertRangesLocked(seg, lsn, &seg.backfill, false, backfillWrites)
+			}
+			c.cleanupIfEmptySegmentLocked(idx)
+			c.evictToBudgetLocked()
 			return
 		}
-		if len(conflictWrites) == 0 && len(backfillWrites) == 0 {
+		var addRanges int
+		var addBytes int64
+		for _, w := range conflictWrites {
+			if r := keyrange.Of(w); !r.Empty() {
+				addRanges++
+				addBytes += r.Size()
+			}
+		}
+		for _, w := range backfillWrites {
+			if r := keyrange.Of(w); !r.Empty() {
+				addRanges++
+				addBytes += r.Size()
+			}
+		}
+		if addRanges == 0 {
 			return
 		}
-		if lsn <= c.conflict.limited && lsn <= c.backfill.limited &&
-			(len(c.segments) == 0 || c.segments[0].minLSN > lsn) {
-			return
+		ps := c.pendingTargetLocked(ticket.Term(), lsn, now, addRanges, addBytes)
+		beforeHeap := ps.heapBytes()
+		if lsn > ps.maxLSN {
+			ps.maxLSN = lsn
 		}
-		est := int64(0)
-		if len(c.segments) > 0 {
-			last := &c.segments[len(c.segments)-1]
-			est = estimateNewRanges(&last.arena, &last.conflict.writeSet, conflictWrites) +
-				estimateNewRanges(&last.arena, &last.backfill.writeSet, backfillWrites)
+		cpStart, cpLen, csStart, csLen, cBytes := appendPendingSlice(ps, &ps.conflictPoints, &ps.conflictSpans, &ps.conflict, lsn, conflictWrites)
+		bpStart, bpLen, bsStart, bsLen, bBytes := appendPendingSlice(ps, &ps.backfillPoints, &ps.backfillSpans, &ps.backfill, lsn, backfillWrites)
+		rec := pendingRecord{
+			lsn:      lsn,
+			term:     ticket.Term(),
+			cpStart:  cpStart,
+			cpLen:    cpLen,
+			csStart:  csStart,
+			csLen:    csLen,
+			bpStart:  bpStart,
+			bpLen:    bpLen,
+			bsStart:  bsStart,
+			bsLen:    bsLen,
+			keyBytes: cBytes + bBytes,
 		}
-		idx := c.appliedTargetLocked(lsn, ticket.Term(), now, est)
-		seg := &c.segments[idx]
-		seg.touch(lsn, ticket.Term(), now)
-		if len(conflictWrites) > 0 {
-			c.insertConflictRangesLocked(seg, lsn, conflictWrites)
-		}
-		if len(backfillWrites) > 0 {
-			c.insertBackfillRangesLocked(seg, lsn, backfillWrites)
-		}
-		c.cleanupIfEmptySegmentLocked(idx)
+		ps.appendRecord(rec)
+		ps.rangeCount += int(cpLen + csLen + bpLen + bsLen)
+		c.pendingKeyBytes += rec.keyBytes
+		c.pendingHeapBytes += ps.heapBytes() - beforeHeap
 		c.evictToBudgetLocked()
-		return
-	}
-	var addRanges int
-	var addBytes int64
-	for _, w := range conflictWrites {
-		if r := keyrange.Of(w); !r.Empty() {
-			addRanges++
-			addBytes += r.Size()
-		}
-	}
-	for _, w := range backfillWrites {
-		if r := keyrange.Of(w); !r.Empty() {
-			addRanges++
-			addBytes += r.Size()
-		}
-	}
-	if addRanges == 0 {
-		return
-	}
-	ps := c.pendingTargetLocked(ticket.Term(), lsn, now, addRanges, addBytes)
-	beforeHeap := ps.heapBytes()
-	if lsn > ps.maxLSN {
-		ps.maxLSN = lsn
-	}
-	cpStart, cpLen, csStart, csLen, cBytes := appendPendingSlice(ps, &ps.conflictPoints, &ps.conflictSpans, &ps.conflict, lsn, conflictWrites)
-	bpStart, bpLen, bsStart, bsLen, bBytes := appendPendingSlice(ps, &ps.backfillPoints, &ps.backfillSpans, &ps.backfill, lsn, backfillWrites)
-	rec := pendingRecord{
-		lsn:      lsn,
-		term:     ticket.Term(),
-		cpStart:  cpStart,
-		cpLen:    cpLen,
-		csStart:  csStart,
-		csLen:    csLen,
-		bpStart:  bpStart,
-		bpLen:    bpLen,
-		bsStart:  bsStart,
-		bsLen:    bsLen,
-		keyBytes: cBytes + bBytes,
-	}
-	ps.appendRecord(rec)
-	ps.rangeCount += int(cpLen + csLen + bpLen + bsLen)
-	c.pendingKeyBytes += rec.keyBytes
-	c.pendingHeapBytes += ps.heapBytes() - beforeHeap
-	c.evictToBudgetLocked()
+	})
 }
 
 // AddApplied records an applied entry after the State Machine published its
@@ -695,55 +684,53 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 	if lsn == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	now := c.nowLocked()
-	c.trimExpiredLocked(now)
-	if lsn <= c.watchOnly.floor || lsn <= c.appliedLSN {
-		return
-	}
-	c.appliedLSN = lsn
-	c.recordAppliedTicketLocked(ticket)
-
-	matchedConflict, matchedBackfill := c.drainPendingThroughLocked(lsn, ticket.Term(), true)
-	if len(matchedConflict) == 0 && len(matchedBackfill) == 0 && len(watchWrites) == 0 {
-		return
-	}
-	var est int64
-	if len(c.segments) > 0 {
-		last := &c.segments[len(c.segments)-1]
-		cEst := estimateNewKeyRanges(&last.arena, &last.conflict.writeSet, matchedConflict)
-		wEst := estimateNewRanges(&last.arena, &last.watchOnly.writeSet, watchWrites)
-		bEst := estimateNewKeyRanges(&last.arena, &last.backfill.writeSet, matchedBackfill)
-		est = max(cEst, wEst) + bEst
-	}
-	idx := c.appliedTargetLocked(lsn, ticket.Term(), now, est)
-	seg := &c.segments[idx]
-	seg.touch(lsn, ticket.Term(), now)
-	if len(matchedConflict) > 0 {
-		c.insertConflictKeyRangesLocked(seg, lsn, matchedConflict)
-	}
-	if len(matchedBackfill) > 0 {
-		c.insertBackfillKeyRangesLocked(seg, lsn, matchedBackfill)
-	}
-	if len(watchWrites) > 0 {
-		beforeHeap := seg.heapBytes()
-		var delta int64
-		for _, w := range watchWrites {
-			r := keyrange.Of(w)
-			if r.Empty() || seg.conflict.hasExactAtLeast(&seg.arena, r, lsn) {
-				continue
-			}
-			delta += seg.watchOnly.addRange(&seg.arena, &seg.spanArena, r, lsn)
+	c.mutate(func() {
+		now := c.nowLocked()
+		c.trimExpiredLocked(now)
+		if lsn <= c.watchOnly.floor || lsn <= c.appliedLSN {
+			return
 		}
-		seg.keyBytes += delta
-		c.appliedKeyBytes += delta
-		c.appliedHeapBytes += seg.heapBytes() - beforeHeap
-	}
-	c.cleanupIfEmptySegmentLocked(idx)
-	c.evictToBudgetLocked()
+		c.appliedLSN = lsn
+		c.recordAppliedTicketLocked(ticket)
+
+		matchedConflict, matchedBackfill := c.drainPendingThroughLocked(lsn, ticket.Term(), true)
+		if len(matchedConflict) == 0 && len(matchedBackfill) == 0 && len(watchWrites) == 0 {
+			return
+		}
+		var est int64
+		if len(c.segments) > 0 {
+			last := &c.segments[len(c.segments)-1]
+			cEst := estimateNewKeyRanges(&last.arena, &last.conflict.writeSet, matchedConflict)
+			wEst := estimateNewRanges(&last.arena, &last.watchOnly.writeSet, watchWrites)
+			bEst := estimateNewKeyRanges(&last.arena, &last.backfill.writeSet, matchedBackfill)
+			est = max(cEst, wEst) + bEst
+		}
+		idx := c.appliedTargetLocked(lsn, ticket.Term(), now, est)
+		seg := &c.segments[idx]
+		seg.touch(lsn, ticket.Term(), now)
+		if len(matchedConflict) > 0 {
+			c.insertKeyRangesLocked(seg, lsn, &seg.conflict, true, matchedConflict)
+		}
+		if len(matchedBackfill) > 0 {
+			c.insertKeyRangesLocked(seg, lsn, &seg.backfill, false, matchedBackfill)
+		}
+		if len(watchWrites) > 0 {
+			beforeHeap := seg.heapBytes()
+			var delta int64
+			for _, w := range watchWrites {
+				r := keyrange.Of(w)
+				if r.Empty() || seg.conflict.hasExactAtLeast(&seg.arena, r, lsn) {
+					continue
+				}
+				delta += seg.watchOnly.addRange(&seg.arena, &seg.spanArena, r, lsn)
+			}
+			seg.keyBytes += delta
+			c.appliedKeyBytes += delta
+			c.appliedHeapBytes += seg.heapBytes() - beforeHeap
+		}
+		c.cleanupIfEmptySegmentLocked(idx)
+		c.evictToBudgetLocked()
+	})
 }
 
 // DropTermPending drops all unapplied pending entries of term (and ignores any
@@ -753,30 +740,28 @@ func (c *CommitHistory) DropTermPending(term logentry.Term) {
 	if term == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	if term > c.endedTerm {
-		c.endedTerm = term
-	}
-	out := c.pending[:0]
-	for i := range c.pending {
-		if c.pending[i].term == term {
-			c.pendingKeyBytes -= c.pending[i].keyBytes
-			c.pendingHeapBytes -= c.pending[i].heapBytes()
-			continue
+	c.mutate(func() {
+		if term > c.endedTerm {
+			c.endedTerm = term
 		}
-		out = append(out, c.pending[i])
-	}
-	clear(c.pending[len(out):])
-	c.pending = out
-	if len(c.pending) <= 1 {
-		c.pendingOverlapping = false
-	}
-	if len(c.pending) == 0 && cap(c.pending) > 32 {
-		c.pending = nil
-	}
+		out := c.pending[:0]
+		for i := range c.pending {
+			if c.pending[i].term == term {
+				c.pendingKeyBytes -= c.pending[i].keyBytes
+				c.pendingHeapBytes -= c.pending[i].heapBytes()
+				continue
+			}
+			out = append(out, c.pending[i])
+		}
+		clear(c.pending[len(out):])
+		c.pending = out
+		if len(c.pending) <= 1 {
+			c.pendingOverlapping = false
+		}
+		if len(c.pending) == 0 && cap(c.pending) > 32 {
+			c.pending = nil
+		}
+	})
 }
 
 // Add records the non-empty write ranges of the applied entry at lsn directly
@@ -786,36 +771,34 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 	if len(writes) == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	now := c.nowLocked()
-	c.trimExpiredLocked(now)
-	if lsn <= c.conflict.floor {
-		return
-	}
-	if lsn > c.appliedLSN {
-		c.appliedLSN = lsn
-	}
-	var est int64
-	if len(c.segments) > 0 {
-		last := &c.segments[len(c.segments)-1]
-		est = estimateNewRanges(&last.arena, &last.conflict.writeSet, writes)
-	}
-	idx := c.appliedTargetLocked(lsn, 0, now, est)
-	seg := &c.segments[idx]
-	seg.touch(lsn, 0, now)
-	c.insertConflictRangesLocked(seg, lsn, writes)
-	c.supersedeWatchAcrossSegmentsLocked(lsn, writes)
-	c.cleanupIfEmptySegmentLocked(idx)
-	// Superseding watchOnly in an earlier segment may have left it empty.
-	for i := len(c.segments) - 1; i >= 0; i-- {
-		if c.segments[i].empty() {
-			c.removeAppliedAtLocked(i)
+	c.mutate(func() {
+		now := c.nowLocked()
+		c.trimExpiredLocked(now)
+		if lsn <= c.conflict.floor {
+			return
 		}
-	}
-	c.evictToBudgetLocked()
+		if lsn > c.appliedLSN {
+			c.appliedLSN = lsn
+		}
+		var est int64
+		if len(c.segments) > 0 {
+			last := &c.segments[len(c.segments)-1]
+			est = estimateNewRanges(&last.arena, &last.conflict.writeSet, writes)
+		}
+		idx := c.appliedTargetLocked(lsn, 0, now, est)
+		seg := &c.segments[idx]
+		seg.touch(lsn, 0, now)
+		c.insertRangesLocked(seg, lsn, &seg.conflict, true, writes)
+		c.supersedeWatchAcrossSegmentsLocked(lsn, writes)
+		c.cleanupIfEmptySegmentLocked(idx)
+		// Superseding watchOnly in an earlier segment may have left it empty.
+		for i := len(c.segments) - 1; i >= 0; i-- {
+			if c.segments[i].empty() {
+				c.removeAppliedAtLocked(i)
+			}
+		}
+		c.evictToBudgetLocked()
+	})
 }
 
 // AddBackfill records the non-empty backfill write ranges of the applied entry
@@ -825,90 +808,85 @@ func (c *CommitHistory) AddBackfill(lsn logentry.LSN, writes []commitrequest.Ran
 	if len(writes) == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	now := c.nowLocked()
-	c.trimExpiredLocked(now)
-	if lsn <= c.backfill.floor {
-		return
-	}
-	if lsn > c.appliedLSN {
-		c.appliedLSN = lsn
-	}
-	var est int64
-	if len(c.segments) > 0 {
-		last := &c.segments[len(c.segments)-1]
-		est = estimateNewRanges(&last.arena, &last.backfill.writeSet, writes)
-	}
-	idx := c.appliedTargetLocked(lsn, 0, now, est)
-	seg := &c.segments[idx]
-	seg.touch(lsn, 0, now)
-	c.insertBackfillRangesLocked(seg, lsn, writes)
-	c.cleanupIfEmptySegmentLocked(idx)
-	c.evictToBudgetLocked()
+	c.mutate(func() {
+		now := c.nowLocked()
+		c.trimExpiredLocked(now)
+		if lsn <= c.backfill.floor {
+			return
+		}
+		if lsn > c.appliedLSN {
+			c.appliedLSN = lsn
+		}
+		var est int64
+		if len(c.segments) > 0 {
+			last := &c.segments[len(c.segments)-1]
+			est = estimateNewRanges(&last.arena, &last.backfill.writeSet, writes)
+		}
+		idx := c.appliedTargetLocked(lsn, 0, now, est)
+		seg := &c.segments[idx]
+		seg.touch(lsn, 0, now)
+		c.insertRangesLocked(seg, lsn, &seg.backfill, false, writes)
+		c.cleanupIfEmptySegmentLocked(idx)
+		c.evictToBudgetLocked()
+	})
 }
 
 // ResetWatchFloor clears applied segments and raises the continuous-apply watch
 // floor to lsn on snapshot installation, draining pending entries at or before
 // lsn without raising limited.
 func (c *CommitHistory) ResetWatchFloor(lsn logentry.LSN) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	clear(c.segments)
-	c.segments = nil
-	c.appliedKeyBytes = 0
-	c.appliedHeapBytes = 0
-	c.watchOnly.floor = lsn
-	c.watchOnly.limited = 0
-	c.conflict.floor = max(c.conflict.floor, lsn)
-	if c.conflict.limited <= lsn {
-		c.conflict.limited = 0
-	}
-	c.backfill.floor = max(c.backfill.floor, lsn)
-	if c.backfill.limited <= lsn {
-		c.backfill.limited = 0
-	}
-	c.drainPendingThroughLocked(lsn, 0, false)
-	c.appliedLSN = max(c.appliedLSN, lsn)
-	c.appliedTail = nil
-	c.appliedHead = 0
+	c.mutate(func() {
+		clear(c.segments)
+		c.segments = nil
+		c.appliedKeyBytes = 0
+		c.appliedHeapBytes = 0
+		c.watchOnly.floor = lsn
+		c.watchOnly.limited = 0
+		c.conflict.floor = max(c.conflict.floor, lsn)
+		if c.conflict.limited <= lsn {
+			c.conflict.limited = 0
+		}
+		c.backfill.floor = max(c.backfill.floor, lsn)
+		if c.backfill.limited <= lsn {
+			c.backfill.limited = 0
+		}
+		c.drainPendingThroughLocked(lsn, 0, false)
+		c.appliedLSN = max(c.appliedLSN, lsn)
+		c.appliedTail = nil
+		c.appliedHead = 0
+	})
 }
 
 // ResetFloor clears all applied and pending segments and sets continuous-apply
 // floors to floor without raising limited.
 func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev := c.totalSizeLocked()
-	defer c.finishMutationLocked(prev)
-	clear(c.segments)
-	clear(c.pending)
-	c.segments = nil
-	c.pending = nil
-	c.appliedKeyBytes = 0
-	c.pendingKeyBytes = 0
-	c.appliedHeapBytes = 0
-	c.pendingHeapBytes = 0
-	c.pendingOverlapping = false
-	c.conflict = laneBounds{floor: floor}
-	c.watchOnly = laneBounds{floor: floor}
-	c.backfill = laneBounds{floor: floor}
-	c.appliedLSN = floor
-	c.appliedTail = nil
-	c.appliedHead = 0
+	c.mutate(func() {
+		clear(c.segments)
+		clear(c.pending)
+		c.segments = nil
+		c.pending = nil
+		c.appliedKeyBytes = 0
+		c.pendingKeyBytes = 0
+		c.appliedHeapBytes = 0
+		c.pendingHeapBytes = 0
+		c.pendingOverlapping = false
+		c.conflict = laneBounds{floor: floor}
+		c.watchOnly = laneBounds{floor: floor}
+		c.backfill = laneBounds{floor: floor}
+		c.appliedLSN = floor
+		c.appliedTail = nil
+		c.appliedHead = 0
+	})
 }
 
 // Reserve makes the Account a hold the counted heap bytes of c as a
-// reservation in the node memory budget.
+// reservation in the node memory budget for standalone histories not owned by
+// a Pool.
 func (c *CommitHistory) Reserve(a *memlimit.Account) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.mem = a
-	c.chargeLocked()
+	c.mem.Set(c.memoryLocked())
 }
 
 // SetSizeObserver installs or clears the callback invoked with Size() whenever
@@ -1120,6 +1098,10 @@ func (c *CommitHistory) AppliedLSN() logentry.LSN {
 func (c *CommitHistory) CheckInvariants() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.checkInvariantsLocked()
+}
+
+func (c *CommitHistory) checkInvariantsLocked() error {
 	var appliedBytes, appliedHeap int64
 	for i := range c.segments {
 		if i > 0 && c.segments[i].maxLSN < c.segments[i-1].maxLSN {
@@ -1155,6 +1137,12 @@ func (c *CommitHistory) CheckInvariants() error {
 	}
 	if pendingHeap != c.pendingHeapBytes {
 		return fmt.Errorf("pendingHeapBytes=%d want %d", c.pendingHeapBytes, pendingHeap)
+	}
+	if got, want := c.countedBytes.Load(), c.memoryLocked(); got != want {
+		return fmt.Errorf("countedBytes=%d want %d", got, want)
+	}
+	if got, want := c.hasDroppable.Load(), len(c.segments) > 0 || len(c.pending) > 0; got != want {
+		return fmt.Errorf("hasDroppable=%t want %t", got, want)
 	}
 	return nil
 }

@@ -46,7 +46,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
-	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -71,7 +70,6 @@ var errStop = errors.New("stop the scan")
 type Store struct {
 	store   *kv.EngineStore
 	history *commithistory.CommitHistory
-	mem     *memlimit.Account
 
 	// shared holds the IDs of SHARED tables at the projection's catalog.
 	// Accessed only during Open, Rebuild, and Global Shard Apply.
@@ -134,15 +132,14 @@ type GlobalState interface {
 
 // Open opens the projection in dir on fsys and aligns it with global,
 // rebuilding if the stored Root does not match global's LSN and catalog
-// version. Ownership of mem transfers to Store (or is closed on failure).
-func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *memlimit.Account) (*Store, error) {
+// version.
+func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState) (*Store, error) {
 	opts.Group = keyspace.Group
 	store, err := kv.Open(fsys, dir, opts)
 	if err != nil {
-		mem.Close()
 		return nil, fmt.Errorf("open the projection of the SHARED tables in %s: %w", dir, err)
 	}
-	r := &Store{store: store, mem: mem}
+	r := &Store{store: store}
 	rec, err := store.Applied()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("read the root of the projection of the SHARED tables: %w", err), r.Close())
@@ -152,14 +149,12 @@ func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *mem
 		r.root = root
 		r.leaderTime = global.LeaderTime()
 		r.history = commithistory.NewCommitHistory(root.Published)
-		r.history.Reserve(mem)
 		if err := r.loadShared(); err != nil {
 			return nil, errors.Join(err, r.Close())
 		}
 		return r, nil
 	}
 	r.history = commithistory.NewCommitHistory(global.LSN())
-	r.history.Reserve(mem)
 	if err := r.Rebuild(global, false); err != nil {
 		return nil, errors.Join(err, r.Close())
 	}
@@ -643,8 +638,7 @@ func (s *Store) Flush() error {
 	return nil
 }
 
-// Close closes the projection, releases all waiters, and releases the memory
-// reservation.
+// Close closes the projection and releases all waiters.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	s.closed = true
@@ -653,7 +647,6 @@ func (s *Store) Close() error {
 	}
 	s.waits = nil
 	s.mu.Unlock()
-	s.mem.Close()
 	if err := s.store.Close(); err != nil {
 		return fmt.Errorf("close the projection of the SHARED tables: %w", err)
 	}

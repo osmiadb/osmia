@@ -97,6 +97,19 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		}
 		return nil, dependentsExist(name, objects[0].target, objects[0].name)
 	}
+	droppedTableIDs := map[catalog.ObjectID]bool{}
+	droppedEventIDs := map[catalog.ObjectID]bool{}
+	for _, o := range objects {
+		switch o.target.Kind {
+		case catalog.KindTable:
+			droppedTableIDs[o.target.ID] = true
+		case catalog.KindStream, catalog.KindQueue:
+			droppedEventIDs[o.target.ID] = true
+		case catalog.KindNamespace, catalog.KindConsumer, catalog.KindSchedule, catalog.KindType:
+		}
+	}
+	isDroppedTable := func(tid catalog.ObjectID) bool { return droppedTableIDs[tid] }
+	isDroppedEvent := func(eid catalog.ObjectID) bool { return droppedEventIDs[eid] }
 	dropped := map[catalog.ObjectID]bool{}
 	for _, o := range objects {
 		switch o.target.Kind {
@@ -108,11 +121,11 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			for _, c := range st.Consumers {
 				dropped[c.ID] = true
 			}
-			if err := DropStream(tx, id, o.name, name+"."+o.name, o.target.ID, true); err != nil {
+			if err := dropStream(tx, id, o.name, name+"."+o.name, o.target.ID, true, isDroppedTable, "DROP SCHEMA"); err != nil {
 				return nil, err
 			}
 		case catalog.KindQueue:
-			if err := DropQueue(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
+			if err := dropQueue(tx, id, o.name, name+"."+o.name, o.target.ID, isDroppedTable, "DROP SCHEMA"); err != nil {
 				return nil, err
 			}
 		case catalog.KindSchedule:
@@ -155,7 +168,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			return nil, err
 		}
 	}
-	killed, err := dropTables(tx, tables, true, "DROP SCHEMA")
+	killed, err := dropTablesWithDroppedEvents(tx, tables, isDroppedEvent, true, "DROP SCHEMA")
 	if err != nil {
 		return nil, err
 	}

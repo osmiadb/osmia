@@ -39,8 +39,13 @@ const (
 // limit definition.
 func CheckDefinition(d Descriptor, name dberr.Ident, value []byte) error {
 	kind := d.Object().Kind
-	if t, ok := d.(*Table); ok && len(t.Columns) > ColumnsMax {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d columns, more than the limit of %d columns of a table", name, len(t.Columns), ColumnsMax))
+	if t, ok := d.(*Table); ok {
+		if len(t.Columns) > ColumnsMax {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d columns, more than the limit of %d columns of a table", name, len(t.Columns), ColumnsMax))
+		}
+		if len(t.OnDeleteEmits) > MaxOnDeleteEmits {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d delete hooks, more than the limit of %d delete hooks of a table", name, len(t.OnDeleteEmits), MaxOnDeleteEmits))
+		}
 	}
 	var events *EventSchema
 	switch d := d.(type) {

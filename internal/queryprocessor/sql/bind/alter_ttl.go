@@ -130,7 +130,8 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField, syntax.AlterAddIndex,
 		syntax.AlterDropIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterDropConstraint,
-		syntax.AlterRebuildConstraint, syntax.AlterAddLink, syntax.AlterDropLink:
+		syntax.AlterRebuildConstraint, syntax.AlterAddLink, syntax.AlterDropLink,
+		syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
 		return dberr.Internal(errors.New("bindAlterTTL called with non-TTL alter action"))
 	default:
 		return dberr.Internal(errors.New("bindAlterTTL called with non-TTL alter action"))
@@ -400,7 +401,8 @@ func renameColumnInTTLPeers(b alterBinder, a *alteration, colID catalog.ColumnID
 				if text := renameIn(sql, names, use, to); text != sql {
 					k.set(tableDef{pd}, text)
 				}
-			case keptGenerated, keptCheck:
+			case keptGenerated, keptCheck,
+				keptDeleteHookValue, keptDeleteHookOrderingKey, keptDeleteHookHeaders, keptDeleteHookWhere:
 			}
 			return nil
 		})

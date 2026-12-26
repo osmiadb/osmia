@@ -104,6 +104,8 @@ func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKin
 		what = dberr.Sprintf("an ENFORCED link")
 	case len(d.InTupleTTLs) > 0 || slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }):
 		what = dberr.Sprintf("a TTL")
+	case len(d.OnDeleteEmits) > 0:
+		what = dberr.Sprintf("an ON DELETE EMIT INTO delete hook")
 	default:
 		return nil
 	}
@@ -222,7 +224,7 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 	}
 	id := old.Object().ID
 	oldEvents, _ := catalog.EventsOf(old)
-	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, object: def}
+	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, oldObj: old, object: def}
 	switch s.Alter.Action {
 	case syntax.AlterAddColumn:
 		switch {
@@ -276,6 +278,8 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("unique constraint"))
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
+	case syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
+		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("ON DELETE EMIT INTO delete hook"))
 	}
 	if err != nil {
 		return nil, err

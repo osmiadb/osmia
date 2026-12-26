@@ -52,7 +52,8 @@ func (r *exprRule) columnNames(parts []*syntax.Ident, x *Expr) {
 
 // keptText is the sealed set of expressions of a definition that read names:
 // the expression of a generated column, the condition of a CHECK constraint,
-// the row TTL expression, or a column TTL expiration expression.
+// the row TTL expression, a column TTL expiration expression, or an expression
+// of an ON DELETE EMIT INTO delete hook.
 type keptText interface {
 	sql(d schemaDef) string
 	set(d schemaDef, text string)
@@ -62,6 +63,10 @@ type keptGenerated struct{ col int }
 type keptCheck struct{ check int }
 type keptRowTTL struct{}
 type keptColumnTTL struct{ col int }
+type keptDeleteHookValue struct{ hook, val int }
+type keptDeleteHookOrderingKey struct{ hook int }
+type keptDeleteHookHeaders struct{ hook int }
+type keptDeleteHookWhere struct{ hook int }
 
 func (k keptGenerated) sql(d schemaDef) string {
 	return d.columns().Columns[k.col].Generated.SQL
@@ -107,6 +112,53 @@ func (k keptColumnTTL) set(d schemaDef, text string) {
 	if spec, ok := def.Columns[k.col].TTL.Get(); ok {
 		spec.Expr = catalog.Expression{SQL: text}
 		def.Columns[k.col].TTL = opt.Some(spec)
+	}
+}
+
+func (k keptDeleteHookValue) sql(d schemaDef) string {
+	t, _ := d.table()
+	return t.OnDeleteEmits[k.hook].Values[k.val].SQL
+}
+
+func (k keptDeleteHookValue) set(d schemaDef, text string) {
+	if t, ok := d.table(); ok {
+		t.OnDeleteEmits[k.hook].Values[k.val] = catalog.Expression{SQL: text}
+	}
+}
+
+func (k keptDeleteHookOrderingKey) sql(d schemaDef) string {
+	t, _ := d.table()
+	x, _ := t.OnDeleteEmits[k.hook].OrderingKey.Get()
+	return x.SQL
+}
+
+func (k keptDeleteHookOrderingKey) set(d schemaDef, text string) {
+	if t, ok := d.table(); ok {
+		t.OnDeleteEmits[k.hook].OrderingKey = opt.Some(catalog.Expression{SQL: text})
+	}
+}
+
+func (k keptDeleteHookHeaders) sql(d schemaDef) string {
+	t, _ := d.table()
+	x, _ := t.OnDeleteEmits[k.hook].Headers.Get()
+	return x.SQL
+}
+
+func (k keptDeleteHookHeaders) set(d schemaDef, text string) {
+	if t, ok := d.table(); ok {
+		t.OnDeleteEmits[k.hook].Headers = opt.Some(catalog.Expression{SQL: text})
+	}
+}
+
+func (k keptDeleteHookWhere) sql(d schemaDef) string {
+	t, _ := d.table()
+	x, _ := t.OnDeleteEmits[k.hook].Where.Get()
+	return x.SQL
+}
+
+func (k keptDeleteHookWhere) set(d schemaDef, text string) {
+	if t, ok := d.table(); ok {
+		t.OnDeleteEmits[k.hook].Where = opt.Some(catalog.Expression{SQL: text})
 	}
 }
 
@@ -189,6 +241,42 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 			}
 			if err := f(keptColumnTTL{col: i}, names); err != nil {
 				return err
+			}
+		}
+		for hi, h := range t.OnDeleteEmits {
+			what := dberr.Sprintf("the delete hook %s of the table %s", nameIdent("delete hook", h.Name), qualifiedIdent(full))
+			visit := func(k keptText, exprSQL string) error {
+				e, err := parseKept(d, exprSQL)
+				if err != nil {
+					return err
+				}
+				names = nil
+				if err := bindOnDeleteExpr(ddlBinder(cb), t, full, what, nil, record, func(eb stmtBinder, sc *scope) (*Expr, error) {
+					return exprBinder(eb).compile(e, sc)
+				}); err != nil {
+					return err
+				}
+				return f(k, names)
+			}
+			for vi, v := range h.Values {
+				if err := visit(keptDeleteHookValue{hook: hi, val: vi}, v.SQL); err != nil {
+					return err
+				}
+			}
+			if x, ok := h.OrderingKey.Get(); ok {
+				if err := visit(keptDeleteHookOrderingKey{hook: hi}, x.SQL); err != nil {
+					return err
+				}
+			}
+			if x, ok := h.Headers.Get(); ok {
+				if err := visit(keptDeleteHookHeaders{hook: hi}, x.SQL); err != nil {
+					return err
+				}
+			}
+			if x, ok := h.Where.Get(); ok {
+				if err := visit(keptDeleteHookWhere{hook: hi}, x.SQL); err != nil {
+					return err
+				}
 			}
 		}
 	}

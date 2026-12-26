@@ -177,6 +177,10 @@ func tableJobHolders(tx Txn, def *catalog.Table) (holders []ids.JobID, leaseKeys
 // the dropped tables and returns the IDs of Meta-owned jobs (PendingDDL and
 // DMLReservation) to mark KILLED atomically with the drop.
 func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
+	return dropTablesWithDroppedEvents(tx, tables, nil, cascade, what)
+}
+
+func dropTablesWithDroppedEvents(tx Txn, tables []droppedTable, droppedEvents func(catalog.ObjectID) bool, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
 	dropped := func(id catalog.ObjectID) bool {
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
 	}
@@ -221,6 +225,9 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 	users := make([]columnsUser, len(tables))
 	for i, d := range tables {
 		if err := unlinkTargets(tx, d.def.ID, d.def.Links, dropped); err != nil {
+			return nil, err
+		}
+		if err := unlinkDeleteHookTargets(tx, d.def.ID, d.def.OnDeleteEmits, droppedEvents); err != nil {
 			return nil, err
 		}
 		users[i] = columnsUser{kind: catalog.KindTable, id: d.def.ID, full: d.full, cols: d.def.Columns, pending: d.def.PendingDDL}

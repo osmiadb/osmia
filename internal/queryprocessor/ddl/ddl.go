@@ -161,6 +161,9 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 	if err := linkTargets(tx, catalog.KindTable, t.ID, t.Links, full); err != nil {
 		return err
 	}
+	if err := linkDeleteHookTargets(tx, t.ID, t.OnDeleteEmits); err != nil {
+		return err
+	}
 	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: t.ID, full: full, cols: t.Columns})
 }
 

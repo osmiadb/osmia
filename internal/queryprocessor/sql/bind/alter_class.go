@@ -31,7 +31,8 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterSetDataType:
 		return 0, false
-	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterRebuildConstraint:
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterRebuildConstraint,
+		syntax.AlterAddOnDelete:
 		return background, true
 	case syntax.AlterAddLink:
 		if s.Link.Enforced {
@@ -43,7 +44,8 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
 		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
 		syntax.AlterDropIndex, syntax.AlterDropConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink,
+		syntax.AlterDropOnDelete:
 		return immediate, true
 	}
 	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action)) // unreachable: exhaustive switch covers all syntax.AlterAction values

@@ -468,7 +468,8 @@ func (sh *TableShape) Alter(s *syntax.SchemaAlteration, origin func(*syntax.Colu
 		}
 		return nil
 	case syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterAddIndex, syntax.AlterRebuildIndex,
-		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterSetTTL, syntax.AlterDropTTL:
+		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterSetTTL, syntax.AlterDropTTL,
+		syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
 	}
 	return NotRunForm("ALTER TABLE ... %s", s.Action)
 }
@@ -523,7 +524,8 @@ func (sh *TableShape) alterField(s *syntax.SchemaAlteration, resolveType TypeRes
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
 		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterAddIndex, syntax.AlterDropIndex,
 		syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink,
+		syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
 		return fmt.Errorf("the action %s changes no field", s.Action)
 	}
 	return nil

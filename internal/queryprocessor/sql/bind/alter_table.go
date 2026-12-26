@@ -56,6 +56,7 @@ type alteration struct {
 	// definition after it, with the same object ID. object is the
 	// definition of the whole object that def is a part of.
 	old, def schemaDef
+	oldObj   catalog.Descriptor
 	object   catalog.Descriptor
 	// peers are the definitions of the other tables that the statement
 	// changes, such as the target of a link that the statement removes, and
@@ -110,8 +111,16 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		return nil, err
 	}
 	def := t.Clone()
-	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, object: def}
+	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, oldObj: t, object: def}
 	act := &s.SchemaAlteration
+	if (s.Action == syntax.AlterAddOnDelete || s.Action == syntax.AlterDropOnDelete) && !b.s.cfg.allowOnDeleteDDL {
+		if s.Action == syntax.AlterAddOnDelete {
+			if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, act.OnDelete); err != nil {
+				return nil, err
+			}
+		}
+		return nil, unbuiltAction(act)
+	}
 	if class, fixed := actionClass(act); fixed {
 		if err := b.checkAlterClass(act, a, class); err != nil {
 			return nil, err
@@ -188,6 +197,10 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return bindStartJobAddLink(b, act, a)
 		}
 		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
+	case syntax.AlterAddOnDelete:
+		err = bindAlterAddOnDelete(b, act, a)
+	case syntax.AlterDropOnDelete:
+		err = bindAlterDropOnDelete(act, a)
 	}
 	if err != nil {
 		return nil, err

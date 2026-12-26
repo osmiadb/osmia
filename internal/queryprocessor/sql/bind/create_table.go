@@ -40,6 +40,9 @@ func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 	if err := recordCreateTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, s); err != nil {
 		return nil, err
 	}
+	if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, s.OnDeleteEmits...); err != nil {
+		return nil, err
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -112,6 +115,9 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 		if err := checkUnbuilt(s); err != nil {
 			return nil, err
 		}
+	}
+	if !b.s.cfg.allowOnDeleteDDL && len(s.OnDeleteEmits) > 0 {
+		return nil, notBuilt(dberr.Sprintf("this server does not build ON DELETE EMIT INTO delete hooks"))
 	}
 	t.Shared = s.Scope == syntax.ScopeShared
 	if err := b.declaredColumns(&t.ColumnSchema, s.Columns, full); err != nil {
@@ -260,6 +266,11 @@ func (b ddlBinder) tableSteps() []tableStep {
 	if b.s.cfg.allowTTLDDL {
 		steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 			return bindCreateTableTTL(b, t, s, full)
+		})
+	}
+	if b.s.cfg.allowOnDeleteDDL {
+		steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
+			return bindCreateTableOnDeleteEmits(b, t, s, full)
 		})
 	}
 	return steps

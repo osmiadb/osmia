@@ -320,7 +320,13 @@ func (b alterBinder) checkDependents(a *alteration, changedCol catalog.Column) e
 			return dependent(err, objConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
 		}
 	}
-	return checkTTLAfterColumnChange(b, a, changedCol)
+	if err := checkTTLAfterColumnChange(b, a, changedCol); err != nil {
+		return err
+	}
+	if _, isTable := a.def.table(); isTable {
+		return checkDeleteHooksAfterColumnChange(b, a, changedCol)
+	}
+	return checkTargetDeleteHooksAfterChange(b, a, changedCol, dberr.Sprintf("altering the column %s of the %s %s", column, objectKindWord(a.kind), fullID))
 }
 
 // keptAgain binds the text of the expression x that the definition d keeps
@@ -397,6 +403,9 @@ func (b alterBinder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration
 			return err
 		}
 		if err := renameFieldInTTLs(b, a, *col, path, s.NewName.Name); err != nil {
+			return err
+		}
+		if err := renameFieldInDeleteHooks(b, a, *col, path, s.NewName.Name); err != nil {
 			return err
 		}
 		col.Type = to

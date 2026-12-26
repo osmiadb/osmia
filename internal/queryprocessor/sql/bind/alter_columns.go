@@ -99,6 +99,9 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 		}
 		class = background
 	case !typ.Nullable():
+		if err := checkTargetAddColumnDeleteHooks(b, a, c, typ); err != nil {
+			return nil, err
+		}
 		_, existed, err := b.s.cfg.catalog.Snapshot.Descriptor(a.old.objectID())
 		if err != nil {
 			return nil, err
@@ -322,11 +325,19 @@ func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error
 		if err := checkDropColumnTTL(b, a, col); err != nil {
 			return err
 		}
+		if err := checkDropColumnDeleteHooks(a, col); err != nil {
+			return err
+		}
+	} else {
+		if err := checkTargetDeleteHooksAfterColumnDrop(b, a, col); err != nil {
+			return err
+		}
 	}
 	use := nameUse{table: a.def.objectID(), column: col.ID}
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
 		switch k := k.(type) {
-		case keptRowTTL, keptColumnTTL:
+		case keptRowTTL, keptColumnTTL,
+			keptDeleteHookValue, keptDeleteHookOrderingKey, keptDeleteHookHeaders, keptDeleteHookWhere:
 			return nil
 		case keptGenerated:
 			if k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
@@ -512,6 +523,9 @@ func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) err
 	}
 	if s.Action == syntax.AlterDropDefault {
 		def.Columns[pos].Default = nil
+		if _, isTable := a.def.table(); !isTable {
+			return checkTargetDeleteHooksAfterChange(b, a, def.Columns[pos], dberr.Sprintf("DROP DEFAULT on column %s of the %s %s", dberr.IdentOf(col), objectKindWord(a.kind), qualifiedIdent(full)))
+		}
 		return nil
 	}
 	if t, isTable := a.def.table(); isTable {

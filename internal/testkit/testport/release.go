@@ -59,6 +59,12 @@ func WatchHistoryBudget(defaultBytes int64) int64 { return defaultBytes }
 // SetWatchHistoryBudget does nothing in the release build.
 func SetWatchHistoryBudget(int64) {}
 
+// DMLChunkRows returns release in the release build.
+func DMLChunkRows(release, _ int64) int64 { return release }
+
+// SetDMLChunkRows does nothing in the release build.
+func SetDMLChunkRows(int64) {}
+
 // SceneCount returns 0 in the release build.
 func SceneCount(string) uint64 { return 0 }
 

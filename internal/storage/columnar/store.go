@@ -31,12 +31,22 @@
 //
 // # Lifetime
 //
-// Install adds files to a table and retires others. A Snapshot pins the
-// files that the tables have when it is taken. A file that Install retired
-// stays on the disk while a Snapshot pins it, and the last Close of such a
-// Snapshot removes it and syncs the directory. Open removes the temporary
-// files and the .cpart files that the owner does not name, and fails when a
-// file that it names does not exist.
+// Install adds files to a table and retires others. The Store publishes the
+// live files of all tables as an immutable fileSet via an atomic pointer. Each
+// fileSet holds one pin in part.pins for every file it contains, and a
+// reference count starting at 1 while current on the Store. Snapshot loads
+// the current fileSet and increments its reference count with a
+// compare-and-swap loop (retrying if the count already reached zero), without
+// acquiring Store.mu. Install and Close publish a new fileSet under Store.mu
+// and decrement the old fileSet's reference count; after Close, Snapshot
+// returns an empty fileSet. Whichever goroutine drops a fileSet's reference
+// count to zero acquires Store.mu, drops the fileSet's pin on each of its
+// files, and removes and syncs the directory for any file that is no longer
+// live or pinned, unless Close has already run. Serializing final release
+// with Store.mu prevents removals from racing with Close or with commitFile
+// for the same content hash. Open removes the temporary files and the .cpart
+// files that the owner does not name, and fails when a file that it names
+// does not exist.
 //
 // # Open files
 //
@@ -147,9 +157,12 @@ type Store struct {
 	// files opens the .cpart files by their paths.
 	files *filepool.Group[vfs.File]
 
+	// current holds the latest published immutable fileSet. Writes happen under
+	// mu; Snapshot reads it without mu. It is never nil after Open returns.
+	current atomic.Pointer[fileSet]
+
 	mu     sync.Mutex
 	parts  map[[sha256.Size]byte]*part
-	tables []*tableParts
 	broken error
 	closed bool
 	// sizeBytes, partCount, pinnedBytes, and largestLivePartBytes are the
@@ -159,9 +172,58 @@ type Store struct {
 	sizeBytes, partCount, pinnedBytes, largestLivePartBytes atomic.Int64
 }
 
+// fileSet is an immutable snapshot of the live .cpart files of all tables.
+// Every file in tables holds one pin in part.pins from newFileSetLocked until
+// releaseFileSetLocked runs after refs drops to zero.
+type fileSet struct {
+	s      *Store
+	tables []tableParts
+	refs   atomic.Int64
+}
+
+// newFileSetLocked creates a published fileSet with reference count 1 and
+// takes one pin in part.pins for each part in tables. The caller holds s.mu,
+// or is Open before returning s.
+func newFileSetLocked(s *Store, tables []tableParts) *fileSet {
+	fs := &fileSet{s: s, tables: tables}
+	fs.refs.Store(1)
+	for _, t := range tables {
+		for _, p := range t.parts {
+			p.pins++
+		}
+	}
+	return fs
+}
+
+// acquire increments the reference count of fs unless it has already reached
+// zero, in which case it returns false so the caller reloads Store.current.
+func (fs *fileSet) acquire() bool {
+	for {
+		refs := fs.refs.Load()
+		if refs <= 0 {
+			return false
+		}
+		if fs.refs.CompareAndSwap(refs, refs+1) {
+			return true
+		}
+	}
+}
+
+// release decrements the reference count of fs and, when it reaches zero,
+// acquires Store.mu to release the fileSet's pins.
+func (fs *fileSet) release() {
+	if fs.refs.Add(-1) != 0 {
+		return
+	}
+	s := fs.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.releaseFileSetLocked(fs)
+}
+
 // tableParts is the files of one table, in increasing order of the tenant
-// part and the Row ID of their first rows. Install replaces the slices, so a
-// Snapshot shares them.
+// part and the Row ID of their first rows. Once published in a fileSet,
+// neither the struct nor its parts and views slices are mutated.
 type tableParts struct {
 	id    ids.ObjectID
 	parts []*part
@@ -211,6 +273,7 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 		}
 		want[lp.Hash] = lp.TableID
 	}
+	var tables []tableParts
 	removed := false
 	for _, name := range names {
 		path := filepath.Join(dir, name)
@@ -235,7 +298,8 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 			}
 			p.live = true
 			s.parts[h] = p
-			s.addLive(table, p)
+			tables = addLivePart(tables, table, p)
+			s.partCount.Add(1)
 			s.sizeBytes.Add(p.size)
 			continue
 		default:
@@ -256,7 +320,8 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 			return nil, s.closeAll(s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err))))
 		}
 	}
-	s.refreshLargestLiveLocked()
+	s.largestLivePartBytes.Store(maxLivePartBytes(tables))
+	s.current.Store(newFileSetLocked(s, tables))
 	return s, nil
 }
 
@@ -356,17 +421,18 @@ func (s *Store) check() error {
 	return s.broken
 }
 
-// addLive adds p to the files of the table id. The caller holds mu.
-func (s *Store) addLive(id ids.ObjectID, p *part) {
-	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
+// addLivePart adds p to table id in tables, which the caller owns and has not
+// published yet.
+func addLivePart(tables []tableParts, id ids.ObjectID, p *part) []tableParts {
+	i, ok := findTable(tables, id)
 	if !ok {
-		s.tables = slices.Insert(s.tables, i, &tableParts{id: id})
+		tables = slices.Insert(tables, i, tableParts{id: id})
 	}
-	t := s.tables[i]
+	t := &tables[i]
 	parts := append(slices.Clone(t.parts), p)
 	slices.SortFunc(parts, compareFirstRows)
 	t.parts, t.views = parts, viewsOf(parts)
-	s.partCount.Add(1)
+	return tables
 }
 
 func compareFirstRows(a, b *part) int {
@@ -387,13 +453,9 @@ func viewsOf(parts []*part) []colpart.PartView {
 	return views
 }
 
-// table returns the files of the table id, or nil. The caller holds mu.
-func (s *Store) table(id ids.ObjectID) *tableParts {
-	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
-	if !ok {
-		return nil
-	}
-	return s.tables[i]
+// findTable returns the index where table id is or belongs in tables.
+func findTable(tables []tableParts, id ids.ObjectID) (int, bool) {
+	return slices.BinarySearchFunc(tables, id, func(t tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
 }
 
 // commitFile renames the written file tmp of the table to the name of the
@@ -438,24 +500,26 @@ func (s *Store) commitFile(tmp string, table ids.ObjectID, info *PartInfo) error
 	return nil
 }
 
-// unpin drops a snapshot pin of p and removes its file when no table holds it
-// and nothing pins it, unless the Store is closed. Because Snapshot.Close has
-// no error return, a removal failure latches s.broken and calls s.onFatalIO.
-// The caller holds mu.
-func (s *Store) unpin(p *part) {
-	p.pins--
-	if !p.unused() || s.closed {
-		return
+// releaseFileSetLocked drops the fileSet's pin on each part it holds and
+// removes any part that is no longer live or pinned, unless the Store is
+// closed. Because Snapshot.Close has no error return, a removal failure
+// latches s.broken and calls s.onFatalIO via release. The caller holds mu.
+func (s *Store) releaseFileSetLocked(fs *fileSet) error {
+	var errs []error
+	for _, t := range fs.tables {
+		for _, p := range t.parts {
+			if err := s.release(p); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
-	if err := s.unlinkPart(p); err != nil {
-		s.reportFatalRemove(err)
-	}
+	return errors.Join(errs...)
 }
 
-// release drops a pin of a reader of p, and removes its file when no table
-// holds it and nothing pins it, unless the Store is closed. The caller holds
-// mu. The removal runs under mu, so that a build that writes a file of the
-// same name waits for it.
+// release drops a pin of a fileSet or a reader of p, and removes its file
+// when no table holds it and nothing pins it, unless the Store is closed. The
+// caller holds mu. The removal runs under mu, so that a build that writes a
+// file of the same name waits for it and Close never races with it.
 func (s *Store) release(p *part) error {
 	p.pins--
 	if !p.unused() || s.closed {
@@ -517,7 +581,11 @@ func (s *Store) Install(tableID ids.ObjectID, add, retire [][sha256.Size]byte) e
 	if s.closed {
 		return ErrClosed
 	}
-	t := s.table(tableID)
+	if len(add) == 0 && len(retire) == 0 {
+		return nil
+	}
+	cur := s.current.Load()
+	ti, hasTable := findTable(cur.tables, tableID)
 	for _, h := range add {
 		p, ok := s.parts[h]
 		if !ok || p.live || p.builds == 0 || p.table != tableID || p.h == nil {
@@ -527,49 +595,53 @@ func (s *Store) Install(tableID ids.ObjectID, add, retire [][sha256.Size]byte) e
 	var gone []*part
 	for _, h := range retire {
 		p, ok := s.parts[h]
-		if !ok || !p.live || p.table != tableID || t == nil || !slices.Contains(t.parts, p) {
+		if !ok || !p.live || p.table != tableID || !hasTable || !slices.Contains(cur.tables[ti].parts, p) {
 			return fmt.Errorf("retire the .cpart file %s of the table %d: the table does not hold it", fileName(h), tableID)
 		}
 		gone = append(gone, p)
 	}
+	tables := slices.Clone(cur.tables)
 	for _, h := range add {
 		p := s.parts[h]
 		p.live = true
 		p.builds--
 		s.pinnedBytes.Add(-p.size)
-		s.addLive(tableID, p)
+		s.partCount.Add(1)
+		tables = addLivePart(tables, tableID, p)
 	}
 	if len(gone) > 0 {
-		t = s.table(tableID)
-		parts := slices.DeleteFunc(slices.Clone(t.parts), func(p *part) bool { return slices.Contains(gone, p) })
-		t.parts, t.views = parts, viewsOf(parts)
+		i, _ := findTable(tables, tableID)
+		parts := slices.DeleteFunc(slices.Clone(tables[i].parts), func(p *part) bool { return slices.Contains(gone, p) })
 		if len(parts) == 0 {
-			s.tables = slices.DeleteFunc(s.tables, func(x *tableParts) bool { return x == t })
+			tables = slices.Delete(tables, i, i+1)
+		} else {
+			tables[i].parts, tables[i].views = parts, viewsOf(parts)
 		}
 	}
-	var errs []error
 	for _, p := range gone {
 		p.live = false
 		s.partCount.Add(-1)
 		s.pinnedBytes.Add(p.size)
-		if p.unused() {
-			errs = append(errs, s.remove(p))
-		}
 	}
-	s.refreshLargestLiveLocked()
-	return errors.Join(errs...)
+	s.largestLivePartBytes.Store(maxLivePartBytes(tables))
+	next := newFileSetLocked(s, tables)
+	old := s.current.Swap(next)
+	if old.refs.Add(-1) == 0 {
+		return s.releaseFileSetLocked(old)
+	}
+	return nil
 }
 
-func (s *Store) refreshLargestLiveLocked() {
+func maxLivePartBytes(tables []tableParts) int64 {
 	var maxSize int64
-	for _, t := range s.tables {
+	for _, t := range tables {
 		for _, p := range t.parts {
 			if p.size > maxSize {
 				maxSize = p.size
 			}
 		}
 	}
-	s.largestLivePartBytes.Store(maxSize)
+	return maxSize
 }
 
 // Discard drops the pins of a build on the files hashes, which Install did
@@ -619,34 +691,30 @@ func (s *Store) Part(hash [sha256.Size]byte) (colpart.PartView, bool) {
 }
 
 // Snapshot pins the files that the tables hold now. They stay on the disk
-// until Close of the Snapshot.
+// until Close of the Snapshot. Snapshot does not acquire Store.mu. After
+// Close of the Store, Snapshot returns an empty Snapshot.
 func (s *Store) Snapshot() colpart.Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	snap := &snapshot{s: s, tables: make([]tableParts, len(s.tables))}
-	for i, t := range s.tables {
-		snap.tables[i] = *t
-		for _, p := range t.parts {
-			p.pins++
+	for {
+		fs := s.current.Load()
+		if fs.acquire() {
+			return &snapshot{fs: fs}
 		}
 	}
-	return snap
 }
 
 // snapshot is a Snapshot of a Store.
 type snapshot struct {
-	s      *Store
-	tables []tableParts
+	fs     *fileSet
 	closed atomic.Bool
 }
 
 // TableProjection returns the files of the table tableID.
 func (sn *snapshot) TableProjection(tableID ids.ObjectID) colpart.TableProjection {
-	i, ok := slices.BinarySearchFunc(sn.tables, tableID, func(t tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
+	i, ok := findTable(sn.fs.tables, tableID)
 	if !ok {
 		return projection(nil)
 	}
-	return projection(sn.tables[i].views)
+	return projection(sn.fs.tables[i].views)
 }
 
 // Close releases the files. A second Close does nothing.
@@ -654,14 +722,7 @@ func (sn *snapshot) Close() {
 	if sn.closed.Swap(true) {
 		return
 	}
-	s := sn.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, t := range sn.tables {
-		for _, p := range t.parts {
-			s.unpin(p)
-		}
-	}
+	sn.fs.release()
 }
 
 // projection is the files of one table in a Snapshot.
@@ -680,6 +741,10 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	old := s.current.Swap(newFileSetLocked(s, nil))
+	if old.refs.Add(-1) == 0 {
+		_ = s.releaseFileSetLocked(old)
+	}
 	return s.files.Close()
 }
 

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "query_paging_watch",
+  "description": "Query streaming, pagination, Watch, and WatchQuery contract scenarios.",
+  "scenarios": []
+}

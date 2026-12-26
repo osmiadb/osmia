@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "consumer_runtime",
+  "description": "Consumer credit flow control, settlement, automatic lease extension, handler timeout, reconnect, and graceful shutdown scenarios.",
+  "scenarios": []
+}

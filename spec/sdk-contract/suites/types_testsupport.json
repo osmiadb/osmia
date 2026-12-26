@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "types_testsupport",
+  "description": "Type normalization, unknown-field compatibility, and TestService helper contract scenarios.",
+  "scenarios": []
+}

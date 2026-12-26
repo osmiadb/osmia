@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "suite_files": [
+    "suites/connection_auth.json",
+    "suites/consumer_runtime.json",
+    "suites/jobs_control.json",
+    "suites/proof_foundation.json",
+    "suites/query_paging_watch.json",
+    "suites/retry_matrix.json",
+    "suites/transactions_params.json",
+    "suites/types_testsupport.json"
+  ],
+  "companion_files": []
+}

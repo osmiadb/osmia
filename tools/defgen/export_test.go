@@ -477,3 +477,11 @@ func TestExportDeterministicAndCLI(t *testing.T) {
 		t.Errorf("defgen -export created output directory on invalid source: err=%v", err)
 	}
 }
+
+func TestExportSpecJSONOmitsSDKContractPackage(t *testing.T) {
+	t.Parallel()
+	raw := exportRepoOutputs(t)[emitspec.FileName]
+	if bytes.Contains(raw, []byte("osmia.sdkcontract.v1")) || bytes.Contains(raw, []byte("SurrogateControlService")) {
+		t.Errorf("%s must not contain osmia.sdkcontract.v1 or SurrogateControlService", emitspec.FileName)
+	}
+}

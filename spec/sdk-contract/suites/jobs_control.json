@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "suite_id": "jobs_control",
+  "description": "Job registration, job control, job wait modes, and operational control contract scenarios.",
+  "scenarios": []
+}

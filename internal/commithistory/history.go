@@ -144,30 +144,30 @@ func WithClock(now func() time.Time) Option {
 // leader OCC validation, post-apply Watch invalidation, and non-conflicting
 // backfill overlap detection.
 type CommitHistory struct {
-	mu              sync.RWMutex
-	segments        []segment
-	pending         []pendingSegment
-	conflict        laneBounds
-	watchOnly       laneBounds
-	backfill        laneBounds
+	mu                 sync.RWMutex
+	segments           []segment
+	pending            []pendingSegment
+	conflict           laneBounds
+	watchOnly          laneBounds
+	backfill           laneBounds
 	appliedKeyBytes    int64
 	pendingKeyBytes    int64
 	appliedHeapBytes   int64
 	pendingHeapBytes   int64
 	pendingOverlapping bool
 	max                int64
-	segBytes        int64
-	window          time.Duration
-	segSpan         time.Duration
-	clock           func() time.Time
-	hasNow          bool
-	lastNow         time.Time
-	appliedLSN      logentry.LSN
-	appliedTail     []appliedEntry
-	appliedHead     int
-	endedTerm       logentry.Term
-	mem             *memlimit.Account
-	onSize          func(int64)
+	segBytes           int64
+	window             time.Duration
+	segSpan            time.Duration
+	clock              func() time.Time
+	hasNow             bool
+	lastNow            time.Time
+	appliedLSN         logentry.LSN
+	appliedTail        []appliedEntry
+	appliedHead        int
+	endedTerm          logentry.Term
+	mem                *memlimit.Account
+	onSize             func(int64)
 }
 
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor

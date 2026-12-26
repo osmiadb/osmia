@@ -3,13 +3,20 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 type fakeDirInfo struct{}
@@ -190,5 +197,172 @@ func TestCloneFromClassificationAndFlags(t *testing.T) {
 	}
 	if lt, ok := gotTarget.(CloneLocalTarget); !ok || lt.Dir != "./127.0.0.1:7600" {
 		t.Fatalf("./host:port dispatched %#v, want CloneLocalTarget{./127.0.0.1:7600}", gotTarget)
+	}
+}
+
+func TestCloneErrorFormatting(t *testing.T) {
+	newReasonErr := func(code connect.Code, reason, msg string, md map[string]string) *connect.Error {
+		t.Helper()
+		ce := connect.NewError(code, msg)
+		det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{
+			Reason:   reason,
+			Metadata: md,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ce.WithDetail(det).WithRemote()
+	}
+
+	busyErr := newReasonErr(
+		connect.CodeResourceExhausted,
+		reasons.ServerBusy.Reason(),
+		"another clone stream is already active",
+		map[string]string{"limit": "clone_streams_in_progress"},
+	)
+	permCodeOnly := connect.NewError(connect.CodePermissionDenied, "admin role required").WithRemote()
+	closeErr := errors.New("close staging root: sync failed")
+	removeErr := errors.New("remove staging dir: permission denied")
+	fsErr := errors.New("clone local: target directory is not empty")
+	badUsage := usagef("invalid clone configuration")
+	withCauseErr := newReasonErr(
+		connect.CodeResourceExhausted,
+		reasons.ServerBusy.Reason(),
+		"clone slot unavailable",
+		nil,
+	).WithCause(errors.Join(errors.New("cause-a"), errors.New("cause-b")))
+	innerConnectErr := newReasonErr(
+		connect.CodeUnavailable,
+		reasons.LeaderUnavailable.Reason(),
+		"inner leader error",
+		nil,
+	)
+	withConnectCauseJoinErr := newReasonErr(
+		connect.CodeResourceExhausted,
+		reasons.ServerBusy.Reason(),
+		"clone slot unavailable",
+		nil,
+	).WithCause(errors.Join(innerConnectErr, errors.New("cleanup failed")))
+
+	for _, tc := range []struct {
+		name     string
+		from     string
+		cloneErr error
+		wantCode clidefs.ExitCode
+		wantOut  string
+	}{
+		{
+			name:     "remote_reason_error",
+			from:     "127.0.0.1:7600",
+			cloneErr: busyErr,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): another clone stream is already active (limit=clone_streams_in_progress)\n",
+		},
+		{
+			name:     "remote_reason_joined_with_cleanup",
+			from:     "127.0.0.1:7600",
+			cloneErr: errors.Join(busyErr, removeErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): another clone stream is already active (limit=clone_streams_in_progress)\nremove staging dir: permission denied\n",
+		},
+		{
+			name:     "remote_reason_nested_join_cleanup",
+			from:     "127.0.0.1:7600",
+			cloneErr: errors.Join(errors.Join(busyErr, closeErr), removeErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): another clone stream is already active (limit=clone_streams_in_progress)\nclose staging root: sync failed\nremove staging dir: permission denied\n",
+		},
+		{
+			name:     "remote_cleanup_before_rpc_error",
+			from:     "127.0.0.1:7600",
+			cloneErr: errors.Join(removeErr, busyErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): another clone stream is already active (limit=clone_streams_in_progress)\nremove staging dir: permission denied\n",
+		},
+		{
+			name:     "remote_connect_error_with_joined_cause",
+			from:     "127.0.0.1:7600",
+			cloneErr: withCauseErr,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): clone slot unavailable\n",
+		},
+		{
+			name:     "remote_connect_error_with_joined_connect_cause",
+			from:     "127.0.0.1:7600",
+			cloneErr: withConnectCauseJoinErr,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): clone slot unavailable\n",
+		},
+		{
+			name:     "remote_wrapped_connect_error_with_joined_connect_cause",
+			from:     "127.0.0.1:7600",
+			cloneErr: fmt.Errorf("clone remote: %w", withConnectCauseJoinErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): clone slot unavailable\n",
+		},
+		{
+			name:     "remote_wrapped_non_rpc_join_preserved",
+			from:     "127.0.0.1:7600",
+			cloneErr: errors.Join(fmt.Errorf("outer: %w", errors.Join(errors.New("plain-a"), errors.New("plain-b"))), busyErr),
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: SERVER_BUSY (resource_exhausted): another clone stream is already active (limit=clone_streams_in_progress)\nouter: plain-a\nplain-b\n",
+		},
+		{
+			name:     "remote_code_only_error",
+			from:     "127.0.0.1:7600",
+			cloneErr: permCodeOnly,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: permission_denied: admin role required\n",
+		},
+		{
+			name:     "remote_filesystem_error_unchanged",
+			from:     "127.0.0.1:7600",
+			cloneErr: fsErr,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: clone local: target directory is not empty\n",
+		},
+		{
+			name:     "remote_usage_error_unchanged",
+			from:     "127.0.0.1:7600",
+			cloneErr: badUsage,
+			wantCode: clidefs.ExitCode3,
+			wantOut:  "osmia clone: invalid clone configuration\n",
+		},
+		{
+			name:     "local_filesystem_error_unchanged",
+			from:     "./src",
+			cloneErr: fsErr,
+			wantCode: clidefs.ExitCode1,
+			wantOut:  "osmia clone: clone local: target directory is not empty\n",
+		},
+		{
+			name:     "local_usage_error_unchanged",
+			from:     "./src",
+			cloneErr: badUsage,
+			wantCode: clidefs.ExitCode3,
+			wantOut:  "osmia clone: invalid clone configuration\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Run(t.Context(), []string{"clone", "--from", tc.from, "--data-dir", "./out"}, IO{
+				Stdout:    &stdout,
+				Stderr:    &stderr,
+				LookupEnv: noEnv,
+				Stat:      func(string) (fs.FileInfo, error) { return nil, fs.ErrNotExist },
+				Clone: func(context.Context, CloneRequest) (CloneResult, error) {
+					return CloneResult{}, tc.cloneErr
+				},
+			})
+			if code != tc.wantCode {
+				t.Fatalf("Run exit = %d, want %d (stderr=%q)", code.Code(), tc.wantCode.Code(), stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+			if stderr.String() != tc.wantOut {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantOut)
+			}
+		})
 	}
 }

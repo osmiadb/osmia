@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
@@ -172,6 +173,9 @@ func runClone(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		Target:  target,
 	})
 	if err != nil {
+		if isRemote {
+			err = formatJoinedRPCError(err)
+		}
 		return fail(sys, cloneName, err)
 	}
 	if _, err := fmt.Fprintf(sys.Stdout, "cloned database %s at %s (%d shards)\n",
@@ -245,4 +249,56 @@ func writeCloneHelp(w io.Writer) error {
 	writeCommonOptions(&b, clidefs.CommandClone)
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+type multiUnwrapper interface {
+	error
+	Unwrap() []error
+}
+
+// formatJoinedRPCError walks err one wrapper layer at a time, formatting each
+// outermost *connect.Error branch with rpcError without descending into its
+// cause, while keeping all other joined errors (such as failed staging cleanup)
+// in order after the formatted RPC errors. Errors without a *connect.Error are
+// returned unchanged.
+func formatJoinedRPCError(err error) error {
+	if _, ok := errors.AsType[*connect.Error](err); !ok {
+		return err
+	}
+	var rpcParts, otherParts []error
+	var visit func(error)
+	visit = func(e error) {
+		if e == nil {
+			return
+		}
+		ce, ok := errors.AsType[*connect.Error](e)
+		if !ok {
+			otherParts = append(otherParts, e)
+			return
+		}
+		for cur := e; cur != nil; {
+			if next := errors.Unwrap(cur); next != nil {
+				if nextCE, ok := errors.AsType[*connect.Error](next); ok && nextCE == ce {
+					cur = next
+					continue
+				}
+				// cur itself is ce; do not descend into its cause.
+				rpcParts = append(rpcParts, rpcError("", ce))
+				return
+			}
+			// errors.Unwrap returned nil, so cur has no single-child Unwrap;
+			// errors.AsType therefore matches cur itself only if cur implements
+			// multiUnwrapper and never descends past a *connect.Error.
+			if u, ok := errors.AsType[multiUnwrapper](cur); ok {
+				for _, child := range u.Unwrap() {
+					visit(child)
+				}
+				return
+			}
+			rpcParts = append(rpcParts, rpcError("", ce))
+			return
+		}
+	}
+	visit(err)
+	return errors.Join(append(rpcParts, otherParts...)...)
 }

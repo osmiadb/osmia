@@ -31,15 +31,19 @@
 //     Executor.Elapsed unless a backoff or knownNextDeadline is due; urgent
 //     wakes (catalog changes, control state, snapshot installs) bypass
 //     coalescing immediately.
-//   - On TTLChunkTooLarge, applied batches halve via OnlyPKs down to one row
-//     and scan-phase failures shrink via MaxScanRows down to one row. A single
-//     oversized row reports an error and advances past its key without ending
-//     the partition; retry groups that stop with ReachedEnd=false keep their
-//     remaining keys.
+//   - On TTLChunkTooLarge, scan-phase failures and first-row Phase 2 failures
+//     shrink via MaxScanRows down to one row (or halve the retry group when
+//     retrying OnlyPKs). A single oversized row reports an error and advances
+//     past its FailedPK without ending the partition; retry groups that stop
+//     with ReachedEnd=false keep their remaining keys.
+//   - When a committed chunk reports PeekIncomplete or PeekErr, its committed
+//     counters are still folded, PeekErr is reported when non-nil, and the pass
+//     is marked incomplete so it retries after retryInterval without clearing
+//     knownNextDeadline.
 //   - knownNextDeadline holds the earliest future deadline observed for rows
 //     left in the table (never rows deleted by row TTL). It folds during a
-//     pass on committed, shared_data_size, and too-large outcomes, replaces
-//     the prior value when a table pass completes cleanly, and combines with
+//     pass on committed and shared_data_size outcomes, replaces the prior
+//     value when a table pass completes cleanly, and combines with
 //     oldestDeadline to drive wake scheduling and
 //     osmia_table_ttl_oldest_overdue_seconds (0 when none is overdue).
 package tablettl
@@ -710,30 +714,29 @@ func (r *Runner) runPartitionPass(
 	passSkips map[metrics.TableTTLSkipReason]struct{},
 ) partitionPassResult {
 	var (
-		res           partitionPassResult
-		afterPK       opt.Val[[]byte]
-		scanRowCap    opt.Val[int]
-		retryQueue    []retryGroup
-		resumeAfterPK opt.Val[[]byte]
-		resumePending bool
-		hadOversized  bool
-		conflicts     int
-		bufferRetries int
+		res            partitionPassResult
+		afterPK        opt.Val[[]byte]
+		scanRowCap     opt.Val[int]
+		retryQueue     []retryGroup
+		resumeAfterPK  opt.Val[[]byte]
+		partIncomplete bool
+		conflicts      int
+		bufferRetries  int
 	)
 	finishRetryOrResume := func() bool {
 		if len(retryQueue) > 0 {
 			return false
 		}
-		if resumePending {
+		if resumeAfterPK.IsSome() {
 			afterPK = resumeAfterPK
-			resumePending = false
+			resumeAfterPK = opt.None[[]byte]()
 			scanRowCap = opt.None[int]()
 			return false
 		}
 		return true
 	}
 	completeStatus := func() partStatus {
-		if hadOversized {
+		if partIncomplete {
 			return partError
 		}
 		return partDone
@@ -784,6 +787,12 @@ func (r *Runner) runPartitionPass(
 			r.recordCommitted(ctx, cfg, w, tbl, out, passSkips)
 			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
 			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
+			if out.PeekErr != nil {
+				cfg.ReportError(ctx, w.shardID, tbl.TableID, out.PeekErr)
+			}
+			if out.PeekIncomplete || out.PeekErr != nil {
+				partIncomplete = true
+			}
 			if inRetry {
 				if !out.ReachedEnd {
 					last, hasLast := out.LastPK.Get()
@@ -834,7 +843,6 @@ func (r *Runner) runPartitionPass(
 				}
 			} else if !out.ReachedEnd && out.LastPK.IsSome() {
 				resumeAfterPK = out.LastPK
-				resumePending = true
 				scanRowCap = opt.None[int]()
 			}
 			if len(out.Applied) == 0 {
@@ -890,61 +898,16 @@ func (r *Runner) runPartitionPass(
 		case queryprocessor.TTLChunkTooLarge:
 			conflicts = 0
 			bufferRetries = 0
-			for _, sk := range out.Skipped {
-				r.recordSkip(ctx, cfg, w, tbl, sk.Reason, passSkips)
-			}
-			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
-			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
-			r.recordOverdue(w, tbl.TableID, out.OldestOverdue)
-			r.recordNextFuture(w, tbl.TableID, out.NextFutureDeadline)
-			var curOnly [][]byte
-			var tail [][]byte
 			if inRetry {
-				curOnly = retryQueue[0].pks
+				curOnly := retryQueue[0].pks
 				retryQueue = retryQueue[1:]
-				if len(out.Applied) > 0 && !out.ReachedEnd {
-					if last, hasLast := out.LastPK.Get(); hasLast {
-						tail = remainingPKsAfter(curOnly, last)
-					}
-				}
-			} else if len(out.Applied) > 0 && !out.ReachedEnd && out.LastPK.IsSome() {
-				resumeAfterPK = out.LastPK
-				resumePending = true
-				scanRowCap = opt.None[int]()
-			}
-			if len(out.Applied) >= 2 {
-				split := make([][]byte, len(out.Applied))
-				for i, row := range out.Applied {
-					split[i] = row.PK
-				}
-				mid := len(split) / 2
-				next := []retryGroup{{pks: split[:mid]}, {pks: split[mid:]}}
-				if len(tail) > 0 {
-					next = append(next, retryGroup{pks: tail})
-				}
-				retryQueue = append(next, retryQueue...)
-				continue
-			}
-			if len(out.Applied) == 1 {
-				cfg.ReportError(ctx, w.shardID, tbl.TableID, errors.New("table TTL single row exceeds transaction size or statement memory limit"))
-				hadOversized = true
-				if len(tail) > 0 {
-					retryQueue = append([]retryGroup{{pks: tail}}, retryQueue...)
-				}
-				if finishRetryOrResume() {
-					res.status = completeStatus()
-					return res
-				}
-				continue
-			}
-			if inRetry {
 				if len(curOnly) >= 2 {
 					mid := len(curOnly) / 2
 					retryQueue = append([]retryGroup{{pks: curOnly[:mid]}, {pks: curOnly[mid:]}}, retryQueue...)
 					continue
 				}
 				cfg.ReportError(ctx, w.shardID, tbl.TableID, errors.New("table TTL single row exceeds transaction size or statement memory limit"))
-				hadOversized = true
+				partIncomplete = true
 				if finishRetryOrResume() {
 					res.status = completeStatus()
 					return res
@@ -969,9 +932,9 @@ func (r *Runner) runPartitionPass(
 				continue
 			}
 			cfg.ReportError(ctx, w.shardID, tbl.TableID, errors.New("table TTL single row exceeds transaction size or statement memory limit"))
-			if out.LastPK.IsSome() {
-				hadOversized = true
-				afterPK = out.LastPK
+			if out.FailedPK.IsSome() {
+				partIncomplete = true
+				afterPK = out.FailedPK
 				scanRowCap = opt.None[int]()
 				continue
 			}

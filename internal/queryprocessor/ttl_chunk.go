@@ -94,6 +94,13 @@ type TTLChunkCommitted struct {
 	LastPK             opt.Val[[]byte]
 	ReachedEnd         bool
 	UsedIndex          bool
+	// PeekIncomplete reports that the post-commit future-deadline peek did not
+	// complete (either because PeekErr is non-nil or because a transient outcome
+	// such as conflict, hold, fence, or leadership loss interrupted it).
+	PeekIncomplete bool
+	// PeekErr holds the fatal error returned by the post-commit future-deadline
+	// peek, when one occurred.
+	PeekErr error
 }
 
 // TTLChunkConflict reports a retryable OCC, SharedConflict, or catalog change.
@@ -125,18 +132,13 @@ type TTLChunkSharedDataSize struct {
 	ReachedEnd         bool
 }
 
-// TTLChunkTooLarge reports that building or committing the chunk hit
-// TX_TOO_LARGE or statement_memory and must be retried with a smaller chunk
-// down to a single row. When Applied is empty and ScannedRows is 0, LastPK
-// identifies the single row whose scan or evaluation failed when known.
+// TTLChunkTooLarge reports that building the chunk hit TX_TOO_LARGE or
+// statement_memory and must be retried with a smaller scan cap down to a
+// single row. When ScannedRows is 0, FailedPK identifies the single row whose
+// scan, evaluation, or write failed when known.
 type TTLChunkTooLarge struct {
-	Applied            []exec.TTLAppliedRow
-	Skipped            []exec.TTLSkippedRow
-	OldestOverdue      opt.Val[time.Time]
-	NextFutureDeadline opt.Val[time.Time]
-	LastPK             opt.Val[[]byte]
-	ReachedEnd         bool
-	ScannedRows        int
+	ScannedRows int
+	FailedPK    opt.Val[[]byte]
 }
 
 // TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
@@ -431,8 +433,8 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 				failedPK = chunkRes.FailedPK
 			}
 			return TTLChunkTooLarge{
-				LastPK:      failedPK,
 				ScannedRows: chunkRes.VisitedRows,
+				FailedPK:    failedPK,
 			}, nil
 		}
 		return classifyTTLChunkErr(err)
@@ -570,7 +572,13 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, err
 		}
 		if chunkRes.ReachedEnd && chunkRes.UsedIndex {
-			if nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline); perr == nil && failOut == nil {
+			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline)
+			if perr != nil {
+				committedOut.PeekIncomplete = true
+				committedOut.PeekErr = perr
+			} else if failOut != nil {
+				committedOut.PeekIncomplete = true
+			} else {
 				committedOut.NextFutureDeadline = nf
 			}
 		}
@@ -714,12 +722,6 @@ func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Process
 		out, coutErr := classifyTTLChunkErr(perr)
 		if coutErr != nil {
 			return cur, nil, coutErr
-		}
-		if _, isConflict := out.(TTLChunkConflict); isConflict {
-			return cur, nil, nil
-		}
-		if _, isNotLeader := out.(TTLChunkNotLeader); isNotLeader {
-			return cur, nil, nil
 		}
 		return cur, out, nil
 	}

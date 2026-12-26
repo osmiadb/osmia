@@ -15,11 +15,15 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -429,10 +433,18 @@ func TestTTLChunkTenantSkipNextDeadline(t *testing.T) {
 
 type ttlWrapTxn struct {
 	exec.Txn
-	lookupRangeFn func(lower, upper []byte, fn func(key, value []byte) error) error
-	cursorFn      func() (txn.ReadCursor, error)
-	putRowFn      func(key, value []byte, rows txn.Rows) error
-	deleteRowFn   func(key []byte, rows txn.Rows) error
+	lookupRangeFn         func(lower, upper []byte, fn func(key, value []byte) error) error
+	cursorFn              func() (txn.ReadCursor, error)
+	putRowFn              func(key, value []byte, rows txn.Rows) error
+	deleteRowFn           func(key []byte, rows txn.Rows) error
+	remainingReadRecordFn func() int64
+}
+
+func (w *ttlWrapTxn) RemainingReadRecord() int64 {
+	if w.remainingReadRecordFn != nil {
+		return w.remainingReadRecordFn()
+	}
+	return w.Txn.RemainingReadRecord()
 }
 
 func (w *ttlWrapTxn) Cursor() (txn.ReadCursor, error) {
@@ -984,15 +996,667 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 			t.Fatalf("ExecuteTTLChunk: err=%v, want TTLChunkTooLarge outcome", err)
 		}
 		tl, ok := out.(TTLChunkTooLarge)
-		if !ok || tl.ScannedRows != 0 || !tl.LastPK.IsSome() {
-			t.Fatalf("out = %#v, want TTLChunkTooLarge with ScannedRows=0 and LastPK set", out)
+		if !ok || tl.ScannedRows != 0 || !tl.FailedPK.IsSome() {
+			t.Fatalf("out = %#v, want TTLChunkTooLarge with ScannedRows=0 and FailedPK set", out)
+		}
+	})
+
+	t.Run("coordinator_clears_failed_pk_when_visited_rows_nonzero", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		const (
+			numLinks = 32
+			numHops  = 10
+		)
+		batch(t, l, step("CREATE TABLE seed2 (id INT64, s STRING, PRIMARY KEY (id))"))
+		batch(t, l, step("INSERT INTO seed2 (id, s) VALUES (1, 'a')"))
+		for range 11 {
+			batch(t, l, step("UPDATE seed2 SET s = s || s WHERE id = 1"))
+		}
+		batch(t, l, step("UPDATE seed2 SET s = s || SUBSTRING(s, 1, 1900) WHERE id = 1"))
+		batch(t, l, step(fmt.Sprintf("CREATE TABLE g%d (k STRING, exp Nullable(TIMESTAMP), PRIMARY KEY (k))", numHops-1)))
+		for j := numHops - 2; j >= 0; j-- {
+			batch(t, l, step(fmt.Sprintf("CREATE TABLE g%d (k STRING, PRIMARY KEY (k), LINK n (k) TO g%d)", j, j+1)))
+		}
+		for i := range numLinks {
+			expVal := "NULL"
+			if i == numLinks-1 {
+				expVal = ttlTS(base.Add(-time.Hour))
+			}
+			batch(t, l, step(fmt.Sprintf("INSERT INTO g%d (k, exp) SELECT '1-%02d-' || s, %s FROM seed2 UNION ALL SELECT '2-%02d-' || s, %s FROM seed2", numHops-1, i, expVal, i, expVal)))
+		}
+		for j := numHops - 2; j >= 0; j-- {
+			var ins []Step
+			for i := range numLinks {
+				ins = append(ins, step(fmt.Sprintf("INSERT INTO g%d (k) SELECT '1-%02d-' || s FROM seed2 UNION ALL SELECT '2-%02d-' || s FROM seed2", j, i, i)))
+			}
+			batch(t, l, ins...)
+		}
+		hopPath := strings.Repeat(".n", numHops-1) + ".exp"
+		var cols, links, exprs, colNames, r1Vals, r2Vals []string
+		for i := range numLinks {
+			col := fmt.Sprintf("k%d", i)
+			cols = append(cols, col+" STRING")
+			colNames = append(colNames, col)
+			links = append(links, fmt.Sprintf("LINK l%d (%s) TO g0", i, col))
+			exprs = append(exprs, fmt.Sprintf("l%d%s", i, hopPath))
+			r1Vals = append(r1Vals, fmt.Sprintf("'1-%02d-' || s", i))
+			r2Vals = append(r2Vals, fmt.Sprintf("'2-%02d-' || s", i))
+		}
+		batch(t, l, step("CREATE TABLE rsrc2 (id INT64, "+strings.Join(cols, ", ")+", PRIMARY KEY (id), "+strings.Join(links, ", ")+", TTL (COALESCE("+strings.Join(exprs, ", ")+")))"))
+		batch(t, l, step("INSERT INTO rsrc2 (id, "+strings.Join(colNames, ", ")+") SELECT 1, "+strings.Join(r1Vals, ", ")+" FROM seed2 UNION ALL SELECT 2, "+strings.Join(r2Vals, ", ")+" FROM seed2"))
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "rsrc2")})
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk: err=%v, want TTLChunkTooLarge outcome", err)
+		}
+		tl, ok := out.(TTLChunkTooLarge)
+		if !ok || tl.ScannedRows != 1 || tl.FailedPK.IsSome() {
+			t.Fatalf("out = %#v, want TTLChunkTooLarge with ScannedRows=1 and FailedPK absent", out)
+		}
+	})
+}
+
+func TestR3Phase2SplitErrNoFailedPK(t *testing.T) {
+	t.Run("first_delete_returns_failed_pk", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE p2d (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO p2d (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "p2d")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "p2d", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := &ttlWrapTxn{Txn: tx, deleteRowFn: func([]byte, txn.Rows) error {
+			return dberr.New(reasons.TxTooLarge, "tx too large")
+		}}
+		res, err := exec.ExecuteTTLChunk(wt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if !exec.IsTTLChunkSplitErr(err) {
+			t.Fatalf("err=%v, want split error", err)
+		}
+		if res.VisitedRows != 0 || !res.FailedPK.IsSome() {
+			t.Fatalf("res = %+v, want VisitedRows=0 and FailedPK set", res)
+		}
+	})
+
+	t.Run("first_applicable_after_unchanged_reports_visited_before", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE p2u (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO p2u (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "p2u")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "p2u", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := &ttlWrapTxn{Txn: tx, deleteRowFn: func([]byte, txn.Rows) error {
+			return dberr.New(reasons.SizeLimitExceeded, "oom", dberr.Field(reasons.MetadataLimit, "statement_memory"))
+		}}
+		res, err := exec.ExecuteTTLChunk(wt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if !exec.IsTTLChunkSplitErr(err) {
+			t.Fatalf("err=%v, want split error", err)
+		}
+		if res.VisitedRows != 1 || !res.FailedPK.IsSome() {
+			t.Fatalf("res = %+v, want VisitedRows=1 and FailedPK set", res)
+		}
+	})
+
+	t.Run("first_update_returns_failed_pk", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE p2c (id INT64, exp TIMESTAMP, note STRING TTL (exp) SET '', PRIMARY KEY (id))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO p2c (id, exp, note) VALUES (1, %s, 'x'), (2, %s, 'y')", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "p2c")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "p2c", tenant.Key{}, base, TTLChunkRequest{TableID: tid, MaxScanRows: opt.Some(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := &ttlWrapTxn{Txn: tx, putRowFn: func([]byte, []byte, txn.Rows) error {
+			return dberr.New(reasons.TxTooLarge, "tx too large")
+		}}
+		res, err := exec.ExecuteTTLChunk(wt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if !exec.IsTTLChunkSplitErr(err) {
+			t.Fatalf("err=%v, want split error", err)
+		}
+		if res.VisitedRows != 0 || !res.FailedPK.IsSome() {
+			t.Fatalf("res = %+v, want VisitedRows=0 and FailedPK set", res)
+		}
+	})
+}
+
+func TestTTLChunkPostCommitPeekFailure(t *testing.T) {
+	t.Run("fatal_error_preserves_counters_and_reports_peek_err", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE pkf (id INT64, exp TIMESTAMP, note STRING TTL (exp) SET '', PRIMARY KEY (id), INDEX (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO pkf (id, exp, note) VALUES (1, %s, 'x'), (2, %s, 'y')", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(time.Hour)))))
+		sentinel := errors.New("peek snapshot failed")
+		var snapCalls int
+		origCoord := l.sharedRefs
+		l.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:      sharedrefs.SingleShard(),
+			Snapshots: l.snapshots,
+			Catalogs:  l.catalogs,
+			Now:       l.now,
+			ReadLSN:   l.readLSN,
+			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
+				snapCalls++
+				if snapCalls == 2 {
+					return nil, sentinel
+				}
+				return l.confirmedSnapshot(ctx, minLSN)
+			},
+			SnapshotAt:        l.snapshot,
+			CatchUpCatalog:    l.router.CatchUpCatalog,
+			MinCatalogVersion: minCatalogVersion,
+		})
+		defer func() { l.sharedRefs = origCoord }()
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "pkf")})
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk err = %v, want committed outcome carrying PeekErr", err)
+		}
+		c, ok := out.(TTLChunkCommitted)
+		if !ok {
+			t.Fatalf("out = %#v, want TTLChunkCommitted", out)
+		}
+		if len(c.ClearedColumns) != 1 || c.ClearedColumns[0].Name != "note" || c.ClearedColumns[0].Count != 1 {
+			t.Fatalf("ClearedColumns = %v, want [{note 1}]", c.ClearedColumns)
+		}
+		if !c.PeekIncomplete || !errors.Is(c.PeekErr, sentinel) {
+			t.Fatalf("PeekIncomplete=%v PeekErr=%v, want true and %v", c.PeekIncomplete, c.PeekErr, sentinel)
+		}
+	})
+
+	t.Run("transient_conflict_sets_peek_incomplete", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE pkc (id INT64, exp TIMESTAMP, note STRING TTL (exp) SET '', PRIMARY KEY (id), INDEX (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO pkc (id, exp, note) VALUES (1, %s, 'x'), (2, %s, 'y')", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(time.Hour)))))
+		var snapCalls int
+		origCoord := l.sharedRefs
+		l.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:      sharedrefs.SingleShard(),
+			Snapshots: l.snapshots,
+			Catalogs:  l.catalogs,
+			Now:       l.now,
+			ReadLSN:   l.readLSN,
+			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
+				snapCalls++
+				if snapCalls == 2 {
+					return nil, dberr.New(reasons.TxConflict, "conflict")
+				}
+				return l.confirmedSnapshot(ctx, minLSN)
+			},
+			SnapshotAt:        l.snapshot,
+			CatchUpCatalog:    l.router.CatchUpCatalog,
+			MinCatalogVersion: minCatalogVersion,
+		})
+		defer func() { l.sharedRefs = origCoord }()
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "pkc")})
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk err = %v, want committed outcome with PeekIncomplete", err)
+		}
+		c, ok := out.(TTLChunkCommitted)
+		if !ok {
+			t.Fatalf("out = %#v, want TTLChunkCommitted", out)
+		}
+		if len(c.ClearedColumns) != 1 || c.ClearedColumns[0].Count != 1 {
+			t.Fatalf("ClearedColumns = %v, want [{note 1}]", c.ClearedColumns)
+		}
+		if !c.PeekIncomplete || c.PeekErr != nil {
+			t.Fatalf("PeekIncomplete=%v PeekErr=%v, want true and nil", c.PeekIncomplete, c.PeekErr)
+		}
+	})
+
+	t.Run("shared_data_size_peek_conflict_not_dropped", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE pks (id INT64, exp TIMESTAMP, note STRING TTL (exp) SET 'longer', PRIMARY KEY (id), INDEX (exp)) SHARED"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO pks (id, exp, note) VALUES (1, %s, 'x'), (2, %s, 'y')", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(time.Hour)))))
+		origAdj := l.adj
+		l.adj = &dmlCaptureAdjudicator{
+			Adjudicator: origAdj,
+			commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+				return commitrequest.Answer{}, dberr.New(reasons.SizeLimitExceeded, "shared data size exceeded", dberr.Field(reasons.MetadataLimit, "shared_data_size"))
+			},
+		}
+		defer func() { l.adj = origAdj }()
+		var snapCalls int
+		origCoord := l.sharedRefs
+		l.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:      sharedrefs.SingleShard(),
+			Snapshots: l.snapshots,
+			Catalogs:  l.catalogs,
+			Now:       l.now,
+			ReadLSN:   l.readLSN,
+			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
+				snapCalls++
+				if snapCalls == 2 {
+					return nil, dberr.New(reasons.TxConflict, "conflict")
+				}
+				return l.confirmedSnapshot(ctx, minLSN)
+			},
+			SnapshotAt:        l.snapshot,
+			CatchUpCatalog:    l.router.CatchUpCatalog,
+			MinCatalogVersion: minCatalogVersion,
+		})
+		defer func() { l.sharedRefs = origCoord }()
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "pks")})
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk err = %v", err)
+		}
+		if _, ok := out.(TTLChunkConflict); !ok {
+			t.Fatalf("out = %#v, want TTLChunkConflict when post-shared_data_size peek hits conflict", out)
+		}
+	})
+}
+
+func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
+	t.Run("mem_available_stops_after_first_row", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE ma (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO ma (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "ma")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "ma", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := tx.Account().Statement()
+		if err := acct.Hold(account.MemoryMax / 2); err != nil {
+			t.Fatal(err)
+		}
+		res, err := exec.ExecuteTTLChunk(tx, acct, sel, nil, upd, l.lead, opts)
+		if err != nil || res.ReachedEnd || len(res.Applied) != 1 {
+			t.Fatalf("res = (%+v, %v), want 1 applied and ReachedEnd=false", res, err)
+		}
+	})
+
+	t.Run("row_mem_stops_before_second_row", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l,
+			step("CREATE TABLE rt (id INT64, exp TIMESTAMP, PRIMARY KEY (id))"),
+			step("CREATE TABLE rs (id INT64, tid INT64, pad STRING, PRIMARY KEY (id), LINK p (tid) TO rt, TTL (p.exp))"),
+		)
+		batch(t, l,
+			step(fmt.Sprintf("INSERT INTO rt (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))),
+			step(fmt.Sprintf("INSERT INTO rs (id, tid, pad) VALUES (1, 1, '%s'), (2, 2, '%s')", strings.Repeat("a", 1024), strings.Repeat("b", 1024))),
+		)
+		tid := tableIDOf(t, l, "rs")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "rs", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := tx.Account().Statement()
+		linkReads := 0
+		gt := &ttlGetWrapTxn{
+			Txn: tx,
+			cursorFn: func() (txn.ReadCursor, error) {
+				c, cerr := tx.Cursor()
+				if cerr != nil {
+					return nil, cerr
+				}
+				return &ttlWrapCursor{
+					ReadCursor: c,
+					lookupRangeFn: func(lower, upper []byte, fn func(key, value []byte) error) error {
+						linkReads++
+						if linkReads == 2 {
+							// After row 2's DecodeKVRow already ran, leave less memory than
+							// row 2's rowMem (1 KiB pad) so the rowMem guard fires.
+							if herr := acct.Hold(int(acct.Available()) - 512); herr != nil {
+								return herr
+							}
+						}
+						return c.LookupRange(lower, upper, fn)
+					},
+				}, nil
+			},
+		}
+		res, err := exec.ExecuteTTLChunk(gt, acct, sel, nil, upd, l.lead, opts)
+		if err != nil || res.ReachedEnd || len(res.Applied) != 1 {
+			t.Fatalf("res = (%+v, linkReads=%d, %v), want 1 applied and ReachedEnd=false", res, linkReads, err)
+		}
+	})
+
+	t.Run("max_read_bytes_stops_in_bitmap_loop", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE rb2 (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (exp))"))
+		pad := strings.Repeat("p", 512)
+		batch(t, l, step(fmt.Sprintf("INSERT INTO rb2 (id, exp, pad) VALUES (1, %s, '%s'), (2, %s, '%s')",
+			ttlTS(base.Add(-time.Hour)), pad, ttlTS(base.Add(-time.Hour)), pad)))
+		tid := tableIDOf(t, l, "rb2")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "rb2", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.MaxReadBytes = 700
+		gets := 0
+		gt := &ttlGetWrapTxn{
+			Txn: tx,
+			getFn: func(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+				gets++
+				return tx.Get(src, key)
+			},
+		}
+		res, err := exec.ExecuteTTLChunk(gt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if err != nil || res.ReachedEnd || len(res.Applied) != 1 || gets != 1 {
+			t.Fatalf("res = (%+v, gets=%d, %v), want 1 applied, 1 get, and ReachedEnd=false", res, gets, err)
+		}
+	})
+
+	t.Run("only_pks_budget_loop_stops", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE opb (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO opb (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "opb")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl := d.(*catalog.Table)
+		span, err := tablekey.TableRowSpan(tid, keyspace.NoTenant().Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pks [][]byte
+		if err := tx.LookupRange(span.Start, span.End, func(k, _ []byte) error {
+			_, _, pk, derr := tablekey.DecodeTableRowPrefix(k, tbl.TenantTypeID())
+			if derr != nil {
+				return derr
+			}
+			pks = append(pks, bytes.Clone(pk))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, tbl, "public", "opb", tenant.Key{}, base, TTLChunkRequest{TableID: tid, OnlyPKs: pks, MaxScanRows: opt.Some(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gets := 0
+		gt := &ttlGetWrapTxn{
+			Txn: tx,
+			getFn: func(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+				gets++
+				return tx.Get(src, key)
+			},
+		}
+		res, err := exec.ExecuteTTLChunk(gt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if err != nil || res.ReachedEnd || len(res.Applied) != 1 || gets != 1 {
+			t.Fatalf("res = (%+v, gets=%d, %v), want 1 applied, 1 get, and ReachedEnd=false", res, gets, err)
+		}
+	})
+
+	t.Run("phase2_read_record_stop", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE p2r (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO p2r (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "p2r")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, d.(*catalog.Table), "public", "p2r", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lowRR := false
+		wt := &ttlWrapTxn{
+			Txn: tx,
+			remainingReadRecordFn: func() int64 {
+				if lowRR {
+					return 0
+				}
+				return tx.RemainingReadRecord()
+			},
+			deleteRowFn: func(key []byte, rows txn.Rows) error {
+				lowRR = true
+				return tx.DeleteRow(key, rows)
+			},
+		}
+		res, err := exec.ExecuteTTLChunk(wt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if err != nil || res.ReachedEnd || len(res.Applied) != 1 || !res.LastPK.IsSome() {
+			t.Fatalf("res = (%+v, %v), want 1 applied and ReachedEnd=false", res, err)
+		}
+	})
+
+	t.Run("index_scan_split_err_sets_failed_pk", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE ixs (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (exp, id), TTL (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO ixs (id, exp, pad) VALUES (1, %s, '%s')", ttlTS(base.Add(-time.Hour)), strings.Repeat("p", 1024))))
+		tid := tableIDOf(t, l, "ixs")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl := d.(*catalog.Table)
+		span, err := tablekey.TableRowSpan(tid, keyspace.NoTenant().Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pk1 []byte
+		if err := tx.LookupRange(span.Start, span.End, func(k, _ []byte) error {
+			_, _, pk, derr := tablekey.DecodeTableRowPrefix(k, tbl.TenantTypeID())
+			if derr != nil {
+				return derr
+			}
+			pk1 = bytes.Clone(pk)
+			return errors.New("stop")
+		}); err == nil || pk1 == nil {
+			t.Fatalf("expected pk1, err=%v", err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, tbl, "public", "ixs", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := tx.Account().Statement()
+		// Leave less memory than evalCandidate's acct.Hold(rowMem) (~1 KiB row) so
+		// evaluation fails with statement_memory on the PK-ordered index scan path.
+		calls := 0
+		gt := &ttlGetWrapTxn{
+			Txn: tx,
+			lookupRangeFn: func(lower, upper []byte, fn func(key, value []byte) error) error {
+				calls++
+				if herr := acct.Hold(int(acct.Available()) - 500); herr != nil {
+					return herr
+				}
+				return tx.LookupRange(lower, upper, fn)
+			},
+			cursorFn: func() (txn.ReadCursor, error) {
+				c, cerr := tx.Cursor()
+				if cerr != nil {
+					return nil, cerr
+				}
+				return &ttlWrapCursor{
+					ReadCursor: c,
+					lookupRangeFn: func(lower, upper []byte, fn func(key, value []byte) error) error {
+						calls++
+						if herr := acct.Hold(int(acct.Available()) - 500); herr != nil {
+							return herr
+						}
+						return c.LookupRange(lower, upper, fn)
+					},
+				}, nil
+			},
+		}
+		res, err := exec.ExecuteTTLChunk(gt, acct, sel, nil, upd, l.lead, opts)
+		if !exec.IsTTLChunkSplitErr(err) {
+			t.Fatalf("err=%v calls=%d avail=%d res=%+v, want split error", err, calls, acct.Available(), res)
+		}
+		gotPK, hasPK := res.FailedPK.Get()
+		if res.VisitedRows != 0 || !hasPK || !bytes.Equal(gotPK, pk1) {
+			t.Fatalf("res = %+v, want VisitedRows=0 and FailedPK=%x", res, pk1)
+		}
+	})
+
+	t.Run("delete_updates_last_handled_pk_past_skip", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE dlp (id INT64, exp TIMESTAMP, bad TIMESTAMP, PRIMARY KEY (id), TTL (CASE WHEN id = 1 THEN bad + INTERVAL '1000 days' ELSE exp END))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO dlp (id, exp, bad) VALUES (1, %s, TIMESTAMP '9999-12-31T00:00:00Z'), (2, %s, %s), (3, %s, %s)",
+			ttlTS(base.Add(-time.Hour)),
+			ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)),
+			ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
+		tid := tableIDOf(t, l, "dlp")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl := d.(*catalog.Table)
+		span, err := tablekey.TableRowSpan(tid, keyspace.NoTenant().Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pk2 []byte
+		idx := 0
+		if err := tx.LookupRange(span.Start, span.End, func(k, _ []byte) error {
+			idx++
+			if idx == 2 {
+				_, _, pk, derr := tablekey.DecodeTableRowPrefix(k, tbl.TenantTypeID())
+				if derr != nil {
+					return derr
+				}
+				pk2 = bytes.Clone(pk)
+				return errors.New("stop")
+			}
+			return nil
+		}); err == nil || pk2 == nil {
+			t.Fatalf("expected pk2, err=%v", err)
+		}
+		sel, upd, opts, err := buildTTLPlans(tx, tbl, "public", "dlp", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deletes := 0
+		wt := &ttlWrapTxn{
+			Txn: tx,
+			deleteRowFn: func(key []byte, rows txn.Rows) error {
+				deletes++
+				if deletes == 2 {
+					return dberr.New(reasons.TxTooLarge, "tx too large")
+				}
+				return tx.DeleteRow(key, rows)
+			},
+		}
+		res, err := exec.ExecuteTTLChunk(wt, tx.Account().Statement(), sel, nil, upd, l.lead, opts)
+		if err != nil || res.ReachedEnd || len(res.Applied) != 1 || len(res.Skipped) != 1 {
+			t.Fatalf("res = (%+v, %v), want 1 skipped, 1 applied, ReachedEnd=false", res, err)
+		}
+		gotPK, hasPK := res.LastPK.Get()
+		if !hasPK || !bytes.Equal(gotPK, pk2) {
+			t.Fatalf("LastPK = %x, want pk2 %x", gotPK, pk2)
 		}
 	})
 }
 
 type ttlGetWrapTxn struct {
 	exec.Txn
-	getFn func(src catalog.ReadSource, key []byte) ([]byte, bool, error)
+	getFn         func(src catalog.ReadSource, key []byte) ([]byte, bool, error)
+	lookupRangeFn func(lower, upper []byte, fn func(key, value []byte) error) error
+	cursorFn      func() (txn.ReadCursor, error)
 }
 
 func (w *ttlGetWrapTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
@@ -1000,4 +1664,30 @@ func (w *ttlGetWrapTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, e
 		return w.getFn(src, key)
 	}
 	return w.Txn.Get(src, key)
+}
+
+func (w *ttlGetWrapTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	if w.lookupRangeFn != nil {
+		return w.lookupRangeFn(lower, upper, fn)
+	}
+	return w.Txn.LookupRange(lower, upper, fn)
+}
+
+func (w *ttlGetWrapTxn) Cursor() (txn.ReadCursor, error) {
+	if w.cursorFn != nil {
+		return w.cursorFn()
+	}
+	return w.Txn.Cursor()
+}
+
+type ttlWrapCursor struct {
+	txn.ReadCursor
+	lookupRangeFn func(lower, upper []byte, fn func(key, value []byte) error) error
+}
+
+func (c *ttlWrapCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	if c.lookupRangeFn != nil {
+		return c.lookupRangeFn(lower, upper, fn)
+	}
+	return c.ReadCursor.LookupRange(lower, upper, fn)
 }

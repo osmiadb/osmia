@@ -227,7 +227,6 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 		semis:     nil,
 		wants:     nil,
 		lacksLate: nil,
-		kvOnly:    false,
 	}
 	env := &bind.Env{Work: acct}
 
@@ -290,7 +289,6 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 		semis:     nil,
 		wants:     nil,
 		lacksLate: nil,
-		kvOnly:    false,
 	}
 	env := &bind.Env{Work: acct}
 	scope := acct.Scope()
@@ -361,7 +359,6 @@ func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 			semis:     nil,
 			wants:     nil,
 			lacksLate: nil,
-			kvOnly:    false,
 		}
 		_, err := sc.evalBitmapExpr(bp.Where, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope }, nil)
 		var e *dberr.Error

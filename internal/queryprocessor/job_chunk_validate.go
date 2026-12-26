@@ -16,20 +16,26 @@ import (
 
 type preparedCheckValidation struct {
 	check bind.Check
+	reads codec.Need
 }
 
-func (p preparedCheckValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
-	return false, 0, bind.EvalCheck(ct.NameIdent, p.check, row.Values)
+func (p preparedCheckValidation) need() codec.Need { return p.reads }
+
+func (p preparedCheckValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+	return false, 0, bind.EvalCheck(ct.NameIdent, p.check, row.Values())
 }
 
 type preparedColumnValidation struct {
 	colPos    catalog.ColPos
 	writeType types.Type
+	reads     codec.Need
 }
 
-func (p preparedColumnValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+func (p preparedColumnValidation) need() codec.Need { return p.reads }
+
+func (p preparedColumnValidation) applyRow(_ *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
 	col := ct.Def.Columns[p.colPos]
-	return false, 0, codec.CheckWriteValue(*ct, col, p.writeType, row.Values[p.colPos])
+	return false, 0, codec.CheckWriteValue(*ct, col, p.writeType, row.Values()[p.colPos])
 }
 
 func prepareCheckValidation(cat catalog.Reader, tbl *catalog.Table, tableName string, constraintID ids.ConstraintID) (preparedBackfill, error) {
@@ -41,7 +47,11 @@ func prepareCheckValidation(cat catalog.Reader, tbl *catalog.Table, tableName st
 	if err != nil {
 		return nil, err
 	}
-	return preparedCheckValidation{check: compiled}, nil
+	cols, err := bind.CheckReads(cat, tbl, tableName, tbl.Checks[i])
+	if err != nil {
+		return nil, err
+	}
+	return preparedCheckValidation{check: compiled, reads: codec.NewNeed(len(tbl.Columns)).Values(cols).Build()}, nil
 }
 
 func prepareColumnValidation(tbl *catalog.Table, colID catalog.ColumnID) (preparedBackfill, error) {
@@ -53,5 +63,5 @@ func prepareColumnValidation(tbl *catalog.Table, colID catalog.ColumnID) (prepar
 	if err != nil {
 		return nil, err
 	}
-	return preparedColumnValidation{colPos: pos, writeType: writeType}, nil
+	return preparedColumnValidation{colPos: pos, writeType: writeType, reads: codec.NewNeed(len(tbl.Columns)).Value(int(pos)).Build()}, nil
 }

@@ -321,10 +321,11 @@ func TestSharedAddIndexResidualRowIDAndChunkFenceAndOrphanSweep(t *testing.T) {
 	tbl := desc.(*catalog.Table)
 	ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.sh"})
 	if err := s.Scan(rowSpan.Start, rowSpan.End, func(k, v []byte) error {
-		_, rid, derr := ct.DecodeRowWithID(k, v)
+		st, derr := ct.DecodeStored(k, v)
 		if derr != nil {
 			return derr
 		}
+		rid := st.RowID()
 		if row1Key == nil && rid != 0 {
 			row1Key = bytes.Clone(k)
 			row1ID = rid

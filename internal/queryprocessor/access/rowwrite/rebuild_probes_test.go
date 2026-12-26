@@ -94,10 +94,15 @@ func TestBuilderRowsMergesBackfilledHiddenFieldsAndRowID(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing put for row 1")
 	}
-	vals, rid, err := newTbl.DecodeRowWithID(userRow.Key(), gotVal)
+	st1, err := newTbl.DecodeStored(userRow.Key(), gotVal)
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv1, err := st1.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, rid := kv1.Values(), kv1.RowID()
 	if rid != 42 {
 		t.Errorf("merged rowID = %d, want 42", rid)
 	}
@@ -117,10 +122,15 @@ func TestBuilderRowsMergesBackfilledHiddenFieldsAndRowID(t *testing.T) {
 	}, s2); err != nil {
 		t.Fatalf("Builder.Rows without physical hidden field = %v", err)
 	}
-	vals2, rid2, err := newTbl.DecodeRowWithID(userRow.Key(), s2.puts[string(userRow.Key())])
+	st2, err := newTbl.DecodeStored(userRow.Key(), s2.puts[string(userRow.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv2, err := st2.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals2, rid2 := kv2.Values(), kv2.RowID()
 	if rid2 != 42 || !types.Equal(vals2[2], types.Int64Value(555)) {
 		t.Errorf("got (rid=%d, hidden_wo=%v), want (42, 555)", rid2, vals2[2])
 	}
@@ -176,13 +186,14 @@ func TestBuilderRowsAllocatesSharedRowIDWhenMissing(t *testing.T) {
 	if nextID != 2 {
 		t.Fatalf("allocated %d RowIDs, want 2 (UPDATE + INSERT, not DELETE)", nextID)
 	}
-	_, ridUpd, err := newTbl.DecodeRowWithID(updated.Key(), s.puts[string(updated.Key())])
-	if err != nil || ridUpd == 0 {
-		t.Fatalf("updated rowID = (%d, %v), want non-zero", ridUpd, err)
+	stUpd, err := newTbl.DecodeStored(updated.Key(), s.puts[string(updated.Key())])
+	if err != nil || stUpd.RowID() == 0 {
+		t.Fatalf("updated rowID = (%d, %v), want non-zero", stUpd.RowID(), err)
 	}
-	_, ridIns, err := newTbl.DecodeRowWithID(inserted.Key(), s.puts[string(inserted.Key())])
-	if err != nil || ridIns == 0 || ridIns == ridUpd {
-		t.Fatalf("inserted rowID = (%d, %v), want distinct non-zero", ridIns, err)
+	ridUpd := stUpd.RowID()
+	stIns, err := newTbl.DecodeStored(inserted.Key(), s.puts[string(inserted.Key())])
+	if err != nil || stIns.RowID() == 0 || stIns.RowID() == ridUpd {
+		t.Fatalf("inserted rowID = (%d, %v), want distinct non-zero", stIns.RowID(), err)
 	}
 	if !s.deleted[string(deleted.Key())] {
 		t.Fatalf("deleted row with rowID=0 was not deleted")
@@ -435,9 +446,9 @@ func TestApplyAndApplyRowUpdateUnbackfilledSharedRowAllocatesRowID(t *testing.T)
 			acct := statementAccount(t)
 			var err error
 			if singleRow {
-				err = ApplyRow(mem, acct, &tbl, "UPDATE", Change{Old: oldRow, New: newRow})
+				err = ApplyRow(mem, acct, &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *oldRow)), New: newRow})
 			} else {
-				err = Apply(mem, acct, &tbl, "UPDATE", Change{Old: oldRow, New: newRow})
+				err = Apply(mem, acct, &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *oldRow)), New: newRow})
 			}
 			if err != nil {
 				t.Fatalf("%s failed: %v", name, err)
@@ -598,10 +609,15 @@ func TestBuilderRowsHiddenFieldMergeUsesOldStage(t *testing.T) {
 	}, s1); err != nil {
 		t.Fatalf("WRITE_ONLY -> PUBLIC merge failed: %v", err)
 	}
-	vals1, _, err := pubTbl.DecodeRowWithID(userRow.Key(), s1.puts[string(userRow.Key())])
+	stPub, err := pubTbl.DecodeStored(userRow.Key(), s1.puts[string(userRow.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	kvPub, err := stPub.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals1 := kvPub.Values()
 	if !types.Equal(vals1[1], types.StringValue("user")) || !types.Equal(vals1[2], types.Int64Value(999)) {
 		t.Fatalf("WRITE_ONLY -> PUBLIC got (name=%v, col=%v), want (user, 999)", vals1[1], vals1[2])
 	}
@@ -620,10 +636,15 @@ func TestBuilderRowsHiddenFieldMergeUsesOldStage(t *testing.T) {
 	}, s2); err != nil {
 		t.Fatalf("PUBLIC -> WRITE_ONLY merge failed: %v", err)
 	}
-	vals2, _, err := woTbl.DecodeRowWithID(userWrote.Key(), s2.puts[string(userWrote.Key())])
+	stWO, err := woTbl.DecodeStored(userWrote.Key(), s2.puts[string(userWrote.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	kvWO, err := stWO.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals2 := kvWO.Values()
 	if !types.Equal(vals2[2], types.Int64Value(777)) {
 		t.Fatalf("PUBLIC -> WRITE_ONLY got col=%v, want 777", vals2[2])
 	}
@@ -659,10 +680,11 @@ func TestBuilderRowsSharedAdoptsBackfilledRowIDAndPreservesOrigin(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Builder.Rows failed: %v", err)
 	}
-	_, gotRID, err := newTbl.DecodeRowWithID(userRow.Key(), s.puts[string(userRow.Key())])
+	stGot, err := newTbl.DecodeStored(userRow.Key(), s.puts[string(userRow.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	gotRID := stGot.RowID()
 	if gotRID != 42 {
 		t.Fatalf("rebuilt RowID = %d, want 42 (adopted from backfilled L1 row)", gotRID)
 	}

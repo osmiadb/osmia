@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -83,7 +84,7 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 	m.keys[string(r2Key)] = nil
 
 	r1Same := encoded(t, tblDel, []types.Value{types.Int64Value(1), types.StringValue("dup"), types.Int64Value(9), types.ArrayValue(nil)})
-	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: storedRow(t, m, tblDel, r1.Values), New: r1Same}); err != nil {
+	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r1.Values)), New: r1Same}); err != nil {
 		t.Fatalf("StageDeleteOnly UPDATE non-unique col = %v", err)
 	}
 	if _, ok := m.keys[string(r1Key)]; !ok {
@@ -91,14 +92,14 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 	}
 
 	r1Moved := encoded(t, tblDel, []types.Value{types.Int64Value(1), types.StringValue("moved"), types.Int64Value(9), types.ArrayValue(nil)})
-	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: storedRow(t, m, tblDel, r1Same.Values), New: r1Moved}); err != nil {
+	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r1Same.Values)), New: r1Moved}); err != nil {
 		t.Fatalf("StageDeleteOnly UPDATE unique col = %v", err)
 	}
 	if got := uniqueSpanKeys(m, tblDel.Def.ID, uid); len(got) != 1 || got[0] != string(r2Key) {
 		t.Fatalf("StageDeleteOnly UPDATE unique col left %x, want only r2Key", got)
 	}
 
-	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: storedRow(t, m, tblDel, r2.Values)}); err != nil {
+	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r2.Values))}); err != nil {
 		t.Fatalf("StageDeleteOnly DELETE = %v", err)
 	}
 	if got := uniqueSpanKeys(m, tblDel.Def.ID, uid); len(got) != 0 {

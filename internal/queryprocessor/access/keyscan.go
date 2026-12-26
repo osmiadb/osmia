@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -59,15 +60,19 @@ func (e entryKeyLayout) between(vs []types.Value, lower, upper []scanplan.Bound[
 // scanEntries reads the rows of t in the ranges of r, a range of the
 // entries of a unique constraint, with the columns cols, in reverse order
 // when reverse is true.
-func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row codec.Row, size int) (bool, error)) error {
+func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, reverse bool, out rowSink) error {
 	e, err := t.EntryKeysOf(r.Key)
 	if err != nil {
 		return err
 	}
-	cover, err := newEntryCover(e, cols)
-	if err != nil {
-		return err
+	var cover *entryCover
+	if !out.kvOnly() {
+		cover, err = newEntryCover(e, cols)
+		if err != nil {
+			return err
+		}
 	}
+	reader := cells.New(tx, acct)
 	return scanKeys(tx, acct, t, r, src, reverse, func(key, _ []byte) (bool, error) {
 		if err := acct.Pass(len(key)); err != nil {
 			return false, err
@@ -78,7 +83,7 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 				return false, err
 			}
 			acct.AddScanBytes(uint64(len(key)))
-			return fn(row, len(key))
+			return out.sendNonKV(row, len(key))
 		}
 		rowKey, err := e.RowKey(key)
 		if err != nil {
@@ -91,11 +96,11 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 		if !found {
 			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 		}
-		values, rowID, err := t.DecodeRowWithID(rowKey, value)
+		kv, err := reader.Decode(t, rowKey, value, need)
 		if err != nil {
 			return false, err
 		}
 		acct.AddScanBytes(uint64(len(key) + len(rowKey) + len(value)))
-		return fn(codec.NewRow(values, rowKey, rowID, false, nil), len(rowKey)+len(value))
+		return out.sendKV(kv, len(rowKey)+len(value))
 	})
 }

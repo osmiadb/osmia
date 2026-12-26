@@ -29,7 +29,7 @@ func DeleteWriteSize(acct *account.Statement, t codec.Table, row codec.Row) (int
 			held = acct.Scope()
 			defer held.Release()
 		}
-		ec, err := entryChanges(t, sets, Change{Old: &row}, acct, held)
+		ec, err := entryChangesRows(t, sets, &row, nil, acct, held)
 		if err != nil {
 			return 0, err
 		}

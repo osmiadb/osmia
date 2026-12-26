@@ -56,7 +56,7 @@ func (l RowLayout) Origin(pos int) (types.Value, bool) {
 func (l RowLayout) HasOrigins() bool { return l.d.origins != nil }
 
 // rowDecoder is where the key and the value of a row of a table hold the
-// values of its columns: what DecodeRow reads of the definition of the
+// values of its columns: what DecodeStored reads of the definition of the
 // table for each row. A Table from Prepare keeps it, so that a statement
 // finds it once for each table, and not again for each row that it reads.
 type rowDecoder struct {
@@ -312,97 +312,89 @@ func RowFieldIDs(tableID catalog.ObjectID, value []byte) ([]catalog.ColumnID, er
 	return out, nil
 }
 
-// DecodeRow returns the values of the row of t with the key and the value,
-// one for each column of t, in the order of its columns. It reads the rows
-// of every tenant, whatever the tenant of the transaction is. It skips the
-// internal row ID prefix when present and skips the field of a column that t
-// does not have. It fails when the value has no field of a column of t whose
-// value the key does not hold, and which ADD COLUMN did not add.
-func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
-	values, _, err := tbl.DecodeRowWithID(key, value)
-	return values, err
-}
-
-// DecodeRowWithID decodes a table_row key and value, returning both the user
-// column values and the internal row ID (0 when the value has no row ID tag).
-// A column that ADD COLUMN added, whose field the value does not have, has
-// the value of the rows that were there when it was added: the row was
-// written before the column was added. An explicit NULL has a field.
-func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, ids.RowID, error) {
-	values, rowID, _, err := tbl.decodeRow(key, value, false)
-	return values, rowID, err
-}
-
-// DecodeRowWithMissing decodes a table_row key and value like DecodeRowWithID
-// and also returns the sorted column IDs omitted from value (as distinct from
-// explicit NULL fields whose header is 0).
-func (tbl Table) DecodeRowWithMissing(key, value []byte) ([]types.Value, ids.RowID, []catalog.ColumnID, error) {
-	return tbl.decodeRow(key, value, true)
-}
-
-func (tbl Table) decodeRow(key, value []byte, wantMissing bool) ([]types.Value, ids.RowID, []catalog.ColumnID, error) {
+// DecodeStored validates the key and field framing of a table_row KV entry
+// and returns an opaque Stored retaining the raw encoded field bytes of every
+// column present in value (including dropped columns), while distinguishing
+// absent HasOriginDefault columns. Call Stored.Row to finish decoding for a
+// specific Need.
+//
+// It reads the rows of every tenant, whatever the tenant of the transaction
+// is. It skips the internal row ID prefix when present, and fails when value
+// has no field of a column of t whose value the key does not hold and which
+// ADD COLUMN did not add.
+func (tbl Table) DecodeStored(key, value []byte) (Stored, error) {
 	t := tbl.Def
 	d, err := tbl.rowDecoder()
 	if err != nil {
-		return nil, 0, nil, err
+		return Stored{}, err
 	}
-	row, err := d.decodeKey(t, key)
+	keyValues, err := d.decodeKey(t, key)
 	if err != nil {
-		return nil, 0, nil, err
+		return Stored{}, err
 	}
 	rowID, rest, err := DecodeRowIDPrefix(t.ID, value)
 	if err != nil {
-		return nil, 0, nil, err
+		return Stored{}, err
 	}
 	seen := make([]bool, len(t.Columns))
+	var fields []rawField
 	var last uint64
 	next := 0
 	for len(rest) > 0 {
+		start := rest
 		at := len(value) - len(rest)
 		f, after, err := cutField(value, rest, last)
 		if err != nil {
-			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
+			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
 		}
 		id, header, payload := f.id, f.header, f.payload
 		if id > uint64(t.MaxColumnID) {
-			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
+			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
 		}
+		raw := start[:len(start)-len(after)]
 		last, rest = id, after
 		for next < len(d.byID) && uint64(d.byID[next].id) < id {
 			next++
 		}
-		if next == len(d.byID) || uint64(d.byID[next].id) != id {
-			continue
+		pos := -1
+		if next < len(d.byID) && uint64(d.byID[next].id) == id {
+			pos = d.byID[next].pos
+			c := t.Columns[pos]
+			if d.inKey[pos] {
+				return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
+			}
+			seen[pos] = true
 		}
-		pos := d.byID[next].pos
-		c := t.Columns[pos]
-		if d.inKey[pos] {
-			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
-		}
-		v, err := decodeField(c, header == 0, payload)
-		if err != nil {
-			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", t.ID, c.Name, err)
-		}
-		row[pos] = v
-		seen[pos] = true
+		fields = append(fields, rawField{
+			id:      catalog.ColumnID(id),
+			pos:     pos,
+			null:    header == 0,
+			payload: payload,
+			raw:     raw,
+		})
 	}
 	var missing []catalog.ColumnID
 	for pos, c := range t.Columns {
 		switch {
 		case seen[pos] || d.inKey[pos]:
 		case c.HasOriginDefault:
-			row[pos] = d.origins[pos]
-			if wantMissing {
-				missing = append(missing, c.ID)
-			}
+			missing = append(missing, c.ID)
 		default:
-			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
+			return Stored{}, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
 		}
 	}
 	if len(missing) > 1 {
 		slices.Sort(missing)
 	}
-	return row, rowID, missing, nil
+	return Stored{
+		def:       t,
+		dec:       d,
+		key:       key,
+		rowID:     rowID,
+		keyValues: keyValues,
+		fields:    fields,
+		missing:   missing,
+	}, nil
 }
 
 func originDefault(c catalog.Column) (types.Value, error) {

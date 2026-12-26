@@ -169,6 +169,7 @@ func (pe *pageExecutor) keyRangePageScan(kind pageKind, pp *plan.PagePlan, left 
 			LazyLinks:  lazyLinks,
 			ScanLimit:  page.ScanLimit,
 			NonNullKey: nonNullKey,
+			Need:       readNeed(pp.Scan, env),
 		}
 		var chooseErr error
 		if opts.Where, chooseErr = pe.semis.chooseBitmap(pp.Scan, localWhere, semis, env, pe.acct, pe.semis.pageCount(pp.Scan, rng, src, opts)); chooseErr != nil {
@@ -210,6 +211,7 @@ func (pe *pageExecutor) orderPageScan(kind orderScanKind, pp *plan.PagePlan, lef
 			break
 		}
 		configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
+		opts.Need = readNeed(pp.Scan, env)
 		where = opts.Where
 		setW = func(w access.BitmapPredicate) { opts.Where = w }
 		count = func() bitmapCount { return pe.semis.bitmapPageCount(pp.Scan, opts) }
@@ -223,6 +225,7 @@ func (pe *pageExecutor) orderPageScan(kind orderScanKind, pp *plan.PagePlan, lef
 			break
 		}
 		configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
+		opts.Need = readNeed(pp.Scan, env)
 		where = opts.Where
 		setW = func(w access.BitmapPredicate) { opts.Where = w }
 		count = func() bitmapCount { return pe.semis.crossLinkPageCount(pp.Scan, opts) }

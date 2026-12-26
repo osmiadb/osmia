@@ -871,10 +871,10 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		}
 
 		// Re-fetch oldRow with its assigned rowID for update.
-		var cur codec.Row
+		var cur codec.KVRow
 		var src catalog.ReadSource
-		if err := access.Scan(source.TransactionalScan(tx, tx), acct, atbl, access.Range{}, nil, src, func(r codec.Row, _ int) (bool, error) {
-			if r.Values[0].AsInt64() == 1 {
+		if err := access.ScanKV(source.TransactionalScan(tx, tx), acct, atbl, access.Range{}, codec.Every(), src, func(r codec.KVRow, _ int) (bool, error) {
+			if r.Values()[0].AsInt64() == 1 {
 				cur = r
 				return false, nil
 			}
@@ -887,7 +887,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &atbl, "UPDATE", rowwrite.Change{Old: &cur, New: &newRow}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "UPDATE", rowwrite.Change{Old: opt.Some(cur), New: &newRow}); err != nil {
 			t.Fatal(err)
 		}
 

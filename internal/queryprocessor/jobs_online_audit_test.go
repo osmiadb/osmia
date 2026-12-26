@@ -276,9 +276,9 @@ func TestSharedBuildAgainPreservesResidualRowIDIndexAndMap(t *testing.T) {
 	var row1ID ids.RowID
 	rowSpan := catalog.RowSpan(tblID)
 	if err := s.Scan(rowSpan.Start, rowSpan.End, func(k, v []byte) error {
-		_, rid, derr := ct.DecodeRowWithID(k, v)
-		if derr == nil && rid != 0 && row1ID == 0 {
-			row1ID = rid
+		st, derr := ct.DecodeStored(k, v)
+		if derr == nil && st.RowID() != 0 && row1ID == 0 {
+			row1ID = st.RowID()
 		}
 		return derr
 	}); err != nil {

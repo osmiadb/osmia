@@ -45,10 +45,15 @@ func TestOriginDefaultIsTheValueOfARowWithoutTheColumn(t *testing.T) {
 		if col.OriginDefault, err = OriginDefaultIdent(catalog.KindTable, "public.items", identOf("public", "items"), *col, c.v); err != nil {
 			t.Fatalf("OriginDefault of %v: %v", c.v, err)
 		}
-		row, err := Prepare(catalog.TableRef{Def: def}).DecodeRow(key, value)
+		st, err := Prepare(catalog.TableRef{Def: def}).DecodeStored(key, value)
 		if err != nil {
 			t.Fatal(err)
 		}
+		kv, err := st.Row(nil, Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := kv.Values()
 		if got := row[len(row)-1]; !types.Equal(got, c.v) {
 			t.Errorf("a row before the column of the type %s with the value %v decodes to %v", c.typ, c.v, got)
 		}

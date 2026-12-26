@@ -62,6 +62,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/access": {
 		MayUse: []string{
+			"queryprocessor/access/cells",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/colscan",
 			"queryprocessor/access/source",
@@ -85,6 +86,21 @@ var queryprocessorComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"queryprocessor/access/rowwrite",
+		},
+	},
+	"queryprocessor/access/cells": {
+		MayUse: []string{
+			"queryprocessor/access/codec",
+			"queryprocessor/access/source",
+			"queryprocessor/account",
+		},
+		MayTestUse: []string{
+			"format/keyspace",
+			"format/keyspace/bitmap",
+			"queryprocessor/catalog",
+			"queryprocessor/txn",
+			"queryprocessor/types",
+			"queryprocessor/types/tenant",
 		},
 	},
 	"queryprocessor/access/codec": {
@@ -120,6 +136,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/access/colscan": {
 		MayUse: []string{
+			"queryprocessor/access/cells",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/source",
 			"queryprocessor/account",

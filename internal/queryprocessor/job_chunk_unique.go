@@ -14,27 +14,34 @@ import (
 )
 
 type preparedBackfill interface {
-	applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, row codec.Row, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg, env *bind.Env) (rewroteRow bool, writeBytes int, err error)
+	need() codec.Need
+	applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, row codec.KVRow, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg, env *bind.Env) (rewroteRow bool, writeBytes int, err error)
 }
 
 type preparedIndexBackfill struct {
-	spec codec.BitmapIndexSpec
+	spec  codec.BitmapIndexSpec
+	reads codec.Need
 }
 
-func (p preparedIndexBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, row codec.Row, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg, _ *bind.Env) (bool, int, error) {
+func (p preparedIndexBackfill) need() codec.Need { return p.reads }
+
+func (p preparedIndexBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, rawVal []byte, row codec.KVRow, kt keyspace.Tenant, pkBytes []byte, which dberr.Msg, _ *bind.Env) (bool, int, error) {
 	return rowwrite.WriteBackfillIndexRow(tx, func(k []byte) ([]byte, bool, error) {
 		return tx.Get(nil, k)
-	}, ct, p.spec, rowKey, rawVal, row.Values, row.RowID(), kt, pkBytes, which)
+	}, ct, p.spec, rowKey, rawVal, row.Values(), row.RowID(), kt, pkBytes, which)
 }
 
 type preparedUniqueBackfill struct {
 	unique catalog.Unique
+	reads  codec.Need
 }
 
-func (p preparedUniqueBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, which dberr.Msg, _ *bind.Env) (bool, int, error) {
+func (p preparedUniqueBackfill) need() codec.Need { return p.reads }
+
+func (p preparedUniqueBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, which dberr.Msg, _ *bind.Env) (bool, int, error) {
 	wb, err := rowwrite.WriteBackfillUniqueRow(tx, func(k []byte) ([]byte, bool, error) {
 		return tx.Get(nil, k)
-	}, ct, p.unique, row.Values, which)
+	}, ct, p.unique, row.Values(), which)
 	return false, wb, err
 }
 
@@ -45,13 +52,19 @@ func prepareBackfillTarget(cat catalog.Reader, tbl *catalog.Table, tableName str
 		if err != nil {
 			return nil, err
 		}
-		return preparedIndexBackfill{spec: spec}, nil
+		return preparedIndexBackfill{spec: spec, reads: codec.NewNeed(len(tbl.Columns)).Value(spec.ColPos).Build()}, nil
 	case BackfillUniqueTarget:
 		i := slices.IndexFunc(tbl.Uniques, func(u catalog.Unique) bool { return u.ID == t.ConstraintID })
 		if i < 0 {
 			return nil, fmt.Errorf("the table %d has no unique constraint with ID %d", tbl.ID, t.ConstraintID)
 		}
-		return preparedUniqueBackfill{unique: tbl.Uniques[i]}, nil
+		nb := codec.NewNeed(len(tbl.Columns))
+		for _, cid := range tbl.Uniques[i].Columns {
+			if pos, ok := tbl.ColumnIndex(cid); ok {
+				nb.Value(int(pos))
+			}
+		}
+		return preparedUniqueBackfill{unique: tbl.Uniques[i], reads: nb.Build()}, nil
 	case ValidateCheckTarget:
 		return prepareCheckValidation(cat, tbl, tableName, t.ConstraintID)
 	case ValidateNotNullTarget:

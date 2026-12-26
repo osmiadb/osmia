@@ -216,6 +216,7 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 		var scanErr error
 		measure(func() {
 			_, scanErr = ScanBitmapPage(source.TransactionalScan(tx, tx), acct, codec.Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
+				Need:           codec.Every(),
 				OrderIndexID:   idxA,
 				Desc:           false,
 				NullsFirst:     false,
@@ -483,6 +484,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			var held int64
 			count := 0
 			_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, at, BitmapPageOptions{
+				Need:           codec.Every(),
 				OrderIndexID:   idxA,
 				Desc:           false,
 				NullsFirst:     false,

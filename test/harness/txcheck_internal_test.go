@@ -1171,11 +1171,11 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 		}
 		for _, m := range effectsOf(t, c) {
 			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, rk) {
-				_, rid, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
+				st, err := (codec.Table{TableRef: catalog.TableRef{Def: bmDef}}).DecodeStored(p.Key, p.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
-				return uint64(rid)
+				return uint64(st.RowID())
 			}
 		}
 		t.Fatalf("row pk=%d not found in commit LSN=%d", pk, c.LSN)
@@ -1192,10 +1192,15 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 				if !ok || !bytes.Equal(p.Key, oldRowKey) {
 					continue
 				}
-				vals, _, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
+				st, err := (codec.Table{TableRef: catalog.TableRef{Def: bmDef}}).DecodeStored(p.Key, p.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
+				kv, err := st.Row(nil, codec.Every())
+				if err != nil {
+					t.Fatal(err)
+				}
+				vals := kv.Values()
 				_, newVal, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRow(vals)
 				if err != nil {
 					t.Fatal(err)

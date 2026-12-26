@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/server/boot"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -858,7 +859,11 @@ func archivedWALCommitTimes(srv *s3fake.Server, prefix string) (archivedWALLog, 
 				if tbl == nil {
 					continue
 				}
-				_, row, _, err := checkcore.DecodeRowValues(tbl, put.Key, put.Value)
+				need := codec.NewNeed(len(tbl.Columns))
+				if colIdx := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == "id" }); colIdx >= 0 {
+					need.Value(colIdx)
+				}
+				_, row, _, err := checkcore.DecodeRowValues(tbl, put.Key, put.Value, nil, need.Build())
 				if err != nil {
 					return archivedWALLog{}, fmt.Errorf("decode marker row of %s shard %q LSN %d: %w", markerNames[tid], sid, fr.Meta.LSN, err)
 				}

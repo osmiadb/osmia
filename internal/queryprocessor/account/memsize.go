@@ -72,6 +72,9 @@ func BytesMemorySize(n int) int { return ValueSlotBytes + n }
 // plus byte-slice payload for STRING/BYTES/JSON, plus the recursive sizes of
 // all elements, map entries, or struct fields (including NULL fields).
 func ValueMemorySize(v types.Value) int {
+	if size, ok := types.HoleMemorySize(v); ok {
+		return size
+	}
 	n := ValueSlotBytes
 	if v.IsNull() {
 		return n

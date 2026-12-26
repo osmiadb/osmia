@@ -327,11 +327,15 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 		if !ok {
 			t.Fatalf("no row has the key %v", id)
 		}
-		row, err := tbl.DecodeRow(key, v)
+		st, err := tbl.DecodeStored(key, v)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return account.RowMemorySize(len(key)+len(v), row)
+		kvRow, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return account.RowMemorySize(len(key)+len(v), kvRow.Values())
 	}
 	const first = "SELECT id, e FROM t WHERE e > 'e' ORDER BY e LIMIT 1"
 	one, _ := c.run(c.plan(first, nil), nil, first)

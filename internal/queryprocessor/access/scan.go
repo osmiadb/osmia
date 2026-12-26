@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -664,8 +665,8 @@ var errRecorded = errors.New("the range is recorded")
 // The scan passes each range after the first through the account acct, as
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
-func Scan(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
-	return scanRows(tx, acct, t, r, cols, src, false, fn)
+func Scan(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
+	return scanRows(tx, acct, t, r, cols, need, src, false, rowSink{row: fn})
 }
 
 // ScanReverse reads the rows of t in the ranges of r through tx as Scan
@@ -674,24 +675,25 @@ func Scan(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range,
 // of Scan, with the part of the range in which fn stopped it from the key
 // that fn stopped at up to the end of the range. A scan of every tenant of
 // t calls Keep only for the tenants of r.Tenants.Keys.
-func ScanReverse(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
-	return scanRows(tx, acct, t, r, cols, src, true, fn)
+func ScanReverse(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
+	return scanRows(tx, acct, t, r, cols, need, src, true, rowSink{row: fn})
 }
 
 // scanRows reads the rows of t in the ranges of r through tx as Scan does,
 // in the reverse order when reverse is true.
-func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row codec.Row, size int) (bool, error)) error {
+func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, reverse bool, out rowSink) error {
 	if r.Key.Kind() != catalog.PrimaryKeyKind {
-		return scanEntries(tx, acct, t, r, cols, src, reverse, fn)
+		return scanEntries(tx, acct, t, r, cols, need, src, reverse, out)
 	}
+	reader := cells.New(tx, acct)
 	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {
-		values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
+		kv, err := reader.Decode(t, bytes.Clone(key), value, need)
 		if err != nil {
 			return false, err
 		}
 		size := len(key) + len(value)
 		acct.AddScanBytes(uint64(size))
-		return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
+		return out.sendKV(kv, size)
 	})
 }
 

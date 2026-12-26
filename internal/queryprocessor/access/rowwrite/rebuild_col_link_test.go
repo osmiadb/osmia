@@ -127,10 +127,15 @@ func TestBuildAgainStageWriteOnlyColumnModes(t *testing.T) {
 	}
 
 	// Row 1: explicit NULL for u preserved (present, not missing), g=22, n missing.
-	v1, _, m1, err := newTbl.DecodeRowWithMissing(upd1.Key(), s.puts[string(upd1.Key())])
+	st1, err := newTbl.DecodeStored(upd1.Key(), s.puts[string(upd1.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv1, err := st1.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, m1 := kv1.Values(), kv1.Missing()
 	if !v1[2].IsNull() || slices.Contains(m1, defID) {
 		t.Errorf("row 1 u = (%v, missing=%v), want explicit NULL present", v1[2], m1)
 	}
@@ -142,10 +147,15 @@ func TestBuildAgainStageWriteOnlyColumnModes(t *testing.T) {
 	}
 
 	// Row 2: missing u populated with default 100, g=12, n missing.
-	v2, _, m2, err := newTbl.DecodeRowWithMissing(upd2.Key(), s.puts[string(upd2.Key())])
+	st2, err := newTbl.DecodeStored(upd2.Key(), s.puts[string(upd2.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv2, err := st2.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, m2 := kv2.Values(), kv2.Missing()
 	if !types.Equal(v2[2], types.Int64Value(100)) || !types.Equal(v2[3], types.Int64Value(12)) {
 		t.Errorf("row 2 = %v, want u=100, g=12", v2)
 	}
@@ -154,10 +164,15 @@ func TestBuildAgainStageWriteOnlyColumnModes(t *testing.T) {
 	}
 
 	// Row 3 (INSERT): u=100, g=14, n=501, nothing missing.
-	v3, _, m3, err := newTbl.DecodeRowWithMissing(ins3.Key(), s.puts[string(ins3.Key())])
+	st3, err := newTbl.DecodeStored(ins3.Key(), s.puts[string(ins3.Key())])
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv3, err := st3.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3, m3 := kv3.Values(), kv3.Missing()
 	if !types.Equal(v3[2], types.Int64Value(100)) || !types.Equal(v3[3], types.Int64Value(14)) || !types.Equal(v3[4], types.Int64Value(501)) {
 		t.Errorf("row 3 = %v, want u=100, g=14, n=501", v3)
 	}

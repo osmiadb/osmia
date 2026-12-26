@@ -532,10 +532,15 @@ func CheckRow(t *catalog.Table, key, value []byte) (StoredRow, string) {
 // DecodeRow decodes the row of t with the key and the value. The row keeps a
 // NULL in a column that does not allow NULL, which CheckState reports.
 func DecodeRow(t *catalog.Table, key, value []byte) (StoredRow, error) {
-	typed, rowID, err := codec.Table{Def: checkcore.Nullable(t)}.DecodeRowWithID(key, value)
+	st, err := (codec.Table{TableRef: catalog.TableRef{Def: checkcore.Nullable(t)}}).DecodeStored(key, value)
 	if err != nil {
 		return StoredRow{Key: "", Values: nil, RowID: 0}, err
 	}
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		return StoredRow{Key: "", Values: nil, RowID: 0}, err
+	}
+	typed, rowID := kv.Values(), kv.RowID()
 	row := make([]history.Value, len(typed))
 	for i, v := range typed {
 		if row[i], err = sqlmodel.ValueOf(v, t.Columns[i].Type); err != nil {

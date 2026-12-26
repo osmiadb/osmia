@@ -99,6 +99,7 @@ func scanOrdered(tx Reader, acct *account.Statement, t codec.Table, o orderedSca
 		ThenBy:         o.OrderBy[1:],
 		ExtraNullWhere: nil,
 		Columns:        nil,
+		Need:           codec.Every(),
 	}, func(row codec.Row, size int) (PageAction, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {

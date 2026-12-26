@@ -151,12 +151,19 @@ func (d *tableDML) upsert(p *plan.Insert, fill opt.Val[types.Value], env *bind.E
 // rowwrite.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
 func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
-	var old codec.Row
+	set := p.OnConflict.Update
+	var used []int
+	need := codec.None()
+	if set != nil {
+		used = usedAssignments(set.Optional, env)
+		need = upsertOldNeed(p, used, *t, env)
+	}
+	var old codec.KVRow
 	var key catalog.Key
 	found := false
 	for _, k := range p.OnConflict.Keys {
 		var err error
-		if old, found, err = rowwrite.Conflict(d.tx, d.acct, *t, k, row); err != nil {
+		if old, found, err = rowwrite.Conflict(d.tx, d.acct, *t, k, row, need); err != nil {
 			return err
 		}
 		if found {
@@ -177,7 +184,6 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		}
 		return u.add(p, row, n, upsertInserted)
 	}
-	set := p.OnConflict.Update
 	if set == nil {
 		return nil
 	}
@@ -187,25 +193,29 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		}
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
 	}
-	both := append(slices.Clone(old.Values), row.Values...)
+	oldVals := old.Values()
+	both := append(slices.Clone(oldVals), row.Values...)
 	ok, err := holds(set.Where, both, env)
 	if err != nil || !ok {
 		return err
 	}
-	used := usedAssignments(set.Optional, env)
 	if len(used) == 0 {
-		return u.add(p, old, n, upsertUnchanged)
+		return u.add(p, old.Row(), n, upsertUnchanged)
 	}
-	values := slices.Clone(old.Values)
+	values := slices.Clone(oldVals)
+	written := make([]bool, len(t.Def.Columns))
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
 		return err
 	}
-	filledWO, err := fillWriteOnlyDefaults(values, t.Def, old, set.WriteOnlyDefaults, env)
+	for _, i := range used {
+		written[set.Targets[i]] = true
+	}
+	filledWO, err := fillWriteOnlyDefaults(values, written, t.Def, old, set.WriteOnlyDefaults, env)
 	if err != nil {
 		return err
 	}
 	omit := writeOnlyOmitted(t.Def, old)
-	next, err := encodeRowOmit(*t, values, p.Generated, omit, env)
+	next, err := encodeRowOmitFrom(*t, old, values, written, p.Generated, omit, env)
 	if err != nil {
 		return err
 	}
@@ -215,9 +225,9 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if err := d.validateDeleteHooks(p.Table, *t, next, env); err != nil {
 		return err
 	}
-	publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
+	publicChanged := !samePublicStoredRow(old, next, t.Def.Columns)
 	if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
-		return u.add(p, old, n, upsertUnchanged)
+		return u.add(p, old.Row(), n, upsertUnchanged)
 	}
 	var updateRaises pendingRaises
 	if publicChanged {
@@ -225,7 +235,7 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 			return err
 		}
 	}
-	if err := d.applyRow(p, t, u, of, rowwrite.Change{Old: &old, New: &next, N: n}); err != nil {
+	if err := d.applyRow(p, t, u, of, rowwrite.Change{Old: opt.Some(old), New: &next, N: n}); err != nil {
 		return err
 	}
 	if p.OnRowErrorSkip {
@@ -236,7 +246,7 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		updateTarget.merge(updateRaises)
 	}
 	if !publicChanged {
-		return u.add(p, old, n, upsertBackfillOnly)
+		return u.add(p, old.Row(), n, upsertBackfillOnly)
 	}
 	return u.add(p, next, n, upsertUpdated)
 }

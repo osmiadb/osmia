@@ -125,7 +125,8 @@ func (pf *pathFollower) Follow(ref bind.PathRef, key []types.Value, tenantID str
 	c := pf.cursors.claim(pathCursor(p.Index))
 	tx, err := pf.cursors.reader(c)
 	if err == nil {
-		err = access.Scan(tx, pf.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
+		cols := pathColumns(p)
+		err = access.Scan(tx, pf.acct, t, rng, cols, codec.NeedOfPositions(len(t.Def.Columns), cols), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
 			row, size, found = read.Values, n, true
 			return false, nil
 		})
@@ -275,7 +276,8 @@ func (pf *pathFollower) prefetchPaths(rows [][]types.Value, items []bind.EvalExp
 			rng := access.Range{Key: p.Key, Columns: cols}
 			var targetRow []types.Value
 			size, found := 0, false
-			err = access.Scan(tx, pf.acct, sk.t, rng, pathColumns(p), src, func(read codec.Row, n int) (bool, error) {
+			pcols := pathColumns(p)
+			err = access.Scan(tx, pf.acct, sk.t, rng, pcols, codec.NeedOfPositions(len(sk.t.Def.Columns), pcols), src, func(read codec.Row, n int) (bool, error) {
 				targetRow, size, found = read.Values, n, true
 				return false, nil
 			})

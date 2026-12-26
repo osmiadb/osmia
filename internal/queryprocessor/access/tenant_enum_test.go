@@ -236,7 +236,7 @@ func scanKeptNames(t *testing.T, tx *tenantEnumTxn, tbl codec.Table, keep func(t
 		Key:     catalog.PKKey(),
 		Tenants: Tenants{Keep: keep},
 	}
-	err := Scan(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), tbl, rng, nil, nil, func(row codec.Row, _ int) (bool, error) {
+	err := Scan(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), tbl, rng, nil, codec.Every(), nil, func(row codec.Row, _ int) (bool, error) {
 		got = append(got, row.Values[0].AsString())
 		if stopAfter > 0 && len(got) == stopAfter {
 			return false, nil

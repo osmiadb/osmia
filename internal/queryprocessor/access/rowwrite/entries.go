@@ -126,11 +126,20 @@ type entryChange struct {
 // sets, in the order of sets. It passes each entry through acct, and counts
 // the entries of both rows in held.
 func entryChanges(t codec.Table, sets []entrySet, c Change, acct, held *account.Statement) ([]entryChange, error) {
-	old, err := changedRow(t, c.Old)
+	var oldRow *codec.Row
+	if oldKV, ok := c.Old.Get(); ok {
+		r := oldKV.Row()
+		oldRow = &r
+	}
+	return entryChangesRows(t, sets, oldRow, c.New, acct, held)
+}
+
+func entryChangesRows(t codec.Table, sets []entrySet, oldRow, newRow *codec.Row, acct, held *account.Statement) ([]entryChange, error) {
+	old, err := changedRow(t, oldRow)
 	if err != nil {
 		return nil, err
 	}
-	next, err := changedRow(t, c.New)
+	next, err := changedRow(t, newRow)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +200,7 @@ func without(a, b []writtenEntry) []writtenEntry {
 // removeEntries removes the entries of the unique constraints of the table
 // of cw that the change c takes from its row.
 func (cw *changeWriter) removeEntries(c Change) error {
-	if len(cw.sets) == 0 || c.Old == nil || c.New != nil && cw.keepOnUpdate {
+	if len(cw.sets) == 0 || !c.Old.IsSome() || c.New != nil && cw.keepOnUpdate {
 		return nil
 	}
 	held := cw.scope()

@@ -189,11 +189,15 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 			out := map[int64]ids.RowID{}
 			sp := tablekey.TableRowGroupSpan(tableID)
 			if serr := gv.Scan(sp.Start, sp.End, func(key, value []byte) error {
-				vals, rid, rerr := ct.DecodeRowWithID(key, value)
+				st, rerr := ct.DecodeStored(key, value)
 				if rerr != nil {
 					return rerr
 				}
-				out[vals[0].AsInt64()] = rid
+				kv, rerr := st.Row(nil, codec.NewNeed(len(tbl.Columns)).Value(0).Build())
+				if rerr != nil {
+					return rerr
+				}
+				out[kv.Values()[0].AsInt64()] = kv.RowID()
 				return nil
 			}); serr != nil {
 				t.Fatal(serr)

@@ -161,10 +161,15 @@ func TestCheckTransactionsReportsAnEntryThatWritesAnotherDecimal(t *testing.T) {
 			if !ok || !catalog.RowSpan(tv.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := codec.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow(p.Key, p.Value)
+			st, err := (codec.Table{TableRef: catalog.TableRef{Def: tv}}).DecodeStored(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
+			kv, err := st.Row(nil, codec.Every())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := kv.Values()
 			d, err := decimal.Parse("2.49")
 			if err != nil {
 				t.Fatal(err)
@@ -198,10 +203,15 @@ func TestCheckStateReportsANullInAFieldOfAStructThatDoesNotAllowNull(t *testing.
 		if !catalog.RowSpan(tv.ID).Contains([]byte(key)) {
 			continue
 		}
-		row, err := codec.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow([]byte(key), []byte(value))
+		st, err := (codec.Table{TableRef: catalog.TableRef{Def: tv}}).DecodeStored([]byte(key), []byte(value))
 		if err != nil {
 			t.Fatal(err)
 		}
+		kv, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := kv.Values()
 		row[2] = types.StructValue([]types.Value{types.Null(), types.Null()})
 		_, out, err := codec.Table{TableRef: catalog.TableRef{Def: &loose}}.EncodeRow(row)
 		if err != nil {

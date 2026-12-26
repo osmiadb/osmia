@@ -107,7 +107,7 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 		writes func(w *writeCounter) int
 	}{
 		{"inserts", func(i int) Change { return Change{New: &rows[i], N: i} }, func(w *writeCounter) int { return w.puts }},
-		{"removals", func(i int) Change { return Change{Old: &rows[i], N: i} }, func(w *writeCounter) int { return w.deletes }},
+		{"removals", func(i int) Change { return Change{Old: opt.Some(kvOf(t, tbl, rows[i])), N: i} }, func(w *writeCounter) int { return w.deletes }},
 	} {
 		end := errors.New("the snapshot ended")
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return end }).Statement()
@@ -212,7 +212,7 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	keys := maps.Clone(m.keys)
 	m.resetCounters()
 	old := storedRow(t, m, tbl, node(t, tbl, 2, "b", "n", 0).Values)
-	wantReason(t, "a change to the code of another row", ApplyRow(m, acct, &tbl, "VALUES", Change{Old: old, New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
+	wantReason(t, "a change to the code of another row", ApplyRow(m, acct, &tbl, "VALUES", Change{Old: opt.Some(old), New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
 	if !maps.EqualFunc(keys, m.keys, bytes.Equal) || len(m.bitmapOps) != 0 {
 		t.Errorf("a change that failed edited %d bits, and the keys changed: %v", len(m.bitmapOps), !maps.EqualFunc(keys, m.keys, bytes.Equal))
 	}

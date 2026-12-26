@@ -133,7 +133,8 @@ func (d *tableDML) validateDeleteHooks(table bind.Table, ct codec.Table, row cod
 func (d *tableDML) emitDeleteHooks(table bind.Table, ct codec.Table, removed []rowwrite.Change, env *bind.Env) error {
 	wroteTarget := map[catalog.ObjectID]bool{}
 	for _, ch := range removed {
-		row := *ch.Old
+		oldKV, _ := ch.Old.Get()
+		row := oldKV.Row()
 		total, err := rowwrite.DeleteWriteSize(d.acct, ct, row)
 		if err != nil {
 			return err

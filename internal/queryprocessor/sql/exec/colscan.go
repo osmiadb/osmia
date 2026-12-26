@@ -61,9 +61,6 @@ type colHook struct {
 // has no projection file. It propagates failures from Txn.Columnar and
 // Columnar.Projected.
 func (sc *tableScanner) columnar(s *plan.Scan, allowSized, needProjected bool) (source.ColumnarSource, error) {
-	if sc.kvOnly {
-		return nil, nil
-	}
 	col, ok, err := sc.tx.Columnar()
 	if err != nil || !ok || s.Table.Def.Shared || !allowSized && s.SizedColumns {
 		return nil, err
@@ -108,7 +105,7 @@ func colOpts(col source.ColumnarSource, s *plan.Scan, hook *colHook, env *bind.E
 	if col == nil {
 		return nil
 	}
-	opts := &colscan.Options{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
+	opts := &colscan.Options{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil, Need: readNeed(s, env)}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
 		opts.Late = slices.DeleteFunc(opts.Late, func(pos int) bool { return !slices.Contains(needed, pos) })

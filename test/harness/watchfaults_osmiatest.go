@@ -20,6 +20,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -824,7 +825,8 @@ func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watc
 		if err != nil || oid != targetID {
 			continue
 		}
-		_, vals, _, err := checkcore.DecodeRowValues(tbl, kb, []byte(v))
+		need := codec.NewNeed(len(tbl.Columns)).Value(idCol).Value(qtyCol).Build()
+		_, vals, _, err := checkcore.DecodeRowValues(tbl, kb, []byte(v), nil, need)
 		if err != nil || idCol >= len(vals) || qtyCol >= len(vals) {
 			continue
 		}

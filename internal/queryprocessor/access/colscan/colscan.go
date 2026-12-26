@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -40,6 +41,8 @@ type Options struct {
 	// row: the scan then counts the size of each row as account.RowMemorySize
 	// does for the row in the KV Store with all its values.
 	Whole bool
+	// Need selects which columns to decode when falling back to KV table_row.
+	Need codec.Need
 	// Batch, when it is not nil, takes each batch of rows of a file, whose
 	// Sel holds the rows of the state of the transaction, in place of fn.
 	// It returns false to stop the scan.
@@ -213,6 +216,7 @@ type Scan struct {
 	late   []bool
 	cols   []ids.ColumnID
 	kvRows bool
+	need   codec.Need
 	batch  colpart.ColBatch
 	cb     ColBatch
 	index  map[txn.ColumnarReader]*spanIndex
@@ -238,6 +242,7 @@ func New(tx source.ScanSource, acct *account.Statement, t codec.Table, src catal
 		layout: layout,
 		src:    src,
 		opts:   opts,
+		need:   opts.Need,
 		kvRows: opts.Whole && !codec.SealedSizes(def),
 		uses:   make([]colUse, len(def.Columns)),
 		kinds:  make([]colpart.Kind, len(def.Columns)),
@@ -668,13 +673,13 @@ func (c *Scan) kvSpan(span keyspace.Span, fn func(row codec.Row, size int) (bool
 }
 
 func (c *Scan) kvRow(key, value []byte, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
-	values, rowID, missing, err := c.t.DecodeRowWithMissing(key, value)
+	kv, err := cells.New(c.tx, c.acct).Decode(c.t, bytes.Clone(key), value, c.need)
 	if err != nil {
 		return false, err
 	}
 	size := len(key) + len(value)
 	c.acct.AddScanBytes(uint64(size))
-	return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
+	return fn(kv.Row(), size)
 }
 
 func (c *Scan) mapped(ct *Tenant, r ids.RowID, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
@@ -920,7 +925,7 @@ func (cb *ColBatch) Row(i int) (codec.Row, int, error) {
 		}
 		return cb.kv(key, i)
 	}
-	return codec.NewRow(values, key, cb.RowIDs[i], lacksLate, nil), size, nil
+	return codec.NewProjectionRow(values, key, cb.RowIDs[i], lacksLate), size, nil
 }
 
 func (cb *ColBatch) kv(key []byte, i int) (codec.Row, int, error) {
@@ -932,14 +937,14 @@ func (cb *ColBatch) kv(key []byte, i int) (codec.Row, int, error) {
 	if !found {
 		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has no row", c.t.Def.ID, cb.RowIDs[i], key)
 	}
-	values, rowID, missing, err := c.t.DecodeRowWithMissing(key, value)
+	kv, err := cells.New(c.tx, c.acct).Decode(c.t, key, value, c.need)
 	if err != nil {
 		return codec.Row{}, 0, err
 	}
-	if rowID != cb.RowIDs[i] {
-		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, rowID)
+	if kv.RowID() != cb.RowIDs[i] {
+		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, kv.RowID())
 	}
-	return codec.NewRow(values, key, rowID, false, nil).WithMissing(missing), len(key) + len(value), nil
+	return kv.Row(), len(key) + len(value), nil
 }
 
 // Value returns the value of the column at pos for the row i of the batch,
@@ -995,47 +1000,6 @@ func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 		return types.StringValue(string(v.Strings.At(i))), nil
 	}
 	return types.Value{}, fmt.Errorf("a Vec of the kind %d holds no value of the type %s", v.Kind, t)
-}
-
-// Materialize reads the values of the columns at the positions late of the
-// row row of t from the KV Store, through tx, without recording a read.
-func Materialize(tx source.ScanSource, t codec.Table, row []types.Value, late []int) error {
-	def := t.Def
-	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
-		return nil
-	}
-	id, err := codec.RowTenant(def, t.NameIdent, row)
-	if err != nil {
-		return err
-	}
-	kt, err := codec.KeyTenant(def, id)
-	if err != nil {
-		return err
-	}
-	pk := make([]types.Value, len(def.PrimaryKey.Columns))
-	for i, cid := range def.PrimaryKey.Columns {
-		pos, _ := def.ColumnIndex(cid)
-		pk[i] = row[pos]
-	}
-	key, err := codec.BuildRowKey(def, kt, pk)
-	if err != nil {
-		return err
-	}
-	value, found, err := tx.Lookup(key)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("read the late columns of a row of the table %d: the key of %d bytes has no row", def.ID, len(key))
-	}
-	values, _, err := t.DecodeRowWithID(key, value)
-	if err != nil {
-		return err
-	}
-	for _, pos := range late {
-		row[pos] = values[pos]
-	}
-	return nil
 }
 
 const wideKVRows = 64

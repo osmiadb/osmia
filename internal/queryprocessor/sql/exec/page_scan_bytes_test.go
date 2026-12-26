@@ -128,6 +128,7 @@ func TestPageScannedBytesSeparatedFromTotalScannedBytes(t *testing.T) {
 	directAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen := 0
 	directRes, err := access.ScanPage(source.TransactionalScan(tx, tx), directAcct, sp, access.Range{Key: catalog.PKKey()}, nil, access.PageScanOptions{
+		Need:      codec.Every(),
 		ScanLimit: pageScanLimit(t, 2048),
 	}, func(codec.Row, int) (access.PageAction, error) {
 		seen++
@@ -236,6 +237,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	}
 	orderOpts := func(idxID catalog.IndexID, want uint64) access.OrderPageOptions {
 		return access.OrderPageOptions{
+			Need:         codec.Every(),
 			OrderIndexID: idxID,
 			Desc:         false,
 			NullsFirst:   false,
@@ -347,6 +349,7 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	wantTblErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	seen = 0
 	wantTblErrRes, err := access.ScanPage(source.TransactionalScan(spTx, spTx), wantTblErrAcct, sp, access.Range{Key: catalog.PKKey()}, nil, access.PageScanOptions{
+		Need:      codec.Every(),
 		ScanLimit: access.DefaultPageScanLimit(),
 	}, func(codec.Row, int) (access.PageAction, error) {
 		seen++

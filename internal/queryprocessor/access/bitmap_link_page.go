@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -38,6 +39,12 @@ type CrossLinkPageOptions struct {
 // and equal parents and the merged NULL group are tie-broken by S's primary
 // key in the ORDER BY direction.
 func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Table, opts CrossLinkPageOptions, fn func(row codec.Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
+	return scanCrossLinkPage(tx, acct, t, opts, func(kr codec.KVRow, orderVal types.Value, size int) (PageAction, error) {
+		return fn(kr.Row(), orderVal, size)
+	})
+}
+
+func scanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Table, opts CrossLinkPageOptions, fn func(row codec.KVRow, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
@@ -164,6 +171,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 		originHasBitmaps: catalog.HasPublicBitmapIndexes(t.Def),
 		target:           target,
 		opts:             opts,
+		need:             probeNeed(len(t.Def.Columns), opts.Need, lazyProbes),
 		whereBM:          whereBM,
 		lazyProbes:       lazyProbes,
 		fn:               fn,
@@ -243,9 +251,10 @@ type crossLinkTieResolver struct {
 	originHasBitmaps bool
 	target           codec.Table
 	opts             CrossLinkPageOptions
+	need             codec.Need
 	whereBM          *trackedbm.Bitmap
 	lazyProbes       []*lazyLinkProbe
-	fn               func(row codec.Row, orderVal types.Value, size int) (PageAction, error)
+	fn               func(row codec.KVRow, orderVal types.Value, size int) (PageAction, error)
 	emitted          uint64
 	colState         columnarOriginState
 }
@@ -485,36 +494,36 @@ func (r *crossLinkTieResolver) recordTieLookaheadRead(h *groupHeader, tie origin
 	return nil
 }
 
-func (r *crossLinkTieResolver) probesMatchTie(tie originTie, probeBytes *int64) (matched bool, decodedValues []types.Value, decodedRID ids.RowID, err error) {
+func (r *crossLinkTieResolver) probesMatchTie(tie originTie, probeBytes *int64) (matched bool, decodedKV codec.KVRow, hasDecoded bool, err error) {
 	switch t := tie.(type) {
 	case bitmapOriginTie:
 		for _, p := range r.lazyProbes {
 			ok, err := p.probeRowID(r.w.tx, r.w.acct, t.rowID, nil, probeBytes)
 			if err != nil {
-				return false, nil, 0, err
+				return false, codec.KVRow{}, false, err
 			}
 			if !ok {
-				return false, nil, 0, nil
+				return false, codec.KVRow{}, false, nil
 			}
 		}
-		return true, nil, 0, nil
+		return true, codec.KVRow{}, false, nil
 	case rowOriginTie:
-		vals, rid, err := r.origin.DecodeRowWithID(t.rowKey, t.rowVal)
+		kv, err := cells.New(r.w.tx, r.w.acct).Decode(r.origin, t.rowKey, t.rowVal, r.need)
 		if err != nil {
-			return false, nil, 0, err
+			return false, codec.KVRow{}, false, err
 		}
 		for _, p := range r.lazyProbes {
-			ok, err := p.probeRowValues(r.w.tx, r.w.acct, vals, probeBytes)
+			ok, err := p.probeRowValues(r.w.tx, r.w.acct, kv.Values(), probeBytes)
 			if err != nil {
-				return false, nil, 0, err
+				return false, codec.KVRow{}, false, err
 			}
 			if !ok {
-				return false, vals, rid, nil
+				return false, kv, true, nil
 			}
 		}
-		return true, vals, rid, nil
+		return true, kv, true, nil
 	default:
-		return false, nil, 0, fmt.Errorf("unexpected origin tie type %T", tie)
+		return false, codec.KVRow{}, false, fmt.Errorf("unexpected origin tie type %T", tie)
 	}
 }
 
@@ -537,21 +546,25 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		return r.lookaheadTie(h, tie)
 	}
 	var (
-		decodedValues []types.Value
-		decodedRID    ids.RowID
-		probeBytes    int64
+		decodedKV  codec.KVRow
+		hasDecoded bool
+		probeBytes int64
 	)
 	if len(r.lazyProbes) > 0 {
 		var (
 			matched bool
 			err     error
 		)
-		matched, decodedValues, decodedRID, err = r.probesMatchTie(tie, &probeBytes)
+		matched, decodedKV, hasDecoded, err = r.probesMatchTie(tie, &probeBytes)
 		if err != nil {
 			return err
 		}
 		if !matched {
-			return r.skipUnmatchedTie(h, tie, decodedValues, probeBytes)
+			var decodedVals []types.Value
+			if hasDecoded {
+				decodedVals = decodedKV.Values()
+			}
+			return r.skipUnmatchedTie(h, tie, decodedVals, probeBytes)
 		}
 	}
 
@@ -592,17 +605,17 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 			return err
 		}
 	}
-	values, rid := decodedValues, decodedRID
-	if values == nil {
+	kv := decodedKV
+	if !hasDecoded {
 		var err error
-		values, rid, err = r.origin.DecodeRowWithID(rowKey, rowVal)
+		kv, err = cells.New(r.w.tx, r.w.acct).Decode(r.origin, rowKey, rowVal, r.need)
 		if err != nil {
 			return err
 		}
 	}
-	r.w.setLast(values, h)
+	r.w.setLast(kv.Values(), h)
 	r.emitted++
-	mode, err := r.fn(codec.NewRow(values, rowKey, rid, false, nil), h.orderVal, rowSize)
+	mode, err := r.fn(kv, h.orderVal, rowSize)
 	if err != nil {
 		return err
 	}
@@ -647,11 +660,11 @@ func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, d
 		if decodedValues != nil {
 			lastVals = decodedValues
 		} else if rowKey != nil {
-			var err error
-			lastVals, _, err = r.origin.DecodeRowWithID(rowKey, rowVal)
+			kv, err := cells.New(r.w.tx, r.w.acct).Decode(r.origin, rowKey, rowVal, r.need)
 			if err != nil {
 				return err
 			}
+			lastVals = kv.Values()
 		}
 	}
 	r.w.setLast(lastVals, h)

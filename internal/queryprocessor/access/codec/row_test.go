@@ -29,7 +29,7 @@ func TestARowDecodesToTheValuesThatWereEncoded(t *testing.T) {
 			if !catalog.RowSpan(tbl.Def.ID).Contains(key) {
 				t.Errorf("table %d: the key %x is not in the span of the rows of the table", tbl.Def.ID, key)
 			}
-			got, err := tbl.DecodeRow(key, value)
+			got, err := decodeRowAll(tbl, key, value)
 			if err != nil || !slices.EqualFunc(got, row, types.Equal) {
 				t.Errorf("table %d: DecodeRow(EncodeRow(%#v)) = %#v, %v", tbl.Def.ID, row, got, err)
 			}
@@ -133,7 +133,7 @@ func TestDecodeRowSkipsTheValueOfADroppedColumn(t *testing.T) {
 		after := accounts(t, 5)
 		pos, _ := after.Def.ColumnIndexByName(dropped)
 		after.Def.Columns = slices.Delete(after.Def.Columns, int(pos), int(pos)+1)
-		got, err := after.DecodeRow(key, value)
+		got, err := decodeRowAll(after, key, value)
 		if want := slices.Delete(slices.Clone(row), int(pos), int(pos)+1); err != nil || !slices.EqualFunc(got, want, types.Equal) {
 			t.Errorf("after the drop of the column %s: DecodeRow = %#v, %v, want %#v", dropped, got, err, want)
 		}
@@ -189,7 +189,7 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 	}
 	owner, balance, active, note := field(2, 2, 'o'), field(3, 2, 20), field(4, 2, 1), field(5, 0)
 	join := func(fields ...[]byte) []byte { return bytes.Join(fields, nil) }
-	if _, err := tbl.DecodeRow(key, join(owner, balance, active, note)); err != nil {
+	if _, err := decodeRowAll(tbl, key, join(owner, balance, active, note)); err != nil {
 		t.Fatalf("DecodeRow of the valid value: %v", err)
 	}
 	for name, value := range map[string][]byte{
@@ -215,7 +215,7 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 		"no field of the last column":               join(owner, balance, active),
 		"no field of any column":                    nil,
 	} {
-		if got, err := tbl.DecodeRow(key, value); err == nil {
+		if got, err := decodeRowAll(tbl, key, value); err == nil {
 			t.Errorf("%s: DecodeRow of %x = %#v, want an error", name, value, got)
 		}
 	}
@@ -247,7 +247,7 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 		"a key whose STRING is not UTF-8":         rawKey(tablekey.String("\xff"), tablekey.Bool(true), tablekey.Int64(1)),
 		"a key with a BOOL value of 02":           append(append(slices.Clone(a), 2), one...),
 	} {
-		if got, err := c.DecodeRow(k, cValue); err == nil {
+		if got, err := decodeRowAll(c, k, cValue); err == nil {
 			t.Errorf("%s: DecodeRow of the key %x = %#v, want an error", name, k, got)
 		}
 		if got, err := decodedKey(c, k); err == nil {
@@ -271,15 +271,32 @@ func FuzzDecodeRow(f *testing.F) {
 		f.Add(key, value)
 	}
 	f.Fuzz(func(t *testing.T, key, value []byte) {
-		row, rowID, err := tbl.DecodeRowWithID(key, value)
+		st, err := tbl.DecodeStored(key, value)
 		if err != nil {
 			return
 		}
+		kv, err := st.Row(nil, Every())
+		if err != nil {
+			return
+		}
+		row, rowID := kv.Values(), kv.RowID()
 		gotKey, gotValue, err := tbl.encodeRowWithID(row, rowID)
 		if err != nil || !bytes.Equal(gotKey, key) || !bytes.Equal(gotValue, value) {
 			t.Errorf("the row %#v of the key %x and the value %x encodes to %x, %x, %v", row, key, value, gotKey, gotValue, err)
 		}
 	})
+}
+
+func decodeRowAll(tbl Table, key, value []byte) ([]types.Value, error) {
+	st, err := tbl.DecodeStored(key, value)
+	if err != nil {
+		return nil, err
+	}
+	kv, err := st.Row(nil, Every())
+	if err != nil {
+		return nil, err
+	}
+	return kv.Values(), nil
 }
 
 // The size of the values of a row of a result is the size of the fields
@@ -326,15 +343,15 @@ func TestPrepareAndDecodeReturnInvalidSchemaErrorDirectly(t *testing.T) {
 	def := accounts(t, 5).Def.Clone()
 	def.PrimaryKey.Columns = []catalog.ColumnID{999}
 	tbl := Prepare(catalog.TableRef{Def: def})
-	if _, _, err := tbl.DecodeRowWithID(nil, nil); err == nil {
-		t.Fatal("DecodeRowWithID with missing primary key column succeeded, want error")
+	if _, err := tbl.DecodeStored(nil, nil); err == nil {
+		t.Fatal("DecodeStored with missing primary key column succeeded, want error")
 	}
 	def2 := accounts(t, 5).Def.Clone()
 	def2.TenantColumn = 999
 	def2.TenantType = 1
 	tbl2 := Prepare(catalog.TableRef{Def: def2})
-	if _, _, err := tbl2.DecodeRowWithID(nil, nil); err == nil {
-		t.Fatal("DecodeRowWithID with missing tenant column succeeded, want error")
+	if _, err := tbl2.DecodeStored(nil, nil); err == nil {
+		t.Fatal("DecodeStored with missing tenant column succeeded, want error")
 	}
 }
 

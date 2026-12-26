@@ -87,7 +87,7 @@ func checkRoundTrip(t *testing.T, tbl Table, row []types.Value) {
 	if err != nil {
 		t.Fatalf("EncodeRow: %v", err)
 	}
-	got, err := tbl.DecodeRow(key, value)
+	got, err := decodeRowAll(tbl, key, value)
 	if err != nil || !slices.EqualFunc(got, row, types.Equal) {
 		t.Fatalf("the row of the types %v decodes with %v, or to other values", columnTypes(tbl), err)
 	}
@@ -173,10 +173,10 @@ func TestADecimalHasTheSameBytesForEachPrecision(t *testing.T) {
 	if err1 != nil || err2 != nil || !bytes.Equal(k1, k2) || !bytes.Equal(v1, v2) {
 		t.Fatalf("the row of DECIMAL(5, 2) is %x, %x, %v, and of DECIMAL(30, 2) %x, %x, %v", k1, v1, err1, k2, v2, err2)
 	}
-	if got, err := wide.DecodeRow(k1, v1); err != nil || !slices.EqualFunc(got, []types.Value{v, v}, types.Equal) {
+	if got, err := decodeRowAll(wide, k1, v1); err != nil || !slices.EqualFunc(got, []types.Value{v, v}, types.Equal) {
 		t.Errorf("DECIMAL(30, 2) reads the row of DECIMAL(5, 2) with %v", err)
 	}
-	if _, err := narrow.DecodeRow(mustKey(t, wide, decOf(t, "123456.78")), v1); err == nil {
+	if _, err := decodeRowAll(narrow, mustKey(t, wide, decOf(t, "123456.78")), v1); err == nil {
 		t.Error("DECIMAL(5, 2) reads a key of a value that does not fit it")
 	}
 }
@@ -259,16 +259,16 @@ func TestAStructReadsItsValueAfterAFieldIsAddedOrDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	dropped := table(structOf(f("a", 1, types.Of(types.Int64))), 2)
-	if got, err := dropped.DecodeRow(key, value); err != nil || got[1].Fields()[0].AsInt64() != 7 || len(got[1].Fields()) != 1 {
+	if got, err := decodeRowAll(dropped, key, value); err != nil || got[1].Fields()[0].AsInt64() != 7 || len(got[1].Fields()) != 1 {
 		t.Errorf("the row after the drop of b = %v, %v, want the field a of 7", got, err)
 	}
 	added := table(structOf(f("a", 1, types.Of(types.Int64)), f("b", 2, nullInt), f("c", 3, nullInt)), 3)
-	got, err := added.DecodeRow(key, value)
+	got, err := decodeRowAll(added, key, value)
 	if err != nil || !types.Equal(got[1], types.StructValue([]types.Value{types.Int64Value(7), types.Int64Value(8), types.Null()})) {
 		t.Errorf("the row after the addition of c = %v, %v, want the fields 7, 8, and NULL", got, err)
 	}
 	again := table(structOf(f("a", 1, types.Of(types.Int64)), f("b", 3, nullInt)), 3)
-	got, err = again.DecodeRow(key, value)
+	got, err = decodeRowAll(again, key, value)
 	if err != nil || !types.Equal(got[1], types.StructValue([]types.Value{types.Int64Value(7), types.Null()})) {
 		t.Errorf("the row after b is dropped and added again = %v, %v, want the fields 7 and NULL", got, err)
 	}
@@ -350,11 +350,11 @@ func TestDecodeRowRefusesPayloadsThatEncodeRowDoesNotWrite(t *testing.T) {
 		tbl := tableOf(t, 5, []types.Type{types.Of(types.Int64), c.typ}, 0)
 		key := mustKey(t, tbl, types.Int64Value(1))
 		value := func(payload []byte) []byte { return field(2, uint64(len(payload))+1, payload...) }
-		if _, err := tbl.DecodeRow(key, value(c.valid)); err != nil {
+		if _, err := decodeRowAll(tbl, key, value(c.valid)); err != nil {
 			t.Errorf("%s: the valid payload %x does not decode: %v", c.name, c.valid, err)
 		}
 		for name, p := range c.invalid {
-			got, err := tbl.DecodeRow(key, value(p))
+			got, err := decodeRowAll(tbl, key, value(p))
 			if err == nil {
 				t.Errorf("%s %s: DecodeRow of the payload %x = %v, want an error", c.name, name, p, got)
 			}
@@ -376,7 +376,7 @@ func TestDecodeRowRefusesAKeyOfAnIntervalOutsideItsRange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}
-		got, err := tbl.DecodeRow(key, nil)
+		got, err := decodeRowAll(tbl, key, nil)
 		inRange := micros >= -timeval.MaxIntervalMicros && micros <= timeval.MaxIntervalMicros
 		switch {
 		case inRange && err != nil:
@@ -405,10 +405,15 @@ func FuzzDecodeRowOfEveryType(f *testing.F) {
 		f.Add(key, value)
 	}
 	f.Fuzz(func(t *testing.T, key, value []byte) {
-		row, rowID, err := tbl.DecodeRowWithID(key, value)
+		st, err := tbl.DecodeStored(key, value)
 		if err != nil {
 			return
 		}
+		kv, err := st.Row(nil, Every())
+		if err != nil {
+			return
+		}
+		row, rowID := kv.Values(), kv.RowID()
 		gotKey, gotValue, err := tbl.encodeRowWithID(row, rowID)
 		if err != nil || !bytes.Equal(gotKey, key) || !bytes.Equal(gotValue, value) {
 			t.Errorf("the row of the key %x and the value %x encodes to %x, %x, %v", key, value, gotKey, gotValue, err)

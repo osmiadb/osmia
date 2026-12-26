@@ -68,10 +68,15 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 	rowCount := 0
 	err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
 		rowCount++
-		values, rowID, err := tbl.DecodeRowWithID(key, value)
+		st, err := tbl.DecodeStored(key, value)
 		if err != nil {
 			return err
 		}
+		kvRow, err := st.Row(nil, codec.Every())
+		if err != nil {
+			return err
+		}
+		values, rowID := kvRow.Values(), kvRow.RowID()
 		ukeys, err := tbl.UniqueKeys(values)
 		if err != nil {
 			return err
@@ -384,10 +389,15 @@ func rowIDsOf(t *testing.T, state kv.Reader, name string) map[int64]uint64 {
 	got := map[int64]uint64{}
 	rows := tablekey.TableRowGroupSpan(def.ID)
 	if err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
-		values, rowID, err := tbl.DecodeRowWithID(key, value)
+		st, err := tbl.DecodeStored(key, value)
 		if err != nil {
 			return err
 		}
+		kvRow, err := st.Row(nil, codec.Every())
+		if err != nil {
+			return err
+		}
+		values, rowID := kvRow.Values(), kvRow.RowID()
 		got[values[pos].AsInt64()] = uint64(rowID)
 		return nil
 	}); err != nil {

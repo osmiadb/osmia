@@ -253,7 +253,7 @@ func TestScanColumnarReturnsUncommittedPutOverSealedRow(t *testing.T) {
 	scanSrc := source.TransactionalScan(src, src)
 	colSrc := source.TransactionalColumnar(col)
 	var got []int64
-	if err := ScanColumnar(scanSrc, acct, tbl, req, nil, &Options{Columnar: colSrc}, func(row codec.Row, _ int) (bool, error) {
+	if err := ScanColumnar(scanSrc, acct, tbl, req, nil, &Options{Columnar: colSrc, Need: codec.Every()}, func(row codec.Row, _ int) (bool, error) {
 		got = append(got, row.Values[1].AsInt64())
 		return true, nil
 	}); err != nil {

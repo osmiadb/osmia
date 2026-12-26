@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
@@ -200,7 +201,8 @@ type orderScan struct {
 	extraNullBM *trackedbm.Bitmap
 	cover       *bitmapCover
 	byRowID     bool
-	fn          func(row codec.Row, size int) (PageAction, error)
+	need        codec.Need
+	out         pageRowSink
 	// rows counts the rows passed to fn.
 	rows uint64
 	// then holds the rows of the values of <col> whose ORDER BY columns
@@ -225,7 +227,7 @@ type orderScan struct {
 	lastOrder        types.Value
 }
 
-func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, probes []*lazyLinkProbe, initial int64, fn func(row codec.Row, size int) (PageAction, error)) (*orderScan, error) {
+func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, probes []*lazyLinkProbe, initial int64, out pageRowSink) (*orderScan, error) {
 	if opts.ExtraNullWhere != nil && len(opts.ThenBy) > 0 {
 		return nil, fmt.Errorf("bitmap page scan on table %d: a scan with ExtraNullWhere orders by one index", t.Def.ID)
 	}
@@ -242,7 +244,7 @@ func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 		tableID: t.Def.ID,
 		whereBM: whereBM,
 		probes:  probes,
-		fn:      fn,
+		out:     out,
 		mode:    PageContinue,
 	}
 	s.res.ScannedBytes = initial
@@ -313,7 +315,7 @@ func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 			s.bThen = append(s.bThen, enc)
 		}
 	}
-	if len(probes) == 0 && opts.ExtraNullWhere == nil {
+	if !out.kvOnly() && len(probes) == 0 && opts.ExtraNullWhere == nil {
 		given := make([]ids.IndexID, len(s.cols))
 		for i, c := range s.cols {
 			given[i] = c.spec.ID
@@ -322,6 +324,7 @@ func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 			return nil, err
 		}
 	}
+	s.need = orderNeed(len(t.Def.Columns), opts.Need, s.cols, probes)
 	s.byRowID = s.cover != nil && !s.cover.pk && opts.Boundary == nil && len(s.cols) == 1
 	if opts.ExtraNullWhere != nil {
 		res, err := EvalBitmap(tx, acct, t, opts.ExtraNullWhere)
@@ -459,10 +462,11 @@ func (s *orderScan) finish() error {
 	if !s.res.CutOff || len(s.lastKey) == 0 {
 		return nil
 	}
-	values, _, err := s.t.DecodeRowWithID(s.lastKey, s.lastVal)
+	kv, err := cells.New(s.tx, s.acct).Decode(s.t, s.lastKey, s.lastVal, s.need)
 	if err != nil {
 		return err
 	}
+	values := kv.Values()
 	values[s.cols[0].spec.ColPos] = s.lastOrder
 	s.res.LastScannedRow = values
 	return nil
@@ -716,9 +720,11 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			}
 			var values []types.Value
 			if rowKey != nil {
-				if values, _, err = s.t.DecodeRowWithID(rowKey, rowVal); err != nil {
-					return err
+				kv, derr := cells.New(s.tx, s.acct).Decode(s.t, rowKey, rowVal, s.need)
+				if derr != nil {
+					return derr
 				}
+				values = kv.Values()
 			}
 			s.setLast(values, g)
 			return nil
@@ -726,6 +732,8 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 	}
 	var (
 		row    codec.Row
+		kvRow  codec.KVRow
+		isKV   bool
 		size   int
 		rowKey []byte
 	)
@@ -740,11 +748,11 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			return err
 		}
 		rowKey, size = key, len(key)+len(value)
-		values, id, missing, err := s.t.DecodeRowWithMissing(key, value)
+		kvRow, err = cells.New(s.tx, s.acct).Decode(s.t, key, value, s.need)
 		if err != nil {
 			return err
 		}
-		row = codec.NewRow(values, key, id, false, nil).WithMissing(missing)
+		row, isKV = kvRow.Row(), true
 	}
 	if err := s.take(g, mapBytes+int64(size), probeBytes); err != nil {
 		return err
@@ -759,13 +767,13 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			return err
 		}
 	}
-	return s.emit(g, row, size)
+	if isKV {
+		return s.emitKV(g, kvRow, size)
+	}
+	return s.emitRow(g, row, size)
 }
 
-// emit passes the row of g to fn, with the value of <col> of g in the
-// values of the row from which the caller resumes.
-func (s *orderScan) emit(g *orderGroup, row codec.Row, size int) error {
-	values := row.Values
+func (s *orderScan) emitCursor(g *orderGroup, values []types.Value) []types.Value {
 	var cursor []types.Value
 	if pos := s.cols[0].spec.ColPos; g != nil && (s.opts.ExtraNullWhere == nil || !g.isNull) && !types.Equal(values[pos], g.orderVal) {
 		cursor = slices.Clone(values)
@@ -776,9 +784,32 @@ func (s *orderScan) emit(g *orderGroup, row codec.Row, size int) error {
 	} else {
 		s.setLast(values, g)
 	}
-	row = codec.NewRow(row.Values, row.Key(), row.RowID(), row.LacksLate(), cursor).WithMissing(row.Missing())
+	return cursor
+}
+
+func (s *orderScan) emitKV(g *orderGroup, kr codec.KVRow, size int) error {
+	if cursor := s.emitCursor(g, kr.Values()); cursor != nil {
+		kr = kr.WithCursor(cursor)
+	}
 	s.rows++
-	mode, err := s.fn(row, size)
+	mode, err := s.out.sendKV(kr, size)
+	if err != nil {
+		return err
+	}
+	s.mode = mode
+	if mode == PageStop {
+		return errPageStop
+	}
+	return nil
+}
+
+// emitRow passes the non-KV covering row of g to out.
+func (s *orderScan) emitRow(g *orderGroup, row codec.Row, size int) error {
+	if cursor := s.emitCursor(g, row.Values); cursor != nil {
+		row = row.WithCursor(cursor)
+	}
+	s.rows++
+	mode, err := s.out.sendNonKV(row, size)
 	if err != nil {
 		return err
 	}
@@ -939,15 +970,15 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		if err := s.tx.RecordReadKey(s.opts.RowSource, key); err != nil {
 			return err
 		}
-		values, id, missing, err := s.t.DecodeRowWithMissing(key, value)
+		kv, err := cells.New(s.tx, s.acct).Decode(s.t, bytes.Clone(key), value, s.need)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			s.setLast(values, g)
+			s.setLast(kv.Values(), g)
 			return nil
 		}
-		return s.emit(g, codec.NewRow(values, bytes.Clone(key), id, false, nil).WithMissing(missing), int(size))
+		return s.emitKV(g, kv, int(size))
 	}
 	if s.pkDesc {
 		err = s.tx.LookupRangeReverse(lo, hi, visit)

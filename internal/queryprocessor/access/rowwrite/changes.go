@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -101,8 +102,8 @@ func (cw *changeWriter) pass(size int) error {
 // the old row of c, or no row for an insert.
 func (cw *changeWriter) rowsOf(c Change) *rows {
 	r := &rows{t: cw.t}
-	if c.Old != nil {
-		r.from = c.Old.Key()
+	if old, ok := c.Old.Get(); ok {
+		r.from = old.Key()
 	}
 	return r
 }
@@ -129,17 +130,19 @@ func (cw *changeWriter) prepare(changes []Change) ([]preparedChange, error) {
 	}
 	for i, ch := range changes {
 		var pc preparedChange
-		if ch.Old != nil {
-			if ch.Old.RowID() == 0 && !cw.t.Def.Shared {
+		old, hasOld := ch.Old.Get()
+		if hasOld {
+			oldRow := old.Row()
+			if old.RowID() == 0 && !cw.t.Def.Shared {
 				return nil, fmt.Errorf("change a row of the table %d, which has row IDs: the old row has no row ID", cw.t.Def.ID)
 			}
-			kt, _, err := codec.RowKeyTenantAndPK(cw.t.Def, ch.Old)
+			kt, _, err := codec.RowKeyTenantAndPK(cw.t.Def, &oldRow)
 			if err != nil {
 				return nil, err
 			}
 			pc.oldKt = kt
-			if ch.Old.RowID() != 0 {
-				if pc.oldEnc, err = cw.encode(ch.Old); err != nil {
+			if old.RowID() != 0 {
+				if pc.oldEnc, err = cw.encode(&oldRow); err != nil {
 					return nil, err
 				}
 			}
@@ -154,7 +157,7 @@ func (cw *changeWriter) prepare(changes []Change) ([]preparedChange, error) {
 				return nil, err
 			}
 		}
-		pc.sameTen = ch.Old != nil && ch.New != nil && pc.oldKt == pc.newKt
+		pc.sameTen = hasOld && ch.New != nil && pc.oldKt == pc.newKt
 		prep[i] = pc
 	}
 	return prep, nil
@@ -188,11 +191,12 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 	if err := cw.removeEntries(c); err != nil {
 		return err
 	}
-	if !cw.ids || c.Old == nil || c.Old.RowID() == 0 {
+	old, hasOld := c.Old.Get()
+	if !cw.ids || !hasOld || old.RowID() == 0 {
 		return nil
 	}
 	tableID := cw.t.Def.ID
-	oldID := c.Old.RowID()
+	oldID := old.RowID()
 	chunkID := tablekey.BitmapChunkID(oldID)
 	offset := tablekey.BitmapChunkOffset(oldID)
 	if c.New == nil || !pc.sameTen {
@@ -321,7 +325,8 @@ func (cw *changeWriter) setBits(c Change, pc preparedChange, j int) ([][]byte, b
 	if cw.specs[j].Stage == catalog.StageDeleteOnly {
 		return nil, false
 	}
-	if c.Old == nil || c.Old.RowID() == 0 || !pc.sameTen {
+	old, hasOld := c.Old.Get()
+	if !hasOld || old.RowID() == 0 || !pc.sameTen {
 		return pc.newEnc[j].FwdVals, true
 	}
 	if !bytes.Equal(pc.oldEnc[j].RevVal, pc.newEnc[j].RevVal) {
@@ -363,7 +368,8 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID ids.RowID) e
 	tableID := cw.t.Def.ID
 	// The row ID map changes for an INSERT, a move to another tenant, and
 	// a change of the primary key. An UPDATE that keeps the key keeps it.
-	if c.Old == nil || c.Old.RowID() == 0 || !pc.sameTen || c.moves() {
+	old, hasOld := c.Old.Get()
+	if !hasOld || old.RowID() == 0 || !pc.sameTen || c.moves() {
 		mapKey, err := tablekey.RowIdMapKey(tableID, pc.newKt, rowID)
 		if err != nil {
 			return err
@@ -573,8 +579,8 @@ func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.
 // UPDATE in one tenant, and a new one from tx for an INSERT or a move to
 // another tenant.
 func takeRowID(tx TableWriter, t *codec.Table, c Change, pc preparedChange, put *codec.Row) error {
-	if c.Old != nil && c.Old.RowID() != 0 && pc.sameTen {
-		*put = put.WithRowID(c.Old.RowID())
+	if old, hasOld := c.Old.Get(); hasOld && old.RowID() != 0 && pc.sameTen {
+		*put = put.WithRowID(old.RowID())
 		return nil
 	}
 	rowID, err := tx.TakeRowID(t.Def.ID, pc.newKt)
@@ -585,25 +591,30 @@ func takeRowID(tx TableWriter, t *codec.Table, c Change, pc preparedChange, put 
 	return nil
 }
 
-// Change is the change of one row by a statement. Old is the row before the
-// statement, from a scan, or nil for a row that the statement inserts. New
-// is the row after the statement, from codec.Encode, or nil for a row that
-// the statement removes. N is the index of the row in the rows of the
-// statement, counted from 0, which an error gives.
+// Change is the change of one row by a statement. Old is the KV-decoded row
+// before the statement (from codec.Stored.Row), or None for a row that the
+// statement inserts. New is the row after the statement, from codec.Encode or
+// codec.EncodeFrom, or nil for a row that the statement removes. N is the
+// index of the row in the rows of the statement, counted from 0, which an
+// error gives.
 type Change struct {
-	Old, New *codec.Row
-	N        int
+	Old opt.Val[codec.KVRow]
+	New *codec.Row
+	N   int
 }
 
 func (c Change) moves() bool {
-	return c.Old != nil && (c.New == nil || string(c.Old.Key()) != string(c.New.Key()))
+	old, hasOld := c.Old.Get()
+	return hasOld && (c.New == nil || string(old.Key()) != string(c.New.Key()))
 }
 
 func writes(c Change) (removed, put *codec.Row, free bool) {
+	old, hasOld := c.Old.Get()
 	if c.moves() {
-		removed = c.Old
+		r := old.Row()
+		removed = &r
 	}
-	return removed, c.New, c.New != nil && (c.Old == nil || c.moves())
+	return removed, c.New, c.New != nil && (!hasOld || c.moves())
 }
 
 // Apply writes the changes of a statement to the table t, with the entries of

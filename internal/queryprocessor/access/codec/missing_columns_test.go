@@ -41,14 +41,19 @@ func TestMissingColumnsDistinguishesOmittedFromExplicitNull(t *testing.T) {
 	newTbl := Prepare(catalog.TableRef{Def: def, Name: "public.t", NameIdent: identOf("public", "t")})
 
 	// Old row payload omits both colA and colB.
-	vals, _, missing, err := newTbl.DecodeRowWithMissing(oldRow.Key(), oldRow.Value())
+	st1, err := newTbl.DecodeStored(oldRow.Key(), oldRow.Value())
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv1, err := st1.Row(nil, Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, missing := kv1.Values(), kv1.Missing()
 	if !slices.Equal(missing, []catalog.ColumnID{colA, colB}) {
 		t.Fatalf("old row missing = %v, want [%d %d]", missing, colA, colB)
 	}
-	r := NewRow(vals, oldRow.Key(), 0, false, nil).WithMissing(missing)
+	r := newRow(vals, oldRow.Key(), 0, false, nil).WithMissing(missing)
 	if !r.IsMissing(colA) || !r.IsMissing(colB) || r.IsMissing(1) || r.IsMissing(2) {
 		t.Fatalf("IsMissing mismatch on %+v", r.Missing())
 	}
@@ -61,17 +66,22 @@ func TestMissingColumnsDistinguishesOmittedFromExplicitNull(t *testing.T) {
 	if !slices.Equal(encoded.Missing(), []catalog.ColumnID{colA}) {
 		t.Fatalf("EncodeOmit returned missing = %v, want [%d]", encoded.Missing(), colA)
 	}
-	vals2, _, missing2, err := newTbl.DecodeRowWithMissing(encoded.Key(), encoded.Value())
+	st2, err := newTbl.DecodeStored(encoded.Key(), encoded.Value())
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv2, err := st2.Row(nil, Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals2, missing2 := kv2.Values(), kv2.Missing()
 	if !vals2[2].IsNull() || !vals2[3].IsNull() {
 		t.Fatalf("decoded values = %v, want NULLs for colA and colB", vals2)
 	}
 	if !slices.Equal(missing2, []catalog.ColumnID{colA}) {
 		t.Fatalf("decoded missing = %v, want [%d] (explicit NULL colB must not be missing)", missing2, colA)
 	}
-	r2 := NewRow(vals2, encoded.Key(), 0, false, nil).WithMissing(missing2)
+	r2 := newRow(vals2, encoded.Key(), 0, false, nil).WithMissing(missing2)
 	if !r2.IsMissing(colA) || r2.IsMissing(colB) {
 		t.Fatalf("IsMissing(colA)=%v IsMissing(colB)=%v, want true, false", r2.IsMissing(colA), r2.IsMissing(colB))
 	}

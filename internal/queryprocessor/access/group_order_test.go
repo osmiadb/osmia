@@ -185,6 +185,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []int64
 			_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
+				Need:         codec.Every(),
 				Hop:          hop,
 				OrderIndexID: grpIdx,
 				Desc:         tc.desc,
@@ -331,6 +332,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 		}
 		opts = CrossLinkPageOptions{
+			Need:         codec.Every(),
 			Hop:          hop,
 			OrderIndexID: grpIdx,
 			Desc:         false,
@@ -351,6 +353,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			Columnar:     nil,
 		}
 		lazyOpts = CrossLinkPageOptions{
+			Need:         codec.Every(),
 			Hop:          hop,
 			OrderIndexID: grpIdx,
 			Desc:         false,

@@ -370,7 +370,13 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 		if !ok {
 			return opt.None[int64](), nil
 		}
-		_, row, _, err := checkcore.DecodeRowValues(def, key, val)
+		nb := codec.NewNeed(len(def.Columns))
+		for _, cname := range []string{"id", "label", "cfg_k"} {
+			if pos, ok := def.ColumnIndexByName(cname); ok {
+				nb.Value(int(pos))
+			}
+		}
+		_, row, _, err := checkcore.DecodeRowValues(def, key, val, nil, nb.Build())
 		if err != nil {
 			return opt.None[int64](), fmt.Errorf("decode row of table %s: %w", name, err)
 		}

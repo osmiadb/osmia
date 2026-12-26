@@ -479,7 +479,7 @@ func hopKeys(tx source.ScanSource, acct, scope *account.Statement, hop scanplan.
 		if !found {
 			continue
 		}
-		row, err := target.DecodeRow(rk, val)
+		row, err := decodeColumns(tx, acct, target, rk, val, key)
 		if err != nil {
 			return nil, err
 		}
@@ -797,7 +797,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 			if !found {
 				continue
 			}
-			rowVals, rowID, err := origin.DecodeRowWithID(pr.rowKey, val)
+			rowVals, rowID, err := decodeHopRow(tx, acct, origin, pr.rowKey, val, hop.Cols)
 			if err != nil {
 				out.Release()
 				return nil, err
@@ -1391,7 +1391,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 			if !found {
 				return false, nil
 			}
-			decoded, err := hop.Target.DecodeRow(tKey, rawVal)
+			decoded, _, err := decodeHopRow(tx, acct, hop.Target, tKey, rawVal, nextHop.Cols)
 			if err != nil {
 				return false, err
 			}

@@ -248,12 +248,16 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 			if !exists {
 				return nil
 			}
-			values, rowID, missing, derr := ct.DecodeRowWithMissing(key, curVal)
+			st, derr := ct.DecodeStored(key, curVal)
 			if derr != nil {
 				return derr
 			}
-			row := codec.NewRow(values, key, rowID, false, nil).WithMissing(missing)
-			kt, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &row)
+			row, derr := st.Row(nil, backfill.need())
+			if derr != nil {
+				return derr
+			}
+			oldRow := row.Row()
+			kt, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &oldRow)
 			if kerr != nil {
 				return kerr
 			}

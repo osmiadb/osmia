@@ -30,7 +30,14 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 	var held, sorted, values, ids int64
 	span := catalog.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		row, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
+		st, err := (codec.Table{TableRef: catalog.TableRef{Def: tbl}}).DecodeStored(key, value)
+		var row []types.Value
+		if err == nil {
+			var kv codec.KVRow
+			if kv, err = st.Row(nil, codec.Every()); err == nil {
+				row = kv.Values()
+			}
+		}
 		if err == nil && row[0].AsInt64() <= 25 {
 			r := int64(account.RowMemorySize(len(key)+len(value), row))
 			held += r

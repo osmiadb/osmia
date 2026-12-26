@@ -18,6 +18,7 @@ import (
 )
 
 type preparedDefaultBackfill struct {
+	width  int
 	colID  catalog.ColumnID
 	colPos catalog.ColPos
 	expr   bind.EvalExpr
@@ -27,12 +28,18 @@ type preparedGeneratedBackfill struct {
 	colID  catalog.ColumnID
 	colPos catalog.ColPos
 	expr   bind.EvalExpr
+	reads  codec.Need
 }
 
 type preparedAutoIncrementBackfill struct {
+	width  int
 	colID  catalog.ColumnID
 	colPos catalog.ColPos
 }
+
+func (p preparedDefaultBackfill) need() codec.Need       { return codec.None() }
+func (p preparedGeneratedBackfill) need() codec.Need     { return p.reads }
+func (p preparedAutoIncrementBackfill) need() codec.Need { return codec.None() }
 
 func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName string, colID catalog.ColumnID) (preparedBackfill, error) {
 	pos, found := tbl.ColumnIndex(colID)
@@ -46,33 +53,37 @@ func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName str
 		if err != nil {
 			return nil, err
 		}
-		return preparedDefaultBackfill{colID: colID, colPos: pos, expr: expr}, nil
+		return preparedDefaultBackfill{width: len(tbl.Columns), colID: colID, colPos: pos, expr: expr}, nil
 	case col.Generated != nil:
 		expr, err := bind.CompileGenerated(cat, tbl, tableName, col)
 		if err != nil {
 			return nil, err
 		}
-		return preparedGeneratedBackfill{colID: colID, colPos: pos, expr: expr}, nil
+		cols, err := bind.GeneratedReads(cat, tbl, tableName, col)
+		if err != nil {
+			return nil, err
+		}
+		return preparedGeneratedBackfill{colID: colID, colPos: pos, expr: expr, reads: codec.NewNeed(len(tbl.Columns)).Values(cols).Build()}, nil
 	case col.AutoIncrement:
-		return preparedAutoIncrementBackfill{colID: colID, colPos: pos}, nil
+		return preparedAutoIncrementBackfill{width: len(tbl.Columns), colID: colID, colPos: pos}, nil
 	default:
 		return nil, fmt.Errorf("the column %d of table %d has no DEFAULT, generated expression, or AUTO_INCREMENT", colID, tbl.ID)
 	}
 }
 
-func (p preparedDefaultBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+func (p preparedDefaultBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
 	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, _ []types.Value) (types.Value, error) {
 		return bind.EvalDefault(ct.NameIdent, col, p.expr, env.Now, env.IDs)
 	})
 }
 
-func (p preparedGeneratedBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+func (p preparedGeneratedBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
 	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
 		return bind.EvalGenerated(ct.NameIdent, col, p.expr, values, env.Now, env.IDs)
 	})
 }
 
-func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.KVRow, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
 	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
 		mk, err := rowwrite.Counter(*ct, col, values)
 		if err != nil {
@@ -90,18 +101,20 @@ func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, row
 	})
 }
 
-func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, rowKey []byte, row codec.Row, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
+func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, rowKey []byte, row codec.KVRow, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
 	if !row.IsMissing(colID) {
 		return false, 0, nil
 	}
-	values := slices.Clone(row.Values)
+	values := slices.Clone(row.Values())
 	col := ct.Def.Columns[colPos]
 	val, err := compute(col, values)
 	if err != nil {
 		return false, 0, err
 	}
 	values[colPos] = val
-	encoded, err := codec.Encode(*ct, values)
+	written := make([]bool, len(ct.Def.Columns))
+	written[colPos] = true
+	encoded, err := codec.EncodeFrom(*ct, row, values, written, nil)
 	if err != nil {
 		return false, 0, err
 	}
@@ -120,9 +133,12 @@ var errLinkTargetFound = errors.New("link target row found")
 type preparedLinkValidation struct {
 	link        catalog.Link
 	cols        []catalog.ColPos
+	reads       codec.Need
 	targetDef   *catalog.Table
 	targetIdent dberr.Ident
 }
+
+func (p preparedLinkValidation) need() codec.Need { return p.reads }
 
 func prepareLinkValidation(cat catalog.Reader, tbl *catalog.Table, linkID ids.LinkID) (preparedBackfill, error) {
 	l, found := tbl.LinkByID(linkID)
@@ -145,18 +161,24 @@ func prepareLinkValidation(cat catalog.Reader, tbl *catalog.Table, linkID ids.Li
 		}
 		cols[i] = pos
 	}
+	nb := codec.NewNeed(len(tbl.Columns))
+	for _, pos := range cols {
+		nb.Value(int(pos))
+	}
 	return preparedLinkValidation{
 		link:        l,
 		cols:        cols,
+		reads:       nb.Build(),
 		targetDef:   targetDef,
 		targetIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
 	}, nil
 }
 
-func (p preparedLinkValidation) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, kt keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+func (p preparedLinkValidation) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.KVRow, kt keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
 	vals := make([]types.Value, len(p.cols))
+	rowVals := row.Values()
 	for i, pos := range p.cols {
-		v := row.Values[pos]
+		v := rowVals[pos]
 		if v.IsNull() {
 			return false, 0, nil
 		}

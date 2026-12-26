@@ -100,6 +100,27 @@ func checkScope(d schemaDef, full string, reads *ColumnSet) *scope {
 	return s
 }
 
+// CheckReads returns the column positions referenced by ck's condition in t.
+func CheckReads(cat catalog.Reader, t *catalog.Table, full string, ck catalog.Check) ([]int, error) {
+	e, perr := syntax.ParseExpression(ck.Condition.SQL)
+	if perr != nil {
+		return nil, fmt.Errorf("parse the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, perr.Error())
+	}
+	schema, object := catalog.SplitName(full)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
+	reads := map[int]bool{}
+	if _, err := ddlBinder(b).checkCondition(e, writeRow{def: tableDef{t}, schema: schema, object: object}, reads); err != nil {
+		return nil, fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, err.Error())
+	}
+	out := make([]int, 0, len(reads))
+	for pos := range t.Columns {
+		if reads[pos] {
+			out = append(out, pos)
+		}
+	}
+	return out, nil
+}
+
 // CompileCheck parses and binds ck against t (whose qualified name is full),
 // resolving nominal types through cat.
 func CompileCheck(cat catalog.Reader, t *catalog.Table, full string, ck catalog.Check) (Check, error) {

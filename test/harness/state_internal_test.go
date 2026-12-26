@@ -49,10 +49,15 @@ func tableOf(t *testing.T, m history.Model, name string) *catalog.Table {
 // with NULL in the column col.
 func withNull(t *testing.T, tbl *catalog.Table, key, value []byte, col string) []byte {
 	t.Helper()
-	row, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
+	st, err := (codec.Table{TableRef: catalog.TableRef{Def: tbl}}).DecodeStored(key, value)
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := kv.Values()
 	i, ok := tbl.ColumnIndexByName(col)
 	if !ok {
 		t.Fatalf("the table %d has no column %s", tbl.ID, col)

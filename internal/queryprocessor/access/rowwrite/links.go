@@ -210,7 +210,8 @@ func (c *Checks) add(acct *account.Statement, t codec.Table, ch Change) error {
 // takenKeys returns the keys that the change ch of a row of t takes away and
 // that a link of t.Links.TableIncoming names, once each, as takesKey says.
 func takenKeys(t codec.Table, ch Change) ([]removedKey, error) {
-	if t.Links == nil || len(t.Links.TableIncoming) == 0 || ch.Old == nil {
+	oldKV, hasOld := ch.Old.Get()
+	if t.Links == nil || len(t.Links.TableIncoming) == 0 || !hasOld {
 		return nil, nil
 	}
 	id, sameTenant, err := changeTenant(t.Def, t.NameIdent, ch)
@@ -220,7 +221,7 @@ func takenKeys(t codec.Table, ch Change) ([]removedKey, error) {
 	var tenantVal types.Value
 	if t.Def.HasTenant() {
 		pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
-		tenantVal = ch.Old.Values[pos]
+		tenantVal = oldKV.Values()[pos]
 	}
 	var out []removedKey
 	var seen []catalog.ConstraintID
@@ -237,7 +238,7 @@ func takenKeys(t codec.Table, ch Change) ([]removedKey, error) {
 		if !taken {
 			continue
 		}
-		key := targetKey{start: ch.Old.Key()}
+		key := targetKey{start: oldKV.Key()}
 		if unique != 0 {
 			span, err := uniqueTupleSpan(t.Def, unique, id, vals)
 			if err != nil {
@@ -254,7 +255,8 @@ func takenKeys(t codec.Table, ch Change) ([]removedKey, error) {
 // of the table def with the name name, and whether the new row of ch has
 // that tenant. ch has an old row.
 func changeTenant(def *catalog.Table, name dberr.Ident, ch Change) (tenant.Key, bool, error) {
-	id, err := codec.RowTenant(def, name, ch.Old.Values)
+	oldKV, _ := ch.Old.Get()
+	id, err := codec.RowTenant(def, name, oldKV.Values())
 	if err != nil {
 		return tenant.Key{}, false, err
 	}
@@ -276,9 +278,11 @@ func changeTenant(def *catalog.Table, name dberr.Ident, ch Change) (tenant.Key, 
 // changes a column of the tuple: sameTenant says whether the new row has the
 // tenant of the old row.
 func takesKey(def *catalog.Table, unique catalog.ConstraintID, ch Change, sameTenant bool) ([]types.Value, bool, error) {
-	if ch.Old == nil {
+	oldKV, hasOld := ch.Old.Get()
+	if !hasOld {
 		return nil, false, nil
 	}
+	oldVals := oldKV.Values()
 	positions, found := def.KeyPositions(unique)
 	if !found {
 		return nil, false, fmt.Errorf("a link that points to the table %d names the unique constraint %d, which the table does not have", def.ID, unique)
@@ -286,7 +290,7 @@ func takesKey(def *catalog.Table, unique catalog.ConstraintID, ch Change, sameTe
 	vals := make([]types.Value, len(positions))
 	hasNull, same := false, ch.New != nil && sameTenant
 	for j, pos := range positions {
-		vals[j] = ch.Old.Values[pos]
+		vals[j] = oldVals[pos]
 		if vals[j].IsNull() {
 			hasNull = true
 		}
@@ -331,9 +335,10 @@ func ownedTargets(t codec.Table, ch Change) ([]ownedTarget, error) {
 	if err != nil {
 		return nil, err
 	}
+	oldKV, hasOld := ch.Old.Get()
 	var oldID tenant.Key
-	if ch.Old != nil {
-		if oldID, err = codec.RowTenant(t.Def, t.NameIdent, ch.Old.Values); err != nil {
+	if hasOld {
+		if oldID, err = codec.RowTenant(t.Def, t.NameIdent, oldKV.Values()); err != nil {
 			return nil, err
 		}
 	}
@@ -342,7 +347,7 @@ func ownedTargets(t codec.Table, ch Change) ([]ownedTarget, error) {
 		target := &t.Links.TableTargets[i]
 		vals := make([]types.Value, len(target.Columns))
 		hasNull := false
-		sameAsOld := ch.Old != nil && oldID == id
+		sameAsOld := hasOld && oldID == id
 		for j, pos := range target.Columns {
 			v := ch.New.Values[pos]
 			if v.IsNull() {
@@ -350,7 +355,7 @@ func ownedTargets(t codec.Table, ch Change) ([]ownedTarget, error) {
 				break
 			}
 			vals[j] = v
-			if sameAsOld && (ch.Old.Values[pos].IsNull() || !types.Equal(ch.Old.Values[pos], v)) {
+			if sameAsOld && (oldKV.Values()[pos].IsNull() || !types.Equal(oldKV.Values()[pos], v)) {
 				sameAsOld = false
 			}
 		}
@@ -506,7 +511,12 @@ func checkTakenNow(tx TableWriter, acct *account.Statement, t codec.Table, ch Ch
 				return tableLinkedRow(t.NameIdent, *in)
 			}
 		}
-		if err := checkTaken(tx, acct, r, ch.Old); err != nil {
+		var oldRow *codec.Row
+		if oldKV, ok := ch.Old.Get(); ok {
+			o := oldKV.Row()
+			oldRow = &o
+		}
+		if err := checkTaken(tx, acct, r, oldRow); err != nil {
 			return err
 		}
 	}
@@ -637,10 +647,16 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if skip.matchesKey(pkKey) {
 				return nil
 			}
-			row, err := (codec.Table{TableRef: catalog.TableRef{Def: def, Name: in.Name, NameIdent: in.NameIdent}}).DecodeRow(pkKey, val)
+			ct := codec.Table{TableRef: catalog.TableRef{Def: def, Name: in.Name, NameIdent: in.NameIdent}}
+			st, err := ct.DecodeStored(pkKey, val)
 			if err != nil {
 				return err
 			}
+			kv, err := st.Row(nil, codec.NewNeed(len(def.Columns)).Values(in.Columns).Build())
+			if err != nil {
+				return err
+			}
+			row := kv.Values()
 			for i, pos := range in.Columns {
 				if row[pos].IsNull() || !types.Equal(row[pos], r.values[i]) {
 					return nil

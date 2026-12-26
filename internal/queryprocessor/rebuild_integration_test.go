@@ -29,6 +29,23 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
+func qpMustKVRow(t *testing.T, tbl codec.Table, r codec.Row) codec.KVRow {
+	t.Helper()
+	val := r.Value()
+	if r.RowID() != 0 {
+		val = codec.PrependRowID(val, r.RowID())
+	}
+	st, err := tbl.DecodeStored(r.Key(), val)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kv
+}
+
 func qpJobID(t *testing.T, tag byte) ids.JobID {
 	t.Helper()
 	b := make([]byte, ids.JobIDSize)
@@ -317,7 +334,7 @@ func TestBuildAgainTwoWritersSharedEnforcedLinkConflict(t *testing.T) {
 			defer close2()
 			s1, _ := tx1.BeginStatement(0)
 			tx1.UseTable(parentOld.ID, "public", "parents", qpIdent("public", "parents"))
-			if err := rowwrite.Apply(tx1, s1, &pOldTbl, "DELETE", rowwrite.Change{Old: &parentRow}); err != nil {
+			if err := rowwrite.Apply(tx1, s1, &pOldTbl, "DELETE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, pOldTbl, parentRow))}); err != nil {
 				t.Fatal(err)
 			}
 			s2, _ := tx2.BeginStatement(0)
@@ -481,7 +498,7 @@ func TestBuildAgainBackfillWritesNonConflictAndMergeAndSharedRowIDAlloc(t *testi
 	stmtW, _ := writerTx.BeginStatement(0)
 	writerTx.UseTable(oldDef.ID, "public", "items", qpIdent("public", "items"))
 	upd := qpMustRow(t, oldTbl, types.Int64Value(1), types.StringValue("user-new"))
-	if err := rowwrite.Apply(writerTx, stmtW, &oldTbl, "UPDATE", rowwrite.Change{Old: &raw1, New: &upd}); err != nil {
+	if err := rowwrite.Apply(writerTx, stmtW, &oldTbl, "UPDATE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, oldTbl, raw1)), New: &upd}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -524,10 +541,15 @@ func TestBuildAgainBackfillWritesNonConflictAndMergeAndSharedRowIDAlloc(t *testi
 	if err != nil || !found {
 		t.Fatalf("row 1 after writer commit: found=%v err=%v", found, err)
 	}
-	vals, rid, err := tbl.DecodeRowWithID(raw1.Key(), gotVal)
+	st, err := tbl.DecodeStored(raw1.Key(), gotVal)
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, rid := kv.Values(), kv.RowID()
 	if rid != 42 || !types.Equal(vals[1], types.StringValue("user-new")) || !types.Equal(vals[2], types.Int64Value(999)) {
 		t.Fatalf("row 1 after merge = (rid=%d, name=%v, hidden_wo=%v), want (42, user-new, 999)", rid, vals[1], vals[2])
 	}
@@ -540,7 +562,7 @@ func TestBuildAgainBackfillWritesNonConflictAndMergeAndSharedRowIDAlloc(t *testi
 	stmtA, _ := txAlloc.BeginStatement(0)
 	txAlloc.UseTable(oldDef.ID, "public", "items", qpIdent("public", "items"))
 	upd2 := qpMustRow(t, oldTbl, types.Int64Value(2), types.StringValue("r2-new"))
-	if err := rowwrite.Apply(txAlloc, stmtA, &oldTbl, "UPDATE", rowwrite.Change{Old: &raw2, New: &upd2}); err != nil {
+	if err := rowwrite.Apply(txAlloc, stmtA, &oldTbl, "UPDATE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, oldTbl, raw2)), New: &upd2}); err != nil {
 		t.Fatal(err)
 	}
 	req2, _, err := txAlloc.Request()
@@ -789,7 +811,7 @@ func TestDoubleBuildAgainPreservesRebuildReadsAndRejectsEnforcedLink(t *testing.
 	defer closeTx()
 	stmt, _ := tx.BeginStatement(0)
 	tx.UseTable(parentOld.ID, "public", "parents", qpIdent("public", "parents"))
-	if err := rowwrite.Apply(tx, stmt, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+	if err := rowwrite.Apply(tx, stmt, &pTbl, "DELETE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, pTbl, pRow))}); err != nil {
 		t.Fatal(err)
 	}
 	req0, _, err := tx.Request()
@@ -1023,7 +1045,7 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 		s1, _ := tx.BeginStatement(0)
 		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
 		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
-		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, pTbl, pRow))}); err != nil {
 			t.Fatal(err)
 		}
 		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(1))
@@ -1090,10 +1112,10 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 		s1, _ := tx.BeginStatement(0)
 		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
 		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
-		if err := rowwrite.Apply(tx, s1, &cTbl, "DELETE", rowwrite.Change{Old: &cRow}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &cTbl, "DELETE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, cTbl, cRow))}); err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, pTbl, pRow))}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()
@@ -1114,7 +1136,7 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 		if err := rowwrite.TruncateTable(tx, cTbl); err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, pTbl, pRow))}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()

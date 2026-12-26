@@ -215,7 +215,14 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 	var sorted, ids int64
 	span := catalog.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		row, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
+		st, err := (codec.Table{TableRef: catalog.TableRef{Def: tbl}}).DecodeStored(key, value)
+		var row []types.Value
+		if err == nil {
+			var kv codec.KVRow
+			if kv, err = st.Row(nil, codec.Every()); err == nil {
+				row = kv.Values()
+			}
+		}
 		if err == nil && row[0].AsInt64() <= 25 {
 			joined := append(row, types.Int64Value(1))
 			joinedSize := len(key) + len(value) + account.ValuesMemorySize([]types.Value{types.Int64Value(1)})

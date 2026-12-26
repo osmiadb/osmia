@@ -362,6 +362,20 @@ func CompileDefault(cat catalog.Reader, t *catalog.Table, full string, col catal
 	return x.AsEval(), nil
 }
 
+// GeneratedReads returns the column positions referenced by col's generated
+// expression in t.
+func GeneratedReads(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) ([]int, error) {
+	schema, object := catalog.SplitName(full)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
+	reads := newColumnSet(len(t.Columns))
+	if _, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object, reads: reads}, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+		return ddlBinder(b).generatedReading(d, name, col, e, reads)
+	}); err != nil {
+		return nil, err
+	}
+	return reads.Positions(), nil
+}
+
 // CompileGenerated parses and binds the generated expression of col in t
 // (whose qualified name is full), resolving nominal types through cat.
 func CompileGenerated(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {

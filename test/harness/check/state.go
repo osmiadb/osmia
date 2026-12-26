@@ -654,10 +654,15 @@ func rulesOf(t *catalog.Table) (*stateRules, error) {
 // its entries. It returns the violations of the row.
 func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]string) []history.Violation {
 	t := s.t
-	typed, rowID, err := codec.Table{Def: Nullable(t)}.DecodeRowWithID([]byte(key), []byte(s.m.Tables[key]))
+	st, err := (codec.Table{TableRef: catalog.TableRef{Def: Nullable(t)}}).DecodeStored([]byte(key), []byte(s.m.Tables[key]))
 	if err != nil {
 		return nil
 	}
+	kv, err := st.Row(nil, codec.Every())
+	if err != nil {
+		return nil
+	}
+	typed, rowID := kv.Values(), kv.RowID()
 	row := make([]history.Value, len(typed))
 	for i, v := range typed {
 		if row[i], err = sqlmodel.ValueOf(v, t.Columns[i].Type); err != nil {

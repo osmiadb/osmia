@@ -29,6 +29,8 @@ func Identical(a, b Value) bool { return equal(a, b, true) }
 // equal reports whether a and b are equal, as Equal says, or as Identical
 // says when strict is true.
 func equal(a, b Value, strict bool) bool {
+	a.rejectHole()
+	b.rejectHole()
 	if a.kind != b.kind {
 		return false
 	}
@@ -60,6 +62,8 @@ func equal(a, b Value, strict bool) bool {
 // reordered object keys match), and Array, Struct, and Map compare their
 // elements, fields, and entries recursively.
 func SameStoredValue(a, b Value) bool {
+	a.rejectHole()
+	b.rejectHole()
 	if a.kind != b.kind {
 		return false
 	}
@@ -89,6 +93,7 @@ func SameStoredValue(a, b Value) bool {
 // its hash. A JSON value writes its content as jsonvalue.WriteHash does:
 // two equal JSON values can have different texts, such as 1 and 1.0.
 func WriteHash(h *maphash.Hash, v Value) {
+	v.rejectHole()
 	_ = h.WriteByte(byte(v.kind))
 	switch v.kind {
 	case JSON:
@@ -128,6 +133,8 @@ const (
 // rows are FALSE when both have a tenant ID, and the IDs differ. a and b
 // have one kind, or one is NULL: Eq panics for two kinds.
 func Eq(a, b Value) Truth {
+	a.rejectHole()
+	b.rejectHole()
 	if a.IsNull() || b.IsNull() {
 		return Unknown
 	}
@@ -190,6 +197,7 @@ func all(n int, part func(int) Truth) Truth {
 // TypeOf fails with TYPE_MISMATCH when two elements of an Array, two keys or
 // two values of a Map, have different types.
 func TypeOf(v Value) (Type, error) {
+	v.rejectHole()
 	switch v.kind {
 	case 0:
 		return Type{}, nil
@@ -306,6 +314,7 @@ func join(a, b Type) (Type, bool) {
 // a reason, a defect, when a part of v has another kind than t, a Struct
 // has another number of fields, or a STRING is not valid UTF-8.
 func (t Type) Check(v Value) error {
+	v.rejectHole()
 	if t.kind == Nominal {
 		if t.elem == nil {
 			if v.IsNull() {

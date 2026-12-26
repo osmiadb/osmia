@@ -486,6 +486,22 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 	// Track expected non-clean alpha row IDs that must fall back to KV row_id_map.
 	nonClean := map[uint64]bool{}
 	kv.tenant = tnAlpha
+	kvOf := func(r codec.Row) codec.KVRow {
+		t.Helper()
+		val := r.Value()
+		if r.RowID() != 0 {
+			val = codec.PrependRowID(val, r.RowID())
+		}
+		st, err := atOrigins.DecodeStored(r.Key(), val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kvRow, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kvRow
+	}
 	updateOrigin := func(tx rowwrite.TableWriter, id int64, tid types.Value, pad string) codec.Row {
 		t.Helper()
 		old := originRows[id]
@@ -493,7 +509,7 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, setupAcct, &atOrigins, "UPDATE", rowwrite.Change{Old: &old, New: &updated}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &atOrigins, "UPDATE", rowwrite.Change{Old: opt.Some(kvOf(old)), New: &updated}); err != nil {
 			t.Fatal(err)
 		}
 		originRows[id] = updated
@@ -525,7 +541,7 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 	rSame := updateOrigin(ov, 14, tidFor(14), "ov-same")
 	nonClean[uint64(rSame.RowID())] = true
 	delRow := originRows[18]
-	if err := rowwrite.Apply(ov, setupAcct, &atOrigins, "DELETE", rowwrite.Change{Old: &delRow}); err != nil {
+	if err := rowwrite.Apply(ov, setupAcct, &atOrigins, "DELETE", rowwrite.Change{Old: opt.Some(kvOf(delRow))}); err != nil {
 		t.Fatal(err)
 	}
 	writeCounter(ktAlpha, kv.nextNum)

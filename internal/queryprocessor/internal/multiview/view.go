@@ -698,6 +698,11 @@ func (b *MetaBindView) AdmitBeforeOpen(ctx context.Context, needGlobal bool, bef
 func (b *MetaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return b.mv.metaGet(key)
 }
+
+// LookupRange scans [lower, upper) over Meta's snapshot without recording reads.
+func (b *MetaBindView) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return b.mv.scanSingle(b.mv.meta, lower, upper, fn)
+}
 func (b *MetaBindView) AuthSnapshot() (catalog.AuthSnapshot, error) {
 	return b.mv.catalog.Auth(b.mv.meta.view.Scan)
 }

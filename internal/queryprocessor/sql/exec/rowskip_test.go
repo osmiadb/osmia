@@ -41,6 +41,7 @@ func TestTheErrorsThatARowCatches(t *testing.T) {
 		{limit("computed_value"), true},
 		{limit("row"), true},
 		{limit("event"), true},
+		{limit("row_delete_writes"), true},
 		{&rowwrite.RowError{Row: 3, Err: dberr.New(reasons.CheckViolation, "m")}, true},
 		{fmt.Errorf("evaluate: %w", dberr.New(reasons.DivisionByZero, "m")), true},
 		{limit("statement_memory"), false},

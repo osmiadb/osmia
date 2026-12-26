@@ -139,6 +139,9 @@ func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Resu
 		if err := checkRow(m.p.Table, row.Values, m.env); err != nil {
 			return err
 		}
+		if err := m.d.validateDeleteHooks(m.p.Table, m.t, row, m.env); err != nil {
+			return err
+		}
 		return m.d.upsertRow(m.p, &m.t, &u, row, i, m.of, m.env, rowInsertRaises, &m.insertRaises, &m.stmtFloor)
 	}
 

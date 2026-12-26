@@ -51,11 +51,14 @@ type fakeBindSource struct {
 }
 
 func (f fakeBindSource) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
-func (f fakeBindSource) Catalog() catalog.Reader                              { return nil }
-func (f fakeBindSource) SnapshotCatalog() catalog.Reader                      { return nil }
-func (f fakeBindSource) CatalogVersion() logentry.LSN                         { return f.version }
-func (f fakeBindSource) WroteCatalog() bool                                   { return f.wroteCatalog }
-func (f fakeBindSource) Tenant() tenant.Key                                   { return f.tn }
+func (f fakeBindSource) LookupRange(_, _ []byte, _ func(key, value []byte) error) error {
+	return nil
+}
+func (f fakeBindSource) Catalog() catalog.Reader         { return nil }
+func (f fakeBindSource) SnapshotCatalog() catalog.Reader { return nil }
+func (f fakeBindSource) CatalogVersion() logentry.LSN    { return f.version }
+func (f fakeBindSource) WroteCatalog() bool              { return f.wroteCatalog }
+func (f fakeBindSource) Tenant() tenant.Key              { return f.tn }
 
 func TestLookupBypassHitMissReuseAndCatalogVersion(t *testing.T) {
 	c := &Cache{}
@@ -232,11 +235,14 @@ type catBindSource struct {
 }
 
 func (f catBindSource) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
-func (f catBindSource) Catalog() catalog.Reader                              { return f.cat }
-func (f catBindSource) SnapshotCatalog() catalog.Reader                      { return f.cat }
-func (f catBindSource) CatalogVersion() logentry.LSN                         { return f.version }
-func (f catBindSource) WroteCatalog() bool                                   { return false }
-func (f catBindSource) Tenant() tenant.Key                                   { return tenant.Key{} }
+func (f catBindSource) LookupRange(_, _ []byte, _ func(key, value []byte) error) error {
+	return nil
+}
+func (f catBindSource) Catalog() catalog.Reader         { return f.cat }
+func (f catBindSource) SnapshotCatalog() catalog.Reader { return f.cat }
+func (f catBindSource) CatalogVersion() logentry.LSN    { return f.version }
+func (f catBindSource) WroteCatalog() bool              { return false }
+func (f catBindSource) Tenant() tenant.Key              { return tenant.Key{} }
 
 func newCacheWatchCatalog(t *testing.T) staticCatalog {
 	t.Helper()

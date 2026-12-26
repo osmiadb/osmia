@@ -226,6 +226,27 @@ func (e *Error) With(fields ...FieldValue) *Error {
 	return &c
 }
 
+// Replace returns a copy of e whose metadata replaces any existing entry for
+// each field in fields and appends new fields, leaving other fields in place.
+func (e *Error) Replace(fields ...FieldValue) *Error {
+	c := *e
+	out := make([]FieldValue, 0, len(e.metadata)+len(fields))
+	for _, existing := range e.metadata {
+		if !slices.ContainsFunc(fields, func(f FieldValue) bool { return f.field == existing.field }) {
+			out = append(out, existing)
+		}
+	}
+	for _, f := range fields {
+		if i := slices.IndexFunc(out, func(o FieldValue) bool { return o.field == f.field }); i >= 0 {
+			out[i] = f
+		} else {
+			out = append(out, f)
+		}
+	}
+	c.metadata = out
+	return &c
+}
+
 // Within returns a copy of e whose message says first where the error
 // happened: what, then ": ", then the message of e. The copy keeps the
 // reason, every field of the metadata, and the cause of e.

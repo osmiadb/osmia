@@ -212,6 +212,9 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return err
 	}
+	if err := d.validateDeleteHooks(p.Table, *t, next, env); err != nil {
+		return err
+	}
 	publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
 	if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
 		return u.add(p, old, n, upsertUnchanged)

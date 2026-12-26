@@ -117,9 +117,6 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return nil, err
 		}
 	}
-	if (s.Action == syntax.AlterAddOnDelete || s.Action == syntax.AlterDropOnDelete) && !b.s.cfg.allowOnDeleteDDL {
-		return nil, unbuiltAction(act)
-	}
 	if class, fixed := actionClass(act); fixed {
 		if err := b.checkAlterClass(act, a, class); err != nil {
 			return nil, err
@@ -208,8 +205,7 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 }
 
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
-// this server does not run, such as table or column TTL actions and
-// ON DELETE EMIT INTO delete hook actions.
+// this server does not run, such as table or column TTL actions.
 func unbuiltAction(s *syntax.SchemaAlteration) error {
 	return notBuilt(dberr.Sprintf("this server does not run ALTER TABLE ... %s", alterActionMsg(s.Action)))
 }

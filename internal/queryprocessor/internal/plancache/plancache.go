@@ -85,6 +85,7 @@ type Bound struct {
 // statement runs.
 type BindSource interface {
 	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
 	Catalog() catalog.Reader
 	SnapshotCatalog() catalog.Reader
 	CatalogVersion() logentry.LSN
@@ -182,10 +183,9 @@ func cacheable(parsed *syntax.Parsed) bool {
 // change definitions read the catalog through tx; cacheable statements bind
 // without recording transaction reads so hits and misses read the same keys.
 func bindCatalog(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed) bind.Catalog {
-	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog()}
+	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog(), Scan: scan}
 	if !cacheable(parsed) {
 		c.Reads = catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
-		c.Scan = scan
 	}
 	return c
 }
@@ -232,16 +232,17 @@ func (c *Cache) lookup(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, 
 }
 
 // LookupPlan returns the Cached plan for parsed in tx, reusing reuse when tx
-// has the same catalog version and has not written the catalog. On a bind
-// error, the returned Cached still holds collected authorization requirements.
-// DROP SCHEMA CASCADE requires a catalog scanner via LookupPlanWithScan and
-// fails closed with INTERNAL when called through LookupPlan.
+// has the same catalog version and has not written the catalog. It supplies
+// tx.LookupRange (an unrecorded catalog range scan) to bind so callers cannot
+// omit the scanner. On a bind error, the returned Cached still holds collected
+// authorization requirements.
 func (c *Cache) LookupPlan(tx BindSource, parsed *syntax.Parsed, req bind.Request, reuse *Reused) (Cached, error) {
-	return c.LookupPlanWithScan(tx, nil, parsed, req, reuse)
+	return c.LookupPlanWithScan(tx, tx.LookupRange, parsed, req, reuse)
 }
 
-// LookupPlanWithScan behaves like LookupPlan and supplies scan to bind when
-// parsed bypasses the plan cache (for example, DROP SCHEMA CASCADE).
+// LookupPlanWithScan behaves like LookupPlan and supplies an explicit scan to
+// bind (for example, a recorded tx.Scan for statements that bypass the plan
+// cache such as DROP SCHEMA CASCADE).
 func (c *Cache) LookupPlanWithScan(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req bind.Request, reuse *Reused) (Cached, error) {
 	if reuse != nil && reuse.cp.Cached && reuse.version == tx.CatalogVersion() && !tx.WroteCatalog() {
 		c.reuses.Add(1)

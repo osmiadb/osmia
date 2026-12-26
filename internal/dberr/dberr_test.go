@@ -338,3 +338,46 @@ func TestValueGivesAFieldOfTheMetadata(t *testing.T) {
 		t.Errorf("Value(column) = %q, want no value", v)
 	}
 }
+
+func TestReplaceReplacesFieldsInOrderWithoutDuplicatesOrMutation(t *testing.T) {
+	e := New(reasons.CheckViolation, "check failed",
+		Field(reasons.MetadataObjectType, "STREAM"),
+		Field(reasons.MetadataConstraint, "c1"),
+		Field(reasons.MetadataObjectName, "public.s"),
+		Field(reasons.MetadataObjectType, "QUEUE"),
+	)
+	got := e.Replace(
+		Field(reasons.MetadataObjectType, "TABLE"),
+		Field(reasons.MetadataObjectName, "public.t"),
+		Field(reasons.MetadataOnDelete, "h1"),
+		Field(reasons.MetadataTarget, "public.s"),
+		Field(reasons.MetadataOnDelete, "h2"),
+	)
+	want := []FieldValue{
+		Field(reasons.MetadataConstraint, "c1"),
+		Field(reasons.MetadataObjectType, "TABLE"),
+		Field(reasons.MetadataObjectName, "public.t"),
+		Field(reasons.MetadataOnDelete, "h2"),
+		Field(reasons.MetadataTarget, "public.s"),
+	}
+	if len(got.metadata) != len(want) {
+		t.Fatalf("Replace metadata = %+v, want %+v", got.metadata, want)
+	}
+	for i := range want {
+		if got.metadata[i].field != want[i].field || got.metadata[i].value != want[i].value {
+			t.Errorf("Replace metadata[%d] = %+v, want %+v", i, got.metadata[i], want[i])
+		}
+	}
+	if got.Reason() != reasons.CheckViolation || got.Error() != "check failed" {
+		t.Errorf("Replace changed reason or message: %v %q", got.Reason(), got.Error())
+	}
+	// Receiver remains unchanged (no aliasing or mutation).
+	if len(e.metadata) != 4 || e.metadata[0].value != "STREAM" || e.metadata[2].value != "public.s" || e.metadata[3].value != "QUEUE" {
+		t.Errorf("Replace mutated receiver metadata to %+v", e.metadata)
+	}
+	// Passing no fields leaves a clean copy of the receiver.
+	unchanged := got.Replace()
+	if len(unchanged.metadata) != len(want) {
+		t.Errorf("Replace() metadata len = %d, want %d", len(unchanged.metadata), len(want))
+	}
+}

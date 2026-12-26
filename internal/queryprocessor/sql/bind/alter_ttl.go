@@ -77,6 +77,9 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 	}
 	switch act.Action {
 	case syntax.AlterSetTTL:
+		if len(t.OnDeleteEmits) > 0 {
+			return notBuilt(dberr.Sprintf("this server does not build TTL on a table with ON DELETE EMIT INTO delete hooks"))
+		}
 		for _, in := range t.IncomingTableLinks {
 			if in.Enforced {
 				linkIdent := dberr.Qualified(in.TableIdent(), in.LinkIdent())
@@ -97,6 +100,9 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 	case syntax.AlterDropTTL:
 		t.RowTTL = opt.None[catalog.TableTTLSpec]()
 	case syntax.AlterSetColumnTTL:
+		if len(t.OnDeleteEmits) > 0 {
+			return notBuilt(dberr.Sprintf("this server does not build TTL on a table with ON DELETE EMIT INTO delete hooks"))
+		}
 		what := dberr.Sprintf("ALTER COLUMN %s SET TTL", dberr.IdentOf(act.Column))
 		pos, err := alterColumnOf(a, act.Column, what)
 		if err != nil {
@@ -145,6 +151,9 @@ func bindAddColumnTTL(b alterBinder, a *alteration, c *syntax.ColumnDef, colPos 
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
+	}
+	if len(t.OnDeleteEmits) > 0 {
+		return notBuilt(dberr.Sprintf("this server does not build TTL on a table with ON DELETE EMIT INTO delete hooks"))
 	}
 	pos := catalog.ColPos(colPos)
 	col := t.Columns[pos]

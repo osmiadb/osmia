@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -33,6 +34,9 @@ import (
 type tableDML struct {
 	tx      TableDMLContext
 	uses    SchemaUseRecorder
+	events  StreamStager
+	precond access.PreconditionRecorder
+	lead    Leader
 	tenant  tenant.Key
 	acct    *account.Statement
 	tables  *tableCache
@@ -45,6 +49,9 @@ func newTableDML(tx Txn, r *run) *tableDML {
 	return &tableDML{
 		tx:      tx,
 		uses:    tx,
+		events:  tx,
+		precond: tx,
+		lead:    r.lead,
 		tenant:  tx.Tenant(),
 		acct:    r.acct,
 		tables:  r.tables,
@@ -252,7 +259,13 @@ func (d *tableDML) insertRow(p *plan.Insert, fill opt.Val[types.Value], values [
 	if err != nil {
 		return codec.Row{}, err
 	}
-	return next, checkRow(p.Table, next.Values, env)
+	if err := checkRow(p.Table, next.Values, env); err != nil {
+		return codec.Row{}, err
+	}
+	if err := d.validateDeleteHooks(p.Table, t, next, env); err != nil {
+		return codec.Row{}, err
+	}
+	return next, nil
 }
 
 // fillDefaults returns the values of the row that an INSERT writes for the
@@ -483,6 +496,9 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 			if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
 				return err
 			}
+			if err := d.validateDeleteHooks(p.Scan.Table, t, next, env); err != nil {
+				return err
+			}
 			matched++
 			publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
 			if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
@@ -636,6 +652,12 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	}
 	if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
 		return Result{}, err
+	}
+	if len(p.Scan.Table.DeleteHooks) > 0 && len(removed) > 0 {
+		recordDeleteHookUses(d.uses, p.Scan.Table)
+		if err := d.emitDeleteHooks(p.Scan.Table, t, removed, env); err != nil {
+			return Result{}, err
+		}
 	}
 	d.paths.forget()
 	if len(removed) > 0 {

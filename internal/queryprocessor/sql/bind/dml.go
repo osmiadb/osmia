@@ -68,6 +68,9 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
+	if t.DeleteHooks, err = b.deleteHooks(t, false); err != nil {
+		return nil, err
+	}
 	targets, err := insertColumns(s.Columns, t.row())
 	if err != nil {
 		return nil, err
@@ -200,6 +203,11 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
+	if !b.s.ec.job {
+		if t.DeleteHooks, err = b.deleteHooks(t, false); err != nil {
+			return nil, err
+		}
+	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
 		t.AsIdent = dberr.IdentOf(s.Alias)
@@ -312,6 +320,8 @@ func (b dmlBinder) bindDelete(s *syntax.Delete) (Statement, error) {
 		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
 			return nil, err
 		}
+	} else if t.DeleteHooks, err = b.deleteHooks(t, true); err != nil {
+		return nil, err
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name

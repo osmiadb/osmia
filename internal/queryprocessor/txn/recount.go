@@ -7,6 +7,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
+// BitmapChunkWriteSize returns the write-byte charge for editing a forward
+// bitmap chunk key of length keyLen.
+func BitmapChunkWriteSize(keyLen int) int64 {
+	return int64(keyLen + bitmap.ChunkBitmapEncodedBytes)
+}
+
 // Recount counts the writes and the record of the reads of t again from
 // their content, with the rules of the account, and fails when the account
 // of t counts other sizes. Only tests call it: after the operations of a

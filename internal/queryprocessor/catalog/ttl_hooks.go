@@ -205,18 +205,16 @@ func compareIncomingDeleteHooks(a, b IncomingDeleteHook) int {
 	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Hook, b.Hook))
 }
 
-// AddOnDeleteEmit assigns the next non-zero DeleteHookID on t, appends h to
-// t.OnDeleteEmits, and returns the assigned ID. It fails when t already holds
-// the highest representable DeleteHookID.
+// AddOnDeleteEmit assigns the next non-zero DeleteHookID on t, advancing
+// t.MaxDeleteHookID monotonically so dropped hook IDs are never reused,
+// appends h to t.OnDeleteEmits, and returns the assigned ID. It fails when t
+// has already given the highest representable DeleteHookID.
 func AddOnDeleteEmit(t *Table, h OnDeleteEmit) (ids.DeleteHookID, error) {
-	var maxID ids.DeleteHookID
-	for _, existing := range t.OnDeleteEmits {
-		maxID = max(maxID, existing.ID)
+	if t.MaxDeleteHookID == math.MaxUint32 {
+		return 0, fmt.Errorf("add the delete hook %q to the table %d: the table has given every delete hook ID up to %d", h.Name, t.ID, t.MaxDeleteHookID)
 	}
-	if maxID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the delete hook %q to the table %d: the table has given every delete hook ID up to %d", h.Name, t.ID, maxID)
-	}
-	h.ID = maxID + 1
+	t.MaxDeleteHookID++
+	h.ID = t.MaxDeleteHookID
 	t.OnDeleteEmits = append(t.OnDeleteEmits, h)
 	return h.ID, nil
 }
@@ -365,8 +363,8 @@ func (t *Table) validateTTLAndHooks() error {
 	for i, h := range t.OnDeleteEmits {
 		what := fmt.Sprintf("the delete hook %q of the table %d", h.Name, t.ID)
 		switch {
-		case h.ID == 0:
-			return fmt.Errorf("the table %d has a delete hook with ID 0", t.ID)
+		case h.ID == 0 || h.ID > t.MaxDeleteHookID:
+			return fmt.Errorf("the table %d has a delete hook with ID %d, which is not from 1 to the highest delete hook ID %d", t.ID, h.ID, t.MaxDeleteHookID)
 		case h.Name == "":
 			return fmt.Errorf("the delete hook %d of the table %d has no name", h.ID, t.ID)
 		case len(h.TargetColumnIDs) != len(h.Values):

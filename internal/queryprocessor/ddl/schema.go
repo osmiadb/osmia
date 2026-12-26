@@ -168,7 +168,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			return nil, err
 		}
 	}
-	killed, err := dropTablesWithDroppedEvents(tx, tables, isDroppedEvent, true, "DROP SCHEMA")
+	killed, err := dropTables(tx, tables, isDroppedEvent, true, "DROP SCHEMA")
 	if err != nil {
 		return nil, err
 	}

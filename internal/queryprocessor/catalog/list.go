@@ -216,6 +216,45 @@ func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (sc
 	return schemaName, objName, true, objFound, err
 }
 
+// ObjectFullNameByID returns the "<schema>.<object>" name of the object with
+// wantKind and wantID by scanning namespaces and their names. It stops at the
+// first match.
+func (s Scan) ObjectFullNameByID(wantKind ObjectKind, wantID ObjectID) (string, bool, error) {
+	if wantID == 0 {
+		return "", false, nil
+	}
+	type nsEntry struct {
+		id   ObjectID
+		name string
+	}
+	var namespaces []nsEntry
+	if err := s.Names(NoNamespace, func(name string, target NameTarget) error {
+		if target.Kind == KindNamespace {
+			namespaces = append(namespaces, nsEntry{id: target.ID, name: name})
+		}
+		return nil
+	}); err != nil {
+		return "", false, err
+	}
+	var full string
+	for _, ns := range namespaces {
+		err := s.Names(ns.id, func(name string, target NameTarget) error {
+			if target.Kind == wantKind && target.ID == wantID {
+				full = ns.name + "." + name
+				return errStopScan
+			}
+			return nil
+		})
+		if errors.Is(err, errStopScan) {
+			return full, true, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+	}
+	return "", false, nil
+}
+
 type nameCacheKey struct {
 	schemaID ObjectID
 	objID    ObjectID

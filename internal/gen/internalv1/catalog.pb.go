@@ -890,8 +890,12 @@ type TableDescriptor struct {
 	//
 	// Skip: as tenant_column_id.
 	DmlReservation *DmlSlotReservation `protobuf:"bytes,24,opt,name=dml_reservation,json=dmlReservation,proto3,oneof" json:"dml_reservation,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Highest DeleteHookID ever assigned on this table. It only grows.
+	//
+	// Skip: as tenant_column_id.
+	MaxDeleteHookId uint32 `protobuf:"varint,25,opt,name=max_delete_hook_id,json=maxDeleteHookId,proto3" json:"max_delete_hook_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *TableDescriptor) Reset() {
@@ -1055,6 +1059,13 @@ func (x *TableDescriptor) GetDmlReservation() *DmlSlotReservation {
 		return x.DmlReservation
 	}
 	return nil
+}
+
+func (x *TableDescriptor) GetMaxDeleteHookId() uint32 {
+	if x != nil {
+		return x.MaxDeleteHookId
+	}
+	return 0
 }
 
 // LinkedTableColumnRef records a link hop and optional target column ID
@@ -4512,7 +4523,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\n" +
 	"table_name\x18\x03 \x01(\tR\ttableName\x124\n" +
 	"\tuser_kind\x18\x04 \x01(\x0e2\x17.internal.v1.ObjectKindR\buserKind\"\x15\n" +
-	"\x13NamespaceDescriptor\"\xf9\b\n" +
+	"\x13NamespaceDescriptor\"\xa6\t\n" +
 	"\x0fTableDescriptor\x127\n" +
 	"\acolumns\x18\x01 \x03(\v2\x1d.internal.v1.ColumnDescriptorR\acolumns\x12B\n" +
 	"\vprimary_key\x18\x02 \x01(\v2!.internal.v1.PrimaryKeyDescriptorR\n" +
@@ -4537,7 +4548,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"pendingDdl\x127\n" +
 	"\arow_ttl\x18\x16 \x01(\v2\x19.internal.v1.TableTtlSpecH\x00R\x06rowTtl\x88\x01\x01\x12K\n" +
 	"\x0fon_delete_emits\x18\x17 \x03(\v2#.internal.v1.OnDeleteEmitDescriptorR\ronDeleteEmits\x12M\n" +
-	"\x0fdml_reservation\x18\x18 \x01(\v2\x1f.internal.v1.DmlSlotReservationH\x01R\x0edmlReservation\x88\x01\x01B\n" +
+	"\x0fdml_reservation\x18\x18 \x01(\v2\x1f.internal.v1.DmlSlotReservationH\x01R\x0edmlReservation\x88\x01\x01\x12+\n" +
+	"\x12max_delete_hook_id\x18\x19 \x01(\rR\x0fmaxDeleteHookIdB\n" +
 	"\n" +
 	"\b_row_ttlB\x12\n" +
 	"\x10_dml_reservationJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xc1\x01\n" +

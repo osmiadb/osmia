@@ -2,7 +2,6 @@ package ddl
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,91 +12,14 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
-var errFoundName = errors.New("found object name")
-
-func resolveObjectName(tx Txn, wantKind catalog.ObjectKind, wantID catalog.ObjectID) (string, bool, error) {
-	type nsEntry struct {
-		id   catalog.ObjectID
-		name string
-	}
-	var namespaces []nsEntry
-	nsSpan := catalog.NameSpan(catalog.NoNamespace)
-	if err := tx.Scan(nil, nsSpan.Start, nsSpan.End, func(key, value []byte) error {
-		_, name, err := catalog.DecodeNameKey(key)
-		if err != nil {
-			return err
-		}
-		target, err := catalog.DecodeNameTarget(value)
-		if err != nil {
-			return err
-		}
-		if target.Kind == catalog.KindNamespace {
-			namespaces = append(namespaces, nsEntry{id: target.ID, name: name})
-		}
-		return nil
-	}); err != nil {
-		return "", false, err
-	}
-	var full string
-	for _, ns := range namespaces {
-		span := catalog.NameSpan(ns.id)
-		err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-			_, name, err := catalog.DecodeNameKey(key)
-			if err != nil {
-				return err
-			}
-			target, err := catalog.DecodeNameTarget(value)
-			if err != nil {
-				return err
-			}
-			if target.Kind == wantKind && target.ID == wantID {
-				full = ns.name + "." + name
-				return errFoundName
-			}
-			return nil
-		})
-		if errors.Is(err, errFoundName) {
-			return full, true, nil
-		}
-		if err != nil {
-			return "", false, err
-		}
-	}
-	return "", false, nil
-}
-
 func putEventHookTarget(tx Txn, d catalog.Descriptor) error {
-	descriptor, err := catalog.EncodeDescriptor(d)
-	if err != nil {
-		return err
-	}
-	if err := catalog.CheckDefinition(d, dberr.Ident{}, descriptor); err != nil {
-		full, found, rerr := resolveObjectName(tx, d.Object().Kind, d.Object().ID)
-		if rerr != nil {
-			return rerr
+	return putWithLazyName(tx, d, func() (dberr.Ident, error) {
+		full, found, err := txScan(tx).ObjectFullNameByID(d.Object().Kind, d.Object().ID)
+		if err != nil || !found {
+			return dberr.Ident{}, err
 		}
-		if found {
-			return catalog.CheckDefinition(d, qualifiedIdent(full), descriptor)
-		}
-		return err
-	}
-	before, err := tx.CatalogBytes()
-	if err != nil {
-		return err
-	}
-	key := catalog.DescriptorKey(d.Object().ID)
-	old, found, err := tx.Lookup(key)
-	if err != nil {
-		return err
-	}
-	after := before + int64(len(descriptor))
-	if found {
-		after -= int64(len(old))
-	}
-	if err := catalog.CheckGrowth(before, after); err != nil {
-		return err
-	}
-	return tx.Put(key, descriptor)
+		return qualifiedIdent(full), nil
+	})
 }
 
 type hookTargetKey struct {
@@ -275,7 +197,7 @@ func checkDropEventDeleteHooks(tx Txn, d catalog.Descriptor, targetFull string, 
 		if droppedTables != nil && droppedTables(in.Table) {
 			continue
 		}
-		ownerFull, found, err := resolveObjectName(tx, catalog.KindTable, in.Table)
+		ownerFull, found, err := txScan(tx).ObjectFullNameByID(catalog.KindTable, in.Table)
 		if err != nil {
 			return err
 		}

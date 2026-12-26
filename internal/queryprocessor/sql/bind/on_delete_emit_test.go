@@ -273,6 +273,7 @@ func TestPublicOnDeleteDDLRemainsUnimplemented(t *testing.T) {
 		wantEmit bool
 	}{
 		{"CREATE TABLE t2 (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))", true},
+		{"CREATE TABLE t3 (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO no_such_schema.cleanup (id) VALUES (id))", false},
 		{"ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", true},
 		{"START JOB ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", true},
 		{"ALTER TABLE items DROP ON DELETE h", false},
@@ -510,9 +511,9 @@ func TestOnDeleteRenamesAndDependencies(t *testing.T) {
 		active BOOL,
 		PRIMARY KEY (id),
 		ON DELETE h EMIT INTO s (id, city) VALUES (orders.id, addr.city)
-			ORDERING KEY (note)
-			HEADERS (MAP['n' => public.orders.note])
-			WHERE (active AND orders.note <> '')
+			ORDERING KEY (addr.city)
+			HEADERS (MAP['n' => public.orders.note, 'c' => addr.city])
+			WHERE (active AND orders.note <> '' AND addr.city <> '')
 	)`)
 
 	// RENAME COLUMN rewrites VALUES, ORDERING KEY, HEADERS, WHERE.
@@ -523,25 +524,32 @@ func TestOnDeleteRenamesAndDependencies(t *testing.T) {
 	tbl := b.Statement.(*AlterTable).Def
 	c.objs[tbl.ID] = tbl
 	h := tbl.OnDeleteEmits[0]
-	if got, _ := h.OrderingKey.Get(); got.SQL != "memo" {
-		t.Fatalf("OrderingKey after RENAME COLUMN = %q, want memo", got.SQL)
-	}
-	if got, _ := h.Headers.Get(); got.SQL != "MAP['n' => public.orders.memo]" {
+	if got, _ := h.Headers.Get(); got.SQL != "MAP['n' => public.orders.memo, 'c' => addr.city]" {
 		t.Fatalf("Headers after RENAME COLUMN = %q", got.SQL)
 	}
-	if got, _ := h.Where.Get(); got.SQL != "active AND orders.memo <> ''" {
+	if got, _ := h.Where.Get(); got.SQL != "active AND orders.memo <> '' AND addr.city <> ''" {
 		t.Fatalf("Where after RENAME COLUMN = %q", got.SQL)
 	}
 
-	// RENAME FIELD rewrites struct field path inside VALUES.
+	// RENAME FIELD rewrites struct field path inside VALUES, ORDERING KEY, HEADERS, and WHERE.
 	b, err = c.bindOnDelete(t, "ALTER TABLE orders ALTER COLUMN addr RENAME FIELD city TO town", c, Request{})
 	if err != nil {
 		t.Fatalf("RENAME FIELD: %v", err)
 	}
 	tbl = b.Statement.(*AlterTable).Def
 	c.objs[tbl.ID] = tbl
-	if got := tbl.OnDeleteEmits[0].Values[1].SQL; got != "addr.town" {
+	h = tbl.OnDeleteEmits[0]
+	if got := h.Values[1].SQL; got != "addr.town" {
 		t.Fatalf("Values[1] after RENAME FIELD = %q, want addr.town", got)
+	}
+	if got, _ := h.OrderingKey.Get(); got.SQL != "addr.town" {
+		t.Fatalf("OrderingKey after RENAME FIELD = %q, want addr.town", got)
+	}
+	if got, _ := h.Headers.Get(); got.SQL != "MAP['n' => public.orders.memo, 'c' => addr.town]" {
+		t.Fatalf("Headers after RENAME FIELD = %q", got.SQL)
+	}
+	if got, _ := h.Where.Get(); got.SQL != "active AND orders.memo <> '' AND addr.town <> ''" {
+		t.Fatalf("Where after RENAME FIELD = %q", got.SQL)
 	}
 
 	// RENAME TABLE rewrites qualified table references.
@@ -617,6 +625,10 @@ func TestOnDeleteRenamesAndDependencies(t *testing.T) {
 	_, err = c.bindOnDelete(t, "ALTER STREAM s ALTER COLUMN city SET DATA TYPE public.city_t", c, Request{})
 	wantBindErr(t, "target nominal switch", err, reasons.DependentsExist, catalog.ObjectTable, "public.orders_v2")
 
+	// Dropping a missing hook fails with OBJECT_NOT_FOUND.
+	_, err = c.bindOnDelete(t, "ALTER TABLE orders_v2 DROP ON DELETE nope", c, Request{})
+	wantBindErr(t, "DROP ON DELETE missing hook", err, reasons.ObjectNotFound, catalog.ObjectTable, "public.orders_v2")
+
 	// Dropping the hook first permits dropping the previously referenced source and target columns.
 	b, err = c.bindOnDelete(t, "ALTER TABLE orders_v2 DROP ON DELETE h", c, Request{})
 	if err != nil {
@@ -632,5 +644,153 @@ func TestOnDeleteRenamesAndDependencies(t *testing.T) {
 	}
 	if _, err := c.bindOnDelete(t, "ALTER STREAM s DROP COLUMN city", c, Request{}); err != nil {
 		t.Errorf("target DROP COLUMN city after DROP ON DELETE failed: %v", err)
+	}
+}
+
+func TestOnDeleteContextTypedLiterals(t *testing.T) {
+	c := newHookCatalog()
+	c.addQueue(t, "CREATE QUEUE q (id INT64, ts Nullable(TIMESTAMP), arr Array(INT64) DEFAULT ARRAY[1], st Nullable(Struct(x INT64)), m Map(STRING, STRING) DEFAULT MAP['a' => 'b'], d Nullable(DECIMAL(10,2)), u Nullable(UUID), j Nullable(JSON))")
+	for i, v := range []string{
+		"(id, ts) VALUES (id, NULL)",
+		"(id, ts) VALUES (id, '2026-01-01T00:00:00Z')",
+		"(id, arr) VALUES (id, ARRAY[])",
+		"(id, arr) VALUES (id, ARRAY[NULL])",
+		"(id, st) VALUES (id, STRUCT(1 AS x))",
+		"(id, m) VALUES (id, MAP[])",
+		"(id, d) VALUES (id, 1.5)",
+		"(id, u) VALUES (id, '00000000-0000-0000-0000-000000000000')",
+		"(id) VALUES (id) HEADERS (MAP[])",
+		"(id) VALUES (id) HEADERS (NULL)",
+		"(id) VALUES (id) WHERE (NULL)",
+		"(id) VALUES (id) ORDERING KEY (NULL)",
+	} {
+		name := "t" + string(rune('a'+i))
+		sql := "CREATE TABLE " + name + " (id INT64, a INT64, b INT64, PRIMARY KEY (id), ON DELETE h EMIT INTO q " + v + ")"
+		if _, err := c.bindOnDelete(t, sql, c, Request{}); err != nil {
+			t.Fatalf("create %s rejected: %v", v, err)
+		}
+		c.createTable(t, sql)
+		for _, alt := range []string{" RENAME COLUMN a TO z", " DROP COLUMN b", " RENAME TO zz"} {
+			if _, err := c.bindOnDelete(t, "ALTER TABLE "+name+alt, c, Request{}); err != nil {
+				t.Errorf("%s then %s failed: %v", v, alt, err)
+			}
+		}
+	}
+}
+
+func TestOnDeleteTargetAlterChecksAndNoPanic(t *testing.T) {
+	c := newHookCatalog()
+	c.addTenantType(t, "public", "ws_id")
+	c.addStream(t, "CREATE STREAM g (id INT64, up INT64 AS (id + 1) STORED, up_opt Nullable(INT64) AS (id + 1) STORED, tag Nullable(STRING))")
+	c.addStream(t, "CREATE STREAM og (o Nullable(INT64), up STRING AS ('x') STORED)")
+	c.addQueue(t, "CREATE QUEUE tq (ws ws_id, id INT64) TENANT KEY (ws)")
+	src, _ := c.createTable(t, "CREATE TABLE src (id INT64, a INT64, PRIMARY KEY (id), ON DELETE h EMIT INTO g (id) VALUES (id), ON DELETE o EMIT INTO og)")
+	c.createTable(t, "CREATE TABLE tsrc (ws ws_id, id INT64, PRIMARY KEY (id), ON DELETE h EMIT INTO tq (id) VALUES (id)) TENANT KEY (ws)")
+
+	// F2: DROP EXPRESSION on a non-Nullable generated target column fails for both explicit and omitted hooks.
+	_, err := c.bindOnDelete(t, "ALTER STREAM g ALTER COLUMN up DROP EXPRESSION", c, Request{})
+	wantBindErr(t, "explicit hook DROP EXPRESSION", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+	_, err = c.bindOnDelete(t, "ALTER STREAM og ALTER COLUMN up DROP EXPRESSION", c, Request{})
+	wantBindErr(t, "omitted hook DROP EXPRESSION", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+	// Nullable generated column can still drop its expression.
+	if _, err := c.bindOnDelete(t, "ALTER STREAM g ALTER COLUMN up_opt DROP EXPRESSION", c, Request{}); err != nil {
+		t.Errorf("nullable DROP EXPRESSION failed: %v", err)
+	}
+
+	// F3: Same-tx SET DATA TYPE from Nullable(T) to T of an omitted column on a target fails with DEPENDENTS_EXIST.
+	empty := newHookCatalog()
+	_, err = c.bindOnDelete(t, "ALTER STREAM g ALTER COLUMN tag SET DATA TYPE STRING", empty, Request{})
+	wantBindErr(t, "same-tx SET DATA TYPE g.tag", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+	_, err = c.bindOnDelete(t, "ALTER STREAM og ALTER COLUMN o SET DATA TYPE INT64", empty, Request{})
+	wantBindErr(t, "same-tx SET DATA TYPE og.o", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+
+	// F5: DROP DEFAULT on the target TENANT KEY column succeeds when a hook exists.
+	if _, err := c.bindOnDelete(t, "ALTER QUEUE tq ALTER COLUMN ws DROP DEFAULT", c, Request{}); err != nil {
+		t.Errorf("DROP DEFAULT on tenant key failed: %v", err)
+	}
+
+	// F4: If a pre-existing omitted-column hook targets a stream with a required column,
+	// altering the source table returns DEPENDENTS_EXIST instead of panicking (both with and without Scan).
+	ogID := c.names[catalog.PublicID]["og"].ID
+	ogBroken := c.objs[ogID].(*catalog.Stream).Clone()
+	ogBroken.Schema.Columns[1].Generated = nil
+	c.objs[ogID] = ogBroken
+	_, err = c.bindOnDelete(t, "ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)", c, Request{})
+	wantBindErr(t, "F4 with scan", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+	p, perr := syntax.Parse("ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	_, err = bindWithOnDelete(p, Catalog{Uses: c, Reads: c, Snapshot: c, Scan: nil}, Request{})
+	wantBindErr(t, "F4 without scan", err, reasons.DependentsExist, catalog.ObjectTable, "public.src")
+
+	// F11 (internal_masked_as_dependents): INTERNAL from a corrupt hook expression must not be rewritten to DEPENDENTS_EXIST.
+	corruptSrc := src.Clone()
+	corruptSrc.OnDeleteEmits[0].Values[0] = catalog.Expression{SQL: "((("}
+	c.objs[src.ID] = corruptSrc
+	_, err = c.bindOnDelete(t, "ALTER TABLE src ALTER COLUMN a SET DATA TYPE Nullable(INT64)", c, Request{})
+	wantBindErr(t, "INTERNAL unmasked on source alter", err, reasons.Internal, "", "")
+	_, err = c.bindOnDelete(t, "ALTER STREAM g ALTER COLUMN id SET DATA TYPE INT64", c, Request{})
+	wantBindErr(t, "INTERNAL unmasked on target alter", err, reasons.Internal, "", "")
+}
+
+func TestOnDeleteDropColumnScansAllIncomingHooks(t *testing.T) {
+	c := newHookCatalog()
+	c.addStream(t, "CREATE STREAM s (id INT64, city Nullable(STRING))")
+	c.createTable(t, "CREATE TABLE first_t (id INT64, PRIMARY KEY (id), ON DELETE h1 EMIT INTO s (id) VALUES (id))")
+	c.createTable(t, "CREATE TABLE second_t (id INT64, PRIMARY KEY (id), ON DELETE h2 EMIT INTO s (id, city) VALUES (id, 'x'))")
+
+	_, err := c.bindOnDelete(t, "ALTER STREAM s DROP COLUMN city", c, Request{})
+	wantBindErr(t, "DROP COLUMN city hits second hook", err, reasons.DependentsExist, catalog.ObjectTable, "public.second_t")
+}
+
+// Every metadata field carried by new ON DELETE errors must be declared on the
+// error's reason in defs/reasons.txtpb.
+func TestOnDeleteErrorMetadataFields(t *testing.T) {
+	c := newHookCatalog()
+	c.addStream(t, "CREATE STREAM s (id INT64, city Nullable(STRING), tag Nullable(STRING), up STRING AS ('x') STORED, req STRING DEFAULT 'd')")
+	idType := &catalog.NominalType{ID: 501, Base: types.Of(types.Int64)}
+	c.names[catalog.PublicID]["id_t"] = catalog.NameTarget{Kind: catalog.KindType, ID: 501}
+	c.objs[501] = idType
+	c.createTable(t, "CREATE TABLE o (id INT64, a INT64, PRIMARY KEY (id), ON DELETE h EMIT INTO s (id, city) VALUES (id, CAST(a AS STRING)))")
+	for _, sql := range []string{
+		"ALTER TABLE o DROP COLUMN a",
+		"ALTER TABLE o ALTER COLUMN id SET DATA TYPE public.id_t",
+		"ALTER STREAM s DROP COLUMN city",
+		"ALTER STREAM s ADD COLUMN m INT64",
+		"ALTER STREAM s ALTER COLUMN req DROP DEFAULT",
+		"ALTER STREAM s ALTER COLUMN up DROP EXPRESSION",
+		"ALTER TABLE o DROP ON DELETE nope",
+		"CREATE TABLE x (id INT64, PRIMARY KEY (id), ON DELETE h EMIT INTO s (id) VALUES (id), ON DELETE h EMIT INTO s (id) VALUES (id))",
+	} {
+		_, err := c.bindOnDelete(t, sql, c, Request{})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		listed := map[string]bool{}
+		for _, f := range de.Reason().Metadata() {
+			listed[f.Name()] = true
+		}
+		for k := range errMeta(t, de) {
+			if !listed[k] {
+				t.Errorf("%s: %s carries %q, which is not declared for that reason", sql, de.Reason().Reason(), k)
+			}
+		}
+	}
+	empty := newHookCatalog()
+	_, err := c.bindOnDelete(t, "ALTER STREAM s ALTER COLUMN tag SET DATA TYPE STRING", empty, Request{})
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.DependentsExist {
+		t.Fatalf("same-tx SET DATA TYPE: %v", err)
+	}
+	listed := map[string]bool{}
+	for _, f := range de.Reason().Metadata() {
+		listed[f.Name()] = true
+	}
+	for k := range errMeta(t, de) {
+		if !listed[k] {
+			t.Errorf("SET DATA TYPE: %s carries %q, which is not declared for that reason", de.Reason().Reason(), k)
+		}
 	}
 }

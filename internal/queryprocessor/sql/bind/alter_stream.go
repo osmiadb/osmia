@@ -88,7 +88,8 @@ func (b alterBinder) eventSchema(d *syntax.EventDef, full string, kind catalog.O
 // refuseEventElements fails with INVALID_REQUEST when d, the definition of
 // the events of the object full of the kind kind, has an element that
 // events do not have: a primary key, a unique constraint, an index, an
-// AUTO_INCREMENT column, an ENFORCED link, or a TTL.
+// AUTO_INCREMENT column, an ENFORCED link, a TTL, or an ON DELETE EMIT INTO
+// delete hook.
 func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKind) error {
 	var what dberr.Msg
 	switch {
@@ -224,7 +225,7 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 	}
 	id := old.Object().ID
 	oldEvents, _ := catalog.EventsOf(old)
-	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, oldObj: old, object: def}
+	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, object: def}
 	switch s.Alter.Action {
 	case syntax.AlterAddColumn:
 		switch {
@@ -265,7 +266,7 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 			return nil, dberr.Internal(fmt.Errorf("ALTER %s SET DATA TYPE produced a DDL job plan", kind))
 		}
 	case syntax.AlterDropExpression:
-		err = dropExpression(s.Alter, a)
+		err = b.dropExpression(s.Alter, a)
 	case syntax.AlterAddField:
 		err = b.addField(s.Alter, a)
 	case syntax.AlterRenameField:

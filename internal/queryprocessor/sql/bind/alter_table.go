@@ -56,7 +56,6 @@ type alteration struct {
 	// definition after it, with the same object ID. object is the
 	// definition of the whole object that def is a part of.
 	old, def schemaDef
-	oldObj   catalog.Descriptor
 	object   catalog.Descriptor
 	// peers are the definitions of the other tables that the statement
 	// changes, such as the target of a link that the statement removes, and
@@ -111,14 +110,14 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		return nil, err
 	}
 	def := t.Clone()
-	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, oldObj: t, object: def}
+	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, object: def}
 	act := &s.SchemaAlteration
-	if (s.Action == syntax.AlterAddOnDelete || s.Action == syntax.AlterDropOnDelete) && !b.s.cfg.allowOnDeleteDDL {
-		if s.Action == syntax.AlterAddOnDelete {
-			if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, act.OnDelete); err != nil {
-				return nil, err
-			}
+	if s.Action == syntax.AlterAddOnDelete {
+		if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, act.OnDelete); err != nil {
+			return nil, err
 		}
+	}
+	if (s.Action == syntax.AlterAddOnDelete || s.Action == syntax.AlterDropOnDelete) && !b.s.cfg.allowOnDeleteDDL {
 		return nil, unbuiltAction(act)
 	}
 	if class, fixed := actionClass(act); fixed {
@@ -162,7 +161,7 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return plan, nil
 		}
 	case syntax.AlterDropExpression:
-		err = dropExpression(act, a)
+		err = b.dropExpression(act, a)
 	case syntax.AlterAddField:
 		err = b.addField(act, a)
 	case syntax.AlterRenameField:
@@ -209,7 +208,8 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 }
 
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
-// this server does not run: the TTL of the table and of its columns.
+// this server does not run, such as table or column TTL actions and
+// ON DELETE EMIT INTO delete hook actions.
 func unbuiltAction(s *syntax.SchemaAlteration) error {
 	return notBuilt(dberr.Sprintf("this server does not run ALTER TABLE ... %s", alterActionMsg(s.Action)))
 }

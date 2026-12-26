@@ -244,39 +244,8 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 			}
 		}
 		for hi, h := range t.OnDeleteEmits {
-			what := dberr.Sprintf("the delete hook %s of the table %s", nameIdent("delete hook", h.Name), qualifiedIdent(full))
-			visit := func(k keptText, exprSQL string) error {
-				e, err := parseKept(d, exprSQL)
-				if err != nil {
-					return err
-				}
-				names = nil
-				if err := bindOnDeleteExpr(ddlBinder(cb), t, full, what, nil, record, func(eb stmtBinder, sc *scope) (*Expr, error) {
-					return exprBinder(eb).compile(e, sc)
-				}); err != nil {
-					return err
-				}
-				return f(k, names)
-			}
-			for vi, v := range h.Values {
-				if err := visit(keptDeleteHookValue{hook: hi, val: vi}, v.SQL); err != nil {
-					return err
-				}
-			}
-			if x, ok := h.OrderingKey.Get(); ok {
-				if err := visit(keptDeleteHookOrderingKey{hook: hi}, x.SQL); err != nil {
-					return err
-				}
-			}
-			if x, ok := h.Headers.Get(); ok {
-				if err := visit(keptDeleteHookHeaders{hook: hi}, x.SQL); err != nil {
-					return err
-				}
-			}
-			if x, ok := h.Where.Get(); ok {
-				if err := visit(keptDeleteHookWhere{hook: hi}, x.SQL); err != nil {
-					return err
-				}
+			if err := bindKeptDeleteHook(alterBinder(cb), b.s.cfg.catalog.Uses, t, full, hi, h, false, opt.None[string](), f); err != nil {
+				return err
 			}
 		}
 	}

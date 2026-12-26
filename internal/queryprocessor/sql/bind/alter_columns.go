@@ -524,7 +524,7 @@ func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) err
 	if s.Action == syntax.AlterDropDefault {
 		def.Columns[pos].Default = nil
 		if _, isTable := a.def.table(); !isTable {
-			return checkTargetDeleteHooksAfterChange(b, a, def.Columns[pos], dberr.Sprintf("DROP DEFAULT on column %s of the %s %s", dberr.IdentOf(col), objectKindWord(a.kind), qualifiedIdent(full)))
+			return checkTargetDeleteHooksAfterChange(b, a, col.ID, dberr.Sprintf("DROP DEFAULT on column %s of the %s %s", dberr.IdentOf(col), objectKindWord(a.kind), qualifiedIdent(full)))
 		}
 		return nil
 	}

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -13,15 +14,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-var errFoundObject = errors.New("found catalog object")
-
 func deleteHookDependentErr(what dberr.Msg, ownerFull string, hookName string) error {
 	ownerID := qualifiedIdent(ownerFull)
 	hookID := nameIdent("delete hook", hookName)
 	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s: the delete hook %s of the table %s depends on it; drop that delete hook first, in the same transaction or before", what, hookID, ownerID),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-		dberr.FieldIdent(reasons.MetadataObjectName, ownerID),
-		dberr.FieldIdent(reasons.MetadataOnDelete, hookID))
+		dberr.FieldIdent(reasons.MetadataObjectName, ownerID))
 }
 
 func deleteHookDependentCauseErr(cause error, what dberr.Msg, ownerFull string, hookName string) error {
@@ -33,8 +31,7 @@ func deleteHookDependentCauseErr(cause error, what dberr.Msg, ownerFull string, 
 	hookID := nameIdent("delete hook", hookName)
 	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s: the delete hook %s of the table %s fails: %s; drop that delete hook first, in the same transaction or before", what, hookID, ownerID, e.Msg()),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-		dberr.FieldIdent(reasons.MetadataObjectName, ownerID),
-		dberr.FieldIdent(reasons.MetadataOnDelete, hookID))
+		dberr.FieldIdent(reasons.MetadataObjectName, ownerID))
 }
 
 func bindAlterAddOnDelete(b alterBinder, act *syntax.SchemaAlteration, a *alteration) error {
@@ -42,7 +39,7 @@ func bindAlterAddOnDelete(b alterBinder, act *syntax.SchemaAlteration, a *altera
 	if err != nil {
 		return err
 	}
-	return bindOneOnDeleteEmit(ddlBinder(b), t, a.full, act.OnDelete, true)
+	return bindOneOnDeleteEmit(ddlBinder(b), t, a.full, act.OnDelete)
 }
 
 func bindAlterDropOnDelete(act *syntax.SchemaAlteration, a *alteration) error {
@@ -59,8 +56,7 @@ func bindAlterDropOnDelete(act *syntax.SchemaAlteration, a *alteration) error {
 		hookID := dberr.IdentOf(act.OnDeleteName)
 		return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s has no delete hook named %s", fullID, hookID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-			dberr.FieldIdent(reasons.MetadataObjectName, fullID),
-			dberr.FieldIdent(reasons.MetadataOnDelete, hookID))
+			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
 	t.OnDeleteEmits = slices.Delete(t.OnDeleteEmits, i, i+1)
 	return nil
@@ -70,38 +66,14 @@ func resolveDeleteHookTableName(scan catalog.Scan, tableID catalog.ObjectID) (st
 	if scan == nil {
 		return "", dberr.Internal(errors.New("checking incoming delete hooks requires a catalog scanner"))
 	}
-	var namespaces []struct {
-		id   catalog.ObjectID
-		name string
-	}
-	if err := scan.Names(catalog.NoNamespace, func(name string, target catalog.NameTarget) error {
-		if target.Kind == catalog.KindNamespace {
-			namespaces = append(namespaces, struct {
-				id   catalog.ObjectID
-				name string
-			}{id: target.ID, name: name})
-		}
-		return nil
-	}); err != nil {
+	full, found, err := scan.ObjectFullNameByID(catalog.KindTable, tableID)
+	if err != nil {
 		return "", err
 	}
-	var found string
-	for _, ns := range namespaces {
-		err := scan.Names(ns.id, func(name string, target catalog.NameTarget) error {
-			if target.Kind == catalog.KindTable && target.ID == tableID {
-				found = ns.name + "." + name
-				return errFoundObject
-			}
-			return nil
-		})
-		if errors.Is(err, errFoundObject) {
-			return found, nil
-		}
-		if err != nil {
-			return "", err
-		}
+	if !found {
+		return "", dberr.Internal(fmt.Errorf("the table %d referenced by an incoming delete hook has no catalog name", tableID))
 	}
-	return "", dberr.Internal(fmt.Errorf("the table %d referenced by an incoming delete hook has no catalog name", tableID))
+	return full, nil
 }
 
 func loadHookTargetEvents(cat catalog.Reader, target catalog.EmitTarget) (catalog.ObjectKind, catalog.ObjectID, *catalog.EventSchema, error) {
@@ -121,72 +93,6 @@ func loadHookTargetEvents(cat catalog.Reader, target catalog.EmitTarget) (catalo
 		return 0, 0, nil, dberr.Internal(fmt.Errorf("delete hook target %s %d has no event schema", kind, id))
 	}
 	return kind, id, events, nil
-}
-
-func bindExistingHookExprs(b alterBinder, cat catalog.Reader, t *catalog.Table, full string, h catalog.OnDeleteEmit) error {
-	kind, id, events, err := loadHookTargetEvents(cat, h.Target)
-	if err != nil {
-		return err
-	}
-	st := Stream{StreamRef: catalog.StreamRef{Kind: kind, ID: id, Events: events}}
-	hookID := nameIdent("delete hook", h.Name)
-	what := dberr.Sprintf("the delete hook %s of the table %s", hookID, qualifiedIdent(full))
-	if len(h.TargetColumnIDs) == 0 {
-		if err := checkOmittable(st); err != nil {
-			return err
-		}
-	} else {
-		for j, colID := range h.TargetColumnIDs {
-			pos, found := events.ColumnIndex(colID)
-			if !found || events.Columns[pos].Stage != catalog.StagePublic {
-				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("target column %d of %s is missing", colID, what))
-			}
-			col := events.Columns[pos]
-			e, err := parseKept(tableDef{t}, h.Values[j].SQL)
-			if err != nil {
-				return err
-			}
-			if err := bindOnDeleteExpr(ddlBinder(b), t, full, what, nil, nil, func(cb stmtBinder, sc *scope) (*Expr, error) {
-				return exprBinder(cb).assigned(e, col, sc)
-			}); err != nil {
-				return err
-			}
-		}
-	}
-	if x, ok := h.OrderingKey.Get(); ok {
-		e, err := parseKept(tableDef{t}, x.SQL)
-		if err != nil {
-			return err
-		}
-		if err := bindOnDeleteExpr(ddlBinder(b), t, full, dberr.Sprintf("ORDERING KEY of %s", what), nil, nil, func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return eventBinder(cb).emitPart(e, sc, types.Of(types.String))
-		}); err != nil {
-			return err
-		}
-	}
-	if x, ok := h.Headers.Get(); ok {
-		e, err := parseKept(tableDef{t}, x.SQL)
-		if err != nil {
-			return err
-		}
-		if err := bindOnDeleteExpr(ddlBinder(b), t, full, dberr.Sprintf("HEADERS of %s", what), nil, nil, func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return eventBinder(cb).emitPart(e, sc, headersType())
-		}); err != nil {
-			return err
-		}
-	}
-	if x, ok := h.Where.Get(); ok {
-		e, err := parseKept(tableDef{t}, x.SQL)
-		if err != nil {
-			return err
-		}
-		if err := bindOnDeleteExpr(ddlBinder(b), t, full, dberr.Sprintf("WHERE of %s", what), nil, nil, func(cb stmtBinder, sc *scope) (*Expr, error) {
-			return exprBinder(cb).condition(e, sc, "WHERE")
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func checkDropColumnDeleteHooks(a *alteration, col catalog.Column) error {
@@ -210,18 +116,18 @@ func checkDeleteHooksAfterColumnChange(b alterBinder, a *alteration, changedCol 
 	}
 	what := dberr.Sprintf("altering the column %s of the table %s", dberr.IdentOf(changedCol), qualifiedIdent(a.full))
 	cat := changedObjects{base: b.s.cfg.catalog.Uses, defs: []catalog.Descriptor{a.object}}
-	cb := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: b.s.cfg.catalog.Reads, Snapshot: b.s.cfg.catalog.Snapshot}, scope: b.s.cfg.scope}, nil, 0)
-	for _, h := range defTbl.OnDeleteEmits {
-		if err := bindExistingHookExprs(alterBinder(cb), cat, defTbl, a.full, h); err != nil {
+	cb := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: b.s.cfg.catalog.Reads, Snapshot: b.s.cfg.catalog.Snapshot, Scan: b.s.cfg.catalog.Scan}, scope: b.s.cfg.scope}, nil, 0)
+	for hi, h := range defTbl.OnDeleteEmits {
+		if err := bindKeptDeleteHook(alterBinder(cb), cat, defTbl, a.full, hi, h, true, opt.None[string](), nil); err != nil {
 			return deleteHookDependentCauseErr(err, what, a.full, h.Name)
 		}
 	}
 	return nil
 }
 
-func findIncomingHookOnTable(tbl *catalog.Table, hookID uint32) (catalog.OnDeleteEmit, bool) {
+func findIncomingHookOnTable(tbl *catalog.Table, hookID ids.DeleteHookID) (catalog.OnDeleteEmit, bool) {
 	for _, h := range tbl.OnDeleteEmits {
-		if uint32(h.ID) == hookID {
+		if h.ID == hookID {
 			return h, true
 		}
 	}
@@ -232,7 +138,7 @@ func checkTargetAddColumnDeleteHooks(b alterBinder, a *alteration, colDef *synta
 	if typ.Nullable() || colDef.Default != nil || colDef.Generated != nil {
 		return nil
 	}
-	hooks, ok := catalog.IncomingDeleteHooksOf(a.oldObj)
+	hooks, ok := catalog.IncomingDeleteHooksOf(a.object)
 	if !ok || len(hooks) == 0 {
 		return nil
 	}
@@ -245,7 +151,7 @@ func checkTargetAddColumnDeleteHooks(b alterBinder, a *alteration, colDef *synta
 	if err != nil {
 		return err
 	}
-	h, found := findIncomingHookOnTable(ownerTbl, uint32(in.Hook))
+	h, found := findIncomingHookOnTable(ownerTbl, in.Hook)
 	if !found {
 		return dberr.Internal(fmt.Errorf("the table %d has no delete hook %d listed by %s", in.Table, in.Hook, a.full))
 	}
@@ -254,7 +160,7 @@ func checkTargetAddColumnDeleteHooks(b alterBinder, a *alteration, colDef *synta
 }
 
 func checkTargetDeleteHooksAfterColumnDrop(b alterBinder, a *alteration, col catalog.Column) error {
-	hooks, ok := catalog.IncomingDeleteHooksOf(a.oldObj)
+	hooks, ok := catalog.IncomingDeleteHooksOf(a.object)
 	if !ok || len(hooks) == 0 {
 		return nil
 	}
@@ -264,7 +170,7 @@ func checkTargetDeleteHooksAfterColumnDrop(b alterBinder, a *alteration, col cat
 		if err != nil {
 			return err
 		}
-		h, found := findIncomingHookOnTable(ownerTbl, uint32(in.Hook))
+		h, found := findIncomingHookOnTable(ownerTbl, in.Hook)
 		if !found {
 			return dberr.Internal(fmt.Errorf("the table %d has no delete hook %d listed by %s", in.Table, in.Hook, a.full))
 		}
@@ -280,19 +186,25 @@ func checkTargetDeleteHooksAfterColumnDrop(b alterBinder, a *alteration, col cat
 	return nil
 }
 
-func checkTargetDeleteHooksAfterChange(b alterBinder, a *alteration, changedCol catalog.Column, action dberr.Msg) error {
-	hooks, ok := catalog.IncomingDeleteHooksOf(a.oldObj)
+func checkTargetDeleteHooksAfterChange(b alterBinder, a *alteration, changedColID catalog.ColumnID, action dberr.Msg) error {
+	hooks, ok := catalog.IncomingDeleteHooksOf(a.object)
 	if !ok || len(hooks) == 0 {
 		return nil
 	}
+	defCols := a.def.columns()
+	pos, found := defCols.ColumnIndex(changedColID)
+	if !found {
+		return dberr.Internal(fmt.Errorf("the changed column %d is missing from %s %s", changedColID, a.kind, a.full))
+	}
+	changedCol := defCols.Columns[pos]
 	cat := changedObjects{base: b.s.cfg.catalog.Uses, defs: []catalog.Descriptor{a.object}}
-	cb := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: b.s.cfg.catalog.Reads, Snapshot: b.s.cfg.catalog.Snapshot}, scope: b.s.cfg.scope}, nil, 0)
+	cb := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: b.s.cfg.catalog.Reads, Snapshot: b.s.cfg.catalog.Snapshot, Scan: b.s.cfg.catalog.Scan}, scope: b.s.cfg.scope}, nil, 0)
 	for _, in := range hooks {
 		ownerTbl, err := b.readTable(in.Table)
 		if err != nil {
 			return err
 		}
-		h, found := findIncomingHookOnTable(ownerTbl, uint32(in.Hook))
+		h, found := findIncomingHookOnTable(ownerTbl, in.Hook)
 		if !found {
 			return dberr.Internal(fmt.Errorf("the table %d has no delete hook %d listed by %s", in.Table, in.Hook, a.full))
 		}
@@ -301,12 +213,12 @@ func checkTargetDeleteHooksAfterChange(b alterBinder, a *alteration, changedCol 
 			return err
 		}
 		if !slices.Contains(h.TargetColumnIDs, changedCol.ID) {
-			if !changedCol.Type.Nullable() && changedCol.Default == nil && changedCol.Generated == nil {
+			if !canOmitColumn(defCols, changedCol) {
 				return deleteHookDependentErr(action, ownerFull, h.Name)
 			}
 			continue
 		}
-		if err := bindExistingHookExprs(alterBinder(cb), cat, ownerTbl, ownerFull, h); err != nil {
+		if err := bindKeptDeleteHook(alterBinder(cb), cat, ownerTbl, ownerFull, 0, h, true, opt.Some(a.full), nil); err != nil {
 			return deleteHookDependentCauseErr(err, action, ownerFull, h.Name)
 		}
 	}
@@ -335,23 +247,15 @@ func renameFieldInDeleteHooks(b alterBinder, a *alteration, col catalog.Column, 
 	}
 	for i := range defTbl.OnDeleteEmits {
 		h := &defTbl.OnDeleteEmits[i]
-		for j := range h.Values {
-			next, err := rewrite(h.Values[j])
-			if err != nil {
-				return err
-			}
-			h.Values[j] = next
-		}
-		for _, field := range []*opt.Val[catalog.Expression]{&h.OrderingKey, &h.Headers, &h.Where} {
-			x, ok := field.Get()
-			if !ok {
-				continue
-			}
+		if err := visitDeleteHookExprs(i, h, func(_ deleteHookSlotKind, _ int, _ keptText, x catalog.Expression, set func(catalog.Expression)) error {
 			next, err := rewrite(x)
 			if err != nil {
 				return err
 			}
-			*field = opt.Some(next)
+			set(next)
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

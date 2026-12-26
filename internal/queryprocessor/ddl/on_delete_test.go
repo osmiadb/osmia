@@ -1,9 +1,12 @@
 package ddl
 
 import (
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -143,5 +146,120 @@ func TestDropSchemaCascadeCoDropsTableAndHookTarget(t *testing.T) {
 	}
 	if _, err := DropNamespace(tx, testAcct(t), nsA, "app", true); err != nil {
 		t.Fatalf("DROP SCHEMA app CASCADE co-drop failed: %v", err)
+	}
+}
+
+func TestCascadeSourceOnlyAndAlterAddAndPublish(t *testing.T) {
+	tx := newMemTxn()
+	a, b := catalog.ObjectID(10), catalog.ObjectID(11)
+	for n, id := range map[string]catalog.ObjectID{"a": a, "b": b} {
+		if err := CreateNamespace(tx, n, &catalog.Namespace{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, q := setupDeleteHookTarget(t, tx, a, "a", "ev", "jobs")
+	tbl := catalog.NewTable(300)
+	idCol, _ := tbl.AddColumn("id", types.Of(types.Int64))
+	_ = tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{idCol})
+	if err := CreateTable(tx, b, "items", "b.items", tbl); err != nil {
+		t.Fatal(err)
+	}
+	next := tbl.Clone()
+	_, _ = catalog.AddOnDeleteEmit(next, catalog.OnDeleteEmit{Name: "h", Target: catalog.StreamTarget{ID: st.ID}, Stage: catalog.StageWriteOnly})
+	_, _ = catalog.AddOnDeleteEmit(next, catalog.OnDeleteEmit{Name: "k", Target: catalog.QueueTarget{ID: q.ID}, Stage: catalog.StagePublic})
+	if err := AlterTable(tx, tbl, next, "b.items", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	gotSt, _ := streamDef(tx, st.ID)
+	if len(gotSt.IncomingDeleteHooks) != 1 || gotSt.IncomingDeleteHooks[0].Stage != catalog.StageWriteOnly {
+		t.Fatalf("after ALTER ADD: %+v", gotSt.IncomingDeleteHooks)
+	}
+	pub := next.Clone()
+	pub.OnDeleteEmits[0].Stage = catalog.StagePublic
+	if err := AlterTable(tx, next, pub, "b.items", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	gotSt, _ = streamDef(tx, st.ID)
+	if len(gotSt.IncomingDeleteHooks) != 1 || gotSt.IncomingDeleteHooks[0].Stage != catalog.StagePublic {
+		t.Fatalf("after publish: %+v", gotSt.IncomingDeleteHooks)
+	}
+	if _, err := DropNamespace(tx, testAcct(t), b, "b", true); err != nil {
+		t.Fatalf("cascade of the source: %v", err)
+	}
+	gotSt, _ = streamDef(tx, st.ID)
+	gotQD, _, _ := catalog.Get(unnamed(tx)).Descriptor(q.ID)
+	gotQ := gotQD.(*catalog.Queue)
+	if len(gotSt.IncomingDeleteHooks) != 0 || len(gotQ.IncomingDeleteHooks) != 0 {
+		t.Fatalf("dangling after cascade: stream=%+v queue=%+v", gotSt.IncomingDeleteHooks, gotQ.IncomingDeleteHooks)
+	}
+}
+
+type extraBytesTxn struct {
+	*memTxn
+	extra int64
+}
+
+func (e *extraBytesTxn) CatalogBytes() (int64, error) {
+	n, err := e.memTxn.CatalogBytes()
+	return n + e.extra, err
+}
+
+func TestPutEventHookTargetLimits(t *testing.T) {
+	tx := newMemTxn()
+	nsA := catalog.ObjectID(30)
+	if err := CreateNamespace(tx, "a", &catalog.Namespace{ID: nsA}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := setupDeleteHookTarget(t, tx, nsA, "a", "ev", "jobs")
+
+	// Growth limit: adding an incoming hook pushes catalog bytes past MaxBytes.
+	full := &extraBytesTxn{memTxn: tx, extra: catalog.MaxBytes}
+	withHook, _, err := catalog.AddIncomingDeleteHook(st, catalog.IncomingDeleteHook{Table: 900, Hook: 1, Stage: catalog.StagePublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = putEventHookTarget(full, withHook)
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SizeLimitExceeded {
+		t.Fatalf("growth limit err = %v, want SIZE_LIMIT_EXCEEDED", err)
+	}
+	gotSt, _ := streamDef(tx, st.ID)
+	if len(gotSt.IncomingDeleteHooks) != 0 {
+		t.Fatalf("target mutated after growth limit error: %+v", gotSt.IncomingDeleteHooks)
+	}
+
+	// Definition limit: target fits without the hook and exceeds DefinitionMaxBytes with it.
+	padded := st.Clone()
+	colID, err := padded.Schema.AddColumn("pad", types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = colID
+	baseEnc, err := catalog.EncodeDescriptor(padded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Leave just enough room that the stream fits, but adding one incoming hook overflows.
+	padLen := catalog.DefinitionMaxBytes - len(baseEnc) - 8
+	padded.Schema.Columns[0].Default = &catalog.Expression{SQL: "'" + strings.Repeat("x", padLen) + "'"}
+	enc, err := catalog.EncodeDescriptor(padded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enc) > catalog.DefinitionMaxBytes {
+		diff := len(enc) - catalog.DefinitionMaxBytes + 2
+		padded.Schema.Columns[0].Default = &catalog.Expression{SQL: "'" + strings.Repeat("x", padLen-diff) + "'"}
+	}
+	if err := putDefinition(tx, padded, "a.ev"); err != nil {
+		t.Fatalf("putDefinition padded stream: %v", err)
+	}
+	tooBig, _, err := catalog.AddIncomingDeleteHook(padded, catalog.IncomingDeleteHook{Table: 901, Hook: 1, Stage: catalog.StagePublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = putEventHookTarget(tx, tooBig)
+	de, ok = errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SizeLimitExceeded || !strings.Contains(err.Error(), "a.ev") {
+		t.Fatalf("definition limit err = %v, want SIZE_LIMIT_EXCEEDED naming a.ev", err)
 	}
 }

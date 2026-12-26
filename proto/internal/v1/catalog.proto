@@ -148,6 +148,10 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   optional DmlSlotReservation dml_reservation = 24;
+  // Highest DeleteHookID ever assigned on this table. It only grows.
+  //
+  // Skip: as tenant_column_id.
+  uint32 max_delete_hook_id = 25;
 }
 
 // LinkedTableColumnRef records a link hop and optional target column ID

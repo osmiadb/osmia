@@ -61,7 +61,7 @@ func parseAlterDropOnDelete(p *parser, a *SchemaAlteration) {
 func parseOnDeleteEmit(p *parser) *OnDeleteEmitDef {
 	d := &OnDeleteEmitDef{At: p.expectKeyword("ON")}
 	p.expectKeyword("DELETE")
-	if !isWord(p.peek(), "EMIT") {
+	if !isWord(p.peek(), "EMIT") || !isWord(p.peekAt(1), "INTO") {
 		d.Name = p.ident("the name of a delete hook")
 	}
 	p.expectKeyword("EMIT")

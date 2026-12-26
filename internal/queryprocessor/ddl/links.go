@@ -175,12 +175,10 @@ func tableJobHolders(tx Txn, def *catalog.Table) (holders []ids.JobID, leaseKeys
 // an active PendingDDL job, DMLReservation, or table_job_lease (0x29) and
 // cascade is false. When cascade is true, it point-deletes every 0x29 key for
 // the dropped tables and returns the IDs of Meta-owned jobs (PendingDDL and
-// DMLReservation) to mark KILLED atomically with the drop.
-func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
-	return dropTablesWithDroppedEvents(tx, tables, nil, cascade, what)
-}
-
-func dropTablesWithDroppedEvents(tx Txn, tables []droppedTable, droppedEvents func(catalog.ObjectID) bool, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
+// DMLReservation) to mark KILLED atomically with the drop. droppedEvents, when
+// non-nil, reports Stream and Queue IDs dropped by the same statement so their
+// incoming delete hook lists are not updated.
+func dropTables(tx Txn, tables []droppedTable, droppedEvents func(catalog.ObjectID) bool, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
 	dropped := func(id catalog.ObjectID) bool {
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
 	}

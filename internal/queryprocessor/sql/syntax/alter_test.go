@@ -44,6 +44,7 @@ func TestAlterTable(t *testing.T) {
 		{"ALTER TABLE t SET TTL (at + INTERVAL '30 days')", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t DROP TTL", "(alter-table t (drop-ttl))"},
 		{"ALTER TABLE t ADD ON DELETE h EMIT INTO audit.q (a, b) VALUES (a, b + 1) ORDERING KEY (a) HEADERS (MAP['k' => 'v']) WHERE (b > 0)", "(alter-table t (add (on-delete h (emit-into audit.q) (a b) (values a (+ b 1)) (ordering-key a) (headers (map (=> 'k' 'v'))) (where (> b 0)))))"},
+		{"ALTER TABLE t ADD ON DELETE emit EMIT INTO q", "(alter-table t (add (on-delete emit (emit-into q))))"},
 		{"START JOB ALTER TABLE t ADD ON DELETE EMIT INTO q", "(start-job (alter-table t (add (on-delete (emit-into q)))))"},
 		{"ALTER TABLE t DROP ON DELETE h", "(alter-table t (drop-on-delete h))"},
 		{"ALTER TABLE t DROP COLUMN index", "(alter-table t (drop-column index))"},

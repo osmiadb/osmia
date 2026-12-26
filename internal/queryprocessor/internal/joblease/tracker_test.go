@@ -1,0 +1,555 @@
+package joblease
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+)
+
+type memView struct {
+	data map[string][]byte
+}
+
+func (v memView) Get(key []byte) ([]byte, bool, error) {
+	val, ok := v.data[string(key)]
+	return bytes.Clone(val), ok, nil
+}
+
+func (v memView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	var ks []string
+	for k := range v.data {
+		if k >= string(lower) && (len(upper) == 0 || k < string(upper)) {
+			ks = append(ks, k)
+		}
+	}
+	slices.Sort(ks)
+	for _, k := range ks {
+		if err := fn([]byte(k), bytes.Clone(v.data[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type fakeMeta struct {
+	mu        sync.Mutex
+	nextEpoch ids.LeaseEpoch
+	leases    map[ids.ObjectID]ids.LeaseEpoch
+	acquires  []ids.ObjectID
+	releases  []releaseCall
+	syncCalls []syncCall
+
+	onAcquire func(ctx context.Context, tableID ids.ObjectID, shardID ids.ShardID) (ids.LeaseEpoch, error)
+	onRelease func(ctx context.Context, tableID ids.ObjectID, shardID ids.ShardID, ep ids.LeaseEpoch) error
+}
+
+type releaseCall struct {
+	tableID ids.ObjectID
+	epoch   ids.LeaseEpoch
+}
+
+type syncCall struct {
+	active    map[ids.ObjectID]ids.LeaseEpoch
+	protected []ids.ObjectID
+}
+
+func newFakeMeta() *fakeMeta {
+	return &fakeMeta{
+		leases: map[ids.ObjectID]ids.LeaseEpoch{},
+	}
+}
+
+func (m *fakeMeta) Acquire(ctx context.Context, tableID ids.ObjectID, shardID ids.ShardID) (ids.LeaseEpoch, error) {
+	if m.onAcquire != nil {
+		return m.onAcquire(ctx, tableID, shardID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextEpoch++
+	ep := m.nextEpoch
+	m.acquires = append(m.acquires, tableID)
+	m.leases[tableID] = ep
+	return ep, nil
+}
+
+func (m *fakeMeta) Release(ctx context.Context, tableID ids.ObjectID, shardID ids.ShardID, expectedEpoch ids.LeaseEpoch) error {
+	if m.onRelease != nil {
+		return m.onRelease(ctx, tableID, shardID, expectedEpoch)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releases = append(m.releases, releaseCall{tableID: tableID, epoch: expectedEpoch})
+	if cur, ok := m.leases[tableID]; ok && cur == expectedEpoch {
+		delete(m.leases, tableID)
+	}
+	return nil
+}
+
+func (m *fakeMeta) Sync(_ context.Context, _ ids.ShardID, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := make(map[ids.ObjectID]ids.LeaseEpoch, len(active))
+	for k, v := range active {
+		cp[k] = v
+	}
+	m.syncCalls = append(m.syncCalls, syncCall{active: cp, protected: slices.Clone(protected)})
+	return nil
+}
+
+func makeJobID(t *testing.T, tail byte) ids.JobID {
+	t.Helper()
+	var b [16]byte
+	b[0] = 0x01
+	b[1] = 0x95
+	b[15] = tail
+	id, err := ids.JobIDFromBytes(b[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func encodeActiveDML(t *testing.T, jid ids.JobID, scope jobfmt.DMLScope, stmt jobfmt.DMLStatement, target ids.ObjectID, processed uint64, stopSeq uint64) []byte {
+	t.Helper()
+	b, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+		ID:            jid,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: processed,
+		StartedAt:     100,
+		StopSeq:       stopSeq,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:         scope,
+			Statement:     stmt,
+			TargetTableID: target,
+			FrozenNow:     100,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestTracker0To1AndConcurrentWaiterCoalescing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := newFakeMeta()
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		meta.onAcquire = func(_ context.Context, tableID ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+			close(entered)
+			<-proceed
+			meta.mu.Lock()
+			defer meta.mu.Unlock()
+			meta.nextEpoch++
+			ep := meta.nextEpoch
+			meta.acquires = append(meta.acquires, tableID)
+			meta.leases[tableID] = ep
+			return ep, nil
+		}
+		tr := NewTracker("shard_1", false, meta)
+		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
+		var r1, r2 *Registration
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				var err error
+				r1, err = tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
+				return err
+			}
+			<-entered
+			var err error
+			r2, err = tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{10})
+			return err
+		})
+		<-entered
+		synctest.Wait()
+		close(proceed)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		ep1, ok1 := r1.Epoch(10)
+		ep2, ok2 := r2.Epoch(10)
+		if !ok1 || !ok2 || ep1 != 1 || ep2 != 1 {
+			t.Fatalf("epochs = (%d/%t, %d/%t), want (1/true, 1/true)", ep1, ok1, ep2, ok2)
+		}
+		if len(meta.acquires) != 1 {
+			t.Fatalf("Acquire called %d times, want 1", len(meta.acquires))
+		}
+	})
+}
+
+func TestTracker1To2BlocksConcurrent1To0Release(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := newFakeMeta()
+		tr := NewTracker("shard_1", false, meta)
+		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
+
+		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r1.Resolve(t.Context(), OutcomeCommitted); err != nil {
+			t.Fatal(err)
+		}
+
+		// Register j2 (1 -> 2) before j1 completes (1 -> 0).
+		r2, err := tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.ReleaseJob(t.Context(), j1, []ids.ObjectID{10}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.releases) != 0 {
+			t.Fatalf("Release ran while 1->2 registration was in flight: %+v", meta.releases)
+		}
+
+		if err := r2.Resolve(t.Context(), OutcomeCommitted); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.releases) != 0 || meta.leases[10] != 1 {
+			t.Fatalf("after j2 committed, releases=%+v leases=%+v, want none and epoch 1", meta.releases, meta.leases)
+		}
+
+		// Repeat where j3 aborts after j2 releases -> j3's abort must release epoch 1.
+		j3 := makeJobID(t, 3)
+		r3, err := tr.BeginRegistration(t.Context(), j3, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.ReleaseJob(t.Context(), j2, []ids.ObjectID{10}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.releases) != 0 {
+			t.Fatalf("Release ran while j3 was in flight: %+v", meta.releases)
+		}
+		if err := r3.Resolve(t.Context(), OutcomeAborted); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.releases) != 1 || meta.releases[0] != (releaseCall{tableID: 10, epoch: 1}) {
+			t.Fatalf("after j3 aborted, releases=%+v, want [{10 1}]", meta.releases)
+		}
+	})
+}
+
+func TestTracker1To0Before1To2AcquiresNewEpoch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := newFakeMeta()
+		relEntered := make(chan struct{})
+		relProceed := make(chan struct{})
+		meta.onRelease = func(_ context.Context, tableID ids.ObjectID, _ ids.ShardID, ep ids.LeaseEpoch) error {
+			close(relEntered)
+			<-relProceed
+			meta.mu.Lock()
+			defer meta.mu.Unlock()
+			meta.releases = append(meta.releases, releaseCall{tableID: tableID, epoch: ep})
+			if cur, ok := meta.leases[tableID]; ok && cur == ep {
+				delete(meta.leases, tableID)
+			}
+			return nil
+		}
+		tr := NewTracker("shard_1", false, meta)
+		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
+		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r1.Resolve(t.Context(), OutcomeCommitted); err != nil {
+			t.Fatal(err)
+		}
+		var r2 *Registration
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				return tr.ReleaseJob(t.Context(), j1, []ids.ObjectID{10}, nil)
+			}
+			<-relEntered
+			var err error
+			r2, err = tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{10})
+			return err
+		})
+		<-relEntered
+		synctest.Wait()
+		// Let stale Release(epoch 1) arrive AFTER j2 acquired epoch 2.
+		close(relProceed)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		ep2, ok := r2.Epoch(10)
+		if !ok || ep2 != 2 {
+			t.Fatalf("j2 epoch = (%d, %t), want (2, true)", ep2, ok)
+		}
+		if got := meta.leases[10]; got != 2 {
+			t.Fatalf("stale Release(1) clobbered meta lease: got %d, want 2", got)
+		}
+	})
+}
+
+func TestTrackerMultiTableSortedOrderAndRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := newFakeMeta()
+		failErr := errors.New("JOB_IN_PROGRESS")
+		meta.onAcquire = func(_ context.Context, tableID ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+			meta.mu.Lock()
+			defer meta.mu.Unlock()
+			meta.acquires = append(meta.acquires, tableID)
+			if tableID == 20 {
+				return 0, failErr
+			}
+			meta.nextEpoch++
+			ep := meta.nextEpoch
+			meta.leases[tableID] = ep
+			return ep, nil
+		}
+		tr := NewTracker("shard_1", false, meta)
+		j1 := makeJobID(t, 1)
+		if _, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{20, 10, 20}); !errors.Is(err, failErr) {
+			t.Fatalf("BeginRegistration err = %v, want %v", err, failErr)
+		}
+		if !slices.Equal(meta.acquires, []ids.ObjectID{10, 20}) {
+			t.Fatalf("Acquire order = %v, want [10 20]", meta.acquires)
+		}
+		if len(meta.leases) != 0 || len(meta.releases) != 1 || meta.releases[0].tableID != 10 {
+			t.Fatalf("rollback failed: leases=%+v releases=%+v", meta.leases, meta.releases)
+		}
+	})
+}
+
+func TestTrackerReleasedWhileInflightDoesNotResurrect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := newFakeMeta()
+		tr := NewTracker("shard_1", false, meta)
+		j1 := makeJobID(t, 1)
+		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10, 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate drop-sync killing j1 (table 10 dropped, partner 20 survives)
+		// before StartJob goroutine calls Resolve(OutcomeCommitted).
+		if err := tr.ReleaseJob(t.Context(), j1, []ids.ObjectID{10, 20}, map[ids.ObjectID]bool{10: true}); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.releases) != 0 {
+			t.Fatalf("Release fired before Resolve: %+v", meta.releases)
+		}
+		if err := r1.Resolve(t.Context(), OutcomeCommitted); err != nil {
+			t.Fatal(err)
+		}
+		// Calling Resolve a second time must be a no-op.
+		if err := r1.Resolve(t.Context(), OutcomeCommitted); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.leases) != 0 {
+			t.Fatalf("job resurrected lease after releasedInflight: %+v", meta.leases)
+		}
+	})
+}
+
+func TestTrackerUnknownOutcomeHandling(t *testing.T) {
+	meta := newFakeMeta()
+	tr := NewTracker("shard_1", false, meta)
+	j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
+
+	r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r1.Resolve(t.Context(), OutcomeUnknownAbsent); err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.releases) != 1 || len(meta.leases) != 0 {
+		t.Fatalf("OutcomeUnknownAbsent: releases=%+v leases=%+v, want 1 release and empty leases", meta.releases, meta.leases)
+	}
+
+	r2, err := tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.Resolve(t.Context(), OutcomeUnknownIndeterminate); err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.releases) != 1 || meta.leases[20] != 2 {
+		t.Fatalf("OutcomeUnknownIndeterminate released lease prematurely: releases=%+v leases=%+v", meta.releases, meta.leases)
+	}
+}
+
+func TestTrackerReconcileRebuildsProtectsInflightAndReportsSmallest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := newFakeMeta()
+		tr := NewTracker("shard_1", false, meta)
+		tn := keyspace.ForTenant(ids.TenantTypeID(70000), "t1")
+		jHigh := makeJobID(t, 0x20)
+		jLow := makeJobID(t, 0x05)
+		kHigh, err := keyspace.ActiveDmlJobKey(tn, jHigh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kLow, err := keyspace.ActiveDmlJobKey(tn, jLow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewData := map[string][]byte{
+			string(kHigh): encodeActiveDML(t, jHigh, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 9}, jobfmt.DMLUpdate{}, 10, 0, 0),
+			string(kLow):  encodeActiveDML(t, jLow, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 12}, jobfmt.DMLInsertSelect{Source: 30}, 10, 0, 0),
+		}
+
+		// Hold an in-flight Acquire on table 40 (no epoch yet) while Reconcile scans.
+		acqEntered := make(chan struct{})
+		acqProceed := make(chan struct{})
+		meta.onAcquire = func(_ context.Context, tableID ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+			close(acqEntered)
+			<-acqProceed
+			meta.mu.Lock()
+			defer meta.mu.Unlock()
+			meta.nextEpoch++
+			ep := meta.nextEpoch
+			meta.leases[tableID] = ep
+			return ep, nil
+		}
+		jInflight := makeJobID(t, 0x40)
+		var res ReconcileResult
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				_, err := tr.BeginRegistration(t.Context(), jInflight, []ids.ObjectID{40})
+				return err
+			}
+			<-acqEntered
+			var rerr error
+			res, rerr = tr.Reconcile(t.Context(), func() (View, error) {
+				return memView{data: viewData}, nil
+			})
+			return rerr
+		})
+		<-acqEntered
+		synctest.Wait()
+		// Wait a turn so Reconcile finishes while Acquire is still blocked.
+		close(acqProceed)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if res.SmallestJobID[10] != jLow || res.SmallestJobID[30] != jLow {
+			t.Fatalf("SmallestJobID = %+v, want jLow for 10 and 30", res.SmallestJobID)
+		}
+		if res.Active[10] != 12 || res.Active[30] != 12 {
+			t.Fatalf("Active = %+v, want epoch 12 for 10 and 30", res.Active)
+		}
+		if !slices.Contains(res.Protected, 40) && res.Active[40] == 0 {
+			t.Fatalf("table 40 was neither protected nor active during in-flight Acquire: %+v", res)
+		}
+	})
+}
+
+func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
+	t.Run("empty_still_reads_active_range", func(t *testing.T) {
+		plan, err := PlanDropTableKills(memView{data: map[string][]byte{}}, false, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Reads) != 1 || !bytes.Equal(plan.Reads[0].Lower, keys.ActiveDmlJob.Tag()) || !bytes.Equal(plan.Reads[0].Upper, keys.ActiveDmlJob.End()) {
+			t.Fatalf("Reads = %+v, want [[0x2a, 0x2b)]", plan.Reads)
+		}
+		if len(plan.Mutations) != 0 || plan.Finalize != nil || len(plan.Killed) != 0 {
+			t.Fatalf("empty plan unexpected fields: %+v", plan)
+		}
+	})
+
+	t.Run("tenant_shard_kills_matching_and_keeps_subkey_03", func(t *testing.T) {
+		tn := keyspace.ForTenant(ids.TenantTypeID(70000), "t1")
+		jHit := makeJobID(t, 1)
+		jOther := makeJobID(t, 2)
+		activeHit, _ := keyspace.ActiveDmlJobKey(tn, jHit)
+		payloadHit, _ := keyspace.JobPayloadKey(tn, jHit)
+		cursorHit, _ := keyspace.JobRowCursorKey(tn, jHit)
+		stmtHit, _ := keyspace.JobStatementKey(tn, jHit)
+		termHit, _ := keyspace.TenantJobKey(tn, jHit)
+		activeOther, _ := keyspace.ActiveDmlJobKey(tn, jOther)
+		curVal, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 3, ProcessedRows: 42, PrimaryKey: []byte{1, 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1"}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7}
+		v := memView{data: map[string][]byte{
+			string(activeHit):   encodeActiveDML(t, jHit, scope, jobfmt.DMLInsertSelect{Source: 10}, 20, 5, 3),
+			string(payloadHit):  []byte("payload"),
+			string(cursorHit):   curVal,
+			string(stmtHit):     []byte("stmt"),
+			string(activeOther): encodeActiveDML(t, jOther, scope, jobfmt.DMLUpdate{}, 99, 0, 0),
+		}}
+		plan, err := PlanDropTableKills(v, false, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Reads) != 2 || !bytes.Equal(plan.Reads[1].Lower, cursorHit) {
+			t.Fatalf("Reads = %+v, want [0x2a,0x2b) and Point(cursorHit)", plan.Reads)
+		}
+		if len(plan.Mutations) != 3 {
+			t.Fatalf("len(Mutations) = %d, want 3 (0x2a, 0x2b/01, 0x2b/02)", len(plan.Mutations))
+		}
+		for _, m := range plan.Mutations {
+			del, ok := m.(logentry.TableDelete)
+			if !ok {
+				t.Fatalf("unexpected staged mutation %T, want TableDelete", m)
+			}
+			if bytes.Equal(del.Key, stmtHit) {
+				t.Fatal("PlanDropTableKills deleted subkey 0x03 (statement)")
+			}
+		}
+		commitAt := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		finMuts, err := plan.Finalize(commitrequest.Finalized{CommitTime: commitAt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(finMuts) != 1 {
+			t.Fatalf("len(finMuts) = %d, want 1", len(finMuts))
+		}
+		put, ok := finMuts[0].(logentry.TablePut)
+		if !ok || !bytes.Equal(put.Key, termHit) {
+			t.Fatalf("finMuts[0] = %+v, want TablePut of 0x28", finMuts[0])
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, ok := rec.Status.(jobfmt.StatusKilled)
+		if !ok || st.FinishedAt != ids.EpochMicrosOf(commitAt) || rec.ProcessedRows != 42 || rec.StopSeq != 4 {
+			t.Fatalf("terminal record = %+v, want KILLED at %v rows=42 stopSeq=4", rec, commitAt)
+		}
+		if len(plan.Killed) != 1 || plan.Killed[0].JobID != jHit || !slices.Equal(plan.Killed[0].TableIDs, []ids.ObjectID{10, 20}) {
+			t.Fatalf("Killed = %+v, want [{%s [10 20]}]", plan.Killed, jHit)
+		}
+	})
+
+	t.Run("global_shard_writes_0x06_killed", func(t *testing.T) {
+		jHit := makeJobID(t, 9)
+		activeHit, _ := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jHit)
+		termHit := keyspace.JobKey(jHit)
+		v := memView{data: map[string][]byte{
+			string(activeHit): encodeActiveDML(t, jHit, jobfmt.DMLGlobal{LeaseEpoch: 3}, jobfmt.DMLDelete{}, 10, 7, 1),
+		}}
+		plan, err := PlanDropTableKills(v, true, []ids.ObjectID{10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		finMuts, err := plan.Finalize(commitrequest.Finalized{CommitTime: time.Unix(55, 0).UTC()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put, ok := finMuts[0].(logentry.TablePut)
+		if !ok || !bytes.Equal(put.Key, termHit) {
+			t.Fatalf("global finMuts[0] = %+v, want TablePut of 0x06", finMuts[0])
+		}
+	})
+}

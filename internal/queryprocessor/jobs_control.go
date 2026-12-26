@@ -763,6 +763,17 @@ func killJobsOnDrop(
 		if err := tx.Put(keyspace.JobKey(jid), encoded); err != nil {
 			return err
 		}
+		if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
+			if _, cross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); cross {
+				payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+				if perr != nil {
+					return dberr.Internal(perr)
+				}
+				if derr := tx.Delete(payloadKey); derr != nil {
+					return derr
+				}
+			}
+		}
 		b.killedJobs = append(b.killedJobs, killedJobEntry{id: jid, kind: rec.Spec.Kind(), rec: rec})
 	}
 	return nil

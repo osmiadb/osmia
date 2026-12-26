@@ -2,9 +2,12 @@ package check
 
 import (
 	"bytes"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -86,4 +89,72 @@ func checkDMLJobPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, valu
 func isMetaJobDataKey(key []byte) bool {
 	tn, _, err := keyspace.DecodeJobDataPrefix(key)
 	return err == nil && !tn.HasTenant()
+}
+
+// allowCatalogSyncJobPut permits Data-Shard drop-sync entries to write terminal
+// KILLED summaries for single-partition DML jobs: 0x28 on Tenant Shards and
+// 0x06 on the Global Shard, with FinishedAt equal to leaderTime.
+func allowCatalogSyncJobPut(shardID ids.ShardID, m logentry.TablePut, leaderTime time.Time) bool {
+	isGlobal := shardID == shardmap.GlobalID
+	var jid ids.JobID
+	switch {
+	case !isGlobal && bytes.HasPrefix(m.Key, keys.TenantJob.Tag()):
+		tn, id, err := keyspace.DecodeTenantJobKey(m.Key)
+		if err != nil || !tn.HasTenant() {
+			return false
+		}
+		jid = id
+	case isGlobal && bytes.HasPrefix(m.Key, keys.Job.Tag()):
+		id, err := keyspace.DecodeJobKey(m.Key)
+		if err != nil {
+			return false
+		}
+		jid = id
+	default:
+		return false
+	}
+	rec, err := jobfmt.DecodeJobRecord(m.Value)
+	if err != nil || rec.ID != jid {
+		return false
+	}
+	killed, ok := rec.Status.(jobfmt.StatusKilled)
+	if !ok {
+		return false
+	}
+	if !leaderTime.IsZero() && killed.FinishedAt != ids.EpochMicrosOf(leaderTime) {
+		return false
+	}
+	dml, ok := rec.Spec.(jobfmt.DMLJobSpec)
+	if !ok {
+		return false
+	}
+	if isGlobal {
+		_, ok = dml.Scope.(jobfmt.DMLGlobal)
+		return ok
+	}
+	_, ok = dml.Scope.(jobfmt.DMLSingleTenant)
+	return ok
+}
+
+// allowCatalogSyncJobDelete permits Data-Shard drop-sync entries to delete
+// 0x2a active_dml_job and 0x2b job_data subkeys 0x01 (payload) and 0x02 (row
+// cursor) belonging to the shard's scope. Subkey 0x03 (statement) and Meta
+// 0x29 leases are rejected.
+func allowCatalogSyncJobDelete(shardID ids.ShardID, m logentry.TableDelete) bool {
+	isGlobal := shardID == shardmap.GlobalID
+	switch {
+	case bytes.HasPrefix(m.Key, keys.ActiveDmlJob.Tag()):
+		tn, _, err := keyspace.DecodeActiveDmlJobKey(m.Key)
+		return err == nil && tn.HasTenant() != isGlobal
+	case bytes.HasPrefix(m.Key, keys.JobData.Tag()):
+		if tn, _, err := keyspace.DecodeJobPayloadKey(m.Key); err == nil {
+			return tn.HasTenant() != isGlobal
+		}
+		if tn, _, err := keyspace.DecodeJobRowCursorKey(m.Key); err == nil {
+			return tn.HasTenant() != isGlobal
+		}
+		return false
+	default:
+		return false
+	}
 }

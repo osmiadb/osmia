@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -175,4 +176,111 @@ func TestCheckRowWritesJobKeyDropTableCascade(t *testing.T) {
 	if viols := runCheck("DROP TABLE t", baseMuts(killed1)); len(viols) != 1 || !strings.Contains(viols[0], "TX-2") {
 		t.Fatalf("DROP TABLE without CASCADE with job put = %v, want 1 TX-2 violation", viols)
 	}
+}
+
+func TestCheckRowWritesDropTableCascadeLeaseAndDMLReservation(t *testing.T) {
+	dmlID, _ := ids.JobIDFromBytes([]byte{0x01, 0x93, 0xa4, 0xb2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x41})
+	otherID, _ := ids.JobIDFromBytes([]byte{0x01, 0x93, 0xa4, 0xb2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42})
+	leaseKey := keyspace.TableJobLeaseKey(10, "shard_1")
+	otherLeaseKey := keyspace.TableJobLeaseKey(99, "shard_1")
+	payloadKey, err := keyspace.JobPayloadKey(keyspace.NoTenant(), dmlID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtKey, err := keyspace.JobStatementKey(keyspace.NoTenant(), dmlID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropSpans := catalog.TableSpans(10)
+	baseMuts := func(extra ...logentry.Mutation) []logentry.Mutation {
+		muts := []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "t")},
+			logentry.TableDelete{Key: catalog.DescriptorKey(10)},
+		}
+		for _, sp := range dropSpans {
+			muts = append(muts, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
+		}
+		return append(muts, extra...)
+	}
+	killedDML, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+		ID:            dmlID,
+		Statement:     "",
+		Status:        jobfmt.StatusKilled{FinishedAt: 100},
+		StartedAt:     1,
+		ProcessedRows: 0,
+		StopSeq:       1,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Credential: jobfmt.NoCredential{}, Roles: nil},
+		Spec:          jobfmt.DMLJobSpec{Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLUpdate{}, TargetTableID: 10, FrozenNow: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCheck := func(sql string, muts ...logentry.Mutation) []string {
+		t.Helper()
+		m := NewModel(sqlmodel.DefaultTenantLayout())
+		tbl := catalog.NewTable(10)
+		colID, _ := tbl.AddColumn("id", types.Of(types.Int64))
+		_ = tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{colID})
+		tbl.DMLReservation = opt.Some(catalog.DMLSlotReservation{JobID: dmlID})
+		m.names["t"] = tbl.ID
+		m.tables[tbl.ID] = tbl
+		if err := m.buildCatalog(); err != nil {
+			t.Fatalf("buildCatalog: %v", err)
+		}
+		ch, err := m.Decode(logentry.Entry{LSN: 1, Mutations: baseMuts(muts...)})
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		b := NewBatchRun(BatchRunConfig{
+			Model:        m,
+			Changes:      ch,
+			EventHist:    nil,
+			Tenant:       "",
+			SharedTables: nil,
+			IDs:          nil,
+			Numbers:      nil,
+			Recorded:     nil,
+			MissingName:  nil,
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		})
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("Parse: %v", perr)
+		}
+		if _, err := b.Run(parsed.Statement, nil); err != nil {
+			t.Fatalf("Run: %T %v", err, err)
+		}
+		var viols []string
+		CheckRowWrites(b, ch, func(inv, format string, _ ...any) {
+			viols = append(viols, inv+": "+format)
+		})
+		return viols
+	}
+
+	okJob := logentry.TablePut{Key: keyspace.JobKey(dmlID), Value: killedDML}
+	okLeaseDel := logentry.TableDelete{Key: leaseKey}
+	okPayloadDel := logentry.TableDelete{Key: payloadKey}
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okLeaseDel, okPayloadDel); len(viols) != 0 {
+		t.Fatalf("valid DROP TABLE CASCADE with DMLReservation + 0x29 point-delete got violations: %v", viols)
+	}
+	// Missing payload delete.
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okLeaseDel); len(viols) != 1 || !strings.Contains(viols[0], "job_data payload") {
+		t.Fatalf("missing payload delete = %v, want TX-2", viols)
+	}
+	// DeleteRange on 0x29 rejected.
+	leaseSpan := keyspace.TableJobLeaseGroupSpan(10)
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okPayloadDel, logentry.TableDeleteRange{Lower: leaseSpan.Start, Upper: leaseSpan.End}); len(viols) == 0 {
+		t.Fatal("TableDeleteRange on 0x29 was not rejected")
+	}
+	// Point delete on non-dropped table's 0x29 rejected.
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okPayloadDel, logentry.TableDelete{Key: otherLeaseKey}); len(viols) != 1 {
+		t.Fatalf("wrong table 0x29 delete = %v, want 1 TX-2", viols)
+	}
+	// Deleting subkey 0x03 (statement) rejected.
+	if viols := runCheck("DROP TABLE t CASCADE", okJob, okLeaseDel, okPayloadDel, logentry.TableDelete{Key: stmtKey}); len(viols) != 1 {
+		t.Fatalf("subkey 0x03 delete = %v, want 1 TX-2", viols)
+	}
+	_ = otherID
 }

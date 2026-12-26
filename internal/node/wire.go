@@ -248,11 +248,14 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	}
 	for i, sh := range n.dataShards {
 		catShards[i] = catsync.Shard{
-			ID:                 sh.id,
-			IsGlobal:           sh == n.global,
-			CatalogVersion:     sh.catalogVersion,
-			CommittedLSN:       sh.log.CommittedLSN,
-			Leading:            func() (shardcommit.Leader, error) { return sh.leading() },
+			ID:             sh.id,
+			IsGlobal:       sh == n.global,
+			CatalogVersion: sh.catalogVersion,
+			CommittedLSN:   sh.log.CommittedLSN,
+			Leading:        func() (shardcommit.Leader, error) { return sh.leading() },
+			Alone: func(ctx context.Context) (queryprocessor.Alone, error) {
+				return termAdjudicator{n: n, sh: sh}.Alone(ctx)
+			},
 			View:               sh.machine.Views().View,
 			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
 			WaitAppliedLSN:     func(ctx context.Context, target logentry.LSN) error { return n.waitShardAppliedLSN(ctx, sh, target) },
@@ -359,6 +362,31 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		WakeRetirement:  n.streamUpkeep.WakeRetirement,
 		WakeOutboxRetry: n.outbox.WakeRetry,
 		ConsumersReady:  n.consumers.Ready,
+		OnDroppedTables: func(v *statemachine.View, shardID ids.ShardID, dropped []ids.ObjectID) (catsync.DropJobKillPlan, error) {
+			plan, err := queryprocessor.PlanDropTableKills(v, shardID == shardmap.GlobalID, dropped)
+			if err != nil {
+				return catsync.DropJobKillPlan{}, err
+			}
+			var committed func(context.Context) error
+			if len(plan.Killed) > 0 {
+				sh := n.byID[shardID]
+				killed := plan.Killed
+				droppedCopy := slices.Clone(dropped)
+				committed = func(ctx context.Context) error {
+					if sh == nil || sh.proc == nil {
+						return nil
+					}
+					return queryprocessor.NotifyDropKills(ctx, sh.proc, killed, droppedCopy)
+				}
+			}
+			return catsync.DropJobKillPlan{
+				Reads:     plan.Reads,
+				Writes:    plan.Writes,
+				Mutations: plan.Mutations,
+				Finalize:  plan.Finalize,
+				Committed: committed,
+			}, nil
+		},
 	})
 	n.checkpointer = checkpointer.New(checkpointer.Config{
 		Clock:    o.Clock,

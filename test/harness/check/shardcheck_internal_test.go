@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -784,6 +785,99 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 	for _, msg := range got {
 		if !strings.HasPrefix(msg, "TX-2:") {
 			t.Errorf("unexpected invariant %q, want TX-2", msg)
+		}
+	}
+}
+
+func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
+	commitAt := time.Unix(100, 0).UTC()
+	metaEntry, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:        1,
+		LeaderTime: commitAt,
+		Mutations:  []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid, _ := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77})
+	tn := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "t1")
+	tRef := jobfmt.JobTenantRef{TypeID: ids.TenantTypeID(sqlmodel.TenantType), ID: "t1"}
+	tenantShard := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "t1")
+
+	encodeRec := func(scope jobfmt.DMLScope, st jobfmt.JobStatus) []byte {
+		b, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+			ID:            jid,
+			Statement:     "",
+			Status:        st,
+			ProcessedRows: 0,
+			StartedAt:     1,
+			StopSeq:       0,
+			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+			Spec:          jobfmt.DMLJobSpec{Scope: scope, Statement: jobfmt.DMLUpdate{}, TargetTableID: 10, FrozenNow: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	check := func(shard ids.ShardID, muts ...logentry.Mutation) []history.Violation {
+		dataEntry, err := logentry.EncodeEntry(logentry.Entry{
+			LSN:            1,
+			LeaderTime:     commitAt,
+			CatalogVersion: 1,
+			Mutations:      muts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return CheckCatalogSync([]commitlog.FrameEntry{
+			{ShardID: shardmap.MetaID, LSN: 1, Data: metaEntry},
+			{ShardID: shard, LSN: 1, Data: dataEntry},
+		}, nil)
+	}
+
+	activeTn, _ := keyspace.ActiveDmlJobKey(tn, jid)
+	payloadTn, _ := keyspace.JobPayloadKey(tn, jid)
+	cursorTn, _ := keyspace.JobRowCursorKey(tn, jid)
+	stmtTn, _ := keyspace.JobStatementKey(tn, jid)
+	termTn, _ := keyspace.TenantJobKey(tn, jid)
+	singleScope := jobfmt.DMLSingleTenant{Tenant: tRef, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 2}
+	if vs := check(tenantShard,
+		logentry.TableDelete{Key: activeTn},
+		logentry.TableDelete{Key: payloadTn},
+		logentry.TableDelete{Key: cursorTn},
+		logentry.TablePut{Key: termTn, Value: encodeRec(singleScope, jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(commitAt)})},
+	); len(vs) != 0 {
+		t.Fatalf("valid tenant drop-kill sync reported %v, want none", vs)
+	}
+
+	activeGlobal, _ := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jid)
+	payloadGlobal, _ := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+	cursorGlobal, _ := keyspace.JobRowCursorKey(keyspace.NoTenant(), jid)
+	globalScope := jobfmt.DMLGlobal{LeaseEpoch: 3}
+	if vs := check(shardmap.GlobalID,
+		logentry.TableDelete{Key: activeGlobal},
+		logentry.TableDelete{Key: payloadGlobal},
+		logentry.TableDelete{Key: cursorGlobal},
+		logentry.TablePut{Key: keyspace.JobKey(jid), Value: encodeRec(globalScope, jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(commitAt)})},
+	); len(vs) != 0 {
+		t.Fatalf("valid global drop-kill sync reported %v, want none", vs)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		shard ids.ShardID
+		mut   logentry.Mutation
+	}{
+		{"delete_subkey_03", tenantShard, logentry.TableDelete{Key: stmtTn}},
+		{"delete_0x29_on_data_shard", tenantShard, logentry.TableDelete{Key: keyspace.TableJobLeaseKey(10, tenantShard)}},
+		{"put_non_killed_0x28", tenantShard, logentry.TablePut{Key: termTn, Value: encodeRec(singleScope, jobfmt.StatusRunning{})}},
+		{"put_wrong_finished_at", tenantShard, logentry.TablePut{Key: termTn, Value: encodeRec(singleScope, jobfmt.StatusKilled{FinishedAt: 1})}},
+		{"put_0x28_on_global", shardmap.GlobalID, logentry.TablePut{Key: termTn, Value: encodeRec(singleScope, jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(commitAt)})}},
+		{"put_0x06_on_tenant_shard", tenantShard, logentry.TablePut{Key: keyspace.JobKey(jid), Value: encodeRec(globalScope, jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(commitAt)})}},
+	} {
+		if vs := check(tc.shard, tc.mut); len(vs) != 1 || vs[0].Invariant != "SH-3" {
+			t.Errorf("%s: got %v, want 1 SH-3 violation", tc.name, vs)
 		}
 	}
 }

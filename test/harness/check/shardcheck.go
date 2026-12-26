@@ -809,13 +809,13 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 					// pauses it, counts the scheduled times of the rule on the
 					// Global Shard.
 					liquidates := fe.ShardID == shardmap.GlobalID && bytes.HasPrefix(m.Key, keys.ScheduleState.Tag())
-					if !logentry.ChangesCatalog(m) && !liquidates {
+					if !logentry.ChangesCatalog(m) && !liquidates && !allowCatalogSyncJobPut(fe.ShardID, m, e.LeaderTime) {
 						vs = append(vs, ShardViolation("SH-3", "catalog sync entry on %q at LSN %d wrote non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
 				case logentry.TableDelete:
 					// The sync of the drop of a Schedule deletes the state of
-					// its firing.
-					if !logentry.ChangesCatalog(m) && !bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()) {
+					// its firing; a table drop sync deletes 0x2a and 0x2b(01,02).
+					if !logentry.ChangesCatalog(m) && !bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()) && !allowCatalogSyncJobDelete(fe.ShardID, m) {
 						vs = append(vs, ShardViolation("SH-3", "catalog sync entry on %q at LSN %d deleted non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
 				case logentry.TableDeleteRange:

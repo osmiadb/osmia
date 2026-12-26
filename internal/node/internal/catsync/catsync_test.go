@@ -158,6 +158,7 @@ func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
 	})
 	for _, tc := range []struct {
 		name  string
@@ -218,6 +219,7 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       nil,
 			Leading:            nil,
+			Alone:              nil,
 			View:               nil,
 			WaitCatalogApplied: nil,
 			WaitAppliedLSN:     nil,
@@ -226,6 +228,7 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
 	})
 	schedRaw, err := catalog.EncodeDescriptor(testSchedule(7))
 	if err != nil {
@@ -275,6 +278,7 @@ func TestApplyDeltaAndSyncFromDiffRejectUnknownShard(t *testing.T) {
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       nil,
 			Leading:            nil,
+			Alone:              nil,
 			View:               nil,
 			WaitCatalogApplied: nil,
 			WaitAppliedLSN:     nil,
@@ -283,6 +287,7 @@ func TestApplyDeltaAndSyncFromDiffRejectUnknownShard(t *testing.T) {
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
 	})
 	if err := s.ApplyDelta(t.Context(), "missing", 1, nil); err == nil {
 		t.Fatal("ApplyDelta on unknown shard returned nil, want error")
@@ -334,6 +339,7 @@ func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 				CatalogVersion:     func() logentry.LSN { return 0 },
 				CommittedLSN:       nil,
 				Leading:            nil,
+				Alone:              nil,
 				View:               nil,
 				WaitCatalogApplied: nil,
 				WaitAppliedLSN:     nil,
@@ -342,6 +348,7 @@ func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 			WakeRetirement:  func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: nil,
 		})
 		al := &stubAlone{}
 		base := &stubBaseAdj{onAlone: func() queryprocessor.Alone { return al }}
@@ -425,6 +432,7 @@ func TestApplyDeltaRetriesOnAbortedAndStopsWhenCatalogReached(t *testing.T) {
 			CatalogVersion:     func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 			CommittedLSN:       func() logentry.LSN { return 2 },
 			Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+			Alone:              nil,
 			View:               func() (*statemachine.View, error) { return nil, errors.New("unexpected view") },
 			WaitCatalogApplied: nil,
 			WaitAppliedLSN: func(_ context.Context, target logentry.LSN) error {
@@ -436,6 +444,7 @@ func TestApplyDeltaRetriesOnAbortedAndStopsWhenCatalogReached(t *testing.T) {
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
 	})
 	err := s.ApplyDelta(t.Context(), "shard_1", 5, []logentry.Mutation{
 		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}},
@@ -574,6 +583,7 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 			WakeRetirement:  func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: nil,
 		})
 		for i, id := range []catalog.ObjectID{10, 11, 12} {
 			ver := logentry.LSN(2 + i)
@@ -637,6 +647,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 					CatalogVersion:     func() logentry.LSN { return 0 },
 					CommittedLSN:       func() logentry.LSN { return 1 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					Alone:              nil,
 					View:               m.Views().View,
 					WaitCatalogApplied: nil,
 					WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
@@ -645,6 +656,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				WakeRetirement:  func() {},
 				WakeOutboxRetry: func() {},
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+				OnDroppedTables: nil,
 			})
 			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
@@ -717,6 +729,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 					CatalogVersion:     func() logentry.LSN { return 0 },
 					CommittedLSN:       func() logentry.LSN { return 2 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					Alone:              nil,
 					View:               func() (*statemachine.View, error) { return pinned, nil },
 					WaitCatalogApplied: nil,
 					WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
@@ -725,6 +738,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				WakeRetirement:  func() {},
 				WakeOutboxRetry: func() {},
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+				OnDroppedTables: nil,
 			})
 			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
@@ -758,6 +772,7 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 				CatalogVersion:     func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 				CommittedLSN:       func() logentry.LSN { return 0 },
 				Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+				Alone:              nil,
 				View:               nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 				WaitAppliedLSN: func(context.Context, logentry.LSN) error {
@@ -769,6 +784,7 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 			WakeRetirement:  func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: nil,
 		})
 		if _, err := s.RecordDelta(5, metaTime, []logentry.Mutation{
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}},
@@ -817,6 +833,7 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 					CatalogVersion:     sh.CatalogVersion,
 					CommittedLSN:       func() logentry.LSN { return 0 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					Alone:              nil,
 					View:               sh.Views().View,
 					WaitCatalogApplied: func(context.Context) error { return nil },
 					WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
@@ -825,6 +842,7 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 				WakeRetirement:  func() {},
 				WakeOutboxRetry: func() {},
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+				OnDroppedTables: nil,
 			})
 			if err := s.SyncFromDiff(t.Context(), "shard_1"); err != nil {
 				t.Fatalf("SyncFromDiff: %v", err)
@@ -914,6 +932,7 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 				CatalogVersion:     m.CatalogVersion,
 				CommittedLSN:       nil,
 				Leading:            nil,
+				Alone:              nil,
 				View:               m.Views().View,
 				WaitCatalogApplied: nil,
 				WaitAppliedLSN:     nil,
@@ -924,6 +943,7 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			ConsumersReady: func(_ ids.ShardID, ids []ids.ObjectID) {
 				ready = append(ready, ids...)
 			},
+			OnDroppedTables: nil,
 		})
 
 		pauseMut := controlPut(catalog.ControlState{

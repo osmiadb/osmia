@@ -255,6 +255,13 @@ func LookupHandle(ctx context.Context) (*Handle, bool) {
 	return h, ok && h != nil
 }
 
+// WithoutHandle returns a child context that preserves ctx cancellation and
+// values while detaching any active inflight Handle so internal coordination
+// commits do not close the caller's handle.
+func WithoutHandle(ctx context.Context) context.Context {
+	return context.WithValue(ctx, handleKey{}, (*Handle)(nil))
+}
+
 // Len returns the number of handles currently stored in byID, including closed
 // handles whose Close has not yet run.
 func (r *Registry) Len() int {

@@ -1,12 +1,14 @@
 package ddl
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -111,12 +113,85 @@ type droppedTable struct {
 	def        *catalog.Table
 }
 
+// TableJobLeaseError reports that a DROP without CASCADE found one or more
+// table_job_lease (0x29) keys on TableID. Callers that can contact Data Shards
+// reconcile those shards once before returning JOB_IN_PROGRESS with the
+// smallest holding job ID.
+//
+//exhaustruct:enforce
+type TableJobLeaseError struct {
+	What       dberr.ConstMsg
+	TableID    ids.ObjectID
+	TableFull  string
+	Shards     []ids.ShardID
+	HolderJobs []ids.JobID
+}
+
+func (e *TableJobLeaseError) Error() string { return e.Unwrap().Error() }
+
+// Unwrap returns the JOB_IN_PROGRESS error corresponding to e.
+func (e *TableJobLeaseError) Unwrap() error { return e.WithJobIDs(nil) }
+
+// WithJobIDs returns a JOB_IN_PROGRESS error naming the smallest job ID across
+// e.HolderJobs and extra.
+func (e *TableJobLeaseError) WithJobIDs(extra []ids.JobID) error {
+	all := slices.Concat(e.HolderJobs, extra)
+	if minJob, ok := minJobID(all); ok {
+		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with active job %s; wait for the job to finish, kill it, or add CASCADE", dberr.Const(e.What), qualifiedIdent(e.TableFull), dberr.IdentOf(minJob)),
+			dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(minJob)))
+	}
+	return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with an active DML job; wait for the job to finish, kill it, or add CASCADE", dberr.Const(e.What), qualifiedIdent(e.TableFull)))
+}
+
+func minJobID(list []ids.JobID) (ids.JobID, bool) {
+	var best ids.JobID
+	found := false
+	for _, id := range list {
+		if id.IsZero() {
+			continue
+		}
+		if !found || id.Compare(best) < 0 {
+			best = id
+			found = true
+		}
+	}
+	return best, found
+}
+
+func tableJobHolders(tx Txn, def *catalog.Table) (holders []ids.JobID, leaseKeys [][]byte, leaseShards []ids.ShardID, err error) {
+	for _, p := range def.PendingDDL {
+		if p == nil {
+			continue
+		}
+		holders = append(holders, p.DDLHeader().JobID)
+	}
+	if res, ok := def.DMLReservation.Get(); ok {
+		holders = append(holders, res.JobID)
+	}
+	sp := keyspace.TableJobLeaseGroupSpan(def.ID)
+	if err := tx.Scan(nil, sp.Start, sp.End, func(key, _ []byte) error {
+		_, sid, derr := keyspace.DecodeTableJobLeaseKey(key)
+		if derr != nil {
+			return derr
+		}
+		leaseKeys = append(leaseKeys, bytes.Clone(key))
+		leaseShards = append(leaseShards, sid)
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	slices.Sort(leaseShards)
+	leaseShards = slices.Compact(leaseShards)
+	return holders, leaseKeys, leaseShards, nil
+}
+
 // dropTables drops the tables of one statement, as DropTable drops one. It
 // fails with DEPENDENTS_EXIST when a link of a table that the statement does
 // not drop points to one of them, and with JOB_IN_PROGRESS when a table has
-// an active PendingDDL job and cascade is false. When cascade is true, it
-// returns the IDs of those pending DDL jobs so the caller kills them
-// atomically with the drop.
+// an active PendingDDL job, DMLReservation, or table_job_lease (0x29) and
+// cascade is false. When cascade is true, it point-deletes every 0x29 key for
+// the dropped tables and returns the IDs of Meta-owned jobs (PendingDDL and
+// DMLReservation) to mark KILLED atomically with the drop.
 func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
 	dropped := func(id catalog.ObjectID) bool {
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
@@ -129,18 +204,30 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 		}
 	}
 	var killed []ids.JobID
+	leaseKeysByTable := make(map[catalog.ObjectID][][]byte, len(tables))
 	for _, d := range tables {
-		for _, p := range d.def.PendingDDL {
-			if p == nil {
-				continue
-			}
-			jid := p.DDLHeader().JobID
-			if !cascade {
-				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with active DDL job %s; wait for the job to finish, kill it, or add CASCADE", dberr.Const(what), qualifiedIdent(d.full), dberr.IdentOf(jid)),
-					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(jid)))
-			}
-			killed = append(killed, jid)
+		holders, leaseKeys, leaseShards, err := tableJobHolders(tx, d.def)
+		if err != nil {
+			return nil, err
 		}
+		if !cascade {
+			if len(leaseShards) > 0 {
+				return nil, &TableJobLeaseError{
+					What:       what,
+					TableID:    d.def.ID,
+					TableFull:  d.full,
+					Shards:     leaseShards,
+					HolderJobs: holders,
+				}
+			}
+			if minJob, ok := minJobID(holders); ok {
+				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with active job %s; wait for the job to finish, kill it, or add CASCADE", dberr.Const(what), qualifiedIdent(d.full), dberr.IdentOf(minJob)),
+					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(minJob)))
+			}
+			continue
+		}
+		killed = append(killed, holders...)
+		leaseKeysByTable[d.def.ID] = leaseKeys
 	}
 	users := make([]columnsUser, len(tables))
 	for i, d := range tables {
@@ -162,6 +249,13 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 		}
 		if err := tx.Delete(catalog.DescriptorKey(d.def.ID)); err != nil {
 			return nil, err
+		}
+		// Point-delete each 0x29 lease key instead of DeleteRange so catsync
+		// does not forward a range delete to Data Shards.
+		for _, lk := range leaseKeysByTable[d.def.ID] {
+			if err := tx.Delete(lk); err != nil {
+				return nil, err
+			}
 		}
 		if err := deleteSpans(tx, catalog.TableSpans(d.def.ID)); err != nil {
 			return nil, err

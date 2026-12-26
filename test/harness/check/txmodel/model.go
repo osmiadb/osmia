@@ -408,6 +408,10 @@ type EntryChanges struct {
 	JobProgress []logentry.Mutation
 	// Jobs holds mutations on job (0x06) keys, in the order of the entry.
 	Jobs []logentry.Mutation
+	// JobLeases holds point mutations on table_job_lease (0x29) keys.
+	JobLeases []logentry.Mutation
+	// JobData holds point mutations on job_data (0x2b) keys.
+	JobData []logentry.Mutation
 	// Auth holds the writes and the deletes of auth catalog keys (0x0d..0x11),
 	// in the order of the entry.
 	Auth []AuthWrite
@@ -467,6 +471,8 @@ func NewEntryChanges() *EntryChanges {
 		Completed:      nil,
 		JobProgress:    nil,
 		Jobs:           nil,
+		JobLeases:      nil,
+		JobData:        nil,
 		Auth:           nil,
 	}
 }
@@ -565,6 +571,10 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.JobProgress = append(ch.JobProgress, eff)
 			case checkcore.IsJobKey(eff.Key):
 				ch.Jobs = append(ch.Jobs, eff)
+			case bytes.HasPrefix(eff.Key, keys.TableJobLease.Tag()):
+				ch.JobLeases = append(ch.JobLeases, eff)
+			case bytes.HasPrefix(eff.Key, keys.JobData.Tag()):
+				ch.JobData = append(ch.JobData, eff)
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: eff.Value, Deleted: false})
 			default:
@@ -601,6 +611,12 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				continue
 			case checkcore.IsJobKey(eff.Key):
 				ch.Jobs = append(ch.Jobs, eff)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.TableJobLease.Tag()):
+				ch.JobLeases = append(ch.JobLeases, eff)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.JobData.Tag()):
+				ch.JobData = append(ch.JobData, eff)
 				continue
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: nil, Deleted: true})
@@ -778,7 +794,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
-		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.JobProgress) == 0 && len(ch.Jobs) == 0 && len(ch.Auth) == 0
+		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.JobProgress) == 0 && len(ch.Jobs) == 0 && len(ch.JobLeases) == 0 && len(ch.JobData) == 0 && len(ch.Auth) == 0
 }
 
 // HasNonStatsEffects reports whether ch mutated any key or stream outside
@@ -791,7 +807,7 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
 		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 ||
-		len(ch.Outbox) > 0 || len(ch.Completed) > 0 || len(ch.JobProgress) > 0 || len(ch.Jobs) > 0 || len(ch.Auth) > 0 ||
+		len(ch.Outbox) > 0 || len(ch.Completed) > 0 || len(ch.JobProgress) > 0 || len(ch.Jobs) > 0 || len(ch.JobLeases) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
 
@@ -807,7 +823,7 @@ func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.Fences) > 0 ||
 		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 ||
-		len(ch.Outbox) > 0 || len(ch.Stats) > 0 || len(ch.Jobs) > 0 || len(ch.Auth) > 0 ||
+		len(ch.Outbox) > 0 || len(ch.Stats) > 0 || len(ch.Jobs) > 0 || len(ch.JobLeases) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0 {
 		return true
 	}

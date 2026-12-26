@@ -141,6 +141,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/holdcounter"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -348,6 +349,7 @@ type Processor struct {
 	auth          authorizer
 	logger        *logging.Logger
 	pendingAudits *PendingAudits
+	leases        *joblease.Tracker
 	diskFull      func() bool
 	stats         StatsRecorder
 }
@@ -472,6 +474,9 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		CatchUpCatalog:    p.router.CatchUpCatalog,
 		MinCatalogVersion: minCatalogVersion,
 	})
+	if c.Router != nil && c.ShardID != "" && c.ShardID != shardmap.MetaID {
+		p.leases = joblease.NewTracker(c.ShardID, c.ShardID == shardmap.GlobalID, metaLeaseClient{router: p.router})
+	}
 	if !found && !c.SkipBootstrap {
 		if err := p.bootstrap(ctx, committed); err != nil {
 			return nil, fmt.Errorf("start the leader: %w", err)

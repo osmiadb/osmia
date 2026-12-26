@@ -71,7 +71,63 @@ func shortBatchLimit() time.Duration {
 // its last run was short, runBatch runs b alone, so that it commits. When
 // that run was long, runBatch fails with TX_CONFLICT, and does not stop the
 // other commits for the time of a run alone.
+type leaseTableShard struct {
+	tableID ids.ObjectID
+	shardID ids.ShardID
+}
+
 func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, error) {
+	reconciled := map[leaseTableShard]bool{}
+	for {
+		results, err := runBatchOnce(p, ctx, b, targetShard)
+		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
+		if !retry {
+			return results, resolved
+		}
+		b.runs = 0
+		b.seen = 0
+		b.conflicted = nil
+		b.limited = false
+	}
+}
+
+func resolveTableJobLeaseErr(p *Processor, ctx context.Context, b *batchRun, err error, reconciled map[leaseTableShard]bool) (retry bool, retErr error) {
+	if !b.hasDDL {
+		return false, err
+	}
+	le, ok := errors.AsType[*exec.TableJobLeaseError](err)
+	if !ok {
+		return false, err
+	}
+	var (
+		shardJobs []ids.JobID
+		didAny    bool
+	)
+	if p.sharedRefs.IsMultiShard() {
+		coord := NewJobCoordinator(p)
+		for _, sid := range le.Shards {
+			key := leaseTableShard{tableID: le.TableID, shardID: sid}
+			if reconciled[key] {
+				continue
+			}
+			reconciled[key] = true
+			didAny = true
+			res, rerr := coord.ReconcileShardTableJobLeases(ctx, sid)
+			if rerr != nil {
+				return false, rerr
+			}
+			if jid, found := res.SmallestJobID[le.TableID]; found {
+				shardJobs = append(shardJobs, jid)
+			}
+		}
+	}
+	if didAny && len(le.HolderJobs) == 0 && len(shardJobs) == 0 {
+		return true, nil
+	}
+	return false, le.WithJobIDs(shardJobs)
+}
+
+func runBatchOnce(p *Processor, ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, error) {
 	h, hasHandle := inflight.LookupHandle(ctx)
 	results, err := p.runConcurrent(ctx, b, targetShard)
 	for errors.Is(err, errConflict) && b.runs < concurrentRuns {

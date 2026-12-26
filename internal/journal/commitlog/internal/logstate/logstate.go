@@ -6,7 +6,7 @@
 // timestamps for segment age tracking, and close/failure state.
 //
 // Invariants:
-//   - Lock ordering is State.mu -> gate.Gate.mu. gate.Gate.mu is a leaf mutex.
+//   - Lock ordering is State.mu -> gate.Gate.mu -> Pool.mu.
 //     Enqueue, BeginClose, Fail, and AdvanceCheckpoint may call Gate methods
 //     while holding State.mu. No method in this package acquires any other
 //     external lock, invokes a caller callback (Press runs outside State.mu in

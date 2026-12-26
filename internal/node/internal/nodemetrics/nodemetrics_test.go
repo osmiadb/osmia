@@ -128,9 +128,14 @@ func TestClearTxHistorySizeRecomputesMaxAndZeroesLastShard(t *testing.T) {
 }
 
 func TestCollectorStorageAggregatesUnverifiedOldestAgeAcrossShardsAndRefKV(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 64 << 20})
 	t.Cleanup(func() { _ = pool.Close() })
 	empty := Shard{ID: "", Machine: nil, CatalogVersion: nil, OldestSnapshotAge: nil}
+	agg := NewAggregator(reg)
 	c := NewCollector(Config{
 		Clock: nil,
 		Pool:  pool,
@@ -143,18 +148,23 @@ func TestCollectorStorageAggregatesUnverifiedOldestAgeAcrossShardsAndRefKV(t *te
 			{ID: ids.ShardID("meta"), Machine: nil, CatalogVersion: nil, OldestSnapshotAge: nil},
 		},
 		DataShards:      nil,
-		Agg:             nil,
+		Agg:             agg,
 		RouterEpoch:     nil,
 		LagVersions:     nil,
 		ConsumerWorkers: nil,
 		ScheduleOverdue: nil,
 		Backup:          nil,
 	})
+	agg.ForShard("shard_1").WriteStalled(150 * time.Millisecond)
+	agg.ForShard("shard_2").WriteStalled(350 * time.Millisecond)
 	st, err := c.Storage()
 	if err != nil {
 		t.Fatalf("Storage: %v", err)
 	}
 	if st.UnverifiedOldestAge != 42*time.Hour {
 		t.Fatalf("UnverifiedOldestAge = %s, want 42h from RefKV", st.UnverifiedOldestAge)
+	}
+	if st.WriteStall != 500*time.Millisecond {
+		t.Fatalf("WriteStall = %s, want 500ms summed across shards", st.WriteStall)
 	}
 }

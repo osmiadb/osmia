@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/journalroom"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -124,6 +125,8 @@ type entryAppender struct {
 	journal        Journal
 	waits          *waits
 	disk           diskGate
+	clock          clock.Clock
+	metrics        Metrics
 	closed         error
 	notLeader      error
 	appended       logentry.LSN
@@ -132,12 +135,23 @@ type entryAppender struct {
 }
 
 func (e *entryAppender) signals(policy commitrequest.DiskFullPolicy) journalroom.Signals {
+	var now func() time.Time
+	if e.clock != nil {
+		now = e.clock.Now
+	}
 	return journalroom.Signals{
 		TermDone:    e.waits.stopped(),
 		DiskChanged: e.disk.changed,
 		CheckDiskFull: func() error {
 			return e.disk.checkPolicy(policy)
 		},
+		Now: now,
+	}
+}
+
+func (e *entryAppender) recordStall(d time.Duration) {
+	if d > 0 && e.metrics != nil {
+		e.metrics.WriteStalled(d)
 	}
 }
 
@@ -229,9 +243,10 @@ func (e *entryAppender) append(ctx context.Context, now time.Time, catalogVersio
 		return logentry.Ticket{}, err
 	}
 	var accepted logentry.Accepted
+	var waited time.Duration
 	_, err = e.run(ctx, len(mutations), func(ctx context.Context) (logentry.Appended, error) {
 		var aerr error
-		accepted, aerr = journalroom.Append(ctx, e.signals(policy), func(ctx context.Context) (logentry.Appended, error) {
+		accepted, waited, aerr = journalroom.Append(ctx, e.signals(policy), func(ctx context.Context) (logentry.Appended, error) {
 			return e.journal.Append(ctx, data)
 		})
 		if aerr != nil {
@@ -239,6 +254,7 @@ func (e *entryAppender) append(ctx context.Context, now time.Time, catalogVersio
 		}
 		return accepted, nil
 	})
+	e.recordStall(waited)
 	if err != nil {
 		return logentry.Ticket{}, err
 	}
@@ -251,8 +267,9 @@ func (e *entryAppender) append(ctx context.Context, now time.Time, catalogVersio
 // formatting unexpected errors.
 func (e *entryAppender) waitRoom(ctx context.Context, policy commitrequest.DiskFullPolicy, opened <-chan struct{}, n int) error {
 	e.waits.handOver(ctx)
-	err := journalroom.Wait(ctx, e.signals(policy), opened)
+	waited, err := journalroom.Wait(ctx, e.signals(policy), opened)
 	e.waits.handedOver(logentry.Ticket{}, false)
+	e.recordStall(waited)
 	if err != nil {
 		return e.mapErr(ctx, n, err)
 	}

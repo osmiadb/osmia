@@ -15,14 +15,15 @@ package journalroom
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
-// Signals supplies the leadership and disk-admission signals observed while
-// waiting for a full Journal gate to open.
+// Signals supplies the leadership, disk-admission, and clock signals observed
+// while waiting for a full Journal gate to open.
 type Signals struct {
 	// TermDone closes when the leader term ends. A nil channel never closes.
 	TermDone <-chan struct{}
@@ -34,6 +35,9 @@ type Signals struct {
 	// CheckDiskFull reports whether the write must fail immediately with
 	// DISK_FULL. Nil disables disk-full rejection.
 	CheckDiskFull func() error
+	// Now returns the current clock reading used to measure wait duration.
+	// Nil disables wait timing (returned duration is 0).
+	Now func() time.Time
 }
 
 func captureDiskChanged(sig Signals) <-chan struct{} {
@@ -45,69 +49,82 @@ func captureDiskChanged(sig Signals) <-chan struct{} {
 
 // Append calls try until it accepts an entry or fails. When try returns
 // logentry.Full, Append waits in Wait until room may be available and then
-// retries. Append does not check TermDone before calling try, so callers
-// whose Journal accepts entries without waiting keep their StopWaiting
-// semantics while gated waits end immediately with LEADER_UNAVAILABLE.
-func Append(ctx context.Context, sig Signals, try func(context.Context) (logentry.Appended, error)) (logentry.Accepted, error) {
+// retries, returning the total time spent waiting. Append does not check
+// TermDone before calling try, so callers whose Journal accepts entries
+// without waiting keep their StopWaiting semantics while gated waits end
+// immediately with LEADER_UNAVAILABLE.
+func Append(ctx context.Context, sig Signals, try func(context.Context) (logentry.Appended, error)) (logentry.Accepted, time.Duration, error) {
+	var waited time.Duration
 	for {
 		if err := ctx.Err(); err != nil {
-			return logentry.Accepted{}, err
+			return logentry.Accepted{}, waited, err
 		}
 		res, err := try(ctx)
 		if err != nil {
-			return logentry.Accepted{}, err
+			return logentry.Accepted{}, waited, err
 		}
 		switch v := res.(type) {
 		case logentry.Accepted:
-			return v, nil
+			return v, waited, nil
 		case logentry.Full:
-			if err := Wait(ctx, sig, v.Opened); err != nil {
-				return logentry.Accepted{}, err
+			d, err := Wait(ctx, sig, v.Opened)
+			waited += d
+			if err != nil {
+				return logentry.Accepted{}, waited, err
 			}
 		default:
-			return logentry.Accepted{}, fmt.Errorf("append an entry: unexpected journal append result %T", res)
+			return logentry.Accepted{}, waited, fmt.Errorf("append an entry: unexpected journal append result %T", res)
 		}
 	}
 }
 
 // Wait blocks until opened closes, ctx ends, sig.TermDone closes, or
-// sig.CheckDiskFull returns a non-nil error.
-func Wait(ctx context.Context, sig Signals, opened <-chan struct{}) error {
+// sig.CheckDiskFull returns a non-nil error, returning the elapsed wait
+// duration when sig.Now is non-nil.
+func Wait(ctx context.Context, sig Signals, opened <-chan struct{}) (waited time.Duration, err error) {
 	if opened == nil {
-		return fmt.Errorf("wait for room in the journal: full gate returned a nil channel")
+		return 0, fmt.Errorf("wait for room in the journal: full gate returned a nil channel")
+	}
+	if sig.Now != nil {
+		start := sig.Now()
+		defer func() {
+			if d := sig.Now().Sub(start); d > 0 {
+				waited = d
+			}
+		}()
 	}
 	diskChanged := captureDiskChanged(sig)
 	for {
 		if err := termError(sig.TermDone); err != nil {
-			return err
+			return 0, err
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
 		if sig.CheckDiskFull != nil {
 			if err := sig.CheckDiskFull(); err != nil {
-				return err
+				return 0, err
 			}
 		}
 		//detcheck:allow waits for Journal gate room, context cancellation, term end, or disk-full transition
 		select {
 		case <-opened:
 			if err := termError(sig.TermDone); err != nil {
-				return err
+				return 0, err
 			}
 			if err := ctx.Err(); err != nil {
-				return err
+				return 0, err
 			}
 			if sig.CheckDiskFull != nil {
 				if err := sig.CheckDiskFull(); err != nil {
-					return err
+					return 0, err
 				}
 			}
-			return nil
+			return 0, nil
 		case <-ctx.Done():
-			return ctx.Err()
+			return 0, ctx.Err()
 		case <-sig.TermDone:
-			return leaderEndedErr()
+			return 0, leaderEndedErr()
 		case <-diskChanged:
 			diskChanged = captureDiskChanged(sig)
 		}

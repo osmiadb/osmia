@@ -78,12 +78,16 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func
 		return e.fs.Fail(fmt.Errorf("the state of the flush to the generation %d: %w", gen, err))
 	}
 	sum := summarizeState(next, &e.fixed)
+	var froze bool
 	if err := e.dir.Switch(next, out.news, func() {
 		hook(beforeSwap)
-		e.swap(next, f, sum, stepWrite{kind: StepFlush, bytes: out.bytes})
+		froze = e.swap(next, f, sum, stepWrite{kind: StepFlush, bytes: out.bytes})
 		hook(afterSwap)
 	}); err != nil {
 		return err
+	}
+	if froze {
+		e.tell()
 	}
 	e.steps.setDone(stepBytes{written: out.bytes, files: len(out.news)})
 	if releaseStep != nil {
@@ -104,14 +108,14 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func
 // swap makes next the state in memory, and drops the flushed memtable f from
 // the list of the memtables, in one change under versionState.mu. f stays
 // pinned while a snapshot holds it. A freeze that waited for the flush runs
-// in the same change when no Reservation is open and no FlushBusy.Wait call is
-// active. Otherwise it waits until both conditions end.
-func (e *Engine) swap(next *manifest.State, f *mem, sum stateSummary, w stepWrite) {
+// in the same change when no Reservation is open and no FlushBusy waiter holds
+// its slot. Otherwise it waits until both conditions end.
+func (e *Engine) swap(next *manifest.State, f *mem, sum stateSummary, w stepWrite) bool {
 	if splitSwap {
 		e.versions.clearFrozenForSplit()
 		hook(betweenChanges)
 	}
-	e.versions.installFlush(next, f, sum, w)
+	return e.versions.installFlush(next, f, sum, w)
 }
 
 // writeRun writes the newest item of each key of the memtable f into new

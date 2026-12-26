@@ -277,27 +277,14 @@ func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	}
 }
 
-// TestAWriteThatWaitsForAFlushTellsTheOwner fills the active memtable while
-// a frozen memtable waits. The next Write waits, and OnStall hears of the
-// start and of the end of the wait. The test runs in a bubble, so that the
-// Write waits in a goroutine of the bubble.
-func TestAWriteThatWaitsForAFlushTellsTheOwner(t *testing.T) {
+// TestAWriteDoesNotWaitAndDefersFreeze fills the active memtable while a
+// frozen memtable waits. The next Write returns immediately, appends into the
+// grown active memtable, and defers freezing until the in-flight flush ends.
+func TestAWriteDoesNotWaitAndDefersFreeze(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := testFixed()
 		f.MemtableSize = 16 << 10
 		o := options(vfs.NewMem(), f, nil)
-		var mu sync.Mutex
-		starts, ends := 0, 0
-		o.OnStall = func() func() {
-			mu.Lock()
-			starts++
-			mu.Unlock()
-			return func() {
-				mu.Lock()
-				ends++
-				mu.Unlock()
-			}
-		}
 		e := mustOpen(t, o)
 		value := string(make([]byte, 1000))
 		i := 0
@@ -305,23 +292,20 @@ func TestAWriteThatWaitsForAFlushTellsTheOwner(t *testing.T) {
 			mustWrite(t, e, "", set(fmt.Sprintf("key %05d", i), value))
 			i++
 		}
-		done := make(chan error, 1)
-		go func() { done <- e.Write([]memtable.Op{set("last", "1")}, nil) }()
-		synctest.Wait()
-		mu.Lock()
-		s, n := starts, ends
-		mu.Unlock()
-		if s != 1 || n != 0 {
-			t.Fatalf("while the Write waits, OnStall started %d times and ended %d times, want 1 and 0", s, n)
-		}
-		mustSteps(t, e)
-		if err := <-done; err != nil {
+		if err := e.Write([]memtable.Op{set("last", "1")}, nil); err != nil {
 			t.Fatal(err)
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if starts != 1 || ends != 1 {
-			t.Fatalf("after the Write, OnStall started %d times and ended %d times, want 1 and 1", starts, ends)
+		e.versions.mu.Lock()
+		frozen := e.versions.frozen
+		wanted := e.versions.freezeWanted
+		e.versions.mu.Unlock()
+		if frozen == nil || !wanted {
+			t.Fatalf("after Write with full active and frozen memtable: frozen=%v freezeWanted=%t, want non-nil and true", frozen, wanted)
+		}
+		mustSteps(t, e)
+		v, ok, err := e.Get([]byte("last"))
+		if err != nil || !ok || string(v) != "1" {
+			t.Fatalf("Get(last) = (%q, %t, %v), want (\"1\", true, nil)", v, ok, err)
 		}
 	})
 }

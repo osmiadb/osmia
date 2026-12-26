@@ -162,7 +162,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	// columnar.Start and TriggerAfterReplay so checkpointer.WaitApplied never
 	// observes a nil run; start the stage goroutines after TriggerAfterReplay.
 	for _, sh := range n.shards {
-		sh.run = newJournalRun(n, sh)
+		sh.run = newJournalRun(n, sh, walGate)
 	}
 	// Register before any journal apply, replay, or Lead so every catalog
 	// version > 0 reaches the JWKS manager.

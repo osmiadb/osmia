@@ -13,7 +13,8 @@ type Storage struct {
 	// number of the range deletions of the active memtable.
 	WriteBufferBytes          int64
 	WriteBufferRangeDeletions int64
-	// WriteStall is the time for which the writes waited for a flush.
+	// WriteStall is the time for which writes waited in front of the log for a
+	// checkpoint or a memtable flush.
 	WriteStall time.Duration
 	// Level0Runs is the number of the runs of level 0.
 	Level0Runs int

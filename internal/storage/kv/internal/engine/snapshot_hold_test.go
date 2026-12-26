@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -124,7 +123,8 @@ func TestArmHoldAtFlushReturnsFlushBusyWhenFrozenOccupied(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancelDone := make(chan error, 1)
 		cw := testworkers.Start(1, func(int) error {
-			cancelDone <- busy.Wait(ctx)
+			_, err := busy.Wait(ctx)
+			cancelDone <- err
 			return nil
 		})
 		synctest.Wait()
@@ -137,10 +137,14 @@ func TestArmHoldAtFlushReturnsFlushBusyWhenFrozenOccupied(t *testing.T) {
 			t.Fatalf("FlushBusy.Wait canceled err = %v, want context.Canceled", err)
 		}
 
-		// Waiting until batch 1 flushes allows retry to capture batch 3.
+		// Waiting until batch 1 flushes allows retry to capture batch 3 while
+		// holding the slot until release runs.
 		waitDone := make(chan error, 1)
+		var retryRel func()
 		ww := testworkers.Start(1, func(int) error {
-			waitDone <- busy.Wait(t.Context())
+			rel, err := busy.Wait(t.Context())
+			retryRel = rel
+			waitDone <- err
 			return nil
 		})
 		synctest.Wait()
@@ -163,8 +167,12 @@ func TestArmHoldAtFlushReturnsFlushBusyWhenFrozenOccupied(t *testing.T) {
 		if err := <-waitDone; err != nil {
 			t.Fatalf("FlushBusy.Wait: %v", err)
 		}
+		if retryRel == nil {
+			t.Fatal("FlushBusy.Wait returned nil release with nil error")
+		}
 
 		attempt2, err := ArmHoldAtFlush(e)
+		retryRel()
 		if err != nil {
 			t.Fatalf("retry ArmHoldAtFlush: %v", err)
 		}
@@ -508,37 +516,27 @@ func TestFlushHoldCancelPreFulfilledDuringAfterFlush(t *testing.T) {
 	})
 }
 
-func TestWaitForHoldSlotRecordsStall(t *testing.T) {
+func TestHoldSlotFreeDoesNotWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys, hold, _, entered, rel := testSyncBlockFS()
 		defer rel()
 		f := base.LoadFixed(0)
 		f.MemtableSize = 16 << 10
-		var (
-			mu    sync.Mutex
-			stall time.Duration
-		)
 		e, err := Open(Options{
 			FS:    fsys,
 			Dir:   "kv",
 			Fixed: f,
 			Group: func([]byte) int { return 0 },
 			Clock: clock.Real{},
-			OnStall: func() func() {
-				clk := clock.Real{}
-				start := clk.Now()
-				return func() {
-					mu.Lock()
-					stall += clk.Now().Sub(start)
-					mu.Unlock()
-				}
-			},
 		})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
 		defer func() { _ = e.Close() }()
 
+		if canArm, err := HoldSlotFree(e); err != nil || !canArm {
+			t.Fatalf("HoldSlotFree when idle = (%t, %v), want (true, nil)", canArm, err)
+		}
 		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0")); err != nil {
 			t.Fatal(err)
 		}
@@ -549,46 +547,26 @@ func TestWaitForHoldSlotRecordsStall(t *testing.T) {
 		stepW := testworkers.Start(1, func(int) error { return drainStep(e) })
 		<-entered
 
+		if canArm, err := HoldSlotFree(e); err != nil || canArm {
+			t.Fatalf("HoldSlotFree while flushing (active empty) = (%t, %v), want (false, nil)", canArm, err)
+		}
 		val := make([]byte, 1000)
 		for i := 0; !e.versions.active.m.Full(); i++ {
 			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i+1), val)}, fmt.Appendf(nil, "a%d", i+1)); err != nil {
 				t.Fatal(err)
 			}
 		}
-
-		waitDone := make(chan struct{})
-		var (
-			canArm  bool
-			waitErr error
-		)
-		ww := testworkers.Start(1, func(int) error {
-			canArm, waitErr = WaitForHoldSlot(e)
-			close(waitDone)
-			return nil
-		})
-		synctest.Wait()
-		select {
-		case <-waitDone:
-			t.Fatal("WaitForHoldSlot returned while flush was blocked and active was full")
-		default:
+		// Must return (false, nil) immediately even when active memtable is full.
+		if canArm, err := HoldSlotFree(e); err != nil || canArm {
+			t.Fatalf("HoldSlotFree while flushing (active full) = (%t, %v), want (false, nil)", canArm, err)
 		}
-		<-clock.NewTimer(clock.Real{}, 10*time.Second).C()
 		hold.Store(false)
 		rel()
 		if err := stepW.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		if err := ww.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		if waitErr != nil || !canArm {
-			t.Fatalf("WaitForHoldSlot = (%t, %v), want (true, nil)", canArm, waitErr)
-		}
-		mu.Lock()
-		got := stall
-		mu.Unlock()
-		if got != 10*time.Second {
-			t.Fatalf("WaitForHoldSlot stall = %s, want 10s", got)
+		if canArm, err := HoldSlotFree(e); err != nil || !canArm {
+			t.Fatalf("HoldSlotFree after flush = (%t, %v), want (true, nil)", canArm, err)
 		}
 	})
 }
@@ -662,11 +640,13 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			errCh1 := make(chan error, 1)
 			errCh2 := make(chan error, 1)
 			w1 := testworkers.Start(1, func(int) error {
-				errCh1 <- busy.Wait(ctx1)
+				_, err := busy.Wait(ctx1)
+				errCh1 <- err
 				return nil
 			})
 			w2 := testworkers.Start(1, func(int) error {
-				errCh2 <- busy.Wait(ctx2)
+				_, err := busy.Wait(ctx2)
+				errCh2 <- err
 				return nil
 			})
 			synctest.Wait()
@@ -790,7 +770,8 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			busy := attempt.(FlushBusy)
 			errCh := make(chan error, 1)
 			w := testworkers.Start(1, func(int) error {
-				errCh <- busy.Wait(t.Context())
+				_, err := busy.Wait(t.Context())
+				errCh <- err
 				return nil
 			})
 			synctest.Wait()
@@ -827,6 +808,175 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			afterRelOnce()
 			if err := stepW.Wait(); err != nil {
 				t.Fatal(err)
+			}
+		})
+	})
+}
+
+func TestFlushBusyWaitHoldsSlotUntilRelease(t *testing.T) {
+	runSetup := func(t *testing.T, wakeCalls *atomic.Int32) (*Engine, *atomic.Bool, func(), *testworkers.Calls, func(), string) {
+		t.Helper()
+		fsys, hold, _, entered, syncRel := testSyncBlockFS()
+		f := base.LoadFixed(0)
+		f.MemtableSize = 16 << 10
+		e, err := Open(Options{
+			FS:    fsys,
+			Dir:   "kv",
+			Fixed: f,
+			Group: func([]byte) int { return 0 },
+			Clock: clock.Real{},
+			Wake:  func() { wakeCalls.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0")); err != nil {
+			t.Fatal(err)
+		}
+		hold.Store(true)
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		stepW := testworkers.Start(1, func(int) error { return drainStep(e) })
+		<-entered
+
+		val := make([]byte, 1000)
+		var lastApplied string
+		for i := 1; !e.versions.active.m.Full(); i++ {
+			lastApplied = fmt.Sprintf("a%d", i)
+			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i), val)}, []byte(lastApplied)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		attempt, err := ArmHoldAtFlush(e)
+		if err != nil {
+			t.Fatalf("ArmHoldAtFlush: %v", err)
+		}
+		busy, ok := attempt.(FlushBusy)
+		if !ok {
+			t.Fatalf("ArmHoldAtFlush returned %T, want FlushBusy", attempt)
+		}
+		var retryRel func()
+		var waitErr error
+		ww := testworkers.Start(1, func(int) error {
+			retryRel, waitErr = busy.Wait(t.Context())
+			return nil
+		})
+		synctest.Wait()
+
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		hold.Store(false)
+		syncRel()
+		if err := stepW.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ww.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if waitErr != nil || retryRel == nil {
+			t.Fatalf("FlushBusy.Wait = (releaseNonNil=%t, %v), want (true, nil)", retryRel != nil, waitErr)
+		}
+		e.versions.mu.Lock()
+		frozen, wanted, busyCount := e.versions.frozen, e.versions.freezeWanted, e.versions.holds.busy
+		e.versions.mu.Unlock()
+		if frozen != nil || !wanted || busyCount != 1 {
+			t.Fatalf("after FlushBusy.Wait return: frozen=%v freezeWanted=%t busy=%d, want (nil, true, 1)", frozen, wanted, busyCount)
+		}
+		return e, hold, syncRel, stepW, retryRel, lastApplied
+	}
+
+	t.Run("retry_arms_before_release", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var wakeCalls atomic.Int32
+			e, hold, syncRel, _, retryRel, lastApplied := runSetup(t, &wakeCalls)
+			defer func() {
+				hold.Store(false)
+				syncRel()
+				retryRel()
+				_ = e.Close()
+			}()
+
+			// ReserveWrite and Freeze must keep deferred freeze off while retryRel is held.
+			r, err := e.ReserveWrite()
+			if err != nil {
+				t.Fatalf("ReserveWrite while hold slot reserved: %v", err)
+			}
+			if !r.allowFull {
+				r.Release()
+				t.Fatal("ReserveWrite did not set allowFull while FlushBusy hold slot was reserved")
+			}
+			e.versions.mu.Lock()
+			frozenAfterReserve := e.versions.frozen
+			e.versions.mu.Unlock()
+			if frozenAfterReserve != nil {
+				r.Release()
+				t.Fatal("ReserveWrite froze active memtable while FlushBusy hold slot was reserved")
+			}
+			r.Release()
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			e.versions.mu.Lock()
+			frozenAfterFreeze := e.versions.frozen
+			e.versions.mu.Unlock()
+			if frozenAfterFreeze != nil {
+				t.Fatal("Freeze froze active memtable while FlushBusy hold slot was reserved")
+			}
+
+			attempt2, err := ArmHoldAtFlush(e)
+			if err != nil {
+				t.Fatalf("retry ArmHoldAtFlush: %v", err)
+			}
+			fh, ok := attempt2.(*FlushHold)
+			if !ok {
+				t.Fatalf("retry ArmHoldAtFlush returned %T, want *FlushHold", attempt2)
+			}
+			retryRel()
+			if err := drainStep(e); err != nil {
+				t.Fatal(err)
+			}
+			cp, err := fh.Wait(t.Context())
+			if err != nil {
+				t.Fatalf("FlushHold.Wait: %v", err)
+			}
+			if app, ok := cp.Applied(); !ok || string(app) != lastApplied {
+				t.Fatalf("copy applied = (%q, %v), want (%q, true)", app, ok, lastApplied)
+			}
+			if err := cp.Release(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("give_up_triggers_deferred_freeze_and_wake", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var wakeCalls atomic.Int32
+			e, hold, syncRel, _, retryRel, _ := runSetup(t, &wakeCalls)
+			defer func() {
+				hold.Store(false)
+				syncRel()
+				_ = e.Close()
+			}()
+
+			wakesBefore := wakeCalls.Load()
+			retryRel()
+			e.versions.mu.Lock()
+			frozen, wanted, busyCount := e.versions.frozen, e.versions.freezeWanted, e.versions.holds.busy
+			e.versions.mu.Unlock()
+			if frozen == nil || wanted || busyCount != 0 {
+				t.Fatalf("after give-up release: frozen=%v freezeWanted=%t busy=%d, want (non-nil, false, 0)", frozen, wanted, busyCount)
+			}
+			if wakeCalls.Load() <= wakesBefore {
+				t.Fatalf("Wake calls did not increase on give-up release (before=%d after=%d)", wakesBefore, wakeCalls.Load())
+			}
+			if err := drainStep(e); err != nil {
+				t.Fatal(err)
+			}
+			written, durable := e.Batches()
+			if durable != written {
+				t.Fatalf("durable=%d written=%d after deferred freeze flushed", durable, written)
 			}
 		})
 	})

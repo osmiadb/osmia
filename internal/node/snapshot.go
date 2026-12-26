@@ -94,12 +94,16 @@ func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*s
 	if sh == nil {
 		return nil, fmt.Errorf("hold checkpoint of shard %q: unknown shard", shardID)
 	}
+	var retry statemachine.HoldRetry
+	defer func() { retry.Release() }()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		sh.applyMu.Lock()
 		attempt, err := sh.machine.BeginHold()
+		retry.Release()
+		retry = statemachine.HoldRetry{}
 		sh.applyMu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
@@ -117,6 +121,7 @@ func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*s
 			case statemachine.HoldArmed:
 				pending = r.Hold
 			case statemachine.HoldRetry:
+				retry = r
 				continue
 			default:
 				return nil, fmt.Errorf("hold checkpoint of shard %q: unexpected flush busy result %T", shardID, res)
@@ -139,9 +144,13 @@ func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*s
 // the last entry that it applied. It holds sh.applyMu only for BeginHold and
 // waits for the flush and computes checksums outside sh.applyMu.
 func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
+	var retry statemachine.HoldRetry
+	defer func() { retry.Release() }()
 	for {
 		a.sh.applyMu.Lock()
 		attempt, err := a.sh.machine.BeginHold()
+		retry.Release()
+		retry = statemachine.HoldRetry{}
 		a.sh.applyMu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
@@ -159,6 +168,7 @@ func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
 			case statemachine.HoldArmed:
 				pending = r.Hold
 			case statemachine.HoldRetry:
+				retry = r
 				continue
 			default:
 				return nil, fmt.Errorf("take a snapshot of shard %q: unexpected flush busy result %T", a.sh.id, res)

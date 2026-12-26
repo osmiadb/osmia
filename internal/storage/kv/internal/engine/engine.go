@@ -56,16 +56,12 @@ type Options struct {
 	// Wake is called after each call of Freeze and Flush, and after each
 	// Write that froze the active memtable, with no lock of the engine
 	// held, so that the owner calls Step. A freeze that is asked waits while
-	// a FlushBusy.Wait call is active. When the last such call returns and
-	// freezes the active memtable, Wake is called too. A Write that froze
-	// none changes no step that the order chooses. Wake must not wait, and
-	// must not call the engine. It can be nil.
+	// a FlushBusy waiter holds its slot (including until it retries or gives
+	// up). When the last such hold releases and freezes the active memtable,
+	// Wake is called too. A Write that froze none changes no step that the
+	// order chooses. Wake must not wait, and must not call the engine. It can
+	// be nil.
 	Wake func()
-	// OnStall is called when a Write starts to wait for the flush of the
-	// frozen memtable, with no lock of the engine held, and the function
-	// that it returns is called when the wait ends. It must not call the
-	// engine. It can be nil.
-	OnStall func() (end func())
 	// BeforeFlush is called by each flush step, before the step writes a
 	// file, with no lock of the engine held. The memtable that the step
 	// flushes is frozen then, so it takes no more batches. The owner makes
@@ -81,11 +77,6 @@ type Options struct {
 	// that waits for the batches of the flush returns after the call. It
 	// must not call the engine. It can be nil.
 	AfterFlush func(durable uint64)
-	// Helped is called after a step that a Write of another engine of the
-	// Pool ran on this engine, with the result of the step, and with no
-	// lock of the engine held. It must not wait, and must not call the
-	// engine. It can be nil.
-	Helped func(r Result)
 	// Pool, when non-nil, shares block cache, open-file LRU, pinned memtable
 	// memory, and memtable memory limits across multiple engines. When nil,
 	// Open allocates an internal single-engine Pool from Fixed, with no limit
@@ -100,8 +91,8 @@ type Options struct {
 //     runs while another Reservation is open waits until it ends.
 //   - Step and Close take turns: one waits for the other.
 //   - Close must not run at the same time as a Write, an open Reservation,
-//     a Flush, or a read of the engine or of its snapshots, except a Write,
-//     a ReserveWrite, and a Flush that wait after the engine broke. Close of a snapshot may run at the same time
+//     a Flush, or a read of the engine or of its snapshots, except a Flush
+//     that waits after the engine broke. Close of a snapshot may run at the same time
 //     as Close.
 //
 // Lock order: writeMu -> owner lock around Insert -> steps.mu -> spill.mu ->
@@ -126,11 +117,9 @@ type Engine struct {
 	acquireStep func(wait bool, brokenCtx context.Context) func()
 	releaseStep func()
 	wake        func()
-	onStall     func() func()
 	onBroken    func(err error)
 	beforeFlush func() error
 	afterFlush  func(durable uint64)
-	helped      func(r Result)
 	// opened is true after Open returned the engine. Before it, a break is
 	// the error of Open.
 	opened atomic.Bool
@@ -204,11 +193,9 @@ func Open(o Options) (*Engine, error) {
 		acquireStep:  o.AcquireStep,
 		releaseStep:  o.ReleaseStep,
 		wake:         o.Wake,
-		onStall:      o.OnStall,
 		onBroken:     o.OnBroken,
 		beforeFlush:  o.BeforeFlush,
 		afterFlush:   o.AfterFlush,
-		helped:       o.Helped,
 		broken:       make(chan struct{}),
 		brokenCtx:    brokenCtx,
 		cancelBroken: cancelBroken,
@@ -217,6 +204,9 @@ func Open(o Options) (*Engine, error) {
 	defer func() {
 		if !openOK {
 			cancelBroken()
+			if e.pool != nil && e.fs.Err() != nil {
+				e.pool.NotifyBroken()
+			}
 		}
 	}()
 	e.fs = disk.New(o.FS, e.brokenBy)
@@ -284,6 +274,9 @@ func (e *Engine) brokenBy(err error) {
 	breakRuns(err)
 	close(e.broken)
 	e.cancelBroken()
+	if e.pool != nil {
+		e.pool.mem.setBroken()
+	}
 	if e.opened.Load() && e.onBroken != nil {
 		e.onBroken(err)
 	}
@@ -311,7 +304,7 @@ func (e *Engine) tell() {
 // Write does not make the batch durable.
 //
 // Write refuses a batch with a key, or a bound of a range, of more than
-// base.MaxKeySize bytes before it waits for room. It returns an error with no
+// base.MaxKeySize bytes before it reserves room. It returns an error with no
 // mark of the disk, and takes no part of the batch. The engine stays usable.
 func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 	if err := checkKeys(ops); err != nil {
@@ -326,58 +319,41 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 
 // Reservation is the room of the next batch in the active memtable. While
 // it is open, the active memtable takes no other batch and does not freeze,
-// so Insert finds the room that ReserveWrite waited for. One goroutine uses
+// so Insert writes to the active memtable that ReserveWrite reserved. One goroutine uses
 // a Reservation. The caller ends it with Insert or with Release.
 type Reservation struct {
 	e *Engine
 	// m is the active memtable when ReserveWrite returned.
 	m *mem
+	// allowFull is true when ReserveWrite intentionally left a full active
+	// memtable open because a frozen memtable awaits flush or a hold waiter
+	// defers freeze.
+	allowFull bool
 	// ended is true after Insert or Release.
 	ended bool
 }
 
-// ReserveWrite waits for room in the active memtable for the next batch,
-// and returns a Reservation of it. Other writes wait until the Reservation
-// ends.
+// ReserveWrite prepares room for the next batch and returns a Reservation.
+// Other writes wait until the Reservation ends.
 //
-// Before the room, ReserveWrite flushes the memtables of the other engines
-// of the Pool while the memtables of the Pool hold more than their limit, on
-// its own goroutine, as relieve says. Then it freezes the active memtable
-// when it is full. When a memtable already waits for its flush, it waits for
-// that flush. These waits are all the waits of a write, so the caller takes
-// no lock that a reader waits for before ReserveWrite returns.
+// ReserveWrite never waits for a flush. When the active memtable is full and
+// no frozen memtable awaits flush (and no hold waiter defers freeze), it
+// freezes the active memtable immediately. Otherwise it marks a deferred
+// freeze and lets Insert append directly to the active memtable.
 func (e *Engine) ReserveWrite() (*Reservation, error) {
 	if err := e.versions.usable(); err != nil {
 		return nil, err
 	}
 	e.writeMu.Lock()
-	e.relieve()
-	var endStall func()
-	for {
-		m, out, froze, err := e.versions.reserveAttempt(endStall != nil || e.onStall == nil)
-		if err != nil {
-			if endStall != nil {
-				endStall()
-			}
-			e.writeMu.Unlock()
-			return nil, err
-		}
-		switch out {
-		case reserveReady:
-			if endStall != nil {
-				endStall()
-			}
-			if froze {
-				e.tell()
-			}
-			return &Reservation{e: e, m: m}, nil
-		case reserveNeedStall:
-			// The state can change while onStall runs with no lock held, so the
-			// loop checks versionState again.
-			endStall = e.onStall()
-		case reserveWait:
-		}
+	m, allowFull, froze, err := e.versions.reserveAttempt()
+	if err != nil {
+		e.writeMu.Unlock()
+		return nil, err
 	}
+	if froze {
+		e.tell()
+	}
+	return &Reservation{e: e, m: m, allowFull: allowFull}, nil
 }
 
 // Insert makes the operations of a batch, in their order, at once, with the
@@ -433,7 +409,7 @@ func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()
 	if ranges || (!isInspect(e.timeline) && e.versions.needsOldestWrite(r.m)) {
 		at = e.tick()
 	}
-	seq, badRoom, err := e.versions.beginInsert(r.m)
+	seq, badRoom, err := e.versions.beginInsert(r.m, r.allowFull)
 	if err != nil {
 		return err
 	}
@@ -489,9 +465,9 @@ func checkKeys(ops []memtable.Op) error {
 
 // Freeze freezes the active memtable, so that the next step flushes it, and
 // does not wait for the flush. The freeze waits while a memtable waits for its
-// flush, while a Reservation is open, and while a FlushBusy.Wait call is
-// active. It happens when the last of these conditions ends. An active
-// memtable with no batch stays active.
+// flush, while a Reservation is open, and while a FlushBusy waiter holds its
+// slot. It happens when the last of these conditions ends. An active memtable
+// with no batch stays active.
 func (e *Engine) Freeze() error {
 	err := e.versions.requestFreeze()
 	if err == nil {
@@ -566,8 +542,11 @@ func (e *Engine) DurableApplied() ([]byte, error) { return e.versions.durableApp
 // engine, and Step returns the first error.
 func (e *Engine) Step() (bool, error) {
 	e.steps.lock()
-	defer e.steps.unlock()
 	r, err := e.step(false, anyStep, true, nil)
+	e.steps.unlock()
+	if r.Kind == StepFlush && err == nil {
+		e.pool.mem.notifyFreed()
+	}
 	return r.Ran(), err
 }
 
@@ -733,6 +712,10 @@ func (e *Engine) callBeforeFlush(cur *manifest.State) error {
 // call of the engine and of its snapshots returns ErrClosed. A second Close
 // returns ErrClosed.
 func (e *Engine) Close() error {
+	defer func() {
+		e.pool.mem.notifyBroken()
+		e.pool.mem.notifyFreed()
+	}()
 	e.steps.lock()
 	defer e.steps.unlock()
 	for e.steps.valueScanActive() {

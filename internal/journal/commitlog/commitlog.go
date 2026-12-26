@@ -53,9 +53,9 @@
 //   - internal/segindex.Index owns Index.readMu and per-segment open read files.
 //   - internal/logstate.State owns State.mu and all shard, batch, segment
 //     metadata, and rotation-signaling state.
-//   - internal/journal/gate.Gate owns Gate.mu, a leaf lock acquired under
-//     State.mu; Gate.Press runs outside State.mu so OnPress never runs under
-//     State.mu or Gate.mu.
+//   - internal/journal/gate.Gate owns Gate.mu; lock ordering is
+//     State.mu -> Gate.mu -> Pool.mu. Gate.Press runs outside State.mu so
+//     OnPress never runs under State.mu or Gate.mu.
 //
 // ShardLog.mu is a separate leaf lock guarding only handle closure.
 package commitlog

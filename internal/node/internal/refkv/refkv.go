@@ -15,8 +15,12 @@
 //     the projection at least at that LSN.
 //   - An entry that touches neither catalog nor SHARED table data advances only
 //     the in-memory published LSN and catalog version without writing a batch.
-//   - Rebuild replaces the store from a GlobalState snapshot and resets the
-//     write history floor before publishing when resetHistory is true.
+//   - Rebuild replaces the store from a GlobalState snapshot, flushes the
+//     store once bytes written since the last flush reach the memtable size so
+//     bulk loads stay bounded without waiting inside kv.Store.Write, and resets
+//     the write history floor before publishing when resetHistory is true. The
+//     first batch clears the root before any partial flush runs, so an
+//     interrupted rebuild is rebuilt by the next Open.
 //   - CommitShared holds a tenant RefTicket across catch-up, history conflict
 //     checking, and commit until the shard applies the committed entry.
 package refkv
@@ -41,6 +45,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -203,7 +208,9 @@ func (s *Store) loadShared() error {
 
 // Rebuild replaces the projection with the catalog and SHARED tables of v.
 // When resetHistory is true, the write history floor resets to v.LSN() before
-// publishing. An interrupted rebuild clears the root so the next Open rebuilds.
+// publishing. Rebuild flushes the underlying store whenever bytes written since
+// the last flush reach the memtable size. An interrupted rebuild clears the
+// root before any partial flush so the next Open rebuilds.
 func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -216,12 +223,20 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 		b.DeleteRange([]byte{0}, nil)
 		b.SetApplied(nil)
 	}
-	size := 0
+	size, sinceFlush := 0, 0
 	write := func() error {
+		written := size
 		if err := s.store.Write(&b); err != nil {
 			return fmt.Errorf("rebuild the projection of the SHARED tables at LSN %d: %w", v.LSN(), err)
 		}
 		b, size = kv.Batch{}, 0
+		sinceFlush += written
+		if int64(sinceFlush) >= storagefixed.MemtableSize {
+			if err := s.store.Flush(); err != nil {
+				return fmt.Errorf("rebuild the projection of the SHARED tables at LSN %d: %w", v.LSN(), err)
+			}
+			sinceFlush = 0
+		}
 		return nil
 	}
 	put := func(key, value []byte) error {

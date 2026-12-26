@@ -475,33 +475,6 @@ type Journal interface {
 	WaitCommitted(ctx context.Context, ticket logentry.Ticket) error
 }
 
-// Metrics records the metrics of the Adjudicator. Its methods are safe for
-// concurrent use.
-type Metrics interface {
-	// TxHistorySize records the size of the history, counted as its budget
-	// counts it.
-	TxHistorySize(bytes int64)
-	// ConsumerCounted records what an appended entry did to the events of
-	// the Consumer consumerID.
-	ConsumerCounted(consumerID ids.ObjectID, n ConsumerCounts)
-	// StreamEmitted records that an appended entry emitted n events into
-	// the Stream or the Queue streamID. An event that an INSERT INTO
-	// dead_letters() puts in a DLQ is not emitted, though it takes a
-	// position of the stream.
-	StreamEmitted(streamID ids.ObjectID, n uint64)
-	// ScheduleSkipped records that an appended entry skipped the scheduled
-	// times n of the automatic firing of the Schedule scheduleID.
-	ScheduleSkipped(scheduleID ids.ObjectID, n ScheduleSkips)
-	// OutboxDelivered records that an appended entry removed from the
-	// outbox of the shard n events of EMIT ASYNC INTO that their receivers
-	// stored.
-	OutboxDelivered(n uint64)
-	// OutboxDiscarded records that an appended entry discarded n events of
-	// EMIT ASYNC INTO of the outbox of the shard without delivery, for the
-	// cause cause.
-	OutboxDiscarded(cause string, n uint64)
-}
-
 // ConsumerCounts is what entries did to the events of one Consumer.
 type ConsumerCounts struct {
 	// Delivered counts the deliveries, and the redeliveries.
@@ -616,6 +589,8 @@ func Start(c Config) *Adjudicator {
 			journal:   c.Journal,
 			waits:     newWaits(),
 			disk:      diskGate{isDiskFull: c.IsDiskFull, changed: c.DiskChanged, strict: c.StrictClientDiskFullPolicy},
+			clock:     c.Clock,
+			metrics:   c.Metrics,
 			closed:    c.Closed,
 			notLeader: c.NotLeader,
 			appended:  c.Floor,
@@ -669,16 +644,6 @@ func Start(c Config) *Adjudicator {
 	a.share(c.Memory, ownHistory)
 	return a
 }
-
-// noMetrics records nothing.
-type noMetrics struct{}
-
-func (noMetrics) TxHistorySize(int64)                          {}
-func (noMetrics) ConsumerCounted(ids.ObjectID, ConsumerCounts) {}
-func (noMetrics) StreamEmitted(ids.ObjectID, uint64)           {}
-func (noMetrics) ScheduleSkipped(ids.ObjectID, ScheduleSkips)  {}
-func (noMetrics) OutboxDelivered(uint64)                       {}
-func (noMetrics) OutboxDiscarded(string, uint64)               {}
 
 // LeaderTime returns the leader time now. It does not go back: the leader
 // time of an entry that the Adjudicator appends later is at it or after it.

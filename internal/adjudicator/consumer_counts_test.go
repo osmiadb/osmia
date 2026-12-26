@@ -57,6 +57,8 @@ func (m *countMetrics) emittedInto(id uint64) uint64 {
 
 func (m *countMetrics) TxHistorySize(int64) {}
 
+func (m *countMetrics) WriteStalled(time.Duration) {}
+
 func (m *countMetrics) OutboxDelivered(uint64) {}
 
 func (m *countMetrics) OutboxDiscarded(string, uint64) {}

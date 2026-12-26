@@ -422,9 +422,9 @@ func (m *Machine) RangeDeletes() uint64 { return m.rangeDeletes.Load() }
 // that opens again starts from the durable state, which holds no part of the
 // entry.
 //
-// The Table / State layer makes a write wait while it has too much data to
-// flush. When the layer breaks during that wait, Apply returns the error
-// that broke it, and the layer calls OnBroken of the Options.
+// Apply does not wait for KV memtable flushes. When the Table / State layer
+// breaks, Apply returns the error that broke it, and the layer calls OnBroken
+// of the Options.
 func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 	if m.failure() != nil {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, m.stopped())
@@ -605,8 +605,8 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 // writeWithStore writes the batch b to the Table / State layer, and then
 // runs change, which changes the Columnar Store to the files that b names,
 // under the store lock of the Views: a View takes the keys and the files of
-// one state. The lock comes after the reservation of the write, which holds
-// every wait of the write, so a View never waits for a flush. When retires
+// one state. The lock comes after the reservation of the write, and neither
+// ReserveWrite nor Insert waits for a flush, so a View never waits for a flush. When retires
 // is true, change retires files, and a hold of the files of the Store before
 // change keeps them on the disk until a flush made b durable: the Table /
 // State layer releases the hold then. When the write fails, the hold ends

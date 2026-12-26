@@ -1,7 +1,9 @@
 package refkv
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -308,4 +310,68 @@ func TestChangeOfTracksDescriptorAndNameAndSkipsOtherCatalogKinds(t *testing.T) 
 	if got := store.history.Size(); got != 0 {
 		t.Fatalf("history size after failed ApplyEntry = %d, want 0", got)
 	}
+}
+
+type bulkGlobal struct {
+	pool *kv.Pool
+	peak *int64
+	rows int
+	val  []byte
+}
+
+func (g bulkGlobal) Scan(lower, _ []byte, fn func(k, v []byte) error) error {
+	if !bytes.Equal(lower, keys.Name.Tag()) {
+		return nil
+	}
+	for i := range g.rows {
+		k := binary.BigEndian.AppendUint64(bytes.Clone(keys.Name.Tag()), uint64(i))
+		if err := fn(k, g.val); err != nil {
+			return err
+		}
+		*g.peak = max(*g.peak, g.pool.Stats().MemtableBytes)
+	}
+	return nil
+}
+
+func (bulkGlobal) LSN() logentry.LSN            { return 5 }
+func (bulkGlobal) CatalogVersion() logentry.LSN { return 2 }
+func (bulkGlobal) LeaderTime() time.Time        { return time.Time{} }
+
+func TestOpenRebuildBoundsMemtableMemory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			memBudget = int64(128 << 20)
+			rows      = 1536 // 96 MiB under a 32 MiB memtable limit
+		)
+		budget := memlimit.NewBudget(memBudget)
+		pool := kv.NewPool(kv.PoolOptions{MemoryBudget: memBudget, Memtables: budget.Memtables()})
+		t.Cleanup(func() {
+			if err := pool.Close(); err != nil {
+				t.Errorf("Pool.Close: %v", err)
+			}
+		})
+		var peak int64
+		g := bulkGlobal{
+			pool: pool,
+			peak: &peak,
+			rows: rows,
+			val:  bytes.Repeat([]byte("v"), (64<<10)-64),
+		}
+		s, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}, Pool: pool, MemoryBudget: memBudget}, g, budget.Reservation())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		limit := pool.Stats().MemtableLimit
+		if peak > limit {
+			_ = s.Close()
+			t.Fatalf("Rebuild peak memtable bytes = %d (%d MiB), want <= limit %d (%d MiB)", peak, peak>>20, limit, limit>>20)
+		}
+		if got := s.Root(); got.Published != 5 || got.Catalog != 2 {
+			_ = s.Close()
+			t.Fatalf("Root after Rebuild = %+v, want Published=5 Catalog=2", got)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
 }

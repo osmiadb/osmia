@@ -140,9 +140,8 @@ import (
 // files of its state until it closes.
 //
 // A write that changes the Store reserves its room in the Table / State
-// layer first, which holds every wait of the write, such as the wait for a
-// flush while the memtables are full. Then it takes the store lock of the
-// Views, writes its batch, which never waits, and changes the Store. So a
+// layer first, without waiting for a flush. Then it takes the store lock of
+// the Views, writes its batch, which never waits, and changes the Store. So a
 // View never waits for a flush. The lock order is the reservation of the
 // Table / State layer -> the store lock of the Views -> the lock of the
 // Views.

@@ -277,10 +277,10 @@ func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 	})
 }
 
-// TestAWriteThatWaitsCountsItsStall fills the active memtable while a frozen
-// memtable waits for a flush that has no room. The next Write waits until
-// the space comes back, and the store counts the time of its wait.
-func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
+// TestAWriteDoesNotBlockWhenFlushHasNoRoom fills the active memtable while a
+// frozen memtable waits for a flush that has no room. The next Write returns
+// immediately and defers freezing until space comes back and the flush ends.
+func TestAWriteDoesNotBlockWhenFlushHasNoRoom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := newSpaceFS(0)
 		f := ownerFixed()
@@ -291,22 +291,15 @@ func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
 			writeKeys(t, s, i, 1)
 			i++
 		}
-		done := make(chan error, 1)
-		go func() {
-			var b kv.Batch
-			b.Set([]byte("last"), nil)
-			done <- s.Write(&b)
-		}()
-		// The Write waits for room.
-		synctest.Wait()
-		backgroundtest.RunFor(t, ex, v, 1500*time.Millisecond)
-		fsys.set(1 << 40)
-		backgroundtest.RunFor(t, ex, v, 500*time.Millisecond)
-		if err := <-done; err != nil {
+		var b kv.Batch
+		b.Set([]byte("last"), nil)
+		if err := s.Write(&b); err != nil {
 			t.Fatal(err)
 		}
-		if got := stats(t, s).WriteStall; got != 2*time.Second {
-			t.Fatalf("the Write waited %s, want the 2 s until the stage looked at the space again after it came back", got)
+		fsys.set(1 << 40)
+		backgroundtest.RunFor(t, ex, v, 500*time.Millisecond)
+		if val, ok, err := s.Get([]byte("last")); err != nil || !ok || len(val) != 0 {
+			t.Fatalf("Get(last) = (%q, %t, %v), want empty value present", val, ok, err)
 		}
 	})
 }

@@ -7,8 +7,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -37,7 +39,7 @@ func TestAppendWakesOnGateFreeAndBoundsRetries(t *testing.T) {
 		wantTicket := logentry.NewTicket(1, 7)
 
 		w := testworkers.Start(1, func(int) error {
-			acc, err := Append(t.Context(), Signals{}, func(context.Context) (logentry.Appended, error) {
+			acc, _, err := Append(t.Context(), Signals{}, func(context.Context) (logentry.Appended, error) {
 				mu.Lock()
 				attempts++
 				if fullCount > 0 {
@@ -87,7 +89,7 @@ func TestAppendWakesOnGateCloseAndReturnsJournalError(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		w := testworkers.Start(1, func(int) error {
-			_, err := Append(t.Context(), Signals{}, func(context.Context) (logentry.Appended, error) {
+			_, _, err := Append(t.Context(), Signals{}, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				if closed.Load() {
 					return nil, logErr
@@ -126,7 +128,7 @@ func TestAppendWakesOnContextCancel(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		w := testworkers.Start(1, func(int) error {
-			_, err := Append(ctx, Signals{}, func(context.Context) (logentry.Appended, error) {
+			_, _, err := Append(ctx, Signals{}, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				return logentry.Full{Opened: opened}, nil
 			})
@@ -160,7 +162,7 @@ func TestAppendWakesOnTermEnd(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		w := testworkers.Start(1, func(int) error {
-			_, err := Append(t.Context(), Signals{TermDone: termDone}, func(context.Context) (logentry.Appended, error) {
+			_, _, err := Append(t.Context(), Signals{TermDone: termDone}, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				return logentry.Full{Opened: opened}, nil
 			})
@@ -214,7 +216,7 @@ func TestAppendWakesOnDiskFullReject(t *testing.T) {
 
 			errCh := make(chan error, 1)
 			w := testworkers.Start(1, func(int) error {
-				_, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
+				_, _, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
 					attempts.Add(1)
 					return logentry.Full{Opened: opened}, nil
 				})
@@ -279,7 +281,7 @@ func TestAppendWakesOnDiskFullReject(t *testing.T) {
 			// Flip DISK_FULL right inside try before returning Full: Wait
 			// captures DiskChanged and re-checks CheckDiskFull before select,
 			// so the transition cannot be lost.
-			_, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
+			_, _, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				flipFull()
 				return logentry.Full{Opened: opened}, nil
@@ -327,7 +329,7 @@ func TestAppendWakesOnDiskFullReject(t *testing.T) {
 				},
 			}
 
-			_, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
+			_, _, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				return logentry.Full{Opened: opened}, nil
 			})
@@ -365,7 +367,7 @@ func TestAppendAllowedOpContinuesWaitingAcrossDiskTransitions(t *testing.T) {
 
 		done := make(chan logentry.Accepted, 1)
 		w := testworkers.Start(1, func(int) error {
-			acc, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
+			acc, _, err := Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
 				attempts.Add(1)
 				if gateOpen.Load() {
 					return logentry.Accepted{Ticket: wantTicket}, nil
@@ -412,7 +414,7 @@ func TestAppendAllowedOpContinuesWaitingAcrossDiskTransitions(t *testing.T) {
 }
 
 func TestWaitRejectsNilOpened(t *testing.T) {
-	if err := Wait(t.Context(), Signals{}, nil); err == nil {
+	if _, err := Wait(t.Context(), Signals{}, nil); err == nil {
 		t.Fatal("Wait(nil opened) succeeded, want error")
 	}
 }
@@ -440,9 +442,9 @@ func TestOpenedArmRechecksSignals(t *testing.T) {
 					}}
 					var err error
 					if directWait {
-						err = Wait(t.Context(), sig, opened)
+						_, err = Wait(t.Context(), sig, opened)
 					} else {
-						_, err = Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
+						_, _, err = Append(t.Context(), sig, func(context.Context) (logentry.Appended, error) {
 							if attempts++; attempts > 1 {
 								return logentry.Accepted{Ticket: logentry.NewTicket(1, 1)}, nil
 							}
@@ -491,9 +493,9 @@ func TestOpenedArmRechecksSignals(t *testing.T) {
 							}}
 							var err error
 							if directWait {
-								err = Wait(ctx, sig, opened)
+								_, err = Wait(ctx, sig, opened)
 							} else {
-								_, err = Append(ctx, sig, func(context.Context) (logentry.Appended, error) {
+								_, _, err = Append(ctx, sig, func(context.Context) (logentry.Appended, error) {
 									if attempts++; attempts > 1 {
 										return logentry.Accepted{Ticket: logentry.NewTicket(1, 1)}, nil
 									}
@@ -515,4 +517,36 @@ func TestOpenedArmRechecksSignals(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppendAndWaitMeasureElapsedDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.Real{}
+		opened := make(chan struct{})
+		attempts := 0
+		var waited time.Duration
+		var appendErr error
+		w := testworkers.Start(1, func(int) error {
+			_, waited, appendErr = Append(t.Context(), Signals{Now: clk.Now}, func(context.Context) (logentry.Appended, error) {
+				attempts++
+				if attempts == 1 {
+					return logentry.Full{Opened: opened}, nil
+				}
+				return logentry.Accepted{Ticket: logentry.NewTicket(1, 9)}, nil
+			})
+			return nil
+		})
+		synctest.Wait()
+		<-clock.NewTimer(clk, 3*time.Second).C()
+		close(opened)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if appendErr != nil {
+			t.Fatalf("Append: %v", appendErr)
+		}
+		if waited != 3*time.Second {
+			t.Fatalf("waited = %s, want 3s", waited)
+		}
+	})
 }

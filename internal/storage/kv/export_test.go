@@ -120,3 +120,11 @@ func (s SteppedStore) Advance(d time.Duration) error {
 	_, err := s.Clock.Advance(d)
 	return err
 }
+
+// RunStorageStep runs the next step of the storage engine of the Store on the
+// caller, and returns its error. It takes the lock of the steps, also after a
+// break, so a caller that holds that lock cannot return from it.
+func RunStorageStep(s *EngineStore) error {
+	_, err := s.e.Step()
+	return err
+}

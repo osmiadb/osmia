@@ -64,8 +64,12 @@ type stepBytes struct {
 // room. A failed read of the free space breaks the engine.
 func (e *Engine) StepIfRoom() (Result, error) {
 	e.steps.lock()
-	defer e.steps.unlock()
-	return e.step(true, anyStep, true, nil)
+	r, err := e.step(true, anyStep, true, nil)
+	e.steps.unlock()
+	if r.Kind == StepFlush && err == nil {
+		e.pool.mem.notifyFreed()
+	}
+	return r, err
 }
 
 // StepIfRoomWhile runs the next step, as StepIfRoom does, only while a
@@ -76,12 +80,16 @@ func (e *Engine) StepIfRoom() (Result, error) {
 // step of the other.
 func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
 	e.steps.lock()
-	defer e.steps.unlock()
 	when := whileUnfrozen
 	if frozen {
 		when = whileFrozen
 	}
-	return e.step(true, when, true, nil)
+	r, err := e.step(true, when, true, nil)
+	e.steps.unlock()
+	if r.Kind == StepFlush && err == nil {
+		e.pool.mem.notifyFreed()
+	}
+	return r, err
 }
 
 // roomReading is a single free-space reading of the engine directory.

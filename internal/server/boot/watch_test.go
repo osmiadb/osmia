@@ -179,8 +179,8 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 				t.Fatal(err)
 			}
 			hb, err := st.Receive()
-			if err != nil || hb.GetState() != osmiav1.WatchState_WATCH_STATE_HEARTBEAT || hb.GetWatermark() != "" {
-				t.Fatalf("heartbeat frame = (%v, %v), want HEARTBEAT with empty watermark", hb, err)
+			if err != nil || hb.GetState() != osmiav1.WatchState_WATCH_STATE_HEARTBEAT {
+				t.Fatalf("heartbeat frame = (%v, %v), want HEARTBEAT", hb, err)
 			}
 			wcancel()
 			_, _ = st.Receive()

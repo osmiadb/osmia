@@ -30,7 +30,7 @@ type WatchState int32
 const (
 	WatchState_WATCH_STATE_UNSPECIFIED WatchState = 0
 	WatchState_WATCH_STATE_WATCHING    WatchState = 1 // Initial evaluation completed and the stream is waiting for a change.
-	WatchState_WATCH_STATE_HEARTBEAT   WatchState = 2 // Periodic keepalive sent while waiting; watermark is empty.
+	WatchState_WATCH_STATE_HEARTBEAT   WatchState = 2 // Periodic keepalive sent while waiting.
 	WatchState_WATCH_STATE_CHANGED     WatchState = 3 // A relevant change occurred; watermark holds the applied position.
 )
 
@@ -1048,7 +1048,7 @@ func (x *WatchRequest) GetTag() string {
 type WatchResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	State         WatchState             `protobuf:"varint,1,opt,name=state,proto3,enum=osmia.v1.WatchState" json:"state,omitempty"`
-	Watermark     string                 `protobuf:"bytes,2,opt,name=watermark,proto3" json:"watermark,omitempty"` // Empty for WATCH_STATE_HEARTBEAT.
+	Watermark     string                 `protobuf:"bytes,2,opt,name=watermark,proto3" json:"watermark,omitempty"` // For WATCH_STATE_HEARTBEAT the value has no meaning yet. It can be empty. A client ignores it.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

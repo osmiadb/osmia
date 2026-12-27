@@ -481,6 +481,37 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 	pkgs := []Package{
 		{
+			ImportPath: module + "/test/harness/archive",
+			Imports: []string{
+				prefix + "format/backupfmt", prefix + "format/ids", prefix + "format/logentry",
+				prefix + "opt",
+				prefix + "backup",
+				prefix + "backup/objstore",
+				prefix + "gen/internalv1",
+				prefix + "storage/statemachine",
+				prefix + "node",
+				prefix + "server",
+			},
+			XTestImports: []string{
+				prefix + "testkit/leakcheck",
+				module + "/test/harness/archive/archivetest",
+				module + "/test/harness",
+				module + "/test/harness/check",
+				module + "/test/harness/history",
+			},
+		},
+		{
+			ImportPath: module + "/test/harness/archive/archivetest",
+			Imports: []string{
+				prefix + "format/backupfmt",
+				prefix + "format/ids",
+				prefix + "format/logentry",
+				prefix + "opt",
+				prefix + "backup",
+				module + "/test/harness/archive",
+			},
+		},
+		{
 			ImportPath: module + "/test/harness/history",
 			Imports: []string{
 				prefix + "format/logentry", prefix + "format/keyspace/bitmap", prefix + "gen/defs/keys",
@@ -557,6 +588,17 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		},
 	}
 	want := []string{
+		"test/harness/archive imports internal/backup; " + archivePolicy,
+		"test/harness/archive imports internal/backup/objstore; " + archivePolicy,
+		"test/harness/archive imports internal/gen/internalv1; " + archivePolicy,
+		"test/harness/archive imports internal/storage/statemachine; " + archivePolicy,
+		"test/harness/archive imports internal/node; " + archivePolicy,
+		"test/harness/archive imports internal/server; " + archivePolicy,
+		"test/harness/archive imports test/harness; " + archiveModulePolicy,
+		"test/harness/archive imports test/harness/check; " + archiveModulePolicy,
+		"test/harness/archive imports test/harness/history; " + archiveModulePolicy,
+		"test/harness/archive/archivetest imports internal/backup; " + archivePolicy,
+		"test/harness/archive/archivetest imports test/harness/archive; " + archiveModulePolicy,
 		"test/harness/history imports internal/storage/statemachine; " + historyPolicy,
 		"test/harness/history imports internal/queryprocessor/types; " + historyPolicy,
 		"test/harness/history imports test/harness/sqlmodel; " + historyModulePolicy,
@@ -980,6 +1022,11 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 			name:     "workload",
 			matchPkg: func(ip string) bool { return isUnder(ip, "test/harness/workload") },
 			allow:    workloadInternal,
+		},
+		{
+			name:     "archive",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/harness/archive") },
+			allow:    archiveInternal,
 		},
 		{
 			name:     "history",

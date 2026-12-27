@@ -26,6 +26,8 @@ const (
 	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
+	archivePolicy           = "test/harness/archive may import only internal/format/..., internal/opt, and internal/testkit/leakcheck"
+	archiveModulePolicy     = "test/harness/archive/... may import of the module outside internal/ only test/harness/archive/archivetest from test/harness/archive"
 	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	sqlmodelModulePolicy    = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
@@ -57,6 +59,25 @@ func historyAllowedInternal(to string) bool {
 // historyAllowedModule reports whether test/harness/history may import the
 // package <to> of the module outside internal/: none.
 func historyAllowedModule(string, string) bool { return false }
+
+var archiveInternal = internalAllowlist{
+	exact:    []string{"opt", "testkit/leakcheck"},
+	subtrees: []string{"format"},
+}
+
+// archiveAllowedInternal reports whether test/harness/archive/... may import
+// internal/<to>: byte formats, opt.Val, and leakcheck for its tests. It never
+// imports internal/backup or any server package.
+func archiveAllowedInternal(to string) bool {
+	return archiveInternal.allows(to)
+}
+
+// archiveAllowedModule reports whether <from> under test/harness/archive may
+// import <to> of the module outside internal/: only the archive tests may
+// import the companion builder package test/harness/archive/archivetest.
+func archiveAllowedModule(from, to string) bool {
+	return from == "test/harness/archive" && to == "test/harness/archive/archivetest"
+}
 
 var sqlmodelInternal = internalAllowlist{
 	exact:    []string{"opt", "queryprocessor/catalog", "queryprocessor/sql/syntax", "testkit/leakcheck"},
@@ -366,6 +387,7 @@ type harnessAllowlist struct {
 }
 
 var harnessAllowlists = []harnessAllowlist{
+	{name: "archive", allowed: archiveAllowedInternal},
 	{name: "check", allowed: checkAllowedInternal, testHelpers: testHelpersOf(checkInternal)},
 	{name: "sqlmodel", allowed: sqlmodelAllowedInternal},
 	{name: "workload", allowed: workloadAllowedInternal},

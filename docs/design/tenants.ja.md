@@ -403,7 +403,7 @@ PURGE TENANT FORCE;
   * テナントを指定していないトランザクション（Global Shard）では、`TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）の行、およびグローバル Stream・グローバル Queue のイベントだけを消す（`TENANT KEY` を宣言したオブジェクトへの実行は `INVALID_REQUEST`）。
 * `TRUNCATE TABLE` は、採番のカウンタを戻さない。
 * `TRUNCATE TABLE` と `PURGE TENANT [FORCE]` は、行を 1 つずつ読まずに範囲を一括で消す。テーブルの[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)を発行せず、削除フックのあるテーブルに行が残っていても止まらない（[発行する操作と発行しない操作](tables.ja.md#発行する操作と発行しない操作)）。そのため、解約したテナントの消去で、テーブルを列挙して先に `DELETE` する必要はない。
-  * 外部ストレージの実体（S3 のオブジェクトなど）を削除フックで消しているアプリは、オブジェクトのキーをテナントの接頭辞付きで設計し、テナントの解約では外部ストレージの接頭辞の一括削除と `PURGE TENANT` を組み合わせる（[発行する操作と発行しない操作](tables.ja.md#発行する操作と発行しない操作)）。
+  * 外部ストレージの実体（S3 のオブジェクトなど）を削除フックで消しているアプリでは、テナントの解約時に `PURGE TENANT` と同じトランザクションで外部実体の削除を依頼し、`--backup-retention` 以上待ってから物理削除する。具体的な手順は[行の削除で発行するイベント（`ON DELETE EMIT INTO`）](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)を参照する。
 * 他のテーブルの**強制リンク**（`LINK ... ENFORCED`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`ENFORCED` を付けない既定の `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` はまだ見えていないイベント、その Stream の Consumer の DLQ にあるイベント、および完了イベントの記録（`completed_events()`）も消し、`TRUNCATE QUEUE` は待機・処理中の可視イベント、まだ見えていないイベント、DLQ イベント、および完了イベントの記録を一括で消して有効だった `receipt` を失効させる（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。

@@ -223,7 +223,7 @@ CREATE TABLE attachments (
 ) TENANT KEY (tenant_id);
 ```
 
-Reserve the row before uploading so an unfinished upload expires and queues cleanup. To keep files recoverable on restore, do not delete the S3 object immediately or store the bucket name in the row. Forward the job to a global Queue and wait at least `--backup-retention` with `VISIBLE AFTER` before deleting it (see the full pattern in [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into)).
+Reserve the row before uploading so an unfinished upload expires and queues cleanup. Do not store the bucket name in the row, so a copy of the database in a development environment does not point at the production bucket. To keep files recoverable on restore, do not delete the S3 object immediately. Forward the job to a global Queue and wait at least `--backup-retention` with `VISIBLE AFTER` before deleting it (see the full pattern in [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into)).
 
 ## Built for everyday development and operations
 
@@ -257,7 +257,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 
 * **Isolation you cannot forget.** Declare `CREATE TENANT TYPE` and `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans) (while events to other tenants, other tenant axes, or global Streams travel safely via `EMIT ASYNC INTO`). Cross-tenant reads require explicit `CROSS TENANT SELECT` syntax and a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
-* **Fair event delivery and per-tenant Stream and Queue limits.** The database delivers events fairly across tenants, limits concurrent deliveries per tenant for Consumers and Queues (`max_inflight_per_tenant`), and lets you set per-tenant size limits for Streams, Queues, and DLQs (`max_size_per_tenant` and `dead_letter_max_size_per_tenant`). Your application must watch queries, transactions, and the size of tables itself.
+* **Fair event delivery and per-tenant Stream and Queue limits.** The database delivers events fairly across tenants. It limits concurrent deliveries per tenant for Consumers and Queues (`max_inflight_per_tenant`). You can set per-tenant size limits for Streams, Queues, and DLQs (`max_size_per_tenant` and `dead_letter_max_size_per_tenant`). Watch the number of queries, the number of transactions, and the size of tables in your application.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
 * **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT` deletes all of that tenant's rows, history, and events together.
 

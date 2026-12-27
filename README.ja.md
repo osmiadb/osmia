@@ -223,7 +223,7 @@ CREATE TABLE attachments (
 ) TENANT KEY (tenant_id);
 ```
 
-アップロード前に行を予約しておけば、完了しなかったアップロードは期限切れで後始末に回ります。復元時にファイルを失わないよう、S3 の実体をすぐには消さず、バケット名も行に持ちません。削除の仕事をグローバル Queue へ転送し、`VISIBLE AFTER` で `--backup-retention` 以上待ってから実体を消します（手順の全体は [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into) を参照してください）。
+アップロード前に行を予約しておけば、完了しなかったアップロードは期限切れで後始末に回ります。データベースのコピーを開発環境へ持ち込んでも本番バケットを指さないよう、バケット名は行に持ちません。復元時にファイルを失わないよう、S3 の実体はすぐには消しません。削除の仕事をグローバル Queue へ転送し、`VISIBLE AFTER` で `--backup-retention` 以上待ってから実体を消します（手順の全体は [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into) を参照してください）。
 
 ## 日々の開発と運用を楽にする設計
 
@@ -257,7 +257,7 @@ CREATE TABLE attachments (
 
 * **書き忘れようのない隔離。** `CREATE TENANT TYPE` と `TENANT KEY` を宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）の読み取りだけを行えます（別のテナント・別のテナント軸・グローバル Stream へのイベント連携は `EMIT ASYNC INTO` で安全に届けられます）。全テナント横断の読み取りには明示的な `CROSS TENANT SELECT` 構文と専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
 * **テナントごとの採番と制約。** `AUTO_INCREMENT` はテナントごとに 1 から始まり、`UNIQUE` 制約もテナントの中で効きます。
-* **イベントの公平配信と、テナントごとの Stream・Queue の上限。** データベースはテナント間でイベントを公平に配信し、Consumer と Queue でテナントごとの同時配信数（`max_inflight_per_tenant`）を制限し、Stream・Queue・DLQ にはテナントごとの容量上限（`max_size_per_tenant` と `dead_letter_max_size_per_tenant`）を設定できます。クエリ、トランザクション、テーブルの容量は、アプリ側で管理する必要があります。
+* **イベントの公平配信と、テナントごとの Stream・Queue の上限。** データベースはテナント間でイベントを公平に配信します。Consumer と Queue では、テナントごとの同時配信数（`max_inflight_per_tenant`）を制限します。Stream・Queue・DLQ には、テナントごとの容量上限（`max_size_per_tenant` と `dead_letter_max_size_per_tenant`）を設定できます。クエリの数、トランザクションの数、テーブルの大きさは、アプリ側で監視してください。
 * **休止テナントのコストはゼロ。** テナントを増やしてもテーブルやキューやワーカーは増えないため、動いていないテナントが何百万あってもコストはかかりません。
 * **退会・解約時の完全削除も 1 文で。** ユーザーや組織が退会・解約したら、`PURGE TENANT` だけでそのテナントの行・履歴・イベントをまとめて削除できます。
 

@@ -429,10 +429,31 @@ ALTER TABLE <テーブル> DROP ON DELETE <名前>;
 ```sql
 CREATE QUEUE delete_blob (
   workspace_id workspace_id,
-  bucket       STRING,
   object_key   STRING,
-  version_id   STRING
+  version_id   Nullable(STRING)
 ) TENANT KEY (workspace_id);
+
+-- テナント横断で削除を遅らせるグローバル Queue（EMIT ASYNC INTO は VISIBLE AFTER を取れず、
+-- テナントの Queue に待つイベントがあると PURGE TENANT を止めるため 2 段にする）
+CREATE QUEUE blob_gc_intake (
+  prefix     Nullable(STRING),
+  object_key Nullable(STRING),
+  version_id Nullable(STRING),
+  CHECK (
+    (prefix IS NOT NULL AND object_key IS NULL AND version_id IS NULL)
+    OR (prefix IS NULL AND object_key IS NOT NULL)
+  )
+);
+
+CREATE QUEUE blob_gc_delete (
+  prefix     Nullable(STRING),
+  object_key Nullable(STRING),
+  version_id Nullable(STRING),
+  CHECK (
+    (prefix IS NOT NULL AND object_key IS NULL AND version_id IS NULL)
+    OR (prefix IS NULL AND object_key IS NOT NULL)
+  )
+);
 
 CREATE QUEUE cleanup_thread (
   workspace_id workspace_id,
@@ -468,24 +489,86 @@ CREATE TABLE messages (
   LINK thread (thread_id) TO threads
 ) TENANT KEY (workspace_id);
 
--- 添付の行が消えるたびに S3 の版を消す仕事を出す
+-- アップロード前に予約行を作り、未確定のまま期限が切れた行も削除フックで後始末する
+-- バケット名は行に持たせず、ワーカーの設定から読む
 CREATE TABLE attachments (
   workspace_id workspace_id,
   thread_id    thread_id,
   message_id   message_id,
   file_id      file_id,
-  bucket       STRING,
   object_key   STRING,
-  version_id   STRING,
-  ...
+  version_id   Nullable(STRING),
+  created_at   TIMESTAMP DEFAULT NOW(),
+  confirmed_at Nullable(TIMESTAMP),
   PRIMARY KEY (thread_id, message_id, file_id),
   LINK message (thread_id, message_id) TO messages,
-  ON DELETE EMIT INTO delete_blob (bucket, object_key, version_id)
-    VALUES (bucket, object_key, version_id)
+  INDEX (created_at),
+  TTL (
+    CASE
+      WHEN confirmed_at IS NULL THEN created_at + INTERVAL '1 hour'
+      ELSE NULL
+    END
+  ),
+  ON DELETE EMIT INTO delete_blob (object_key, version_id)
+    VALUES (object_key, version_id)
 ) TENANT KEY (workspace_id);
 ```
 
-* 例では、`threads` の行が `DELETE` または行の TTL で消えると `cleanup_thread` に仕事が積まれる。そのワーカーは、同じテナントのトランザクションで `attachments` と `messages` の該当行を `DELETE` して `ACK` する。`attachments` の各行の削除は、同じトランザクションで `delete_blob` に S3 の版の削除を積む。
+```sql
+-- 1. 予約行を先に作り、オブジェクトをアップロードしてから確定する
+--    object_key は <テナント ID>/<ファイル ID> の形にする
+BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
+  INSERT INTO attachments (thread_id, message_id, file_id, object_key)
+    VALUES ($thread_id, $message_id, $file_id, $object_key);
+COMMIT;
+-- ここでワーカー設定のバケットの object_key へアップロードし、version_id を得る
+BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
+  UPDATE attachments
+    SET version_id = $version_id, confirmed_at = NOW()
+    WHERE thread_id = $thread_id
+      AND message_id = $message_id
+      AND file_id = $file_id
+      AND confirmed_at IS NULL;
+COMMIT;
+
+-- 2. delete_blob のワーカー（テナント指定トランザクション）
+--    グローバルの blob_gc_intake へ非同期で渡し、テナントの Queue には待機を残さない
+BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
+  EMIT ASYNC INTO blob_gc_intake (object_key, version_id)
+    VALUES ($object_key, $version_id);
+  ACK ON delete_blob $receipt;
+COMMIT;
+
+-- 3. blob_gc_intake のワーカー（テナントなしトランザクション）
+--    VISIBLE AFTER に --backup-retention 以上の期間（既定は 14 days）を指定する
+BEGIN;
+  EMIT INTO blob_gc_delete (prefix, object_key, version_id)
+    VALUES ($prefix, $object_key, $version_id)
+    VISIBLE AFTER INTERVAL '14 days';
+  ACK ON blob_gc_intake $receipt;
+COMMIT;
+
+-- 4. blob_gc_delete のワーカー（テナントなしトランザクション）
+--    ワーカー設定のバケットから prefix 配下（または object_key。version_id が NULL なら全版）を消してから ACK する
+BEGIN;
+  ACK ON blob_gc_delete $receipt;
+COMMIT;
+
+-- 5. テナントの解約（テナント指定トランザクション）
+--    PURGE TENANT を先に、EMIT ASYNC INTO を後に並べて 1 トランザクションで確定する
+BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
+  PURGE TENANT;
+  EMIT ASYNC INTO blob_gc_intake (prefix)
+    VALUES ('019512ef-0000-7000-8000-000000000001/');
+COMMIT;
+```
+
+* 例では、`threads` の行が `DELETE` または行の TTL で消えると `cleanup_thread` に仕事が積まれる。そのワーカーは、同じテナントのトランザクションで `attachments` と `messages` の該当行を `DELETE` して `ACK` する。`attachments` の各行の削除（手動の `DELETE` でも未確定のまま期限切れになった行の TTL でも）は、同じトランザクションで `delete_blob` に削除の仕事を積む。
+* **予約を先に作るアップロード手順：** アップロードの前に `confirmed_at` を `NULL` にして予約行を作り、そのあと外部ストレージへアップロードしてから、`version_id` と `confirmed_at` を更新する。アップロードが途中で終わって確定されなかった予約行は 1 時間で行の TTL により消え、削除フックが `version_id = NULL` で後始末を積む。確定の `UPDATE` の更新行数が 0 だった場合はすでに予約が切れているため、アプリはそのアップロードを失敗として扱う（アップロード済みの実体も、予約切れで積まれた遅延削除が消す）。
+* **バケット名は行に持たない：** `attachments`、`delete_blob`、`blob_gc_intake`、`blob_gc_delete` はバケット名を持たず、ワーカーが環境設定から読む。そのため、データベースのコピーを開発環境へ持ち込んでも本番バケットを指さない。
+* **`--backup-retention` 以上の遅延削除と 2 段のグローバル Queue：** 実体は行の削除と同時に消さず、`--backup-retention`（既定は `14 days`。[バックアップと復元](operations.ja.md#バックアップと復元)）以上待ってから消す。`delete_blob` のワーカーは仕事を `EMIT ASYNC INTO` でテナントなしの `blob_gc_intake` へ渡して `ACK` し、`blob_gc_intake` のワーカーはそれを `VISIBLE AFTER` 付きで `blob_gc_delete` へ出し直して `ACK` する。2 段に分けるのは、`EMIT ASYNC INTO` が `VISIBLE AFTER` を取れず（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）、テナントの Queue に待つイベントがあると `FORCE` なしの `PURGE TENANT` を止めるためである（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。`blob_gc_delete` のワーカーは、`prefix` が非 `NULL` ならその接頭辞配下をすべて消し、そうでなければ `object_key`（`version_id` があればその版、`NULL` なら全版）を消してから `ACK` する。
+* **解約時の原子的な削除：** 解約したテナント ID を再利用しない前提で、末尾に `/` を付けた接頭辞（`'019512ef-0000-7000-8000-000000000001/'`）を使い、`PURGE TENANT` と `EMIT ASYNC INTO blob_gc_intake (prefix)` を 1 つのトランザクションで送る。途中の停止で外部ストレージの実体だけが残ることを防ぎ、実体も遅延の間は保持される。`PURGE TENANT` は実行時点のトランザクション内状態を検査するため、`EMIT ASYNC INTO` を先に書くと未配送の Outbox として `TENANT_NOT_DRAINED` で失敗する。必ず `PURGE TENANT` を先に置く。他に未完了イベントや未配送の Outbox が残っている場合は、処理し終えてから実行するか `PURGE TENANT FORCE` を使う（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
+* **復元後の照合：** `--backup-retention` の期間内の任意の時点へ復元しても、削除した行の実体は遅延の間残っているため、復元した行は実体を失わない。復元後は、外部ストレージの実体とデータベースの行を 1 回突き合わせ、どの行も指していない実体（復元時点より後にアップロードされた実体）を消す。
 
 ### 宣言の規則
 
@@ -517,7 +600,7 @@ CREATE TABLE attachments (
 * 発行は、行の削除と同じシャードの同じトランザクションで確定する。1 つの文で複数の行が消える場合は、消える行ごとに、宣言した順に発行する。
 * **範囲とコンテナの削除は発行しない：** `PURGE TENANT`、`TRUNCATE TABLE`、`DROP TABLE` は、行を 1 つずつ読まずに範囲を一括で消す操作である。削除フックのあるテーブルに行が残っていても止めず、発行もしない（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
   * 理由：解約したテナントの消去を、テーブルを列挙せずに 1 文で、行数によらない時間で終わらせるためである。行ごとに発行すれば、大口のテナントほど消去が終わらなくなる。
-  * 外部ストレージと併用する場合は、オブジェクトのキーを `<テナント ID>/<ファイル ID>` のようにテナントの接頭辞付きで設計する。日々の削除と行の TTL は削除フックで版ごとに消し、テナントの解約では、外部ストレージの `<テナント ID>/` 接頭辞の一括削除（またはテナント別の暗号鍵の破棄）と `PURGE TENANT` の 1 文で済ませる。
+  * 外部ストレージと併用する場合は、バケット名を行に持たず、オブジェクトのキーを `<テナント ID>/<ファイル ID>` のようにテナントの接頭辞付きで設計する。日々の削除と行の TTL は削除フックからグローバル Queue へ渡し、`--backup-retention` 以上待ってから実体を消す。テナントの解約では、`PURGE TENANT` と `<テナント ID>/` 接頭辞の削除をグローバル Queue へ送る `EMIT ASYNC INTO` を 1 つのトランザクションで実行する（上の例と [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。復元後は、外部ストレージの実体とデータベースの行を 1 回突き合わせ、どの行も指していない実体を消す。
 * **挿入と更新のフックは持たない：** 単一テナントの復元（[`osmia import --replace`](cli.ja.md#osmia-export-と-osmia-import)）や一括更新のジョブで意図しない発行が大量に起き、業務の分岐が DDL に漏れ出すためである。挿入と更新に伴うイベントは、アプリがトランザクションの中で明示的に `EMIT` する（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
 ### イベントを作れない場合
 

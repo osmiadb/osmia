@@ -40,7 +40,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, row/column `TTL`, and `ON DELETE EMIT INTO` for cleanup outside the database |
-| `WHERE tenant_id = $tenant_id`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
+| `WHERE tenant_id = $tenant_id`, fair event scheduling, and manual sharding | `TENANT KEY` isolation, fair delivery and Stream/Queue limits per tenant, and automatic sharding |
 | Separate analytics DB for in-app dashboards and audit logs | Plain tables with an automatic internal columnar projection for fast range aggregates |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
 | Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE`, combined automatically at read time |
@@ -190,7 +190,7 @@ OsmiaDB separates time-based work into three dedicated features so you always ha
 
 | What you want to do | Feature | Why it fits |
 | --- | --- | --- |
-| Delete expired rows, wipe PII columns, or age out historical records | Row/Column `TTL`, with `ON DELETE EMIT INTO` for cleanup outside the database | Expiry runs in the database with no worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or keep history as long as the tenant's plan allows). A deleted or expired row can queue the deletion of its S3 object in the same transaction |
+| Delete expired rows, wipe PII columns, or age out historical records | Row/Column `TTL`, with `ON DELETE EMIT INTO` for cleanup outside the database | Expiry runs in the database with no worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or keep history as long as the tenant's plan allows). A deleted or expired row can queue a delayed deletion of its S3 object in the same transaction (after at least `--backup-retention`) |
 | Schedule a per-user or per-record deadline or reminder | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | Commits atomically with your tenant data and can be canceled with `CANCEL` |
 | Run a system-wide recurring job (daily digest, API polling) | `CREATE SCHEDULE` | Workers consume its ticks directly, without external cron or distributed locks. A run that is still going skips the next one instead of piling up, and `PAUSE` / `RESUME` work during maintenance |
 
@@ -205,17 +205,25 @@ Retention can follow links, so updating one row of a pricing plan changes how lo
 
 ```sql
 CREATE TABLE attachments (
-  tenant_id  workspace_id,
-  id         UUID DEFAULT uuidv7(),
-  object_key STRING,
-  created_at TIMESTAMP DEFAULT NOW(),
+  tenant_id    workspace_id,
+  id           UUID DEFAULT uuidv7(),
+  object_key   STRING,
+  created_at   TIMESTAMP DEFAULT NOW(),
+  confirmed_at Nullable(TIMESTAMP),
   ...
   PRIMARY KEY (id),
   LINK workspace (tenant_id) TO workspaces,
-  TTL (created_at + workspace.plan.files_for),  -- retention follows the tenant's plan
-  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- a worker deletes the S3 object
+  TTL (
+    CASE
+      WHEN confirmed_at IS NULL THEN created_at + INTERVAL '1 hour'
+      ELSE confirmed_at + workspace.plan.files_for  -- retention follows the tenant's plan
+    END
+  ),
+  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- forwarded to a global Queue; deleted after --backup-retention
 ) TENANT KEY (tenant_id);
 ```
+
+Reserve the row before uploading so an unfinished upload expires and queues cleanup. To keep files recoverable on restore, do not delete the S3 object immediately or store the bucket name in the row. Forward the job to a global Queue and wait at least `--backup-retention` with `VISIBLE AFTER` before deleting it (see the full pattern in [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into)).
 
 ## Built for everyday development and operations
 
@@ -249,7 +257,7 @@ CREATE TABLE attachments (
 
 * **Isolation you cannot forget.** Declare `CREATE TENANT TYPE` and `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans) (while events to other tenants, other tenant axes, or global Streams travel safely via `EMIT ASYNC INTO`). Cross-tenant reads require explicit `CROSS TENANT SELECT` syntax and a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
-* **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
+* **Fair event delivery and per-tenant Stream and Queue limits.** The database delivers events fairly across tenants, limits concurrent deliveries per tenant for Consumers and Queues (`max_inflight_per_tenant`), and lets you set per-tenant size limits for Streams, Queues, and DLQs (`max_size_per_tenant` and `dead_letter_max_size_per_tenant`). Your application must watch queries, transactions, and the size of tables itself.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
 * **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT` deletes all of that tenant's rows, history, and events together.
 
@@ -312,7 +320,7 @@ OsmiaDB fits any application where state, history, and background work belong to
 
 * **Consumer and personal apps (`tenant` = user or player).** Personal finance, habit or study trackers, game player state and timed events, and member portals. Millions of idle accounts cost nothing, and `PURGE TENANT` deletes an account cleanly in one statement.
 * **Workspaces and storefronts (`tenant` = workspace, project, or shop).** Collaborative tools, booking platforms, and creator storefronts. Each workspace or shop gets per-tenant numbering from 1, built-in activity history, and one-command shard isolation (`PIN TENANT`) as large teams grow.
-* **AI agent and automation backends (`tenant` = user, agent, or project).** Agent state and memory, tool-execution queues with retries and DLQs, self-scheduled timers (`VISIBLE AFTER` / `CANCEL`), trace history with row `TTL`, and noisy-neighbor protection so one runaway agent never stalls others.
+* **AI agent and automation backends (`tenant` = user, agent, or project).** Agent state and memory, tool-execution queues with retries and DLQs, self-scheduled timers (`VISIBLE AFTER` / `CANCEL`), trace history with row `TTL`, and fair event delivery with per-tenant delivery and Stream/Queue size limits.
 * **Business and team applications (`tenant` = company or organization).** Billing, CRM, HR, and operational workflows with strict tenant isolation from day one.
 
 ### When not to use OsmiaDB

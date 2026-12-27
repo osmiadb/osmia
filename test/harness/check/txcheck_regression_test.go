@@ -16,10 +16,13 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
@@ -100,7 +103,7 @@ func TestCheckRunTransactionsChecksScheduleEnds(t *testing.T) {
 			},
 		},
 	}
-	c, err := CheckRunTransactions(nil, commits, shardOf, consumes, nil, sqlmodel.DefaultTenantLayout())
+	c, err := CheckRunTransactions(nil, commits, shardOf, nil, consumes, nil, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatalf("CheckRunTransactions: %v", err)
 	}
@@ -253,7 +256,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 				Changed: true,
 			},
 		}}
-		c, err := CheckRunTransactions(nil, commits, shardOf, consumes, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, consumes, nil, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -305,7 +308,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -340,7 +343,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -367,7 +370,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -397,7 +400,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -536,7 +539,7 @@ func TestCheckRunTransactionsWiresAuthObs(t *testing.T) {
 			Code:    "permission_denied",
 		},
 	}
-	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil, sqlmodel.AuthTenantLayout())
+	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.AuthTenantLayout())
 	if err != nil {
 		t.Fatalf("CheckRunTransactions: %v", err)
 	}
@@ -546,4 +549,185 @@ func TestCheckRunTransactionsWiresAuthObs(t *testing.T) {
 	}) {
 		t.Fatalf("CheckRunTransactions violations = %v, want AU-1 for caller holding role admin (requires hi.AuthObs wiring)", vs)
 	}
+}
+
+func TestCheckRunTransactionsTableTTLRejectsMarkerAndUsesLocalGlobalLSN(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mustDescPut := func(d catalog.Descriptor) logentry.TablePut {
+		t.Helper()
+		raw, err := catalog.EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.DescriptorKey(d.Object().ID), Value: raw}
+	}
+	mustNamePut := func(name string, kind catalog.ObjectKind, id ids.ObjectID) logentry.TablePut {
+		t.Helper()
+		val, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: kind, ID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, name), Value: val}
+	}
+	mustFrame := func(shard ids.ShardID, lsn logentry.LSN, e logentry.Entry) commitlog.FrameEntry {
+		t.Helper()
+		e.LSN = lsn
+		data, err := logentry.EncodeEntry(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return commitlog.FrameEntry{ShardID: shard, LSN: lsn, Data: data}
+	}
+
+	t.Run("TableTTLChunk carrying transaction marker flags TX-2", func(t *testing.T) {
+		tbl := catalog.NewTable(100)
+		idCol, err := tbl.AddColumn("id", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.SetPrimaryKey("pk", []catalog.ColumnID{idCol}); err != nil {
+			t.Fatal(err)
+		}
+		prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		recKey := append(prefix, workload.ReclaimMarkerKey(1)...)
+		frames := []commitlog.FrameEntry{
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: []logentry.Mutation{
+				mustDescPut(tbl),
+			}}),
+			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
+				LeaderTime:     base,
+				CatalogVersion: 1,
+			}),
+			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
+				LeaderTime:     base,
+				CatalogVersion: 1,
+				TTLOrigin:      true,
+				Mutations:      []logentry.Mutation{logentry.TablePut{Key: recKey, Value: []byte("m")}},
+			}),
+		}
+		commits, shardOf, localOf, _, err := BuildEpochCommits(frames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		if err != nil {
+			t.Fatalf("CheckRunTransactions: %v", err)
+		}
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "TX-2" && strings.Contains(v.Message, "TableTTLChunk") && strings.Contains(v.Message, "transaction marker 1")
+		}) {
+			t.Fatalf("violations = %+v, want TX-2 TableTTLChunk transaction marker 1", c.Violations())
+		}
+	})
+
+	t.Run("SHARED RefLSN resolves via shard-local Global LSN after skipped CatalogSync", func(t *testing.T) {
+		layout := sqlmodel.DefaultTenantLayout()
+		nt := &catalog.NominalType{ID: ids.ObjectID(layout.Base()), Base: types.Of(types.String), IsTenant: true}
+		gType := types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
+		nullableInt, err := types.NullableOf(types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustCol := func(tbl *catalog.Table, name string, typ types.Type) catalog.ColumnID {
+			t.Helper()
+			id, cerr := tbl.AddColumn(name, typ)
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
+			return id
+		}
+		mustTS := func(ts time.Time) types.Value {
+			t.Helper()
+			tv, terr := timeval.ParseTimestamp(ts.UTC().Format(time.RFC3339Nano))
+			if terr != nil {
+				t.Fatal(terr)
+			}
+			return types.TimestampValue(tv)
+		}
+		plans := catalog.NewTable(110)
+		plans.Shared = true
+		pID := mustCol(plans, "id", types.Of(types.Int64))
+		mustCol(plans, "exp", types.Of(types.Timestamp))
+		if err := plans.SetPrimaryKey("pk", []catalog.ColumnID{pID}); err != nil {
+			t.Fatal(err)
+		}
+		items := catalog.NewTable(111)
+		gCol := mustCol(items, "g", gType)
+		iID := mustCol(items, "id", types.Of(types.Int64))
+		mustCol(items, "plan_id", nullableInt)
+		items.TenantColumn = gCol
+		items.TenantType = ids.TenantTypeID(nt.ID)
+		if err := items.SetPrimaryKey("pk", []catalog.ColumnID{iID}); err != nil {
+			t.Fatal(err)
+		}
+		items.Links = []catalog.Link{{
+			ID:           1,
+			Name:         "plan",
+			Columns:      []catalog.ColumnID{3},
+			TargetTable:  plans.ID,
+			TargetSchema: catalog.PublicName,
+			TargetName:   "plans",
+			Enforced:     false,
+		}}
+		items.MaxLinkID = 1
+		items.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "plan.exp"}})
+
+		pPastRK, pPastRV, err := codec.Table{TableRef: catalog.TableRef{Def: plans}}.EncodeRow([]types.Value{types.Int64Value(1), mustTS(base.Add(-time.Hour))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pFutRK, pFutRV, err := codec.Table{TableRef: catalog.TableRef{Def: plans}}.EncodeRow([]types.Value{types.Int64Value(1), mustTS(base.Add(24 * time.Hour))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tn, err := tenant.Parse(ids.TenantTypeID(nt.ID), "t1", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		itemRK, itemRV, err := codec.Table{TableRef: catalog.TableRef{Def: items}, Tenant: tn}.EncodeRow([]types.Value{types.StringValue("t1"), types.Int64Value(1), types.Int64Value(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		shard1 := shardmap.DefaultDataShardIDs()[0]
+		frames := []commitlog.FrameEntry{
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: []logentry.Mutation{
+				mustDescPut(nt),
+				mustNamePut(sqlmodel.TenantTypeName, catalog.KindType, nt.ID),
+				mustDescPut(plans),
+				mustNamePut("plans", catalog.KindTable, plans.ID),
+			}}),
+			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: base, Mutations: []logentry.Mutation{
+				mustDescPut(items),
+				mustNamePut("items", catalog.KindTable, items.ID),
+			}}),
+			// Global CatalogSync at local LSN 1 is skipped by BuildEpochCommits,
+			// and two Meta commits precede Global data so Global local LSN 2
+			// (plan expired) maps to merged LSN 3 rather than 2.
+			mustFrame(shardmap.GlobalID, 1, logentry.Entry{LeaderTime: base, CatalogVersion: 2}),
+			mustFrame(shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: pPastRK, Value: pPastRV}}}),
+			mustFrame(shardmap.GlobalID, 3, logentry.Entry{LeaderTime: base, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: pFutRK, Value: pFutRV}}}),
+			mustFrame(shard1, 1, logentry.Entry{LeaderTime: base, CatalogVersion: 2}),
+			mustFrame(shard1, 2, logentry.Entry{LeaderTime: base, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: itemRK, Value: itemRV}}}),
+			mustFrame(shard1, 3, logentry.Entry{LeaderTime: base, CatalogVersion: 2, RefLSN: opt.Some[logentry.LSN](2), TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: itemRK}}}),
+		}
+		commits, shardOf, localOf, _, err := BuildEpochCommits(frames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(commits, func(cm history.Commit) bool {
+			return shardOf[cm.LSN] == shardmap.GlobalID && localOf[cm.LSN] == 2 && cm.LSN != 2
+		}) {
+			t.Fatalf("expected Global local LSN 2 to map to a distinct merged LSN; localOf=%v", localOf)
+		}
+		c, err := CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, layout)
+		if err != nil {
+			t.Fatalf("CheckRunTransactions: %v", err)
+		}
+		if slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "JB-5" }) {
+			t.Fatalf("violations = %+v, want zero JB-5 when RefLSN=2 points to expired Global row", c.Violations())
+		}
+	})
 }

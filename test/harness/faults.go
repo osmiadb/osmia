@@ -130,6 +130,15 @@ func serverFaultRun(plan func(s Seed) []serverLife) func(context.Context, string
 	}
 }
 
+// serverFaultRunWithTTL runs serverFaultRun with table TTL setup and workload
+// enabled so completion runs and selected fault runs cover all TTL scenes
+// without waking tablettl workers across unrelated fault variants.
+func serverFaultRunWithTTL(plan func(s Seed) []serverLife) func(context.Context, string, Seed, []string) (*Result, int, error) {
+	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+		return runServerFault(ctx, root, serverRun{seed: s, lives: plan(s), defects: defects, includeTTL: true})
+	}
+}
+
 // clockRun runs the jumps of the clock under the leader clock of a run of
 // the load in the process, on the Journal in memory.
 func clockRun(ctx context.Context, root string, s Seed, _ []string) (*Result, int, error) {
@@ -230,7 +239,7 @@ func faultVariants(fault string) []faultVariant {
 		vs = []faultVariant{{"jumps of the clock under the leader clock of a run in the process", []string{check.SceneClockBack}, clockRun}}
 		if testport.Enabled {
 			vs = append(vs,
-				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRun(planServerClock)},
+				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRunWithTTL(planServerClock)},
 				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
 				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, outboxFaultRun(outboxClockSteps)},
 				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), watchClockFaultRun},

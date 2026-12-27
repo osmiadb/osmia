@@ -1,9 +1,9 @@
 // Package quiescecheck verifies OP-4 over committed entries: while a shard's
 // applied control_state has background_paused set, no autonomous entry
 // (ScheduleFire, ConsumerDeliver, ConsumerExpire, StreamPromote, StreamExpire,
-// or OutboxDeliver) commits, while client operations, catalog sync, physical
-// retirement, and valid settlements or extensions on INFLIGHT deliveries keep
-// working.
+// OutboxDeliver, or TableTTLChunk) commits, while client operations, catalog
+// sync, physical retirement, and valid settlements or extensions on INFLIGHT
+// deliveries keep working.
 package quiescecheck
 
 import (
@@ -49,8 +49,9 @@ type EntryOrigin uint8
 
 const (
 	// OriginAutonomous marks an autonomous background entry (Deliver, Expire,
-	// ScheduleFire, OutboxDeliver, JobStageAdvance, JobBackfillChunk,
-	// JobProgressCleanup, JobRetentionGC, or PAUSE BACKGROUND control write).
+	// ScheduleFire, OutboxDeliver, TableTTLChunk, JobStageAdvance,
+	// JobBackfillChunk, JobProgressCleanup, JobRetentionGC, or PAUSE BACKGROUND
+	// control write).
 	OriginAutonomous EntryOrigin = iota
 	// OriginClient marks a client-initiated batch, StartJob, ControlJob, or
 	// DROP CASCADE entry.
@@ -451,6 +452,10 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 				}
 			}
 		}
+	}
+
+	if checkAuto && e.TTLOrigin && findings != nil {
+		findings.AddViolation("OP-4", "shard %s LSN %d committed TableTTLChunk while background_paused is true", shard, lsn)
 	}
 
 	if checkAuto {

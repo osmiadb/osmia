@@ -176,7 +176,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 			entry.err = fmt.Errorf("read the history: %w", err)
 			return
 		}
-		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes, windows, sqlmodel.DefaultTenantLayout())
+		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, consumes, windows, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			entry.err = fmt.Errorf("check the history: %w", err)
 			return

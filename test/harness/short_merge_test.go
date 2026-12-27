@@ -31,6 +31,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 		check.StreamSceneNames,
 		check.ColumnarSceneNames,
 		check.CellSceneNames(),
+		check.TTLSceneNames(),
 		harness.LimitProbeSceneNames,
 		check.UnsettledSceneNames,
 		check.SkipSceneNames,
@@ -386,6 +387,13 @@ func TestShortRunMergeReports(t *testing.T) {
 				}
 			}
 		}
+		for _, sc := range check.TTLSceneNames() {
+			mZero := baseMerged()
+			mZero.servers[sc] = 0
+			if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("short merge zero TTL scene %s: probs=%v", sc, probs)
+			}
+		}
 	})
 }
 
@@ -455,6 +463,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			check.JobCompletionSceneNames(),
 			check.DMLJobSceneNames(),
 			check.CellSceneNames(),
+			check.TTLSceneNames(),
 		)
 		return rep
 	}
@@ -575,6 +584,14 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			joined := strings.Join(completionOutcomeProblems(harness.CompletionSize, r), "\n")
 			if !strings.Contains(joined, sc) || !strings.Contains(joined, "the DML job oracle checks") {
 				t.Errorf("completion outcome zero DML job scene %s: probs=%q", sc, joined)
+			}
+		}
+		for _, sc := range check.TTLSceneNames() {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			joined := strings.Join(completionOutcomeProblems(harness.CompletionSize, r), "\n")
+			if !strings.Contains(joined, sc) || !strings.Contains(joined, "the table TTL checks") {
+				t.Errorf("completion outcome zero TTL scene %s: probs=%q", sc, joined)
 			}
 		}
 	}

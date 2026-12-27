@@ -466,6 +466,7 @@ func shortRunSceneProblems(servers, all check.Scenes) []string {
 		{all, check.DynamicSceneNames, "the dynamic SQL and pipelined Transactions did not happen in the runs of the fixed seeds"},
 		{servers, check.ColumnarSceneNames, "the columnar projection did not happen in the runs of the fixed seeds on a server"},
 		{servers, check.CellSceneNames(), "the external cells did not happen in the runs of the fixed seeds on a server"},
+		{servers, check.TTLSceneNames(), "the table TTL checks did not happen in the runs of the fixed seeds on a server"},
 		{servers, harness.LimitProbeSceneNames, "the probes of the limits did not happen in the runs of the fixed seeds on a server"},
 		{servers, check.UnsettledSceneNames, "the probes of the unsettled events did not happen in the runs of the fixed seeds on a server"},
 		{servers, check.SkipSceneNames, "ON ROW ERROR SKIP did not happen in the runs of the fixed seeds on a server"},

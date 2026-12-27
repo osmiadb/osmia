@@ -183,6 +183,7 @@ var checkOracles = []string{
 	"test/harness/check/statscheck",
 	"test/harness/check/streamcheck",
 	"test/harness/check/tablecheck",
+	"test/harness/check/ttlcheck",
 	"test/harness/check/txmodel",
 	"test/harness/check/watchcheck",
 }

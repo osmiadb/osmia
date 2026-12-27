@@ -234,6 +234,10 @@ func NewTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad, *P
 // newBaseTxLoadWithPlanner builds the load and planner through AddKeys,
 // before AddDMLBlindspotOps appends its suffix operations.
 func newBaseTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad, *Planner) {
+	return newBaseTxLoad(seed, layout, false)
+}
+
+func newBaseTxLoad(seed uint64, layout sqlmodel.TenantLayout, includeTTL bool) (TxLoad, *Planner) {
 	shape := seedRand(seed, StreamShape)
 	tables := 2 + shape.IntN(4)
 	created := 1 + shape.IntN(tables)
@@ -286,6 +290,9 @@ func newBaseTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad
 	ddlSteps = append(ddlSteps, UnsettledCreateSteps()...)
 	ddlSteps = append(ddlSteps, DMLBlindspotCreateSteps()...)
 	ddlSteps = append(ddlSteps, CellCreateSteps()...)
+	if includeTTL {
+		ddlSteps = append(ddlSteps, TTLCreateSteps()...)
+	}
 
 	var sharedSteps []history.Step
 	for _, name := range p.Tables[:created] {
@@ -477,6 +484,9 @@ func newBaseTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad
 	// Append after AddKeys so idempotency-twin injection never reorders or
 	// deletes cells_t rows before DROP COLUMN completes.
 	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: CellPlan(p)})
+	if includeTTL {
+		l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: TTLPlan(p)})
+	}
 	return l, p
 }
 

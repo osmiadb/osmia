@@ -79,14 +79,22 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 			}
 		}
 	}
-	plan := workload.NewTxLoad(uint64(run.seed), layout)
-	if len(run.lives) > 0 && run.lives[0].compactLoad {
-		plan = newCrashTxLoad(run.seed, layout)
-	}
-	if run.script != nil {
+	var plan workload.TxLoad
+	switch {
+	case run.script != nil:
 		var p *workload.Planner
-		plan, p = workload.NewTxLoadWithPlanner(uint64(run.seed), layout)
+		if run.includeTTL {
+			plan, p = workload.NewTxLoadWithTTL(uint64(run.seed), layout)
+		} else {
+			plan, p = workload.NewTxLoadWithPlanner(uint64(run.seed), layout)
+		}
 		plan.Workers = []workload.TxWorker{{Entry: history.EntryGRPC, Ops: run.script(plan, p)}}
+	case len(run.lives) > 0 && run.lives[0].compactLoad:
+		plan = newCrashTxLoad(run.seed, layout)
+	case run.includeTTL:
+		plan, _ = workload.NewTxLoadWithTTL(uint64(run.seed), layout)
+	default:
+		plan = workload.NewTxLoad(uint64(run.seed), layout)
 	}
 	l := &serverLives{
 		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: plan, rec: &recorder{},

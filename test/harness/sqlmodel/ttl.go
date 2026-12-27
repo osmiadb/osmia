@@ -459,7 +459,7 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 
 	// Evaluate row TTL first against the unchanged pre-chunk row.
 	if b.rowTTL != nil {
-		dl, expired, fails, mf, derr := evalTTLDeadline(ev, b.rowTTL, leaderTime)
+		dlOpt, expired, fails, mf, derr := evalTTLDeadline(ev, b.rowTTL, leaderTime)
 		if derr != nil {
 			return nil, fmt.Errorf("evaluate row TTL on table %d: %w", b.table.ID, derr)
 		}
@@ -471,6 +471,7 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 		}
 		mayFail |= mf
 		if expired {
+			dl, _ := dlOpt.Get()
 			emits, hookMayFail, skip, eerr := b.evalDeleteHooks(ev, row, rk, deleteHookEmitPublic)
 			if eerr != nil {
 				return nil, eerr
@@ -635,27 +636,70 @@ func checkNoMissingEnforcedLink(tableID catalog.ObjectID, rk string, fails Failu
 	return nil
 }
 
-func evalTTLDeadline(ev evaluator, expr syntax.Expr, leaderTime time.Time) (dl timeval.Timestamp, expired bool, fails, mayFail Failures, err error) {
+// Deadlines evaluates b's row TTL deadline (if present and non-NULL) and all
+// non-NULL column TTL deadlines for row against src without comparing them to
+// a leader time. Deadlines whose expressions fail are omitted because EvalRow
+// reports those failures independently of leader time.
+func (b *BoundTTL) Deadlines(src Tables, row []Value) (rowDL opt.Val[time.Time], colDLs []time.Time, err error) {
+	if src == nil {
+		return opt.None[time.Time](), nil, errors.New("BoundTTL.Deadlines: snapshot state is nil")
+	}
+	if len(row) != len(b.table.Columns) {
+		return opt.None[time.Time](), nil, fmt.Errorf("BoundTTL.Deadlines: row has %d values, table %d has %d columns", len(row), b.table.ID, len(b.table.Columns))
+	}
+	tn, _ := b.cat.Layout().RowTenant(b.table, row)
+	qr := newQueryRun(b.b, src, tn, evaluator{b: b.b, ids: AnyVolatile{}})
+	ev := qr.evaluator((*frame)(nil).one(b.table, row))
+	toTime := func(ts timeval.Timestamp) time.Time {
+		sec, nsec := ts.Unix()
+		return time.Unix(sec, int64(nsec)).UTC()
+	}
+	if b.rowTTL != nil {
+		dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, b.rowTTL, time.Time{})
+		if derr != nil {
+			return opt.None[time.Time](), nil, fmt.Errorf("evaluate row TTL on table %d: %w", b.table.ID, derr)
+		}
+		if fails == 0 && (mf&FailReference == 0) {
+			if dl, has := dlOpt.Get(); has {
+				rowDL = opt.Some(toTime(dl))
+			}
+		}
+	}
+	for _, ct := range b.colTTLs {
+		dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, ct.expr, time.Time{})
+		if derr != nil {
+			return opt.None[time.Time](), nil, fmt.Errorf("evaluate column %q TTL on table %d: %w", ct.col.Name, b.table.ID, derr)
+		}
+		if fails == 0 && (mf&FailReference == 0) {
+			if dl, has := dlOpt.Get(); has {
+				colDLs = append(colDLs, toTime(dl))
+			}
+		}
+	}
+	return rowDL, colDLs, nil
+}
+
+func evalTTLDeadline(ev evaluator, expr syntax.Expr, leaderTime time.Time) (dl opt.Val[timeval.Timestamp], expired bool, fails, mayFail Failures, err error) {
 	o, err := ev.eval(expr, types.Of(types.Timestamp))
 	if err != nil {
-		return timeval.Timestamp{}, false, 0, 0, err
+		return opt.None[timeval.Timestamp](), false, 0, 0, err
 	}
 	if !o.ok {
-		return timeval.Timestamp{}, false, o.fails, 0, nil
+		return opt.None[timeval.Timestamp](), false, o.fails, 0, nil
 	}
 	if o.v.IsNull() {
-		return timeval.Timestamp{}, false, 0, o.fails, nil
+		return opt.None[timeval.Timestamp](), false, 0, o.fails, nil
 	}
 	if KindOf(o.v) != types.Timestamp || o.v.Timestamp == nil {
-		return timeval.Timestamp{}, false, 0, 0, fmt.Errorf("TTL expression evaluated to %s, want TIMESTAMP", KindOf(o.v))
+		return opt.None[timeval.Timestamp](), false, 0, 0, fmt.Errorf("TTL expression evaluated to %s, want TIMESTAMP", KindOf(o.v))
 	}
 	ts, perr := timeval.ParseTimestamp(*o.v.Timestamp)
 	if perr != nil {
-		return timeval.Timestamp{}, false, 0, 0, fmt.Errorf("parse TTL timestamp %q: %w", *o.v.Timestamp, perr)
+		return opt.None[timeval.Timestamp](), false, 0, 0, fmt.Errorf("parse TTL timestamp %q: %w", *o.v.Timestamp, perr)
 	}
 	sec, nsec := ts.Unix()
 	tsTime := time.Unix(sec, int64(nsec)).UTC()
-	return ts, !tsTime.After(leaderTime), 0, o.fails, nil
+	return opt.Some(ts), !tsTime.After(leaderTime), 0, o.fails, nil
 }
 
 type deleteHookMode uint8

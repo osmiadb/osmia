@@ -127,7 +127,7 @@ func RunServer(ctx context.Context, cfg ServerConfig) (*Result, error) {
 // and checks the record.
 func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) error {
 	lives := []serverLife{{load: true, small: true}, {small: true, sqlCLIPagination: true, dlqCLI: true, sqlSkipCLI: true}}
-	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true, waits: true}, dir, res)
+	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true, waits: true, includeTTL: true}, dir, res)
 	return err
 }
 
@@ -225,7 +225,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes, res.SpaceWindows, layout)
+	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, localOf, res.Consumes, res.SpaceWindows, layout)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}

@@ -220,6 +220,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.JobCompletionSceneNames(), "the M35 Job oracle checks"},
 		{check.DMLJobSceneNames(), "the DML job oracle checks"},
 		{check.CellSceneNames(), "the external cells"},
+		{check.TTLSceneNames(), "the table TTL checks"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

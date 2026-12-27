@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/ttlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -90,13 +91,13 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 }
 
 // Violations returns the violations that the checks of c found.
@@ -130,6 +131,8 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 //   - schedules holds Schedule check state.
 //   - outbox holds outbox check state, or nil when the history has no outbox
 //     request (outboxcheck.UsesOutbox).
+//   - ttl holds table TTL check state, or nil when no committed entry carries
+//     Entry.TTLOrigin.
 //   - findings collects violations and scene counts across all checks.
 type TxChecker struct {
 	layout           sqlmodel.TenantLayout
@@ -152,14 +155,17 @@ type TxChecker struct {
 	schedules schedulecheck.Checker
 	outbox    *outboxcheck.Checker
 	quiesce   *quiescecheck.Checker
+	ttl       *ttlcheck.Checker
 	findings  checkcore.Findings
 }
 
 // CheckRunTransactions runs the checks of CheckTransactions on the history
-// ops and the commits of a run on the shards of shardOf, with the record of
-// the Consumers consumes and life-scoped DiskSpaceWindow marks windows under
+// ops and the commits of a run on the shards of shardOf (with optional
+// merged-to-shard-local LSN map localOf from BuildEpochCommits so RefLSN
+// lookups resolve against shard-local Global LSNs), with the record of the
+// Consumers consumes and life-scoped DiskSpaceWindow marks windows under
 // layout, and returns the checker.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
 	c := &TxChecker{
 		layout:     layout,
 		ops:        ops,
@@ -201,10 +207,13 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	if err != nil {
 		return nil, err
 	}
+	if slices.ContainsFunc(decoded, func(d txmodel.DecodedCommit) bool { return d.Entry.TTLOrigin }) {
+		c.ttl = ttlcheck.NewChecker(c.layout, c.multiShard)
+	}
 	// Pass 2: the state of the commits, with the reads of the SHARED tables
 	// of each commit after the start of the send that made it.
 	for _, d := range decoded {
-		if err := c.apply(d); err != nil {
+		if err := c.apply(d, localOf); err != nil {
 			return nil, err
 		}
 	}
@@ -396,8 +405,12 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit
 
 // apply checks the commit cm against the batch of its marker, and applies it
 // to the model.
-func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
+func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]logentry.LSN) error {
 	cm, e, ch := d.Commit, d.Entry, d.Ch
+	ttlEntry := e
+	if local, ok := localOf[cm.LSN]; ok {
+		ttlEntry.LSN = local
+	}
 	if d.Sync {
 		// The entry that catches a Data Shard up with a version of the
 		// catalog of Meta, which the checks of the catalog check
@@ -416,10 +429,48 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}); err != nil {
 			return err
 		}
+		if c.ttl != nil {
+			if err := c.ttl.Observe(c.shardOrGlobal(cm.LSN), ttlEntry, true); err != nil {
+				return err
+			}
+		}
 		return c.applyQuiesce(cm.LSN, e, quiescecheck.OriginCatalogSync)
 	}
-	stmts := c.probes.Statements()
+	shard := c.shardOf[cm.LSN]
+	dataShard := c.shardOrGlobal(cm.LSN)
 	markers := d.Markers
+	var (
+		dsClass    txmodel.DataShardCommitClass
+		hasDSClass bool
+		isTableTTL bool
+	)
+	if dataShard != shardmap.MetaID && (len(markers) == 0 || e.TTLOrigin) {
+		cls, derr := txmodel.DispatchDataShardCommit(txmodel.DataShardCommitInput{
+			Model:              c.model,
+			Shard:              dataShard,
+			PrevCatalogVersion: e.CatalogVersion,
+			IsPreStartFixup:    false,
+			Entry:              e,
+			Changes:            ch,
+		})
+		if derr != nil {
+			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, derr)
+		}
+		dsClass = cls
+		hasDSClass = true
+		isTableTTL = txmodel.MatchDataShardCommitClass(cls, txmodel.DataShardCommitCases[bool]{
+			CatalogSync:             func() bool { return false },
+			PreStartFixup:           func() bool { return false },
+			FenceOrPurge:            func() bool { return false },
+			TableTTLChunk:           func() bool { return true },
+			BackgroundJobChunk:      func() bool { return false },
+			DMLJobControlOrRegister: func() bool { return false },
+			ProgressCleanup:         func() bool { return false },
+			RetentionGC:             func() bool { return false },
+			ForegroundSQL:           func() bool { return false },
+		})
+	}
+	stmts := c.probes.Statements()
 	cellScenes := txmodel.CheckCells(c.model, ch, func(inv, format string, args ...any) {
 		c.findings.AddViolation(inv, "the committed entry at LSN %d "+format, append([]any{cm.LSN}, args...)...)
 	})
@@ -433,7 +484,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		isDMLJobEntry   bool
 		isDMLClientCtrl bool
 	)
-	if len(markers) == 0 {
+	if len(markers) == 0 && !isTableTTL {
 		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardAt(cm.LSN), e.LeaderTime, ch); ok {
 			jobCommit = jc
 			isJobEntry = true
@@ -443,39 +494,22 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 				isDMLJobEntry = true
 				isDMLClientCtrl = !hasTerminalOrFailedJobPut(ch.Jobs) && !isMetaDMLProgressOnly(c.model, ch)
 			}
-		} else {
-			sid, ok := c.shardAt(cm.LSN).Get()
-			if !ok {
-				sid = shardmap.GlobalID
-			}
-			if sid != shardmap.MetaID {
-				cls, derr := txmodel.DispatchDataShardCommit(txmodel.DataShardCommitInput{
-					Model:              c.model,
-					Shard:              sid,
-					PrevCatalogVersion: e.CatalogVersion,
-					IsPreStartFixup:    false,
-					Entry:              e,
-					Changes:            ch,
-				})
-				if derr != nil {
-					return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, derr)
-				}
-				type dmlDispatch struct{ handled, client bool }
-				dd := txmodel.MatchDataShardCommitClass(cls, txmodel.DataShardCommitCases[dmlDispatch]{
-					CatalogSync:        func() dmlDispatch { return dmlDispatch{} },
-					PreStartFixup:      func() dmlDispatch { return dmlDispatch{} },
-					FenceOrPurge:       func() dmlDispatch { return dmlDispatch{} },
-					TableTTLChunk:      func() dmlDispatch { return dmlDispatch{} },
-					BackgroundJobChunk: func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLChunk(c.model, sid, ch)} },
-					DMLJobControlOrRegister: func() dmlDispatch {
-						return dmlDispatch{handled: true, client: !hasFailedActiveDMLPut(ch.ActiveDMLJobs)}
-					},
-					ProgressCleanup: func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLProgressCleanup(c.model, ch)} },
-					RetentionGC:     func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLRetentionGC(ch)} },
-					ForegroundSQL:   func() dmlDispatch { return dmlDispatch{} },
-				})
-				isDMLJobEntry, isDMLClientCtrl = dd.handled, dd.client
-			}
+		} else if hasDSClass {
+			type dmlDispatch struct{ handled, client bool }
+			dd := txmodel.MatchDataShardCommitClass(dsClass, txmodel.DataShardCommitCases[dmlDispatch]{
+				CatalogSync:        func() dmlDispatch { return dmlDispatch{} },
+				PreStartFixup:      func() dmlDispatch { return dmlDispatch{} },
+				FenceOrPurge:       func() dmlDispatch { return dmlDispatch{} },
+				TableTTLChunk:      func() dmlDispatch { return dmlDispatch{} },
+				BackgroundJobChunk: func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLChunk(c.model, dataShard, ch)} },
+				DMLJobControlOrRegister: func() dmlDispatch {
+					return dmlDispatch{handled: true, client: !hasFailedActiveDMLPut(ch.ActiveDMLJobs)}
+				},
+				ProgressCleanup: func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLProgressCleanup(c.model, ch)} },
+				RetentionGC:     func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLRetentionGC(ch)} },
+				ForegroundSQL:   func() dmlDispatch { return dmlDispatch{} },
+			})
+			isDMLJobEntry, isDMLClientCtrl = dd.handled, dd.client
 		}
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
@@ -531,6 +565,10 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	case len(markers) > 1:
 		c.findings.AddViolation("TX-2", "the committed entry at LSN %d has the markers %v of %d batches, and the entry of a transaction has one", cm.LSN, markers, len(markers))
 	case len(markers) == 1:
+		if isTableTTL {
+			c.findings.AddViolation("TX-2", "the committed entry at LSN %d is a TableTTLChunk entry and carries transaction marker %d", cm.LSN, markers[0])
+			break
+		}
 		i, ok := c.idem.Index().OpOfMarker(markers[0])
 		if !ok {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has the marker %d, which no request of the history inserts", cm.LSN, markers[0])
@@ -582,6 +620,9 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 			return err
 		}
 	default:
+		if isTableTTL {
+			break
+		}
 		if isJobEntry {
 			if pc, ok := jobCommit.(txmodel.JobProgressCleanupCommit); ok {
 				pc.PhysicallyTerminal = cm.TerminalJobs
@@ -627,6 +668,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		ScheduleNames:  ch.ScheduleNames,
 		DroppedObjects: ch.DroppedObjects,
 		IsDMLJobChunk:  isDMLJobEntry,
+		TTLOrigin:      isTableTTL,
 	}); err != nil {
 		return err
 	}
@@ -682,6 +724,19 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	if err != nil {
 		return err
 	}
+	if isTableTTL {
+		if err := c.ttl.CheckAndApply(&c.findings, dataShard, cm.LSN, ttlEntry); err != nil {
+			return err
+		}
+	} else if c.ttl != nil {
+		obsShard := shard
+		if obsShard == "" {
+			obsShard = shardmap.GlobalID
+		}
+		if err := c.ttl.Observe(obsShard, ttlEntry, false); err != nil {
+			return err
+		}
+	}
 	if err := c.model.ApplyOnShard(c.shardAt(cm.LSN), cm.LSN, ch, eventRenames); err != nil {
 		return err
 	}
@@ -700,12 +755,15 @@ func (c *TxChecker) shardAt(lsn logentry.LSN) opt.Val[ids.ShardID] {
 	return opt.None[ids.ShardID]()
 }
 
-func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, origin quiescecheck.EntryOrigin) error {
-	shard := c.shardOf[lsn]
-	if shard == "" {
-		shard = shardmap.GlobalID
+func (c *TxChecker) shardOrGlobal(lsn logentry.LSN) ids.ShardID {
+	if shard := c.shardOf[lsn]; shard != "" {
+		return shard
 	}
-	return c.quiesce.Apply(&c.findings, shard, lsn, e, origin)
+	return shardmap.GlobalID
+}
+
+func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, origin quiescecheck.EntryOrigin) error {
+	return c.quiesce.Apply(&c.findings, c.shardOrGlobal(lsn), lsn, e, origin)
 }
 
 func hasFailedActiveDMLPut(muts []logentry.Mutation) bool {

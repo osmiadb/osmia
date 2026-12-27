@@ -873,6 +873,7 @@ type decodedState struct {
 type decodedTable struct {
 	descriptor string
 	rows       []string
+	hasTTL     bool
 }
 
 // decodeState decodes the content of the Table / State and Stream layers of
@@ -994,10 +995,11 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), txmodel.IsEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
-			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
-			// The entries follow from the rows, which CheckState compares
-			// with them. A counter of an AUTO_INCREMENT column is at least
-			// the highest number that it gave, and can be higher.
+			bytes.HasPrefix(k, keys.AutoIncrement.Tag()), bytes.HasPrefix(k, keys.RowCell.Tag()):
+			// The entries and external cells follow from the rows, which
+			// CheckState and CheckShardRowCells compare with them. A counter
+			// of an AUTO_INCREMENT column is at least the highest number that
+			// it gave, and can be higher.
 			continue
 		case bytes.HasPrefix(k, keys.TableRow.Tag()):
 			id, err := RowTable(k)
@@ -1044,7 +1046,10 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 			vs = append(vs, stateViolation("the name %s names the table %d, which has no descriptor", names[id], id))
 			continue
 		}
-		s.tables[names[id]] = decodedTable{descriptor: m.Tables[string(catalog.DescriptorKey(id))]}
+		s.tables[names[id]] = decodedTable{
+			descriptor: m.Tables[string(catalog.DescriptorKey(id))],
+			hasTTL:     tableHasTTL(tables[id]),
+		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(rowKeys)) {
 		t, ks := tables[id], rowKeys[id]

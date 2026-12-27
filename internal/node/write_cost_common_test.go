@@ -45,13 +45,13 @@ type walFileState struct {
 }
 
 // kvFlushHold blocks the first Sync on a target shard's KV directory until
-// releaseHold is called.
+// releaseHold is called. releaseHold may be called more than once.
 type kvFlushHold struct {
-	prefix  string
-	claimed atomic.Bool
-	started chan struct{}
-	release chan struct{}
-	relOnce sync.Once
+	prefix      string
+	claimed     atomic.Bool
+	started     chan struct{}
+	release     chan struct{}
+	releaseHold func()
 }
 
 func (h *kvFlushHold) block() {
@@ -64,10 +64,6 @@ func (h *kvFlushHold) block() {
 
 func (h *kvFlushHold) isStarted() bool {
 	return h.claimed.Load()
-}
-
-func (h *kvFlushHold) releaseHold() {
-	h.relOnce.Do(func() { close(h.release) })
 }
 
 // writeCostFS counts CommitLog segment creations, rotations, renames, syncs,
@@ -131,6 +127,7 @@ func (c *writeCostFS) holdKVFlush(shardID ids.ShardID) *kvFlushHold {
 		started: make(chan struct{}),
 		release: make(chan struct{}),
 	}
+	h.releaseHold = sync.OnceFunc(func() { close(h.release) })
 	c.kvSyncHold.Store(h)
 	return h
 }
@@ -430,6 +427,17 @@ func assertWALSyncCounts(t *testing.T, label string, d walCostSnapshot) {
 	}
 }
 
+// assertWALFrameWrites checks the frame writes against a number that the test
+// knows from what it sent. assertWALSyncCounts compares the frame fsyncs only
+// with the frame writes, and both grow together when a write path splits or
+// repeats a frame.
+func assertWALFrameWrites(t *testing.T, label string, d walCostSnapshot, want int64) {
+	t.Helper()
+	if d.walFrameWrites != want {
+		t.Errorf("%s: WAL frame writes = %d, want exact %d", label, d.walFrameWrites, want)
+	}
+}
+
 func synctestSleep(clk clock.Clock) func(time.Duration) {
 	return func(d time.Duration) {
 		tm := clock.NewTimer(clk, d)
@@ -547,6 +555,12 @@ func runWriteCostLargeInsert(t *testing.T, firstWave int, laterWaves []int, minW
 		const (
 			memBudget = int64(512 << 20)
 			rowBytes  = 1 << 20
+			// The inserts are serial, so each row has a frame of its own. One
+			// more frame comes before the first row: the copy of the large_cost
+			// definition that catalog synchronization writes to the log of the
+			// global Data Shard. The CREATE TABLE commit itself is not in the
+			// counts, because it is written before the first snapshot.
+			catalogCopyFrames = int64(1)
 		)
 		cost := newWriteCostFS(vfs.NewMem(), "data", writeCostSegmentSize, 0, nil, nil)
 		n, lead, codes := openWriteCostNode(t, cost, memBudget)
@@ -625,6 +639,7 @@ func runWriteCostLargeInsert(t *testing.T, firstWave int, laterWaves []int, minW
 				d1.segCreates, d1.segCutRot, d1.segSizeRot)
 		}
 		assertWALSyncCounts(t, "after checkpoint 1", d1)
+		assertWALFrameWrites(t, "after checkpoint 1", d1, int64(nextID-1)+catalogCopyFrames)
 		if cuts != nil && cuts.Load() != 1 {
 			t.Errorf("after checkpoint 1: cuts=%d, want 1", cuts.Load())
 		}
@@ -679,6 +694,7 @@ func runWriteCostLargeInsert(t *testing.T, firstWave int, laterWaves []int, minW
 			t.Errorf("WAL segments removed = %d, want exact %d", d.segRemoves, expectedCuts)
 		}
 		assertWALSyncCounts(t, "final", d)
+		assertWALFrameWrites(t, "final", d, int64(nextID-1)+catalogCopyFrames)
 	})
 }
 

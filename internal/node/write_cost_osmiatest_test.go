@@ -137,6 +137,11 @@ func TestWriteCostSmallRowEightShardsBounded(t *testing.T) {
 			t.Errorf("WAL segments created = %d, want exact cuts (%d)", d.segCreates, cuts.Load())
 		}
 		assertWALSyncCounts(t, "bounded load 1", d)
+		// Group commit makes the exact number vary. Each frame holds at least
+		// one entry, and only the commits of this test append entries.
+		if maxFrames := int64(numShards * perShard); d.walFrameWrites > maxFrames {
+			t.Errorf("WAL frame writes = %d, want <= %d (one per commit)", d.walFrameWrites, maxFrames)
+		}
 	})
 }
 

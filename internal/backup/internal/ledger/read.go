@@ -479,6 +479,70 @@ func (h *History) Oldest(ctx context.Context) (At, bool, error) {
 	return h.Restorable(ctx, At{Segment: i, Commit: c, Time: c.Commit.CutTime})
 }
 
+// OldestTime returns the first time that Search maps to oldest: one nanosecond
+// after the cut of the commit before it. When oldest is the first commit of a
+// history with an open non-empty parent, it returns the cut time of oldest.
+// When oldest is the first commit of a history and no parent history is open,
+// it returns the latest cut time of its bases. It returns an error when an open
+// predecessor shares oldest's cut time, when a same-segment predecessor is
+// already closed and the log floor does not match oldest, or when no parent is
+// open and the base state is empty.
+func (h *History) OldestTime(ctx context.Context, oldest At) (backupfmt.UnixNanos, error) {
+	if oldest.Segment < 0 || oldest.Segment >= len(h.Segments) {
+		return 0, fmt.Errorf("oldest segment %d is out of range", oldest.Segment)
+	}
+	s := h.Segments[oldest.Segment]
+	place := oldest.Commit.Commit.Place
+	if place.History != s.History.Index || place.Seq < s.First || place.Seq > s.End {
+		return 0, fmt.Errorf("oldest commit %s is outside open range %d..%d", commitKeyName(s.History, place.Seq), s.First, s.End)
+	}
+	if place.Seq > s.First {
+		prev, err := h.read(ctx, s, place.Seq-1)
+		if err != nil {
+			return 0, err
+		}
+		if prev.Commit.CutTime == oldest.Commit.Commit.CutTime {
+			return 0, fmt.Errorf("oldest commit %s shares cut time %d with commit %d", commitKeyName(s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1)
+		}
+		if prev.Commit.CutTime > oldest.Commit.Commit.CutTime {
+			return 0, fmt.Errorf("oldest commit %s cut time %d precedes commit %d cut time %d", commitKeyName(s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1, prev.Commit.CutTime)
+		}
+		return prev.Commit.CutTime + 1, nil
+	}
+	if place.Seq > 1 {
+		if fl, ok := h.Item.ItemFloor().Get(); ok && fl.Oldest == place {
+			return fl.OldestTime, nil
+		}
+		return 0, fmt.Errorf("oldest commit %s predecessor is closed and floor does not match", commitKeyName(s.History, place.Seq))
+	}
+	for j := oldest.Segment + 1; ; j++ {
+		if j == len(h.Segments) {
+			ok, err := h.older(ctx)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				break
+			}
+		}
+		if h.Segments[j].End >= h.Segments[j].First {
+			return oldest.Commit.Commit.CutTime, nil
+		}
+	}
+	st, err := h.State(ctx, oldest)
+	if err != nil {
+		return 0, err
+	}
+	if len(st.Bases) == 0 {
+		return 0, fmt.Errorf("oldest commit %s has no bases", commitKeyName(s.History, place.Seq))
+	}
+	latest := st.Bases[0].CutTime
+	for _, b := range st.Bases[1:] {
+		latest = max(latest, b.CutTime)
+	}
+	return latest, nil
+}
+
 // State returns the newest base state after at.
 func (h *History) State(ctx context.Context, at At) (backupfmt.BaseState, error) {
 	return StateOf(ctx, h.store, h.Segments[at.Segment].History, at.Commit)

@@ -16,6 +16,12 @@ import (
 // LogItemVersion is the current format version of a log item.
 const LogItemVersion uint32 = 1
 
+// CommitVersion is the current format version of a ledger commit.
+const CommitVersion uint32 = 1
+
+// BackupRecordVersion is the current format version of a backup record.
+const BackupRecordVersion uint32 = 1
+
 // LogIndex is the 1-based position of an item in a destination log.
 type LogIndex uint64
 
@@ -206,7 +212,11 @@ type Floor struct {
 	Closed Place
 	// Oldest is the first commit that a restore can choose.
 	Oldest Place
-	// OldestTime is the oldest time that a restore takes.
+	// OldestTime is the first time that the search maps to Oldest: one
+	// nanosecond after the cut of the commit before it. When Oldest is the
+	// first commit of a history with an open parent, it is the cut time of
+	// Oldest. When Oldest is the first commit of a history and no parent
+	// history is open, it is the latest cut time of its bases.
 	OldestTime UnixNanos
 }
 
@@ -401,6 +411,7 @@ func (BasesAt) isCommitBases()  {}
 
 // Commit holds the decoded payload of one commit object in a history column.
 type Commit struct {
+	Version          uint32
 	Place            Place
 	PreviousCommitID opt.Val[CommitID]
 	BootSeq          CommitSeq
@@ -447,7 +458,7 @@ type LocalHistory struct {
 // BackupRecord holds what a data directory knows about the destinations it
 // wrote to, most recent first.
 type BackupRecord struct {
+	Version   uint32
 	Histories []LocalHistory
 	Source    opt.Val[BackupSource]
-	Takeover  bool
 }

@@ -1,6 +1,7 @@
 package backupfmt
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -220,8 +221,15 @@ func validateBaseManifest(m BaseManifest) error {
 			if !isHist {
 				return fmt.Errorf("file %d: object key %q is not a base file key", i, obj.String())
 			}
-			if _, isFile := parsed.(FileObject); !isFile {
+			fileObj, isFile := parsed.(FileObject)
+			if !isFile {
 				return fmt.Errorf("file %d: object key %q is not a base file key", i, obj.String())
+			}
+			if fileObj.Shard != m.ShardID {
+				return fmt.Errorf("file %d: object key shard %q does not match manifest shard %q", i, fileObj.Shard, m.ShardID)
+			}
+			if !bytes.Equal(fileObj.Hash[:], f.SHA256[:16]) {
+				return fmt.Errorf("file %d: object key hash %x does not match file sha256 prefix %x", i, fileObj.Hash, f.SHA256[:16])
 			}
 		}
 	}

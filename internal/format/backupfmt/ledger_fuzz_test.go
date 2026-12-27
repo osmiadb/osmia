@@ -71,7 +71,7 @@ func FuzzDecodeLogItem(f *testing.F) {
 		backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: id1, Current: h1},
 		backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: testItemID(f, 2), WrittenAt: 2, Identity: id2, Current: h2,
-			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 3}), Floor: opt.Some(fl),
+			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: testCommitID(f, "c1"), ToTime: 3}), Floor: opt.Some(fl),
 		},
 		backupfmt.CloseItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 3), WrittenAt: 3, Identity: id2, Current: h2, Floor: fl, Retention: 100},
 	} {
@@ -115,13 +115,21 @@ func FuzzDecodeCommit(f *testing.F) {
 		f.Fatal(err)
 	}
 	for _, c := range []backupfmt.Commit{
-		{Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 1, Bases: backupfmt.NoBases{}, Nonce: testNonce(f, 1)},
+		{Version: backupfmt.CommitVersion, Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 1, Bases: backupfmt.NoBases{}, Nonce: testNonce(f, 1)},
 		{
-			Place: backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(testCommitID(f, "c1")),
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(testCommitID(f, "c1")),
 			BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 2, Restorable: true,
 			WAL:   []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 2, Payload: backupfmt.ObjectWAL{Key: walKey}}},
 			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{ShardID: "meta", Manifest: fileKey, WalFrom: backupfmt.Place{History: 1, Seq: 1}}}}},
 			Nonce: testNonce(f, 2),
+		},
+		{
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 3}, PreviousCommitID: opt.Some(testCommitID(f, "c2")),
+			BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 3, Restorable: true,
+			Bases: backupfmt.BasesAt{Seq: 2},
+			Nonce: testNonce(f, 3),
 		},
 	} {
 		b, err := backupfmt.EncodeCommit(c)
@@ -165,14 +173,14 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 	}
 	st := backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: dh, Current: h1}
 	b, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Version: backupfmt.BackupRecordVersion,
 		Histories: []backupfmt.LocalHistory{{
 			URL:         "file:///b",
 			LastItem:    opt.Some(backupfmt.KnownItem{Index: 1, Item: st}),
 			PendingItem: opt.Some(st),
 			LastCommit:  opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
 		}},
-		Source:   opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
-		Takeover: true,
+		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
 	})
 	if err != nil {
 		f.Fatal(err)

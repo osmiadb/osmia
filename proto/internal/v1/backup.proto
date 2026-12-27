@@ -150,7 +150,11 @@ message LogFloor {
   LogPlace closed = 1;
   // The first commit that a restore can choose.
   LogPlace oldest = 2;
-  // The oldest time that a restore takes, in nanoseconds since the Unix epoch.
+  // The first time that the search maps to oldest, in nanoseconds since the
+  // Unix epoch: one nanosecond after the cut of the commit before it. When
+  // oldest is the first commit of a history with an open parent, it is the cut
+  // time of oldest. When oldest is the first commit of a history and no parent
+  // history is open, it is the latest cut time of its bases.
   optional int64 oldest_time_unix_nano = 3;
 }
 
@@ -162,6 +166,9 @@ message LogCut {
   bytes commit_id = 3;
   optional int64 to_time_unix_nano = 4;
 }
+
+// NoBases indicates that no commit up to this one has published base state.
+message NoBases {}
 
 // LedgerCommit decides what a destination holds after it. A file that no
 // commit names does not exist for a reader. Its ID is the SHA-256 of its bytes.
@@ -183,15 +190,21 @@ message LedgerCommit {
   LogPlace last_restorable = 7;
   repeated ShardEnd ends = 8;
   repeated CommitWal wal = 9;
-  // Either new base state stored in this commit or the commit number holding it.
+  // Either new base state stored in this commit, the commit number holding it,
+  // or no_bases when no commit up to this one has published base state.
   oneof bases {
     BaseState new_state = 10;
     uint64 state_seq = 11;
+    // Skip: an old binary never reads a LedgerCommit written with no_bases.
+    NoBases no_bases = 14;
   }
   // 16 random bytes of this commit. Two copies of a running machine have the
   // same process, and without these bytes they could make the same commit, and
   // both take it for their own.
   bytes nonce = 12;
+  // The version of the format. The current version is 1.
+  // Skip: an old binary never reads a LedgerCommit written with version.
+  uint32 version = 13;
 }
 
 // ShardEnd records the shipped tail of one shard at a commit.
@@ -243,9 +256,11 @@ message BackupRecord {
   repeated LocalHistory histories = 1;
   // The history that a restored data directory comes from.
   BackupSource source = 2;
-  // Set while a takeover of this data directory is not finished. The first
-  // history is then the one that the takeover makes.
-  bool takeover = 3;
+  reserved 3;
+  reserved "takeover";
+  // The version of the format. The current version is 1.
+  // Skip: an old binary never reads a BackupRecord written with version.
+  uint32 version = 4;
 }
 
 // BackupSource names a history and the point of it that a data directory has.

@@ -793,7 +793,11 @@ type LogFloor struct {
 	Closed *LogPlace `protobuf:"bytes,1,opt,name=closed,proto3" json:"closed,omitempty"`
 	// The first commit that a restore can choose.
 	Oldest *LogPlace `protobuf:"bytes,2,opt,name=oldest,proto3" json:"oldest,omitempty"`
-	// The oldest time that a restore takes, in nanoseconds since the Unix epoch.
+	// The first time that the search maps to oldest, in nanoseconds since the
+	// Unix epoch: one nanosecond after the cut of the commit before it. When
+	// oldest is the first commit of a history with an open parent, it is the cut
+	// time of oldest. When oldest is the first commit of a history and no parent
+	// history is open, it is the latest cut time of its bases.
 	OldestTimeUnixNano *int64 `protobuf:"varint,3,opt,name=oldest_time_unix_nano,json=oldestTimeUnixNano,proto3,oneof" json:"oldest_time_unix_nano,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -920,6 +924,43 @@ func (x *LogCut) GetToTimeUnixNano() int64 {
 	return 0
 }
 
+// NoBases indicates that no commit up to this one has published base state.
+type NoBases struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NoBases) Reset() {
+	*x = NoBases{}
+	mi := &file_internal_v1_backup_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NoBases) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NoBases) ProtoMessage() {}
+
+func (x *NoBases) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NoBases.ProtoReflect.Descriptor instead.
+func (*NoBases) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{11}
+}
+
 // LedgerCommit decides what a destination holds after it. A file that no
 // commit names does not exist for a reader. Its ID is the SHA-256 of its bytes.
 type LedgerCommit struct {
@@ -941,24 +982,29 @@ type LedgerCommit struct {
 	LastRestorable *LogPlace    `protobuf:"bytes,7,opt,name=last_restorable,json=lastRestorable,proto3" json:"last_restorable,omitempty"`
 	Ends           []*ShardEnd  `protobuf:"bytes,8,rep,name=ends,proto3" json:"ends,omitempty"`
 	Wal            []*CommitWal `protobuf:"bytes,9,rep,name=wal,proto3" json:"wal,omitempty"`
-	// Either new base state stored in this commit or the commit number holding it.
+	// Either new base state stored in this commit, the commit number holding it,
+	// or no_bases when no commit up to this one has published base state.
 	//
 	// Types that are valid to be assigned to Bases:
 	//
 	//	*LedgerCommit_NewState
 	//	*LedgerCommit_StateSeq
+	//	*LedgerCommit_NoBases
 	Bases isLedgerCommit_Bases `protobuf_oneof:"bases"`
 	// 16 random bytes of this commit. Two copies of a running machine have the
 	// same process, and without these bytes they could make the same commit, and
 	// both take it for their own.
-	Nonce         []byte `protobuf:"bytes,12,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	Nonce []byte `protobuf:"bytes,12,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	// The version of the format. The current version is 1.
+	// Skip: an old binary never reads a LedgerCommit written with version.
+	Version       uint32 `protobuf:"varint,13,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LedgerCommit) Reset() {
 	*x = LedgerCommit{}
-	mi := &file_internal_v1_backup_proto_msgTypes[11]
+	mi := &file_internal_v1_backup_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -970,7 +1016,7 @@ func (x *LedgerCommit) String() string {
 func (*LedgerCommit) ProtoMessage() {}
 
 func (x *LedgerCommit) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[11]
+	mi := &file_internal_v1_backup_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -983,7 +1029,7 @@ func (x *LedgerCommit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LedgerCommit.ProtoReflect.Descriptor instead.
 func (*LedgerCommit) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{11}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *LedgerCommit) GetPlace() *LogPlace {
@@ -1074,11 +1120,27 @@ func (x *LedgerCommit) GetStateSeq() uint64 {
 	return 0
 }
 
+func (x *LedgerCommit) GetNoBases() *NoBases {
+	if x != nil {
+		if x, ok := x.Bases.(*LedgerCommit_NoBases); ok {
+			return x.NoBases
+		}
+	}
+	return nil
+}
+
 func (x *LedgerCommit) GetNonce() []byte {
 	if x != nil {
 		return x.Nonce
 	}
 	return nil
+}
+
+func (x *LedgerCommit) GetVersion() uint32 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
 }
 
 type isLedgerCommit_Bases interface {
@@ -1093,9 +1155,16 @@ type LedgerCommit_StateSeq struct {
 	StateSeq uint64 `protobuf:"varint,11,opt,name=state_seq,json=stateSeq,proto3,oneof"`
 }
 
+type LedgerCommit_NoBases struct {
+	// Skip: an old binary never reads a LedgerCommit written with no_bases.
+	NoBases *NoBases `protobuf:"bytes,14,opt,name=no_bases,json=noBases,proto3,oneof"`
+}
+
 func (*LedgerCommit_NewState) isLedgerCommit_Bases() {}
 
 func (*LedgerCommit_StateSeq) isLedgerCommit_Bases() {}
+
+func (*LedgerCommit_NoBases) isLedgerCommit_Bases() {}
 
 // ShardEnd records the shipped tail of one shard at a commit.
 type ShardEnd struct {
@@ -1113,7 +1182,7 @@ type ShardEnd struct {
 
 func (x *ShardEnd) Reset() {
 	*x = ShardEnd{}
-	mi := &file_internal_v1_backup_proto_msgTypes[12]
+	mi := &file_internal_v1_backup_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1125,7 +1194,7 @@ func (x *ShardEnd) String() string {
 func (*ShardEnd) ProtoMessage() {}
 
 func (x *ShardEnd) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[12]
+	mi := &file_internal_v1_backup_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1138,7 +1207,7 @@ func (x *ShardEnd) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardEnd.ProtoReflect.Descriptor instead.
 func (*ShardEnd) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{12}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ShardEnd) GetShardId() string {
@@ -1188,7 +1257,7 @@ type CommitWal struct {
 
 func (x *CommitWal) Reset() {
 	*x = CommitWal{}
-	mi := &file_internal_v1_backup_proto_msgTypes[13]
+	mi := &file_internal_v1_backup_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1200,7 +1269,7 @@ func (x *CommitWal) String() string {
 func (*CommitWal) ProtoMessage() {}
 
 func (x *CommitWal) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[13]
+	mi := &file_internal_v1_backup_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1213,7 +1282,7 @@ func (x *CommitWal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitWal.ProtoReflect.Descriptor instead.
 func (*CommitWal) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{13}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *CommitWal) GetShardId() string {
@@ -1288,7 +1357,7 @@ type BaseState struct {
 
 func (x *BaseState) Reset() {
 	*x = BaseState{}
-	mi := &file_internal_v1_backup_proto_msgTypes[14]
+	mi := &file_internal_v1_backup_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1300,7 +1369,7 @@ func (x *BaseState) String() string {
 func (*BaseState) ProtoMessage() {}
 
 func (x *BaseState) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[14]
+	mi := &file_internal_v1_backup_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1313,7 +1382,7 @@ func (x *BaseState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BaseState.ProtoReflect.Descriptor instead.
 func (*BaseState) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{14}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *BaseState) GetBases() []*ShardBase {
@@ -1343,7 +1412,7 @@ type ShardBase struct {
 
 func (x *ShardBase) Reset() {
 	*x = ShardBase{}
-	mi := &file_internal_v1_backup_proto_msgTypes[15]
+	mi := &file_internal_v1_backup_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1355,7 +1424,7 @@ func (x *ShardBase) String() string {
 func (*ShardBase) ProtoMessage() {}
 
 func (x *ShardBase) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[15]
+	mi := &file_internal_v1_backup_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1368,7 +1437,7 @@ func (x *ShardBase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardBase.ProtoReflect.Descriptor instead.
 func (*ShardBase) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{15}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ShardBase) GetShardId() string {
@@ -1427,16 +1496,16 @@ type BackupRecord struct {
 	Histories []*LocalHistory        `protobuf:"bytes,1,rep,name=histories,proto3" json:"histories,omitempty"`
 	// The history that a restored data directory comes from.
 	Source *BackupSource `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
-	// Set while a takeover of this data directory is not finished. The first
-	// history is then the one that the takeover makes.
-	Takeover      bool `protobuf:"varint,3,opt,name=takeover,proto3" json:"takeover,omitempty"`
+	// The version of the format. The current version is 1.
+	// Skip: an old binary never reads a BackupRecord written with version.
+	Version       uint32 `protobuf:"varint,4,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BackupRecord) Reset() {
 	*x = BackupRecord{}
-	mi := &file_internal_v1_backup_proto_msgTypes[16]
+	mi := &file_internal_v1_backup_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1448,7 +1517,7 @@ func (x *BackupRecord) String() string {
 func (*BackupRecord) ProtoMessage() {}
 
 func (x *BackupRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[16]
+	mi := &file_internal_v1_backup_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1461,7 +1530,7 @@ func (x *BackupRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupRecord.ProtoReflect.Descriptor instead.
 func (*BackupRecord) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{16}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *BackupRecord) GetHistories() []*LocalHistory {
@@ -1478,11 +1547,11 @@ func (x *BackupRecord) GetSource() *BackupSource {
 	return nil
 }
 
-func (x *BackupRecord) GetTakeover() bool {
+func (x *BackupRecord) GetVersion() uint32 {
 	if x != nil {
-		return x.Takeover
+		return x.Version
 	}
-	return false
+	return 0
 }
 
 // BackupSource names a history and the point of it that a data directory has.
@@ -1498,7 +1567,7 @@ type BackupSource struct {
 
 func (x *BackupSource) Reset() {
 	*x = BackupSource{}
-	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	mi := &file_internal_v1_backup_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1510,7 +1579,7 @@ func (x *BackupSource) String() string {
 func (*BackupSource) ProtoMessage() {}
 
 func (x *BackupSource) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	mi := &file_internal_v1_backup_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1523,7 +1592,7 @@ func (x *BackupSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupSource.ProtoReflect.Descriptor instead.
 func (*BackupSource) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{17}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *BackupSource) GetDatabaseId() []byte {
@@ -1558,7 +1627,7 @@ type KnownItem struct {
 
 func (x *KnownItem) Reset() {
 	*x = KnownItem{}
-	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	mi := &file_internal_v1_backup_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1570,7 +1639,7 @@ func (x *KnownItem) String() string {
 func (*KnownItem) ProtoMessage() {}
 
 func (x *KnownItem) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	mi := &file_internal_v1_backup_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1583,7 +1652,7 @@ func (x *KnownItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KnownItem.ProtoReflect.Descriptor instead.
 func (*KnownItem) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{18}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *KnownItem) GetIndex() uint64 {
@@ -1611,7 +1680,7 @@ type CommitRef struct {
 
 func (x *CommitRef) Reset() {
 	*x = CommitRef{}
-	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	mi := &file_internal_v1_backup_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1623,7 +1692,7 @@ func (x *CommitRef) String() string {
 func (*CommitRef) ProtoMessage() {}
 
 func (x *CommitRef) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	mi := &file_internal_v1_backup_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1636,7 +1705,7 @@ func (x *CommitRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitRef.ProtoReflect.Descriptor instead.
 func (*CommitRef) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{19}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *CommitRef) GetSeq() uint64 {
@@ -1673,7 +1742,7 @@ type LocalHistory struct {
 
 func (x *LocalHistory) Reset() {
 	*x = LocalHistory{}
-	mi := &file_internal_v1_backup_proto_msgTypes[20]
+	mi := &file_internal_v1_backup_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1685,7 +1754,7 @@ func (x *LocalHistory) String() string {
 func (*LocalHistory) ProtoMessage() {}
 
 func (x *LocalHistory) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[20]
+	mi := &file_internal_v1_backup_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1698,7 +1767,7 @@ func (x *LocalHistory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocalHistory.ProtoReflect.Descriptor instead.
 func (*LocalHistory) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{20}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *LocalHistory) GetUrl() string {
@@ -1816,7 +1885,8 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x1b\n" +
 	"\tcommit_id\x18\x03 \x01(\fR\bcommitId\x12.\n" +
 	"\x11to_time_unix_nano\x18\x04 \x01(\x03H\x00R\x0etoTimeUnixNano\x88\x01\x01B\x14\n" +
-	"\x12_to_time_unix_nano\"\xa4\x04\n" +
+	"\x12_to_time_unix_nano\"\t\n" +
+	"\aNoBases\"\xf1\x04\n" +
 	"\fLedgerCommit\x12+\n" +
 	"\x05place\x18\x01 \x01(\v2\x15.internal.v1.LogPlaceR\x05place\x12,\n" +
 	"\x12previous_commit_id\x18\x02 \x01(\fR\x10previousCommitId\x12\x19\n" +
@@ -1831,8 +1901,10 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x03wal\x18\t \x03(\v2\x16.internal.v1.CommitWalR\x03wal\x125\n" +
 	"\tnew_state\x18\n" +
 	" \x01(\v2\x16.internal.v1.BaseStateH\x00R\bnewState\x12\x1d\n" +
-	"\tstate_seq\x18\v \x01(\x04H\x00R\bstateSeq\x12\x14\n" +
-	"\x05nonce\x18\f \x01(\fR\x05nonceB\a\n" +
+	"\tstate_seq\x18\v \x01(\x04H\x00R\bstateSeq\x121\n" +
+	"\bno_bases\x18\x0e \x01(\v2\x14.internal.v1.NoBasesH\x00R\anoBases\x12\x14\n" +
+	"\x05nonce\x18\f \x01(\fR\x05nonce\x12\x18\n" +
+	"\aversion\x18\r \x01(\rR\aversionB\a\n" +
 	"\x05basesB\x15\n" +
 	"\x13_cut_time_unix_nanoB\r\n" +
 	"\v_restorable\"\xc0\x01\n" +
@@ -1865,11 +1937,11 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x0f_checkpoint_lsnB\x15\n" +
 	"\x13_cut_time_unix_nanoB\r\n" +
 	"\v_live_bytesB\x15\n" +
-	"\x13_taken_at_unix_nano\"\x96\x01\n" +
+	"\x13_taken_at_unix_nano\"\xa4\x01\n" +
 	"\fBackupRecord\x127\n" +
 	"\thistories\x18\x01 \x03(\v2\x19.internal.v1.LocalHistoryR\thistories\x121\n" +
-	"\x06source\x18\x02 \x01(\v2\x19.internal.v1.BackupSourceR\x06source\x12\x1a\n" +
-	"\btakeover\x18\x03 \x01(\bR\btakeover\"\x89\x01\n" +
+	"\x06source\x18\x02 \x01(\v2\x19.internal.v1.BackupSourceR\x06source\x12\x18\n" +
+	"\aversion\x18\x04 \x01(\rR\aversionJ\x04\b\x03\x10\x04R\btakeover\"\x89\x01\n" +
 	"\fBackupSource\x12\x1f\n" +
 	"\vdatabase_id\x18\x01 \x01(\fR\n" +
 	"databaseId\x121\n" +
@@ -1907,7 +1979,7 @@ func file_internal_v1_backup_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_internal_v1_backup_proto_goTypes = []any{
 	(LogKind)(0),           // 0: internal.v1.LogKind
 	(*Marker)(nil),         // 1: internal.v1.Marker
@@ -1921,16 +1993,17 @@ var file_internal_v1_backup_proto_goTypes = []any{
 	(*LogPlace)(nil),       // 9: internal.v1.LogPlace
 	(*LogFloor)(nil),       // 10: internal.v1.LogFloor
 	(*LogCut)(nil),         // 11: internal.v1.LogCut
-	(*LedgerCommit)(nil),   // 12: internal.v1.LedgerCommit
-	(*ShardEnd)(nil),       // 13: internal.v1.ShardEnd
-	(*CommitWal)(nil),      // 14: internal.v1.CommitWal
-	(*BaseState)(nil),      // 15: internal.v1.BaseState
-	(*ShardBase)(nil),      // 16: internal.v1.ShardBase
-	(*BackupRecord)(nil),   // 17: internal.v1.BackupRecord
-	(*BackupSource)(nil),   // 18: internal.v1.BackupSource
-	(*KnownItem)(nil),      // 19: internal.v1.KnownItem
-	(*CommitRef)(nil),      // 20: internal.v1.CommitRef
-	(*LocalHistory)(nil),   // 21: internal.v1.LocalHistory
+	(*NoBases)(nil),        // 12: internal.v1.NoBases
+	(*LedgerCommit)(nil),   // 13: internal.v1.LedgerCommit
+	(*ShardEnd)(nil),       // 14: internal.v1.ShardEnd
+	(*CommitWal)(nil),      // 15: internal.v1.CommitWal
+	(*BaseState)(nil),      // 16: internal.v1.BaseState
+	(*ShardBase)(nil),      // 17: internal.v1.ShardBase
+	(*BackupRecord)(nil),   // 18: internal.v1.BackupRecord
+	(*BackupSource)(nil),   // 19: internal.v1.BackupSource
+	(*KnownItem)(nil),      // 20: internal.v1.KnownItem
+	(*CommitRef)(nil),      // 21: internal.v1.CommitRef
+	(*LocalHistory)(nil),   // 22: internal.v1.LocalHistory
 }
 var file_internal_v1_backup_proto_depIdxs = []int32{
 	2,  // 0: internal.v1.BaseManifest.files:type_name -> internal.v1.BaseFile
@@ -1944,24 +2017,25 @@ var file_internal_v1_backup_proto_depIdxs = []int32{
 	8,  // 8: internal.v1.LogCut.history:type_name -> internal.v1.LogHistory
 	9,  // 9: internal.v1.LedgerCommit.place:type_name -> internal.v1.LogPlace
 	9,  // 10: internal.v1.LedgerCommit.last_restorable:type_name -> internal.v1.LogPlace
-	13, // 11: internal.v1.LedgerCommit.ends:type_name -> internal.v1.ShardEnd
-	14, // 12: internal.v1.LedgerCommit.wal:type_name -> internal.v1.CommitWal
-	15, // 13: internal.v1.LedgerCommit.new_state:type_name -> internal.v1.BaseState
-	16, // 14: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
-	9,  // 15: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
-	21, // 16: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
-	18, // 17: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
-	8,  // 18: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
-	11, // 19: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
-	7,  // 20: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
-	19, // 21: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
-	7,  // 22: internal.v1.LocalHistory.pending_item:type_name -> internal.v1.LogItem
-	20, // 23: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
-	24, // [24:24] is the sub-list for method output_type
-	24, // [24:24] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	14, // 11: internal.v1.LedgerCommit.ends:type_name -> internal.v1.ShardEnd
+	15, // 12: internal.v1.LedgerCommit.wal:type_name -> internal.v1.CommitWal
+	16, // 13: internal.v1.LedgerCommit.new_state:type_name -> internal.v1.BaseState
+	12, // 14: internal.v1.LedgerCommit.no_bases:type_name -> internal.v1.NoBases
+	17, // 15: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
+	9,  // 16: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
+	22, // 17: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
+	19, // 18: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
+	8,  // 19: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
+	11, // 20: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
+	7,  // 21: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
+	20, // 22: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
+	7,  // 23: internal.v1.LocalHistory.pending_item:type_name -> internal.v1.LogItem
+	21, // 24: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
+	25, // [25:25] is the sub-list for method output_type
+	25, // [25:25] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_backup_proto_init() }
@@ -1973,23 +2047,24 @@ func file_internal_v1_backup_proto_init() {
 	file_internal_v1_backup_proto_msgTypes[6].OneofWrappers = []any{}
 	file_internal_v1_backup_proto_msgTypes[9].OneofWrappers = []any{}
 	file_internal_v1_backup_proto_msgTypes[10].OneofWrappers = []any{}
-	file_internal_v1_backup_proto_msgTypes[11].OneofWrappers = []any{
+	file_internal_v1_backup_proto_msgTypes[12].OneofWrappers = []any{
 		(*LedgerCommit_NewState)(nil),
 		(*LedgerCommit_StateSeq)(nil),
+		(*LedgerCommit_NoBases)(nil),
 	}
-	file_internal_v1_backup_proto_msgTypes[12].OneofWrappers = []any{}
-	file_internal_v1_backup_proto_msgTypes[13].OneofWrappers = []any{
+	file_internal_v1_backup_proto_msgTypes[13].OneofWrappers = []any{}
+	file_internal_v1_backup_proto_msgTypes[14].OneofWrappers = []any{
 		(*CommitWal_Frames)(nil),
 		(*CommitWal_Object)(nil),
 	}
-	file_internal_v1_backup_proto_msgTypes[15].OneofWrappers = []any{}
+	file_internal_v1_backup_proto_msgTypes[16].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_backup_proto_rawDesc), len(file_internal_v1_backup_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   21,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -140,9 +141,11 @@ type rawField struct {
 	id     catalog.ColumnID
 	hdrLen uint8 // byte offset of payload inside raw
 	null   bool
+	isMark bool
 }
 
-func (f rawField) payload() []byte { return f.raw[f.hdrLen:] }
+func (f rawField) payload() []byte              { return f.raw[f.hdrLen:] }
+func (f rawField) mark() (rowvalue.Mark, error) { return rowvalue.DecodeMark(f.payload()) }
 
 // Stored holds the validated framing of a decoded table_row KV entry (including
 // dropped columns) while distinguishing absent HasOriginDefault columns.
@@ -158,6 +161,7 @@ type Stored struct {
 	rest     []byte // user-column bytes after any internal row ID prefix
 	rowID    ids.RowID
 	missing  []catalog.ColumnID
+	marks    []ColumnMark
 	fieldCnt int
 }
 
@@ -166,6 +170,29 @@ func (s Stored) RowID() ids.RowID { return s.rowID }
 
 // Missing returns the sorted column IDs of absent HasOriginDefault columns.
 func (s Stored) Missing() []catalog.ColumnID { return s.missing }
+
+// Marks returns all decoded external cell marks in ascending column ID order
+// (including marks of dropped or StageDeleteOnly columns).
+func (s Stored) Marks() []ColumnMark { return s.marks }
+
+// Mark returns the external cell mark for column id, or false when inline,
+// NULL, or absent.
+func (s Stored) Mark(id catalog.ColumnID) (rowvalue.Mark, bool) {
+	return findColumnMark(s.marks, id)
+}
+
+func findColumnMark(marks []ColumnMark, id catalog.ColumnID) (rowvalue.Mark, bool) {
+	if len(marks) == 0 {
+		return rowvalue.Mark{}, false
+	}
+	i, ok := slices.BinarySearchFunc(marks, id, func(m ColumnMark, target catalog.ColumnID) int {
+		return cmp.Compare(m.ColumnID, target)
+	})
+	if !ok {
+		return rowvalue.Mark{}, false
+	}
+	return marks[i].Mark, true
+}
 
 func findRawField(fields []rawField, id catalog.ColumnID) (rawField, bool) {
 	i, ok := slices.BinarySearchFunc(fields, id, func(f rawField, target catalog.ColumnID) int {
@@ -188,16 +215,34 @@ func (s Stored) validate(need Need) error {
 	return nil
 }
 
-func (s Stored) decodeFieldValue(pos int, null bool, payload []byte, need Need) (types.Value, error) {
+func (s Stored) decodeFieldValue(pos int, f rowvalue.Field, look Lookup, need Need) (types.Value, error) {
 	c := s.def.Columns[pos]
 	var (
 		v   types.Value
 		err error
 	)
-	if need.Level(pos) != NeedNone {
-		v, err = decodeField(c, null, payload)
+	if f.IsMark() {
+		m, merr := rowvalue.DecodeMark(f.Payload)
+		if merr != nil {
+			return types.Value{}, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", s.def.ID, c.Name, merr)
+		}
+		if need.Level(pos) == NeedValue {
+			ck, kerr := rowvalue.CellKey(s.key, uint32(c.ID))
+			if kerr != nil {
+				return types.Value{}, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", s.def.ID, c.Name, kerr)
+			}
+			payload, lerr := loadCell(look, ck, m)
+			if lerr != nil {
+				return types.Value{}, lerr
+			}
+			v, err = decodeField(c, false, payload)
+		} else {
+			return types.HoleValue(int(m.MemorySize)), nil
+		}
+	} else if need.Level(pos) != NeedNone {
+		v, err = decodeField(c, f.IsNull(), f.Payload)
 	} else {
-		v, err = omittedFieldValue(c, null, payload)
+		v, err = omittedFieldValue(c, f.IsNull(), f.Payload)
 	}
 	if err != nil {
 		return types.Value{}, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", s.def.ID, c.Name, err)
@@ -223,8 +268,10 @@ func (s Stored) fillMissing(values []types.Value, need Need) {
 // plain Row without cloning value bytes or allocating raw-field metadata.
 // Columns outside need hold a hole Value carrying their exact memory size in
 // test builds with holes enabled (and their decoded value in release builds).
+// Marked columns whose cell is not loaded (NeedNone or NeedCompare) hold a
+// hole Value carrying the mark's memorySize in every build.
 // Key and tenant columns are always decoded.
-func (s Stored) ReadRow(_ Lookup, need Need) (Row, error) {
+func (s Stored) ReadRow(look Lookup, need Need) (Row, error) {
 	if err := s.validate(need); err != nil {
 		return Row{}, err
 	}
@@ -236,19 +283,19 @@ func (s Stored) ReadRow(_ Lookup, need Need) (Row, error) {
 	next := 0
 	var last uint64
 	for rest := s.rest; len(rest) > 0; {
-		f, after, err := cutField(s.rest, rest, last)
+		f, after, err := rowvalue.CutField(s.rest, rest, last)
 		if err != nil {
 			return Row{}, fmt.Errorf("decode the value of a row of the table %d: %w", s.def.ID, err)
 		}
-		last, rest = f.id, after
-		for next < len(byID) && uint64(byID[next].id) < f.id {
+		last, rest = f.ID, after
+		for next < len(byID) && uint64(byID[next].id) < f.ID {
 			next++
 		}
-		if next >= len(byID) || uint64(byID[next].id) != f.id {
+		if next >= len(byID) || uint64(byID[next].id) != f.ID {
 			continue
 		}
 		pos := byID[next].pos
-		v, err := s.decodeFieldValue(pos, f.header == 0, f.payload, need)
+		v, err := s.decodeFieldValue(pos, f, look, need)
 		if err != nil {
 			return Row{}, err
 		}
@@ -262,8 +309,10 @@ func (s Stored) ReadRow(_ Lookup, need Need) (Row, error) {
 // KVRow that owns cloned copies of its key and raw field bytes for EncodeFrom.
 // Columns outside need hold a hole Value carrying their exact memory size in
 // test builds with holes enabled (and their decoded value in release builds).
+// Marked columns whose cell is not loaded (NeedNone or NeedCompare) hold a
+// hole Value carrying the mark's memorySize in every build.
 // Key and tenant columns are always decoded.
-func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
+func (s Stored) Row(look Lookup, need Need) (KVRow, error) {
 	if err := s.validate(need); err != nil {
 		return KVRow{}, err
 	}
@@ -281,35 +330,37 @@ func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
 	next := 0
 	var last uint64
 	for rest := ownedRest; len(rest) > 0; {
-		start := rest
-		f, after, err := cutField(ownedRest, rest, last)
+		f, after, err := rowvalue.CutField(ownedRest, rest, last)
 		if err != nil {
 			return KVRow{}, fmt.Errorf("decode the value of a row of the table %d: %w", s.def.ID, err)
 		}
-		rawBytes := start[:len(start)-len(after)]
-		hdrLen := len(rawBytes) - len(f.payload)
-		last, rest = f.id, after
-		for next < len(byID) && uint64(byID[next].id) < f.id {
+		hdrLen := len(f.Raw) - len(f.Payload)
+		last, rest = f.ID, after
+		for next < len(byID) && uint64(byID[next].id) < f.ID {
 			next++
 		}
-		if next < len(byID) && uint64(byID[next].id) == f.id {
+		if next < len(byID) && uint64(byID[next].id) == f.ID {
 			pos := byID[next].pos
-			v, err := s.decodeFieldValue(pos, f.header == 0, f.payload, need)
+			v, err := s.decodeFieldValue(pos, f, look, need)
 			if err != nil {
 				return KVRow{}, err
 			}
 			values[pos] = v
 		}
 		raw = append(raw, rawField{
-			raw:    rawBytes,
-			id:     catalog.ColumnID(f.id),
+			raw:    f.Raw,
+			id:     catalog.ColumnID(f.ID),
 			hdrLen: uint8(hdrLen),
-			null:   f.header == 0,
+			null:   f.IsNull(),
+			isMark: f.IsMark(),
 		})
 	}
 	s.fillMissing(values, need)
+	row := newRow(values, ownedKey, s.rowID, false, nil).WithMissing(s.missing)
+	row.marks = s.marks
 	return KVRow{
-		row:   newRow(values, ownedKey, s.rowID, false, nil).WithMissing(s.missing),
+		def:   s.def,
+		row:   row,
 		raw:   raw,
 		valid: true,
 	}, nil
@@ -321,9 +372,19 @@ func (s Stored) Row(_ Lookup, need Need) (KVRow, error) {
 // and covering-index rows from being passed as rowwrite.Change.Old at compile
 // time.
 type KVRow struct {
+	def   *catalog.Table
 	row   Row
 	raw   []rawField
 	valid bool
+}
+
+// Marks returns all external cell marks on k in ascending column ID order
+// (preserved across WithoutRaw so DELETE and UPDATE clean up orphan cells).
+func (k KVRow) Marks() []ColumnMark { return k.row.marks }
+
+// Mark returns the external cell mark for column id, or false when none exists.
+func (k KVRow) Mark(id catalog.ColumnID) (rowvalue.Mark, bool) {
+	return findColumnMark(k.row.marks, id)
 }
 
 // Row returns the underlying Row value.
@@ -355,6 +416,25 @@ func (k KVRow) WithCursor(cursor []types.Value) KVRow {
 func (k KVRow) WithoutRaw() KVRow {
 	k.raw = nil
 	return k
+}
+
+// Compact returns a copy of k retaining only key, row ID, missing IDs, and the
+// column values marked true in keep, replacing other columns with holes and
+// clearing raw fields and external cell marks.
+func (k KVRow) Compact(keep []bool) KVRow {
+	vals := make([]types.Value, len(k.row.Values))
+	for i, v := range k.row.Values {
+		if i < len(keep) && keep[i] {
+			vals[i] = v
+		} else {
+			vals[i] = types.HoleValue(0)
+		}
+	}
+	return KVRow{
+		def:   k.def,
+		row:   newRow(vals, k.row.key, k.row.rowID, k.row.lacksLate, k.row.cursor).WithMissing(k.row.missing),
+		valid: k.valid,
+	}
 }
 
 func (k KVRow) rawField(id catalog.ColumnID) (rawField, bool) {

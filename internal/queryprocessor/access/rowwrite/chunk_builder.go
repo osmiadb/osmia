@@ -8,7 +8,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -101,7 +103,7 @@ func WriteBackfillIndexRow(tx TableWriter, get func([]byte) ([]byte, bool, error
 			return false, 0, err
 		}
 		rewroteRow = true
-		writeBytes += len(rowKey) + len(newVal)
+		writeBytes += int(account.WriteSize(rowKey, newVal))
 	}
 	if ct.Def.Shared {
 		mapKey, err := tablekey.RowIdMapKey(tableID, kt, rowID)
@@ -144,6 +146,34 @@ func WriteBackfillIndexRow(tx TableWriter, get func([]byte) ([]byte, bool, error
 	}
 	writeBytes += len(revKey) + len(enc.RevVal)
 	return rewroteRow, writeBytes, nil
+}
+
+// WriteBackfillColumnRow writes one column-backfill row rewrite through
+// changeWriter so out-of-line row_cell entries stay paired with table_row.
+// It returns the counted write bytes charged toward BackfillTargetWriteBytes.
+func WriteBackfillColumnRow(tx TableWriter, ct *codec.Table, old codec.KVRow, next *codec.Row) (int, error) {
+	cw, err := newChangeWriter(tx, nil, ct, nil)
+	if err != nil {
+		return 0, err
+	}
+	ops, err := cw.cells(Change{Old: opt.Some(old), New: next}, tableWriterLookup{w: tx}, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	raw := next.Value()
+	if catalog.HasRowIDs(ct.Def) {
+		raw = codec.PrependRowID(raw, old.RowID())
+	}
+	if err := tx.PutRow(next.Key(), raw, &rows{t: ct, from: next.Key()}); err != nil {
+		return 0, err
+	}
+	if err := cw.removeCellOps(ops); err != nil {
+		return 0, err
+	}
+	if err := cw.addCellOps(ops); err != nil {
+		return 0, err
+	}
+	return int(account.WriteSize(next.Key(), raw)), nil
 }
 
 // WriteBackfillUniqueRow writes the unique constraint backfill entry of one

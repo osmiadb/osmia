@@ -120,6 +120,7 @@ var checkInternal = []string{
 	"format/keyspace/streamkey",
 	"format/keyspace/tablekey",
 	"format/logentry",
+	"format/rowvalue",
 	"format/shardmap",
 	"gen/defs/events",
 	"gen/defs/keys",

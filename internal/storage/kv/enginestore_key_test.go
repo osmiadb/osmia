@@ -44,3 +44,37 @@ func TestAWriteOfAKeyLongerThanTheLargestKeyIsRefused(t *testing.T) {
 		}
 	})
 }
+
+func TestMaxKeySize4100RoundTripsAndFlushes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, _ := openOwned(t, vfs.NewMem(), ownerFixed(), func(err error) { t.Errorf("unexpected break: %v", err) })
+		key := bytes.Repeat([]byte{'m'}, base.MaxKeySize)
+		val := []byte("value-4100")
+		var b kv.Batch
+		b.Set(key, val)
+		b.SetApplied([]byte("applied-4100"))
+		if err := s.Write(&b); err != nil {
+			t.Fatalf("Write of %d-byte key failed: %v", len(key), err)
+		}
+		if got, found, err := s.Get(key); err != nil || !found || !bytes.Equal(got, val) {
+			t.Fatalf("Get before flush = (%q, %t, %v), want (%q, true, nil)", got, found, err, val)
+		}
+		flush(t, s)
+		if got, found, err := s.Get(key); err != nil || !found || !bytes.Equal(got, val) {
+			t.Fatalf("Get after flush = (%q, %t, %v), want (%q, true, nil)", got, found, err, val)
+		}
+		var seen [][]byte
+		if err := s.Scan(key, append(bytes.Clone(key), 0x00), func(k, v []byte) error {
+			if !bytes.Equal(k, key) || !bytes.Equal(v, val) {
+				t.Fatalf("Scan got (%d B, %q), want (%d B, %q)", len(k), v, len(key), val)
+			}
+			seen = append(seen, bytes.Clone(k))
+			return nil
+		}); err != nil {
+			t.Fatalf("Scan of %d-byte key failed: %v", len(key), err)
+		}
+		if len(seen) != 1 {
+			t.Fatalf("Scan returned %d keys, want 1", len(seen))
+		}
+	})
+}

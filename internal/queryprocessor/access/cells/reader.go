@@ -6,6 +6,7 @@ package cells
 import (
 	"errors"
 
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -34,12 +35,13 @@ func (r Reader) Lookup(key []byte) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if r.acct != nil {
-		n := len(key) + len(val)
-		if err := r.acct.Pass(n); err != nil {
+		if err := r.acct.Pass(len(key) + len(val)); err != nil {
 			return nil, false, err
 		}
 		if found {
-			r.acct.AddScanBytes(uint64(n))
+			if n := rowvalue.CountedSize(key, val); n > 0 {
+				r.acct.AddScanBytes(uint64(n))
+			}
 		}
 	}
 	return val, found, nil

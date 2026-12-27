@@ -56,6 +56,7 @@ func TestDeriveTracksAlwaysTrackedAndSkipsUntrackedKinds(t *testing.T) {
 		TableJobLease:     false,
 		ActiveDmlJob:      false,
 		JobData:           false,
+		RowCell:           true,
 	})
 	for _, k := range keys.Kinds() {
 		if k == keys.StreamEvent || k == keys.ConsumerState {

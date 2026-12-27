@@ -508,7 +508,7 @@ func drawValue(src *choice.Source, k colpart.Kind) colpart.Value {
 	case k == colpart.KindString:
 		v.String = fmt.Appendf(nil, "s%d", src.IntN(8))
 		if n == 1 {
-			v.String = bytes.Repeat([]byte{byte('a' + src.IntN(26))}, columnar.MaxStringBytes+1+src.IntN(64))
+			v.String = bytes.Repeat([]byte{byte('a' + src.IntN(26))}, colpart.MaxStringBytes+1+src.IntN(64))
 		}
 	default:
 		v.Float64 = float64(src.IntN(1000)-500) / 8
@@ -727,7 +727,7 @@ func (r *smRun) insertMuts(t *smTable, tn, pk string, row smRow) ([]logentry.Mut
 
 func hasOversized(vals map[uint64]colpart.Value) bool {
 	for _, v := range vals {
-		if len(v.String) > columnar.MaxStringBytes {
+		if len(v.String) > colpart.MaxStringBytes {
 			return true
 		}
 	}

@@ -19,8 +19,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
+
+// Compile-time check: the KV engine accepts the 4,096-byte user key limit plus
+// the 4-byte big-endian column ID of a row_cell key.
+const _ = uint(kv.MaxKeySize - (codec.KeyMaxBytes + 4))
 
 // The check of the state of a shard. The State Machine sums the logical
 // state of a View: the keys of the Table / State layer but the keys of the
@@ -112,6 +117,9 @@ func VerifyView(v *statemachine.View) (StateCheck, error) {
 	l, err := v.Digest()
 	if err != nil {
 		return StateCheck{}, err
+	}
+	if err := codec.VerifyRowCells(v.Scan, v.Get); err != nil {
+		return StateCheck{}, fmt.Errorf("check row_cell entries at LSN %d: %w", v.LSN(), err)
 	}
 	p, err := VerifyProjection(v)
 	if err != nil {
@@ -338,7 +346,7 @@ func (t *verifyTenant) mask(rowID ids.RowID, cols []colpart.Column, values []col
 	}
 	for j, c := range cols {
 		has := !known || slices.ContainsFunc(fileCols, func(fc colpart.Column) bool { return fc.ID == c.ID && fc.Kind == c.Kind })
-		if has && c.Kind == colpart.KindString && !values[j].Null && len(values[j].String) > columnar.MaxStringBytes {
+		if has && c.Kind == colpart.KindString && !values[j].Null && (values[j].Oversized || len(values[j].String) > colpart.MaxStringBytes) {
 			has = false
 		}
 		present[j] = has

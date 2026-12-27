@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -570,8 +571,8 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		if err != nil {
 			return err
 		}
-		rowSize := len(rowKey) + len(rowVal)
-		if err := r.w.take(h, t.mapBytes()+int64(rowSize)+probeBytes, t.mapBytes()+int64(rowSize)); err != nil {
+		rowSize := int(rowvalue.CountedSize(rowKey, rowVal))
+		if err := r.w.take(h, t.mapBytes()+int64(rowSize)+probeBytes, t.mapBytes()+int64(len(rowKey)+len(rowVal))); err != nil {
 			return err
 		}
 		if mapKey := tie.mapKeyToRecord(); mapKey != nil {
@@ -595,7 +596,7 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		if !matched {
 			return r.skipUnmatchedTie(h, tie, row.values(), probeBytes)
 		}
-		rowSize := len(t.rowKey) + len(t.rowVal)
+		rowSize := int(rowvalue.CountedSize(t.rowKey, t.rowVal))
 		if err := r.w.take(h, int64(rowSize)+probeBytes, 0); err != nil {
 			return err
 		}
@@ -634,11 +635,11 @@ func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, d
 			if err != nil {
 				return err
 			}
-			rowScanBytes = int64(len(rowKey) + len(rowVal))
-			rowPass = rowScanBytes
+			rowScanBytes = rowvalue.CountedSize(rowKey, rowVal)
+			rowPass = int64(len(rowKey) + len(rowVal))
 		}
 	case rowOriginTie:
-		rowScanBytes = int64(len(t.rowKey) + len(t.rowVal))
+		rowScanBytes = rowvalue.CountedSize(t.rowKey, t.rowVal)
 	}
 	if err := r.w.take(h, mapBytes+rowScanBytes+probeBytes, mapBytes+rowPass); err != nil {
 		return err
@@ -723,8 +724,8 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 	collector := newTieCollector(groupScope, r.w.pkDesc, r.tieCap())
 	for _, sp := range spans {
 		err := r.w.tx.Scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
-			n := len(key) + len(value)
-			if err := r.w.acct.Pass(n); err != nil {
+			n := int(rowvalue.CountedSize(key, value))
+			if err := r.w.acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
 			_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(key, r.origin.Def.TenantTypeID())
@@ -735,7 +736,7 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 				*pullBytes += int64(n)
 				return nil
 			}
-			held := account.BitmapOrderEntryOverhead + len(key) + len(value)
+			held := account.BitmapOrderEntryOverhead + n
 			return collector.offer(pkBytes, held, func() originTie {
 				return rowOriginTie{
 					pkBytes: bytes.Clone(pkBytes),

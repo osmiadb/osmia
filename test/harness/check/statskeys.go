@@ -116,6 +116,7 @@ func statsRuleFor(kind keys.Kind) statsOrCompletedRule {
 		TableJobLease: none,
 		ActiveDmlJob:  none,
 		JobData:       none,
+		RowCell:       none,
 	})
 }
 

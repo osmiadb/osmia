@@ -69,12 +69,12 @@ func TestEmitTableKeyKindsAddsMethodForSyntheticTableKeyKind(t *testing.T) {
 	if !strings.Contains(baseSrc, "type Kinds[T any] interface {\n") {
 		t.Fatalf("base tablekey/zz_generated.go lacks Kinds interface:\n%s", baseSrc)
 	}
-	if strings.Contains(baseSrc, "RowCell() T") {
-		t.Fatal("base tablekey/zz_generated.go unexpectedly declares RowCell() T")
+	if strings.Contains(baseSrc, "RowExtra() T") {
+		t.Fatal("base tablekey/zz_generated.go unexpectedly declares RowExtra() T")
 	}
 
 	synthetic := `kinds {
-  name: "row_cell"
+  name: "row_extra"
   tag: "7e"
   parts: "table ID"
   parts: "tenant ID"
@@ -89,7 +89,7 @@ func TestEmitTableKeyKindsAddsMethodForSyntheticTableKeyKind(t *testing.T) {
 `
 	kl := loadKeyList(t, synthetic)
 	pkgs := maps.Clone(keyPackages)
-	pkgs["row_cell"] = tableKeys
+	pkgs["row_extra"] = tableKeys
 	out, err := emitKeyspaceCodecsFor(kl, pkgs)
 	if err != nil {
 		t.Fatalf("emit synthetic tablekey codecs: %v", err)
@@ -104,12 +104,12 @@ func TestEmitTableKeyKindsAddsMethodForSyntheticTableKeyKind(t *testing.T) {
 		t.Fatalf("generated Kinds interface is unterminated:\n%s", src[start:])
 	}
 	iface := src[start : start+end]
-	if !strings.Contains(iface, "\tRowCell() T") {
-		t.Fatalf("Kinds interface lacks RowCell() T after adding synthetic tablekey kind:\n%s", iface)
+	if !strings.Contains(iface, "\tRowExtra() T") {
+		t.Fatalf("Kinds interface lacks RowExtra() T after adding synthetic tablekey kind:\n%s", iface)
 	}
 	for _, want := range []string{
-		"\t\tk.RowCell(),\n",
-		"case keys.RowCell:\n\t\treturn k.RowCell(), true",
+		"\t\tk.RowExtra(),\n",
+		"case keys.RowExtra:\n\t\treturn k.RowExtra(), true",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("generated tablekey/zz_generated.go lacks %q", want)
@@ -117,12 +117,12 @@ func TestEmitTableKeyKindsAddsMethodForSyntheticTableKeyKind(t *testing.T) {
 	}
 
 	sharedPkgs := maps.Clone(keyPackages)
-	sharedPkgs["row_cell"] = sharedKeys
+	sharedPkgs["row_extra"] = sharedKeys
 	sharedOut, err := emitKeyspaceCodecsFor(kl, sharedPkgs)
 	if err != nil {
 		t.Fatalf("emit synthetic shared codecs: %v", err)
 	}
-	if strings.Contains(string(sharedOut["internal/format/keyspace/tablekey/zz_generated.go"]), "RowCell() T") {
-		t.Fatal("shared kind row_cell must not add a method to tablekey.Kinds")
+	if strings.Contains(string(sharedOut["internal/format/keyspace/tablekey/zz_generated.go"]), "RowExtra() T") {
+		t.Fatal("shared kind row_extra must not add a method to tablekey.Kinds")
 	}
 }

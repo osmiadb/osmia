@@ -38,7 +38,7 @@ func TestRowGroupBuilderResetRetainsCapacityAndClearsState(t *testing.T) {
 		KVBytes:   512,
 		Values: []colpart.Value{
 			{Null: true},
-			{String: bytes.Repeat([]byte("z"), MaxStringBytes+10)},
+			{String: bytes.Repeat([]byte("z"), colpart.MaxStringBytes+10)},
 		},
 	}
 	if err := rg.addRow(oversized, false); err != nil {

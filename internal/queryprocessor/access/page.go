@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -507,7 +508,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 				return errPageStop
 			}
 			if entries == nil {
-				entrySize := int64(len(key) + len(value))
+				entrySize := rowvalue.CountedSize(key, value)
 				if hasLimit && scannedEntries > 0 && res.ScannedBytes+entrySize > limitBytes {
 					res.HasMore = true
 					res.CutOff = true
@@ -516,7 +517,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 				scannedEntries++
 				res.ScannedBytes += entrySize
 				cs.Touch(key)
-				if err := acct.Pass(int(entrySize)); err != nil {
+				if err := acct.Pass(len(key) + len(value)); err != nil {
 					return err
 				}
 				if whereBM != nil {
@@ -582,7 +583,8 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			if err != nil {
 				return err
 			}
-			entrySize := int64(len(key) + len(rowKey) + len(rowVal))
+			rowSize := rowvalue.CountedSize(rowKey, rowVal)
+			entrySize := int64(len(key)) + rowSize
 			if hasLimit && scannedEntries > 0 && res.ScannedBytes+entrySize > limitBytes {
 				res.HasMore = true
 				res.CutOff = true
@@ -591,7 +593,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			scannedEntries++
 			res.ScannedBytes += entrySize
 			cs.Touch(key)
-			if err := acct.Pass(int(entrySize)); err != nil {
+			if err := acct.Pass(len(key) + len(rowKey) + len(rowVal)); err != nil {
 				return err
 			}
 			if whereBM != nil {
@@ -609,7 +611,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			if err := tx.RecordReadKey(src, rowKey); err != nil {
 				return err
 			}
-			mode, err = decodeSendPage(out, reader, t, rowKey, rowVal, entryRowNeed, len(rowKey)+len(rowVal), func(values []types.Value) ([]types.Value, bool, error) {
+			mode, err = decodeSendPage(out, reader, t, rowKey, rowVal, entryRowNeed, int(rowSize), func(values []types.Value) ([]types.Value, bool, error) {
 				cursor, cerr := entries.CursorValues(values, entryVals)
 				if cerr != nil {
 					return nil, false, cerr

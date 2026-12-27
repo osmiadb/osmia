@@ -1,11 +1,12 @@
 package base
 
 // MaxKeySize is the size of the largest key that the Table / State layer
-// writes. The bound of the bytes that a step writes counts this size for the
+// writes: the 4,096-byte user key limit plus a 4-byte column ID for a row_cell
+// key. The bound of the bytes that a step writes counts this size for the
 // keys that a new file holds once more: the smallest and the largest key in
 // the properties of a data file, and the largest key at each level of its
 // index. The storage engine refuses a write of a longer key.
-const MaxKeySize = 4 << 10
+const MaxKeySize = (4 << 10) + 4
 
 // chunkChecksumSize is the size of the checksum of one chunk of a value in a
 // value file.

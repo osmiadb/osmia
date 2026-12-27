@@ -30,6 +30,11 @@ import (
 // of a STRING column.
 const ZoneStringBoundBytes = 64
 
+// MaxStringBytes is the longest STRING value that a column chunk holds. A
+// longer value is oversized: the chunk marks its row, and a reader reads the
+// value from the KV Store.
+const MaxStringBytes = 256
+
 // BoolBound returns the encoding of v in a ZoneMap.
 func BoolBound(v bool) []byte {
 	if v {
@@ -78,15 +83,12 @@ func StringLowerBound(v []byte) []byte {
 	return append([]byte(nil), v[:min(len(v), ZoneStringBoundBytes)]...)
 }
 
-// StringUpperBound returns the Max of a ZoneMap whose greatest value is v.
-// It is v when v has at most ZoneStringBoundBytes bytes. ok is false when no
-// bound of ZoneStringBoundBytes bytes is above v, which only happens when
-// each byte of the prefix is 0xFF, and so never for UTF-8.
-func StringUpperBound(v []byte) (bound []byte, ok bool) {
-	if len(v) <= ZoneStringBoundBytes {
-		return append([]byte(nil), v...), true
-	}
-	p := v[:ZoneStringBoundBytes]
+// StringPrefixUpperBound returns the Max of a ZoneMap for a value whose full
+// bytes are strictly longer than the prefix p (of at most ZoneStringBoundBytes
+// bytes). It raises the last non-0xFF byte of p by one so the bound is above
+// every value starting with p. ok is false when every byte of p is 0xFF.
+func StringPrefixUpperBound(p []byte) (bound []byte, ok bool) {
+	p = p[:min(len(p), ZoneStringBoundBytes)]
 	for i := len(p) - 1; i >= 0; i-- {
 		if p[i] != 0xFF {
 			out := append([]byte(nil), p[:i+1]...)
@@ -95,4 +97,15 @@ func StringUpperBound(v []byte) (bound []byte, ok bool) {
 		}
 	}
 	return nil, false
+}
+
+// StringUpperBound returns the Max of a ZoneMap whose greatest value is v.
+// It is v when v has at most ZoneStringBoundBytes bytes. ok is false when no
+// bound of ZoneStringBoundBytes bytes is above v, which only happens when
+// each byte of the prefix is 0xFF, and so never for UTF-8.
+func StringUpperBound(v []byte) (bound []byte, ok bool) {
+	if len(v) <= ZoneStringBoundBytes {
+		return append([]byte(nil), v...), true
+	}
+	return StringPrefixUpperBound(v[:ZoneStringBoundBytes])
 }

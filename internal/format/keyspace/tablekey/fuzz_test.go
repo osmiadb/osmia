@@ -72,6 +72,14 @@ func FuzzDecodeTableKeys(f *testing.F) {
 		span, err := tablekey.ColumnarMarkSpan(1, tenant.Scope())
 		return span.Start, err
 	})
+	addErr(0, func() ([]byte, error) {
+		rk, err := tablekey.TableRowKey(1, noTenant, []tablekey.Value{tablekey.Int64(7)})
+		if err != nil {
+			return nil, err
+		}
+		return append([]byte{0x2c}, append(rk[1:], 0, 0, 0, 2)...), nil
+	})
+	addErr(1, func() ([]byte, error) { return tablekey.RowCellPrefix(2, tenant) })
 	f.Add(byte(0), []byte{})
 	f.Add(byte(1), []byte{0xff, 0xff})
 
@@ -92,6 +100,16 @@ func fuzzTableKeyDecoders(t *testing.T, data []byte, tenantType uint64, kind tab
 		fuzzcheck.Alloc(t, n, func() { id, tn, rest, err = tablekey.DecodeTableRowPrefix(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalPrefix(t, "table_row prefix", data, rest, func() ([]byte, error) { return tablekey.TableRowPrefix(id, tn) })
+		}
+	}
+	{
+		var id ids.ObjectID
+		var tn keyspace.Tenant
+		var rest []byte
+		var err error
+		fuzzcheck.Alloc(t, n, func() { id, tn, rest, err = tablekey.DecodeRowCellPrefix(data, ids.TenantTypeID(tenantType)) })
+		if err == nil {
+			checkCanonicalPrefix(t, "row_cell prefix", data, rest, func() ([]byte, error) { return tablekey.RowCellPrefix(id, tn) })
 		}
 	}
 	{

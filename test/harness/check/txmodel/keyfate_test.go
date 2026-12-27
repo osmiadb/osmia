@@ -125,6 +125,7 @@ func TestKeyFateCoversDropTruncateAndPurgeRanges(t *testing.T) {
 		tablekey.IndexEntryGroupSpan(tbl.ID),
 		tablekey.UniqueEntryGroupSpan(tbl.ID),
 		tablekey.RowIdMapGroupSpan(tbl.ID),
+		tablekey.RowCellGroupSpan(tbl.ID),
 	}
 	wantDropGroup := slices.Concat(wantRowGroup, []keyspace.Span{
 		tablekey.AutoIncrementGroupSpan(tbl.ID),
@@ -156,6 +157,7 @@ func TestKeyFateCoversDropTruncateAndPurgeRanges(t *testing.T) {
 		mustSpan(tablekey.IndexEntrySpan(tbl.ID, ixID, scope)),
 		mustSpan(tablekey.UniqueEntrySpan(tbl.ID, uID, scope)),
 		mustSpan(tablekey.RowIdMapSpan(tbl.ID, scope)),
+		mustSpan(tablekey.RowCellSpan(tbl.ID, scope)),
 	}
 	gotTruncTenant, err := truncateSpans(layout, tbl, "t1")
 	if err != nil {

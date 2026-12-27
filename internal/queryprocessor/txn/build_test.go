@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -411,5 +412,33 @@ func TestDefinitionChangedNamesTheKindOfTheObject(t *testing.T) {
 		if want := "the definition of the " + kind + " public.ev changed"; !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("DefinitionChanged of a %s = %q, want it to start with %q", objectType, err.Error(), want)
 		}
+	}
+}
+
+// BuildAgain fails when the key of a cell that it forgets does not decode, so
+// the commit does not lose the cell of a row.
+func TestBuildAgainFailsOnACellKeyThatDoesNotDecode(t *testing.T) {
+	tx := New(newSnapshot(3, definition(t, 7, 1)...), &counter{}, request(t))
+	if err := tx.PutRow([]byte("\x7fr1#1"), []byte("columns=1"), shapeRows{def: tableOf(t, 7, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	// A cell key with the column ID 0.
+	for _, span := range catalog.SecondaryRowSpans(7) {
+		if kind, ok := keys.KindOf(span.Start); ok && kind == keys.RowCell {
+			if err := tx.Put(append(slices.Clone(span.Start), 0, 0, 0, 0), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	req, failure, err := tx.Request()
+	if err != nil || failure != nil {
+		t.Fatalf("Request: %v, %v", failure, err)
+	}
+	if err := tx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.BuildAgain(req, newSnapshot(9, definition(t, 7, 2)...), catalog.NewVersions().Take(6), shapes{})
+	if err == nil || !strings.Contains(err.Error(), "decode row_cell key") {
+		t.Errorf("BuildAgain = %v, want the failure to decode the cell key", err)
 	}
 }

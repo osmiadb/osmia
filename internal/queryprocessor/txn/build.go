@@ -10,9 +10,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -80,6 +83,12 @@ import (
 // completes on its snapshot, as a transaction that wrote nothing does: its
 // commit builds nothing again, and a change of a definition is no conflict.
 
+// CellPut is one buffered out-of-line row_cell payload belonging to a RowChange.
+type CellPut struct {
+	ColumnID ids.ColumnID
+	Payload  []byte
+}
+
 // RowChange is the last write of a transaction to the key of a row of one
 // table, which BuildAgain gives a Builder.
 type RowChange struct {
@@ -94,6 +103,9 @@ type RowChange struct {
 	// Step is the batch statement index that wrote this row, or none when
 	// written outside a batch step or by an interactive transaction.
 	Step opt.Val[int]
+	// Cells holds buffered non-deleted row_cell payloads written for Key by
+	// the transaction and removed by forgetTable before BuildAgain runs.
+	Cells []CellPut
 }
 
 // RowWriter takes the writes that a Builder builds again. PutRow and
@@ -835,7 +847,9 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			}
 			t.writes.baseRows[id] = base
 		}
-		t.writes.forgetTable(id, g.changes)
+		if err := t.writes.forgetTable(id, g.changes); err != nil {
+			return nil, err
+		}
 		w := newRebuilt(&t.writes.buffer, touched, &probes, g.changes)
 		if err := b.Rows(base, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
@@ -908,18 +922,41 @@ func sameDefinition(a, b catalog.Descriptor) (bool, error) {
 }
 
 // forgetTable forgets the writes of the rows changes of the table id, and
-// the writes of the entries of its unique constraints and of its indexes and
-// of its row ID map, which the rows gave. The account no longer counts them.
-func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
+// the writes of the entries of its unique constraints and of its indexes,
+// row_cell entries, and row ID map, which the rows gave. Non-deleted row_cell
+// puts are attached to their matching RowChange.Cells so BuildAgain can read
+// transaction-buffered payloads. The account no longer counts the forgotten
+// writes.
+func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) error {
 	for _, ch := range changes {
 		k := string(ch.Key)
 		b.acct.Unwrite(ch.Key, b.writes[k].value)
 		delete(b.writes, k)
 	}
+	var cellMap map[string][]CellPut
+	var rowKeyBuf []byte
 	for _, span := range catalog.SecondaryRowSpans(id) {
 		s := keyspaceSpan(span)
+		isCellSpan := false
+		if kind, ok := keys.KindOf(span.Start); ok && kind == keys.RowCell {
+			isCellSpan = true
+		}
 		for _, k := range b.keys(s) {
-			b.acct.Unwrite([]byte(k), b.writes[k].value)
+			w := b.writes[k]
+			if isCellSpan && !w.deleted && w.value != nil {
+				var colID uint32
+				var err error
+				rowKeyBuf, colID, err = rowvalue.WriteRowKeyFromCellKey(rowKeyBuf, []byte(k))
+				if err != nil {
+					return err
+				}
+				if cellMap == nil {
+					cellMap = map[string][]CellPut{}
+				}
+				rk := string(rowKeyBuf)
+				cellMap[rk] = append(cellMap[rk], CellPut{ColumnID: ids.ColumnID(colID), Payload: w.value})
+			}
+			b.acct.Unwrite([]byte(k), w.value)
 			delete(b.writes, k)
 		}
 		for _, k := range b.bitmapKeys(s) {
@@ -928,7 +965,15 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 		}
 		b.bitmapOrder.remove(s)
 	}
+	if len(cellMap) > 0 {
+		for i := range changes {
+			if cells, ok := cellMap[string(changes[i].Key)]; ok {
+				changes[i].Cells = cells
+			}
+		}
+	}
 	b.order = keyOrder{base: slices.Sorted(maps.Keys(b.writes))}
+	return nil
 }
 
 // rebuilt is the RowWriter of the writes that a Builder builds again into the

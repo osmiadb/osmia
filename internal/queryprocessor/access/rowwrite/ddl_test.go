@@ -28,7 +28,7 @@ func TestTheSpansOfATableBeginWithTheTagOfTheirKindAndTheTableID(t *testing.T) {
 	if got, found := keys.KindOf(row); !found || got != keys.TableRow {
 		t.Errorf("the key of a row %x is a key of the kind %q, want %q", row, got.Name(), keys.TableRow.Name())
 	}
-	for i, kind := range []keys.Kind{keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.AutoIncrement, keys.RowIdCounter} {
+	for i, kind := range []keys.Kind{keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.RowCell, keys.AutoIncrement, keys.RowIdCounter} {
 		s := catalog.TableSpans(9)[i]
 		if got, id, ok := keyspace.GroupID(s.Start); !ok || got != kind || id != 9 {
 			t.Errorf("the span %d of the table 9 starts at %x, of the kind %q and the ID %d, want %q and 9", i, s.Start, got.Name(), id, kind.Name())
@@ -43,7 +43,7 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 		// One key of each kind of the spans of a table, in their order. The
 		// bytes after the start of the keys of an index, a constraint, or a
 		// column stand for the values of an entry.
-		var tableKeys [6][][]byte
+		var tableKeys [7][][]byte
 		for _, pk := range [][]types.Value{
 			{types.StringValue(""), types.BoolValue(false), types.Int64Value(math.MinInt64)},
 			{types.StringValue("\x00"), types.BoolValue(true), types.Int64Value(0)},
@@ -68,6 +68,10 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RowIdMapKey: %v", err)
 			}
+			rowCell, err := tablekey.RowCellPrefix(b, keyspace.NoTenant())
+			if err != nil {
+				t.Fatalf("RowCellPrefix: %v", err)
+			}
 			counter, err := tablekey.AutoIncrementKey(b, ids.ColumnID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("AutoIncrementKey: %v", err)
@@ -75,17 +79,18 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			tableKeys[1] = append(tableKeys[1], append(index, 'v', 0, 1))
 			tableKeys[2] = append(tableKeys[2], append(unique, 'v', 0, 1))
 			tableKeys[3] = append(tableKeys[3], rowIDMap)
-			tableKeys[4] = append(tableKeys[4], counter)
+			tableKeys[4] = append(tableKeys[4], append(rowCell, 0, 0, 0, byte(sub)))
+			tableKeys[5] = append(tableKeys[5], counter)
 		}
 		rowIDCounter, err := tablekey.RowIdCounterKey(b, keyspace.NoTenant())
 		if err != nil {
 			t.Fatalf("RowIdCounterKey: %v", err)
 		}
-		tableKeys[5] = append(tableKeys[5], rowIDCounter)
+		tableKeys[6] = append(tableKeys[6], rowIDCounter)
 		for _, a := range tables {
 			spans := catalog.TableSpans(a)
-			if len(spans) != 6 {
-				t.Fatalf("TableSpans(%d) has %d spans, want 6", a, len(spans))
+			if len(spans) != 7 {
+				t.Fatalf("TableSpans(%d) has %d spans, want 7", a, len(spans))
 			}
 			if got := catalog.RowSpan(a); !bytes.Equal(got.Start, spans[0].Start) || !bytes.Equal(got.End, spans[0].End) {
 				t.Errorf("RowSpan(%d) = [%x, %x), and the span of the rows of TableSpans is [%x, %x)", a, got.Start, got.End, spans[0].Start, spans[0].End)
@@ -121,8 +126,8 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spans) != 11 {
-		t.Fatalf("PURGE TENANT built %d spans, want 11: the idempotency keys, tenant_stats, tenant_job (0x28), active_dml_job (0x2a), job_data (0x2b), plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
+	if len(spans) != 13 {
+		t.Fatalf("PURGE TENANT built %d spans, want 13: the idempotency keys, tenant_stats, tenant_job (0x28), active_dml_job (0x2a), job_data (0x2b), plus table_row, row_id_map, row_cell (0x2c), and row_id_counter for each of the two tenanted tables", len(spans))
 	}
 	scope := keyspace.ForTenant(typestest.TenantTypeID, "7").Scope()
 	wantPrefix := []struct {

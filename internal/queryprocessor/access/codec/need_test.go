@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -174,7 +175,7 @@ func TestEncodeFromPreservesRawAndExcludesDroppedAndDeleteOnly(t *testing.T) {
 	written := make([]bool, len(base.Columns))
 	written[1] = true
 
-	next, err := EncodeFrom(tbl, oldKV, nextVals, written, nil)
+	next, err := EncodeFrom(tbl, oldKV, nextVals, written, nil, nil)
 	if err != nil {
 		t.Fatalf("EncodeFrom with >32 MiB dropped+DELETE_ONLY residual bytes failed: %v", err)
 	}
@@ -203,14 +204,14 @@ func rawFieldInValue(t *testing.T, tableID catalog.ObjectID, value []byte, wantI
 	var last uint64
 	for len(rest) > 0 {
 		start := rest
-		f, after, err := cutField(value, rest, last)
+		f, after, err := rowvalue.CutField(value, rest, last)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if catalog.ColumnID(f.id) == wantID {
+		if catalog.ColumnID(f.ID) == wantID {
 			return start[:len(start)-len(after)], true
 		}
-		last, rest = f.id, after
+		last, rest = f.ID, after
 	}
 	return nil, false
 }
@@ -258,7 +259,7 @@ func TestKVRowOwnsBytesAcrossBufferReuse(t *testing.T) {
 
 	vals := slices.Clone(kv.Values())
 	vals[1] = types.Int64Value(99)
-	next, err := EncodeFrom(tbl, kv, vals, []bool{false, true, false}, nil)
+	next, err := EncodeFrom(tbl, kv, vals, []bool{false, true, false}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +374,7 @@ func TestEncodeFromStripsDroppedStructFieldsAndExcludesFromRowLimit(t *testing.T
 	}
 	vals := slices.Clone(oldKV.Values())
 	vals[1] = types.Int64Value(20)
-	next, err := EncodeFrom(tblAfter, oldKV, vals, []bool{false, true, false, false, false}, nil)
+	next, err := EncodeFrom(tblAfter, oldKV, vals, []bool{false, true, false, false, false}, nil, nil)
 	if err != nil {
 		t.Fatalf("EncodeFrom with >32 MiB dropped struct fields failed: %v", err)
 	}
@@ -480,7 +481,7 @@ func TestEncodeFromStripsFieldsThatOnlyNestedStructsDropped(t *testing.T) {
 	}
 	vals := slices.Clone(old.Values())
 	vals[1] = types.Int64Value(20)
-	next, err := EncodeFrom(tblAfter, old, vals, []bool{false, true, false, false, false}, nil)
+	next, err := EncodeFrom(tblAfter, old, vals, []bool{false, true, false, false, false}, nil, nil)
 	if err != nil {
 		t.Fatalf("EncodeFrom with more than the row limit of dropped nested fields: %v", err)
 	}
@@ -530,7 +531,7 @@ func TestEncodeFromChecksPendingNotNullAndTenantType(t *testing.T) {
 	}
 	valsNN := slices.Clone(oldNN.Values())
 	valsNN[1] = types.Int64Value(2)
-	_, err = EncodeFrom(tblNN, oldNN, valsNN, []bool{false, true, false}, nil)
+	_, err = EncodeFrom(tblNN, oldNN, valsNN, []bool{false, true, false}, nil, nil)
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.NotNullViolation {
 		t.Fatalf("EncodeFrom pending NOT NULL on unread NULL = %v, want NOT_NULL_VIOLATION", err)
@@ -568,7 +569,7 @@ func TestEncodeFromChecksPendingNotNullAndTenantType(t *testing.T) {
 	}
 	valsTT := slices.Clone(oldTT.Values())
 	valsTT[1] = types.Int64Value(2)
-	_, err = EncodeFrom(tblTT, oldTT, valsTT, []bool{false, true, false}, nil)
+	_, err = EncodeFrom(tblTT, oldTT, valsTT, []bool{false, true, false}, nil, nil)
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.InvalidValue {
 		t.Fatalf("EncodeFrom pending tenant type on unread invalid string = %v, want INVALID_VALUE", err)
@@ -602,7 +603,7 @@ func TestEncodeFromChecksPendingNotNullAndTenantType(t *testing.T) {
 	}
 	valsOrigNN := slices.Clone(oldOrigNN.Values())
 	valsOrigNN[1] = types.Int64Value(2)
-	_, err = EncodeFrom(tblOrigNN, oldOrigNN, valsOrigNN, []bool{false, true, false}, nil)
+	_, err = EncodeFrom(tblOrigNN, oldOrigNN, valsOrigNN, []bool{false, true, false}, nil, nil)
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.NotNullViolation {
 		t.Fatalf("EncodeFrom pending NOT NULL on absent NULL origin default = %v, want NOT_NULL_VIOLATION", err)
@@ -641,7 +642,7 @@ func TestEncodeFromChecksPendingNotNullAndTenantType(t *testing.T) {
 	}
 	valsOrigTT := slices.Clone(oldOrigTT.Values())
 	valsOrigTT[1] = types.Int64Value(2)
-	_, err = EncodeFrom(tblOrigTT, oldOrigTT, valsOrigTT, []bool{false, true, false}, nil)
+	_, err = EncodeFrom(tblOrigTT, oldOrigTT, valsOrigTT, []bool{false, true, false}, nil, nil)
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.InvalidValue {
 		t.Fatalf("EncodeFrom pending tenant type on absent invalid origin default = %v, want INVALID_VALUE", err)

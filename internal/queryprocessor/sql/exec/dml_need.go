@@ -83,7 +83,7 @@ func upsertOldNeed(p *plan.Insert, used []int, t codec.Table, env *bind.Env) cod
 	return nb.Build()
 }
 
-func encodeRowOmitFrom(t codec.Table, old codec.KVRow, row []types.Value, written []bool, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env) (codec.Row, error) {
+func encodeRowOmitFrom(t codec.Table, old codec.KVRow, row []types.Value, written []bool, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env, look codec.Lookup) (codec.Row, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
@@ -92,21 +92,27 @@ func encodeRowOmitFrom(t codec.Table, old codec.KVRow, row []types.Value, writte
 		row[g.Pos] = v
 		written[g.Pos] = true
 	}
-	return codec.EncodeFrom(t, old, row, written, omit)
+	return codec.EncodeFrom(t, old, row, written, omit, look)
 }
 
 // samePublicStoredRow reports whether every StagePublic column of cols holds
 // identical canonical stored values in old and next. Columns copied verbatim
 // (or kept absent) from old by EncodeFrom are skipped without touching types.
-func samePublicStoredRow(old codec.KVRow, next codec.Row, cols []catalog.Column) bool {
-	oldValues := old.Values()
+// Marked columns compare length and SHA-256 without loading the old cell,
+// reading it once only when raw bytes differ on a column with dropped struct
+// fields.
+func samePublicStoredRow(old codec.KVRow, next codec.Row, cols []catalog.Column, look codec.Lookup) (bool, error) {
 	for i, col := range cols {
 		if col.Stage != catalog.StagePublic || next.KeptFromOld(i) {
 			continue
 		}
-		if !types.SameStoredValue(oldValues[i], next.Values[i]) {
-			return false
+		same, err := codec.SameStoredColumn(old, next, i, look)
+		if err != nil {
+			return false, err
+		}
+		if !same {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }

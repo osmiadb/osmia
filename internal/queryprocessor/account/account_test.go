@@ -11,6 +11,8 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -541,5 +543,29 @@ func TestStatementComputedValueAndScanBytesOnRootAndScopes(t *testing.T) {
 	st.MergeShard(shardB)
 	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax {
 		t.Errorf("after MergeShard with higher parent peak MaxPageOrderKeyBytes() = %d, want %d", got, PageOrderKeyMax)
+	}
+}
+
+func TestWriteSizeRowCellAndTableRow(t *testing.T) {
+	rowKey := append(keys.TableRow.Tag(), 0x01, 0x00, 0x05)
+	cellKey, err := rowvalue.CellKey(rowKey, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 1000)
+	if got := WriteSize(cellKey, payload); got != 0 {
+		t.Errorf("WriteSize(row_cell put) = %d, want 0", got)
+	}
+	if got := WriteSize(cellKey, nil); got != int64(len(cellKey)) {
+		t.Errorf("WriteSize(row_cell delete) = %d, want %d", got, len(cellKey))
+	}
+	mark := rowvalue.Mark{EncodedLength: 1000, MemorySize: ValueSlotBytes + 1000}
+	markVal := rowvalue.EncodeMarkField(nil, 2, mark)
+	wantInline := int64(len(rowKey) + rowvalue.UvarintLen(2) + rowvalue.UvarintLen(1001) + 1000)
+	if got := WriteSize(rowKey, markVal); got != wantInline {
+		t.Errorf("WriteSize(table_row put with mark) = %d, want %d", got, wantInline)
+	}
+	if got := WriteSize(rowKey, nil); got != int64(len(rowKey)) {
+		t.Errorf("WriteSize(table_row delete) = %d, want %d", got, len(rowKey))
 	}
 }

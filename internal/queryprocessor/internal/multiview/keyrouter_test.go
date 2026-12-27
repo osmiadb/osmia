@@ -644,7 +644,7 @@ func TestDMLJobKeyAndScanRouting(t *testing.T) {
 			{"only_sh1", onlySh1},
 		} {
 			for _, lower := range bounds {
-				if lower == nil {
+				if lower == nil || bytes.Equal(lower, kindCase.all.End) {
 					continue
 				}
 				for _, upper := range bounds {

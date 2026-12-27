@@ -334,6 +334,7 @@ var keyClasses = keys.NewTable(keys.Cases[keyKindClass]{
 	TableJobLease:     keyKindNonResult,
 	ActiveDmlJob:      keyKindNonResult,
 	JobData:           keyKindNonResult,
+	RowCell:           keyKindData,
 })
 
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
@@ -379,6 +380,7 @@ var rowObjectIDKinds = keys.NewTable(keys.Cases[uint8]{
 	TableJobLease:     0,
 	ActiveDmlJob:      0,
 	JobData:           0,
+	RowCell:           2,
 })
 
 func isNonResultKind(key []byte) bool {

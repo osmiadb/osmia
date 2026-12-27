@@ -80,4 +80,28 @@ func TestStringBoundsHoldEachValue(t *testing.T) {
 	if _, ok := StringUpperBound(bytes.Repeat([]byte{0xff}, 65)); ok {
 		t.Error("a value that starts with 64 bytes of 0xFF has an upper bound")
 	}
+	p64 := bytes.Repeat([]byte("a"), ZoneStringBoundBytes)
+	hi, ok := StringPrefixUpperBound(p64)
+	wantHi := append(bytes.Repeat([]byte("a"), ZoneStringBoundBytes-1), 'b')
+	if !ok || !bytes.Equal(hi, wantHi) {
+		t.Fatalf("StringPrefixUpperBound(64*'a') = (%q, %v), want (%q, true)", hi, ok, wantHi)
+	}
+	actual := append(bytes.Clone(p64), "zzz"...)
+	if bytes.Compare(actual, hi) > 0 {
+		t.Fatalf("actual %q exceeds prefix upper bound %q", actual, hi)
+	}
+	trailFF := append(bytes.Repeat([]byte("a"), ZoneStringBoundBytes-1), 0xff)
+	hiFF, ok := StringPrefixUpperBound(trailFF)
+	wantFF := append(bytes.Repeat([]byte("a"), ZoneStringBoundBytes-2), 'b')
+	if !ok || !bytes.Equal(hiFF, wantFF) {
+		t.Fatalf("StringPrefixUpperBound(63*'a'+0xff) = (%x, %v), want (%x, true)", hiFF, ok, wantFF)
+	}
+	if _, ok := StringPrefixUpperBound(bytes.Repeat([]byte{0xff}, ZoneStringBoundBytes)); ok {
+		t.Error("a 64-byte prefix of 0xFF has an upper bound")
+	}
+	shortP := []byte("abc")
+	hiShort, ok := StringPrefixUpperBound(shortP)
+	if !ok || !bytes.Equal(hiShort, []byte("abd")) {
+		t.Fatalf("StringPrefixUpperBound(%q) = (%q, %v), want (%q, true)", shortP, hiShort, ok, "abd")
+	}
 }

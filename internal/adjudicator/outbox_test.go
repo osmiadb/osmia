@@ -200,6 +200,7 @@ var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
 	TableJobLease:     outboxCheckIgnore,
 	ActiveDmlJob:      outboxCheckIgnore,
 	JobData:           outboxCheckIgnore,
+	RowCell:           outboxCheckIgnore,
 })
 
 // checkOutbox checks that the keys of the outbox of the shard agree: every

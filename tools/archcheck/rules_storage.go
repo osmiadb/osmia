@@ -152,6 +152,7 @@ var storageComponents = map[string]Component{
 	"format/logentry": {
 		MayTestUse: []string{"format/keyspace", "format/keyspace/tablekey"},
 	},
+	"format/rowvalue": {},
 	"format/shardmap": {
 		MayUse: []string{"format/keyspace"},
 	},

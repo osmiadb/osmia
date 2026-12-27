@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -215,7 +216,8 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		return err
 	}
 	omit := writeOnlyOmitted(t.Def, old)
-	next, err := encodeRowOmitFrom(*t, old, values, written, p.Generated, omit, env)
+	look := access.CellLookup(d.src, d.acct)
+	next, err := encodeRowOmitFrom(*t, old, values, written, p.Generated, omit, env, look)
 	if err != nil {
 		return err
 	}
@@ -225,7 +227,11 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if err := d.validateDeleteHooks(p.Table, *t, next, env); err != nil {
 		return err
 	}
-	publicChanged := !samePublicStoredRow(old, next, t.Def.Columns)
+	same, err := samePublicStoredRow(old, next, t.Def.Columns, look)
+	if err != nil {
+		return err
+	}
+	publicChanged := !same
 	if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
 		return u.add(p, old.Row(), n, upsertUnchanged)
 	}

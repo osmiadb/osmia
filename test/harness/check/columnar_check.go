@@ -607,7 +607,7 @@ func kvProjValue(x types.Value, kind colpart.Kind, scale uint8) (projValue, erro
 	case cv.Null:
 		pv.null = true
 		return pv, nil
-	case kind == colpart.KindString && len(cv.String) > columnar.MaxStringBytes:
+	case kind == colpart.KindString && len(cv.String) > colpart.MaxStringBytes:
 		pv.oversized = true
 		return pv, nil
 	}

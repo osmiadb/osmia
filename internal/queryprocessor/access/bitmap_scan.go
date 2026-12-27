@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -208,10 +209,10 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		if !found {
 			return false, fmt.Errorf("bitmap scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, rowID, rowKey)
 		}
-		size := len(rowKey) + len(rowVal)
-		if err := acct.Pass(size); err != nil {
+		if err := acct.Pass(len(rowKey) + len(rowVal)); err != nil {
 			return false, err
 		}
+		size := int(rowvalue.CountedSize(rowKey, rowVal))
 		acct.AddScanBytes(uint64(len(mapKey) + len(pkBytes) + size))
 		return decodeSendRow(out, reader, t, rowKey, rowVal, rowNeed, size, nil)
 	}
@@ -295,8 +296,8 @@ func streamLazyLinkOrigin(
 		cs := NewClippedScan(tx, hop0.PKSource, fullSpan, false)
 		_, err = cs.Run(func(key, value []byte) error {
 			cs.Touch(key)
-			size := len(key) + len(value)
-			if err := acct.Pass(size); err != nil {
+			size := int(rowvalue.CountedSize(key, value))
+			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
 			acct.AddScanBytes(uint64(size))
@@ -514,8 +515,8 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 		cs := NewClippedScan(tx, fallbackSrc, fullSpan, opts.OrderPKDesc)
 		_, err = cs.Run(func(key, value []byte) error {
 			cs.Touch(key)
-			size := len(key) + len(value)
-			if err := acct.Pass(size); err != nil {
+			size := int(rowvalue.CountedSize(key, value))
+			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
 			scannedBytes += int64(size)
@@ -607,8 +608,8 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 			cs := NewClippedScan(tx, driverHop0.PKSource, sp, opts.OrderPKDesc)
 			stopped, scanErr := cs.Run(func(key, value []byte) error {
 				cs.Touch(key)
-				size := len(key) + len(value)
-				if err := acct.Pass(size); err != nil {
+				size := int(rowvalue.CountedSize(key, value))
+				if err := acct.Pass(len(key) + len(value)); err != nil {
 					return err
 				}
 				scannedBytes += int64(size)
@@ -661,8 +662,8 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 	cs := NewClippedScan(tx, driverHop0.PKSource, fullSpan, opts.OrderPKDesc)
 	_, err = cs.Run(func(key, value []byte) error {
 		cs.Touch(key)
-		size := len(key) + len(value)
-		if err := acct.Pass(size); err != nil {
+		size := int(rowvalue.CountedSize(key, value))
+		if err := acct.Pass(len(key) + len(value)); err != nil {
 			return err
 		}
 		scannedBytes += int64(size)

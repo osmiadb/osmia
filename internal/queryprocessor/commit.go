@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -767,14 +768,14 @@ func ComputeSharedDataDelta(req *commitrequest.Request, get func([]byte) ([]byte
 		if err != nil || !found {
 			return 0, err
 		}
-		return int64(len(key) + len(v)), nil
+		return rowvalue.CountedSize(key, v), nil
 	}
 	for _, m := range req.Mutations {
 		var key []byte
 		var size int64
 		switch m := m.(type) {
 		case logentry.TablePut:
-			key, size = m.Key, int64(len(m.Key)+len(m.Value))
+			key, size = m.Key, rowvalue.CountedSize(m.Key, m.Value)
 		case logentry.TableDelete:
 			key = m.Key
 		case logentry.TableDeleteRange:

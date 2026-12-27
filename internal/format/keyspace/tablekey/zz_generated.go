@@ -577,6 +577,66 @@ func ColumnarMarkGroupSpan(tableID ids.ObjectID) keyspace.Span {
 	return keyenc.PrefixSpan(key)
 }
 
+// RowCellPrefix returns the bytes at the start of each key of the kind row_cell
+// with the table ID, the tenant ID.
+// The key has a tenant ID only when tenant has one: NoTenant is for a table
+// without a tenant column.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func RowCellPrefix(tableID ids.ObjectID, tenant keyspace.Tenant) ([]byte, error) {
+	key := keys.RowCell.Tag()
+	key = keyenc.AppendID(key, tableID)
+	key, err := keyenc.AppendTableTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind row_cell: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeRowCellPrefix reads the parts of a key of the kind
+// row_cell. rest is the
+// bytes of the key after them. tenantTypeID is the tenant type ID of the table
+// of the key, or ids.NoTenantType when the table has no tenant column and the
+// key no tenant ID.
+func DecodeRowCellPrefix(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, tenant keyspace.Tenant, rest []byte, err error) {
+	rest, err = keyenc.CutTag(key, keys.RowCell)
+	if err != nil {
+		return 0, keyspace.Tenant{}, nil, err
+	}
+	tableID, rest, err = keyenc.DecodeObjectID(rest)
+	if err != nil {
+		return 0, keyspace.Tenant{}, nil, fmt.Errorf("decode a row_cell key: %w", err)
+	}
+	tenant, rest, err = keyenc.DecodeTableTenant(rest, tenantTypeID)
+	if err != nil {
+		return 0, keyspace.Tenant{}, nil, fmt.Errorf("decode a row_cell key: %w", err)
+	}
+	return tableID, tenant, rest, nil
+}
+
+// RowCellSpan returns the range of the keys of the kind row_cell in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func RowCellSpan(tableID ids.ObjectID, scope keyspace.Scope) (keyspace.Span, error) {
+	key := keys.RowCell.Tag()
+	key = keyenc.AppendID(key, tableID)
+	span, err := keyenc.ScopeSpan(key, scope, true)
+	if err != nil {
+		return keyspace.Span{}, fmt.Errorf("encode a key of the kind row_cell: %w", err)
+	}
+	return span, nil
+}
+
+// RowCellGroupSpan returns the range of the keys of the kind row_cell with the
+// table ID.
+func RowCellGroupSpan(tableID ids.ObjectID) keyspace.Span {
+	key := keys.RowCell.Tag()
+	key = keyenc.AppendID(key, tableID)
+	return keyenc.PrefixSpan(key)
+}
+
 // Kinds declares one method for each key kind mapped to package tablekey.
 // A type that lacks a method for any kind does not compile as Kinds[T], so
 // adding a table key kind requires every consumer to classify it.
@@ -590,6 +650,7 @@ type Kinds[T any] interface {
 	RowIdCounter() T
 	RowIdMap() T
 	ColumnarMark() T
+	RowCell() T
 }
 
 // KindValues returns the value from k of every tablekey kind, in the order of
@@ -605,6 +666,7 @@ func KindValues[T any](k Kinds[T]) []T {
 		k.RowIdCounter(),
 		k.RowIdMap(),
 		k.ColumnarMark(),
+		k.RowCell(),
 	}
 }
 
@@ -630,6 +692,8 @@ func MatchKind[T any](kind keys.Kind, k Kinds[T]) (T, bool) {
 		return k.RowIdMap(), true
 	case keys.ColumnarMark:
 		return k.ColumnarMark(), true
+	case keys.RowCell:
+		return k.RowCell(), true
 	}
 	var zero T
 	return zero, false

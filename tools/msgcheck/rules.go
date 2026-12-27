@@ -138,6 +138,7 @@ func isSafeCall(fn *types.Func) bool {
 		p == "errors" && n == "Is" ||
 		p == typesPkg && n == "TypeOf" ||
 		p == catalogPkg && n == "DecodeDescriptor" ||
+		p == moduleInternal+"format/rowvalue" && (n == "CountedValueSize" || n == "CountedSize") ||
 		p == dberrPkg && (n == "IdentOf" || n == "ProtoIdent")
 }
 

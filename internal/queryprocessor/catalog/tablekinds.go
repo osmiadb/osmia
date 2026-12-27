@@ -241,6 +241,11 @@ type rowIDMapSpec struct {
 	droppedWithRowIDs
 }
 
+type rowCellSpec struct {
+	rowData
+	keptOnChange
+}
+
 type tableKinds struct{}
 
 var _ tablekey.Kinds[tableKeySpec] = tableKinds{}
@@ -343,6 +348,19 @@ func (tableKinds) RowIdMap() tableKeySpec {
 }
 
 func (tableKinds) ColumnarMark() tableKeySpec { return columnarSpec{} }
+
+func (tableKinds) RowCell() tableKeySpec {
+	return rowCellSpec{rowData: rowData{
+		group: tablekey.RowCellGroupSpan,
+		tenant: func(t *Table, scope keyspace.Scope) ([]keyspace.Span, error) {
+			s, err := tablekey.RowCellSpan(t.ID, scope)
+			if err != nil {
+				return nil, err
+			}
+			return []keyspace.Span{s}, nil
+		},
+	}}
+}
 
 // eachKind concatenates the spans that part gives for each table key kind, in
 // key-list order.

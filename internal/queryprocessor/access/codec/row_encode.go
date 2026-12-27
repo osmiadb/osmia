@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -135,15 +136,15 @@ func EncodeOmit(t Table, values []types.Value, omit []catalog.ColumnID) (Row, er
 	if err != nil {
 		return Row{}, err
 	}
-	key, value, err := encodeRow(def, id, values, skipDeleteOnly, omit)
+	key, value, cells, err := encodeRow(def, id, values, skipDeleteOnly, omit, true)
 	if err != nil {
 		return Row{}, err
 	}
 	if len(key) > KeyMaxBytes {
 		return Row{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", dberr.IdentOf(def.PrimaryKey), t.NameIdent, len(key), KeyMaxBytes))
 	}
-	if len(value) > rowMaxBytes {
-		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), rowMaxBytes),
+	if counted := rowvalue.CountedValueSize(value); counted > rowMaxBytes {
+		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, counted, rowMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "row"))
 	}
 	var missing []catalog.ColumnID
@@ -153,7 +154,14 @@ func EncodeOmit(t Table, values []types.Value, omit []catalog.ColumnID) (Row, er
 			slices.Sort(missing)
 		}
 	}
-	return Row{Values: values, key: key, value: value, missing: missing}, nil
+	var marks []ColumnMark
+	if len(cells) > 0 {
+		marks = make([]ColumnMark, len(cells))
+		for i, c := range cells {
+			marks[i] = ColumnMark{ColumnID: c.ColumnID, Mark: c.Mark}
+		}
+	}
+	return Row{Values: values, key: key, value: value, missing: missing, cells: cells, marks: marks}, nil
 }
 
 // EncodeRow returns the key and the value of the row of t with the values
@@ -172,23 +180,26 @@ func (tbl Table) EncodeRow(row []types.Value) (key, value []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return encodeRow(t, id, row, true, nil)
+	key, value, _, err = encodeRow(t, id, row, true, nil, false)
+	return key, value, err
 }
 
 // encodeRow returns the key and the value of the row row of t, whose tenant
-// ID is id, from RowTenant.
-func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value, skipDeleteOnly bool, omit []catalog.ColumnID) (key, value []byte, err error) {
+// ID is id, from RowTenant. When split is true and cell splitting is enabled,
+// column payloads at or above the threshold are emitted as marks with their
+// payloads appended to cells.
+func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value, skipDeleteOnly bool, omit []catalog.ColumnID, split bool) (key, value []byte, cells []Cell, err error) {
 	pk, err := primaryKeyOf(t, row)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	kt, err := KeyTenant(t, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	key, err = BuildRowKey(t, kt, pk)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, pos := range valueColumns(t) {
 		c := t.Columns[pos]
@@ -199,11 +210,11 @@ func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value, skipDeleteOnl
 			continue
 		}
 		if err := checkValue(t, c, row[pos]); err != nil {
-			return nil, nil, fmt.Errorf("encode a row: %w", err)
+			return nil, nil, nil, fmt.Errorf("encode a row: %w", err)
 		}
-		value = appendField(value, c, row[pos])
+		value = appendEncodedField(value, c, row[pos], split, &cells)
 	}
-	return key, value, nil
+	return key, value, cells, nil
 }
 
 // valueColumns returns the positions in t.Columns of the columns whose value
@@ -228,9 +239,9 @@ func valueColumns(t *catalog.Table) []int {
 // preserves an absent HasOriginDefault column as absent, while checking pending
 // SET NOT NULL and tenant-type rules against raw nullness or payload. Fields
 // whose column ID t.Def lacks (dropped columns), StageDeleteOnly columns, and
-// dropped struct fields are never copied and do not count against the row size
-// limit.
-func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit []catalog.ColumnID) (Row, error) {
+// dropped struct fields (including inside external row_cell values, loaded
+// through look) are never copied and do not count against the row size limit.
+func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit []catalog.ColumnID, look Lookup) (Row, error) {
 	if !old.valid {
 		return Row{}, fmt.Errorf("encode a row of the table %d: old row is not a KVRow", t.Def.ID)
 	}
@@ -278,7 +289,22 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 				continue
 			}
 			if !writeType.NonNull().Identical(c.Type.NonNull()) {
-				v, err := decodeField(c, false, raw.payload())
+				payload := raw.payload()
+				if raw.isMark {
+					m, merr := raw.mark()
+					if merr != nil {
+						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, merr)
+					}
+					ck, kerr := rowvalue.CellKey(old.Key(), uint32(c.ID))
+					if kerr != nil {
+						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, kerr)
+					}
+					var lerr error
+					if payload, lerr = loadCell(look, ck, m); lerr != nil {
+						return Row{}, lerr
+					}
+				}
+				v, err := decodeField(c, false, payload)
 				if err != nil {
 					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
 				}
@@ -319,6 +345,8 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 		return Row{}, err
 	}
 	var value []byte
+	var cells []Cell
+	var marks []ColumnMark
 	var missing []catalog.ColumnID
 	if len(omit) > 0 {
 		missing = slices.Clone(omit)
@@ -341,10 +369,50 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 			if err := checkValue(def, c, values[pos]); err != nil {
 				return Row{}, fmt.Errorf("encode a row: %w", err)
 			}
-			value = appendField(value, c, values[pos])
+			prevCells := len(cells)
+			value = appendEncodedField(value, c, values[pos], true, &cells)
+			if len(cells) > prevCells {
+				marks = append(marks, ColumnMark{ColumnID: c.ID, Mark: cells[len(cells)-1].Mark})
+			}
 			continue
 		}
 		if raw, hasRaw := old.rawField(c.ID); hasRaw {
+			if raw.isMark {
+				m, merr := raw.mark()
+				if merr != nil {
+					return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, merr)
+				}
+				if HasDroppedStructFields(c) {
+					ck, kerr := rowvalue.CellKey(old.Key(), uint32(c.ID))
+					if kerr != nil {
+						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, kerr)
+					}
+					payload, lerr := loadCell(look, ck, m)
+					if lerr != nil {
+						return Row{}, lerr
+					}
+					stripped, changed, err := stripDroppedFields(c, payload)
+					if err != nil {
+						return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, err)
+					}
+					if changed {
+						prevCells := len(cells)
+						var aerr error
+						if value, aerr = appendRawPayload(value, c, stripped, true, &cells); aerr != nil {
+							return Row{}, fmt.Errorf("encode a row of the table %d: the column %q: %w", def.ID, c.Name, aerr)
+						}
+						if len(cells) > prevCells {
+							marks = append(marks, ColumnMark{ColumnID: c.ID, Mark: cells[len(cells)-1].Mark})
+						}
+						kept[pos] = true
+						continue
+					}
+				}
+				value = append(value, raw.raw...)
+				marks = append(marks, ColumnMark{ColumnID: c.ID, Mark: m})
+				kept[pos] = true
+				continue
+			}
 			if !raw.null && hasStructType(c.Type) {
 				stripped, changed, err := stripDroppedFields(c, raw.payload())
 				if err != nil {
@@ -372,15 +440,15 @@ func EncodeFrom(t Table, old KVRow, values []types.Value, written []bool, omit [
 	if len(key) > KeyMaxBytes {
 		return Row{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", dberr.IdentOf(def.PrimaryKey), t.NameIdent, len(key), KeyMaxBytes))
 	}
-	if len(value) > rowMaxBytes {
-		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), rowMaxBytes),
+	if counted := rowvalue.CountedValueSize(value); counted > rowMaxBytes {
+		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, counted, rowMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "row"))
 	}
 	if len(missing) > 1 {
 		slices.Sort(missing)
 		missing = slices.Compact(missing)
 	}
-	return Row{Values: values, key: key, value: value, missing: missing, kept: kept}, nil
+	return Row{Values: values, key: key, value: value, missing: missing, kept: kept, cells: cells, marks: marks}, nil
 }
 
 func notNullError(t Table, c catalog.Column) error {
@@ -515,14 +583,28 @@ func valueSize(v types.Value) int {
 	return 0
 }
 
-// appendField appends the field of the value v of the column c to dst. v
-// fits c.
+// appendField appends the field of the value v of the column c to dst inline.
+// v fits c.
 func appendField(dst []byte, c catalog.Column, v types.Value) []byte {
-	dst = binary.AppendUvarint(dst, uint64(c.ID))
+	return appendEncodedField(dst, c, v, false, nil)
+}
+
+func appendEncodedField(dst []byte, c catalog.Column, v types.Value, split bool, cells *[]Cell) []byte {
 	if v.IsNull() {
+		dst = binary.AppendUvarint(dst, uint64(c.ID))
 		return append(dst, 0)
 	}
-	dst = binary.AppendUvarint(dst, uint64(payloadSize(c.Type, v))+1)
+	size := payloadSize(c.Type, v)
+	if split {
+		if thr := cellSplitThreshold(); thr > 0 && size >= thr {
+			payload := appendPayload(make([]byte, 0, size), c.Type, v)
+			m := makeCellMark(c, payload, types.ValueMemorySize(v))
+			*cells = append(*cells, Cell{ColumnID: c.ID, Payload: payload, Mark: m})
+			return rowvalue.EncodeMarkField(dst, uint32(c.ID), m)
+		}
+	}
+	dst = binary.AppendUvarint(dst, uint64(c.ID))
+	dst = binary.AppendUvarint(dst, uint64(size)+1)
 	return appendPayload(dst, c.Type, v)
 }
 
@@ -653,11 +735,5 @@ func appendInt128(dst []byte, hi int64, lo uint64) []byte {
 // PrependRowID encodes [0x00, uvarint(rowID)] before the user-column bytes of
 // a table_row value.
 func PrependRowID(value []byte, rowID ids.RowID) []byte {
-	raw := uint64(rowID)
-	prefixLen := 1 + uvarintLen(raw)
-	out := make([]byte, prefixLen+len(value))
-	out[0] = 0x00
-	binary.PutUvarint(out[1:], raw)
-	copy(out[prefixLen:], value)
-	return out
+	return rowvalue.AppendRowIDPrefix(value, uint64(rowID))
 }

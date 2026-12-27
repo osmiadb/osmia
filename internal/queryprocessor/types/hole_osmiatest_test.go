@@ -162,7 +162,7 @@ func TestEveryExportedValueOperationPanicsOnHole(t *testing.T) {
 					}
 				}
 			}
-			if !usesValue || key == "HoleMemorySize" {
+			if !usesValue || key == "HoleMemorySize" || key == "ValueMemorySize" {
 				continue
 			}
 			if !slices.Contains(found, key) {
@@ -188,5 +188,8 @@ func TestEveryExportedValueOperationPanicsOnHole(t *testing.T) {
 	}
 	if size, ok := HoleMemorySize(valid); ok || size != 0 {
 		t.Fatalf("HoleMemorySize(valid) = (%d, %v), want (0, false)", size, ok)
+	}
+	if got := ValueMemorySize(HoleValue(1234)); got != 1234 {
+		t.Fatalf("ValueMemorySize(HoleValue(1234)) = %d, want 1234", got)
 	}
 }

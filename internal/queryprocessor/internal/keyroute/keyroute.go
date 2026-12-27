@@ -134,6 +134,7 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	TableJobLease:     meta,
 	ActiveDmlJob:      tenantOrGlobal,
 	JobData:           tenantOrGlobal,
+	RowCell:           rowData,
 })
 
 // Of returns the route of the keys of the kind k, or the zero Route for

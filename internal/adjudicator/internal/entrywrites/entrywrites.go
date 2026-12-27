@@ -83,6 +83,7 @@ var tracksHistoryKind = keys.NewTable(keys.Cases[func([]byte) bool]{
 	TableJobLease:     nil,
 	ActiveDmlJob:      nil,
 	JobData:           nil,
+	RowCell:           trackAll,
 })
 
 // Derive returns the tracked write ranges of mutations.

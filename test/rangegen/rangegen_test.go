@@ -551,6 +551,7 @@ var readKeySpaceKinds = keys.NewTable(keys.Cases[readKeySpaceKind]{
 	TableJobLease:     readKSNone,
 	ActiveDmlJob:      readKSNone,
 	JobData:           readKSNone,
+	RowCell:           readKSNone,
 })
 
 // directKeyspaceMismatches returns a finding for each physical keyspace

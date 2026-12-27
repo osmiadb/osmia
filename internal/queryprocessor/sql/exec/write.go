@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
@@ -33,6 +34,7 @@ import (
 //exhaustruct:enforce
 type tableDML struct {
 	tx      TableDMLContext
+	src     source.ScanSource
 	uses    SchemaUseRecorder
 	events  StreamStager
 	precond access.PreconditionRecorder
@@ -48,6 +50,7 @@ type tableDML struct {
 func newTableDML(tx Txn, r *run) *tableDML {
 	return &tableDML{
 		tx:      tx,
+		src:     Transactional(tx).scanSource(),
 		uses:    tx,
 		events:  tx,
 		precond: tx,
@@ -452,7 +455,7 @@ type rewrittenRow struct {
 // old, with its generated columns and the values of its write-only columns,
 // and checks its column and CHECK rules. Every column that it gives a value
 // is encoded from that value, and every other column keeps the bytes of old.
-func rewriteRow(p *plan.Update, set []int, t codec.Table, old codec.KVRow, env *bind.Env) (rewrittenRow, error) {
+func rewriteRow(p *plan.Update, set []int, t codec.Table, old codec.KVRow, env *bind.Env, look codec.Lookup) (rewrittenRow, error) {
 	oldVals := old.Values()
 	row := slices.Clone(oldVals)
 	written := make([]bool, len(t.Def.Columns))
@@ -466,14 +469,18 @@ func rewriteRow(p *plan.Update, set []int, t codec.Table, old codec.KVRow, env *
 	if err != nil {
 		return rewrittenRow{}, err
 	}
-	next, err := encodeRowOmitFrom(t, old, row, written, p.Generated, writeOnlyOmitted(t.Def, old), env)
+	next, err := encodeRowOmitFrom(t, old, row, written, p.Generated, writeOnlyOmitted(t.Def, old), env, look)
 	if err != nil {
 		return rewrittenRow{}, err
 	}
 	if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
 		return rewrittenRow{}, err
 	}
-	publicChanged := !samePublicStoredRow(old, next, t.Def.Columns)
+	same, err := samePublicStoredRow(old, next, t.Def.Columns, look)
+	if err != nil {
+		return rewrittenRow{}, err
+	}
+	publicChanged := !same
 	return rewrittenRow{
 		next:          next,
 		write:         filledWO || hasMissingWriteOnlyGen(t.Def, old) || publicChanged,
@@ -513,9 +520,10 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	var pending pendingRaises
 	var returned []codec.Row
 	var matched, changed uint64
+	look := access.CellLookup(d.src, d.acct)
 	err := d.writtenKVRows(&p.Scan, p.Where, p.Written, need, env, func(old codec.KVRow, size int) error {
 		oldVals := old.Values()
-		rw, err := rewriteRow(p, set, t, old, env)
+		rw, err := rewriteRow(p, set, t, old, env, look)
 		if err != nil {
 			return err
 		}

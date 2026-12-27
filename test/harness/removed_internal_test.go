@@ -299,16 +299,16 @@ func TestTheKeptCommitsHoldTheRangeDeletesOfADrop(t *testing.T) {
 			}
 		}
 	}
-	// Each of the two drops deletes the six ranges of its table (table_row,
-	// index_entry, unique_entry, row_id_map, auto_increment, row_id_counter),
-	// and the PURGE TENANT of the script deletes the table_row, row_id_map,
-	// and row_id_counter ranges of tn0 and tn_marker, the idempotency keys
-	// of its tenant, the keys of its outbox as a sender, its records of the
-	// events that it received, the tenant's tenant_stats range, and the
-	// tenant's tenant_job, active_dml_job, and job_data ranges
-	// (12 + 6 + 1 + 1 + 1 + 1 + 3 = 25).
-	if ranges != 25 {
-		t.Errorf("the kept commits hold %d range deletes, want 25", ranges)
+	// Each of the two drops deletes the seven ranges of its table (table_row,
+	// row_cell, index_entry, unique_entry, row_id_map, auto_increment,
+	// row_id_counter), and the PURGE TENANT of the script deletes the
+	// table_row, row_cell, row_id_map, and row_id_counter ranges of tn0 and
+	// tn_marker, the idempotency keys of its tenant, the keys of its outbox
+	// as a sender, its records of the events that it received, the tenant's
+	// tenant_stats range, and the tenant's tenant_job, active_dml_job, and
+	// job_data ranges (14 + 8 + 1 + 1 + 1 + 1 + 3 = 29).
+	if ranges != 29 {
+		t.Errorf("the kept commits hold %d range deletes, want 29", ranges)
 	}
 }
 

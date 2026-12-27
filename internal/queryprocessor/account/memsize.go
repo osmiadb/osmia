@@ -10,7 +10,7 @@ import (
 // container sizes while remaining independent of GC state or runtime layout.
 const (
 	// ValueSlotBytes is the fixed in-memory size of one SQL value slot.
-	ValueSlotBytes = 64
+	ValueSlotBytes = types.ValueSlotBytes
 
 	// CollectedRowOverhead is the fixed per-row overhead of a collected
 	// result row or reverse-pagination buffer entry.
@@ -71,42 +71,7 @@ func BytesMemorySize(n int) int { return ValueSlotBytes + n }
 // ValueMemorySize returns the deterministic in-memory size of v: ValueSlotBytes
 // plus byte-slice payload for STRING/BYTES/JSON, plus the recursive sizes of
 // all elements, map entries, or struct fields (including NULL fields).
-func ValueMemorySize(v types.Value) int {
-	if size, ok := types.HoleMemorySize(v); ok {
-		return size
-	}
-	n := ValueSlotBytes
-	if v.IsNull() {
-		return n
-	}
-	switch v.Kind() {
-	case types.String:
-		n += len(v.AsString())
-	case types.Bytes:
-		n += len(v.AsBytes())
-	case types.JSON:
-		n += len(v.AsJSON())
-	case types.Array:
-		for _, e := range v.Elems() {
-			n += ValueMemorySize(e)
-		}
-		return n
-	case types.Map:
-		for i := range v.Entries() {
-			k, e := v.Entry(i)
-			n += ValueMemorySize(k) + ValueMemorySize(e)
-		}
-		return n
-	case types.Struct:
-		for _, f := range v.Fields() {
-			n += ValueMemorySize(f)
-		}
-		return n
-	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-		types.UUID, types.Timestamp, types.Date, types.Interval, types.Nominal:
-	}
-	return n
-}
+func ValueMemorySize(v types.Value) int { return types.ValueMemorySize(v) }
 
 // ValuesMemorySize returns the sum of ValueMemorySize over values.
 func ValuesMemorySize(values []types.Value) int {

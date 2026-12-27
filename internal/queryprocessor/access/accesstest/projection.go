@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -213,8 +214,15 @@ func (p *Projection) copyRows(t codec.Table, tn keyspace.Tenant, upTo uint64, co
 			return err
 		}
 		values := kv.Values()
-		out := row{enc: bytes.Clone(enc), rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(account.RowMemorySize(len(rowKey)+len(value), values)), values: make([]types.Value, len(cols))}
+		out := row{enc: bytes.Clone(enc), rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(account.RowMemorySize(int(rowvalue.CountedSize(rowKey, value)), values)), values: make([]types.Value, len(cols))}
 		for i, c := range cols {
+			if m, isMark := st.Mark(c.id); isMark {
+				if c.kind == colpart.KindString && m.HasPrefix {
+					out.values[i] = types.StringValue(string(m.StringPrefix[:]))
+					out.oversized = append(out.oversized, i)
+					continue
+				}
+			}
 			out.values[i] = values[c.pos]
 		}
 		rows = append(rows, out)
@@ -311,12 +319,13 @@ func projected(t codec.Table) []column {
 // row is a row of a file: the tenant part of its key, and the values of the
 // columns of the file.
 type row struct {
-	enc     []byte
-	rowID   ids.RowID
-	pk      []byte
-	value   []byte
-	kvBytes uint32
-	values  []types.Value
+	enc       []byte
+	rowID     ids.RowID
+	pk        []byte
+	value     []byte
+	kvBytes   uint32
+	values    []types.Value
+	oversized []int
 }
 
 // parts is the files of a table.
@@ -357,8 +366,9 @@ func newRowGroup(cols []column, rows []row) *rowGroup {
 				zm.NullCount++
 				continue
 			}
-			lo, hi := bound(c, v)
-			if c.kind == colpart.KindString && len(v.AsString()) > OversizedBytes {
+			oversized := c.kind == colpart.KindString && (len(v.AsString()) > OversizedBytes || slices.Contains(r.oversized, i))
+			lo, hi := bound(c, v, oversized)
+			if oversized {
 				zm.OversizedCount++
 			}
 			r, ok := zm.MinMax.Get()
@@ -376,9 +386,13 @@ func newRowGroup(cols []column, rows []row) *rowGroup {
 }
 
 // bound returns the encodings of v for the Min and the Max of a ZoneMap.
-func bound(c column, v types.Value) (lo, hi []byte) {
+func bound(c column, v types.Value, oversized bool) (lo, hi []byte) {
 	if c.kind == colpart.KindString {
-		hi, _ = colpart.StringUpperBound([]byte(v.AsString()))
+		if oversized {
+			hi, _ = colpart.StringPrefixUpperBound([]byte(v.AsString()))
+		} else {
+			hi, _ = colpart.StringUpperBound([]byte(v.AsString()))
+		}
 		return colpart.StringLowerBound([]byte(v.AsString())), hi
 	}
 	b, _ := colscan.ZoneValue(c.typ, v)
@@ -440,7 +454,7 @@ func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, 
 		v := dst.Col(id, c.kind)
 		v.Scale = c.scale
 		for i, row := range rows {
-			fill(v, c, i, row.values[ci])
+			fill(v, c, i, row.values[ci], slices.Contains(row.oversized, ci))
 		}
 	}
 	dst.Len = n
@@ -449,7 +463,7 @@ func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, 
 }
 
 // fill appends the value x of the row i to v.
-func fill(v *colpart.Vec, c column, i int, x types.Value) {
+func fill(v *colpart.Vec, c column, i int, x types.Value, oversized bool) {
 	null := x.IsNull()
 	if null {
 		v.Nulls.Set(i)
@@ -504,7 +518,7 @@ func fill(v *colpart.Vec, c column, i int, x types.Value) {
 	case colpart.KindString:
 		var s []byte
 		if !null {
-			if len(x.AsString()) > OversizedBytes {
+			if oversized || len(x.AsString()) > OversizedBytes {
 				v.Oversized.Set(i)
 			} else {
 				s = []byte(x.AsString())

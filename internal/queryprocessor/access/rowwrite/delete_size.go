@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -12,13 +13,17 @@ import (
 )
 
 // DeleteWriteSize returns the conservative write bytes charged when deleting
-// row from t: the row key, every removed UNIQUE entry key, and (when t has row
-// IDs) the row ID map key, bitmap reverse keys, and forward bitmap chunk bytes
-// for each indexed value. When row carries RowID 0 on a table with row IDs,
+// row from t: the row key, every row_cell delete key for marks carried by row,
+// every removed UNIQUE entry key, and (when t has row IDs) the row ID map key,
+// bitmap reverse keys, and forward bitmap chunk bytes for each indexed value.
+// When row carries RowID 0 on a table with row IDs,
 // ids.RowID(math.MaxUint64) is used so variable-width varint row ID keys are
 // sized conservatively (matching lastBitmapChunk).
 func DeleteWriteSize(acct *account.Statement, t codec.Table, row codec.Row) (int64, error) {
 	total := int64(len(row.Key()))
+	if marks := row.Marks(); len(marks) > 0 {
+		total += int64(len(marks)) * int64(len(row.Key())+rowvalue.CellColumnIDBytes)
+	}
 	sets, err := uniqueEntrySets(t.Def)
 	if err != nil {
 		return 0, err

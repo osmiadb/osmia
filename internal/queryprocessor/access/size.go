@@ -3,6 +3,7 @@ package access
 import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -31,9 +32,8 @@ func TableSize(look catalog.Scan, acct *account.Statement, t *catalog.Table) (Si
 			if i == 0 {
 				s.Rows++
 			}
-			n := len(key) + len(value)
-			s.Bytes += uint64(n)
-			return acct.Pass(n)
+			s.Bytes += uint64(rowvalue.CountedSize(key, value))
+			return acct.Pass(len(key) + len(value))
 		})
 		if err != nil {
 			return Size{}, err
@@ -91,10 +91,9 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 			}
 			cur, size, have = kt, Size{}, true
 		}
-		n := len(key) + len(value)
 		size.Rows++
-		size.Bytes += uint64(n)
-		return acct.Pass(n)
+		size.Bytes += uint64(rowvalue.CountedSize(key, value))
+		return acct.Pass(len(key) + len(value))
 	})
 	if err != nil {
 		return err
@@ -120,9 +119,8 @@ func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, k
 	var bytes uint64
 	for _, span := range spans {
 		err := look(span.Start, span.End, func(key, value []byte) error {
-			n := len(key) + len(value)
-			bytes += uint64(n)
-			return acct.Pass(n)
+			bytes += uint64(rowvalue.CountedSize(key, value))
+			return acct.Pass(len(key) + len(value))
 		})
 		if err != nil {
 			return 0, err

@@ -81,6 +81,9 @@ type View interface {
 // ErrClosed is the error of a Store after Close.
 var ErrClosed = errors.New("the key-value store is closed")
 
+// MaxKeySize is the largest key in bytes accepted by the KV storage engine.
+const MaxKeySize = base.MaxKeySize
+
 // Batch is a list of writes that a Store makes at once. The zero Batch has no
 // writes. A Batch keeps its own copy of each key and value: the keys, the
 // values, and the bounds of its writes are in one buffer, and each write holds

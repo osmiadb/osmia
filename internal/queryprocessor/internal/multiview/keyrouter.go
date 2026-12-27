@@ -278,6 +278,10 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	TableJobLease:  notTableTenant,
 	ActiveDmlJob:   notTableTenant,
 	JobData:        notTableTenant,
+	RowCell: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+		_, kt, _, err := tablekey.DecodeRowCellPrefix(key, typ)
+		return kt, err
+	},
 })
 
 func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
@@ -391,6 +395,7 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	JobProgress:       notTenantOrGlobalKey,
 	TenantJob:         notTenantOrGlobalKey,
 	TableJobLease:     notTenantOrGlobalKey,
+	RowCell:           notTenantOrGlobalKey,
 })
 
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
@@ -436,6 +441,7 @@ var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upp
 	JobProgress:       noNoTenantRange,
 	TenantJob:         noNoTenantRange,
 	TableJobLease:     noNoTenantRange,
+	RowCell:           noNoTenantRange,
 })
 
 func noTenantActiveDmlJobRange(lower, upper []byte) bool {
@@ -602,6 +608,7 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 	TableJobLease:     notStreamKey,
 	ActiveDmlJob:      notStreamKey,
 	JobData:           notStreamKey,
+	RowCell:           notStreamKey,
 })
 
 func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
@@ -653,6 +660,7 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	TableJobLease:     noNoTenantRange,
 	ActiveDmlJob:      noNoTenantRange,
 	JobData:           noNoTenantRange,
+	RowCell:           noNoTenantRange,
 })
 
 // streamShards returns the shards that hold the keys of [lower, upper) of a
@@ -806,6 +814,7 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	TableJobLease:     notOutboxKey,
 	ActiveDmlJob:      notOutboxKey,
 	JobData:           notOutboxKey,
+	RowCell:           notOutboxKey,
 })
 
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {

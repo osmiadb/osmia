@@ -43,7 +43,7 @@ const (
 // The raw bytes of a column chunk, before zstd, are:
 //
 //	flags      1 byte: chunkNulls when a row is NULL, and chunkOversized
-//	           when a STRING value is longer than MaxStringBytes
+//	           when a STRING value is longer than colpart.MaxStringBytes
 //	nulls      with chunkNulls: 1 bit for each row, packed, set for a NULL
 //	oversized  with chunkOversized: 1 bit for each row, packed, set for a
 //	           STRING value that the chunk does not hold
@@ -85,11 +85,6 @@ const (
 	strPlain = 0
 	strDict  = 1
 )
-
-// MaxStringBytes is the longest STRING value that a column chunk holds. A
-// longer value is oversized: the chunk marks its row, and a reader reads the
-// value from the KV Store.
-const MaxStringBytes = 256
 
 // maxKeyBytes is the longest encoded primary key, and the longest tenant
 // part of a key.
@@ -551,7 +546,7 @@ func uvarintLen(v uint64) int {
 // decodeStrings reads n strings of the codec c from b, which holds exactly
 // their encoding, into dst.strs and dst.strData. The strings point into b.
 func decodeStrings(b []byte, n, rows int, c codec, dst *block) error {
-	limit := uint64(MaxStringBytes)
+	limit := uint64(colpart.MaxStringBytes)
 	if c == codecPK {
 		limit = maxKeyBytes
 	}
@@ -641,7 +636,7 @@ func decodeDict(b []byte, n, rows int, dst *block) error {
 	pos += m
 	entries := pos
 	for range d {
-		l, m, err := readLength(b[pos:], MaxStringBytes)
+		l, m, err := readLength(b[pos:], colpart.MaxStringBytes)
 		if err != nil {
 			return err
 		}
@@ -679,7 +674,7 @@ func decodeDict(b []byte, n, rows int, dst *block) error {
 	dst.dict = grow(dst.dict, int(d))
 	pos = entries
 	for i := range dst.dict {
-		l, m, _ := readLength(b[pos:], MaxStringBytes)
+		l, m, _ := readLength(b[pos:], colpart.MaxStringBytes)
 		dst.dict[i] = strRef{off: uint32(pos + m), len: uint32(l)}
 		pos += m + int(l)
 	}

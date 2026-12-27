@@ -7,12 +7,14 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // Materialize reads the values of the columns at the positions late of the
-// row row of t from the KV Store, through tx, without recording a read.
-func Materialize(tx source.ScanSource, t codec.Table, row []types.Value, late []int) error {
+// row row of t from the KV Store, through tx, accounting fetched cell work
+// through acct, without recording a read.
+func Materialize(tx source.ScanSource, acct *account.Statement, t codec.Table, row []types.Value, late []int) error {
 	def := t.Def
 	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
 		return nil
@@ -42,7 +44,7 @@ func Materialize(tx source.ScanSource, t codec.Table, row []types.Value, late []
 		return fmt.Errorf("read the late columns of a row of the table %d: the key of %d bytes has no row", def.ID, len(key))
 	}
 	need := codec.NewNeed(len(def.Columns)).Values(late).Build()
-	kv, err := cells.New(tx, nil).DecodeRead(t, key, value, need)
+	kv, err := cells.New(tx, acct).DecodeRead(t, key, value, need)
 	if err != nil {
 		return err
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
@@ -98,7 +99,7 @@ func (k targetKey) find(tx TableWriter, acct *account.Statement, src catalog.Rea
 			return false, err
 		}
 		if found {
-			acct.AddScanBytes(uint64(len(k.start) + len(val)))
+			acct.AddScanBytes(uint64(rowvalue.CountedSize(k.start, val)))
 		}
 		return found, nil
 	}
@@ -612,7 +613,7 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			acct.AddScanBytes(uint64(len(key) + len(value)))
+			acct.AddScanBytes(uint64(rowvalue.CountedSize(key, value)))
 			if skip.matchesKey(key) {
 				return nil
 			}
@@ -643,7 +644,7 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if !found {
 				return nil
 			}
-			acct.AddScanBytes(uint64(len(pkKey) + len(val)))
+			acct.AddScanBytes(uint64(rowvalue.CountedSize(pkKey, val)))
 			if skip.matchesKey(pkKey) {
 				return nil
 			}
@@ -652,7 +653,7 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if err != nil {
 				return err
 			}
-			read, err := st.ReadRow(nil, codec.NewNeed(len(def.Columns)).Values(in.Columns).Build())
+			read, err := st.ReadRow(tableWriterLookup{w: tx, src: src, acct: acct}, codec.NewNeed(len(def.Columns)).Values(in.Columns).Build())
 			if err != nil {
 				return err
 			}
@@ -699,7 +700,7 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			acct.AddScanBytes(uint64(len(key) + len(value)))
+			acct.AddScanBytes(uint64(rowvalue.CountedSize(key, value)))
 			return errLinked
 		})
 		if errors.Is(err, errLinked) {
@@ -731,7 +732,7 @@ func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey,
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			acct.AddScanBytes(uint64(len(key) + len(value)))
+			acct.AddScanBytes(uint64(rowvalue.CountedSize(key, value)))
 			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, def.TenantTypeID(), valKind)
 			if err != nil {
 				return err

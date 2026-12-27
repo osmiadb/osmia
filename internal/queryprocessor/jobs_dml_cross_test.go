@@ -104,12 +104,10 @@ func TestCrossTenantDMLRegistrationAuthSlotsAndPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fail-closed gates (C-C1): INSERT SELECT and ON DELETE EMIT INTO.
+	// Fail-closed gates (C-C1): ON DELETE EMIT INTO hooks.
 	for name, sql := range map[string]string{
-		"cross insert select":  "START JOB CROSS TENANT INSERT INTO items (id, note) SELECT id, 'x' FROM ref",
-		"single insert select": "START JOB INSERT INTO g_t (id, note) SELECT id, 'x' FROM sh_t",
-		"cross hook delete":    "START JOB CROSS TENANT DELETE FROM hook_t",
-		"cross hook update":    "START JOB CROSS TENANT UPDATE hook_t SET note = 'x'",
+		"cross hook delete": "START JOB CROSS TENANT DELETE FROM hook_t",
+		"cross hook update": "START JOB CROSS TENANT UPDATE hook_t SET note = 'x'",
 	} {
 		_, _, ferr := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Cap: internalcap.MintLoopbackJob()}, nil)
 		wantReason(t, name, ferr, reasons.Unimplemented)

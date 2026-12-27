@@ -368,6 +368,7 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	batch(t, p, step("CREATE QUEUE df_q (id INT64)"), step("CREATE TABLE df_hook (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO df_q (id) VALUES (id))"))
 	if _, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step("INSERT INTO t (id, v) VALUES (1, 10)")); err != nil {
 		t.Fatal(err)
 	}
@@ -524,8 +525,8 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 
 	// 6. Unimplemented & CLI-local statements keep their own errors ahead of DISK_FULL,
 	// while supported single-partition DML StartJob is rejected with DISK_FULL.
-	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB CROSS TENANT INSERT INTO t (id) SELECT id FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
-	wantDiskFullReason(t, "StartJob cross-tenant", err, reasons.Unimplemented)
+	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM df_hook", Cap: internalcap.MintLoopbackJob()}, nil)
+	wantDiskFullReason(t, "StartJob hooked table", err, reasons.Unimplemented)
 	_, _, err = p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM t", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantDiskFullReason(t, "StartJob single-partition", err, reasons.DiskFull)
 	_, err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())

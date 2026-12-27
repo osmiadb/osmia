@@ -44,9 +44,10 @@ type DMLChunkResult struct {
 
 var errDMLChunkDone = errors.New("DML chunk limit reached")
 
-// ExecuteDMLChunk executes at most one primary-key-ordered chunk of p (*plan.Update
-// or *plan.Delete) strictly after opts.AfterPK, applying row/index/link writes
-// inside tx while evaluating NOW() as opts.FrozenNow.
+// ExecuteDMLChunk executes at most one primary-key-ordered chunk of p
+// (*plan.Update, *plan.Delete, or *plan.Insert for INSERT ... SELECT) strictly
+// after opts.AfterPK, applying row/index/link writes inside tx while
+// evaluating NOW() as opts.FrozenNow.
 func ExecuteDMLChunk(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, opts DMLChunkOptions) (res DMLChunkResult, retErr error) {
 	if opts.MaxRows <= 0 {
 		return DMLChunkResult{}, fmt.Errorf("execute DML chunk: max rows %d must be positive", opts.MaxRows)
@@ -65,15 +66,14 @@ func ExecuteDMLChunk(tx Txn, acct *account.Statement, p plan.Plan, params *bind.
 		return d.updateChunk(src, tx.LookupRange, st, env, opts)
 	case *plan.Delete:
 		return d.deleteChunk(src, tx.LookupRange, st, env, opts)
+	case *plan.Insert:
+		return d.insertSelectChunk(r, src, tx.LookupRange, st, env, opts)
 	default:
 		return DMLChunkResult{}, dberr.Internal(fmt.Errorf("execute DML chunk: unsupported plan %T", p))
 	}
 }
 
 func (d *tableDML) chunkSpan(t codec.Table, afterPK opt.Val[[]byte]) (startKey, endKey []byte, err error) {
-	if len(t.Def.OnDeleteEmits) > 0 {
-		return nil, nil, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-	}
 	kt, err := codec.KeyTenant(t.Def, d.tenant)
 	if err != nil {
 		return nil, nil, err
@@ -232,6 +232,9 @@ func (d *tableDML) scanChunkRows(
 
 func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Update, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	if len(t.Def.OnDeleteEmits) > 0 {
+		return DMLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+	}
 	set := usedAssignments(p.Optional, env)
 	if len(set) == 0 {
 		return DMLChunkResult{}, dberr.New(reasons.InvalidRequest, "START JOB UPDATE cannot omit every OPTIONAL assignment of SET; send at least one assignment parameter")
@@ -295,6 +298,9 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 
 func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Delete, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	if len(t.Def.OnDeleteEmits) > 0 {
+		return DMLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+	}
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
 	var removed []rowwrite.Change
 	need := deleteNeed(p, t, env)

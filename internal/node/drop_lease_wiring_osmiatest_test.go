@@ -182,7 +182,7 @@ func TestNodeDropCascadeKillsDualTableActiveDMLAndReleasesPartnerLease(t *testin
 			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 			Spec: jobfmt.DMLJobSpec{
 				Scope:             jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: typeID, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: max(epSrc, epDst), CredentialTenantBound: false},
-				Statement:         jobfmt.DMLInsertSelect{Source: srcID},
+				Statement:         jobfmt.DMLInsertSelect{Source: srcID, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false},
 				TargetNamespaceID: opt.None[ids.ObjectID](),
 				TargetTableID:     dstID,
 				FrozenNow:         10,

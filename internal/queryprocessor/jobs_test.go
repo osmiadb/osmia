@@ -161,6 +161,8 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE jt (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	e.ddl(step("CREATE TABLE g (id INT64, PRIMARY KEY (id))"))
+	e.ddl(step("CREATE QUEUE jhq (tn tk_string, id INT64) TENANT KEY (tn)"), step("CREATE TABLE jht (tn tk_string, id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO jhq (id) VALUES (id)) TENANT KEY (tn)"))
+	e.ddl(step("CREATE QUEUE jgq (id INT64)"), step("CREATE TABLE jgh (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO jgq (id) VALUES (id))"))
 	tnStr := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)["shard_2"][0]
 	tn, err := tkString(e.query, tnStr)
 	if err != nil {
@@ -175,9 +177,9 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	}{
 		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil, reasons.Error{}},
 		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
-		{"CROSS TENANT INSERT", tenant.Key{}, "START JOB CROSS TENANT INSERT INTO jt (id) SELECT id FROM jt", nil, reasons.Unimplemented},
-		{"one tenant", tn, "START JOB INSERT INTO jt (id) SELECT id FROM jt", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
-		{"no tenant", tenant.Key{}, "START JOB INSERT INTO g (id) SELECT id FROM g", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
+		{"CROSS TENANT hooked", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jht", nil, reasons.Unimplemented},
+		{"one tenant", tn, "START JOB DELETE FROM jht", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
+		{"no tenant", tenant.Key{}, "START JOB DELETE FROM jgh", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
 	} {
 		e.router.catchUpCalls = nil
 		_, _, err := e.query.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, Cap: internalcap.MintLoopbackJob()}, nil)

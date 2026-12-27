@@ -482,18 +482,21 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 // UNIMPLEMENTED in the step of its area.
 func TestTheStepOfAClauseThatThisServerDoesNotRunFails(t *testing.T) {
 	c := twoTables(t)
-	for _, sql := range []string{
-		"SELECT id FROM t ORDER BY 1",
-		"SELECT name FROM t GROUP BY 1",
-		"START JOB INSERT INTO t (id) SELECT id, name FROM t",
+	for _, tc := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"SELECT id FROM t ORDER BY 1", reasons.Unimplemented},
+		{"SELECT name FROM t GROUP BY 1", reasons.Unimplemented},
+		{"START JOB INSERT INTO t (id) SELECT id, name FROM t", reasons.InvalidRequest},
 	} {
-		p, perr := syntax.Parse(sql)
+		p, perr := syntax.Parse(tc.sql)
 		if perr != nil {
-			t.Errorf("parse %q: %v", sql, perr)
+			t.Errorf("parse %q: %v", tc.sql, perr)
 			continue
 		}
-		if _, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{}); reasonOf(err) != reasons.Unimplemented {
-			t.Errorf("bind of %q: %v, want UNIMPLEMENTED", sql, err)
+		if _, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{}); reasonOf(err) != tc.want {
+			t.Errorf("bind of %q: %v, want %v", tc.sql, err, tc.want.Reason())
 		}
 	}
 }

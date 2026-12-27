@@ -48,8 +48,8 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			startJob, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT INSERT INTO t (id) SELECT id FROM t"})
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE QUEUE uq (id INT64)"))
+			startJob, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE t ADD ON DELETE EMIT INTO uq (id) VALUES (id)"})
 			jobStarted := record(t, "StartJob", startJob, err)
 			for _, got := range []outcome{
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
@@ -73,7 +73,7 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE QUEUE uq (id INT64)"))
 		check := func(what string, got outcome) {
 			t.Helper()
 			if got.code != connect.CodeUnimplemented || got.reason != "" {
@@ -81,8 +81,8 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			}
 		}
 
-		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT INSERT INTO t (id) SELECT id FROM t", DryRun: true})
-		check("StartJobRequest (START JOB CROSS TENANT INSERT)", record(t, "StartJob", job, err))
+		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE t ADD ON DELETE EMIT INTO uq (id) VALUES (id)", DryRun: true})
+		check("StartJobRequest (START JOB ALTER TABLE ADD ON DELETE)", record(t, "StartJob", job, err))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

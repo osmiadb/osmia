@@ -27,7 +27,8 @@
 //     DMLCrossTenant carries no LeaseEpoch field and decodes only wire
 //     lease_epoch 0.
 //   - DMLJobSpec.TargetTableID and DMLInsertSelect.Source are non-zero;
-//     source_table_id is absent for DMLUpdate and DMLDelete.
+//     source_table_id, source_namespace_id, and has_conflict_update are
+//     allowed only for DMLInsertSelect; SourceNamespaceID cannot be opt.Some(0).
 //   - DMLRegistrationBoundTenant is allowed only on DMLSingleTenant and holds
 //     a non-zero 32-byte SHA-256 digest; it never holds a raw token.
 //   - DMLExecPayload.Params entries are strictly sorted by Name, each Name is

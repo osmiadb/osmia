@@ -484,11 +484,17 @@ func controlJobOnce(
 					}
 				}
 			} else if isCrossDML {
-				if tbl, ok, terr := exec.OnlineDDLTable(tx, crossDMLSpec.TargetTableID); terr != nil {
-					return ControlJobResult{}, true, terr
-				} else if ok {
-					if res, hasRes := tbl.DMLReservation.Get(); hasRes && res.JobID == jobID && res.StopSeq > stopSeq {
-						stopSeq = res.StopSeq
+				slotTables, serr := crossDMLSpec.SlotTableIDs()
+				if serr != nil {
+					return ControlJobResult{}, true, dberr.Internal(serr)
+				}
+				for _, tid := range slotTables {
+					if tbl, ok, terr := exec.OnlineDDLTable(tx, tid); terr != nil {
+						return ControlJobResult{}, true, terr
+					} else if ok {
+						if res, hasRes := tbl.DMLReservation.Get(); hasRes && res.JobID == jobID && res.StopSeq > stopSeq {
+							stopSeq = res.StopSeq
+						}
 					}
 				}
 			}
@@ -515,7 +521,11 @@ func controlJobOnce(
 				if newStopSeq < math.MaxUint64 {
 					newStopSeq++
 				}
-				if _, err := setCrossTenantDMLReservation(tx, crossDMLSpec.TargetTableID, jobID, true, newStopSeq); err != nil {
+				slotTables, serr := crossDMLSpec.SlotTableIDs()
+				if serr != nil {
+					return ControlJobResult{}, true, dberr.Internal(serr)
+				}
+				if _, err := setCrossTenantDMLReservations(tx, slotTables, jobID, true, newStopSeq); err != nil {
 					return ControlJobResult{}, true, err
 				}
 			} else if newStopSeq < math.MaxUint64 {
@@ -607,7 +617,11 @@ func controlJobOnce(
 			if newStopSeq < math.MaxUint64 {
 				newStopSeq++
 			}
-			if _, err := setCrossTenantDMLReservation(tx, crossDMLSpec.TargetTableID, jobID, false, newStopSeq); err != nil {
+			slotTables, serr := crossDMLSpec.SlotTableIDs()
+			if serr != nil {
+				return ControlJobResult{}, true, dberr.Internal(serr)
+			}
+			if _, err := setCrossTenantDMLReservations(tx, slotTables, jobID, false, newStopSeq); err != nil {
 				return ControlJobResult{}, true, err
 			}
 		} else if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
@@ -681,7 +695,11 @@ func controlJobOnce(
 			}
 			if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
 				if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
-					if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlSpec.TargetTableID); lerr != nil {
+					slotTables, serr := dmlSpec.SlotTableIDs()
+					if serr != nil {
+						return ControlJobResult{}, true, dberr.Internal(serr)
+					}
+					if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, slotTables); lerr != nil {
 						return ControlJobResult{}, true, lerr
 					}
 					if owner.leases != nil {
@@ -705,7 +723,7 @@ func controlJobOnce(
 		default:
 			return ControlJobResult{}, true, invalidJobStateErr(jc.Op, jobID, state)
 		}
-		var dmlTableToRelease ids.ObjectID
+		var dmlTablesToRelease []ids.ObjectID
 		termKey := loc.key
 		if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
 			if err := exec.AbortOnlineDDL(tx, ddlSpec.TableID, jobID); err != nil {
@@ -723,7 +741,11 @@ func controlJobOnce(
 			}
 			return finalizeKillCrossTenantDML(ctx, owner, parsed, tn, cap, jobID, privs, canSeeJobs, folded)
 		} else if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML && loc.active {
-			dmlTableToRelease = dmlSpec.TargetTableID
+			slotTables, serr := dmlSpec.SlotTableIDs()
+			if serr != nil {
+				return ControlJobResult{}, true, dberr.Internal(serr)
+			}
+			dmlTablesToRelease = slotTables
 			payloadKey, perr := keyspace.JobPayloadKey(loc.ktn, jobID)
 			if perr != nil {
 				return ControlJobResult{}, true, dberr.Internal(perr)
@@ -819,7 +841,7 @@ func controlJobOnce(
 		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
 			return ControlJobResult{}, true, err
 		}
-		if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlTableToRelease); lerr != nil {
+		if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlTablesToRelease); lerr != nil {
 			return ControlJobResult{}, true, lerr
 		}
 		return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: true}, true, nil
@@ -879,24 +901,30 @@ func authorizeJobControlRecord(
 		return false, nil, canSeeJobs, nil
 	case jobfmt.DMLJobSpec:
 		names := catalog.NewNameCache(metaScan)
-		d, found, derr := catalog.Get(func(k []byte) ([]byte, bool, error) {
-			var out []byte
-			var hit bool
-			serr := metaScan(k, codec.KeyAfter(k), func(gk, gv []byte) error {
-				if slices.Equal(gk, k) {
-					out = slices.Clone(gv)
-					hit = true
-				}
-				return nil
-			})
-			return out, hit, serr
-		}).Descriptor(sp.TargetTableID)
+		lookupDesc := func(id ids.ObjectID) (catalog.Descriptor, bool, error) {
+			return catalog.Get(func(k []byte) ([]byte, bool, error) {
+				var out []byte
+				var hit bool
+				serr := metaScan(k, codec.KeyAfter(k), func(gk, gv []byte) error {
+					if slices.Equal(gk, k) {
+						out = slices.Clone(gv)
+						hit = true
+					}
+					return nil
+				})
+				return out, hit, serr
+			}).Descriptor(id)
+		}
+		d, found, derr := lookupDesc(sp.TargetTableID)
 		if derr != nil {
 			return false, nil, canSeeJobs, derr
 		}
 		nsID, hasNS := sp.TargetNamespaceID.Get()
+		var outPrivs []idempotency.PrivilegeEntry
+		tenantType := opt.None[ids.TenantTypeID]()
 		if !found {
-			// Dropped table fallback: require ALL or DROP on the target namespace.
+			// Dropped destination fallback: require ALL or DROP on the target
+			// namespace, and still verify surviving source/tenant privileges below.
 			if !hasNS {
 				return false, nil, canSeeJobs, nil
 			}
@@ -905,42 +933,103 @@ func authorizeJobControlRecord(
 				return false, nil, canSeeJobs, serr
 			}
 			schemaTarget := authz.SchemaTarget(schemaName)
-			if authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAll, Target: schemaTarget}) {
-				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivAll, nsID)}, canSeeJobs, nil
-			}
-			if authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: schemaTarget}) {
-				return true, []idempotency.PrivilegeEntry{idempotency.SchemaPrivilege(authz.PrivDrop, nsID)}, canSeeJobs, nil
-			}
-			return false, nil, canSeeJobs, nil
-		}
-		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !hasNS {
-			return false, nil, canSeeJobs, nil
-		}
-		schemaName, objName, _, ofound, oerr := names.Object(nsID, tbl.ID, catalog.KindTable)
-		if oerr != nil || !ofound {
-			return false, nil, canSeeJobs, oerr
-		}
-		target := authz.TableTarget(schemaName, objName)
-		dmlPriv := authz.PrivUpdate
-		if _, isDel := sp.Statement.(jobfmt.DMLDelete); isDel {
-			dmlPriv = authz.PrivDelete
-		}
-		if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: dmlPriv, Target: target}) {
-			return false, nil, canSeeJobs, nil
-		}
-		if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: target}) {
-			return false, nil, canSeeJobs, nil
-		}
-		outPrivs := []idempotency.PrivilegeEntry{
-			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, dmlPriv, nsID, tbl.ID),
-			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivJob, nsID, tbl.ID),
-		}
-		if _, isCross := sp.Scope.(jobfmt.DMLCrossTenant); isCross && tbl.HasTenant() {
-			if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(tbl.TenantTypeID())}) {
+			switch {
+			case authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAll, Target: schemaTarget}):
+				outPrivs = append(outPrivs, idempotency.SchemaPrivilege(authz.PrivAll, nsID))
+			case authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: schemaTarget}):
+				outPrivs = append(outPrivs, idempotency.SchemaPrivilege(authz.PrivDrop, nsID))
+			default:
 				return false, nil, canSeeJobs, nil
 			}
-			outPrivs = append(outPrivs, idempotency.TenantTypePrivilege(authz.PrivAnyTenant, tbl.TenantTypeID()))
+		} else {
+			tbl, isTbl := d.(*catalog.Table)
+			if !isTbl || !hasNS {
+				return false, nil, canSeeJobs, nil
+			}
+			schemaName, objName, _, ofound, oerr := names.Object(nsID, tbl.ID, catalog.KindTable)
+			if oerr != nil || !ofound {
+				return false, nil, canSeeJobs, oerr
+			}
+			target := authz.TableTarget(schemaName, objName)
+			dmlPriv, perr := dmlJobPrivilege(sp.Statement)
+			if perr != nil {
+				return false, nil, canSeeJobs, perr
+			}
+			if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: dmlPriv, Target: target}) {
+				return false, nil, canSeeJobs, nil
+			}
+			if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: target}) {
+				return false, nil, canSeeJobs, nil
+			}
+			outPrivs = append(outPrivs,
+				idempotency.ObjectPrivilege(idempotency.PrivTargetTable, dmlPriv, nsID, tbl.ID),
+				idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivJob, nsID, tbl.ID),
+			)
+			if ins, isIns := sp.Statement.(jobfmt.DMLInsertSelect); isIns && ins.HasConflictUpdate {
+				if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivUpdate, Target: target}) {
+					return false, nil, canSeeJobs, nil
+				}
+				outPrivs = append(outPrivs, idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivUpdate, nsID, tbl.ID))
+			}
+			if tbl.HasTenant() {
+				tenantType = opt.Some(tbl.TenantTypeID())
+			}
+		}
+		if ins, isIns := sp.Statement.(jobfmt.DMLInsertSelect); isIns {
+			srcNSID, srcSchema, srcObj, sfound, serr := metaScan.ObjectLocationByID(catalog.KindTable, ins.Source)
+			if serr != nil {
+				return false, nil, canSeeJobs, serr
+			}
+			if !sfound {
+				srcNS, hasSrcNS := ins.SourceNamespaceID.Get()
+				if !hasSrcNS {
+					return false, nil, canSeeJobs, nil
+				}
+				srcSchemaName, schFound, schErr := names.Schema(srcNS)
+				if schErr != nil || !schFound {
+					return false, nil, canSeeJobs, schErr
+				}
+				srcSchemaTarget := authz.SchemaTarget(srcSchemaName)
+				switch {
+				case authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAll, Target: srcSchemaTarget}):
+					outPrivs = append(outPrivs, idempotency.SchemaPrivilege(authz.PrivAll, srcNS))
+				case authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: srcSchemaTarget}):
+					outPrivs = append(outPrivs, idempotency.SchemaPrivilege(authz.PrivDrop, srcNS))
+				default:
+					return false, nil, canSeeJobs, nil
+				}
+			} else {
+				srcTarget := authz.TableTarget(srcSchema, srcObj)
+				if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: srcTarget}) {
+					return false, nil, canSeeJobs, nil
+				}
+				if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: srcTarget}) {
+					return false, nil, canSeeJobs, nil
+				}
+				outPrivs = append(outPrivs,
+					idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivSelect, srcNSID, ins.Source),
+					idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivJob, srcNSID, ins.Source),
+				)
+				if !tenantType.IsSome() {
+					sd, sdFound, sdErr := lookupDesc(ins.Source)
+					if sdErr != nil {
+						return false, nil, canSeeJobs, sdErr
+					}
+					if sdFound {
+						if srcTbl, ok := sd.(*catalog.Table); ok && srcTbl.HasTenant() {
+							tenantType = opt.Some(srcTbl.TenantTypeID())
+						}
+					}
+				}
+			}
+		}
+		if _, isCross := sp.Scope.(jobfmt.DMLCrossTenant); isCross {
+			if ttID, hasTT := tenantType.Get(); hasTT {
+				if !authSnap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(ttID)}) {
+					return false, nil, canSeeJobs, nil
+				}
+				outPrivs = append(outPrivs, idempotency.TenantTypePrivilege(authz.PrivAnyTenant, ttID))
+			}
 		}
 		return true, outPrivs, canSeeJobs, nil
 	default:

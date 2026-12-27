@@ -411,8 +411,8 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 
 	// START JOB INSERT ... SELECT records JOB + INSERT on dst and JOB + SELECT on first FROM table.
 	b, err = bindPriv(t, pc, "START JOB INSERT INTO public.child (id, pid, pcode, val) SELECT id, id, 'a', id FROM public.shared_t", Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("START JOB INSERT err = %v, want UNIMPLEMENTED", err)
+	if err != nil {
+		t.Fatalf("START JOB INSERT err = %v, want nil", err)
 	}
 	if !hasPriv(b, authz.PrivInsert, childTarget) || !hasPriv(b, authz.PrivJob, childTarget) ||
 		!hasPriv(b, authz.PrivSelect, sharedTarget) || !hasPriv(b, authz.PrivJob, sharedTarget) {
@@ -579,15 +579,16 @@ func TestStartJobFullPrivilegeCollection(t *testing.T) {
 	parentTarget := authz.TableTarget(oth, vn(t, "table", "parent"))
 	tkTarget := authz.TableTarget(pub, vn(t, "table", "tk"))
 
-	// START JOB INSERT ... SELECT collects subquery, LINK, and ON CONFLICT privileges.
+	// START JOB INSERT ... SELECT collects subquery, LINK, and ON CONFLICT privileges,
+	// while still rejecting a self-reading source with INVALID_REQUEST.
 	sql := "INSERT INTO public.child (id, pid, pcode, val) " +
 		"WITH cte AS (SELECT id FROM public.shared_t) " +
 		"SELECT c.id, c.pid, c.pcode, (SELECT max(id) FROM cte) " +
 		"FROM public.child AS c WHERE c.p.label = 'x' " +
 		"ON CONFLICT (id) DO UPDATE SET val = child.val + excluded.val"
 	b, err := bindPriv(t, pc, "START JOB "+sql, Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("START JOB INSERT err = %v, want UNIMPLEMENTED", err)
+	if reasonOf(err) != reasons.InvalidRequest {
+		t.Fatalf("START JOB INSERT self-read err = %v, want INVALID_REQUEST", err)
 	}
 	for _, want := range []struct {
 		p authz.Privilege

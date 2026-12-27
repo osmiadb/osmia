@@ -92,11 +92,15 @@ type DMLDelete struct{}
 func (DMLDelete) dmlStatement() {}
 
 // DMLInsertSelect is a background INSERT ... SELECT job. Source must be
-// non-zero.
+// non-zero. SourceNamespaceID records the source table's namespace ID at
+// registration time (when known) for ControlJob ALL/DROP fallback after DROP.
+// HasConflictUpdate is true when the statement uses ON CONFLICT ... DO UPDATE.
 //
 //exhaustruct:enforce
 type DMLInsertSelect struct {
-	Source ids.ObjectID
+	Source            ids.ObjectID
+	SourceNamespaceID opt.Val[ids.ObjectID]
+	HasConflictUpdate bool
 }
 
 func (DMLInsertSelect) dmlStatement() {}
@@ -151,6 +155,33 @@ func (DMLJobSpec) jobSpec() {}
 // Kind returns JobKindDML.
 func (DMLJobSpec) Kind() JobKind { return JobKindDML }
 
+// SlotTableIDs returns the sorted, deduplicated table IDs whose DML job slots
+// this job holds.
+func (sp DMLJobSpec) SlotTableIDs() ([]ids.ObjectID, error) {
+	if sp.TargetTableID == 0 {
+		return nil, errors.New("DML target table ID is zero")
+	}
+	switch stmt := sp.Statement.(type) {
+	case DMLUpdate, DMLDelete:
+		return []ids.ObjectID{sp.TargetTableID}, nil
+	case DMLInsertSelect:
+		if stmt.Source == 0 {
+			return nil, errors.New("DML source table ID is zero")
+		}
+		if stmt.Source == sp.TargetTableID {
+			return []ids.ObjectID{sp.TargetTableID}, nil
+		}
+		if stmt.Source < sp.TargetTableID {
+			return []ids.ObjectID{stmt.Source, sp.TargetTableID}, nil
+		}
+		return []ids.ObjectID{sp.TargetTableID, stmt.Source}, nil
+	case nil:
+		return nil, errors.New("DML statement is nil")
+	default:
+		return nil, fmt.Errorf("unsupported DML statement %T", sp.Statement)
+	}
+}
+
 func isCrossTenantDML(spec JobSpec) bool {
 	dml, ok := spec.(DMLJobSpec)
 	if !ok {
@@ -192,6 +223,8 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 	}
 	var pbKind internalv1.DMLStatementKind
 	var pbSource *uint64
+	var pbSourceNS *uint64
+	var pbHasConflictUpdate bool
 	switch stmt := sp.Statement.(type) {
 	case DMLUpdate:
 		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE
@@ -201,8 +234,15 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		if stmt.Source == 0 {
 			return nil, errors.New("DML source table ID is zero")
 		}
+		if srcNS, hasSrcNS := stmt.SourceNamespaceID.Get(); hasSrcNS {
+			if srcNS == 0 {
+				return nil, errors.New("DML source namespace ID is zero")
+			}
+			pbSourceNS = new(uint64(srcNS))
+		}
 		pbKind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT
 		pbSource = new(uint64(stmt.Source))
+		pbHasConflictUpdate = stmt.HasConflictUpdate
 	case nil:
 		return nil, errors.New("DML statement is nil")
 	default:
@@ -273,6 +313,8 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		LeaseEpoch:            leaseEpoch,
 		CredentialTenantBound: credTenantBound,
 		TargetNamespaceId:     targetNS,
+		SourceNamespaceId:     pbSourceNS,
+		HasConflictUpdate:     pbHasConflictUpdate,
 	}, nil
 }
 
@@ -290,10 +332,22 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		if msg.SourceTableId != nil {
 			return DMLJobSpec{}, errors.New("DML source table ID is allowed only for INSERT_SELECT")
 		}
+		if msg.SourceNamespaceId != nil {
+			return DMLJobSpec{}, errors.New("DML source namespace ID is allowed only for INSERT_SELECT")
+		}
+		if msg.GetHasConflictUpdate() {
+			return DMLJobSpec{}, errors.New("DML has_conflict_update is allowed only for INSERT_SELECT")
+		}
 		stmt = DMLUpdate{}
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE:
 		if msg.SourceTableId != nil {
 			return DMLJobSpec{}, errors.New("DML source table ID is allowed only for INSERT_SELECT")
+		}
+		if msg.SourceNamespaceId != nil {
+			return DMLJobSpec{}, errors.New("DML source namespace ID is allowed only for INSERT_SELECT")
+		}
+		if msg.GetHasConflictUpdate() {
+			return DMLJobSpec{}, errors.New("DML has_conflict_update is allowed only for INSERT_SELECT")
 		}
 		stmt = DMLDelete{}
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT:
@@ -303,7 +357,18 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		if *msg.SourceTableId == 0 {
 			return DMLJobSpec{}, errors.New("DML source table ID is zero")
 		}
-		stmt = DMLInsertSelect{Source: ids.ObjectID(*msg.SourceTableId)}
+		srcNS := opt.None[ids.ObjectID]()
+		if msg.SourceNamespaceId != nil {
+			if *msg.SourceNamespaceId == 0 {
+				return DMLJobSpec{}, errors.New("DML source namespace ID is zero")
+			}
+			srcNS = opt.Some(ids.ObjectID(*msg.SourceNamespaceId))
+		}
+		stmt = DMLInsertSelect{
+			Source:            ids.ObjectID(*msg.SourceTableId),
+			SourceNamespaceID: srcNS,
+			HasConflictUpdate: msg.GetHasConflictUpdate(),
+		}
 	case internalv1.DMLStatementKind_DML_STATEMENT_KIND_UNSPECIFIED:
 		return DMLJobSpec{}, fmt.Errorf("invalid DML statement kind %d", msg.GetKind())
 	default:

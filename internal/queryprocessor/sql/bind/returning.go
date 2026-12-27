@@ -38,6 +38,15 @@ func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning
 	return Returning{Columns: res.cols, Items: res.items}, nil
 }
 
+func insertTargetScope(w writeRow, targets []int) *scope {
+	sc := newScope(nil)
+	sc.level.targets = make([]types.Type, len(targets))
+	for i, pos := range targets {
+		sc.level.targets[i] = w.cols[pos].Type
+	}
+	return sc
+}
+
 // bindInsertQuery binds the query q of INSERT ... SELECT into the columns
 // targets of the row w, positions in the columns of w. An item of the
 // SELECT takes the type of the column that it is written to, as a value of
@@ -46,11 +55,7 @@ func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning
 // also reports whether the query is row-indexed and direct, as bindRowQuery
 // does.
 func (b dmlBinder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
-	sc := newScope(nil)
-	sc.level.targets = make([]types.Type, len(targets))
-	for i, pos := range targets {
-		sc.level.targets[i] = w.cols[pos].Type
-	}
+	sc := insertTargetScope(w, targets)
 	out, indexed, direct, err := b.bindRowQuery(q, sc)
 	if err != nil {
 		return nil, false, false, err

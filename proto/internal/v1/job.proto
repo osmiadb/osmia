@@ -159,6 +159,17 @@ message DMLJobSpec {
   //
   // Skip: new message unread by old binaries.
   uint64 target_namespace_id = 11;
+  // Namespace ID of source_table_id at registration time for INSERT_SELECT
+  // jobs, used for ControlJob namespace ALL/DROP fallback after the source
+  // table is dropped.
+  //
+  // Skip: new message unread by old binaries.
+  optional uint64 source_namespace_id = 12;
+  // True when an INSERT_SELECT job uses ON CONFLICT ... DO UPDATE, so
+  // ControlJob requires UPDATE in addition to INSERT on the destination table.
+  //
+  // Skip: new message unread by old binaries.
+  bool has_conflict_update = 13;
 }
 
 // NamedParamValue stores one named parameter bound to a DML job.

@@ -185,7 +185,7 @@ func classifyModelMetaDMLJob(rec jobfmt.JobRecord, spec jobfmt.DMLJobSpec, liveT
 	default:
 		return nil, modelMetaDMLSkip, fmt.Errorf("meta DML job %s has unexpected state %s", rec.ID, rec.State())
 	}
-	tables, err := modelDMLJobTableIDs(spec)
+	tables, err := spec.SlotTableIDs()
 	if err != nil {
 		return nil, modelMetaDMLSkip, fmt.Errorf("meta DML job %s: %w", rec.ID, err)
 	}
@@ -306,7 +306,7 @@ func reconcileModelDataShardDMLJobs(
 		if serr != nil {
 			return fmt.Errorf("shard %q: active DML job %s: %w", sid, jid, serr)
 		}
-		tables, terr := modelDMLJobTableIDs(spec)
+		tables, terr := spec.SlotTableIDs()
 		if terr != nil {
 			return fmt.Errorf("shard %q: active DML job %s: %w", sid, jid, terr)
 		}
@@ -447,28 +447,6 @@ func modelActiveDMLSpecAndEpoch(spec jobfmt.JobSpec, tn keyspace.Tenant, isGloba
 		return dml, sc.LeaseEpoch, nil
 	default:
 		return jobfmt.DMLJobSpec{}, 0, fmt.Errorf("unsupported active DML scope %T", dml.Scope)
-	}
-}
-
-func modelDMLJobTableIDs(spec jobfmt.DMLJobSpec) ([]ids.ObjectID, error) {
-	if spec.TargetTableID == 0 {
-		return nil, errors.New("DML target table ID is zero")
-	}
-	switch stmt := spec.Statement.(type) {
-	case jobfmt.DMLUpdate, jobfmt.DMLDelete:
-		return []ids.ObjectID{spec.TargetTableID}, nil
-	case jobfmt.DMLInsertSelect:
-		if stmt.Source == 0 {
-			return nil, errors.New("DML source table ID is zero")
-		}
-		if stmt.Source == spec.TargetTableID {
-			return []ids.ObjectID{spec.TargetTableID}, nil
-		}
-		out := []ids.ObjectID{spec.TargetTableID, stmt.Source}
-		slices.Sort(out)
-		return out, nil
-	default:
-		return nil, fmt.Errorf("unsupported DML statement %T", spec.Statement)
 	}
 }
 

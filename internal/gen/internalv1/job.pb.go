@@ -837,6 +837,17 @@ type DMLJobSpec struct {
 	//
 	// Skip: new message unread by old binaries.
 	TargetNamespaceId uint64 `protobuf:"varint,11,opt,name=target_namespace_id,json=targetNamespaceId,proto3" json:"target_namespace_id,omitempty"`
+	// Namespace ID of source_table_id at registration time for INSERT_SELECT
+	// jobs, used for ControlJob namespace ALL/DROP fallback after the source
+	// table is dropped.
+	//
+	// Skip: new message unread by old binaries.
+	SourceNamespaceId *uint64 `protobuf:"varint,12,opt,name=source_namespace_id,json=sourceNamespaceId,proto3,oneof" json:"source_namespace_id,omitempty"`
+	// True when an INSERT_SELECT job uses ON CONFLICT ... DO UPDATE, so
+	// ControlJob requires UPDATE in addition to INSERT on the destination table.
+	//
+	// Skip: new message unread by old binaries.
+	HasConflictUpdate bool `protobuf:"varint,13,opt,name=has_conflict_update,json=hasConflictUpdate,proto3" json:"has_conflict_update,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -946,6 +957,20 @@ func (x *DMLJobSpec) GetTargetNamespaceId() uint64 {
 		return x.TargetNamespaceId
 	}
 	return 0
+}
+
+func (x *DMLJobSpec) GetSourceNamespaceId() uint64 {
+	if x != nil && x.SourceNamespaceId != nil {
+		return *x.SourceNamespaceId
+	}
+	return 0
+}
+
+func (x *DMLJobSpec) GetHasConflictUpdate() bool {
+	if x != nil {
+		return x.HasConflictUpdate
+	}
+	return false
 }
 
 // NamedParamValue stores one named parameter bound to a DML job.
@@ -1718,7 +1743,7 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
 	"\ttenant_id\x18\x02 \x01(\tR\btenantId\x12-\n" +
 	"\x10tenant_type_name\x18\x03 \x01(\tH\x00R\x0etenantTypeName\x88\x01\x01B\x13\n" +
-	"\x11_tenant_type_name\"\xf5\x04\n" +
+	"\x11_tenant_type_name\"\xf2\x05\n" +
 	"\n" +
 	"DMLJobSpec\x12.\n" +
 	"\x05scope\x18\x01 \x01(\x0e2\x18.internal.v1.DMLJobScopeR\x05scope\x12P\n" +
@@ -1733,9 +1758,12 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"leaseEpoch\x126\n" +
 	"\x17credential_tenant_bound\x18\n" +
 	" \x01(\bR\x15credentialTenantBound\x12.\n" +
-	"\x13target_namespace_id\x18\v \x01(\x04R\x11targetNamespaceIdB\x12\n" +
+	"\x13target_namespace_id\x18\v \x01(\x04R\x11targetNamespaceId\x123\n" +
+	"\x13source_namespace_id\x18\f \x01(\x04H\x02R\x11sourceNamespaceId\x88\x01\x01\x12.\n" +
+	"\x13has_conflict_update\x18\r \x01(\bR\x11hasConflictUpdateB\x12\n" +
 	"\x10_source_table_idB\x1b\n" +
-	"\x19_bound_fence_token_sha256\"F\n" +
+	"\x19_bound_fence_token_sha256B\x16\n" +
+	"\x14_source_namespace_id\"F\n" +
 	"\x0fNamedParamValue\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\vvalue_bytes\x18\x02 \x01(\fR\n" +

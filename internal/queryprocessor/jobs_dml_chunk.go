@@ -205,9 +205,41 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
+	var shared *snapshots.Handle
+	if p.sharedRefs.IsTenantShard() {
+		rawPrePayload, foundPre, gerr := s.Get(payloadKey)
+		if gerr != nil {
+			cerr := s.Close()
+			out, ferr := classifyDMLChunkErr(ctx, c, p, task, gerr, maxRows)
+			return out, errors.Join(ferr, cerr)
+		}
+		if !foundPre {
+			return DMLChunkStopped{}, s.Close()
+		}
+		prePayload, derr := jobfmt.DecodeDMLExecPayload(rawPrePayload)
+		if derr != nil {
+			return nil, errors.Join(derr, s.Close())
+		}
+		preParams, derr := decodeDMLJobParams(prePayload.Params)
+		if derr != nil {
+			return nil, errors.Join(derr, s.Close())
+		}
+		preParsed, perr := parse(prePayload.RawSQL, statements.RpcExecuteTx, tn, preParams, false)
+		if perr != nil {
+			cerr := s.Close()
+			out, ferr := classifyDMLChunkErr(ctx, c, p, task, perr, maxRows)
+			return out, errors.Join(ferr, cerr)
+		}
+		s, shared, err = p.sharedRefs.Align(ctx, tn, s, 0, func(sn *snapshots.Handle) (bool, error) {
+			return sharedrefs.StmtReferences(preParsed.Statement, sn)
+		})
+		if err != nil {
+			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+		}
+	}
 	var accum tenantTxAccum
 	accum.beginAdmitted(s.LSN(), s.Taken())
-	tx := p.newTxWithShared(s, nil, newRequest(ctx, tn))
+	tx := p.newTxWithShared(s, shared, newRequest(ctx, tn))
 	txOpen := true
 	closeTx := func() error {
 		if !txOpen {
@@ -243,28 +275,40 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, fmt.Errorf("active DML job %s has spec %T", task.JobID, rec.Spec)
 	}
 
-	// Point-read DescriptorKey(T) so concurrent DROP/DMLReservation/alter
-	// conflicts deterministically with this chunk.
-	rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(dmlSpec.TargetTableID))
-	if err != nil {
-		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+	// Point-read DescriptorKey for every slot table so concurrent
+	// DROP/DMLReservation/alter conflicts deterministically with this chunk.
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return nil, dberr.Internal(serr)
 	}
-	if !foundDesc {
-		_ = closeTx()
-		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table no longer exists")
-	}
-	desc, err := catalog.DecodeDescriptor(dmlSpec.TargetTableID, rawDesc)
-	if err != nil {
-		return nil, err
-	}
-	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl {
-		_ = closeTx()
-		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table no longer exists")
-	}
-	if len(tbl.OnDeleteEmits) > 0 {
-		_ = closeTx()
-		return c.failDMLJob(ctx, p, task, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+	for _, tid := range slotTables {
+		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
+		if err != nil {
+			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+		}
+		if !foundDesc {
+			_ = closeTx()
+			if tid == dmlSpec.TargetTableID {
+				return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table no longer exists")
+			}
+			return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "source table no longer exists")
+		}
+		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
+		if err != nil {
+			return nil, err
+		}
+		tbl, isTbl := desc.(*catalog.Table)
+		if !isTbl {
+			_ = closeTx()
+			if tid == dmlSpec.TargetTableID {
+				return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table no longer exists")
+			}
+			return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "source table no longer exists")
+		}
+		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
+			_ = closeTx()
+			return c.failDMLJob(ctx, p, task, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+		}
 	}
 
 	// Fence check: an unbound or superseded-token job for a fenced tenant
@@ -331,7 +375,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	// Verify every resolved table ID matches registration so a rename-and-recreate
 	// swap can never redirect reads or writes onto an unrelated table.
-	boundTargetID, boundRefIDs, idErr := dmlJobTableIDs(cp.Bound.Plan)
+	boundTargetID, boundSourceID, boundRefIDs, idErr := dmlJobTableIDs(cp.Bound.Plan)
 	if idErr != nil {
 		_ = closeTx()
 		return nil, idErr
@@ -339,6 +383,10 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	if boundTargetID != dmlSpec.TargetTableID {
 		_ = closeTx()
 		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table identity changed since job registration")
+	}
+	if boundSourceID != dmlSpecSourceID(dmlSpec) {
+		_ = closeTx()
+		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "source table identity changed since job registration")
 	}
 	if !slices.Equal(boundRefIDs, payload.ReferencedTableIDs) {
 		_ = closeTx()
@@ -510,7 +558,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if finished {
 			emitJobStateChanged(ctx, p.logger, task.JobID, jobfmt.JobKindDML, jobfmt.JobStateSucceeded)
 			if p.leases != nil {
-				if lerr := p.leases.ReleaseJob(context.WithoutCancel(ctx), task.JobID, []ids.ObjectID{dmlSpec.TargetTableID}, nil); lerr != nil && p.logger != nil {
+				if lerr := p.leases.ReleaseJob(context.WithoutCancel(ctx), task.JobID, slotTables, nil); lerr != nil && p.logger != nil {
 					p.logger.Debug(ctx, "table job lease release failed after DML job completion",
 						slog.Any("job_id", dberr.IdentOf(task.JobID)),
 						slog.Any("error", leaseSyncErrMsg(lerr)))
@@ -554,6 +602,10 @@ func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.D
 			return false, nil
 		}
 	}
+	return checkDMLSlotPrivileges(s, authSnap, roles, spec, boundPrivs)
+}
+
+func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, roles []catalog.RoleIdentity, spec jobfmt.DMLJobSpec, boundPrivs []authz.RequiredPrivilege) (bool, error) {
 	d, found, err := s.Catalog().Reader(s.Get).Descriptor(spec.TargetTableID)
 	if err != nil || !found {
 		return false, err
@@ -571,15 +623,38 @@ func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.D
 		return false, err
 	}
 	target := authz.TableTarget(schemaName, objName)
-	dmlPriv := authz.PrivUpdate
-	if _, isDel := spec.Statement.(jobfmt.DMLDelete); isDel {
-		dmlPriv = authz.PrivDelete
+	dmlPriv, perr := dmlJobPrivilege(spec.Statement)
+	if perr != nil {
+		return false, perr
 	}
 	if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: dmlPriv, Target: target}) {
 		return false, nil
 	}
 	if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: target}) {
 		return false, nil
+	}
+	if ins, isIns := spec.Statement.(jobfmt.DMLInsertSelect); isIns {
+		if ins.HasConflictUpdate && !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivUpdate, Target: target}) {
+			return false, nil
+		}
+		sd, sfound, serr := s.Catalog().Reader(s.Get).Descriptor(ins.Source)
+		if serr != nil || !sfound {
+			return false, serr
+		}
+		if _, isSrcTbl := sd.(*catalog.Table); !isSrcTbl {
+			return false, nil
+		}
+		_, srcSchema, srcObj, sok, serr := catalog.Scan(s.Scan).ObjectLocationByID(catalog.KindTable, ins.Source)
+		if serr != nil || !sok {
+			return false, serr
+		}
+		srcTarget := authz.TableTarget(srcSchema, srcObj)
+		if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: srcTarget}) {
+			return false, nil
+		}
+		if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: srcTarget}) {
+			return false, nil
+		}
 	}
 	for _, req := range boundPrivs {
 		lookupReq := req

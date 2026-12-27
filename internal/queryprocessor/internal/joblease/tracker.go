@@ -716,7 +716,7 @@ func (t *Tracker) Reconcile(ctx context.Context) (ReconcileResult, error) {
 		if derr != nil {
 			return fmt.Errorf("%w: active_dml_job %s: %w", ErrCorruptRecord, jid, derr)
 		}
-		tables, derr := specTableIDs(spec)
+		tables, derr := spec.SlotTableIDs()
 		if derr != nil {
 			return fmt.Errorf("%w: active_dml_job %s: %w", ErrCorruptRecord, jid, derr)
 		}
@@ -899,16 +899,5 @@ func dmlSpecAndEpoch(spec jobfmt.JobSpec, tn keyspace.Tenant, isGlobal bool) (jo
 		return dml, sc.LeaseEpoch, nil
 	default:
 		return jobfmt.DMLJobSpec{}, 0, fmt.Errorf("unsupported active_dml_job scope %T", dml.Scope)
-	}
-}
-
-func specTableIDs(spec jobfmt.DMLJobSpec) ([]ids.ObjectID, error) {
-	switch stmt := spec.Statement.(type) {
-	case jobfmt.DMLUpdate, jobfmt.DMLDelete:
-		return sortedUniqueTableIDs([]ids.ObjectID{spec.TargetTableID})
-	case jobfmt.DMLInsertSelect:
-		return sortedUniqueTableIDs([]ids.ObjectID{spec.TargetTableID, stmt.Source})
-	default:
-		return nil, fmt.Errorf("unsupported DML statement %T", spec.Statement)
 	}
 }

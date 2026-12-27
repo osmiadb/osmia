@@ -66,6 +66,8 @@ func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 				sqlStep("CREATE TABLE dj_t (tn tk_string, id INT64, note STRING, flag INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 				sqlStep("CREATE TABLE dj_g (id INT64, note STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE dj_ref (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE QUEUE dj_q (id INT64)"),
+				sqlStep("CREATE TABLE dj_hook (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO dj_q (id) VALUES (id))"),
 			)
 			cl.batchIn(t, "a",
 				sqlStep("INSERT INTO dj_t (id, note, flag) VALUES (1, 'old1', 0), (2, 'old2', 0), (3, 'keep', 1)"),
@@ -78,11 +80,9 @@ func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 				sqlStep("INSERT INTO dj_ref (id) VALUES (1), (3)"),
 			)
 
-			// Fail-closed gates: INSERT INTO ... SELECT stays UNIMPLEMENTED, with
-			// and without CROSS TENANT.
+			// Fail-closed gate: ON DELETE EMIT INTO hooks remain UNIMPLEMENTED.
 			for _, unimpl := range []string{
-				"START JOB INSERT INTO dj_g (id, note) SELECT id, 'x' FROM dj_ref",
-				"START JOB CROSS TENANT INSERT INTO dj_t (tn, id, note) SELECT tn, id, 'x' FROM dj_t",
+				"START JOB DELETE FROM dj_hook",
 			} {
 				out, _, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{Sql: unimpl})
 				if out.code != connect.CodeUnimplemented {

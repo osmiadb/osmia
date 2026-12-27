@@ -49,12 +49,12 @@ func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 }
 
 // bindStartJob binds START JOB <statement>. START JOB ALTER TABLE binds to a
-// *DDLJobPlan, and single-partition and CROSS TENANT UPDATE/DELETE bind to
-// *Update or *Delete for execution. Other statements that bind (including
-// INSERT ... SELECT and tables with ON DELETE EMIT INTO hooks) fail with
-// UNIMPLEMENTED. An UPDATE or a DELETE of a job takes no ORDER BY, LIMIT, or
-// RETURNING: the job applies the statement to each row once, a chunk at a
-// time, so it has no order of all the rows to cut, and no result to return.
+// *DDLJobPlan, and single-partition and CROSS TENANT UPDATE, DELETE, and
+// INSERT ... SELECT bind to *Update, *Delete, or *Insert for execution.
+// Destination tables with ON DELETE EMIT INTO hooks fail with UNIMPLEMENTED.
+// A DML job takes no ORDER BY, LIMIT, or RETURNING: the job applies the
+// statement a chunk at a time, so it has no order of all the rows to cut, and
+// no result to return.
 func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if err := jobRows(s.Statement); err != nil {
 		return nil, err
@@ -83,18 +83,16 @@ func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if plan, ok := st.(*DDLJobPlan); ok {
 		return plan, nil
 	}
-	if err := validateDMLJob(st, s.CrossTenant, b.s.out); err != nil {
-		return nil, err
-	}
 	switch st.(type) {
-	case *Update, *Delete:
+	case *Update, *Delete, *Insert:
 		return st, nil
 	}
 	return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", dberr.IdentOf(s.Statement.Kind())))
 }
 
 // jobRows fails with INVALID_REQUEST when the statement s of START JOB is an
-// UPDATE or a DELETE with ORDER BY, LIMIT, or RETURNING.
+// UPDATE or a DELETE with ORDER BY, LIMIT, or RETURNING, or an INSERT with
+// RETURNING.
 func jobRows(s syntax.Statement) error {
 	var kind dberr.Msg
 	var order, limit, returning bool
@@ -103,6 +101,8 @@ func jobRows(s syntax.Statement) error {
 		kind, order, limit, returning = dberr.Sprintf("UPDATE"), s.OrderBy != nil || s.OrderSwitch != nil, s.Limit != nil, s.Returning != nil
 	case *syntax.Delete:
 		kind, order, limit, returning = dberr.Sprintf("DELETE"), s.OrderBy != nil || s.OrderSwitch != nil, s.Limit != nil, s.Returning != nil
+	case *syntax.Insert:
+		kind, returning = dberr.Sprintf("INSERT ... SELECT"), s.Returning != nil
 	default:
 		return nil
 	}

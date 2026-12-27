@@ -240,7 +240,7 @@ func TestInsertSelectWithATenantIDWritesTheRowsOfItsTenant(t *testing.T) {
 // that breaks a rule of the table fails as a row of VALUES does, and so
 // does an error of the query or of RETURNING, and two rows of the query
 // that DO UPDATE would write to one row. A failed statement writes no row.
-// START JOB of INSERT ... SELECT fails with UNIMPLEMENTED.
+// START JOB of a self-reading INSERT ... SELECT fails with INVALID_REQUEST.
 func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -256,7 +256,6 @@ func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 			mismatch := func(sql, part string) failure {
 				return failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: offsetOf(t, sql, part)}
 			}
-			unimplemented := failure{code: connect.CodeUnimplemented}
 			const (
 				intoUint   = "INSERT INTO dst (id, qty) SELECT id, n FROM src"
 				intoInt    = "INSERT INTO dst (id, qty) SELECT name, 1 FROM src"
@@ -286,7 +285,7 @@ func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 			} {
 				cl.fails(t, q.want, sqlStep("DELETE FROM src WHERE id = 3"), sqlStep(q.sql))
 			}
-			cl.startJobFails(t, unimplemented, "START JOB INSERT INTO dst (id, qty) SELECT id + 10, 1 FROM src")
+			cl.startJobFails(t, invalid, "START JOB INSERT INTO dst (id, qty) SELECT id + 10, 1 FROM dst")
 			i, str, u, null := int64Value, stringValue, uint64Value, nullValue()
 			cl.checkBoth(t, "SELECT * FROM src", nil, srcColumns, []*osmiav1.Row{values(i(1), str("a"), i(10)), values(i(2), str("b"), null), values(i(3), str("c"), i(30))}, false)
 			cl.checkBoth(t, "SELECT id, qty FROM dst", nil, cols("id", "INT64", "qty", "UINT64"), []*osmiav1.Row{values(i(1), u(1))}, false)

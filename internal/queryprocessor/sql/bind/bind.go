@@ -758,6 +758,22 @@ func (b stmtBinder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	if b.s.ec.job && s.Kind() != statements.StartJob {
+		if _, isDDL := st.(*DDLJobPlan); !isDDL {
+			params, perr := b.s.out.paramTable()
+			if perr != nil {
+				return nil, perr
+			}
+			if _, oerr := b.s.out.optionalItems(params); oerr != nil {
+				return nil, oerr
+			}
+			// Run DML job table validation before st.nest prunes unreferenced
+			// WITH CTEs from b.s.out.subqueries.
+			if verr := validateDMLJob(st, b.s.ec.cross, b.s.out); verr != nil {
+				return nil, verr
+			}
+		}
+	}
 	b.s.checkWatchable(st, s.Pos())
 	st.nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink) {
 		b.s.pass.prune(b.s.out)

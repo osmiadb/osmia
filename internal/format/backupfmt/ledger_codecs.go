@@ -495,8 +495,12 @@ func validateCommit(c Commit) error {
 			if !ok {
 				return fmt.Errorf("wal %d: object key %q is not a WAL key", i, p.Key.String())
 			}
-			if _, isWAL := parsed.(WALObject); !isWAL {
+			walObj, isWAL := parsed.(WALObject)
+			if !isWAL {
 				return fmt.Errorf("wal %d: object key %q is not a WAL key", i, p.Key.String())
+			}
+			if walObj.History.Index != c.Place.History || walObj.Seq != c.Place.Seq {
+				return fmt.Errorf("wal %d: object key %q belongs to history %d commit %d, not history %d commit %d", i, p.Key.String(), walObj.History.Index, walObj.Seq, c.Place.History, c.Place.Seq)
 			}
 		case nil:
 			return fmt.Errorf("wal %d: payload is missing", i)

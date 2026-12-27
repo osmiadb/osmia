@@ -3,7 +3,6 @@ package backupfmt_test
 import (
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -528,6 +527,22 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		"wal wrong key kind": func(m *internalv1.LedgerCommit) {
 			m.Wal[0].Payload = &internalv1.CommitWal_Object{Object: fileKey.String()}
 		},
+		"wal wrong history index": func(m *internalv1.LedgerCommit) {
+			wrongHist := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 2)}
+			k, err := backupfmt.WALKey(wrongHist, 2, 1, 2, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Wal[0].Payload = &internalv1.CommitWal_Object{Object: k.String()}
+		},
+		"wal wrong seq": func(m *internalv1.LedgerCommit) {
+			k, err := backupfmt.WALKey(h1, 3, 1, 2, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Wal[0].Payload = &internalv1.CommitWal_Object{Object: k.String()}
+		},
+		"wal first_lsn 0":         func(m *internalv1.LedgerCommit) { m.Wal[0].FirstLsn = 0 },
 		"wal last < first":        func(m *internalv1.LedgerCommit) { m.Wal[0].FirstLsn = 5; m.Wal[0].LastLsn = 4 },
 		"base missing checkpoint": func(m *internalv1.LedgerCommit) { m.GetNewState().Bases[0].CheckpointLsn = nil },
 		"base missing cut_time":   func(m *internalv1.LedgerCommit) { m.GetNewState().Bases[0].CutTimeUnixNano = nil },
@@ -587,6 +602,4 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	}); err == nil {
 		t.Error("EncodeLogItem accepted mismatched Identity and Current history ID")
 	}
-	// Verify errors wrap cleanly with errors.Is/AsType when needed.
-	_ = errors.New("")
 }

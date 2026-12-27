@@ -45,7 +45,28 @@ func ReadCommit(ctx context.Context, store objstore.Reader, hist backupfmt.Histo
 	if c.Place.Seq != seq || c.Place.History != hist.Index {
 		return opt.None[Commit](), fmt.Errorf("object %s holds commit for %v", key.IdentName(), c.Place)
 	}
+	if err := checkCommitWALHistory(hist, c); err != nil {
+		return opt.None[Commit](), fmt.Errorf("object %s: %w", key.IdentName(), err)
+	}
 	return opt.Some(Commit{Commit: c, ID: id}), nil
+}
+
+func checkCommitWALHistory(hist backupfmt.HistoryRef, c backupfmt.Commit) error {
+	for i, w := range c.WAL {
+		obj, ok := w.Payload.(backupfmt.ObjectWAL)
+		if !ok {
+			continue
+		}
+		parsed, ok := backupfmt.ParseHistoryObject(obj.Key)
+		if !ok {
+			return fmt.Errorf("wal %d: object key %s is not a WAL key", i, obj.Key.IdentName())
+		}
+		walObj, isWAL := parsed.(backupfmt.WALObject)
+		if !isWAL || walObj.History != hist || walObj.Seq != c.Place.Seq {
+			return fmt.Errorf("wal %d: object key %s does not belong to history %d commit %d", i, obj.Key.IdentName(), hist.Index, c.Place.Seq)
+		}
+	}
+	return nil
 }
 
 func readPayload(ctx context.Context, store objstore.Reader, key backupfmt.ObjectKey) ([]byte, bool, error) {
@@ -327,7 +348,7 @@ func (h *History) Head(ctx context.Context) (At, error) {
 // Next returns the commit after at, or false at the head.
 func (h *History) Next(ctx context.Context, at At) (At, bool, error) {
 	s, seq := at.Segment, at.Commit.Commit.Place.Seq+1
-	if seq > h.Segments[s].End {
+	for seq > h.Segments[s].End {
 		if s == 0 {
 			return At{}, false, nil
 		}
@@ -354,6 +375,9 @@ func (h *History) Find(ctx context.Context, place backupfmt.Place) (At, error) {
 			}
 		}
 		if s := h.Segments[i]; s.History.Index == place.History {
+			if place.Seq < s.First || place.Seq > s.End {
+				return At{}, fmt.Errorf("commit %s is outside open range %d..%d: %w", commitKeyName(s.History, place.Seq), s.First, s.End, objstore.ErrNotFound)
+			}
 			c, err := h.read(ctx, s, place.Seq)
 			if err != nil {
 				return At{}, err

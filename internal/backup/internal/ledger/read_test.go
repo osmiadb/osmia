@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"math"
 	"testing"
 
@@ -232,6 +233,16 @@ func TestSearchOracle(t *testing.T) {
 
 	t.Run("two_takeovers_with_floor_and_zero_totime", func(t *testing.T) {
 		buildAndCheck(t, []segSpec{
+			{logIdx: 1, num: 1, hid: 1, cuts: []backupfmt.UnixNanos{-20, -10, 0}, rest: []bool{true, true, true}, toTime: opt.Some(backupfmt.UnixNanos(0)), closedS: 2},
+			{logIdx: 2, num: 2, hid: 2, cuts: []backupfmt.UnixNanos{10, 20, 30}, rest: []bool{false, true, true}, toTime: opt.Some(backupfmt.UnixNanos(25))},
+			{logIdx: 3, num: 3, hid: 3, cuts: []backupfmt.UnixNanos{50, 60}, rest: []bool{true, true}},
+		}, opt.Some(backupfmt.Floor{
+			Closed: backupfmt.Place{History: 1, Seq: 2}, Oldest: backupfmt.Place{History: 1, Seq: 2}, OldestTime: -10,
+		}))
+	})
+
+	t.Run("two_takeovers_prunes_closed_parent", func(t *testing.T) {
+		buildAndCheck(t, []segSpec{
 			{logIdx: 1, num: 1, hid: 1, cuts: []backupfmt.UnixNanos{-20, -10, 0}, rest: []bool{true, true, true}, toTime: opt.Some(backupfmt.UnixNanos(0))},
 			{logIdx: 2, num: 2, hid: 2, cuts: []backupfmt.UnixNanos{10, 20, 30}, rest: []bool{false, true, true}, toTime: opt.Some(backupfmt.UnixNanos(25)), closedS: 2},
 			{logIdx: 3, num: 3, hid: 3, cuts: []backupfmt.UnixNanos{50, 60}, rest: []bool{true, true}},
@@ -399,5 +410,277 @@ func TestSearchEmptySegmentAndRange(t *testing.T) {
 	}
 	if _, ok, err := h.Oldest(t.Context()); err != nil || ok {
 		t.Fatalf("Oldest on empty history = %t, %v; want false, nil", ok, err)
+	}
+}
+
+func TestFindEnforcesSegmentBounds(t *testing.T) {
+	t.Run("rejects_commit_after_cut", func(t *testing.T) {
+		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		l := mustOpen(t, store, d, own)
+		commit(t, l, 1)
+		writeTakeover(t, store, own, identity(t, 1, 2, 2), 1)
+		commit(t, l, 2)
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Find(t.Context(), backupfmt.Place{History: 1, Seq: 2}); err != nil {
+			t.Fatalf("Find at cut commit failed: %v", err)
+		}
+		if at, err := h.Find(t.Context(), backupfmt.Place{History: 1, Seq: 3}); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("Find after cut returned %v, %v; want ErrNotFound", at.Commit.Commit.Place, err)
+		}
+	})
+
+	t.Run("rejects_commit_before_first_open", func(t *testing.T) {
+		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		l := mustOpen(t, store, d, own)
+		commit(t, l, 1)
+		commit(t, l, 2)
+		fl := backupfmt.Floor{
+			Closed:     backupfmt.Place{History: 1, Seq: 2},
+			Oldest:     backupfmt.Place{History: 1, Seq: 2},
+			OldestTime: 1,
+		}
+		if err := l.Close(t.Context(), now, fl, 10); err != nil {
+			t.Fatal(err)
+		}
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at, err := h.Find(t.Context(), backupfmt.Place{History: 1, Seq: 1}); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("Find before First returned %v, %v; want ErrNotFound", at.Commit.Commit.Place, err)
+		}
+		if _, err := h.Find(t.Context(), backupfmt.Place{History: 1, Seq: 2}); err != nil {
+			t.Fatalf("Find at First failed: %v", err)
+		}
+	})
+}
+
+func TestHistoryNextAcrossTakeoverAndEmptySegments(t *testing.T) {
+	t.Run("skips_empty_newer_segment", func(t *testing.T) {
+		store := objstore.NewMem()
+		dh1 := identity(t, 1, 1, 1)
+		dh2 := identity(t, 1, 2, 2)
+		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+		writeItem(t, store, 1, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+		})
+		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, backupfmt.NoBases{})
+		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.NoBases{})
+		writeItem(t, store, 2, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
+			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: c2.ID, ToTime: 20}),
+		})
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.LoadAll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := h.Next(t.Context(), At{Segment: 1, Commit: c2})
+		if err != nil || ok {
+			t.Fatalf("Next into empty newer segment = (%+v, %t, %v), want (At{}, false, nil)", got, ok, err)
+		}
+	})
+
+	t.Run("skips_middle_empty_segment_to_nonempty", func(t *testing.T) {
+		store := objstore.NewMem()
+		dh1 := identity(t, 1, 1, 1)
+		dh2 := identity(t, 1, 2, 2)
+		dh3 := identity(t, 1, 3, 3)
+		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+		h3 := backupfmt.HistoryRef{Index: 3, ID: dh3.HistoryID()}
+		writeItem(t, store, 1, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+		})
+		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, backupfmt.NoBases{})
+		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.NoBases{})
+		writeItem(t, store, 2, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
+			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: c2.ID, ToTime: 20}),
+		})
+		writeItem(t, store, 3, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 3), WrittenAt: 3, Identity: dh3, Current: h3,
+		})
+		c3 := putCommit(t, store, 1, h3, 1, opt.None[backupfmt.CommitID](), 30, true, backupfmt.NoBases{})
+		h := &History{
+			store: store,
+			Segments: []Segment{
+				{History: h3, First: 1, End: 1},
+				{History: h2, First: 1, End: 0},
+				{History: h1, First: 1, End: 2},
+			},
+		}
+		got, ok, err := h.Next(t.Context(), At{Segment: 2, Commit: c2})
+		if err != nil || !ok || got.Segment != 0 || got.Commit.ID != c3.ID {
+			t.Fatalf("Next across empty middle segment = (seg=%d, id=%v, ok=%t, err=%v), want (0, %v, true, nil)", got.Segment, got.Commit.ID, ok, err, c3.ID)
+		}
+	})
+
+	t.Run("steps_to_first_open_not_first_plus_one", func(t *testing.T) {
+		store := objstore.NewMem()
+		dh1 := identity(t, 1, 1, 1)
+		dh2 := identity(t, 1, 2, 2)
+		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+		writeItem(t, store, 1, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+		})
+		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, backupfmt.NoBases{})
+		writeItem(t, store, 2, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
+			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: c1.ID, ToTime: 10}),
+		})
+		h2c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 20, true, backupfmt.NoBases{})
+		putCommit(t, store, 1, h2, 2, opt.Some(h2c1.ID), 30, true, backupfmt.NoBases{})
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.LoadAll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := h.Next(t.Context(), At{Segment: 1, Commit: c1})
+		if err != nil || !ok || got.Segment != 0 || got.Commit.ID != h2c1.ID {
+			t.Fatalf("Next across takeover = (seg=%d, place=%v, ok=%t, err=%v), want (0, %v, true, nil)", got.Segment, got.Commit.Commit.Place, ok, err, h2c1.Commit.Place)
+		}
+	})
+}
+
+type moveOnReadStore struct {
+	objstore.Reader
+	target backupfmt.ObjectKey
+	hook   func()
+}
+
+func (m *moveOnReadStore) Get(ctx context.Context, key backupfmt.ObjectKey) ([]byte, error) {
+	if key == m.target && m.hook != nil {
+		h := m.hook
+		m.hook = nil
+		h()
+	}
+	return m.Reader.Get(ctx, key)
+}
+
+func TestReadHistoryRetriesWhenLogMoves(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+	})
+	putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, backupfmt.NoBases{})
+	key2, err := backupfmt.ItemKey(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &moveOnReadStore{
+		Reader: store,
+		target: key2,
+		hook: func() {
+			p := backupfmt.Place{History: 1, Seq: 1}
+			writeItem(t, store, 2, backupfmt.CloseItem{
+				Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh1, Current: h1,
+				Floor: backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 10}, Retention: 100,
+			})
+		},
+	}
+	h, err := ReadHistory(t.Context(), wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Index != 2 {
+		t.Fatalf("ReadHistory returned log index %d, want 2 after concurrent move", h.Index)
+	}
+}
+
+func TestHistoryOldestUsesFloorOldest(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	fl := backupfmt.Floor{
+		Closed:     backupfmt.Place{History: 1, Seq: 1},
+		Oldest:     backupfmt.Place{History: 1, Seq: 2},
+		OldestTime: 20,
+	}
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+		Floor: opt.Some(fl),
+	})
+	c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, backupfmt.NoBases{})
+	c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.NoBases{})
+	h, err := ReadHistory(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldest, ok, err := h.Oldest(t.Context())
+	if err != nil || !ok || oldest.Commit.Commit.Place != c2.Commit.Place {
+		t.Fatalf("Oldest = (%v, %t, %v), want %v", oldest.Commit.Commit.Place, ok, err, c2.Commit.Place)
+	}
+}
+
+func TestReadCommitRejectsWrongPlaceAndWALHistory(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	h1Other := backupfmt.HistoryRef{Index: 1, ID: historyID(t, 9)}
+	pidRaw := make([]byte, backupfmt.ProcessIDSize)
+	pidRaw[0] = 1
+	pid, err := backupfmt.ProcessIDFromBytes(pidRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonceRaw := make([]byte, backupfmt.CommitNonceSize)
+	nonceRaw[0] = 1
+	nonce, err := backupfmt.CommitNonceFromBytes(nonceRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevID := backupfmt.CommitIDOf([]byte("prev"))
+	sum := sha256.Sum256([]byte("w"))
+	otherHistWAL, err := backupfmt.WALKey(h1Other, 2, 1, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := backupfmt.CommitKey(h1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]backupfmt.Commit{
+		"wrong_seq": {
+			Place: backupfmt.Place{History: 1, Seq: 3}, PreviousCommitID: opt.Some(prevID),
+			BootSeq: 1, BootID: pid, CutTime: 10, Bases: backupfmt.NoBases{}, Nonce: nonce,
+		},
+		"wrong_history_index": {
+			Place: backupfmt.Place{History: 2, Seq: 2}, PreviousCommitID: opt.Some(prevID),
+			BootSeq: 1, BootID: pid, CutTime: 10, Bases: backupfmt.NoBases{}, Nonce: nonce,
+		},
+		"wrong_wal_history_id": {
+			Place: backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(prevID),
+			BootSeq: 1, BootID: pid, CutTime: 10, Bases: backupfmt.NoBases{}, Nonce: nonce,
+			WAL: []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 1, Payload: backupfmt.ObjectWAL{Key: otherHistWAL}}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload, err := backupfmt.EncodeCommit(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := backupfmt.EncodeEnvelope(dh1.DatabaseID(), payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Put(t.Context(), key2, env); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadCommit(t.Context(), store, h1, 2); err == nil {
+				t.Fatalf("ReadCommit accepted %s", name)
+			}
+		})
 	}
 }

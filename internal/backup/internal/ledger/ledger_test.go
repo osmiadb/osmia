@@ -1,9 +1,11 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -230,8 +232,10 @@ func TestALateCommitCounts(t *testing.T) {
 	}
 	l = mustOpen(t, &arrives{Store: store, items: []heldItem{{key: h.key, data: h.data}}}, d, own)
 	last, ok := l.Last().Get()
-	if !ok || l.Made() != 4 || l.BootSeq() != 4 || last.Commit.CutTime != 7 {
-		t.Fatalf("made=%d boot=%d last=%+v, want 4, 4, cut 7", l.Made(), l.BootSeq(), last)
+	made, hasMade := l.Made()
+	boot, hasBoot := l.BootSeq()
+	if !ok || !hasMade || !hasBoot || made != 4 || boot != 4 || last.Commit.CutTime != 7 {
+		t.Fatalf("made=(%d,%t) boot=(%d,%t) last=%+v, want 4, 4, cut 7", made, hasMade, boot, hasBoot, last)
 	}
 	commit(t, l, 8)
 }
@@ -261,8 +265,11 @@ func TestAServerThatDiesAgainAndAgainStarts(t *testing.T) {
 	}
 	// Deliver the very first delayed boot commit.
 	l = mustOpen(t, &arrives{Store: store, items: delayed[:1]}, d, own)
-	if l.Made() != 4 || l.BootSeq() != 4 {
-		t.Fatalf("made=%d boot=%d, want 4, 4", l.Made(), l.BootSeq())
+	if made, hasMade := l.Made(); !hasMade || made != 4 {
+		t.Fatalf("made=(%d,%t), want (4,true)", made, hasMade)
+	}
+	if boot, hasBoot := l.BootSeq(); !hasBoot || boot != 4 {
+		t.Fatalf("boot=(%d,%t), want (4,true)", boot, hasBoot)
 	}
 	if cur, ok := l.cur(); !ok || len(cur.SentCommitIDs) != 0 {
 		t.Fatalf("in-memory sent commit IDs after boot = %v, want empty", cur.SentCommitIDs)
@@ -458,6 +465,17 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			})
 			return store
 		}, "test://x", own, isOtherBranch},
+		"last commit closed by log floor": {func(t *testing.T, store *objstore.Mem, d *dir) *objstore.Mem {
+			twin := New(store, &dir{data: d.data}, "test://x")
+			if _, err := twin.Load(); err != nil {
+				t.Fatal(err)
+			}
+			place := backupfmt.Place{History: 1, Seq: 4}
+			if err := twin.Close(t.Context(), now, backupfmt.Floor{Closed: place, Oldest: place, OldestTime: 4}, 10); err != nil {
+				t.Fatal(err)
+			}
+			return store
+		}, "test://x", own, isOtherWriter},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, d := objstore.NewMem(), &dir{}
@@ -478,6 +496,26 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			}
 		})
 	}
+	t.Run("start after known item same number is superseded", func(t *testing.T) {
+		store, d := objstore.NewMem(), &dir{}
+		own2 := identity(t, 1, 2, 1)
+		l := mustOpen(t, store, d, own2)
+		writeTakeover(t, store, own2, identity(t, 1, 2, 9), 9)
+		before := countObjects(t, store)
+		if err := l.Look(t.Context()); !isSuperseded(err) {
+			t.Fatalf("Look = %T (%v), want *SupersededError", err, err)
+		}
+		if after := countObjects(t, store); after != before {
+			t.Errorf("Look wrote %d objects", after-before)
+		}
+		restarted, err := openLedger(t, store, d, own2, "test://x")
+		if !isSuperseded(err) {
+			t.Fatalf("start = %T (%v), want *SupersededError", err, err)
+		}
+		if restarted.Ready() || countObjects(t, store) != before {
+			t.Errorf("refused restart ready=%t wrote=%d", restarted.Ready(), countObjects(t, store)-before)
+		}
+	})
 }
 
 // TestADestinationWithAnOlderHistoryIsRefused switches from A to B, records a
@@ -730,6 +768,11 @@ func TestSameContentGetsUniqueNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if obj, ok := backupfmt.ParseHistoryObject(w1); !ok {
+		t.Fatal("NewWAL returned non-history object key")
+	} else if walObj, ok := obj.(backupfmt.WALObject); !ok || walObj.Seq != 2 {
+		t.Fatalf("NewWAL object = %#v, want WALObject with Seq 2", obj)
+	}
 	w2, err := l1.NewWAL(sum)
 	if err != nil {
 		t.Fatal(err)
@@ -782,11 +825,14 @@ func TestLookProves(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	commit(t, l, 1)
-	if l.Proved() != 1 {
-		t.Errorf("proved = %d without Look, want 1", l.Proved())
+	if p, ok := l.Proved(); !ok || p != 1 {
+		t.Errorf("proved = (%d,%t) without Look, want (1,true)", p, ok)
 	}
-	if err := l.Look(t.Context()); err != nil || l.Proved() != 2 {
-		t.Errorf("proved = %d (%v) after Look, want 2", l.Proved(), err)
+	if err := l.Look(t.Context()); err != nil {
+		t.Fatalf("Look: %v", err)
+	}
+	if p, ok := l.Proved(); !ok || p != 2 {
+		t.Errorf("proved = (%d,%t) after Look, want (2,true)", p, ok)
 	}
 	commit(t, l, 2)
 	twin := New(store, &dir{data: d.data}, "test://x")
@@ -798,8 +844,11 @@ func TestLookProves(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := l.Look(t.Context())
-	if _, ok := errors.AsType[*OtherWriterError](err); !ok || l.Proved() != 2 {
-		t.Errorf("Look = %v, proved = %d; want *OtherWriterError and 2", err, l.Proved())
+	if _, ok := errors.AsType[*OtherWriterError](err); !ok {
+		t.Errorf("Look = %v, want *OtherWriterError", err)
+	}
+	if p, ok := l.Proved(); !ok || p != 2 {
+		t.Errorf("proved = (%d,%t), want (2,true)", p, ok)
 	}
 }
 
@@ -815,8 +864,11 @@ func TestALostLogStopsTheProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = l.Look(t.Context())
-	if _, ok := errors.AsType[*LostError](err); !ok || l.Proved() != 1 {
-		t.Errorf("Look = %v, proved = %d; want *LostError and 1", err, l.Proved())
+	if _, ok := errors.AsType[*LostError](err); !ok {
+		t.Errorf("Look = %v, want *LostError", err)
+	}
+	if p, ok := l.Proved(); !ok || p != 1 {
+		t.Errorf("proved = (%d,%t), want (1,true)", p, ok)
 	}
 }
 
@@ -856,23 +908,639 @@ func TestRecordBoundsToEightDestinations(t *testing.T) {
 	}
 }
 
-type phantomExistsStore struct{ objstore.Store }
+type phantomExistsStore struct {
+	objstore.Store
+	active bool
+}
 
 func (p *phantomExistsStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
-	if obj, ok := backupfmt.ParseHistoryObject(key); ok {
-		if _, isCommit := obj.(backupfmt.CommitObject); isCommit {
-			return objstore.ErrAlreadyExists
+	if p.active {
+		if obj, ok := backupfmt.ParseHistoryObject(key); ok {
+			if _, isCommit := obj.(backupfmt.CommitObject); isCommit {
+				return objstore.ErrAlreadyExists
+			}
 		}
 	}
 	return p.Store.PutExclusive(ctx, key, data)
 }
 
-func TestSettleReturnsLostWhenExistingCommitIsUnreadable(t *testing.T) {
+func TestSettleConflictOnFreeNameIsRetryable(t *testing.T) {
+	t.Run("intact_log_keeps_sending_and_retries", func(t *testing.T) {
+		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		l := mustOpen(t, store, d, own)
+		phantom := &phantomExistsStore{Store: store, active: true}
+		l.store = phantom
+		err := l.Commit(t.Context(), CommitInput{CutTime: 1})
+		if err == nil {
+			t.Fatal("expected retryable error on conflict")
+		}
+		if _, ok := errors.AsType[*LostError](err); ok {
+			t.Fatalf("Commit with conflict on free name = %T (%v), want non-*LostError", err, err)
+		}
+		if !l.sending.IsSome() || l.Ready() {
+			t.Fatal("expected unanswered send kept and ledger unready")
+		}
+		phantom.active = false
+		if err := l.Settle(t.Context()); err != nil {
+			t.Fatalf("Settle after conflict cleared: %v", err)
+		}
+		if !l.Ready() {
+			t.Fatal("ledger not ready after Settle")
+		}
+		if made, ok := l.Made(); !ok || made != 2 {
+			t.Fatalf("made = (%d,%t), want (2,true)", made, ok)
+		}
+	})
+
+	t.Run("missing_log_during_conflict_is_lost", func(t *testing.T) {
+		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		l := mustOpen(t, store, d, own)
+		k, err := backupfmt.ItemKey(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Delete(t.Context(), k); err != nil {
+			t.Fatal(err)
+		}
+		l.store = &phantomExistsStore{Store: store, active: true}
+		err = l.Commit(t.Context(), CommitInput{CutTime: 1})
+		if _, ok := errors.AsType[*LostError](err); !ok {
+			t.Fatalf("Commit with conflict and deleted log = %T (%v), want *LostError", err, err)
+		}
+	})
+}
+
+type recordCommitPuts struct {
+	objstore.Store
+	failRemaining int
+	payloads      [][]byte
+	ids           map[backupfmt.CommitID]bool
+}
+
+func (r *recordCommitPuts) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if obj, ok := backupfmt.ParseHistoryObject(key); ok {
+		if _, isCommit := obj.(backupfmt.CommitObject); isCommit {
+			_, payload, err := backupfmt.DecodeEnvelope(data)
+			if err != nil {
+				return err
+			}
+			r.payloads = append(r.payloads, bytes.Clone(payload))
+			r.ids[backupfmt.CommitIDOf(payload)] = true
+			if r.failRemaining > 0 {
+				r.failRemaining--
+				return errors.New("no answer")
+			}
+		}
+	}
+	return r.Store.PutExclusive(ctx, key, data)
+}
+
+func TestBootRetryResendsSameCommitBytes(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	recStore := &recordCommitPuts{Store: store, failRemaining: 10, ids: map[backupfmt.CommitID]bool{}}
+	l := New(recStore, d, "test://x")
+	for range 10 {
+		if err := l.Boot(t.Context(), own, now); err == nil {
+			t.Fatal("expected error while commit unanswered")
+		}
+	}
+	rec, err := LoadRecord(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(rec.Histories[0].SentCommitIDs); got != 1 || len(recStore.ids) != 1 || len(recStore.payloads) != 10 {
+		t.Fatalf("sent IDs=%d unique=%d attempts=%d, want 1, 1, 10", got, len(recStore.ids), len(recStore.payloads))
+	}
+	for i := 1; i < len(recStore.payloads); i++ {
+		if !bytes.Equal(recStore.payloads[0], recStore.payloads[i]) {
+			t.Fatalf("retry %d sent different commit bytes", i)
+		}
+	}
+	if err := l.Boot(t.Context(), own, now); err != nil {
+		t.Fatalf("Boot retry after store recovered: %v", err)
+	}
+	if !bytes.Equal(recStore.payloads[0], recStore.payloads[len(recStore.payloads)-1]) {
+		t.Fatal("final Boot retry sent different commit bytes")
+	}
+	if !l.Ready() {
+		t.Fatal("ledger not ready after Boot retry succeeded")
+	}
+}
+
+func TestSettleResendsIdenticalBytesAfterFailure(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
-	l.store = &phantomExistsStore{Store: store}
-	err := l.Commit(t.Context(), CommitInput{CutTime: 1})
+	recStore := &recordCommitPuts{Store: store, failRemaining: 1, ids: map[backupfmt.CommitID]bool{}}
+	l.store = recStore
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 5}); err == nil {
+		t.Fatal("expected unanswered commit error")
+	}
+	if l.Ready() {
+		t.Fatal("ledger stayed ready after commit error")
+	}
+	if err := l.Settle(t.Context()); err != nil {
+		t.Fatalf("Settle: %v", err)
+	}
+	if len(recStore.payloads) != 2 || len(recStore.ids) != 1 || !bytes.Equal(recStore.payloads[0], recStore.payloads[1]) {
+		t.Fatalf("Settle sent %d payloads (%d unique), want 2 identical payloads", len(recStore.payloads), len(recStore.ids))
+	}
+	if !l.Ready() {
+		t.Fatal("ledger not ready after Settle")
+	}
+}
+
+func TestNewWALRequiresReadyAndCommitChecksWALPlace(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	h := &held{Store: store}
+	l := mustOpen(t, h, d, own)
+	sum := sha256.Sum256([]byte("wal"))
+	h.armed = true
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 1}); err == nil {
+		t.Fatal("expected lost answer")
+	}
+	if _, err := l.NewWAL(sum); err == nil {
+		t.Fatal("NewWAL succeeded while a commit is unsettled")
+	}
+	if err := l.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	known, ok := l.Item()
+	if !ok {
+		t.Fatal("missing known item")
+	}
+	hist := known.Item.ItemCurrent()
+	wrongSeqKey, err := backupfmt.WALKey(hist, 2, 1, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongHistIdxKey, err := backupfmt.WALKey(backupfmt.HistoryRef{Index: 2, ID: historyID(t, 2)}, 3, 1, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongHistIDKey, err := backupfmt.WALKey(backupfmt.HistoryRef{Index: hist.Index, ID: historyID(t, 9)}, 3, 1, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]backupfmt.ObjectKey{
+		"wrong_seq":           wrongSeqKey,
+		"wrong_history_index": wrongHistIdxKey,
+		"wrong_history_id":    wrongHistIDKey,
+	} {
+		err := l.Commit(t.Context(), CommitInput{
+			CutTime: 2,
+			WAL:     []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 1, Payload: backupfmt.ObjectWAL{Key: key}}},
+		})
+		if err == nil {
+			t.Errorf("Commit accepted ObjectWAL with %s (%q)", name, key.String())
+		}
+	}
+	goodKey, err := l.NewWAL(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Commit(t.Context(), CommitInput{
+		CutTime: 2,
+		WAL:     []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 1, Payload: backupfmt.ObjectWAL{Key: goodKey}}},
+	}); err != nil {
+		t.Fatalf("Commit rejected matching ObjectWAL: %v", err)
+	}
+}
+
+type conflictStore struct {
+	objstore.Store
+	items bool
+	n     int
+	limit int
+}
+
+var errConflictProbeGaveUp = errors.New("conflict probe gave up")
+
+func (c *conflictStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if _, isItem := backupfmt.ItemIndex(key); isItem && c.items {
+		c.n++
+		if c.n > c.limit {
+			return errConflictProbeGaveUp
+		}
+		return objstore.ErrAlreadyExists
+	}
+	return c.Store.PutExclusive(ctx, key, data)
+}
+
+func TestCloseAndFollowDoNotSpinOnConflict(t *testing.T) {
+	t.Run("close", func(t *testing.T) {
+		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		l := mustOpen(t, store, d, own)
+		c := &conflictStore{Store: store, items: true, limit: 100}
+		l.store = c
+		p := backupfmt.Place{History: 1, Seq: 1}
+		err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10)
+		if err == nil || errors.Is(err, errConflictProbeGaveUp) || c.n != 1 {
+			t.Fatalf("Close err=%v creates=%d, want retryable error after 1 create", err, c.n)
+		}
+	})
+
+	t.Run("follow", func(t *testing.T) {
+		c := &conflictStore{Store: objstore.NewMem(), items: true, limit: 100}
+		_, err := openLedger(t, c, &dir{}, identity(t, 1, 1, 1), "test://x")
+		if err == nil || errors.Is(err, errConflictProbeGaveUp) || c.n != 1 {
+			t.Fatalf("follow err=%v creates=%d, want retryable error after 1 create", err, c.n)
+		}
+	})
+}
+
+type lateItemStore struct {
+	objstore.Store
+	key  backupfmt.ObjectKey
+	data []byte
+}
+
+func (s *lateItemStore) PutExclusive(_ context.Context, key backupfmt.ObjectKey, data []byte) error {
+	s.key, s.data = key, data
+	return errors.New("no answer")
+}
+
+func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
+	t.Run("landed", func(t *testing.T) {
+		a, b, d, own := objstore.NewMem(), objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		h := &lateItemStore{Store: a}
+		if _, err := openLedger(t, h, d, own, "test://a"); err == nil {
+			t.Fatal("expected lost answer on start item")
+		}
+		if _, err := openLedger(t, b, d, own, "test://b"); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PutExclusive(t.Context(), h.key, h.data); err != nil {
+			t.Fatal(err)
+		}
+		la, err := openLedger(t, a, d, own, "test://a")
+		if err != nil {
+			t.Fatalf("returning to A after landed start failed: %v", err)
+		}
+		rec, err := LoadRecord(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.Histories) != 2 || rec.Histories[0].URL != "test://a" || rec.Histories[1].URL != "test://b" {
+			t.Fatalf("histories = %+v, want [test://a, test://b]", rec.Histories)
+		}
+		if !la.Ready() {
+			t.Fatal("expected ledger ready at A")
+		}
+	})
+
+	t.Run("unlanded", func(t *testing.T) {
+		a, b, d, own := objstore.NewMem(), objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+		h := &lateItemStore{Store: a}
+		if _, err := openLedger(t, h, d, own, "test://a"); err == nil {
+			t.Fatal("expected lost answer on start item")
+		}
+		recBefore, err := LoadRecord(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pendA, ok := recBefore.Histories[0].PendingItem.Get()
+		if !ok {
+			t.Fatal("missing pending item for A")
+		}
+		if _, err := openLedger(t, b, d, own, "test://b"); err != nil {
+			t.Fatal(err)
+		}
+		la, err := openLedger(t, a, d, own, "test://a")
+		if err != nil {
+			t.Fatalf("returning to A after unlanded start failed: %v", err)
+		}
+		known, ok := la.Item()
+		if !ok || known.Item.ItemID() != pendA.ID {
+			t.Fatalf("adopted item = %+v (ok=%t), want original pending ID %v", known, ok, pendA.ID)
+		}
+		rec, err := LoadRecord(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.Histories) != 2 || rec.Histories[0].URL != "test://a" || rec.Histories[1].URL != "test://b" {
+			t.Fatalf("histories = %+v, want [test://a, test://b]", rec.Histories)
+		}
+	})
+
+	t.Run("identity_mismatch_refused", func(t *testing.T) {
+		a, b, d, own1, own2 := objstore.NewMem(), objstore.NewMem(), &dir{}, identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+		h := &lateItemStore{Store: a}
+		if _, err := openLedger(t, h, d, own1, "test://a"); err == nil {
+			t.Fatal("expected lost answer on start item")
+		}
+		if _, err := openLedger(t, b, d, own2, "test://b"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openLedger(t, a, d, own2, "test://a"); err == nil {
+			t.Fatal("expected error for mismatched pending identity")
+		} else if _, ok := errors.AsType[*OtherBranchError](err); !ok {
+			t.Fatalf("err = %T (%v), want *OtherBranchError", err, err)
+		}
+	})
+}
+
+func TestEmptyDestinationAtMovedURLIsLost(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	commit(t, mustOpen(t, store, d, own), 1)
+	l, err := openLedger(t, store, d, own, "test://moved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit(t, l, 2)
+	empty := objstore.NewMem()
+	_, err = openLedger(t, empty, d, own, "test://moved")
 	if _, ok := errors.AsType[*LostError](err); !ok {
-		t.Fatalf("Commit with phantom ErrAlreadyExists = %T (%v), want *LostError", err, err)
+		t.Fatalf("empty destination at moved URL = %T (%v), want *LostError", err, err)
+	}
+	if n := countObjects(t, empty); n != 0 {
+		t.Fatalf("refused start wrote %d objects", n)
+	}
+}
+
+func TestCloseWrittenAtIsWriterClock(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	mustOpen(t, store, d, own)
+	l := New(store, d, "test://x")
+	if _, err := l.Load(); err != nil {
+		t.Fatal(err)
+	}
+	p := backupfmt.Place{History: 1, Seq: 1}
+	if err := l.Close(t.Context(), time.Unix(0, 500), backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+		t.Fatal(err)
+	}
+	it, ok := l.Item()
+	if !ok || it.Item.ItemWrittenAt() != 500 {
+		t.Fatalf("WrittenAt = %d (ok=%t), want writer clock 500", it.Item.ItemWrittenAt(), ok)
+	}
+}
+
+func TestGettersBeforeAndAfterBootCommitLook(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := New(store, d, "test://x")
+	if _, ok := l.Item(); ok {
+		t.Error("Item() ok before Boot, want false")
+	}
+	if _, ok := l.Proved(); ok {
+		t.Error("Proved() ok before Boot, want false")
+	}
+	if _, ok := l.Made(); ok {
+		t.Error("Made() ok before Boot, want false")
+	}
+	if _, ok := l.BootSeq(); ok {
+		t.Error("BootSeq() ok before Boot, want false")
+	}
+	if err := l.Boot(t.Context(), own, now); err != nil {
+		t.Fatal(err)
+	}
+	if it, ok := l.Item(); !ok || it.Index != 1 {
+		t.Fatalf("Item() after Boot = (%+v,%t), want index 1", it, ok)
+	}
+	if p, ok := l.Proved(); !ok || p != 1 {
+		t.Fatalf("Proved() after Boot = (%d,%t), want (1,true)", p, ok)
+	}
+	if m, ok := l.Made(); !ok || m != 1 {
+		t.Fatalf("Made() after Boot = (%d,%t), want (1,true)", m, ok)
+	}
+	if b, ok := l.BootSeq(); !ok || b != 1 {
+		t.Fatalf("BootSeq() after Boot = (%d,%t), want (1,true)", b, ok)
+	}
+	commit(t, l, 1)
+	if m, ok := l.Made(); !ok || m != 2 {
+		t.Fatalf("Made() after commit = (%d,%t), want (2,true)", m, ok)
+	}
+	if p, ok := l.Proved(); !ok || p != 1 {
+		t.Fatalf("Proved() before Look = (%d,%t), want (1,true)", p, ok)
+	}
+	if err := l.Look(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := l.Proved(); !ok || p != 2 {
+		t.Fatalf("Proved() after Look = (%d,%t), want (2,true)", p, ok)
+	}
+}
+
+type afterCommitPutHook struct {
+	objstore.Store
+	hook func()
+}
+
+func (a *afterCommitPutHook) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	err := a.Store.PutExclusive(ctx, key, data)
+	if err == nil && a.hook != nil {
+		if obj, ok := backupfmt.ParseHistoryObject(key); ok {
+			if _, isCommit := obj.(backupfmt.CommitObject); isCommit {
+				h := a.hook
+				a.hook = nil
+				h()
+			}
+		}
+	}
+	return err
+}
+
+func TestBootProvesThroughLook(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := New(store, d, "test://x")
+	if err := l.Begin(own, now); err != nil {
+		t.Fatal(err)
+	}
+	hooked := &afterCommitPutHook{
+		Store: store,
+		hook: func() {
+			twin := New(store, &dir{data: d.data}, "test://x")
+			if _, err := twin.Load(); err != nil {
+				t.Errorf("twin.Load: %v", err)
+				return
+			}
+			p := backupfmt.Place{History: 1, Seq: 2}
+			if err := twin.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+				t.Errorf("twin.Close: %v", err)
+			}
+		},
+	}
+	l.store = hooked
+	err := l.Boot(t.Context(), own, now)
+	if _, ok := errors.AsType[*OtherWriterError](err); !ok || l.Booted() {
+		t.Fatalf("Boot with closed boot commit = %T (%v), booted=%t; want *OtherWriterError and false", err, err, l.Booted())
+	}
+}
+
+func TestAChangedLogItemStopsTheProof(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	commit(t, l, 1)
+	k, err := backupfmt.ItemKey(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced := backupfmt.StartItem{
+		Version:   backupfmt.LogItemVersion,
+		ID:        itemID(t, 99),
+		WrittenAt: 1,
+		Identity:  own,
+		Current:   backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
+	}
+	payload, err := backupfmt.EncodeLogItem(replaced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := backupfmt.EncodeEnvelope(own.DatabaseID(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), k, env); err != nil {
+		t.Fatal(err)
+	}
+	err = l.Look(t.Context())
+	if _, ok := errors.AsType[*LostError](err); !ok {
+		t.Fatalf("Look with replaced item ID = %T (%v), want *LostError", err, err)
+	}
+	if p, ok := l.Proved(); !ok || p != 1 {
+		t.Fatalf("proved = (%d,%t), want (1,true)", p, ok)
+	}
+}
+
+func TestFollowRefusesFloorMovingBack(t *testing.T) {
+	base := backupfmt.Floor{
+		Closed:     backupfmt.Place{History: 1, Seq: 4},
+		Oldest:     backupfmt.Place{History: 1, Seq: 6},
+		OldestTime: 200,
+	}
+	for name, bad := range map[string]backupfmt.Floor{
+		"closed_back":      {Closed: backupfmt.Place{History: 1, Seq: 3}, Oldest: backupfmt.Place{History: 1, Seq: 6}, OldestTime: 200},
+		"oldest_back":      {Closed: backupfmt.Place{History: 1, Seq: 4}, Oldest: backupfmt.Place{History: 1, Seq: 5}, OldestTime: 200},
+		"oldest_time_back": {Closed: backupfmt.Place{History: 1, Seq: 4}, Oldest: backupfmt.Place{History: 1, Seq: 6}, OldestTime: 199},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+			l := mustOpen(t, store, d, own)
+			if err := l.Close(t.Context(), now, base, 10); err != nil {
+				t.Fatal(err)
+			}
+			writeItem(t, store, 3, backupfmt.CloseItem{
+				Version: backupfmt.LogItemVersion, ID: itemID(t, 42), WrittenAt: 10,
+				Identity: own, Current: backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
+				Floor: bad, Retention: 10,
+			})
+			if err := l.follow(t.Context(), own); err == nil {
+				t.Fatalf("follow accepted CloseItem moving %s back", name)
+			}
+			if it, ok := l.Item(); !ok || it.Index != 2 {
+				t.Fatalf("known item after rejected close = (%+v,%t), want index 2", it, ok)
+			}
+		})
+	}
+}
+
+func TestBasesCarriedAndLoadedAcrossRestart(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	sum := sha256.Sum256([]byte("manifest"))
+	mKey, err := l.NewFile("meta", sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+		ShardID: "meta", CheckpointLSN: 5, CutTime: 10, Manifest: mKey,
+		LiveBytes: 12, WalFrom: backupfmt.Place{History: 1, Seq: 1}, TakenAt: 11,
+	}}}
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 10, Restorable: true, NewState: opt.Some(st)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 12, Restorable: true}); err != nil {
+		t.Fatal(err)
+	}
+	last, ok := l.Last().Get()
+	if !ok {
+		t.Fatal("missing last commit")
+	}
+	if ba, ok := last.Commit.Bases.(backupfmt.BasesAt); !ok || ba.Seq != 2 {
+		t.Fatalf("commit 3 bases = %#v, want BasesAt{Seq: 2}", last.Commit.Bases)
+	}
+	if !reflect.DeepEqual(l.State(), st) {
+		t.Fatalf("State() after commit 3 = %#v, want %#v", l.State(), st)
+	}
+	l2 := mustOpen(t, store, d, own)
+	if !reflect.DeepEqual(l2.State(), st) {
+		t.Fatalf("State() after restart = %#v, want %#v", l2.State(), st)
+	}
+}
+
+func TestBootCommitPreservesEndsAndRestorable(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	ends := []backupfmt.ShardEnd{{ShardID: "meta", LSN: 9, WalBytesSinceBase: 42}}
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 10, Restorable: true, Ends: ends}); err != nil {
+		t.Fatal(err)
+	}
+	l2 := mustOpen(t, store, d, own)
+	last, ok := l2.Last().Get()
+	if !ok {
+		t.Fatal("missing boot commit")
+	}
+	if !last.Commit.Restorable || !reflect.DeepEqual(last.Commit.Ends, ends) {
+		t.Fatalf("boot commit Restorable=%t Ends=%+v, want true and %+v", last.Commit.Restorable, last.Commit.Ends, ends)
+	}
+}
+
+func TestLastRestorableAndBootSeq(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 10, Restorable: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 11, Restorable: false}); err != nil {
+		t.Fatal(err)
+	}
+	c3, ok := l.Last().Get()
+	if !ok {
+		t.Fatal("missing commit 3")
+	}
+	wantLR := backupfmt.Place{History: 1, Seq: 2}
+	if got, ok := c3.Commit.LastRestorable.Get(); !ok || got != wantLR {
+		t.Fatalf("commit 3 LastRestorable = (%v,%t), want (%v,true)", got, ok, wantLR)
+	}
+	if c3.Commit.BootSeq != 1 {
+		t.Fatalf("commit 3 BootSeq = %d, want 1", c3.Commit.BootSeq)
+	}
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 12, Restorable: false}); err != nil {
+		t.Fatal(err)
+	}
+	c4, ok := l.Last().Get()
+	if !ok {
+		t.Fatal("missing commit 4")
+	}
+	if got, ok := c4.Commit.LastRestorable.Get(); !ok || got != wantLR {
+		t.Fatalf("commit 4 LastRestorable = (%v,%t), want (%v,true)", got, ok, wantLR)
+	}
+	if c4.Commit.BootSeq != 1 {
+		t.Fatalf("commit 4 BootSeq = %d, want 1", c4.Commit.BootSeq)
+	}
+}
+
+func TestLastStripsInlineWALFrames(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	if err := l.Commit(t.Context(), CommitInput{
+		CutTime: 5,
+		WAL:     []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 2, Payload: backupfmt.InlineWAL{Frames: []byte("frames")}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	last, ok := l.Last().Get()
+	if !ok || len(last.Commit.WAL) != 1 {
+		t.Fatalf("unexpected last commit: %+v", last)
+	}
+	if inl, ok := last.Commit.WAL[0].Payload.(backupfmt.InlineWAL); !ok || len(inl.Frames) != 0 {
+		t.Fatalf("Last() inline WAL = %#v, want empty frames", last.Commit.WAL[0].Payload)
+	}
+	known, _ := l.Item()
+	storedOpt, err := ReadCommit(t.Context(), store, known.Item.ItemCurrent(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := storedOpt.Get()
+	if inl, ok := stored.Commit.WAL[0].Payload.(backupfmt.InlineWAL); !ok || string(inl.Frames) != "frames" {
+		t.Fatalf("stored inline WAL = %#v, want \"frames\"", stored.Commit.WAL[0].Payload)
 	}
 }

@@ -107,24 +107,27 @@ func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.Epoc
 }
 
 type retentionScan struct {
-	gen       uint64
-	cursor    opt.Val[queryprocessor.JobScanCursor]
-	counts    queryprocessor.JobShardCounts
-	finished  []queryprocessor.FinishedJobInfo
-	leaderNow ids.EpochMicros
+	gen        uint64
+	metricsGen uint64
+	cursor     opt.Val[queryprocessor.JobScanCursor]
+	counts     queryprocessor.JobShardCounts
+	finished   []queryprocessor.FinishedJobInfo
+	leaderNow  ids.EpochMicros
 }
 
 type retentionWorker struct {
-	shardID  ids.ShardID
-	task     atomic.Pointer[background.Task]
-	dirtyGen atomic.Uint64
+	shardID         ids.ShardID
+	task            atomic.Pointer[background.Task]
+	dirtyGen        atomic.Uint64
+	metricsDirtyGen atomic.Uint64
 
-	mu           sync.Mutex
-	metricsValid bool
-	cachedGen    uint64
-	metrics      queryprocessor.JobShardCounts
-	scan         opt.Val[retentionScan]
-	errStreak    int
+	mu               sync.Mutex
+	metricsValid     bool
+	cachedGen        uint64
+	cachedMetricsGen uint64
+	metrics          queryprocessor.JobShardCounts
+	scan             opt.Val[retentionScan]
+	errStreak        int
 }
 
 func newRetentionWorker(shardID ids.ShardID) *retentionWorker {
@@ -133,9 +136,14 @@ func newRetentionWorker(shardID ids.ShardID) *retentionWorker {
 
 func (rw *retentionWorker) invalidate() {
 	rw.dirtyGen.Add(1)
+	rw.metricsDirtyGen.Add(1)
 	if t := rw.task.Load(); t != nil {
 		t.Wake()
 	}
+}
+
+func (rw *retentionWorker) invalidateMetrics() {
+	rw.metricsDirtyGen.Add(1)
 }
 
 func (rw *retentionWorker) clearMetrics() {
@@ -184,21 +192,25 @@ func (rw *retentionWorker) resetErrors() {
 	rw.mu.Unlock()
 }
 
-func (rw *retentionWorker) storeMetrics(gen uint64, counts queryprocessor.JobShardCounts) {
+func (rw *retentionWorker) storeMetrics(gen, metricsGen uint64, counts queryprocessor.JobShardCounts) {
 	rw.mu.Lock()
-	if rw.dirtyGen.Load() == gen && (!rw.metricsValid || gen >= rw.cachedGen) {
+	if rw.dirtyGen.Load() == gen &&
+		rw.metricsDirtyGen.Load() == metricsGen &&
+		(!rw.metricsValid || gen > rw.cachedGen || (gen == rw.cachedGen && metricsGen >= rw.cachedMetricsGen)) {
 		rw.metrics = counts
 		rw.metricsValid = true
 		rw.cachedGen = gen
+		rw.cachedMetricsGen = metricsGen
 	}
 	rw.mu.Unlock()
 }
 
 func (rw *retentionWorker) cachedIfFresh() (queryprocessor.JobShardCounts, bool) {
 	gen := rw.dirtyGen.Load()
+	metricsGen := rw.metricsDirtyGen.Load()
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
-	if !rw.metricsValid || rw.cachedGen != gen {
+	if !rw.metricsValid || rw.cachedGen != gen || rw.cachedMetricsGen != metricsGen {
 		return queryprocessor.JobShardCounts{}, false
 	}
 	return rw.metrics, true
@@ -249,8 +261,9 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	cur, hasScan := rw.takeScan()
 	if !hasScan {
 		cur = retentionScan{
-			gen:    rw.dirtyGen.Load(),
-			counts: queryprocessor.JobShardCounts{ShardID: rw.shardID},
+			gen:        rw.dirtyGen.Load(),
+			metricsGen: rw.metricsDirtyGen.Load(),
+			counts:     queryprocessor.JobShardCounts{ShardID: rw.shardID},
 		}
 	}
 	chunk, err := cfg.ReadShardJobSnapshotChunk(ctx, rw.shardID, cur.cursor, r.policy.scanChunk)
@@ -270,7 +283,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 		rw.storeScan(cur)
 		return background.Next{More: true}, nil
 	}
-	rw.storeMetrics(cur.gen, cur.counts)
+	rw.storeMetrics(cur.gen, cur.metricsGen, cur.counts)
 
 	plan := PlanRetention(cur.finished, cur.leaderNow, r.policy.maxAge, r.policy.maxBytes, r.policy.maxDelete)
 	if len(plan.Evict) > 0 {
@@ -330,6 +343,7 @@ func (r *Runner) JobMetrics() ([]queryprocessor.JobShardCounts, error) {
 			return nil
 		}
 		gen := rw.dirtyGen.Load()
+		metricsGen := rw.metricsDirtyGen.Load()
 		snap, err := cfg.ReadShardJobSnapshot(context.Background(), rw.shardID)
 		if err != nil {
 			if isLeaderLost(err) {
@@ -338,7 +352,7 @@ func (r *Runner) JobMetrics() ([]queryprocessor.JobShardCounts, error) {
 			}
 			return err
 		}
-		rw.storeMetrics(gen, snap.Counts)
+		rw.storeMetrics(gen, metricsGen, snap.Counts)
 		out = append(out, snap.Counts)
 		return nil
 	}

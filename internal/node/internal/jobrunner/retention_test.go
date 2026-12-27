@@ -591,3 +591,112 @@ func TestRetentionInvalidationDuringChunkedScanRescans(t *testing.T) {
 		t.Fatalf("cached metrics = (%+v, %t), want %+v", got, cached, want)
 	}
 }
+
+func TestInvalidateJobMetricsDoesNotWakeOrRestartRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+
+		var (
+			mu          sync.Mutex
+			retScans    int
+			metricReads int
+			recordBytes uint64 = 100
+		)
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+			if sid == shardmap.MetaID {
+				mu.Lock()
+				retScans++
+				rb := recordBytes
+				mu.Unlock()
+				return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: rb}}, nil
+			}
+			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+		}
+		cfg.ReadShardJobSnapshot = func(_ context.Context, sid ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
+			mu.Lock()
+			if sid == shardmap.MetaID {
+				metricReads++
+			}
+			rb := recordBytes
+			mu.Unlock()
+			return queryprocessor.JobShardSnapshot{Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: rb}}, nil
+		}
+		r.Start(cfg)
+		r.executor.RunUntilQuiet()
+
+		mu.Lock()
+		retScans = 0
+		metricReads = 0
+		recordBytes = 512
+		mu.Unlock()
+
+		// InvalidateJobMetrics forces the next JobMetrics call to refresh
+		// without waking any retention scan.
+		r.InvalidateJobMetrics(shardmap.MetaID)
+		r.executor.RunUntilQuiet()
+		mu.Lock()
+		scansAfterInv := retScans
+		mu.Unlock()
+		if scansAfterInv != 0 {
+			t.Fatalf("InvalidateJobMetrics woke %d retention scans, want 0", scansAfterInv)
+		}
+		ms, err := r.JobMetrics()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotBytes uint64
+		for _, m := range ms {
+			if m.ShardID == shardmap.MetaID {
+				gotBytes = m.RecordBytes
+			}
+		}
+		if gotBytes != 512 {
+			t.Fatalf("JobMetrics after InvalidateJobMetrics = %d, want 512", gotBytes)
+		}
+		mu.Lock()
+		reads := metricReads
+		mu.Unlock()
+		if reads != 1 {
+			t.Fatalf("ReadShardJobSnapshot calls = %d, want 1", reads)
+		}
+	})
+
+	// Mid-scan InvalidateJobMetrics must NOT restart the retention scan and
+	// must prevent the completed scan from overwriting the cache with stale bytes.
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	r, cfg := f.runner(t, v)
+	r.policy.scanChunk = 1
+	fullScans := 0
+	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		if !start.IsSome() {
+			fullScans++
+			return queryprocessor.JobShardSnapshotChunk{
+				Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: 10},
+				Next:   opt.Some(queryprocessor.JobScanCursor{}),
+			}, nil
+		}
+		r.InvalidateJobMetrics(shardmap.MetaID)
+		return queryprocessor.JobShardSnapshotChunk{
+			Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: 20},
+		}, nil
+	}
+	bind(r, cfg)
+
+	next1, err := r.retentionStep(t.Context(), r.metaRetention)
+	if err != nil || !next1.More {
+		t.Fatalf("step 1 = (%+v, %v), want More=true", next1, err)
+	}
+	next2, err := r.retentionStep(t.Context(), r.metaRetention)
+	if err != nil || next2.More {
+		t.Fatalf("step 2 = (%+v, %v), want More=false (no restart)", next2, err)
+	}
+	if fullScans != 1 {
+		t.Fatalf("full scans = %d, want 1", fullScans)
+	}
+	if _, cached := r.metaRetention.cachedIfFresh(); cached {
+		t.Fatal("mid-scan InvalidateJobMetrics allowed stale retention scan to populate cache")
+	}
+}

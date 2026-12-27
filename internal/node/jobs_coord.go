@@ -149,6 +149,17 @@ func touchesJobOrControl(m logentry.Mutation) bool {
 	}
 }
 
+func touchesJobDataPoint(m logentry.Mutation) bool {
+	switch m := m.(type) {
+	case logentry.TablePut:
+		return bytes.HasPrefix(m.Key, keys.JobData.Tag())
+	case logentry.TableDelete:
+		return bytes.HasPrefix(m.Key, keys.JobData.Tag())
+	default:
+		return false
+	}
+}
+
 func touchesControlState(m logentry.Mutation) bool {
 	var key []byte
 	switch m := m.(type) {

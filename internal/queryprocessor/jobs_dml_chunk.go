@@ -258,6 +258,8 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	// conflicts deterministically at commit time.
 	rawActive, foundActive, err := tx.Get(nil, activeKey)
 	if err != nil {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
 	if !foundActive {
@@ -284,9 +286,13 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	for _, tid := range slotTables {
 		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
 		if err != nil {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 		}
 		if !foundDesc {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			accum.finishOutcome(p.stats, tn, TenantTxAborted)
 			_ = closeTx()
 			if tid == dmlSpec.TargetTableID {
 				return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table no longer exists")
@@ -299,6 +305,8 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		}
 		tbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			accum.finishOutcome(p.stats, tn, TenantTxAborted)
 			_ = closeTx()
 			if tid == dmlSpec.TargetTableID {
 				return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table no longer exists")
@@ -306,13 +314,17 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 			return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "source table no longer exists")
 		}
 		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			accum.finishOutcome(p.stats, tn, TenantTxAborted)
 			_ = closeTx()
 			return c.failDMLJob(ctx, p, task, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
 		}
 	}
 
 	// Fence check: an unbound or superseded-token job for a fenced tenant
-	// writes no row and moves to FAILED with TENANT_FENCED.
+	// writes no row and moves to FAILED with TENANT_FENCED. Both build-time
+	// and commit-time TENANT_FENCED rejections happen after beginAdmitted and
+	// record TenantTxAborted.
 	var fencePre *commitrequest.FencePrecondition
 	if sc, isSingle := dmlSpec.Scope.(jobfmt.DMLSingleTenant); isSingle {
 		var tok fencetoken.Digest
@@ -323,9 +335,13 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		fencePre = &pre
 		cur, fenced, ferr := interactive.FenceAt(tx.Lookup, tn)
 		if ferr != nil {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			finishDMLChunkAccum(&accum, p.stats, tn, ferr, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, ferr, maxRows)
 		}
 		if _, derr := commitrequest.DecideFence(cur, fenced, pre, commitrequest.FenceTransition{}); derr != nil {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			accum.finishOutcome(p.stats, tn, TenantTxAborted)
 			_ = closeTx()
 			fe := p.fenceError(tn, derr)
 			return c.failDMLJob(ctx, p, task, reasons.TenantFenced, fe.Error())
@@ -335,6 +351,8 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	// Read 0x2b(0x01) payload and optional 0x2b(0x02) cursor.
 	rawPayload, foundPayload, err := tx.Get(nil, payloadKey)
 	if err != nil {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
 	if !foundPayload {
@@ -348,6 +366,8 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	afterPK := opt.None[[]byte]()
 	rawCursor, foundCursor, err := tx.Get(nil, cursorKey)
 	if err != nil {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
 	if foundCursor {
@@ -365,11 +385,15 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	parsed, err := parse(payload.RawSQL, statements.RpcExecuteTx, tn, chunkParams, false)
 	if err != nil {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		_ = closeTx()
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
 	cp, err := p.plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tn)}, nil)
 	if err != nil {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		_ = closeTx()
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
@@ -381,21 +405,29 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, idErr
 	}
 	if boundTargetID != dmlSpec.TargetTableID {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		accum.finishOutcome(p.stats, tn, TenantTxAborted)
 		_ = closeTx()
 		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "target table identity changed since job registration")
 	}
 	if boundSourceID != dmlSpecSourceID(dmlSpec) {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		accum.finishOutcome(p.stats, tn, TenantTxAborted)
 		_ = closeTx()
 		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "source table identity changed since job registration")
 	}
 	if !slices.Equal(boundRefIDs, payload.ReferencedTableIDs) {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		accum.finishOutcome(p.stats, tn, TenantTxAborted)
 		_ = closeTx()
 		return c.failDMLJob(ctx, p, task, reasons.ObjectNotFound, "referenced table identity changed since job registration")
 	}
 	// Privilege re-check against live Meta AuthSnapshot: every privilege required
 	// by the bound statement (including SELECT on target, subquery, WITH, and LINK
 	// tables), DML + JOB on target table, and ANY TENANT iff CredentialTenantBound
-	// is false.
+	// is false. Privilege checks mirror cross-tenant pre-flight auth: neither a
+	// revoked privilege nor a Meta auth lookup error records a tenant transaction
+	// outcome.
 	allowed, privErr := c.checkDMLJobPrivilege(ctx, dmlSpec, rec.Owner, cp.Bound.Privileges)
 	if privErr != nil {
 		return classifyDMLChunkErr(ctx, c, p, task, privErr, maxRows)
@@ -406,6 +438,8 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	pv, err := boundParamValues(chunkParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
+		accum.addStep(ss.elapsedSince(chunkStart), nil)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		_ = closeTx()
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
@@ -667,17 +701,17 @@ func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, 
 	return true, nil
 }
 
-type dmlChunkErrClass uint8
+type dmlChunkReasonClass uint8
 
 const (
-	dmlChunkErrPermanent dmlChunkErrClass = iota
+	dmlChunkErrPermanent dmlChunkReasonClass = iota
 	dmlChunkErrNotLeader
 	dmlChunkErrConflict
 	dmlChunkErrTooLarge
 	dmlChunkErrSizeLimit
 )
 
-var dmlChunkErrClasses = reasons.NewTable(reasons.Cases[dmlChunkErrClass]{
+var dmlChunkErrClasses = reasons.NewTable(reasons.Cases[dmlChunkReasonClass]{
 	TxConflict:            dmlChunkErrConflict,
 	LeaderUnavailable:     dmlChunkErrNotLeader,
 	IssuerKeysUnavailable: dmlChunkErrPermanent,
@@ -716,103 +750,110 @@ var dmlChunkErrClasses = reasons.NewTable(reasons.Cases[dmlChunkErrClass]{
 	DeadlineExceeded:      dmlChunkErrPermanent,
 	Cancelled:             dmlChunkErrPermanent,
 	PermissionDenied:      dmlChunkErrPermanent,
-	Unauthenticated:       dmlChunkErrPermanent,
 	Unimplemented:         dmlChunkErrPermanent,
+	Unauthenticated:       dmlChunkErrPermanent,
 	Internal:              dmlChunkErrPermanent,
 })
 
-func finishDMLChunkAccum(accum *tenantTxAccum, rec StatsRecorder, tn tenant.Key, err error, maxRows int) {
+type dmlChunkErrClass uint8
+
+const (
+	dmlErrRetryConflict dmlChunkErrClass = iota
+	dmlErrRetryNoConflict
+	dmlErrTooLarge
+	dmlErrNotLeader
+	dmlErrInterrupted
+	dmlErrPermanent
+	dmlErrUnclassified
+)
+
+type classifiedDMLErr struct {
+	class   dmlChunkErrClass
+	lastLSN logentry.LSN
+	reason  reasons.Error
+	message string
+}
+
+func classifyDMLError(err error, maxRows int) classifiedDMLErr {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		accum.finishOutcome(rec, tn, TenantTxAborted)
-		return
+		return classifiedDMLErr{class: dmlErrInterrupted}
 	}
 	if isLeaderLost(err) {
-		accum.finishOutcome(rec, tn, TenantTxRetry)
-		return
+		return classifiedDMLErr{class: dmlErrNotLeader}
 	}
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
-		accum.addConflict()
-		accum.finishOutcome(rec, tn, TenantTxRetry)
-		return
+		return classifiedDMLErr{class: dmlErrRetryConflict}
 	}
-	if _, isConflict := errors.AsType[conflictError](err); isConflict {
-		accum.addConflict()
-		accum.finishOutcome(rec, tn, TenantTxRetry)
-		return
+	if cf, isConflict := errors.AsType[conflictError](err); isConflict {
+		return classifiedDMLErr{class: dmlErrRetryConflict, lastLSN: cf.last}
 	}
 	if _, defChanged := errors.AsType[txn.DefinitionChanged](err); defChanged {
-		accum.addConflict()
-		accum.finishOutcome(rec, tn, TenantTxRetry)
-		return
+		return classifiedDMLErr{class: dmlErrRetryConflict}
 	}
 	if de, isDB := errors.AsType[*dberr.Error](err); isDB {
 		switch dmlChunkErrClasses.Get(de.Reason()) {
 		case dmlChunkErrNotLeader:
-			accum.finishOutcome(rec, tn, TenantTxRetry)
-			return
+			return classifiedDMLErr{class: dmlErrNotLeader}
 		case dmlChunkErrConflict:
 			if de.Reason() == reasons.TxConflict {
-				accum.addConflict()
+				return classifiedDMLErr{class: dmlErrRetryConflict}
 			}
-			accum.finishOutcome(rec, tn, TenantTxRetry)
-			return
+			return classifiedDMLErr{class: dmlErrRetryNoConflict}
 		case dmlChunkErrTooLarge:
 			if maxRows > 1 {
-				accum.finishOutcome(rec, tn, TenantTxRetry)
-				return
+				return classifiedDMLErr{class: dmlErrTooLarge}
 			}
-			accum.finishOutcome(rec, tn, TenantTxAborted)
-			return
+			return classifiedDMLErr{class: dmlErrPermanent, reason: de.Reason(), message: de.Error()}
 		case dmlChunkErrSizeLimit:
 			if lim, ok := de.Value(reasons.MetadataLimit); ok && lim == "statement_memory" && maxRows > 1 {
-				accum.finishOutcome(rec, tn, TenantTxRetry)
-				return
+				return classifiedDMLErr{class: dmlErrTooLarge}
 			}
-			accum.finishOutcome(rec, tn, TenantTxAborted)
-			return
+			return classifiedDMLErr{class: dmlErrPermanent, reason: de.Reason(), message: de.Error()}
 		case dmlChunkErrPermanent:
-			accum.finishOutcome(rec, tn, TenantTxAborted)
-			return
+			return classifiedDMLErr{class: dmlErrPermanent, reason: de.Reason(), message: de.Error()}
 		}
 	}
-	accum.finishOutcome(rec, tn, TenantTxAborted)
+	return classifiedDMLErr{class: dmlErrUnclassified}
+}
+
+func dmlChunkStatsOutcome(class dmlChunkErrClass) (opt.Val[TenantTxOutcome], bool) {
+	switch class {
+	case dmlErrRetryConflict:
+		return opt.Some(TenantTxRetry), true
+	case dmlErrRetryNoConflict, dmlErrTooLarge, dmlErrNotLeader, dmlErrUnclassified:
+		return opt.Some(TenantTxRetry), false
+	case dmlErrInterrupted:
+		return opt.None[TenantTxOutcome](), false
+	case dmlErrPermanent:
+		return opt.Some(TenantTxAborted), false
+	}
+	return opt.None[TenantTxOutcome](), false
+}
+
+func finishDMLChunkAccum(accum *tenantTxAccum, rec StatsRecorder, tn tenant.Key, err error, maxRows int) {
+	cl := classifyDMLError(err, maxRows)
+	outcome, conflict := dmlChunkStatsOutcome(cl.class)
+	if conflict {
+		accum.addConflict()
+	}
+	if out, ok := outcome.Get(); ok {
+		accum.finishOutcome(rec, tn, out)
+	}
 }
 
 func classifyDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, task ActiveDMLTask, err error, maxRows int) (DMLChunkOutcome, error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	cl := classifyDMLError(err, maxRows)
+	switch cl.class {
+	case dmlErrInterrupted, dmlErrUnclassified:
 		return nil, err
-	}
-	if isLeaderLost(err) {
+	case dmlErrNotLeader:
 		return DMLChunkNotLeader{}, nil
-	}
-	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
-		return DMLChunkConflict{}, nil
-	}
-	if cf, isConflict := errors.AsType[conflictError](err); isConflict {
-		return DMLChunkConflict{LastLSN: cf.last}, nil
-	}
-	if _, defChanged := errors.AsType[txn.DefinitionChanged](err); defChanged {
-		return DMLChunkConflict{}, nil
-	}
-	if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-		switch dmlChunkErrClasses.Get(de.Reason()) {
-		case dmlChunkErrNotLeader:
-			return DMLChunkNotLeader{}, nil
-		case dmlChunkErrConflict:
-			return DMLChunkConflict{}, nil
-		case dmlChunkErrTooLarge:
-			if maxRows > 1 {
-				return DMLChunkTooLarge{}, nil
-			}
-			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
-		case dmlChunkErrSizeLimit:
-			if lim, ok := de.Value(reasons.MetadataLimit); ok && lim == "statement_memory" && maxRows > 1 {
-				return DMLChunkTooLarge{}, nil
-			}
-			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
-		case dmlChunkErrPermanent:
-			return c.failDMLJob(ctx, p, task, de.Reason(), de.Error())
-		}
+	case dmlErrRetryConflict, dmlErrRetryNoConflict:
+		return DMLChunkConflict{LastLSN: cl.lastLSN}, nil
+	case dmlErrTooLarge:
+		return DMLChunkTooLarge{}, nil
+	case dmlErrPermanent:
+		return c.failDMLJob(ctx, p, task, cl.reason, cl.message)
 	}
 	return nil, err
 }

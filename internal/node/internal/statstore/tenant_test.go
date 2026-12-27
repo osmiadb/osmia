@@ -1129,3 +1129,31 @@ func TestTenantStatsTermFloorDropsEarlierDelivery(t *testing.T) {
 		t.Error("a delivery of a commit after the floor was not counted")
 	}
 }
+
+func TestTenantStatsTxRetryCountsWithoutCommitOrAbort(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	tn := keyspace.ForTenant(1, "retry-tenant")
+	ts.coord.Recorder(ts.id).RecordTenantTx(queryprocessor.TenantTxSample{
+		Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+		Tenant:          tn,
+		PeriodStart:     p0,
+		Outcome:         queryprocessor.TenantTxRetry,
+		ConflictCount:   2,
+		ExecutionTimeUs: 50,
+		ScanBytes:       120,
+	})
+
+	rows := readAllTenantRows(t, ts.coord, nil)
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1: %+v", len(rows), rows)
+	}
+	got := rows[0].Value
+	if got.TxCommitCount != 0 || got.TxAbortCount != 0 || got.TxConflictCount != 2 || got.ExecutionTimeUs != 50 || got.ScanBytes != 120 || got.WriteBytes != 0 {
+		t.Fatalf("TenantTxRetry value = %+v, want commit=0 abort=0 conflict=2 exec=50 scan=120 write=0", got)
+	}
+}

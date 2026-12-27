@@ -165,8 +165,8 @@ type Runner struct {
 }
 
 // New constructs a Runner shell without registering background tasks.
-// WakeMeta, WakeShard, WakeRetention, WakeAll, and Close are safe no-ops
-// before Start.
+// WakeMeta, WakeShard, WakeRetention, InvalidateJobMetrics, WakeAll, and Close
+// are safe no-ops before Start.
 func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailure func(error)) *Runner {
 	idsCopy := slices.Clone(dataShardIDs)
 	workers := make([]*shardWorker, len(idsCopy))
@@ -268,6 +268,17 @@ func (r *Runner) WakeRetention(shardID ids.ShardID) {
 	}
 	if rw := r.retentionFor(shardID); rw != nil {
 		rw.invalidate()
+	}
+}
+
+// InvalidateJobMetrics invalidates shardID's cached job metrics without waking
+// or restarting its finished-job retention scan.
+func (r *Runner) InvalidateJobMetrics(shardID ids.ShardID) {
+	if r == nil {
+		return
+	}
+	if rw := r.retentionFor(shardID); rw != nil {
+		rw.invalidateMetrics()
 	}
 }
 

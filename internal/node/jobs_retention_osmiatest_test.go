@@ -461,3 +461,288 @@ func TestJobRetention128MiB0x28AndGlobal0x06WithStmtCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestCrossTenantDMLChunkPurgeDoesNotReviveTenantStats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		dir := filepath.Join(t.TempDir(), "data")
+		n, err := Open(withExecutor(t, Options{
+			FS:    vfs.OS{},
+			Dir:   dir,
+			Clock: v,
+			Stop:  h.Stop,
+		}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Lead: %v", err)
+		}
+		defer func() {
+			if cerr := n.Close(context.Background(), true); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}()
+
+		mustRun(t, p, tenant.Key{},
+			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+			"CREATE TABLE t (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		)
+		tn := tkTenant(t, p, "victim")
+		mustRun(t, p, tn, "INSERT INTO t (id, v) VALUES (1, 10)")
+
+		if _, err := p.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+		sj, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+			SQL: "START JOB CROSS TENANT UPDATE t SET v = v + 1",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.syncer.SyncAllTo(t.Context(), n.meta.catalogVersion()); err != nil {
+			t.Fatal(err)
+		}
+		resume := pauseBackgroundTasks(n.o.Executor)
+		defer resume()
+		if _, err := p.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+
+		tid, _ := tn.Get()
+		shID := n.router.currentMap().ShardForTenant(tn.TypeID(), tid)
+		coord := queryprocessor.NewJobCoordinator(p)
+		tasks, err := coord.ListShardCrossTenantDMLJobs(t.Context(), shID)
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("ListShardCrossTenantDMLJobs(%s) = (%+v, %v), want 1 task for %s", shID, tasks, err, sj.JobID)
+		}
+
+		purged := false
+		for i := range 16 {
+			if purged {
+				break
+			}
+			_, err := coord.ExecuteCrossTenantDMLChunk(t.Context(), shID, tasks[0], 100, queryprocessor.CrossTenantChunkHooks{
+				AttachTenant: func(keyspace.Tenant) {
+					if purged {
+						return
+					}
+					purged = true
+					mustRun(t, p, tn, "PURGE TENANT FORCE")
+				},
+			})
+			if err != nil {
+				t.Fatalf("ExecuteCrossTenantDMLChunk iter %d: %v", i, err)
+			}
+		}
+		if !purged {
+			t.Fatal("AttachTenant never fired for victim")
+		}
+
+		var rows collectRows
+		if err := p.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT tenant, tx_commit_count, tx_abort_count, write_bytes FROM system.tenant_stats WHERE tenant = 'victim'", nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows.rows) != 0 {
+			t.Fatalf("purged tenant 'victim' revived in system.tenant_stats: %+v", rows.rows)
+		}
+	})
+}
+
+func TestJobMetricsTracksJobDataPutDeleteAndDeleteRange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{
+			FS:    vfs.NewMem(),
+			Dir:   "mem",
+			Clock: v,
+			Stop:  h.Stop,
+		}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Lead: %v", err)
+		}
+		defer func() {
+			if cerr := n.Close(context.Background(), true); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}()
+
+		mustRun(t, p, tenant.Key{},
+			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+			"CREATE TABLE td (tn tk_string, id STRING, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		)
+		tn := tkTenant(t, p, "a")
+		id, _ := tn.Get()
+		sh, err := n.router.ShardForTenant(tn.TypeID(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		su := n.byID[sh.ID()]
+		tp, _ := sh.Processor()
+		mustRun(t, tp, tn, "INSERT INTO td (id, v) VALUES ('"+strings.Repeat("k", 1000)+"1', 1), ('"+strings.Repeat("k", 1000)+"2', 2), ('"+strings.Repeat("k", 1000)+"3', 3)")
+
+		coord := queryprocessor.NewJobCoordinator(p)
+		checkGauge := func(label string, sid ids.ShardID) uint64 {
+			t.Helper()
+			ms, gerr := n.jobs.JobMetrics()
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			snap, serr := coord.ReadShardJobSnapshot(t.Context(), sid)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			for _, m := range ms {
+				if m.ShardID == sid {
+					if m.RecordBytes != snap.Counts.RecordBytes {
+						t.Fatalf("%s shard=%s: JobMetrics RecordBytes=%d, actual=%d", label, sid, m.RecordBytes, snap.Counts.RecordBytes)
+					}
+					return m.RecordBytes
+				}
+			}
+			t.Fatalf("%s: no gauge for shard %s", label, sid)
+			return 0
+		}
+
+		n.o.Executor.RunUntilQuiet()
+		resume := pauseBackgroundTasks(n.o.Executor)
+
+		// 1. Single-partition DML chunk committing 0x2b(0x02) cursor TablePut updates gauge.
+		if _, _, err := tp.StartJob(t.Context(), queryprocessor.StartJobRequest{Tenant: tn, SQL: "START JOB UPDATE td SET v = v + 1", Cap: internalcap.MintLoopbackJob()}, nil); err != nil {
+			t.Fatal(err)
+		}
+		checkGauge("single registered", su.id)
+		tasks, err := coord.ListShardActiveDMLJobs(t.Context(), su.id)
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("ListShardActiveDMLJobs = (%+v, %v)", tasks, err)
+		}
+		if _, err := coord.ExecuteDMLChunk(t.Context(), su.id, tasks[0], 1); err != nil {
+			t.Fatal(err)
+		}
+		checkGauge("single after cursor put", su.id)
+		resume()
+		n.o.Executor.RunUntilQuiet()
+		checkGauge("single finished", su.id)
+
+		// 2. Cross-tenant DML chunk committing 0x2b(0x02) cursor TablePut updates gauge.
+		resume = pauseBackgroundTasks(n.o.Executor)
+		sj, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{SQL: "START JOB CROSS TENANT UPDATE td SET v = v + 1", Cap: internalcap.MintLoopbackJob()}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.syncer.SyncAllTo(t.Context(), n.meta.catalogVersion()); err != nil {
+			t.Fatal(err)
+		}
+		checkGauge("cross registered", su.id)
+		for range 40 {
+			ct, cerr := coord.ListShardCrossTenantDMLJobs(t.Context(), su.id)
+			if cerr != nil || len(ct) == 0 {
+				t.Fatalf("ListShardCrossTenantDMLJobs = (%+v, %v)", ct, cerr)
+			}
+			out, cerr := coord.ExecuteCrossTenantDMLChunk(t.Context(), su.id, ct[0], 1, queryprocessor.CrossTenantChunkHooks{})
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
+			if adv, ok := out.(queryprocessor.DMLChunkAdvanced); ok && adv.ProcessedRows == 1 {
+				break
+			}
+		}
+		checkGauge("cross after cursor put", su.id)
+		resume()
+		n.o.Executor.RunUntilQuiet()
+		checkGauge("cross finished", su.id)
+
+		// 3. Direct 0x2b(0x02) TablePut and TableDelete invalidate gauge cache.
+		var rawID [ids.JobIDSize]byte
+		rawID[15] = 0x55
+		jid, err := ids.JobIDFromBytes(rawID[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		kt := keyspace.ForTenant(tn.TypeID(), "orphan")
+		curKey, err := keyspace.JobRowCursorKey(kt, jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		curVal, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{
+			StopSeq:       0,
+			ProcessedRows: 10,
+			PrimaryKey:    []byte(strings.Repeat("x", 2048)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitMut := func(m logentry.Mutation) {
+			t.Helper()
+			ans, cerr := su.currentAdj().Commit(t.Context(), commitrequest.Request{
+				Snapshot:           su.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(su.catalogVersion()),
+				Mutations:          []logentry.Mutation{m},
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
+			})
+			if cerr != nil || ans.Kind != commitrequest.Committed {
+				t.Fatalf("commit %T = (%+v, %v)", m, ans, cerr)
+			}
+			<-su.machine.Views().Wait(ans.LSN)
+		}
+		beforePut := checkGauge("before direct 0x2b put", su.id)
+		commitMut(logentry.TablePut{Key: curKey, Value: curVal})
+		afterPut := checkGauge("after direct 0x2b put", su.id)
+		if afterPut <= beforePut {
+			t.Fatalf("gauge did not grow on 0x2b TablePut: before=%d after=%d", beforePut, afterPut)
+		}
+		commitMut(logentry.TableDelete{Key: curKey})
+		afterDel := checkGauge("after direct 0x2b delete", su.id)
+		if afterDel != beforePut {
+			t.Fatalf("gauge did not drop on 0x2b TableDelete: before=%d afterDel=%d", beforePut, afterDel)
+		}
+
+		// 4. TableDeleteRange strictly over 0x2b wakes retention and updates gauge.
+		commitMut(logentry.TablePut{Key: curKey, Value: curVal})
+		afterReput := checkGauge("after 0x2b re-put", su.id)
+		if afterReput <= beforePut {
+			t.Fatalf("gauge did not grow on 0x2b re-put: before=%d after=%d", beforePut, afterReput)
+		}
+		span, err := keyspace.JobDataSpan(kt.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitMut(logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+		afterRangeDel := checkGauge("after 0x2b TableDeleteRange", su.id)
+		if afterRangeDel != beforePut {
+			t.Fatalf("gauge did not drop on 0x2b TableDeleteRange: before=%d afterRangeDel=%d", beforePut, afterRangeDel)
+		}
+
+		// 5. PURGE TENANT FORCE end-to-end updates gauge after removing tenant job records.
+		beforePurge := checkGauge("before PURGE TENANT FORCE", su.id)
+		if beforePurge == 0 {
+			t.Fatalf("expected non-zero RecordBytes before PURGE TENANT FORCE (job %s)", sj.JobID)
+		}
+		mustRun(t, tp, tn, "PURGE TENANT FORCE")
+		n.o.Executor.RunUntilQuiet()
+		afterPurge := checkGauge("after PURGE TENANT FORCE", su.id)
+		if afterPurge >= beforePurge {
+			t.Fatalf("gauge did not drop after PURGE TENANT FORCE: before=%d after=%d", beforePurge, afterPurge)
+		}
+	})
+}

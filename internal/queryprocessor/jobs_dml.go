@@ -39,6 +39,8 @@ const (
 	MaxDataShardUnfinishedJobs = 1000
 	// DMLChunkMaxRows is the maximum number of rows scanned in one DML job chunk.
 	DMLChunkMaxRows = 4096
+	// smallDMLChunkMaxRows bounds DML job chunk size when small test thresholds are enabled.
+	smallDMLChunkMaxRows = 2
 	// DMLChunkTargetReadBytes bounds row bytes scanned in one DML job chunk once
 	// at least one row has been visited.
 	DMLChunkTargetReadBytes = 4 << 20

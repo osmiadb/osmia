@@ -19,6 +19,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // DMLChunkOptions bounds one single-partition DML job chunk and supplies the
@@ -84,6 +86,9 @@ func (d *tableDML) chunkSpan(t codec.Table, afterPK opt.Val[[]byte]) (startKey, 
 		return nil, nil, err
 	}
 	startKey, endKey = span.Start, span.End
+	if t.Def.HasTenant() && testport.Enabled && testport.Defect(testport.DefectDMLChunkCrossTenantBleed) {
+		endKey = tablekey.TableRowGroupSpan(t.Def.ID).End
+	}
 	if pk, hasPK := afterPK.Get(); hasPK {
 		lastKey, kerr := codec.TableRowKeyFromPK(t.Def.ID, kt, pk)
 		if kerr != nil {
@@ -236,6 +241,9 @@ func (d *tableDML) scanChunkRows(
 
 func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Update, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	if t.Def.HasTenant() && testport.Enabled && testport.Defect(testport.DefectDMLChunkCrossTenantBleed) {
+		t.Tenant = tenant.Key{}
+	}
 	set := usedAssignments(p.Optional, env)
 	if len(set) == 0 {
 		return DMLChunkResult{}, dberr.New(reasons.InvalidRequest, "START JOB UPDATE cannot omit every OPTIONAL assignment of SET; send at least one assignment parameter")
@@ -284,6 +292,11 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		return DMLChunkResult{}, err
 	}
 	if len(changes) > 0 {
+		if testport.Enabled && testport.Defect(testport.DefectDMLChunkDropLastRow) {
+			changes = changes[:len(changes)-1]
+		}
+	}
+	if len(changes) > 0 {
 		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the job changes", changes...); err != nil {
 			return DMLChunkResult{}, err
 		}
@@ -302,10 +315,14 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 
 func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Delete, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
+	if t.Def.HasTenant() && testport.Enabled && testport.Defect(testport.DefectDMLChunkCrossTenantBleed) {
+		t.Tenant = tenant.Key{}
+	}
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
 	var (
 		removed     []rowwrite.Change
 		stagedEmits []stagedDeleteHookEmit
+		emitMarks   []int
 	)
 	need := deleteNeed(p, t, env)
 	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
@@ -313,6 +330,7 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 		if err := d.acct.Hold(held); err != nil {
 			return 0, 0, 0, err
 		}
+		emitStart := len(stagedEmits)
 		var emitBytes int64
 		if len(p.Scan.Table.DeleteHooks) > 0 {
 			emits, eb, _, eerr := buildRowDeleteHookEvents(d.acct, d.lead, p.Scan.Table, t, old.Row(), d.tenant, env, nil)
@@ -328,11 +346,16 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 			}
 		}
 		// A removal encodes no row, so the chunk does not hold the raw fields.
+		emitMarks = append(emitMarks, emitStart)
 		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), N: len(removed)})
 		return int64(size), emitBytes, int64(held) + emitBytes, nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err
+	}
+	if len(removed) > 0 && testport.Enabled && testport.Defect(testport.DefectDMLChunkDropLastRow) {
+		stagedEmits = stagedEmits[:emitMarks[len(emitMarks)-1]]
+		removed = removed[:len(removed)-1]
 	}
 	if len(removed) > 0 {
 		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the job removes", removed...); err != nil {

@@ -1,6 +1,9 @@
 package sqlmodel
 
 import (
+	"cmp"
+	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 
@@ -261,6 +264,51 @@ func visitParams(n any, visit func(*syntax.Param)) {
 		}
 	}
 	walk(reflect.ValueOf(n))
+}
+
+// BindNamed binds the parsed statement p against cat using params aligned with
+// p.ParamNames, rewriting each named parameter occurrence to positional form.
+func BindNamed(cat *Catalog, p *syntax.Parsed, params []Value) (*Bound, error) {
+	if len(p.ParamNames) != len(params) {
+		return nil, fmt.Errorf("bind named: %d parameter names for %d values", len(p.ParamNames), len(params))
+	}
+	if len(p.ParamNames) == 0 {
+		return Bind(cat, p.Statement, params)
+	}
+	index := make(map[string]string, len(p.ParamNames))
+	for i, name := range p.ParamNames {
+		index[name] = fmt.Sprintf("p%d", i+1)
+	}
+	type paramSite struct {
+		at   int
+		name string
+	}
+	sites := make(map[int]paramSite, len(p.ParamNames))
+	visitParams(p.Statement, func(prm *syntax.Param) {
+		sites[prm.At] = paramSite{at: prm.At, name: prm.Name}
+	})
+	ordered := slices.SortedFunc(maps.Keys(sites), func(a, b int) int {
+		return cmp.Compare(b, a)
+	})
+	sqlText := p.Text
+	for _, at := range ordered {
+		st := sites[at]
+		renamed, ok := index[st.name]
+		if !ok {
+			continue
+		}
+		tok := "$" + st.name
+		end := st.at + len(tok)
+		if st.at < 0 || end > len(sqlText) || sqlText[st.at:end] != tok {
+			return nil, fmt.Errorf("bind named: parameter $%s offset %d does not match source text", st.name, st.at)
+		}
+		sqlText = sqlText[:st.at] + "$" + renamed + sqlText[end:]
+	}
+	reparsed, perr := syntax.Parse(sqlText)
+	if perr != nil {
+		return nil, fmt.Errorf("bind named: reparse rewritten SQL: %w", perr)
+	}
+	return Bind(cat, reparsed.Statement, params)
 }
 
 // Resolve returns the statement that the server runs for the statement s

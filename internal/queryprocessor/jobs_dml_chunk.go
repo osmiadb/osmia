@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ActiveDMLTask describes one runnable single-partition DML job (0x2a) owned
@@ -151,11 +152,9 @@ func (c *JobCoordinator) ListShardActiveDMLJobs(_ context.Context, shardID ids.S
 // On DISK_FULL, TENANT_FENCED, revoked privilege, or domain error it
 // transitions 0x2a to FAILED with StopSeq++.
 func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardID, task ActiveDMLTask, maxRows int) (out DMLChunkOutcome, retErr error) {
-	if maxRows <= 0 {
-		maxRows = DMLChunkMaxRows
-	}
-	if maxRows > DMLChunkMaxRows {
-		maxRows = DMLChunkMaxRows
+	chunkCap := int(testport.DMLChunkRows(DMLChunkMaxRows, smallDMLChunkMaxRows))
+	if maxRows <= 0 || maxRows > chunkCap {
+		maxRows = chunkCap
 	}
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -474,6 +473,9 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		pk, hasPK := chunkRes.LastPK.Get()
 		if !hasPK {
 			return nil, dberr.Internal(errors.New("non-terminal DML chunk returned no primary key cursor"))
+		}
+		if foundCursor && testport.Enabled && testport.Defect(testport.DefectDMLChunkSkipCursorAdvance) {
+			pk, _ = afterPK.Get()
 		}
 		encodedCur, eerr := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{
 			StopSeq:       rec.StopSeq,

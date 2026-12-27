@@ -1018,7 +1018,27 @@ func (b *BatchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 // runModel binds the statement s with the parameters params against the
 // catalog of the batch, and runs it on the state of the batch with the model.
 func (b *BatchRun) runModel(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
-	bound, err := sqlmodel.Bind(b.Catalog(), s, params)
+	cat := b.Catalog()
+	if b.model != nil && len(b.model.streams) > 0 {
+		switch s.(type) {
+		case *syntax.Insert, *syntax.Update, *syntax.Delete:
+			cat = cat.Clone()
+			for _, name := range slices.Sorted(maps.Keys(b.model.streams)) {
+				id := b.model.streams[name]
+				switch {
+				case b.model.streamDefs[id] != nil:
+					if err := cat.PutEvents(name, sqlmodel.EventTable(id, b.model.streamDefs[id].Schema)); err != nil {
+						return nil, err
+					}
+				case b.model.queues[id] != nil:
+					if err := cat.PutEvents(name, sqlmodel.EventTable(id, b.model.queues[id].Schema)); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	bound, err := sqlmodel.Bind(cat, s, params)
 	if err != nil {
 		return nil, err
 	}

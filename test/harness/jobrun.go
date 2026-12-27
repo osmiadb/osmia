@@ -120,6 +120,10 @@ func (e *jobEnv) nextMarker() int64 {
 func (e *jobEnv) execCatalog(ctx context.Context, sqls ...string) error {
 	steps := make([]history.Step, 0, len(sqls)+1)
 	if !e.markerInit {
+		if len(sqls) > 0 && sqls[0] == workload.CreateTenantType {
+			steps = append(steps, history.Step{SQL: sqls[0]})
+			sqls = sqls[1:]
+		}
 		steps = append(steps, history.Step{SQL: workload.CreateMarkerTable})
 		e.markerInit = true
 	}

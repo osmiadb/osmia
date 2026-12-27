@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
@@ -36,11 +37,9 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	maxRows int,
 	hooks CrossTenantChunkHooks,
 ) (out DMLChunkOutcome, retErr error) {
-	if maxRows <= 0 {
-		maxRows = DMLChunkMaxRows
-	}
-	if maxRows > DMLChunkMaxRows {
-		maxRows = DMLChunkMaxRows
+	chunkCap := int(testport.DMLChunkRows(DMLChunkMaxRows, smallDMLChunkMaxRows))
+	if maxRows <= 0 || maxRows > chunkCap {
+		maxRows = chunkCap
 	}
 	p, ok := c.processorFor(shardID)
 	if !ok {

@@ -389,8 +389,14 @@ func ClassifyJobCommit(m *Model, shard opt.Val[ids.ShardID], leaderTime time.Tim
 			}
 		}
 		if hasPut {
+			if len(ch.TenantJobs) > 0 || len(ch.ActiveDMLJobs) > 0 {
+				return nil, false
+			}
 			tt, bucket, jid, err := keyspace.DecodeJobProgressKey(firstPut.Key)
 			if err != nil {
+				return nil, false
+			}
+			if rec, ok := m.jobRecords[jid]; ok && rec.Spec != nil && rec.Spec.Kind() == jobfmt.JobKindDML {
 				return nil, false
 			}
 			prog, err := jobfmt.DecodeJobProgress(firstPut.Value)

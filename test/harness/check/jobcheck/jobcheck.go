@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // Scene names owned by jobcheck.
@@ -76,6 +77,7 @@ type InteractiveReadOutcome struct {
 // Input configures one jobcheck.Check evaluation.
 type Input struct {
 	ShardMap         shardmap.Map
+	Layout           sqlmodel.TenantLayout
 	RawFrames        []RawFrame
 	StopAcks         []StopBarrierAck
 	InteractiveReads []InteractiveReadOutcome
@@ -125,6 +127,11 @@ func Check(in Input) error {
 	if f == nil {
 		f = checkcore.NewFindings(nil, nil)
 	}
+	layout := in.Layout
+	if layout == (sqlmodel.TenantLayout{}) {
+		layout = sqlmodel.DefaultTenantLayout()
+	}
+	dml := newDMLTracker(layout, in.ShardMap, in.StopAcks, f)
 
 	metaJobs := map[ids.JobID]jobfmt.JobRecord{}
 	metaTables := map[ids.ObjectID]*catalog.Table{}
@@ -156,7 +163,32 @@ func Check(in Input) error {
 			dataShards[fr.ShardID] = true
 		}
 	}
-	for _, sid := range slices.Sorted(maps.Keys(byShard)) {
+	// Process Meta first, then Global (so SHARED snapshots are available to
+	// Tenant Shards), then Tenant Shards in sorted ID order.
+	sortedShards := slices.Sorted(maps.Keys(byShard))
+	slices.SortFunc(sortedShards, func(a, b ids.ShardID) int {
+		rank := func(s ids.ShardID) int {
+			switch s {
+			case shardmap.MetaID:
+				return 0
+			case shardmap.GlobalID:
+				return 1
+			default:
+				return 2
+			}
+		}
+		if ra, rb := rank(a), rank(b); ra != rb {
+			return ra - rb
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	})
+	for _, sid := range sortedShards {
 		frames := byShard[sid]
 		slices.SortFunc(frames, func(a, b RawFrame) int {
 			if a.LSN < b.LSN {
@@ -169,6 +201,9 @@ func Check(in Input) error {
 		})
 		if sid == shardmap.MetaID {
 			for _, fr := range frames {
+				if err := dml.observeMetaFrame(fr); err != nil {
+					return fmt.Errorf("jobcheck: meta LSN %d: %w", fr.LSN, err)
+				}
 				updatedJobs := map[ids.JobID]jobfmt.JobRecord{}
 				updatedTables := map[ids.ObjectID]*catalog.Table{}
 				for _, m := range fr.Entry.Mutations {
@@ -246,6 +281,9 @@ func Check(in Input) error {
 			shardPending[sid] = map[ids.ObjectID]map[ids.JobID]catalog.PendingDDLHeader{}
 		}
 		for _, fr := range frames {
+			if err := dml.observeDataFrame(sid, fr); err != nil {
+				return err
+			}
 			if fr.IsSync {
 				f.RecordScene(SceneCatsyncObserved, 1)
 				for _, m := range fr.Entry.Mutations {
@@ -473,5 +511,7 @@ func Check(in Input) error {
 			f.AddViolationIn(history.CheckNameHistory, "OP-1", "interactive transaction %q failed with %s while reading row concurrently rewritten by backfill job %s", ir.Tag, ir.Reason, ir.JobID)
 		}
 	}
+	// Pass 2d: JB-1 DML job scope completeness on SUCCEEDED.
+	dml.checkCompleteness()
 	return nil
 }

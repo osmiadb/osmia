@@ -268,22 +268,22 @@ const (
 	GlobalKeepStream = "ev_gkeep"
 )
 
-// IsStreamName reports whether name is the name of a Stream or a Queue of
-// the load.
+// IsStreamName reports whether name is a Stream or Queue name of the load.
 func IsStreamName(name string) bool { return strings.HasPrefix(name, streamPrefix) }
 
-// StreamSpecOf returns the Stream or the Queue of the load with the name
-// name.
+// StreamSpecOf returns the Stream or Queue spec named name.
 func StreamSpecOf(name string) (StreamSpec, bool) {
 	if name == CrashStream {
 		return CrashStreamSpec, true
 	}
-	all := slices.Concat(LoadStreams, ConsumerStreams, OtherStreams, LoadQueues, TypeProbeObjects, OutboxStreams)
-	i := slices.IndexFunc(all, func(s StreamSpec) bool { return s.Name == name })
-	if i < 0 {
-		return StreamSpec{}, false
+	if name == DMLJobDeleteStream {
+		return DMLJobDeleteStreamSpec, true
 	}
-	return all[i], true
+	all := slices.Concat(LoadStreams, ConsumerStreams, OtherStreams, LoadQueues, TypeProbeObjects, OutboxStreams)
+	if i := slices.IndexFunc(all, func(s StreamSpec) bool { return s.Name == name }); i >= 0 {
+		return all[i], true
+	}
+	return StreamSpec{}, false
 }
 
 // TagHeader is the header that holds the tag of an event of a Stream

@@ -2123,6 +2123,73 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 		})
 	})
 
+	t.Run("keeps_split_deadlines_when_pass_stops_early", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			overdueAgo  opt.Val[time.Duration]
+			futureIn    opt.Val[time.Duration]
+			wantOverdue time.Duration
+		}{
+			{name: "oldest_overdue", overdueAgo: opt.Some(2 * time.Hour), wantOverdue: 2*time.Hour + time.Minute},
+			{name: "next_future_deadline", futureIn: opt.Some(10 * time.Second), wantOverdue: 50 * time.Second},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					clk := clock.NewVirtual(clock.Real{})
+					base := clk.Now()
+					split := queryprocessor.TTLChunkBufferFull{
+						Blocked:    queryprocessor.TTLBlockedTarget{Target: "public.q"},
+						AppliedPKs: [][]byte{[]byte("k1"), []byte("k2")},
+						ReachedEnd: true,
+					}
+					if ago, ok := tc.overdueAgo.Get(); ok {
+						split.OldestOverdue = opt.Some(base.Add(-ago))
+					}
+					if in, ok := tc.futureIn.Get(); ok {
+						split.NextFutureDeadline = opt.Some(base.Add(in))
+					}
+					ex := backgroundtest.New(t, clk)
+					step := 0
+					r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+					defer func() { _ = r.Close() }()
+					r.Start(Config{
+						Now:                clk.Now,
+						ShardLeading:       func(ids.ShardID) bool { return true },
+						IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+						IsDiskFull:         func() bool { return false },
+						ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+							return []queryprocessor.TTLTableTarget{makeTestTable(95, "bf_held", false)}, nil
+						},
+						ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+							return nil, nil
+						},
+						IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+						ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+							step++
+							if step == 1 {
+								return split, nil
+							}
+							return queryprocessor.TTLChunkHeld{DiskFull: true}, nil
+						},
+						ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+						ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
+					})
+					ex.RunUntilQuiet()
+					if _, err := clk.Advance(time.Minute); err != nil {
+						t.Fatal(err)
+					}
+					ex.RunUntilQuiet()
+					if step < 2 {
+						t.Fatalf("step = %d, want the split retry to be held", step)
+					}
+					if ms := r.Metrics(); len(ms) != 1 || ms[0].OldestOverdue != tc.wantOverdue {
+						t.Fatalf("metrics = %+v, want OldestOverdue=%v", ms, tc.wantOverdue)
+					}
+				})
+			})
+		}
+	})
+
 	t.Run("single_row_buffer_full_does_not_double_count_skips", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})

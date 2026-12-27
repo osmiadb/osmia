@@ -928,6 +928,50 @@ func TestTTLChunkBufferFullOutcomeFields(t *testing.T) {
 		}
 	})
 
+	t.Run("index_peek_conflict_is_returned", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE bfc (id INT64, exp TIMESTAMP, note STRING TTL (exp) SET '', PRIMARY KEY (id), INDEX (exp))"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO bfc (id, exp, note) VALUES (1, %s, 'a'), (2, %s, 'b')",
+			ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(time.Hour)))))
+		origAdj := l.adj
+		l.adj = &dmlCaptureAdjudicator{
+			Adjudicator: origAdj,
+			commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+				return commitrequest.Answer{}, dberr.New(reasons.BufferFull, "queue full", dberr.Field(reasons.MetadataObjectName, "public.q"))
+			},
+		}
+		defer func() { l.adj = origAdj }()
+		var snapCalls int
+		origCoord := l.sharedRefs
+		l.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:      sharedrefs.SingleShard(),
+			Snapshots: l.snapshots,
+			Catalogs:  l.catalogs,
+			Now:       l.now,
+			ReadLSN:   l.readLSN,
+			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
+				snapCalls++
+				if snapCalls == 2 {
+					return nil, dberr.New(reasons.TxConflict, "conflict")
+				}
+				return l.confirmedSnapshot(ctx, minLSN)
+			},
+			SnapshotAt:        l.snapshot,
+			CatchUpCatalog:    l.router.CatchUpCatalog,
+			MinCatalogVersion: minCatalogVersion,
+		})
+		defer func() { l.sharedRefs = origCoord }()
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "bfc")})
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk err = %v", err)
+		}
+		if _, ok := out.(TTLChunkConflict); !ok {
+			t.Fatalf("out = %#v, want TTLChunkConflict when post-BUFFER_FULL peek hits conflict", out)
+		}
+	})
+
 	t.Run("index_peek_fatal_error_is_returned", func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)

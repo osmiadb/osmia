@@ -471,14 +471,17 @@ func (e *Engine) Step() (bool, error) {
 	return r.Ran(), err
 }
 
-// stepWhen says when a call runs the next step: always, only while a frozen
-// memtable waits for its flush, or only while none waits.
+// stepWhen says which next step a call runs: any step, a step only while a
+// frozen memtable waits for its flush, a step only while none waits, or a
+// step of a row that is not optional.
 type stepWhen uint8
 
 const (
 	anyStep stepWhen = iota
 	whileFrozen
 	whileUnfrozen
+	// requiredStep runs any step, and chooses it with the optional rows off.
+	requiredStep
 )
 
 // step runs the next step, when when allows it. With checkRoom, when the disk
@@ -490,8 +493,10 @@ const (
 // one checks its values, it waits for that one with mayWait, and runs no step
 // without it. The caller holds e.steps.
 func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep func()) (Result, error) {
-	// After a value-file scan reports NoRoom, forceFlush re-snapshots and
-	// runs the single flush path when a frozen memtable waits.
+	// After a value-file scan reports NoRoom, an optional row re-chooses once
+	// without optional rows from a fresh snapshot; a non-optional row sets
+	// forceFlush to run the single flush path when a frozen memtable waits.
+	allowOptional := when != requiredStep
 	forceFlush := false
 	var noRoomResult Result
 	for {
@@ -519,15 +524,15 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			if !inspect {
 				now = e.tick()
 			}
-			st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, true)
+			st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, allowOptional)
 			if st.kind == StepNone {
-				return Result{}, nil
+				return noRoomResult, nil
 			}
 			if st.kind == StepRewriteValue && e.steps.valueScanActive() {
 				// Another rewrite of a value file checks its values without steps.mu.
 				// The step waits for it, and chooses again on the state after it.
 				if !mayWait {
-					return Result{}, nil
+					return noRoomResult, nil
 				}
 				e.steps.waitValueScan()
 				continue
@@ -590,7 +595,11 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			if err == nil && c.r.NoRoom {
 				stepRuns(StepNone)
 				noRoomResult = c.r
-				forceFlush = true
+				if c.st.optional {
+					allowOptional = false
+				} else {
+					forceFlush = true
+				}
 				continue
 			}
 		}
@@ -656,7 +665,8 @@ func (e *Engine) Close() error {
 }
 
 // flushAll runs the steps until each batch is durable: the flushes, and the
-// steps that the order puts before a flush when level 0 is full. Each step
+// steps that are not optional and that the order puts before a flush when
+// level 0 is full. It runs no step of an optional row. Each step
 // acquires its own step slot so releases before AfterFlush do not leave later
 // steps un-gated. The caller holds e.steps, and flushAll waits for the step
 // slot, which is the reverse of the order of the other callers. The package
@@ -674,7 +684,7 @@ func (e *Engine) flushAll() error {
 		if e.acquireStep != nil {
 			release = e.acquireStep(true, nil)
 		}
-		r, err := e.step(false, anyStep, true, release)
+		r, err := e.step(false, requiredStep, true, release)
 		if release != nil {
 			release()
 		}

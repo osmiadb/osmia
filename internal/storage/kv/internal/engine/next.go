@@ -54,6 +54,11 @@ type Row uint8
 const (
 	// RowNone means no row of the order matched.
 	RowNone Row = iota
+	// RowValueBacklog rewrites the value file with the smallest ID whose
+	// referenced bytes are under half of its bytes of values when
+	// unreferenced value bytes exceed referenced value bytes plus
+	// 8*ValueFileSizeTarget and no RowUrgent step is eligible.
+	RowValueBacklog
 	// RowFlush flushes the frozen memtable while level 0 has fewer runs than
 	// Level0RunsMax.
 	RowFlush
@@ -92,6 +97,8 @@ func (r Row) String() string {
 	switch r {
 	case RowNone:
 		return "no row"
+	case RowValueBacklog:
+		return "RowValueBacklog"
 	case RowFlush:
 		return "RowFlush"
 	case RowUrgent:
@@ -164,6 +171,7 @@ type orderRow struct {
 // order is the order of the steps: the next step is the step of the first
 // row whose condition holds.
 var order = [...]orderRow{
+	{row: RowValueBacklog, optional: true, take: valueBacklogRow},
 	{row: RowFlush, take: flushRow},
 	{row: RowUrgent, take: urgentRow},
 	{row: RowSlices, take: slicesRow},
@@ -195,6 +203,37 @@ func nextStepWith(s *manifest.State, frozen bool, now time.Time, inspect bool, f
 		}
 	}
 	return step{kind: StepNone}
+}
+
+// valueBacklogRow is RowValueBacklog: unreferenced value-file bytes exceed
+// referenced value-file bytes plus 8*ValueFileSizeTarget, no RowUrgent step
+// is eligible, and at least one value file has referenced bytes under half of
+// its bytes of values. The rewrite is of the one with the smallest ID. It
+// does not dissolve the file and adds no run to level 0.
+func valueBacklogRow(in *stepInput) (step, bool) {
+	if in.inspect || noValueRow {
+		return step{}, false
+	}
+	var ref, unref uint64
+	var candidate base.ValueFileID
+	found := false
+	for _, f := range in.state.ValueFiles() {
+		r := min(f.ReferencedBytes, f.ValueBytes)
+		ref = addSat(ref, r)
+		unref = addSat(unref, f.ValueBytes-r)
+		if !found && underHalf(f.ReferencedBytes, f.ValueBytes) {
+			candidate = f.ID
+			found = true
+		}
+	}
+	backlogSlack := mulSat(8, uint64(max(in.fixed.ValueFileSizeTarget, 0)))
+	if !found || unref <= addSat(ref, backlogSlack) {
+		return step{}, false
+	}
+	if _, ok := urgentRow(in); ok {
+		return step{}, false
+	}
+	return step{kind: StepRewriteValue, value: candidate}, true
 }
 
 // flushRow is RowFlush: a frozen memtable waits, and level 0 has fewer runs

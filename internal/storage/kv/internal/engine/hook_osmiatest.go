@@ -135,7 +135,7 @@ var (
 	// noValueTimes makes the flush record no time on a value file whose
 	// keys its range deletions hold in part.
 	noValueTimes bool
-	// noValueRow takes RowValue out of the order of the steps.
+	// noValueRow takes RowValueBacklog and RowValue out of the order of the steps.
 	noValueRow bool
 	// noFileOverhead makes the bound of the bytes of a step leave out the
 	// fixed amount of each new file.

@@ -128,7 +128,7 @@ func TestDenseFlushStallGuard(t *testing.T) {
 				t.Fatalf("RowMergeLevel0 ran %d times before RowFlush, want <= 1", mergeL0)
 			}
 			return
-		case RowNone, RowUrgent, RowSlices, RowPushDown, RowDenseLevel0, RowFileSlices, RowRewrite, RowValue:
+		case RowNone, RowValueBacklog, RowUrgent, RowSlices, RowPushDown, RowDenseLevel0, RowFileSlices, RowRewrite, RowValue:
 		}
 	}
 }

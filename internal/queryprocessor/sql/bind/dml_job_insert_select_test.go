@@ -125,6 +125,12 @@ func newInsertSelectJobCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	tk2Stream.Schema.TenantType = typestest.TenantTypeID + 1
 	pc.add(catalog.PublicID, "tk2_stream", tk2Stream)
 
+	// Consumer of tk1_stream, the source of dead_letters().
+	tk1Stream.Consumers = []catalog.AttachedConsumer{{ID: 73, Namespace: catalog.PublicID, Schema: "public", Name: "c1"}}
+	c1 := catalog.NewConsumer(tk1Stream.ID, catalog.PublicName, "tk1_stream")
+	c1.ID = 73
+	pc.add(catalog.PublicID, "c1", c1)
+
 	// LINK from tk_src to g_src (invalid for single-tenant INSERT ... SELECT).
 	tkLinkSrc := catalog.NewTable(72)
 	tlTn, _ := tkLinkSrc.AddColumn("tn", tkType)
@@ -210,6 +216,13 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 		{"single tenant subquery other tenant type rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_src)", tenantReq, reasons.InvalidRequest},
 		{"single tenant subquery same tenant stream rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", tenantReq, reasons.InvalidRequest},
 		{"single tenant subquery other tenant stream rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_stream)", tenantReq, reasons.InvalidRequest},
+		{"single tenant subquery dead_letters rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM dead_letters(public.c1))", tenantReq, reasons.InvalidRequest},
+		{"cross tenant subquery dead_letters rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM dead_letters(public.c1))", globalReq, reasons.InvalidRequest},
+		{"single tenant update shared subquery", "START JOB UPDATE public.tk_dst SET val = 'x' WHERE EXISTS (SELECT 1 FROM public.sh_src)", tenantReq, reasons.Error{}},
+		{"single tenant update subquery stream rejected", "START JOB UPDATE public.tk_dst SET val = 'x' WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", tenantReq, reasons.InvalidRequest},
+		{"single tenant update subquery dead_letters rejected", "START JOB UPDATE public.tk_dst SET val = 'x' WHERE EXISTS (SELECT 1 FROM dead_letters(public.c1))", tenantReq, reasons.InvalidRequest},
+		{"single tenant delete subquery stream rejected", "START JOB DELETE FROM public.tk_dst WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", tenantReq, reasons.InvalidRequest},
+		{"single tenant delete subquery dead_letters rejected", "START JOB DELETE FROM public.tk_dst WHERE EXISTS (SELECT 1 FROM dead_letters(public.c1))", tenantReq, reasons.InvalidRequest},
 		{"single tenant link to global rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT s.id, s.g.val FROM public.tk_link_src AS s", tenantReq, reasons.InvalidRequest},
 		{"cross tenant literal tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT 't1', id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 		{"cross tenant expr tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT COALESCE(tn, 't1'), id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
@@ -230,7 +243,7 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 			if got := reasonOf(berr); got != tc.want {
 				t.Fatalf("Bind(%q) = %v (%v), want %v", tc.sql, berr, got.Reason(), tc.want.Reason())
 			}
-			if berr != nil && !strings.Contains(tc.sql, "CROSS TENANT") && strings.Contains(berr.Error(), "START JOB CROSS TENANT INSERT cannot read") {
+			if berr != nil && !strings.Contains(tc.sql, "CROSS TENANT") && strings.Contains(berr.Error(), "START JOB CROSS TENANT") {
 				t.Fatalf("non-cross-tenant error for %q wrongly mentions START JOB CROSS TENANT: %v", tc.sql, berr)
 			}
 		})

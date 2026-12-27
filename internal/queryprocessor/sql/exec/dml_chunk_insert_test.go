@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"bytes"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 type requireRecordingTxn struct {
@@ -205,5 +208,76 @@ func TestInsertSelectChunkPendingApplyRaisesAutoIncrement(t *testing.T) {
 	}
 	if len(tx.raises) == 0 || tx.raises[len(tx.raises)-1] < 50 {
 		t.Fatalf("pending.apply RaiseOnCommit floors = %v, want floor >= 50", tx.raises)
+	}
+}
+
+func TestInsertSelectChunkDoUpdateReadsOldRowRaisesAndRecordsWrite(t *testing.T) {
+	src := catalog.NewTable(61)
+	sID, _ := src.AddColumn("id", types.Of(types.Int64))
+	_, _ = src.AddColumn("n", types.Of(types.Int64))
+	_ = src.SetPrimaryKey("_pkey", []catalog.ColumnID{sID})
+
+	dst := catalog.NewTable(62)
+	dID, _ := dst.AddColumn("id", types.Of(types.Int64))
+	_, _ = dst.AddColumn("n", types.Of(types.Int64))
+	_, _ = dst.AddColumn("keep", typestest.Nullable(types.Of(types.String)))
+	dst.Columns[0].AutoIncrement = true
+	_ = dst.SetPrimaryKey("_pkey", []catalog.ColumnID{dID})
+
+	cat := newMultiCatalog(namedTable{name: "src", tbl: src}, namedTable{name: "dst", tbl: dst})
+	base := newPageTestTxn(cat)
+	put := func(def *catalog.Table, name string, vals ...types.Value) {
+		t.Helper()
+		at := codec.Prepare(catalog.TableRef{Def: def, Name: name})
+		row, err := codec.Encode(at, vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(base, newMemAcct(t, nil), &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []int64{1, 2, 77} {
+		put(src, "public.src", types.Int64Value(id), types.Int64Value(id*10))
+	}
+	put(dst, "public.dst", types.Int64Value(2), types.Int64Value(1000), types.StringValue("kept"))
+
+	tx := &requireRecordingTxn{pageTestTxn: base}
+	pl := planSQL(t, base, "INSERT INTO dst (id, n) SELECT id, n FROM src ON CONFLICT (id) DO UPDATE SET n = dst.n + excluded.n", nil, false)
+	res, err := ExecuteDMLChunk(tx, newMemAcct(t, nil), pl, bind.Values(), &pageTestLeader{}, DMLChunkOptions{
+		AfterPK:       opt.None[[]byte](),
+		MaxRows:       100,
+		MaxReadBytes:  64 << 20,
+		MaxWriteBytes: 64 << 20,
+		FrozenNow:     time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteDMLChunk: %v", err)
+	}
+	if !res.ReachedEnd || res.ProcessedRows != 3 {
+		t.Fatalf("DO UPDATE chunk = %+v, want ProcessedRows=3 ReachedEnd=true", res)
+	}
+
+	dstAt := codec.Prepare(catalog.TableRef{Def: dst, Name: "public.dst"})
+	want, err := codec.Encode(dstAt, []types.Value{types.Int64Value(2), types.Int64Value(1020), types.StringValue("kept")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := base.Get(nil, want.Key())
+	if err != nil || !ok {
+		t.Fatalf("updated row: found %v, err %v", ok, err)
+	}
+	_, columns, err := codec.DecodeRowIDPrefix(dst.ID, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(columns, want.Value()) {
+		t.Fatalf("updated row columns = %x, want %x", columns, want.Value())
+	}
+	if !slices.Equal(tx.raises, []uint64{77}) {
+		t.Fatalf("AUTO_INCREMENT raises = %v, want [77]", tx.raises)
+	}
+	if len(tx.reqs) != 1 {
+		t.Fatalf("rowwrite.Wrote preconditions = %d, want 1", len(tx.reqs))
 	}
 }

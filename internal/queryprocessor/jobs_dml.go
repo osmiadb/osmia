@@ -390,6 +390,13 @@ func startDMLJobOnce(
 		leaseEpoch = ids.LeaseEpoch(1)
 		commitCtx  = ctx
 	)
+	resolved := false
+	defer func() {
+		if reg != nil && !resolved {
+			resolved = true
+			_ = reg.Resolve(context.WithoutCancel(ctx), joblease.OutcomeAborted{})
+		}
+	}()
 	if p.leases != nil {
 		reg, err = p.leases.BeginRegistration(ctx, jobID, slotTables)
 		if err != nil {
@@ -410,13 +417,6 @@ func startDMLJobOnce(
 	} else if p.sharedRefs.IsMultiShard() {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("data shard is missing table job lease tracker"))
 	}
-	resolved := false
-	defer func() {
-		if reg != nil && !resolved {
-			resolved = true
-			_ = reg.Resolve(context.WithoutCancel(ctx), joblease.OutcomeAborted{})
-		}
-	}()
 
 	tenantType, err := resolveTenantTypeIdent(p, req.Tenant)
 	if err != nil {

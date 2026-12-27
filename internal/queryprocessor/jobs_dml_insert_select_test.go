@@ -400,6 +400,39 @@ func TestInsertSelectControlAndChunkAuth(t *testing.T) {
 		wantReason(t, "r_dst_drop_only must be denied for dropped s_src.src_t", errDstDrop, reasons.ObjectNotFound)
 	})
 
+	t.Run("cross_tenant_dropped_src_in_other_schema", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		batch(t, l,
+			step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+			step("CREATE SCHEMA s_src"),
+			step("CREATE SCHEMA s_dst"),
+			step("CREATE TABLE s_src.src_t (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+			step("CREATE TABLE s_dst.dst_t (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+			step("CREATE ROLE r_src_drop"),
+			step("GRANT INSERT, JOB ON TABLE s_dst.dst_t TO r_src_drop"),
+			step("GRANT DROP ON SCHEMA s_src TO r_src_drop"),
+			step("GRANT ANY TENANT ON TENANT TYPE tk_string TO r_src_drop"),
+		)
+		res, _, err := l.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB CROSS TENANT INSERT INTO s_dst.dst_t (tn, id) SELECT tn, id FROM s_src.src_t",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatalf("StartJob: %v", err)
+		}
+		batch(t, l, step("DROP TABLE s_src.src_t CASCADE"))
+
+		_, lp := mintNamedToken(t, l, "r_src_drop", "tok_src_drop", 101)
+		capSrcDrop, err := auth.AuthorizeJob(lp, tenant.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+res.JobID+"'", nil, capSrcDrop); err != nil {
+			t.Fatalf("r_src_drop KILL on dropped source in s_src failed: %v", err)
+		}
+	})
+
 	t.Run("dropped_dst_surviving_src", func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)

@@ -51,7 +51,7 @@ func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 		jobPrefix = "START JOB CROSS TENANT"
 	}
 	targetID := target.Def.ID
-	checkTenantTables := cross || (ins != nil && target.Def.HasTenant())
+	checkTenantTables := target.Def.HasTenant()
 	for _, sq := range out.subqueries {
 		if queryReadsTable(sq.Query, targetID) {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB %s cannot read the target table %s in a subquery or WITH", dberr.Const(kind), target.NameIdent))

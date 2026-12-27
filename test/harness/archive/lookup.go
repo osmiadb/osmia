@@ -32,8 +32,7 @@ func (d Destination) computeRestorableRange() opt.Val[RestorableRange] {
 	}
 	var intervals []interval
 	oldestTime, hasOldest := d.oldestTime.Get()
-	started := false
-	var prevHi backupfmt.UnixNanos
+	newerFrom := d.newerHistoryStarts()
 
 	for i := range d.segments {
 		seg := &d.segments[i]
@@ -44,29 +43,37 @@ func (d Destination) computeRestorableRange() opt.Val[RestorableRange] {
 			}
 			hi := rec.info.EffectiveCutTime
 			var lo backupfmt.UnixNanos
-			if !started {
-				started = true
+			switch {
+			case i > 0 && j == 0:
+				// Times strictly before a takeover's first commit clamp to the
+				// parent cut; the takeover commit itself begins at its CutTime.
+				lo = rec.info.Commit.CutTime
+			case len(intervals) == 0:
 				lo = hi
 				if hasOldest {
 					lo = oldestTime
 				} else if mx, ok := maxBaseCut(rec.bases); ok {
 					lo = mx
 				}
-			} else if i > 0 && j == 0 && rec.info.Commit.CutTime > prevHi {
-				// Times strictly before a takeover's first commit clamp to the
-				// parent cut; the takeover commit itself begins at its CutTime.
-				lo = rec.info.Commit.CutTime
-			} else {
+			default:
+				prevHi := intervals[len(intervals)-1].hi
 				if prevHi == math.MaxInt64 {
 					continue
 				}
 				lo = prevHi + 1
 			}
+			// A newer history owns every time from its first cut on, so At
+			// never resolves such a time in this segment.
+			if from, ok := newerFrom[i].Get(); ok {
+				if lo >= from {
+					continue
+				}
+				hi = min(hi, from-1) // lo < from, so from-1 does not wrap
+			}
 			if hi < lo {
 				continue
 			}
 			intervals = append(intervals, interval{lo: lo, hi: hi, restorable: rec.info.ComputedRestorable})
-			prevHi = hi
 		}
 	}
 
@@ -103,6 +110,24 @@ func (d Destination) computeRestorableRange() opt.Val[RestorableRange] {
 		Last:  intervals[lastIdx].hi,
 		Gaps:  gaps,
 	})
+}
+
+// newerHistoryStarts returns, for each segment, the earliest first-commit cut
+// time among the segments after it.
+func (d Destination) newerHistoryStarts() []opt.Val[backupfmt.UnixNanos] {
+	starts := make([]opt.Val[backupfmt.UnixNanos], len(d.segments))
+	var earliest opt.Val[backupfmt.UnixNanos]
+	for i := len(d.segments) - 1; i >= 0; i-- {
+		starts[i] = earliest
+		if commits := d.segments[i].commits; len(commits) > 0 {
+			first := commits[0].info.Commit.CutTime
+			if e, ok := earliest.Get(); ok {
+				first = min(first, e)
+			}
+			earliest = opt.Some(first)
+		}
+	}
+	return starts
 }
 
 func (d Destination) locateCommit(place backupfmt.Place) (int, int, bool) {

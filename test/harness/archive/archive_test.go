@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
+	"math"
 	"slices"
 	"testing"
 
@@ -2049,11 +2051,15 @@ func assertRestorableMatchesAt(t *testing.T, d archive.Destination, lo, hi backu
 		}
 		return true
 	}
-	for x := lo; x <= hi; x++ {
+	// The break precedes the increment so that hi == MaxInt64 terminates.
+	for x := lo; ; x++ {
 		res := d.At(x)
 		_, isSnap := res.(archive.Snapshot)
 		if isSnap != covered(x) {
 			t.Fatalf("t=%d: At()=%T (%#v), Restorable(%+v, has=%t) covers=%t", x, res, res, rng, has, covered(x))
+		}
+		if x == hi {
+			break
 		}
 	}
 }
@@ -3058,4 +3064,229 @@ func mustNonce(t *testing.T, b *archivetest.Builder) backupfmt.CommitNonce {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// endFor returns a shard end that the reader computes as restorable or not over
+// a base at LSN 1: an end past the base needs WAL that no commit holds.
+func endFor(restorable bool) []backupfmt.ShardEnd {
+	lsn := logentry.LSN(1)
+	if !restorable {
+		lsn = 2
+	}
+	return []backupfmt.ShardEnd{{ShardID: metaShard, LSN: lsn}}
+}
+
+// sameCutTakeovers builds a history at cutTime and one takeover per further
+// verdict, each cutting its parent at cutTime and committing at cutTime.
+func sameCutTakeovers(t *testing.T, cutTime backupfmt.UnixNanos, verdicts ...bool) archive.Destination {
+	t.Helper()
+	b := archivetest.New(mustDBID(t, 95))
+	var parent opt.Val[backupfmt.Cut]
+	for i, restorable := range verdicts {
+		n := byte(i + 1)
+		h := mustStart(t, b, backupfmt.LogIndex(n), ids.HistoryNumber(n), n, parent, opt.None[backupfmt.Floor](), cutTime)
+		place := backupfmt.Place{History: backupfmt.LogIndex(n), Seq: 1}
+		m := mustBase(t, b, h, 1, metaShard, 1, cutTime, place, "m")
+		_, cid := mustCommit(t, b, h, backupfmt.Commit{
+			Place:      place,
+			BootSeq:    1,
+			CutTime:    cutTime,
+			Restorable: restorable,
+			Ends:       endFor(restorable),
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m}}},
+		})
+		parent = opt.Some(backupfmt.Cut{History: h, Seq: 1, CommitID: cid, ToTime: cutTime})
+	}
+	return mustReadClean(t, b.Objects())
+}
+
+func TestRestorableTakeoverCommitOwnsItsCutTime(t *testing.T) {
+	cases := []struct {
+		name     string
+		verdicts []bool
+	}{
+		{"child_restorable", []bool{false, true}},
+		{"parent_restorable", []bool{true, false}},
+		{"chain_last_restorable", []bool{false, false, true}},
+		{"chain_middle_restorable", []bool{false, true, false}},
+		{"chain_first_restorable", []bool{true, false, false}},
+	}
+	for _, tc := range cases {
+		for _, cutTime := range []backupfmt.UnixNanos{math.MinInt64, 200} {
+			t.Run(fmt.Sprintf("%s_at_%d", tc.name, cutTime), func(t *testing.T) {
+				d := sameCutTakeovers(t, cutTime, tc.verdicts...)
+				lo := cutTime
+				if lo > math.MinInt64 {
+					lo--
+				}
+				assertRestorableMatchesAt(t, d, lo, cutTime+1)
+				if got := d.Restorable().IsSome(); got != tc.verdicts[len(tc.verdicts)-1] {
+					t.Fatalf("Restorable = %+v, want the newest history's verdict", d.Restorable())
+				}
+			})
+		}
+	}
+}
+
+// A parent whose first interval the takeover empties must not lend its later
+// commits a range.
+func TestRestorableShadowedParentCommits(t *testing.T) {
+	b := archivetest.New(mustDBID(t, 96))
+	h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+	p1 := backupfmt.Place{History: 1, Seq: 1}
+	m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
+	_, c1 := mustCommit(t, b, h1, backupfmt.Commit{
+		Place:      p1,
+		BootSeq:    1,
+		CutTime:    100,
+		Restorable: true,
+		Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+	})
+	_, c2 := mustCommit(t, b, h1, backupfmt.Commit{
+		Place:            backupfmt.Place{History: 1, Seq: 2},
+		PreviousCommitID: opt.Some(c1),
+		BootSeq:          1,
+		CutTime:          100,
+		Restorable:       true,
+		Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:            backupfmt.BasesAt{Seq: 1},
+	})
+	h2 := mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: c2, ToTime: 100}), opt.None[backupfmt.Floor](), 200)
+	p2 := backupfmt.Place{History: 2, Seq: 1}
+	m2 := mustBase(t, b, h2, 1, metaShard, 1, 100, p2, "m2")
+	mustCommit(t, b, h2, backupfmt.Commit{
+		Place:      p2,
+		BootSeq:    1,
+		CutTime:    100,
+		Restorable: true,
+		Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+	})
+	d := mustReadClean(t, b.Objects())
+	assertRestorableMatchesAt(t, d, 0, 101)
+}
+
+func TestRestorableCommitsAtMaxCutTime(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		b := archivetest.New(mustDBID(t, 97))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
+		_, c1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    math.MaxInt64,
+			Restorable: first,
+			Ends:       endFor(first),
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		// Both ends of the second commit are LSN 2: a base at LSN 2 makes it
+		// restorable, and the base at LSN 1 does not.
+		var bases backupfmt.CommitBases = backupfmt.BasesAt{Seq: 1}
+		if !first {
+			m2 := mustBase(t, b, h1, 1, metaShard, 2, 100, p1, "m2")
+			bases = backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}}
+		}
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(c1),
+			BootSeq:          1,
+			CutTime:          math.MaxInt64,
+			Restorable:       !first,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+			Bases:            bases,
+		})
+		d := mustReadClean(t, b.Objects())
+		assertRestorableMatchesAt(t, d, math.MaxInt64-2, math.MaxInt64)
+		rng, ok := d.Restorable().Get()
+		if ok != first || (ok && (rng.First != 100 || rng.Last != math.MaxInt64 || len(rng.Gaps) != 0)) {
+			t.Fatalf("first=%t: Restorable = %+v (ok=%t)", first, rng, ok)
+		}
+	}
+}
+
+// Each case breaks one bound of a WAL chunk. The frames read show where the
+// reader stopped, because a short chunk also reports a finding on its own.
+func TestWALFrameOutsideDeclaredRange(t *testing.T) {
+	cases := []struct {
+		name    string
+		frames  []logentry.LSN
+		lastLSN logentry.LSN
+		want    []logentry.LSN
+	}{
+		{"inner_gap", []logentry.LSN{2, 4}, 4, []logentry.LSN{2}},
+		{"past_last_lsn", []logentry.LSN{2, 3, 4}, 3, []logentry.LSN{2, 3}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := archivetest.New(mustDBID(t, 98))
+			h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+			p1 := backupfmt.Place{History: 1, Seq: 1}
+			m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
+			specs := make([]archivetest.WALFrameSpec, 0, len(tc.frames))
+			for _, lsn := range tc.frames {
+				specs = append(specs, walFrame(lsn, 100, "e"))
+			}
+			wal := mustInlineWAL(t, metaShard, specs...)
+			wal.LastLSN = tc.lastLSN
+			mustCommit(t, b, h1, backupfmt.Commit{
+				Place:      p1,
+				BootSeq:    1,
+				CutTime:    100,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 4}},
+				WAL:        []backupfmt.CommitWAL{wal},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+			})
+			dOpt, findings := archive.Read(b.Objects())
+			assertHasFinding(t, findings, archive.FindingInvalidWAL)
+			d, ok := dOpt.Get()
+			if !ok {
+				t.Fatal("expected Destination with findings")
+			}
+			res, ok := d.At(100).(archive.NotRestorable)
+			if !ok {
+				t.Fatalf("At(100) = %#v, want NotRestorable", d.At(100))
+			}
+			var got []logentry.LSN
+			for _, f := range res.Commit.Frames {
+				got = append(got, f.Frame.Meta.LSN)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("read LSNs = %v, want %v (findings %v)", got, tc.want, findings)
+			}
+		})
+	}
+}
+
+// The second takeover commits before the first commit of its parent, so it owns
+// those times in the root history too.
+func TestRestorableLaterTakeoverOwnsAllOlderHistories(t *testing.T) {
+	b := archivetest.New(mustDBID(t, 99))
+	var parent opt.Val[backupfmt.Cut]
+	for i, step := range []struct {
+		cutTime, toTime backupfmt.UnixNanos
+		restorable      bool
+	}{
+		{cutTime: 180, toTime: 180, restorable: true},
+		{cutTime: 200, toTime: 150, restorable: true},
+		{cutTime: 150, toTime: 150, restorable: false},
+	} {
+		n := byte(i + 1)
+		h := mustStart(t, b, backupfmt.LogIndex(n), ids.HistoryNumber(n), n, parent, opt.None[backupfmt.Floor](), 300)
+		place := backupfmt.Place{History: backupfmt.LogIndex(n), Seq: 1}
+		m := mustBase(t, b, h, 1, metaShard, 1, 100, place, "m")
+		_, cid := mustCommit(t, b, h, backupfmt.Commit{
+			Place:      place,
+			BootSeq:    1,
+			CutTime:    step.cutTime,
+			Restorable: step.restorable,
+			Ends:       endFor(step.restorable),
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m}}},
+		})
+		parent = opt.Some(backupfmt.Cut{History: h, Seq: 1, CommitID: cid, ToTime: step.toTime})
+	}
+	d := mustReadClean(t, b.Objects())
+	assertRestorableMatchesAt(t, d, 90, 210)
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
@@ -26,12 +27,25 @@ func (h HistoryRef) prefix() string {
 	return HistoryIndexPrefix(h.Index) + h.ID.String()
 }
 
-// ItemKey returns the object key of the log item at index.
-func ItemKey(index LogIndex) (ObjectKey, error) {
+// FirstItemKey returns the object key of log item 1.
+func FirstItemKey() ObjectKey {
+	return ObjectKey{s: fmt.Sprintf(logDir+"%020d", 1)}
+}
+
+// ItemKey returns the object key of the log item at index in the destination
+// log identified by destID. Item 1 uses FirstItemKey; items at index 2 and
+// above include destID as 32 lowercase hexadecimal digits.
+func ItemKey(index LogIndex, destID DestinationID) (ObjectKey, error) {
 	if index == 0 {
 		return ObjectKey{}, errors.New("backup log item key: index is 0")
 	}
-	return ObjectKey{s: fmt.Sprintf(logDir+"%020d", index)}, nil
+	if destID == (DestinationID{}) {
+		return ObjectKey{}, errors.New("backup log item key: destination ID is zero")
+	}
+	if index == 1 {
+		return FirstItemKey(), nil
+	}
+	return ObjectKey{s: fmt.Sprintf(logDir+"%020d-%s", index, destID.String())}, nil
 }
 
 // HistoryIndexPrefix returns the prefix of every history column carrying the
@@ -242,22 +256,41 @@ func fixed20(s string) (uint64, bool) {
 	return parseFixedUint(s)
 }
 
-// ItemIndex returns the 1-based log index if key names a log item.
-func ItemIndex(key ObjectKey) (LogIndex, bool) {
+// LogItemKey is a parsed object key under log/. Destination is unset only when
+// Index is 1.
+type LogItemKey struct {
+	Index       LogIndex
+	Destination opt.Val[DestinationID]
+}
+
+// ParseLogItemKey parses key as a log item key: log/<20d=1> or
+// log/<20d>=2-<32 lowercase hex non-zero>.
+func ParseLogItemKey(key ObjectKey) (LogItemKey, bool) {
 	name, ok := strings.CutPrefix(key.s, logDir)
 	if !ok {
-		return 0, false
+		return LogItemKey{}, false
+	}
+	if idxStr, destStr, hasDash := strings.Cut(name, "-"); hasDash {
+		v, ok := fixed20(idxStr)
+		if !ok || v < 2 {
+			return LogItemKey{}, false
+		}
+		destID, err := ParseDestinationID(destStr)
+		if err != nil {
+			return LogItemKey{}, false
+		}
+		return LogItemKey{Index: LogIndex(v), Destination: opt.Some(destID)}, true
 	}
 	v, ok := fixed20(name)
-	if !ok || v == 0 {
-		return 0, false
+	if !ok || v != 1 {
+		return LogItemKey{}, false
 	}
-	return LogIndex(v), true
+	return LogItemKey{Index: 1}, true
 }
 
 func parseLedgerKey(s string) (ObjectKey, bool) {
 	key := ObjectKey{s: s}
-	if _, ok := ItemIndex(key); ok {
+	if _, ok := ParseLogItemKey(key); ok {
 		return key, true
 	}
 	_, ok := ParseHistoryObject(key)

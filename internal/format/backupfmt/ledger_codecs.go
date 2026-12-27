@@ -248,6 +248,9 @@ func validateStartItem(s StartItem) error {
 			return fmt.Errorf("start with cut has history number %d, want at least 2", s.Identity.Number())
 		}
 	}
+	if s.Current.Index > 1 && !s.Cut.IsSome() && !s.Floor.IsSome() {
+		return fmt.Errorf("start item at index %d has neither cut nor floor", s.Current.Index)
+	}
 	if fl, ok := s.Floor.Get(); ok {
 		if err := validateFloorAgainstCurrent(fl, s.Current); err != nil {
 			return err
@@ -811,12 +814,22 @@ func validateBackupRecord(rec BackupRecord) error {
 		if h.URL == "" {
 			return fmt.Errorf("history %d: url is empty", i)
 		}
+		destID, hasDest := h.DestinationID.Get()
+		if hasDest && destID == (DestinationID{}) {
+			return fmt.Errorf("history %d: destination ID is zero", i)
+		}
 		if last, ok := h.LastItem.Get(); ok {
 			if last.Index == 0 {
 				return fmt.Errorf("history %d: last item index is 0", i)
 			}
 			if _, err := encodeLogItemMsg(last.Item); err != nil {
 				return fmt.Errorf("history %d: last item: %w", i, err)
+			}
+			if !hasDest {
+				return fmt.Errorf("history %d: destination ID is missing with last item", i)
+			}
+			if last.Index == 1 && destID != DestinationIDOf(last.Item.ItemID()) {
+				return fmt.Errorf("history %d: destination ID does not match log item 1 ID", i)
 			}
 		}
 		if pend, ok := h.PendingItem.Get(); ok {
@@ -863,6 +876,10 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 		msg.Histories = make([]*internalv1.LocalHistory, len(rec.Histories))
 		for i, h := range rec.Histories {
 			lh := &internalv1.LocalHistory{Url: h.URL}
+			if destID, ok := h.DestinationID.Get(); ok {
+				b := destID.Bytes()
+				lh.DestinationId = b[:]
+			}
 			if last, ok := h.LastItem.Get(); ok {
 				itemMsg, err := encodeLogItemMsg(last.Item)
 				if err != nil {
@@ -917,6 +934,13 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 				return BackupRecord{}, fmt.Errorf("history %d is nil", i)
 			}
 			lh := LocalHistory{URL: h.Url}
+			if len(h.DestinationId) > 0 {
+				destID, err := DestinationIDFromBytes(h.DestinationId)
+				if err != nil {
+					return BackupRecord{}, fmt.Errorf("history %d: %w", i, err)
+				}
+				lh.DestinationID = opt.Some(destID)
+			}
 			if h.LastItem != nil {
 				if h.LastItem.Index == 0 {
 					return BackupRecord{}, fmt.Errorf("history %d: last item index is 0", i)

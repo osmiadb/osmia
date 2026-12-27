@@ -296,4 +296,7 @@ message LocalHistory {
   CommitRef last_commit = 4;
   // The IDs of every commit that was sent with the number after last_commit.seq.
   repeated bytes sent_commit_ids = 5;
+  // The 16-byte ID of log item 1, which names the destination log.
+  // Skip: an old binary never reads a BackupRecord written with destination_id.
+  bytes destination_id = 6;
 }

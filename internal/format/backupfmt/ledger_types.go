@@ -58,6 +58,43 @@ func (id ItemID) Bytes() [ItemIDSize]byte { return id.b }
 // String returns id as lowercase hexadecimal.
 func (id ItemID) String() string { return hex.EncodeToString(id.b[:]) }
 
+// DestinationIDSize is the encoded length of a DestinationID in bytes.
+const DestinationIDSize = ItemIDSize
+
+// DestinationID identifies one destination log. It equals the ItemID of log
+// item 1.
+type DestinationID struct{ b [DestinationIDSize]byte }
+
+// DestinationIDOf returns the DestinationID for log item 1's ItemID.
+func DestinationIDOf(firstItemID ItemID) DestinationID {
+	return DestinationID(firstItemID)
+}
+
+// DestinationIDFromBytes decodes a 16-byte non-zero DestinationID.
+func DestinationIDFromBytes(b []byte) (DestinationID, error) {
+	v, err := fromNonZero16("destination ID", b)
+	return DestinationID{b: v}, err
+}
+
+// ParseDestinationID decodes a 32-character lowercase hexadecimal non-zero
+// DestinationID.
+func ParseDestinationID(s string) (DestinationID, error) {
+	b, ok := decodeLowerHex16(s)
+	if !ok {
+		return DestinationID{}, errors.New("parse destination ID: want 32 lowercase hexadecimal digits")
+	}
+	if b == ([DestinationIDSize]byte{}) {
+		return DestinationID{}, errors.New("parse destination ID: value is all zeros")
+	}
+	return DestinationID{b: b}, nil
+}
+
+// Bytes returns a copy of id's bytes.
+func (id DestinationID) Bytes() [DestinationIDSize]byte { return id.b }
+
+// String returns id as 32 lowercase hexadecimal digits.
+func (id DestinationID) String() string { return hex.EncodeToString(id.b[:]) }
+
 // ProcessIDSize is the encoded length of a ProcessID in bytes.
 const ProcessIDSize = 16
 
@@ -450,6 +487,7 @@ type BackupSource struct {
 // destination.
 type LocalHistory struct {
 	URL           string
+	DestinationID opt.Val[DestinationID]
 	LastItem      opt.Val[KnownItem]
 	PendingItem   opt.Val[StartItem]
 	LastCommit    opt.Val[CommitRef]

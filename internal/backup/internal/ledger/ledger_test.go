@@ -117,6 +117,31 @@ func testBaseState(t *testing.T, l *Ledger, cut backupfmt.UnixNanos) backupfmt.B
 	}}}
 }
 
+func storeDestID(t *testing.T, store objstore.Reader) backupfmt.DestinationID {
+	t.Helper()
+	firstOpt, err := ReadFirstItem(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok := firstOpt.Get()
+	if !ok {
+		t.Fatal("missing log item 1")
+	}
+	return backupfmt.DestinationIDOf(first.Item.ItemID())
+}
+
+func itemKeyFor(t *testing.T, store objstore.Reader, index backupfmt.LogIndex) backupfmt.ObjectKey {
+	t.Helper()
+	if index == 1 {
+		return backupfmt.FirstItemKey()
+	}
+	key, err := backupfmt.ItemKey(index, storeDestID(t, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
 func writeItem(t *testing.T, store objstore.Store, index backupfmt.LogIndex, it backupfmt.Item) {
 	t.Helper()
 	payload, err := backupfmt.EncodeLogItem(it)
@@ -127,10 +152,7 @@ func writeItem(t *testing.T, store objstore.Store, index backupfmt.LogIndex, it 
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := backupfmt.ItemKey(index)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := itemKeyFor(t, store, index)
 	if err := store.PutExclusive(t.Context(), key, env); err != nil {
 		t.Fatal(err)
 	}
@@ -442,10 +464,7 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			if err := l.Close(t.Context(), now, fl, 10); err != nil {
 				t.Fatal(err)
 			}
-			k, err := backupfmt.ItemKey(2)
-			if err != nil {
-				t.Fatal(err)
-			}
+			k := itemKeyFor(t, store, 2)
 			if err := store.Delete(t.Context(), k); err != nil {
 				t.Fatal(err)
 			}
@@ -460,11 +479,7 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			if err := l.Close(t.Context(), now, fl, 10); err != nil {
 				t.Fatal(err)
 			}
-			k, err := backupfmt.ItemKey(1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.Delete(t.Context(), k); err != nil {
+			if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 				t.Fatal(err)
 			}
 			return store
@@ -662,7 +677,7 @@ type beforePutItemStore struct {
 }
 
 func (b *beforePutItemStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
-	if _, ok := backupfmt.ItemIndex(key); ok && b.hook != nil {
+	if _, ok := backupfmt.ParseLogItemKey(key); ok && b.hook != nil {
 		h := b.hook
 		b.hook = nil
 		h(key)
@@ -891,14 +906,11 @@ func TestALostLogStopsTheProof(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	commit(t, l, 1)
-	k, err := backupfmt.ItemKey(1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	k := backupfmt.FirstItemKey()
 	if err := store.Delete(t.Context(), k); err != nil {
 		t.Fatal(err)
 	}
-	err = l.Look(t.Context())
+	err := l.Look(t.Context())
 	if _, ok := errors.AsType[*LostError](err); !ok {
 		t.Errorf("Look = %v, want *LostError", err)
 	}
@@ -990,15 +1002,11 @@ func TestSettleConflictOnFreeNameIsRetryable(t *testing.T) {
 	t.Run("missing_log_during_conflict_is_lost", func(t *testing.T) {
 		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 		l := mustOpen(t, store, d, own)
-		k, err := backupfmt.ItemKey(1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Delete(t.Context(), k); err != nil {
+		if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 			t.Fatal(err)
 		}
 		l.store = &phantomExistsStore{Store: store, active: true}
-		err = l.Commit(t.Context(), CommitInput{CutTime: 1})
+		err := l.Commit(t.Context(), CommitInput{CutTime: 1})
 		if _, ok := errors.AsType[*LostError](err); !ok {
 			t.Fatalf("Commit with conflict and deleted log = %T (%v), want *LostError", err, err)
 		}
@@ -1151,7 +1159,7 @@ type conflictStore struct {
 var errConflictProbeGaveUp = errors.New("conflict probe gave up")
 
 func (c *conflictStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
-	if _, isItem := backupfmt.ItemIndex(key); isItem && c.items {
+	if _, isItem := backupfmt.ParseLogItemKey(key); isItem && c.items {
 		c.n++
 		if c.n > c.limit {
 			return errConflictProbeGaveUp
@@ -1467,10 +1475,7 @@ func TestAChangedLogItemStopsTheProof(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	commit(t, l, 1)
-	k, err := backupfmt.ItemKey(1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	k := backupfmt.FirstItemKey()
 	replaced := backupfmt.StartItem{
 		Version:   backupfmt.LogItemVersion,
 		ID:        itemID(t, 99),
@@ -1678,11 +1683,7 @@ func TestEmptiedDestinationAndMissingStartAreLost(t *testing.T) {
 		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 		l := mustOpen(t, store, d, own)
 		commit(t, l, 1)
-		k1, err := backupfmt.ItemKey(1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Delete(t.Context(), k1); err != nil {
+		if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 			t.Fatal(err)
 		}
 		beforeRec := bytes.Clone(d.data)
@@ -1722,11 +1723,7 @@ func TestEmptiedDestinationAndMissingStartAreLost(t *testing.T) {
 		if err := l.Check(t.Context()); err != nil {
 			t.Fatalf("Check on intact log/1 and log/2: %v", err)
 		}
-		k1, err := backupfmt.ItemKey(1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Delete(t.Context(), k1); err != nil {
+		if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 			t.Fatal(err)
 		}
 		if err := l.Check(t.Context()); !isLostErr(err) {
@@ -1754,10 +1751,7 @@ func TestEmptiedDestinationAndMissingStartAreLost(t *testing.T) {
 		if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
 			t.Fatal(err)
 		}
-		k2, err := backupfmt.ItemKey(2)
-		if err != nil {
-			t.Fatal(err)
-		}
+		k2 := itemKeyFor(t, store, 2)
 		repl := backupfmt.CloseItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 97), WrittenAt: 10,
 			Identity: own, Current: backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
@@ -2267,10 +2261,7 @@ func (s *losesLog) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, da
 		return s.Store.PutExclusive(ctx, key, data)
 	}
 	s.armed = false
-	first, err := backupfmt.ItemKey(1)
-	if err != nil {
-		return err
-	}
+	first := backupfmt.FirstItemKey()
 	if err := s.Delete(ctx, first); err != nil {
 		return err
 	}
@@ -2291,5 +2282,199 @@ func TestCloseReportsALossBetweenCheckAndCreate(t *testing.T) {
 				t.Fatalf("Close = %T (%v), want *LostError", err, err)
 			}
 		})
+	}
+}
+
+func TestRefusedRebootClearsBootedAndReady(t *testing.T) {
+	s, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, s, d, own)
+	commit(t, l, 10)
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 11, Restorable: true, NewState: opt.Some(testBaseState(t, l, 10))}); err != nil {
+		t.Fatal(err)
+	}
+	sibling := mustOpen(t, s, &dir{data: bytes.Clone(d.data)}, own)
+	if !sibling.Ready() {
+		t.Fatal("sibling not ready")
+	}
+	if err := l.Boot(t.Context(), own, now); err == nil {
+		t.Fatal("expected refusal on second Boot")
+	}
+	if l.Booted() || l.Ready() {
+		t.Fatalf("after refused Boot: Booted=%t Ready=%t, want both false", l.Booted(), l.Ready())
+	}
+	before := countObjects(t, s)
+	p := backupfmt.Place{History: 1, Seq: 3}
+	f := backupfmt.Floor{Closed: backupfmt.Place{History: 1, Seq: 1}, Oldest: p, OldestTime: 11}
+	if err := l.Close(t.Context(), now, f, 10); err == nil {
+		t.Fatal("Close succeeded after refused Boot")
+	}
+	if after := countObjects(t, s); after != before {
+		t.Fatalf("Close after refused Boot wrote %d objects", after-before)
+	}
+}
+
+func TestNoOpCloseWithMissingStartReturnsLost(t *testing.T) {
+	s, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, s, d, own)
+	commit(t, l, 10)
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 11, Restorable: true, NewState: opt.Some(testBaseState(t, l, 10))}); err != nil {
+		t.Fatal(err)
+	}
+	f := backupfmt.Floor{Closed: backupfmt.Place{History: 1, Seq: 1}, Oldest: backupfmt.Place{History: 1, Seq: 3}, OldestTime: 11}
+	if err := l.Close(t.Context(), now, f, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(t.Context(), now, f, 10); !isLostErr(err) {
+		t.Fatalf("no-op Close with missing log/1 = %T (%v), want *LostError", err, err)
+	}
+	if err := l.Check(t.Context()); !isLostErr(err) {
+		t.Fatalf("Check with missing log/1 = %T (%v), want *LostError", err, err)
+	}
+}
+
+func TestLateCloseAfterEmptyDoesNotAffectNewDatabase(t *testing.T) {
+	for _, afterNewStart := range []bool{false, true} {
+		name := "before_new_log1"
+		if afterNewStart {
+			name = "after_new_log1"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := objstore.NewMem()
+			ctx := t.Context()
+			m := &beforePutItemStore{Store: store}
+			own := identity(t, 1, 1, 1)
+			l := mustOpen(t, m, &dir{}, own)
+			commit(t, l, 10)
+			st := testBaseState(t, l, 10)
+			st.Bases[0].WalFrom = backupfmt.Place{History: 1, Seq: 2}
+			if err := l.Commit(ctx, CommitInput{CutTime: 11, Restorable: true, NewState: opt.Some(st)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Look(ctx); err != nil {
+				t.Fatal(err)
+			}
+			other := identity(t, 2, 1, 2)
+			d := &dir{}
+			var next *Ledger
+			emptyStore := func() {
+				list, err := store.List(ctx, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, o := range list {
+					if err := store.Delete(ctx, o.Key); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			m.hook = func(backupfmt.ObjectKey) {
+				emptyStore()
+				if afterNewStart {
+					next = mustOpen(t, store, d, other)
+				}
+			}
+			fl := backupfmt.Floor{Closed: st.Bases[0].WalFrom, Oldest: backupfmt.Place{History: 1, Seq: 3}, OldestTime: 11}
+			if err := l.Close(ctx, now, fl, 10); !isLostErr(err) {
+				t.Fatalf("late Close = %T (%v), want *LostError", err, err)
+			}
+			if !afterNewStart {
+				next = mustOpen(t, store, d, other)
+			}
+			if err := next.Look(ctx); err != nil {
+				t.Fatalf("new owner Look: %v", err)
+			}
+			commit(t, next, 20)
+			restarted, err := openLedger(t, store, d, other, "test://x")
+			if err != nil {
+				t.Fatalf("new owner reboot failed: %v", err)
+			}
+			if err := restarted.Look(ctx); err != nil {
+				t.Fatalf("restarted Look: %v", err)
+			}
+			h, err := ReadHistory(ctx, store)
+			if err != nil {
+				t.Fatalf("ReadHistory: %v", err)
+			}
+			if h.Item.ItemIdentity() != other || h.Index != 1 {
+				t.Fatalf("ReadHistory saw index %d identity %v, want index 1 identity %v", h.Index, h.Item.ItemIdentity(), other)
+			}
+			if _, err := h.Head(ctx); err != nil {
+				t.Fatalf("Head: %v", err)
+			}
+		})
+	}
+}
+
+func TestOrphanCloseOnSwappedDestination(t *testing.T) {
+	own := identity(t, 1, 1, 1)
+	long, short, d := twoDestinations(t, own)
+	m := &beforePutItemStore{Store: long}
+	l, err := openLedger(t, m, d, own, "test://long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit(t, l, 20)
+	st := testBaseState(t, l, 20)
+	st.Bases[0].WalFrom = backupfmt.Place{History: 1, Seq: 9}
+	if err := l.Commit(t.Context(), CommitInput{CutTime: 21, Restorable: true, NewState: opt.Some(st)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Look(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	beforeShort, err := ReadHistory(t.Context(), short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.hook = func(backupfmt.ObjectKey) { m.Store = short }
+	fl := backupfmt.Floor{Closed: st.Bases[0].WalFrom, Oldest: backupfmt.Place{History: 1, Seq: 10}, OldestTime: 21}
+	if err := l.Close(t.Context(), now, fl, 10); !isLostErr(err) {
+		t.Fatalf("orphan Close = %T (%v), want *LostError", err, err)
+	}
+	afterShort, err := ReadHistory(t.Context(), short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterShort.Index != beforeShort.Index || afterShort.Segments[0] != beforeShort.Segments[0] {
+		t.Fatalf("short history changed: got idx=%d seg=%+v, want idx=%d seg=%+v", afterShort.Index, afterShort.Segments[0], beforeShort.Index, beforeShort.Segments[0])
+	}
+	if _, err := openLedger(t, short, d, own, "test://short"); err != nil {
+		t.Fatalf("short reboot failed: %v", err)
+	}
+}
+
+func TestReplacedLog1WithMismatchedDestinationIDIsLost(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	p := backupfmt.Place{History: 1, Seq: 1}
+	if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+		t.Fatal(err)
+	}
+	repl := backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 95), WrittenAt: 1,
+		Identity: own, Current: backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
+	}
+	payload, err := backupfmt.EncodeLogItem(repl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := backupfmt.EncodeEnvelope(own.DatabaseID(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), backupfmt.FirstItemKey(), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Check(t.Context()); !isLostErr(err) {
+		t.Fatalf("Check with mismatched log/1 ID = %T (%v), want *LostError", err, err)
+	}
+	if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); !isLostErr(err) {
+		t.Fatalf("Close with mismatched log/1 ID = %T (%v), want *LostError", err, err)
+	}
+	if _, err := openLedger(t, store, d, own, "test://x"); !isLostErr(err) {
+		t.Fatalf("Boot with mismatched log/1 ID = %T (%v), want *LostError", err, err)
 	}
 }

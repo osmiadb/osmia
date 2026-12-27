@@ -1736,6 +1736,9 @@ type LocalHistory struct {
 	LastCommit *CommitRef `protobuf:"bytes,4,opt,name=last_commit,json=lastCommit,proto3" json:"last_commit,omitempty"`
 	// The IDs of every commit that was sent with the number after last_commit.seq.
 	SentCommitIds [][]byte `protobuf:"bytes,5,rep,name=sent_commit_ids,json=sentCommitIds,proto3" json:"sent_commit_ids,omitempty"`
+	// The 16-byte ID of log item 1, which names the destination log.
+	// Skip: an old binary never reads a BackupRecord written with destination_id.
+	DestinationId []byte `protobuf:"bytes,6,opt,name=destination_id,json=destinationId,proto3" json:"destination_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1801,6 +1804,13 @@ func (x *LocalHistory) GetLastCommit() *CommitRef {
 func (x *LocalHistory) GetSentCommitIds() [][]byte {
 	if x != nil {
 		return x.SentCommitIds
+	}
+	return nil
+}
+
+func (x *LocalHistory) GetDestinationId() []byte {
+	if x != nil {
+		return x.DestinationId
 	}
 	return nil
 }
@@ -1952,14 +1962,15 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x04item\x18\x02 \x01(\v2\x14.internal.v1.LogItemR\x04item\"-\n" +
 	"\tCommitRef\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\fR\x02id\"\xef\x01\n" +
+	"\x02id\x18\x02 \x01(\fR\x02id\"\x96\x02\n" +
 	"\fLocalHistory\x12\x10\n" +
 	"\x03url\x18\x01 \x01(\tR\x03url\x123\n" +
 	"\tlast_item\x18\x02 \x01(\v2\x16.internal.v1.KnownItemR\blastItem\x127\n" +
 	"\fpending_item\x18\x03 \x01(\v2\x14.internal.v1.LogItemR\vpendingItem\x127\n" +
 	"\vlast_commit\x18\x04 \x01(\v2\x16.internal.v1.CommitRefR\n" +
 	"lastCommit\x12&\n" +
-	"\x0fsent_commit_ids\x18\x05 \x03(\fR\rsentCommitIds*K\n" +
+	"\x0fsent_commit_ids\x18\x05 \x03(\fR\rsentCommitIds\x12%\n" +
+	"\x0edestination_id\x18\x06 \x01(\fR\rdestinationId*K\n" +
 	"\aLogKind\x12\x18\n" +
 	"\x14LOG_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eLOG_KIND_START\x10\x01\x12\x12\n" +

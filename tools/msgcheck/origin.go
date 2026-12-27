@@ -37,7 +37,7 @@ import (
 //     totaling at most 255 bytes.
 //   - backupfmt.ObjectKey: unexported string field constructed only by
 //     MarkerKey, WatermarksKey, ObjectBlobKey, BaseManifestKey,
-//     WalSegmentKey, ItemKey, CommitKey, WALKey, and FileKey (and
+//     WalSegmentKey, FirstItemKey, ItemKey, CommitKey, WALKey, and FileKey (and
 //     ParseObjectKey, which strictly validates and delegates to those
 //     constructors) from validated shard IDs, writer IDs, history IDs,
 //     digests, LSNs, indices, sequences, and generations.

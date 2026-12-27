@@ -11,12 +11,22 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// ReadItem returns the log item at index, or None when that index is free.
-func ReadItem(ctx context.Context, store objstore.Reader, index backupfmt.LogIndex) (opt.Val[backupfmt.KnownItem], error) {
-	key, err := backupfmt.ItemKey(index)
+// ReadFirstItem returns log item 1, or None when the log is empty.
+func ReadFirstItem(ctx context.Context, store objstore.Reader) (opt.Val[backupfmt.KnownItem], error) {
+	return readItemAt(ctx, store, backupfmt.FirstItemKey(), 1)
+}
+
+// ReadItem returns the log item at index in the destination log identified by
+// destID, or None when that index is free.
+func ReadItem(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, index backupfmt.LogIndex) (opt.Val[backupfmt.KnownItem], error) {
+	key, err := backupfmt.ItemKey(index, destID)
 	if err != nil {
 		return opt.None[backupfmt.KnownItem](), err
 	}
+	return readItemAt(ctx, store, key, index)
+}
+
+func readItemAt(ctx context.Context, store objstore.Reader, key backupfmt.ObjectKey, index backupfmt.LogIndex) (opt.Val[backupfmt.KnownItem], error) {
 	payload, exists, err := readPayload(ctx, store, key)
 	if !exists || err != nil {
 		return opt.None[backupfmt.KnownItem](), err
@@ -143,16 +153,45 @@ func lastOf(ctx context.Context, store objstore.Reader, from uint64, key func(ui
 	return lo, nil
 }
 
-// LastItem returns the last log item and its index, or None when the log is
-// empty.
+// LastItem reads log item 1 and returns the last contiguous log item carrying
+// its DestinationID, or None when log item 1 is missing. Items with any other
+// DestinationID are ignored.
 func LastItem(ctx context.Context, store objstore.Reader) (opt.Val[backupfmt.KnownItem], error) {
-	i, err := lastOf(ctx, store, 0, func(n uint64) (backupfmt.ObjectKey, error) {
-		return backupfmt.ItemKey(backupfmt.LogIndex(n))
-	})
-	if err != nil || i == 0 {
+	firstOpt, err := ReadFirstItem(ctx, store)
+	if err != nil {
 		return opt.None[backupfmt.KnownItem](), err
 	}
-	return ReadItem(ctx, store, backupfmt.LogIndex(i))
+	first, ok := firstOpt.Get()
+	if !ok {
+		return opt.None[backupfmt.KnownItem](), nil
+	}
+	last, err := lastItemFrom(ctx, store, first)
+	if err != nil {
+		return opt.None[backupfmt.KnownItem](), err
+	}
+	return opt.Some(last), nil
+}
+
+func lastItemFrom(ctx context.Context, store objstore.Reader, first backupfmt.KnownItem) (backupfmt.KnownItem, error) {
+	destID := backupfmt.DestinationIDOf(first.Item.ItemID())
+	i, err := lastOf(ctx, store, 1, func(n uint64) (backupfmt.ObjectKey, error) {
+		return backupfmt.ItemKey(backupfmt.LogIndex(n), destID)
+	})
+	if err != nil {
+		return backupfmt.KnownItem{}, err
+	}
+	if i == 1 {
+		return first, nil
+	}
+	lastOpt, err := ReadItem(ctx, store, destID, backupfmt.LogIndex(i))
+	if err != nil {
+		return backupfmt.KnownItem{}, err
+	}
+	last, ok := lastOpt.Get()
+	if !ok {
+		return backupfmt.KnownItem{}, fmt.Errorf("log item %d: %w", i, objstore.ErrNotFound)
+	}
+	return last, nil
 }
 
 // StateOf returns the newest base state after commit c of hist.
@@ -215,9 +254,10 @@ func firstOpen(it backupfmt.Item, index backupfmt.LogIndex) backupfmt.CommitSeq 
 // History represents the current history at a destination and lazily loads
 // unclosed parent segments across takeovers.
 type History struct {
-	store objstore.Reader
-	Index backupfmt.LogIndex
-	Item  backupfmt.Item
+	store       objstore.Reader
+	Destination backupfmt.DestinationID
+	Index       backupfmt.LogIndex
+	Item        backupfmt.Item
 	// Segments holds the newest segment first.
 	Segments []Segment
 	whole    bool
@@ -235,13 +275,18 @@ type At struct {
 // advances while reading.
 func ReadHistory(ctx context.Context, store objstore.Reader) (*History, error) {
 	for {
-		knownOpt, err := LastItem(ctx, store)
+		firstOpt, err := ReadFirstItem(ctx, store)
 		if err != nil {
 			return nil, err
 		}
-		known, ok := knownOpt.Get()
+		firstItem, ok := firstOpt.Get()
 		if !ok {
 			return nil, errors.New("backup destination has no log")
+		}
+		destID := backupfmt.DestinationIDOf(firstItem.Item.ItemID())
+		known, err := lastItemFrom(ctx, store, firstItem)
+		if err != nil {
+			return nil, err
 		}
 		idx, it := known.Index, known.Item
 		hist := it.ItemCurrent()
@@ -253,10 +298,11 @@ func ReadHistory(ctx context.Context, store objstore.Reader) (*History, error) {
 			return nil, err
 		}
 		h := &History{
-			store:    store,
-			Index:    idx,
-			Item:     it,
-			Segments: []Segment{{History: hist, First: first, End: backupfmt.CommitSeq(end)}},
+			store:       store,
+			Destination: destID,
+			Index:       idx,
+			Item:        it,
+			Segments:    []Segment{{History: hist, First: first, End: backupfmt.CommitSeq(end)}},
 		}
 		moved, err := h.Moved(ctx)
 		if err != nil {
@@ -270,7 +316,7 @@ func ReadHistory(ctx context.Context, store objstore.Reader) (*History, error) {
 
 // Moved reports whether an item exists after h.Index.
 func (h *History) Moved(ctx context.Context) (bool, error) {
-	next, err := ReadItem(ctx, h.store, h.Index+1)
+	next, err := ReadItem(ctx, h.store, h.Destination, h.Index+1)
 	return next.IsSome(), err
 }
 
@@ -284,7 +330,7 @@ func (h *History) older(ctx context.Context) (bool, error) {
 		h.whole = true
 		return false, nil
 	}
-	startOpt, err := ReadItem(ctx, h.store, s.History.Index)
+	startOpt, err := ReadItem(ctx, h.store, h.Destination, s.History.Index)
 	if err != nil {
 		return false, err
 	}
@@ -389,7 +435,10 @@ func (h *History) Find(ctx context.Context, place backupfmt.Place) (At, error) {
 
 // Search returns the first commit with a cut time at or after t, or false when
 // t is after the last cut. When t precedes a history's first commit, Search
-// walks to the parent segment and clamps t to that segment's cut time.
+// walks to the parent segment and clamps t to that segment's cut time. For the
+// first commit without an open parent, Search returns that same commit for
+// every earlier time, so a caller must compare t with Floor.OldestTime and not
+// only the commit place.
 func (h *History) Search(ctx context.Context, t backupfmt.UnixNanos) (At, bool, error) {
 	for i := 0; ; i++ {
 		s := h.Segments[i]

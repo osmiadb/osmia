@@ -281,10 +281,11 @@ func mustGet[T any](t *testing.T, v opt.Val[T]) T {
 }
 
 func TestLastOf(t *testing.T) {
+	dest := backupfmt.DestinationIDOf(itemID(t, 1))
 	for _, n := range []uint64{0, 1, 2, 3, 7, 8, 1000, 100_000, 604_800} {
 		s := &numbers{n: n}
 		got, err := lastOf(t.Context(), s, 0, func(i uint64) (backupfmt.ObjectKey, error) {
-			return backupfmt.ItemKey(backupfmt.LogIndex(i))
+			return backupfmt.ItemKey(backupfmt.LogIndex(i), dest)
 		})
 		if err != nil || got != n {
 			t.Errorf("lastOf(%d) = %d (%v), want %d", n, got, err, n)
@@ -296,7 +297,7 @@ func TestLastOf(t *testing.T) {
 	// Overflow boundary check near math.MaxUint64.
 	s := &highNumbers{minMissing: math.MaxUint64 - 2}
 	got, err := lastOf(t.Context(), s, math.MaxUint64-5, func(i uint64) (backupfmt.ObjectKey, error) {
-		return backupfmt.ItemKey(backupfmt.LogIndex(i))
+		return backupfmt.ItemKey(backupfmt.LogIndex(i), dest)
 	})
 	if err != nil || got != math.MaxUint64-3 {
 		t.Errorf("lastOf near MaxUint64 = %d (%v), want %d", got, err, uint64(math.MaxUint64-3))
@@ -311,7 +312,7 @@ type numbers struct {
 
 func (s *numbers) GetRange(_ context.Context, key backupfmt.ObjectKey, _, _ int64) ([]byte, error) {
 	s.reads++
-	if i, _ := backupfmt.ItemIndex(key); uint64(i) > s.n {
+	if lk, _ := backupfmt.ParseLogItemKey(key); uint64(lk.Index) > s.n {
 		return nil, objstore.ErrNotFound
 	}
 	return nil, nil
@@ -323,7 +324,7 @@ type highNumbers struct {
 }
 
 func (s *highNumbers) GetRange(_ context.Context, key backupfmt.ObjectKey, _, _ int64) ([]byte, error) {
-	if i, _ := backupfmt.ItemIndex(key); uint64(i) >= s.minMissing {
+	if lk, _ := backupfmt.ParseLogItemKey(key); uint64(lk.Index) >= s.minMissing {
 		return nil, objstore.ErrNotFound
 	}
 	return nil, nil
@@ -514,6 +515,9 @@ func TestHistoryNextAcrossTakeoverAndEmptySegments(t *testing.T) {
 		})
 		writeItem(t, store, 3, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 3), WrittenAt: 3, Identity: dh3, Current: h3,
+			Floor: opt.Some(backupfmt.Floor{
+				Closed: backupfmt.Place{History: 3, Seq: 1}, Oldest: backupfmt.Place{History: 3, Seq: 1}, OldestTime: 30,
+			}),
 		})
 		c3 := putCommit(t, store, 1, h3, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
 		h := &History{
@@ -583,7 +587,7 @@ func TestReadHistoryRetriesWhenLogMoves(t *testing.T) {
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 	})
 	putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
-	key2, err := backupfmt.ItemKey(2)
+	key2, err := backupfmt.ItemKey(2, backupfmt.DestinationIDOf(itemID(t, 1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1051,5 +1055,106 @@ func TestOldestTimeRefusesACommitItCannotPlace(t *testing.T) {
 				t.Errorf("OldestTime = %d, want an error", got)
 			}
 		})
+	}
+}
+
+func TestReaderIgnoresOtherDestinationID(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	firstID := itemID(t, 1)
+	destA := backupfmt.DestinationIDOf(firstID)
+	destB := backupfmt.DestinationIDOf(itemID(t, 2))
+	p := backupfmt.Place{History: 1, Seq: 1}
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: firstID, WrittenAt: 1, Identity: dh1, Current: h1,
+	})
+	writeItem(t, store, 2, backupfmt.CloseItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 10), WrittenAt: 2, Identity: dh1, Current: h1,
+		Floor: backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, Retention: 10,
+	})
+	// Plant an item under another DestinationID at index 3 (and a foreign database).
+	otherDH := identity(t, 2, 1, 2)
+	otherKey, err := backupfmt.ItemKey(3, destB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := backupfmt.EncodeLogItem(backupfmt.CloseItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 99), WrittenAt: 99, Identity: otherDH,
+		Current: backupfmt.HistoryRef{Index: 1, ID: otherDH.HistoryID()},
+		Floor:   backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, Retention: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := backupfmt.EncodeEnvelope(otherDH.DatabaseID(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutExclusive(t.Context(), otherKey, env); err != nil {
+		t.Fatal(err)
+	}
+	lastOpt, err := LastItem(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, ok := lastOpt.Get()
+	if !ok || last.Index != 2 || last.Item.ItemIdentity() != dh1 {
+		t.Fatalf("LastItem = (%+v, %t), want index 2 of own history", last, ok)
+	}
+	if item3, err := ReadItem(t.Context(), store, destA, 3); err != nil || item3.IsSome() {
+		t.Fatalf("ReadItem(destA, 3) = (%+v, %v), want none", item3, err)
+	}
+	h, err := ReadHistory(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Index != 2 || h.Destination != destA || h.Item.ItemIdentity() != dh1 {
+		t.Fatalf("ReadHistory = idx=%d dest=%s identity=%v", h.Index, h.Destination, h.Item.ItemIdentity())
+	}
+	if moved, err := h.Moved(t.Context()); err != nil || moved {
+		t.Fatalf("Moved = (%t, %v), want (false, nil)", moved, err)
+	}
+}
+
+func TestSearchBelowOldestTimeWithoutOpenParent(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	dh2 := identity(t, 1, 2, 2)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+	first := backupfmt.Place{History: 2, Seq: 1}
+	key, err := backupfmt.FileKey(h2, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+		ShardID: "meta", CutTime: 18, WalFrom: first, Manifest: key,
+	}}}}
+	c := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 18, true, base)
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+	})
+	writeItem(t, store, 2, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
+		Floor: opt.Some(backupfmt.Floor{Oldest: first, Closed: first, OldestTime: 18}),
+	})
+	r, err := ReadHistory(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ot, err := r.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Commit: c})
+	if err != nil || ot != 18 {
+		t.Fatalf("OldestTime = %d, %v; want 18, nil", ot, err)
+	}
+	atExact, ok, err := r.Search(t.Context(), ot)
+	if err != nil || !ok || atExact.Commit.Commit.Place != first {
+		t.Fatalf("Search(%d) = (%v, %t, %v), want %v", ot, atExact.Commit.Commit.Place, ok, err, first)
+	}
+	// Without an open parent, Search returns the first commit for earlier times too;
+	// callers must compare the requested time with Floor.OldestTime.
+	atBefore, ok, err := r.Search(t.Context(), ot-1)
+	if err != nil || !ok || atBefore.Commit.Commit.Place != first {
+		t.Fatalf("Search(%d) = (%v, %t, %v), want %v", ot-1, atBefore.Commit.Commit.Place, ok, err, first)
 	}
 }

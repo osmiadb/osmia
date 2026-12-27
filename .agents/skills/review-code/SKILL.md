@@ -17,7 +17,7 @@ Judge what the diff changes and the cohesion of every touched package boundary a
 ## 1. Read the diff and inspect touched boundaries
 
 * Read `gh pr diff <n>` (or `git diff origin/main...<branch>`) and the linked task issue (`Design`, `Touched paths`, `Closing condition`) **before** reading the PR body or summary.
-* Report debt added, worsened, or left compounding inside any touched package boundary or receiver type (including monolith growth past file-LOC or receiver-method ceilings). File separate issues for unrelated pre-existing defects outside the touched boundaries ([run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge), [CONTRIBUTING.md](../../../CONTRIBUTING.md#problem-issues)).
+* Report debt added, worsened, or left compounding inside any touched package boundary or receiver type. File separate issues for unrelated pre-existing defects outside the touched boundaries ([run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge), [CONTRIBUTING.md](../../../CONTRIBUTING.md#problem-issues)).
 
 ## 2. Two-phase single-pass audit
 
@@ -31,7 +31,7 @@ Triggers below apply to lines the diff adds or changes and to boundary cohesion 
 | Principle | Trigger in the diff or touched boundary |
 | --- | --- |
 | Compile-time types | Raw `uint64`/`string` for an ID, position, or unit. Sentinel (`-1`, `0`, `""`, nil) for absent. Mode field or synced booleans instead of sealed types. Sticky error field. Type assertion `x.(interface{ ... })`. |
-| One owning package | New state, mutex, loop, lifecycle, key codec, `sync.Once*`, `atomic.*`, mutable map, or unexported interface wrapper in a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`). Unauthorized `MayUse` edge. Receiver or file bloating a touched monolith. Pass-through wrapper. Undocumented new invariant. |
+| One owning package | New state, mutex, loop, lifecycle, key codec, `sync.Once*`, `atomic.*`, mutable map, or unexported interface wrapper in a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`). Unauthorized `MayUse` edge. Pass-through wrapper. Undocumented new invariant. |
 | Compiler and local tools | Cross-package dataflow analyzer (other than `tools/detcheck`'s `go/analysis.Fact` determinism propagation). Suppression comment (`//detcheck:allow`, `//testcheck:allow`, `//nolint`) avoidable in code. Any new `//msgcheck:allow`. Unaudited `IdentName` or `dberr.Named` entry. Runtime check replacing a type or exhaustive `switch`. |
 
 Also enforce [run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge) rules: proven defects, broken promises, missing falsifiability, and breaches of `Design` or [AGENTS.md](../../../AGENTS.md).

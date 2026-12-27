@@ -1338,104 +1338,26 @@ func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
 	}
 }
 
-func TestEffectiveExternalMayUseAndNodeEnvelope(t *testing.T) {
-	// Deduplicates, sorts, excludes root itself and root/internal/..., and
-	// ignores unrelated roots that share a prefix.
-	sample := Rules{
+func TestCheckRuleInvariantsEnforcesKVAndWorkloadStorageIsolation(t *testing.T) {
+	r := Rules{
+		Roots: map[string]Kind{"storage": Engine, "format": Format, "queryprocessor": Engine},
 		Components: map[string]Component{
-			"node": {
-				MayUse: []string{"format/ids", "node/internal/diskmon", "adjudicator"},
-			},
-			"node/internal/diskmon": {
-				MayUse: []string{"adjudicator", "node/internal/sub", "process/halt"},
-			},
-			"node/internal/sub": {
-				MayUse: []string{"node"},
-			},
-			"node/internalfoo": {
-				MayUse: []string{"process/config"},
-			},
+			"storage/kv":            {MayUse: []string{"storage/mid"}},
+			"storage/mid":           {MayUse: []string{"format/ids"}},
+			"format/ids":            {},
+			"format/handler":        {MayUse: []string{"queryprocessor/helper"}},
+			"queryprocessor/helper": {MayUse: []string{"storage/stream"}},
+			"storage/stream":        {},
 		},
 	}
-	want := []string{"adjudicator", "format/ids", "process/halt"}
-	if got := effectiveExternalMayUse(sample, "node"); !slices.Equal(got, want) {
-		t.Errorf("effectiveExternalMayUse = %q, want %q", got, want)
+	got := checkRuleInvariants(r)
+	wantKV := `storage/kv reaches format/ids; the KV Store must treat keys and values as opaque bytes`
+	wantWorkload := `workload-allowed component "format/handler" reaches forbidden storage component "storage/stream"`
+	if !slices.Contains(got, wantKV) {
+		t.Errorf("checkRuleInvariants = %q, want %q", got, wantKV)
 	}
-
-	// Negative: widening node's MayUse with a new external component fails.
-	widened := withEdge("node", "queryprocessor/sql/bind", false)
-	wantWidened := []string{`component "node" effective external MayUse includes "queryprocessor/sql/bind", which is outside the allowed envelope`}
-	if got := externalEnvelopeViolations(widened, "node", nodeExternalEnvelope); !slices.Equal(got, wantWidened) {
-		t.Errorf("widened node violations = %q, want %q", got, wantWidened)
-	}
-
-	// Negative: smuggling a new external component through node/internal/sneaky fails.
-	smuggled := withEdge("node", "node/internal/sneaky", false, "node/internal/sneaky")
-	sneaky := smuggled.Components["node/internal/sneaky"]
-	sneaky.MayUse = []string{"process/config"}
-	smuggled.Components["node/internal/sneaky"] = sneaky
-	wantSmuggled := []string{`component "node" effective external MayUse includes "process/config", which is outside the allowed envelope`}
-	if got := externalEnvelopeViolations(smuggled, "node", nodeExternalEnvelope); !slices.Equal(got, wantSmuggled) {
-		t.Errorf("smuggled node/internal/sneaky violations = %q, want %q", got, wantSmuggled)
-	}
-
-	// Positive: carving a private node/internal/diskmon using a subset of the
-	// envelope passes.
-	carved := withEdge("node", "node/internal/diskmon", false, "node/internal/diskmon")
-	diskmon := carved.Components["node/internal/diskmon"]
-	diskmon.MayUse = []string{"process/halt", "storage/kv"}
-	carved.Components["node/internal/diskmon"] = diskmon
-	if got := externalEnvelopeViolations(carved, "node", nodeExternalEnvelope); len(got) > 0 {
-		t.Errorf("carved node/internal/diskmon violations = %q, want none", got)
-	}
-
-	// Negative: shrinking node's effective external MayUse without removing the envelope entries fails.
-	shrunk := defaultRules
-	shrunk.Components = maps.Clone(defaultRules.Components)
-	nodeComp := shrunk.Components["node"]
-	removed := slices.Clone(nodeComp.MayUse[len(nodeComp.MayUse)-2:])
-	for name, comp := range shrunk.Components {
-		if root(name) != "node" {
-			continue
-		}
-		comp.MayUse = slices.DeleteFunc(slices.Clone(comp.MayUse), func(m string) bool {
-			return slices.Contains(removed, m)
-		})
-		shrunk.Components[name] = comp
-	}
-	var wantStale []string
-	for _, target := range nodeExternalEnvelope {
-		if slices.Contains(removed, target) {
-			wantStale = append(wantStale, fmt.Sprintf("component %q envelope contains stale entry %q; remove it from the envelope", "node", target))
-		}
-	}
-	if got := externalEnvelopeViolations(shrunk, "node", nodeExternalEnvelope); !slices.Equal(got, wantStale) {
-		t.Errorf("shrunk node violations = %q, want %q", got, wantStale)
-	}
-
-	// Negative: duplicate envelope entry fails.
-	dupEnv := append(slices.Clone(nodeExternalEnvelope), nodeExternalEnvelope[0])
-	wantDup := []string{fmt.Sprintf("component %q envelope lists %q more than once", "node", nodeExternalEnvelope[0])}
-	if got := externalEnvelopeViolations(defaultRules, "node", dupEnv); !slices.Equal(got, wantDup) {
-		t.Errorf("duplicate envelope violations = %q, want %q", got, wantDup)
-	}
-
-	// Negative: widening adjudicator, server, or queryprocessor external MayUse
-	// fails through hubExternalEnvelopes.
-	for _, tc := range []struct {
-		hub      string
-		edge     string
-		envelope []string
-	}{
-		{hub: "adjudicator", edge: "format/shardmap", envelope: adjudicatorExternalEnvelope},
-		{hub: "server", edge: "commitrequest", envelope: serverExternalEnvelope},
-		{hub: "queryprocessor", edge: "queryprocessor/ddl", envelope: queryprocessorExternalEnvelope},
-	} {
-		w := withEdge(tc.hub, tc.edge, false)
-		wantErr := []string{fmt.Sprintf("component %q effective external MayUse includes %q, which is outside the allowed envelope", tc.hub, tc.edge)}
-		if got := externalEnvelopeViolations(w, tc.hub, tc.envelope); !slices.Equal(got, wantErr) {
-			t.Errorf("widened %s violations = %q, want %q", tc.hub, got, wantErr)
-		}
+	if !slices.Contains(got, wantWorkload) {
+		t.Errorf("checkRuleInvariants = %q, want %q", got, wantWorkload)
 	}
 }
 

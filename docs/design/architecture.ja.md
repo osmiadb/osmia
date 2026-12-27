@@ -415,7 +415,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
 * `internal/storage` と `internal/format` で、UUID の生成（`uuid.New*`）を禁止する（`forbidigo`）。生成はリーダーの前処理で行う。
 * `internal/storage`、`internal/format`、`internal/adjudicator`（およびそれらが推移的に呼ぶ内部パッケージ）で、`map` の巡回順に依存する処理、決定論オプションのない Protobuf・`encoding/json/v2` の直列化、goroutine の起動、`select`、GC タイミング依存（`runtime.SetFinalizer`・`runtime.AddCleanup`・`weak.Make`）、ポインタアドレス（`reflect.Value.Pointer`・`UnsafeAddr`）や `runtime.NumGoroutine` の参照を禁止し、その他の製品パッケージでも `internal/background` の外での管理外 goroutine 起動を禁止する。あわせて検証ハーネスのオラクルと生成器（`test/harness/sqlmodel`、`test/harness/history`、`test/harness/workload`、`test/harness/check`、`test/rangegen`、`test/querygen`）にも決定論検査を課す。`map` を巡回するときは、キーを並べ替えてから巡回する。これらは実行ごとに結果が変わり、`golangci-lint` の既存の検査では防げないため、自作の analyzer（[`tools/detcheck`](../../tools/detcheck)）で検査する。
 * エラーとログを組み立てる呼び出し（`dberr.New`、`dberr.Field`、`logging` の `Debug`、生成した `event` の関数）で、`message` を定数に限り、引数を定数と整数・浮動小数点数・真偽値の型に限る（自作の analyzer [`tools/msgcheck`](../../tools/msgcheck)）。データの値が入らないことを、テストが通らない経路も含めて確かめるためである（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。名前など書いてよい値を渡す場所には、理由を添えた印（`//msgcheck:allow`）を付ける。
-* パッケージ間の依存境界、ハブの無状態性上限、ファイル行数・レシーバメソッド数上限、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、終了処理のエラー保持規則、および外部モジュールの許可リストは、それぞれ [`tools/archcheck`](../../tools/archcheck) と [`tools/depcheck`](../../tools/depcheck) の Go コードと単体テストを正本として強制する（[ディレクトリ構成](#ディレクトリ構成)）。
+* パッケージ間の依存境界、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、終了処理のエラー保持規則、および外部モジュールの許可リストは、それぞれ [`tools/archcheck`](../../tools/archcheck) と [`tools/depcheck`](../../tools/depcheck) の Go コードと単体テストを正本として強制する（[ディレクトリ構成](#ディレクトリ構成)）。
 
 ### 主要な部品
 

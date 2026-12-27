@@ -733,7 +733,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c4})
+		ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c4})
 		if err != nil || ot != 21 {
 			t.Fatalf("OldestTime(c4) = %d, %v; want 21, nil", ot, err)
 		}
@@ -745,7 +745,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil || !ok || prev.Commit.Commit.Place == c4.Commit.Place {
 			t.Fatalf("Search(%d) = (%v, %t, %v), want != %v", ot-1, prev.Commit.Commit.Place, ok, err, c4.Commit.Place)
 		}
-		if _, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c3}); err == nil {
+		if _, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c3}); err == nil {
 			t.Error("OldestTime(c3) succeeded when open predecessor shares cut time")
 		}
 	})
@@ -770,7 +770,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c1})
+		ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c1})
 		if err != nil || ot != 40 {
 			t.Fatalf("OldestTime(h2/1 with open parent) = %d, %v; want 40, nil", ot, err)
 		}
@@ -804,7 +804,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c1})
+		ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c1})
 		if err != nil || ot != 18 {
 			t.Fatalf("OldestTime(h2/1 without open parent) = %d, %v; want 18, nil", ot, err)
 		}
@@ -817,7 +817,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := hEmpty.OldestTime(t.Context(), At{Segment: 0, Commit: emptyC1}); err == nil {
+		if _, err := hEmpty.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: emptyC1}); err == nil {
 			t.Error("OldestTime accepted empty base state without open parent")
 		}
 	})
@@ -844,7 +844,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c1})
+		ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c1})
 		if err != nil || ot != 15 {
 			t.Fatalf("OldestTime with closed parent = %d, %v; want 15, nil", ot, err)
 		}
@@ -869,7 +869,7 @@ func TestHistoryOldestTime(t *testing.T) {
 			},
 			whole: true,
 		}
-		ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c1})
+		ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c1})
 		if err != nil || ot != 14 {
 			t.Fatalf("OldestTime with empty open parent = %d, %v; want 14, nil", ot, err)
 		}
@@ -896,7 +896,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c2})
+		ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c2})
 		if err != nil || ot != 17 {
 			t.Fatalf("OldestTime(closed pred, matching floor) = %d, %v; want 17, nil", ot, err)
 		}
@@ -910,7 +910,7 @@ func TestHistoryOldestTime(t *testing.T) {
 			},
 			Segments: []Segment{{History: h1, First: 2, End: 3}},
 		}
-		if _, err := hMismatch.OldestTime(t.Context(), At{Segment: 0, Commit: c2}); err == nil {
+		if _, err := hMismatch.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c2}); err == nil {
 			t.Error("OldestTime succeeded with closed predecessor and non-matching floor")
 		}
 	})
@@ -928,7 +928,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ot, err := h.OldestTime(t.Context(), At{Segment: 0, Commit: c2}); err != nil || ot != math.MaxInt64 {
+		if ot, err := h.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: c2}); err != nil || ot != math.MaxInt64 {
 			t.Fatalf("OldestTime(MaxInt64-1 pred) = %d, %v; want MaxInt64", ot, err)
 		}
 		store2 := objstore.NewMem()
@@ -941,8 +941,115 @@ func TestHistoryOldestTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h2.OldestTime(t.Context(), At{Segment: 0, Commit: o2}); err == nil {
+		if _, err := h2.OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Segment: 0, Commit: o2}); err == nil {
 			t.Error("OldestTime accepted MaxInt64 predecessor cut")
 		}
 	})
+}
+
+func TestOldestTimeBeforeAndAfterClose(t *testing.T) {
+	dh1, dh2 := identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+	bases := func(hist backupfmt.HistoryRef, cut backupfmt.UnixNanos) backupfmt.CommitBases {
+		key, err := backupfmt.FileKey(hist, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+			ShardID: "meta", CutTime: cut, Manifest: key, WalFrom: backupfmt.Place{History: hist.Index, Seq: 1},
+		}}}}
+	}
+	oldest := backupfmt.Place{History: 2, Seq: 1}
+	for name, tc := range map[string]struct {
+		closed backupfmt.Place
+		want   backupfmt.UnixNanos
+	}{
+		"closes_parent":            {closed: oldest, want: 25},
+		"closes_parent_to_its_end": {closed: backupfmt.Place{History: 1, Seq: 3}, want: 25},
+		"keeps_parent_end":         {closed: backupfmt.Place{History: 1, Seq: 2}, want: 40},
+		"keeps_parent":             {closed: backupfmt.Place{History: 1, Seq: 1}, want: 40},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := objstore.NewMem()
+			writeItem(t, store, 1, backupfmt.StartItem{
+				Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+			})
+			p1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, bases(h1, 5))
+			p2 := putCommit(t, store, 1, h1, 2, opt.Some(p1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
+			writeItem(t, store, 2, backupfmt.StartItem{
+				Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
+				Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: p2.ID, ToTime: 20}),
+			})
+			c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 40, true, bases(h2, 25))
+			h, err := ReadHistory(t.Context(), store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := h.OldestTime(t.Context(), opt.Some(tc.closed), At{Commit: c1})
+			if err != nil || before != tc.want {
+				t.Fatalf("OldestTime before Close = %d, %v; want %d", before, err, tc.want)
+			}
+			writeItem(t, store, 3, backupfmt.CloseItem{
+				Version: backupfmt.LogItemVersion, ID: itemID(t, 3), WrittenAt: 3, Identity: dh2, Current: h2,
+				Floor: backupfmt.Floor{Closed: tc.closed, Oldest: oldest, OldestTime: before}, Retention: 10,
+			})
+			h, err = ReadHistory(t.Context(), store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at, ok, err := h.Oldest(t.Context())
+			if err != nil || !ok {
+				t.Fatalf("Oldest = %t, %v", ok, err)
+			}
+			// A closed place older than the floor changes nothing.
+			for _, closed := range []opt.Val[backupfmt.Place]{opt.None[backupfmt.Place](), opt.Some(backupfmt.Place{History: 1, Seq: 1})} {
+				after, err := h.OldestTime(t.Context(), closed, at)
+				if err != nil || after != before {
+					t.Fatalf("OldestTime after Close = %d, %v; want %d", after, err, before)
+				}
+			}
+		})
+	}
+}
+
+func TestOldestTimeRefusesACommitItCannotPlace(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	h2 := backupfmt.HistoryRef{Index: 2, ID: dh1.HistoryID()}
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+	})
+	c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
+	c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
+	c3 := putCommit(t, store, 1, h1, 3, opt.Some(c2.ID), 40, false, backupfmt.NoBases{})
+	other := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
+	history := func(first, end backupfmt.CommitSeq) *History {
+		return &History{
+			store: store,
+			Index: 1,
+			Item: backupfmt.CloseItem{
+				Floor: backupfmt.Floor{Oldest: c2.Commit.Place, OldestTime: 7},
+			},
+			Segments: []Segment{{History: h1, First: first, End: end}, {History: h2, First: 1, End: 1}},
+			whole:    true,
+		}
+	}
+	for name, tc := range map[string]struct {
+		first, end backupfmt.CommitSeq
+		oldest     Commit
+	}{
+		"cut_goes_back":   {first: 1, end: 3, oldest: c2},
+		"past_end":        {first: 1, end: 2, oldest: c3},
+		"before_first":    {first: 3, end: 3, oldest: c2},
+		"another_history": {first: 1, end: 3, oldest: other},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := history(tc.first, tc.end).OldestTime(t.Context(), opt.None[backupfmt.Place](), At{Commit: tc.oldest})
+			if err == nil {
+				t.Errorf("OldestTime = %d, want an error", got)
+			}
+		})
+	}
 }

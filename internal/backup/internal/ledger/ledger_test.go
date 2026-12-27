@@ -2055,3 +2055,193 @@ func TestCloseMovingOnlyOldestIsWritten(t *testing.T) {
 		t.Fatalf("last item = idx %d %#v, want index 3 with %+v", last.Index, last.Item, fl2)
 	}
 }
+
+// mount is a mount point whose content can be replaced.
+type mount struct {
+	objstore.Store
+	failCommit bool
+}
+
+func (m *mount) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if parsed, ok := backupfmt.ParseHistoryObject(key); ok && m.failCommit {
+		if _, isCommit := parsed.(backupfmt.CommitObject); isCommit {
+			return errDown
+		}
+	}
+	return m.Store.PutExclusive(ctx, key, data)
+}
+
+var errDown = errors.New("down")
+
+// failingSaveDir fails every save while down.
+type failingSaveDir struct {
+	*dir
+	down bool
+}
+
+func (f *failingSaveDir) Save(data []byte) error {
+	if f.down {
+		return errDown
+	}
+	return f.dir.Save(data)
+}
+
+// twoDestinations returns two destinations of one database that share the
+// history index and ID, and the record of the data directory with the second one
+// active. The first one has more commits than the second one.
+func twoDestinations(t *testing.T, own ids.DatabaseHistory) (long, short *objstore.Mem, d *dir) {
+	t.Helper()
+	long, short, d = objstore.NewMem(), objstore.NewMem(), &dir{}
+	fill := func(store objstore.Store, url string, cut backupfmt.UnixNanos, more int) {
+		l, err := openLedger(t, store, d, own, url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := testBaseState(t, l, cut)
+		if err := l.Commit(t.Context(), CommitInput{CutTime: cut, Restorable: true, NewState: opt.Some(st)}); err != nil {
+			t.Fatal(err)
+		}
+		for range more {
+			if err := l.Commit(t.Context(), CommitInput{CutTime: cut, Restorable: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fill(long, "test://long", 10, 5)
+	fill(short, "test://short", 100, 1)
+	return long, short, d
+}
+
+func TestContentSwitchDropsDestinationState(t *testing.T) {
+	own := identity(t, 1, 1, 1)
+
+	t.Run("cached_bases", func(t *testing.T) {
+		long, short, d := twoDestinations(t, own)
+		m := &mount{Store: short}
+		local := &failingSaveDir{dir: d, down: true}
+		l := New(m, local, "test://short")
+		if err := l.Boot(t.Context(), own, now); !errors.Is(err, errDown) {
+			t.Fatalf("Boot with failing save = %v, want %v", err, errDown)
+		}
+		m.Store, local.down = long, false
+		if err := l.Boot(t.Context(), own, now); err != nil {
+			t.Fatal(err)
+		}
+		if got := l.State().Bases[0].CutTime; got != 10 {
+			t.Fatalf("State() has base cut %d, destination holds 10", got)
+		}
+	})
+
+	t.Run("unanswered_commit", func(t *testing.T) {
+		long, short, d := twoDestinations(t, own)
+		m := &mount{Store: short, failCommit: true}
+		l := New(m, d, "test://short")
+		if err := l.Boot(t.Context(), own, now); !errors.Is(err, errDown) {
+			t.Fatalf("Boot with failing commit = %v, want %v", err, errDown)
+		}
+		m.Store, m.failCommit = long, false
+		if err := l.Boot(t.Context(), own, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openLedger(t, long, d, own, "test://long"); err != nil {
+			t.Fatalf("start on the switched destination: %v", err)
+		}
+	})
+
+	t.Run("begin", func(t *testing.T) {
+		l := mustOpen(t, objstore.NewMem(), &dir{}, own)
+		if err := l.Begin(own, now); err != nil {
+			t.Fatal(err)
+		}
+		if l.Booted() || l.Last().IsSome() {
+			t.Fatalf("after Begin: Booted=%t, Last present=%t, want neither", l.Booted(), l.Last().IsSome())
+		}
+	})
+}
+
+func TestSettleRefusesACommitOfAnotherNumber(t *testing.T) {
+	store, own := objstore.NewMem(), identity(t, 1, 1, 1)
+	l := mustOpen(t, store, &dir{}, own)
+	last, ok := l.Last().Get()
+	if !ok {
+		t.Fatal("no boot commit")
+	}
+	payload, err := backupfmt.EncodeCommit(last.Commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.sending = opt.Some(payload)
+	before := countObjects(t, store)
+	if err := l.Settle(t.Context()); err == nil {
+		t.Error("Settle wrote a commit under another number")
+	}
+	if got := countObjects(t, store); got != before {
+		t.Errorf("Settle wrote %d objects", got-before)
+	}
+}
+
+func TestCloseWritesNothingToASwappedDestination(t *testing.T) {
+	own := identity(t, 1, 1, 1)
+	long, short, d := twoDestinations(t, own)
+	m := &mount{Store: long}
+	l, err := openLedger(t, m, d, own, "test://long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	made, ok := l.Made()
+	if !ok {
+		t.Fatal("no commit")
+	}
+	m.Store = short
+	before := countObjects(t, short)
+	p := backupfmt.Place{History: 1, Seq: made}
+	if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 10}, 10); !isLostErr(err) {
+		t.Fatalf("Close = %T (%v), want *LostError", err, err)
+	}
+	if got := countObjects(t, short); got != before {
+		t.Fatalf("Close wrote %d objects", got-before)
+	}
+	if _, err := openLedger(t, short, d, own, "test://short"); err != nil {
+		t.Fatalf("start on the swapped destination: %v", err)
+	}
+}
+
+// losesLog deletes the first log item at the next create of a log item, which
+// then reports conflict or goes on.
+type losesLog struct {
+	objstore.Store
+	armed    bool
+	conflict bool
+}
+
+func (s *losesLog) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if !s.armed {
+		return s.Store.PutExclusive(ctx, key, data)
+	}
+	s.armed = false
+	first, err := backupfmt.ItemKey(1)
+	if err != nil {
+		return err
+	}
+	if err := s.Delete(ctx, first); err != nil {
+		return err
+	}
+	if s.conflict {
+		return objstore.ErrAlreadyExists
+	}
+	return s.Store.PutExclusive(ctx, key, data)
+}
+
+func TestCloseReportsALossBetweenCheckAndCreate(t *testing.T) {
+	for name, conflict := range map[string]bool{"created": false, "conflict": true} {
+		t.Run(name, func(t *testing.T) {
+			s := &losesLog{Store: objstore.NewMem(), conflict: conflict}
+			l := mustOpen(t, s, &dir{}, identity(t, 1, 1, 1))
+			s.armed = true
+			p := backupfmt.Place{History: 1, Seq: 1}
+			if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); !isLostErr(err) {
+				t.Fatalf("Close = %T (%v), want *LostError", err, err)
+			}
+		})
+	}
+}

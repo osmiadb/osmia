@@ -532,8 +532,8 @@ func validateCommit(c Commit) error {
 			return errors.New("restorable commit must have bases")
 		}
 	case NewBases:
-		if c.Restorable && len(b.State.Bases) == 0 {
-			return errors.New("restorable commit must have bases")
+		if len(b.State.Bases) == 0 {
+			return errors.New("new_state has no bases")
 		}
 		if err := validateBaseState(b.State); err != nil {
 			return err

@@ -394,7 +394,8 @@ type CommitBases interface {
 // NoBases indicates that no commit up to this one has published base state.
 type NoBases struct{}
 
-// NewBases carries the updated BaseState directly in the commit.
+// NewBases carries the updated BaseState directly in the commit. It has at
+// least one base; NoBases is the only form for none.
 type NewBases struct {
 	State BaseState
 }

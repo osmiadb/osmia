@@ -479,15 +479,17 @@ func (h *History) Oldest(ctx context.Context) (At, bool, error) {
 	return h.Restorable(ctx, At{Segment: i, Commit: c, Time: c.Commit.CutTime})
 }
 
-// OldestTime returns the first time that Search maps to oldest: one nanosecond
-// after the cut of the commit before it. When oldest is the first commit of a
-// history with an open non-empty parent, it returns the cut time of oldest.
-// When oldest is the first commit of a history and no parent history is open,
-// it returns the latest cut time of its bases. It returns an error when an open
-// predecessor shares oldest's cut time, when a same-segment predecessor is
-// already closed and the log floor does not match oldest, or when no parent is
-// open and the base state is empty.
-func (h *History) OldestTime(ctx context.Context, oldest At) (backupfmt.UnixNanos, error) {
+// OldestTime returns the first time that Search maps to oldest once the log
+// closes what is before closed and what its floor already closes. So the answer
+// is the same before and after the log records closed. The
+// answer is one nanosecond after the cut of the commit before oldest. When
+// oldest is the first commit of a history and a parent history keeps an open
+// commit, it is the cut time of oldest. When no parent history does, it is the
+// latest cut time of the bases of oldest. It returns an error when an open
+// predecessor does not have an earlier cut time than oldest, when a
+// same-segment predecessor is already closed and the log floor does not match
+// oldest, or when no parent is open and the base state is empty.
+func (h *History) OldestTime(ctx context.Context, closed opt.Val[backupfmt.Place], oldest At) (backupfmt.UnixNanos, error) {
 	if oldest.Segment < 0 || oldest.Segment >= len(h.Segments) {
 		return 0, fmt.Errorf("oldest segment %d is out of range", oldest.Segment)
 	}
@@ -501,11 +503,8 @@ func (h *History) OldestTime(ctx context.Context, oldest At) (backupfmt.UnixNano
 		if err != nil {
 			return 0, err
 		}
-		if prev.Commit.CutTime == oldest.Commit.Commit.CutTime {
-			return 0, fmt.Errorf("oldest commit %s shares cut time %d with commit %d", commitKeyName(s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1)
-		}
-		if prev.Commit.CutTime > oldest.Commit.Commit.CutTime {
-			return 0, fmt.Errorf("oldest commit %s cut time %d precedes commit %d cut time %d", commitKeyName(s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1, prev.Commit.CutTime)
+		if prev.Commit.CutTime >= oldest.Commit.Commit.CutTime {
+			return 0, fmt.Errorf("oldest commit %s cut time %d does not exceed commit %d cut time %d", commitKeyName(s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1, prev.Commit.CutTime)
 		}
 		return prev.Commit.CutTime + 1, nil
 	}
@@ -515,19 +514,12 @@ func (h *History) OldestTime(ctx context.Context, oldest At) (backupfmt.UnixNano
 		}
 		return 0, fmt.Errorf("oldest commit %s predecessor is closed and floor does not match", commitKeyName(s.History, place.Seq))
 	}
-	for j := oldest.Segment + 1; ; j++ {
-		if j == len(h.Segments) {
-			ok, err := h.older(ctx)
-			if err != nil {
-				return 0, err
-			}
-			if !ok {
-				break
-			}
-		}
-		if h.Segments[j].End >= h.Segments[j].First {
-			return oldest.Commit.Commit.CutTime, nil
-		}
+	open, err := h.openParent(ctx, oldest.Segment, closed)
+	if err != nil {
+		return 0, err
+	}
+	if open {
+		return oldest.Commit.Commit.CutTime, nil
 	}
 	st, err := h.State(ctx, oldest)
 	if err != nil {
@@ -541,6 +533,35 @@ func (h *History) OldestTime(ctx context.Context, oldest At) (backupfmt.UnixNano
 		latest = max(latest, b.CutTime)
 	}
 	return latest, nil
+}
+
+// openParent reports whether a history before segment i keeps an open commit
+// when the log closes what is before closed. The segments of h already leave
+// out what its own floor closes, so a closed older than the floor changes
+// nothing.
+func (h *History) openParent(ctx context.Context, i int, closed opt.Val[backupfmt.Place]) (bool, error) {
+	limit, limited := closed.Get()
+	for j := i + 1; ; j++ {
+		if j == len(h.Segments) {
+			ok, err := h.older(ctx)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		s := h.Segments[j]
+		first := s.First
+		if limited {
+			if s.History.Index < limit.History {
+				return false, nil
+			}
+			if s.History.Index == limit.History {
+				first = max(first, limit.Seq)
+			}
+		}
+		if s.End >= first {
+			return true, nil
+		}
+	}
 }
 
 // State returns the newest base state after at.

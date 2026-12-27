@@ -27,6 +27,10 @@
 //     that it was closed. Nothing is released or deleted for an unproved commit.
 //   - History.Search is the only mapping from a time to a commit, used by both
 //     restore and retention.
+//   - What a process holds about a destination (the last commit and its bases,
+//     the commit without an answer, the proof, the probe, and the boot commit)
+//     belongs to the active entry of the record. It is dropped when another
+//     entry becomes active.
 //   - The record holds at most 8 destinations and records only what the data
 //     directory saw at each destination. The caller supplies the own
 //     ids.DatabaseHistory.
@@ -259,6 +263,7 @@ func (l *Ledger) Begin(own ids.DatabaseHistory, now time.Time) error {
 	if err := l.save(rec); err != nil {
 		return err
 	}
+	l.dropDestinationState()
 	l.own = opt.Some(own)
 	return nil
 }
@@ -476,13 +481,25 @@ func (l *Ledger) promoteHistory(rec backupfmt.BackupRecord, i int, h backupfmt.L
 	}
 	h.URL = l.url
 	rec.Histories = slices.Clone(rec.Histories)
-	if i != 0 {
-		rec.Histories = slices.Delete(rec.Histories, i, i+1)
-		rec.Histories = pushHistory(rec.Histories, h)
-	} else {
+	if i == 0 {
 		rec.Histories[0] = h
+		return l.save(rec)
 	}
-	return l.save(rec)
+	rec.Histories = slices.Delete(rec.Histories, i, i+1)
+	rec.Histories = pushHistory(rec.Histories, h)
+	if err := l.save(rec); err != nil {
+		return err
+	}
+	l.dropDestinationState()
+	return nil
+}
+
+// dropDestinationState forgets what the process holds about the destination of
+// the entry that was active.
+func (l *Ledger) dropDestinationState() {
+	l.last, l.state = opt.None[Commit](), backupfmt.BaseState{}
+	l.sending, l.proved = opt.None[[]byte](), opt.None[backupfmt.CommitSeq]()
+	l.bootSeq, l.probed = opt.None[backupfmt.CommitSeq](), false
 }
 
 func (l *Ledger) classifyDestination(ctx context.Context, own ids.DatabaseHistory) error {
@@ -876,12 +893,15 @@ func (l *Ledger) Settle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c, id, err := backupfmt.DecodeCommit(payload)
+	if err != nil {
+		return err
+	}
+	if c.Place != (backupfmt.Place{History: hist.Index, Seq: seq}) {
+		return fmt.Errorf("settle backup commit %d of history %d: the commit without an answer is for %v", seq, hist.Index, c.Place)
+	}
 	err = l.store.PutExclusive(ctx, key, env)
 	if err == nil {
-		c, id, derr := backupfmt.DecodeCommit(payload)
-		if derr != nil {
-			return derr
-		}
 		return l.accept(ctx, Commit{Commit: c, ID: id})
 	}
 	if !errors.Is(err, objstore.ErrAlreadyExists) {
@@ -993,7 +1013,9 @@ func (l *Ledger) checkLog(ctx context.Context, known backupfmt.KnownItem) error 
 // Close writes a CloseItem advancing the floor when floor strictly advances
 // without moving either place or OldestTime back. If another writer writes
 // first, Close follows the new log state and re-checks monotonicity before
-// retrying or returning without writing.
+// retrying or returning without writing. It checks the log before the create,
+// so that it writes nothing to a destination that lacks the known item, and
+// after it, so that a loss in between is reported.
 func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor, retention backupfmt.DurationNanos) error {
 	if !l.Booted() {
 		return errors.New("close backup log: ledger has not booted")
@@ -1041,6 +1063,9 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 			if floor.Closed == prev.Closed && floor.Oldest == prev.Oldest {
 				return nil
 			}
+		}
+		if err := l.checkLog(ctx, known); err != nil {
+			return err
 		}
 		id, err := backupfmt.NewItemID(rand.Reader)
 		if err != nil {

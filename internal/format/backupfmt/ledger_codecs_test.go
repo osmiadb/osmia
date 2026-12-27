@@ -586,6 +586,10 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		"restorable with empty new_state": func(m *internalv1.LedgerCommit) {
 			m.Bases = &internalv1.LedgerCommit_NewState{NewState: &internalv1.BaseState{}}
 		},
+		"non-restorable with empty new_state": func(m *internalv1.LedgerCommit) {
+			m.Restorable = new(false)
+			m.Bases = &internalv1.LedgerCommit_NewState{NewState: &internalv1.BaseState{}}
+		},
 		"base wrong shard":        func(m *internalv1.LedgerCommit) { m.GetNewState().Bases[0].Manifest = otherShardFileKey.String() },
 		"last_restorable >= self": func(m *internalv1.LedgerCommit) { m.LastRestorable = &internalv1.LogPlace{History: 1, Seq: 2} },
 		"end missing lsn":         func(m *internalv1.LedgerCommit) { m.Ends[0].Lsn = nil },
@@ -638,6 +642,27 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		Place:   backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1), Nonce: testNonce(t, 1),
 	}); err == nil {
 		t.Error("EncodeCommit accepted nil Bases")
+	}
+	encodable := backupfmt.Commit{
+		Version: backupfmt.CommitVersion,
+		Place:   backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1), Nonce: testNonce(t, 1),
+		Bases: backupfmt.NoBases{},
+	}
+	if _, err := backupfmt.EncodeCommit(encodable); err != nil {
+		t.Fatalf("EncodeCommit: %v", err)
+	}
+	unversioned := encodable
+	unversioned.Version = 0
+	if _, err := backupfmt.EncodeCommit(unversioned); err == nil {
+		t.Error("EncodeCommit accepted version 0")
+	}
+	emptyBases := encodable
+	emptyBases.Bases = backupfmt.NewBases{}
+	if _, err := backupfmt.EncodeCommit(emptyBases); err == nil {
+		t.Error("EncodeCommit accepted empty NewBases")
+	}
+	if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{}); err == nil {
+		t.Error("EncodeBackupRecord accepted version 0")
 	}
 
 	// StartItem floor consistency checks.

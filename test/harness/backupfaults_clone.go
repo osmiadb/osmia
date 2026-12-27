@@ -740,7 +740,7 @@ func snapshotTableRowsByName(m *statemachine.Machine, tablesByID map[ids.ObjectI
 			var err error
 			tid, err = checkcore.RowTable(k)
 			if err != nil {
-				return nil
+				return err
 			}
 		case bytes.HasPrefix(k, keys.RowCell.Tag()):
 			id, _, _, err := tablekey.DecodeRowCellPrefix(k, 0)

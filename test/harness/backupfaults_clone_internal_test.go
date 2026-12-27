@@ -95,4 +95,12 @@ func TestSnapshotTableRowsByNameRowCell(t *testing.T) {
 			t.Fatal("expected error for malformed row_cell key, got nil")
 		}
 	})
+
+	t.Run("returns error on malformed table_row key", func(t *testing.T) {
+		badKey := append(bytes.Clone(keys.TableRow.Tag()), 0xff)
+		m := openWith(t, logentry.TablePut{Key: badKey, Value: []byte{1}})
+		if _, err := snapshotTableRowsByName(m, tablesByID, tableNames, want); err == nil {
+			t.Fatal("expected error for malformed table_row key, got nil")
+		}
+	})
 }

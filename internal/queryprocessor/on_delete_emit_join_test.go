@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -27,6 +28,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+type encodedRowCells map[string][]byte
+
+func (m encodedRowCells) Lookup(key []byte) ([]byte, bool, error) {
+	val, ok := m[string(key)]
+	return val, ok, nil
+}
 
 func queryAllRows(t *testing.T, l *Processor, tn tenant.Key, sql string) [][]types.Value {
 	t.Helper()
@@ -163,7 +171,15 @@ func TestOnlineAddOnDeleteValidationMetadataAndPrivilege(t *testing.T) {
 		if derr != nil {
 			t.Fatalf("%s decode stored: %v", name, derr)
 		}
-		kv, kerr := st.Row(nil, codec.Every())
+		cells := encodedRowCells{}
+		for _, cell := range row.Cells() {
+			ck, cerr := rowvalue.CellKey(row.Key(), uint32(cell.ColumnID))
+			if cerr != nil {
+				t.Fatalf("%s cell key: %v", name, cerr)
+			}
+			cells[string(ck)] = cell.Payload
+		}
+		kv, kerr := st.Row(cells, codec.Every())
 		if kerr != nil {
 			t.Fatalf("%s decode row: %v", name, kerr)
 		}

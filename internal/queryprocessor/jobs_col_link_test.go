@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -376,13 +377,23 @@ func TestOnlineAddColumnErrorsAndKillMaxColumnIDSafety(t *testing.T) {
 	}
 	padLen := rowMaxBytes - len(emptyRow.Value()) - 3
 	maxRow, err := codec.Encode(bigCT, []types.Value{types.Int64Value(1), types.StringValue(strings.Repeat("a", padLen))})
-	if err != nil || len(maxRow.Value()) != rowMaxBytes {
-		t.Fatalf("maxRow = (len=%d, err=%v), want %d", len(maxRow.Value()), err, rowMaxBytes)
+	if err != nil || rowvalue.CountedValueSize(maxRow.Value()) != rowMaxBytes {
+		t.Fatalf("maxRow = (counted=%d, err=%v), want %d", rowvalue.CountedValueSize(maxRow.Value()), err, rowMaxBytes)
+	}
+	writes := []commitrequest.Range{commitrequest.Point(maxRow.Key())}
+	muts := []logentry.Mutation{logentry.TablePut{Key: maxRow.Key(), Value: maxRow.Value()}}
+	for _, cell := range maxRow.Cells() {
+		ck, cerr := rowvalue.CellKey(maxRow.Key(), uint32(cell.ColumnID))
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		writes = append(writes, commitrequest.Point(ck))
+		muts = append(muts, logentry.TablePut{Key: ck, Value: cell.Payload})
 	}
 	qpCommitRaw(t, l, commitrequest.Request{
 		Snapshot:  currentCommittedLSN(t, l),
-		Writes:    []commitrequest.Range{commitrequest.Point(maxRow.Key())},
-		Mutations: []logentry.Mutation{logentry.TablePut{Key: maxRow.Key(), Value: maxRow.Value()}},
+		Writes:    writes,
+		Mutations: muts,
 	})
 	coord := NewJobCoordinator(l)
 

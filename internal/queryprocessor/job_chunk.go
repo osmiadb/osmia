@@ -83,6 +83,80 @@ func (ChunkDiskFull) chunkOutcome()         {}
 func (ChunkBackgroundPaused) chunkOutcome() {}
 func (ChunkNotLeader) chunkOutcome()        {}
 
+type ddlChunkScanResult struct {
+	chunkRows      int
+	reachedEnd     bool
+	lastTenantID   opt.Val[string]
+	lastPKBytes    []byte
+	backfillWrites []commitrequest.Range
+}
+
+func scanDDLChunkRows(
+	s *snapshots.Handle,
+	tx *txn.Tx,
+	ct *codec.Table,
+	backfill preparedBackfill,
+	env *bind.Env,
+	startKey, endKey []byte,
+	maxRows int,
+) (ddlChunkScanResult, error) {
+	res := ddlChunkScanResult{reachedEnd: true}
+	if bytes.Compare(startKey, endKey) >= 0 {
+		return res, nil
+	}
+	var readBytes, writeBytes int
+	scanErr := s.Scan(startKey, endKey, func(key, value []byte) error {
+		rowSize := int(rowvalue.CountedSize(key, value))
+		if res.chunkRows >= maxRows || (res.chunkRows > 0 && (readBytes+rowSize > BackfillTargetReadBytes || writeBytes >= BackfillTargetWriteBytes)) {
+			res.reachedEnd = false
+			return errBackfillChunkDone
+		}
+		// Record point read on the processed row key so concurrent updates
+		// or deletes abort this chunk cleanly for retry.
+		curVal, exists, gerr := tx.Get(nil, key)
+		if gerr != nil {
+			return gerr
+		}
+		if !exists {
+			return nil
+		}
+		st, derr := ct.DecodeStored(key, curVal)
+		if derr != nil {
+			return derr
+		}
+		row, derr := st.Row(txCellLookup{tx: tx}, backfill.need())
+		if derr != nil {
+			return derr
+		}
+		oldRow := row.Row()
+		kt, pkBytes, kerr := codec.RowKeyTenantAndPK(ct.Def, &oldRow)
+		if kerr != nil {
+			return kerr
+		}
+		rewroteRow, wb, werr := backfill.applyRow(tx, ct, key, curVal, row, kt, pkBytes, dberr.Sprintf("row of table %d", ct.Def.ID), env)
+		if werr != nil {
+			return werr
+		}
+		if rewroteRow {
+			res.backfillWrites = append(res.backfillWrites, commitrequest.Point(bytes.Clone(key)))
+		}
+		res.chunkRows++
+		readBytes += rowSize
+		writeBytes += wb
+		res.lastPKBytes = bytes.Clone(pkBytes)
+		if tid, hasTID := kt.ID(); hasTID {
+			res.lastTenantID = opt.Some(tid)
+		} else {
+			res.lastTenantID = opt.None[string]()
+		}
+		return nil
+	})
+	if scanErr != nil && !errors.Is(scanErr, errBackfillChunkDone) {
+		return ddlChunkScanResult{}, scanErr
+	}
+	return res, nil
+}
+
 // ExecuteDDLChunk executes at most one backfill chunk of task on shardID.
 func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardID, task PendingDDLTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (out ChunkOutcome, retErr error) {
 	if maxRows <= 0 {
@@ -229,73 +303,19 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 
 	ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
 	env := &bind.Env{Now: tx.Time(), IDs: p.lead, Work: tx.Account().Statement()}
-	var (
-		chunkRows      int
-		readBytes      int
-		writeBytes     int
-		reachedEnd     = true
-		lastTenantID   opt.Val[string]
-		lastPKBytes    []byte
-		backfillWrites []commitrequest.Range
-	)
-	if bytes.Compare(startKey, rowSpan.End) < 0 {
-		scanErr := s.Scan(startKey, rowSpan.End, func(key, value []byte) error {
-			rowSize := int(rowvalue.CountedSize(key, value))
-			if chunkRows >= maxRows || (chunkRows > 0 && (readBytes+rowSize > BackfillTargetReadBytes || writeBytes >= BackfillTargetWriteBytes)) {
-				reachedEnd = false
-				return errBackfillChunkDone
-			}
-			// Record point read on the processed row key so concurrent updates
-			// or deletes abort this chunk cleanly for retry.
-			curVal, exists, gerr := tx.Get(nil, key)
-			if gerr != nil {
-				return gerr
-			}
-			if !exists {
-				return nil
-			}
-			st, derr := ct.DecodeStored(key, curVal)
-			if derr != nil {
-				return derr
-			}
-			row, derr := st.Row(txCellLookup{tx: tx}, backfill.need())
-			if derr != nil {
-				return derr
-			}
-			oldRow := row.Row()
-			kt, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &oldRow)
-			if kerr != nil {
-				return kerr
-			}
-			rewroteRow, wb, werr := backfill.applyRow(tx, &ct, key, curVal, row, kt, pkBytes, dberr.Sprintf("row of table %d", tbl.ID), env)
-			if werr != nil {
-				return werr
-			}
-			if rewroteRow {
-				backfillWrites = append(backfillWrites, commitrequest.Point(bytes.Clone(key)))
-			}
-			chunkRows++
-			readBytes += rowSize
-			writeBytes += wb
-			lastPKBytes = bytes.Clone(pkBytes)
-			if tid, hasTID := kt.ID(); hasTID {
-				lastTenantID = opt.Some(tid)
-			} else {
-				lastTenantID = opt.None[string]()
-			}
-			return nil
-		})
-		if scanErr != nil && !errors.Is(scanErr, errBackfillChunkDone) {
-			return classifyChunkError(scanErr, maxRows)
-		}
+	scanRes, err := scanDDLChunkRows(s, tx, &ct, backfill, env, startKey, rowSpan.End, maxRows)
+	if err != nil {
+		return classifyChunkError(err, maxRows)
 	}
+	reachedEnd := scanRes.reachedEnd
+	backfillWrites := scanRes.backfillWrites
 
-	nextProcessed := processedRows + uint64(chunkRows)
+	nextProcessed := processedRows + uint64(scanRes.chunkRows)
 	var nextCursor jobfmt.ProgressCursor
 	if reachedEnd {
 		nextCursor = jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}
 	} else {
-		nextCursor = jobfmt.CursorAfterRow{TenantID: lastTenantID, PrimaryKey: lastPKBytes}
+		nextCursor = jobfmt.CursorAfterRow{TenantID: scanRes.lastTenantID, PrimaryKey: scanRes.lastPKBytes}
 	}
 	encodedProg, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
 		JobID:         task.JobID,
@@ -545,59 +565,13 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		if nextCursor == nil {
 			ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
 			env := &bind.Env{Now: tx.Time(), IDs: p.lead, Work: tx.Account().Statement()}
-			var (
-				chunkRows   int
-				readBytes   int
-				writeBytes  int
-				reachedEnd  = true
-				lastPKBytes []byte
-			)
-			if bytes.Compare(startKey, endKey) < 0 {
-				scanErr := s.Scan(startKey, endKey, func(key, value []byte) error {
-					rowSize := len(key) + len(value)
-					if chunkRows >= maxRows || (chunkRows > 0 && (readBytes+rowSize > BackfillTargetReadBytes || writeBytes >= BackfillTargetWriteBytes)) {
-						reachedEnd = false
-						return errBackfillChunkDone
-					}
-					curVal, exists, gerr := tx.Get(nil, key)
-					if gerr != nil {
-						return gerr
-					}
-					if !exists {
-						return nil
-					}
-					st, derr := ct.DecodeStored(key, curVal)
-					if derr != nil {
-						return derr
-					}
-					row, derr := st.Row(txCellLookup{tx: tx}, backfill.need())
-					if derr != nil {
-						return derr
-					}
-					oldRow := row.Row()
-					rowKT, pkBytes, kerr := codec.RowKeyTenantAndPK(tbl, &oldRow)
-					if kerr != nil {
-						return kerr
-					}
-					rewroteRow, wb, werr := backfill.applyRow(tx, &ct, key, curVal, row, rowKT, pkBytes, dberr.Sprintf("row of table %d", tbl.ID), env)
-					if werr != nil {
-						return werr
-					}
-					if rewroteRow {
-						backfillWrites = append(backfillWrites, commitrequest.Point(bytes.Clone(key)))
-					}
-					chunkRows++
-					readBytes += rowSize
-					writeBytes += wb
-					lastPKBytes = bytes.Clone(pkBytes)
-					return nil
-				})
-				if scanErr != nil && !errors.Is(scanErr, errBackfillChunkDone) {
-					return classifyChunkError(scanErr, maxRows)
-				}
+			scanRes, serr := scanDDLChunkRows(s, tx, &ct, backfill, env, startKey, endKey, maxRows)
+			if serr != nil {
+				return classifyChunkError(serr, maxRows)
 			}
-			nextProcessed = bucketProcessed + uint64(chunkRows)
-			if reachedEnd {
+			backfillWrites = scanRes.backfillWrites
+			nextProcessed = bucketProcessed + uint64(scanRes.chunkRows)
+			if scanRes.reachedEnd {
 				nextCursor = jobfmt.CursorAfterTenant{TenantID: tenantID}
 				commitCursorKey = nil
 				if !hadCursor {
@@ -606,8 +580,8 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 			} else {
 				encodedCur, eerr := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{
 					StopSeq:       task.Expected.StopSeq,
-					ProcessedRows: tenantDone + uint64(chunkRows),
-					PrimaryKey:    lastPKBytes,
+					ProcessedRows: tenantDone + uint64(scanRes.chunkRows),
+					PrimaryKey:    scanRes.lastPKBytes,
 				})
 				if eerr != nil {
 					return nil, eerr

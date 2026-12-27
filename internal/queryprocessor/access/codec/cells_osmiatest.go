@@ -5,7 +5,6 @@ package codec
 import (
 	"crypto/sha256"
 	"fmt"
-	"math"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -30,10 +29,7 @@ func cellSplitThreshold() int {
 	if hasOverride {
 		return override
 	}
-	if thr := testport.Threshold(math.MaxInt64, smallCellSplitThreshold); thr < math.MaxInt64 {
-		return int(thr)
-	}
-	return 0
+	return int(testport.Threshold(CellMinimum, smallCellSplitThreshold))
 }
 
 // SetCellSplitForTest sets the external cell split threshold in osmiatest

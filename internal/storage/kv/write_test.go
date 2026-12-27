@@ -54,3 +54,31 @@ func TestWriteCallsOnDurableAtTheFlushOfItsBatch(t *testing.T) {
 		t.Errorf("the second Close = %v, want ErrClosed", err)
 	}
 }
+
+// TestWriteOfABatchWithOnlyAFunctionCallsItAtTheFlush writes a batch with no
+// operation and no applied record, only an onDurable function: the function
+// runs once, at the Flush and not before.
+func TestWriteOfABatchWithOnlyAFunctionCallsItAtTheFlush(t *testing.T) {
+	s, _, _ := openOwned(t, vfs.NewMem(), ownerFixed(), nil)
+	var b kv.Batch
+	calls := 0
+	b.SetOnDurable(func() { calls++ })
+	if err := s.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("the function ran %d times before a flush", calls)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("after Flush the function ran %d times, want once", calls)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Errorf("after Close the function ran %d times, want once", calls)
+	}
+}

@@ -141,8 +141,9 @@ import (
 //
 // A write that changes the Store holds the store lock of the Views, calls
 // Write on the Table / State layer, which never waits for a flush, and
-// changes the Store. So a View never waits for a flush. The lock order is the
-// store lock of the Views -> the lock of the Views.
+// changes the Store. So a View never waits for a flush. The store lock of the
+// Views is the lock of the owner around Write, so it comes before the locks of
+// the Table / State layer. It also comes before the lock of the Views.
 
 // columnarDir is the directory of the Columnar Store in the directory of the
 // Machine.

@@ -94,8 +94,9 @@ type Options struct {
 //     the engine or of its snapshots, except a Flush that waits after the
 //     engine broke. Close of a snapshot may run at the same time as Close.
 //
-// Lock order: writeMu -> steps.mu -> spill.mu -> versions.mu -> pinPool.mu /
-// memPool.mu. tables.mu never acquires any of those locks.
+// Lock order: lock of the owner around Write -> writeMu -> steps.mu ->
+// spill.mu -> versions.mu -> pinPool.mu / memPool.mu. tables.mu never
+// acquires any of those locks.
 type Engine struct {
 	fs *disk.FS
 	// path is the directory of the engine.
@@ -331,9 +332,6 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte, onDurable func()) erro
 		if op.Kind == memtable.OpDeleteRange && op.Elapsed < 0 {
 			return fmt.Errorf("the storage engine refused the operation %d of a batch: its elapsed duration %s is negative", i, op.Elapsed)
 		}
-	}
-	if err := e.versions.usable(); err != nil {
-		return err
 	}
 	ranges := slices.ContainsFunc(ops, func(op memtable.Op) bool {
 		return op.Kind == memtable.OpDeleteRange && !op.Range.IsEmpty()

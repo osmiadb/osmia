@@ -347,7 +347,7 @@ type HoldRetry struct {
 
 func (HoldRetry) isFlushBusyResult() {}
 
-// Release ends the hold-slot reservation carried by HoldRetry. It is safe to
+// Release ends the hold slot carried by HoldRetry. It is safe to
 // call multiple times or on a zero HoldRetry.
 func (r HoldRetry) Release() {
 	if r.release != nil {

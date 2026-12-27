@@ -155,10 +155,10 @@ const (
 	// Views stopped, and before the Machine records the error that broke the
 	// layer.
 	StageBrokenReport
-	// StageWriteReserved runs in a write that changes the Columnar Store,
+	// StageBeforeStoreWrite runs in a write that changes the Columnar Store,
 	// before the write takes the store lock of the Views and calls Write on
 	// the Table / State layer.
-	StageWriteReserved
+	StageBeforeStoreWrite
 )
 
 // Options are the options of Open.
@@ -611,10 +611,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 // the Table / State layer releases the hold then. When the write fails, the
 // hold ends at once, and change does not run, so it retired nothing.
 func (m *Machine) writeWithStore(b *kv.Batch, retires bool, change func() error) error {
-	if err := m.tables.Broken(); err != nil {
-		return err
-	}
-	commitStage(StageWriteReserved)
+	commitStage(StageBeforeStoreWrite)
 	m.views.storeMu.Lock()
 	defer m.views.storeMu.Unlock()
 	var onDurable func()

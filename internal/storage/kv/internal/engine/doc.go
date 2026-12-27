@@ -82,7 +82,8 @@
 //
 // Write acquires writeMu and appends the batch to the active memtable without
 // waiting for a flush or for another goroutine other than a concurrent Write.
-// The lock order is Engine.writeMu -> stepGate.mu -> spillGate.mu ->
+// An owner can hold its own lock around Write. The lock order is lock of the
+// owner around Write -> Engine.writeMu -> stepGate.mu -> spillGate.mu ->
 // versionState.mu -> pinPool.mu / memPool.mu.
 //
 // The step slot of the Pool, which Options.AcquireStep gives, is taken by an

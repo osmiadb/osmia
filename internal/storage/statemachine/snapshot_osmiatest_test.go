@@ -587,7 +587,7 @@ func TestMaintainStreamsReturnsZeroDuringInstallDrain(t *testing.T) {
 				drainGate.hook(stage)
 			case statemachine.StageBeforeStreamReclaim:
 				reclaimEntered.Store(true)
-			case statemachine.StageAfterStreamMutate, statemachine.StageAfterTablesWrite, statemachine.StageSnapshotHeld, statemachine.StageBrokenReport, statemachine.StageWriteReserved:
+			case statemachine.StageAfterStreamMutate, statemachine.StageAfterTablesWrite, statemachine.StageSnapshotHeld, statemachine.StageBrokenReport, statemachine.StageBeforeStoreWrite:
 			}
 		})
 		defer statemachine.SetCommitHook(nil)

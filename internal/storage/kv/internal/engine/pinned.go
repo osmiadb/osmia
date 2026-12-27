@@ -105,8 +105,8 @@ type pins struct {
 // the temporary area was ensured during this open, and makes Close wait for
 // any cross-store spill of this Engine to finish before cleanup.
 //
-// Lock order: Engine.writeMu -> owner lock around Insert -> stepGate.mu ->
-// spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
+// Lock order: lock of the owner around Write -> Engine.writeMu ->
+// stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
 // spillGate runs no caller closure while holding mu.
 type spillGate struct {
 	mu sync.Mutex

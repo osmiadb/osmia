@@ -192,7 +192,8 @@ func (b *Batch) DeleteRangeElapsed(lower, upper []byte, elapsed time.Duration) {
 func (b *Batch) SetApplied(record []byte) { b.applied = clone(record) }
 
 // SetOnDurable sets the function that the flush that makes the batch durable
-// calls once after the durable state holds the batch and before AfterFlush.
+// calls once for each Write that takes the batch, after the durable state
+// holds the batch and before AfterFlush.
 // When Write fails, or the Store breaks before that flush, no one calls fn.
 // fn may call Batches, Unflushed, and DurableApplied, and no other method of
 // the Store. fn can be nil.

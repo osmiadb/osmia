@@ -19,8 +19,8 @@ import (
 // monotonic engine clock for one Engine. Every field is guarded by mu so a
 // snapshot observes all of them from one instant.
 //
-// Lock order: Engine.writeMu -> stepGate.mu -> spillGate.mu ->
-// versionState.mu -> pinPool.mu / memPool.mu.
+// Lock order: lock of the owner around Write -> Engine.writeMu ->
+// stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
 // versionState runs no caller closure while holding mu.
 type versionState struct {
 	owner   *Engine

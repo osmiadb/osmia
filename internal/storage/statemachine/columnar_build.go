@@ -723,7 +723,7 @@ func (m *Machine) readMarks(t *colTable) (map[string]*pendingMark, error) {
 // commit changes the projection of the table in memory, writes its keys in
 // one batch, and changes the Store, and reports whether it retired a file.
 // It holds the store lock of the Views only for the write of the batch and
-// the change of the Store, after the write reserved its room.
+// the change of the Store.
 func (in *projInstall) commit() (retired bool, err error) {
 	m, b, t, c := in.m, in.b, in.t, in.m.col
 	add := hashesOf(b.parts)

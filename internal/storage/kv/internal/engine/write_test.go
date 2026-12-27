@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -79,6 +80,44 @@ func TestWriteAfterABreakTakesNoBatch(t *testing.T) {
 	}
 	if called {
 		t.Error("the engine called the function of the refused batch")
+	}
+}
+
+// TestAFreezeDuringAWriteWaitsForItsEnd calls Freeze from the clock of the
+// engine, which a Write with a range deletion reads after it took the active
+// memtable: the memtable stays active for the batch, and is frozen when Write
+// returns.
+func TestAFreezeDuringAWriteWaitsForItsEnd(t *testing.T) {
+	o := options(vfs.NewMem(), testFixed(), nil)
+	live := testTimeline(NewTestClock())
+	now := live.Now
+	var e *Engine
+	armed, frozenInside := false, false
+	live.Now = func() time.Duration {
+		if armed {
+			armed = false
+			if err := e.Freeze(); err != nil {
+				t.Errorf("Freeze inside Write: %v", err)
+			}
+			frozenInside = e.versions.frozen != nil
+		}
+		return now()
+	}
+	o.Timeline = live
+	e = mustOpen(t, o)
+	mustWrite(t, e, "", set("a", "1"))
+	armed = true
+	if err := e.Write([]memtable.Op{memtable.DeleteRange(base.Range{Lower: []byte("b"), Upper: base.UpperAt([]byte("c"))})}, nil, nil); err != nil {
+		t.Fatalf("Write = %v, want no error", err)
+	}
+	if armed {
+		t.Fatal("Write did not read the clock of the engine")
+	}
+	if frozenInside {
+		t.Error("Freeze froze the memtable while a Write inserted into it")
+	}
+	if e.versions.frozen == nil || e.versions.frozen.m.Last() != 2 {
+		t.Error("after Write the memtable with the batch 2 is not frozen")
 	}
 }
 

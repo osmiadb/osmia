@@ -84,6 +84,7 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	h2 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 0x02)}
 	h3 := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 0x01)}
 	dest := testDestinationID(t, 0xab)
+	otherDest := testDestinationID(t, 0xcd)
 	sum := sha256.Sum256([]byte("payload"))
 	var wantHash [16]byte
 	copy(wantHash[:], sum[:16])
@@ -120,7 +121,7 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 		t.Fatalf("ParseDestinationID(%q) = %v, %v; want %v", dest.String(), parsedDest, err, dest)
 	}
 
-	commitKey, err := backupfmt.CommitKey(h1, 42)
+	commitKey, err := backupfmt.CommitKey(dest, h1, 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,11 +132,11 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if !ok {
 		t.Fatalf("ParseHistoryObject(%q) failed", commitKey.String())
 	}
-	if want := (backupfmt.CommitObject{History: h1, Seq: 42}); parsedCommit != want {
+	if want := (backupfmt.CommitObject{Destination: dest, History: h1, Seq: 42}); parsedCommit != want {
 		t.Fatalf("ParseHistoryObject(commit) = %+v, want %+v", parsedCommit, want)
 	}
 
-	walKey, err := backupfmt.WALKey(h1, 9, 3, 11, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 9, 3, 11, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,11 +147,11 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if !ok {
 		t.Fatalf("ParseHistoryObject(%q) failed", walKey.String())
 	}
-	if want := (backupfmt.WALObject{History: h1, Seq: 9, Boot: 3, N: 11, Hash: wantHash}); parsedWAL != want {
+	if want := (backupfmt.WALObject{Destination: dest, History: h1, Seq: 9, Boot: 3, N: 11, Hash: wantHash}); parsedWAL != want {
 		t.Fatalf("ParseHistoryObject(wal) = %+v, want %+v", parsedWAL, want)
 	}
 
-	fileKey, err := backupfmt.FileKey(h1, 3, "shard_2", 12, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 3, "shard_2", 12, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,19 +162,37 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if !ok {
 		t.Fatalf("ParseHistoryObject(%q) failed", fileKey.String())
 	}
-	if want := (backupfmt.FileObject{History: h1, Boot: 3, Shard: "shard_2", N: 12, Hash: wantHash}); parsedFile != want {
+	if want := (backupfmt.FileObject{Destination: dest, History: h1, Boot: 3, Shard: "shard_2", N: 12, Hash: wantHash}); parsedFile != want {
 		t.Fatalf("ParseHistoryObject(file) = %+v, want %+v", parsedFile, want)
 	}
 
+	// DestinationPrefix and HistoryPrefix scope objects cleanly per destination and history.
+	destPfx := backupfmt.DestinationPrefix(dest)
+	if destPfx != "h/"+dest.String()+"/" {
+		t.Fatalf("DestinationPrefix = %q, want %q", destPfx, "h/"+dest.String()+"/")
+	}
+	histPfx := backupfmt.HistoryPrefix(dest, h1)
+	if histPfx != destPfx+"00000000000000000001-"+h1.ID.String()+"/" {
+		t.Fatalf("HistoryPrefix = %q", histPfx)
+	}
+	for _, k := range []backupfmt.ObjectKey{commitKey, walKey, fileKey} {
+		if !strings.HasPrefix(k.String(), destPfx) || !strings.HasPrefix(k.String(), histPfx) {
+			t.Errorf("key %q missing prefix %q or %q", k.String(), destPfx, histPfx)
+		}
+		if strings.HasPrefix(k.String(), backupfmt.DestinationPrefix(otherDest)) {
+			t.Errorf("key %q matched other destination prefix", k.String())
+		}
+	}
+
 	// AfterHistory orders strictly after h1's objects and before h2 and h3.
-	after := backupfmt.AfterHistory(h1)
+	after := backupfmt.AfterHistory(dest, h1)
 	for _, k := range []backupfmt.ObjectKey{commitKey, walKey, fileKey} {
 		if k.String() >= after {
 			t.Errorf("key %q is not before AfterHistory %q", k.String(), after)
 		}
 	}
 	for _, next := range []backupfmt.HistoryRef{h2, h3} {
-		k, err := backupfmt.CommitKey(next, 1)
+		k, err := backupfmt.CommitKey(dest, next, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -192,32 +211,41 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if _, err := backupfmt.ItemKey(2, backupfmt.DestinationID{}); err == nil {
 		t.Error("ItemKey(2, zero) succeeded")
 	}
-	if _, err := backupfmt.CommitKey(backupfmt.HistoryRef{}, 1); err == nil {
+	if _, err := backupfmt.CommitKey(backupfmt.DestinationID{}, h1, 1); err == nil {
+		t.Error("CommitKey accepted zero DestinationID")
+	}
+	if _, err := backupfmt.CommitKey(dest, backupfmt.HistoryRef{}, 1); err == nil {
 		t.Error("CommitKey accepted zero HistoryRef")
 	}
-	if _, err := backupfmt.CommitKey(h1, 0); err == nil {
+	if _, err := backupfmt.CommitKey(dest, h1, 0); err == nil {
 		t.Error("CommitKey accepted seq 0")
 	}
-	if _, err := backupfmt.WALKey(h1, 0, 1, 1, sum); err == nil {
+	if _, err := backupfmt.WALKey(backupfmt.DestinationID{}, h1, 1, 1, 1, sum); err == nil {
+		t.Error("WALKey accepted zero DestinationID")
+	}
+	if _, err := backupfmt.WALKey(dest, h1, 0, 1, 1, sum); err == nil {
 		t.Error("WALKey accepted seq 0")
 	}
-	if _, err := backupfmt.WALKey(h1, 1, 0, 1, sum); err == nil {
+	if _, err := backupfmt.WALKey(dest, h1, 1, 0, 1, sum); err == nil {
 		t.Error("WALKey accepted boot 0")
 	}
-	if _, err := backupfmt.WALKey(h1, 1, 1, 0, sum); err == nil {
+	if _, err := backupfmt.WALKey(dest, h1, 1, 1, 0, sum); err == nil {
 		t.Error("WALKey accepted object seq 0")
 	}
-	if _, err := backupfmt.FileKey(h1, 0, "meta", 1, sum); err == nil {
+	if _, err := backupfmt.FileKey(backupfmt.DestinationID{}, h1, 1, "meta", 1, sum); err == nil {
+		t.Error("FileKey accepted zero DestinationID")
+	}
+	if _, err := backupfmt.FileKey(dest, h1, 0, "meta", 1, sum); err == nil {
 		t.Error("FileKey accepted boot 0")
 	}
-	if _, err := backupfmt.FileKey(h1, 1, "bad", 1, sum); err == nil {
+	if _, err := backupfmt.FileKey(dest, h1, 1, "bad", 1, sum); err == nil {
 		t.Error("FileKey accepted bad shard")
 	}
-	if _, err := backupfmt.FileKey(h1, 1, "meta", 0, sum); err == nil {
+	if _, err := backupfmt.FileKey(dest, h1, 1, "meta", 0, sum); err == nil {
 		t.Error("FileKey accepted object seq 0")
 	}
 
-	h1Prefix := backupfmt.HistoryIndexPrefix(1) + h1.ID.String()
+	h1Prefix := backupfmt.HistoryIndexPrefix(dest, 1) + h1.ID.String()
 	zeroHash := strings.Repeat("0", 32)
 	hHex := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 0xab)}
 	invalid := []string{
@@ -236,9 +264,13 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 		"log/00000000000000000002-" + dest.String() + "-extra",
 		"log/2-" + dest.String(),
 		"log/00000000000000000000-" + dest.String(),
-		"h/00000000000000000000-" + h1.ID.String() + "/main/c/00000000000000000001",
-		"h/00000000000000000001-" + zeroHash + "/main/c/00000000000000000001",
-		"h/00000000000000000001-" + strings.ToUpper(hHex.ID.String()) + "/main/c/00000000000000000001",
+		"h/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + zeroHash + "/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + strings.ToUpper(dest.String()) + "/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + dest.String()[:31] + "/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + dest.String() + "/00000000000000000000-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + dest.String() + "/00000000000000000001-" + zeroHash + "/main/c/00000000000000000001",
+		"h/" + dest.String() + "/00000000000000000001-" + strings.ToUpper(hHex.ID.String()) + "/main/c/00000000000000000001",
 		h1Prefix + "/main/c/00000000000000000000",
 		h1Prefix + "/main/w/00000000000000000000-00000000000000000001-00000000000000000001-" + zeroHash,
 		h1Prefix + "/main/w/00000000000000000001-00000000000000000000-00000000000000000001-" + zeroHash,
@@ -249,7 +281,9 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 		h1Prefix + "/f/00000000000000000001/bad/00000000000000000001-" + zeroHash,
 		h1Prefix + "/unknown/foo",
 		"h/no-slash",
-		"h/nosdash/main/c/00000000000000000001",
+		"h/" + dest.String(),
+		"h/" + dest.String() + "/no-slash",
+		"h/" + dest.String() + "/nosdash/main/c/00000000000000000001",
 	}
 	for _, bad := range invalid {
 		if got, err := backupfmt.ParseObjectKey(bad); err == nil {
@@ -309,13 +343,15 @@ func TestLedgerIDConstructorsRejectZeroAndBadLength(t *testing.T) {
 
 func TestBaseFileObjectRoundTripAndValidation(t *testing.T) {
 	dbID := testDBID(t)
+	dest := testDestinationID(t, 1)
+	otherDest := testDestinationID(t, 2)
 	h := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
 	sum := sha256.Sum256([]byte("kv"))
-	fileKey, err := backupfmt.FileKey(h, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h, 1, 1, 1, sum)
+	walKey, err := backupfmt.WALKey(dest, h, 1, 1, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +379,7 @@ func TestBaseFileObjectRoundTripAndValidation(t *testing.T) {
 	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
 		t.Error("EncodeBaseManifest accepted marker key in BaseFile.Object")
 	}
-	otherShardKey, err := backupfmt.FileKey(h, 1, "global", 1, sum)
+	otherShardKey, err := backupfmt.FileKey(dest, h, 1, "global", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,13 +388,24 @@ func TestBaseFileObjectRoundTripAndValidation(t *testing.T) {
 		t.Error("EncodeBaseManifest accepted file key of another shard")
 	}
 	otherSum := sha256.Sum256([]byte("other"))
-	otherHashKey, err := backupfmt.FileKey(h, 1, "meta", 1, otherSum)
+	otherHashKey, err := backupfmt.FileKey(dest, h, 1, "meta", 1, otherSum)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bad.Files = []backupfmt.BaseFile{{Path: "kv/MANIFEST", SHA256: sum, Size: 2, Object: opt.Some(otherHashKey)}}
 	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
 		t.Error("EncodeBaseManifest accepted file key with mismatched hash")
+	}
+	otherDestKey, err := backupfmt.FileKey(otherDest, h, 1, "meta", 2, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.Files = []backupfmt.BaseFile{
+		{Path: "kv/000001.sst", SHA256: sum, Size: 2, Object: opt.Some(fileKey)},
+		{Path: "kv/MANIFEST", SHA256: sum, Size: 2, Object: opt.Some(otherDestKey)},
+	}
+	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
+		t.Error("EncodeBaseManifest accepted files from different destinations")
 	}
 	rawBad, err := proto.Marshal(&internalv1.BaseManifest{
 		ManifestVersion: backupfmt.ManifestVersion,
@@ -386,6 +433,22 @@ func TestBaseFileObjectRoundTripAndValidation(t *testing.T) {
 	if _, err := backupfmt.DecodeBaseManifest(rawBadHash); err == nil {
 		t.Error("DecodeBaseManifest accepted file key with mismatched hash")
 	}
+	rawBadDest, err := proto.Marshal(&internalv1.BaseManifest{
+		ManifestVersion: backupfmt.ManifestVersion,
+		DatabaseId:      dbIDBytes(dbID),
+		ShardId:         "meta",
+		CheckpointLsn:   5,
+		Files: []*internalv1.BaseFile{
+			{Path: "kv/000001.sst", Sha256: sum[:], Size: 2, Object: fileKey.String()},
+			{Path: "kv/MANIFEST", Sha256: sum[:], Size: 2, Object: otherDestKey.String()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backupfmt.DecodeBaseManifest(rawBadDest); err == nil {
+		t.Error("DecodeBaseManifest accepted files from different destinations")
+	}
 }
 
 func dbIDBytes(id ids.DatabaseID) []byte {
@@ -395,16 +458,17 @@ func dbIDBytes(id ids.DatabaseID) []byte {
 
 func TestLedgerCodecsRoundTrip(t *testing.T) {
 	dbID := testDBID(t)
+	dest := testDestinationID(t, 1)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
 	h2 := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 2)}
 	id1 := testIdentity(t, dbID, 1, 1)
 	id2 := testIdentity(t, dbID, 2, 2)
 	sum := sha256.Sum256([]byte("obj"))
-	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 2, 1, 2, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,6 +576,8 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	dbID := testDBID(t)
 	dbBytes := dbID.Bytes()
+	dest := testDestinationID(t, 1)
+	otherDest := testDestinationID(t, 2)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
 	h1Bytes := h1.ID.Bytes()
 	idBytes := testItemID(t, 1).Bytes()
@@ -519,11 +585,19 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	nonceBytes := testNonce(t, 1).Bytes()
 	cid := testCommitID(t, "c1").Bytes()
 	sum := sha256.Sum256([]byte("obj"))
-	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 2, 1, 2, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDestFileKey, err := backupfmt.FileKey(otherDest, h1, 1, "global", 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDestWALKey, err := backupfmt.WALKey(otherDest, h1, 2, 1, 3, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +683,7 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		})
 	}
 
-	otherShardFileKey, err := backupfmt.FileKey(h1, 1, "global", 1, sum)
+	otherShardFileKey, err := backupfmt.FileKey(dest, h1, 1, "global", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +728,39 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 			m.Restorable = new(false)
 			m.Bases = &internalv1.LedgerCommit_NewState{NewState: &internalv1.BaseState{}}
 		},
-		"base wrong shard":        func(m *internalv1.LedgerCommit) { m.GetNewState().Bases[0].Manifest = otherShardFileKey.String() },
+		"base wrong shard": func(m *internalv1.LedgerCommit) { m.GetNewState().Bases[0].Manifest = otherShardFileKey.String() },
+		"base mismatched destination": func(m *internalv1.LedgerCommit) {
+			ns := m.GetNewState()
+			ns.Bases = append(ns.Bases, &internalv1.ShardBase{
+				ShardId: "global", CheckpointLsn: new(uint64(1)), CutTimeUnixNano: new(int64(5)),
+				Manifest: otherDestFileKey.String(), LiveBytes: new(uint64(10)),
+				WalFrom: &internalv1.LogPlace{History: 1, Seq: 1}, TakenAtUnixNano: new(int64(6)),
+			})
+		},
+		"base mismatched destination without wal": func(m *internalv1.LedgerCommit) {
+			m.Wal = nil
+			ns := m.GetNewState()
+			ns.Bases = append(ns.Bases, &internalv1.ShardBase{
+				ShardId: "global", CheckpointLsn: new(uint64(1)), CutTimeUnixNano: new(int64(5)),
+				Manifest: otherDestFileKey.String(), LiveBytes: new(uint64(10)),
+				WalFrom: &internalv1.LogPlace{History: 1, Seq: 1}, TakenAtUnixNano: new(int64(6)),
+			})
+		},
+		"wal and base different destinations": func(m *internalv1.LedgerCommit) {
+			k, err := backupfmt.FileKey(otherDest, h1, 1, "meta", 1, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.GetNewState().Bases[0].Manifest = k.String()
+		},
+		"wal mismatched destination": func(m *internalv1.LedgerCommit) {
+			m.Wal = append(m.Wal, &internalv1.CommitWal{ShardId: "global", FirstLsn: 1, LastLsn: 1, Payload: &internalv1.CommitWal_Object{Object: otherDestWALKey.String()}})
+		},
+		"wal mismatched destination without bases": func(m *internalv1.LedgerCommit) {
+			m.Restorable = new(false)
+			m.Bases = &internalv1.LedgerCommit_NoBases{NoBases: &internalv1.NoBases{}}
+			m.Wal = append(m.Wal, &internalv1.CommitWal{ShardId: "global", FirstLsn: 1, LastLsn: 1, Payload: &internalv1.CommitWal_Object{Object: otherDestWALKey.String()}})
+		},
 		"last_restorable >= self": func(m *internalv1.LedgerCommit) { m.LastRestorable = &internalv1.LogPlace{History: 1, Seq: 2} },
 		"end missing lsn":         func(m *internalv1.LedgerCommit) { m.Ends[0].Lsn = nil },
 		"end missing wal_bytes":   func(m *internalv1.LedgerCommit) { m.Ends[0].WalBytesSinceBase = nil },
@@ -665,14 +771,14 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		},
 		"wal wrong history index": func(m *internalv1.LedgerCommit) {
 			wrongHist := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 2)}
-			k, err := backupfmt.WALKey(wrongHist, 2, 1, 2, sum)
+			k, err := backupfmt.WALKey(dest, wrongHist, 2, 1, 2, sum)
 			if err != nil {
 				t.Fatal(err)
 			}
 			m.Wal[0].Payload = &internalv1.CommitWal_Object{Object: k.String()}
 		},
 		"wal wrong seq": func(m *internalv1.LedgerCommit) {
-			k, err := backupfmt.WALKey(h1, 3, 1, 2, sum)
+			k, err := backupfmt.WALKey(dest, h1, 3, 1, 2, sum)
 			if err != nil {
 				t.Fatal(err)
 			}

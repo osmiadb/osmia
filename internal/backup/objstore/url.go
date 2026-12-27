@@ -2,9 +2,11 @@ package objstore
 
 import (
 	"cmp"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -74,9 +76,12 @@ func parseDestination(rawURL string) (destSpec, error) {
 }
 
 // Name returns a canonical string identifying the destination of rawURL
-// without credentials. A file:// destination uses its cleaned absolute path
-// with no trailing slash (except "/"). An s3:// destination includes its
-// bucket, prefix without trailing slash, endpoint, and region.
+// without credentials. Two valid destinations produce the same Name if and
+// only if they resolve to the same store root: the cleaned absolute path for
+// file://, or the bucket, prefix as prepended to object keys, endpoint (with
+// trailing slashes trimmed), and region for s3://. Every part is quoted with
+// strconv.Quote so delimiters inside a value cannot collide with another
+// destination.
 func Name(rawURL string, lookup func(string) (string, bool)) (string, error) {
 	if lookup == nil {
 		lookup = func(string) (string, bool) { return "", false }
@@ -91,18 +96,16 @@ func Name(rawURL string, lookup func(string) (string, bool)) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		base := "s3://" + d.bucket
-		if p := strings.TrimSuffix(d.prefix, "/"); p != "" {
-			base += "/" + p
-		}
 		endpoint = strings.TrimRight(endpoint, "/")
 		region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
-		if endpoint == "" && region == "" {
-			return base, nil
-		}
-		return base + " endpoint=" + endpoint + " region=" + region, nil
+		return fmt.Sprintf("s3 bucket=%s prefix=%s endpoint=%s region=%s",
+			strconv.Quote(d.bucket),
+			strconv.Quote(d.prefix),
+			strconv.Quote(endpoint),
+			strconv.Quote(region),
+		), nil
 	case fileDest:
-		return "file://" + d.dir, nil
+		return "file dir=" + strconv.Quote(d.dir), nil
 	default:
 		return "", &ConfigError{msg: "backup url: unsupported destination scheme"}
 	}

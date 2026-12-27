@@ -171,14 +171,15 @@ func writeTakeover(t *testing.T, store objstore.Store, own ids.DatabaseHistory, 
 		t.Fatal("missing last item")
 	}
 	idx := last.Index
+	destID := storeDestID(t, store)
 	parentHist := last.Item.ItemCurrent()
 	end, err := lastOf(t.Context(), store, 0, func(n uint64) (backupfmt.ObjectKey, error) {
-		return backupfmt.CommitKey(parentHist, backupfmt.CommitSeq(n))
+		return backupfmt.CommitKey(destID, parentHist, backupfmt.CommitSeq(n))
 	})
 	if err != nil || end == 0 {
 		t.Fatalf("parent end = %d, %v", end, err)
 	}
-	parentCommitOpt, err := ReadCommit(t.Context(), store, parentHist, backupfmt.CommitSeq(end))
+	parentCommitOpt, err := ReadCommit(t.Context(), store, destID, parentHist, backupfmt.CommitSeq(end))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,8 +366,9 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			}
 			it, _ := itOpt.Get()
 			hist := it.Item.ItemCurrent()
+			destID := storeDestID(t, store)
 			for seq := range uint64(3) {
-				key, err := backupfmt.CommitKey(hist, backupfmt.CommitSeq(seq+1))
+				key, err := backupfmt.CommitKey(destID, hist, backupfmt.CommitSeq(seq+1))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -383,11 +385,12 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			}
 			it, _ := itOpt.Get()
 			hist := it.Item.ItemCurrent()
-			key, err := backupfmt.CommitKey(hist, 3)
+			destID := storeDestID(t, store)
+			key, err := backupfmt.CommitKey(destID, hist, 3)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cOpt, err := ReadCommit(t.Context(), store, hist, 3)
+			cOpt, err := ReadCommit(t.Context(), store, destID, hist, 3)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1111,23 +1114,36 @@ func TestNewWALRequiresReadyAndCommitChecksWALPlace(t *testing.T) {
 	if !ok {
 		t.Fatal("missing known item")
 	}
+	destID, err := l.destinationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDest := backupfmt.DestinationIDOf(itemID(t, 0xfe))
+	if otherDest == destID {
+		otherDest = backupfmt.DestinationIDOf(itemID(t, 0xfd))
+	}
 	hist := known.Item.ItemCurrent()
-	wrongSeqKey, err := backupfmt.WALKey(hist, 2, 1, 1, sum)
+	wrongSeqKey, err := backupfmt.WALKey(destID, hist, 2, 1, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongHistIdxKey, err := backupfmt.WALKey(backupfmt.HistoryRef{Index: 2, ID: historyID(t, 2)}, 3, 1, 1, sum)
+	wrongHistIdxKey, err := backupfmt.WALKey(destID, backupfmt.HistoryRef{Index: 2, ID: historyID(t, 2)}, 3, 1, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongHistIDKey, err := backupfmt.WALKey(backupfmt.HistoryRef{Index: hist.Index, ID: historyID(t, 9)}, 3, 1, 1, sum)
+	wrongHistIDKey, err := backupfmt.WALKey(destID, backupfmt.HistoryRef{Index: hist.Index, ID: historyID(t, 9)}, 3, 1, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongDestKey, err := backupfmt.WALKey(otherDest, hist, 3, 1, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]backupfmt.ObjectKey{
-		"wrong_seq":           wrongSeqKey,
-		"wrong_history_index": wrongHistIdxKey,
-		"wrong_history_id":    wrongHistIDKey,
+		"wrong_seq":            wrongSeqKey,
+		"wrong_history_index":  wrongHistIdxKey,
+		"wrong_history_id":     wrongHistIDKey,
+		"wrong_destination_id": wrongDestKey,
 	} {
 		err := l.Commit(t.Context(), CommitInput{
 			CutTime: 2,
@@ -1136,6 +1152,20 @@ func TestNewWALRequiresReadyAndCommitChecksWALPlace(t *testing.T) {
 		if err == nil {
 			t.Errorf("Commit accepted ObjectWAL with %s (%q)", name, key.String())
 		}
+	}
+	wrongBaseKey, err := backupfmt.FileKey(otherDest, hist, 1, "meta", 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Commit(t.Context(), CommitInput{
+		CutTime:    2,
+		Restorable: true,
+		NewState: opt.Some(backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+			ShardID: "meta", CheckpointLSN: 1, CutTime: 2, Manifest: wrongBaseKey,
+			WalFrom: backupfmt.Place{History: hist.Index, Seq: 1}, TakenAt: 2,
+		}}}),
+	}); err == nil {
+		t.Errorf("Commit accepted NewState manifest with wrong destination ID (%q)", wrongBaseKey.String())
 	}
 	goodKey, err := l.NewWAL(sum)
 	if err != nil {
@@ -1641,7 +1671,11 @@ func TestLastStripsInlineWALFrames(t *testing.T) {
 		t.Fatalf("Last() inline WAL = %#v, want empty frames", last.Commit.WAL[0].Payload)
 	}
 	known, _ := l.Item()
-	storedOpt, err := ReadCommit(t.Context(), store, known.Item.ItemCurrent(), 2)
+	destID, err := l.destinationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedOpt, err := ReadCommit(t.Context(), store, destID, known.Item.ItemCurrent(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1889,7 +1923,11 @@ func TestPreFirstCommitCopyRefusedWithoutWrites(t *testing.T) {
 	if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 2}, 10); err != nil {
 		t.Fatal(err)
 	}
-	k1, err := backupfmt.CommitKey(backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()}, 1)
+	destID, err := l.destinationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := backupfmt.CommitKey(destID, backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2476,5 +2514,100 @@ func TestReplacedLog1WithMismatchedDestinationIDIsLost(t *testing.T) {
 	}
 	if _, err := openLedger(t, store, d, own, "test://x"); !isLostErr(err) {
 		t.Fatalf("Boot with mismatched log/1 ID = %T (%v), want *LostError", err, err)
+	}
+}
+
+func TestDeletePreviousGeneration(t *testing.T) {
+	ctx := t.Context()
+	s, own := objstore.NewMem(), identity(t, 1, 1, 1)
+	l := mustOpen(t, s, &dir{}, own)
+	oldDest, err := l.destinationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist, err := l.currentHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := backupfmt.CommitKey(oldDest, hist, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit(t, l, 10)
+	st := testBaseState(t, l, 10)
+	st.Bases[0].WalFrom = backupfmt.Place{History: 1, Seq: 2}
+	if err := l.Commit(ctx, CommitInput{CutTime: 11, Restorable: true, NewState: opt.Some(st)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(ctx, now, backupfmt.Floor{Closed: st.Bases[0].WalFrom, Oldest: backupfmt.Place{History: 1, Seq: 3}, OldestTime: 11}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Commit(ctx, CommitInput{CutTime: 12, Restorable: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Look(ctx); err != nil {
+		t.Fatal(err)
+	}
+	objects, err := s.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range objects {
+		if err := s.Delete(ctx, o.Key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newDir := &dir{}
+	n, err := openLedger(t, s, newDir, own, "test://fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDest, err := n.destinationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newDest == oldDest {
+		t.Fatal("fresh destination reused old DestinationID")
+	}
+	commit(t, n, 20)
+	newState := testBaseState(t, n, 20)
+	if err := n.Commit(ctx, CommitInput{CutTime: 21, Restorable: true, NewState: opt.Some(newState)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Close(ctx, now, backupfmt.Floor{Closed: newState.Bases[0].WalFrom, Oldest: backupfmt.Place{History: 1, Seq: 3}, OldestTime: 21}, 10); err != nil {
+		t.Fatal(err)
+	}
+	before, err := ReadHistory(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := before.Head(ctx)
+	if err != nil || !head.Commit.Commit.Restorable {
+		t.Fatalf("no restorable head before late delete: %v", err)
+	}
+	if err := n.Look(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Late delete of commit 1 from the previous generation arrives after the
+	// new destination with the same database and history is already running.
+	if err := s.Delete(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openLedger(t, s, newDir, own, "test://fresh"); err != nil {
+		t.Fatalf("old delete %q broke boot: %v", first.String(), err)
+	}
+	h, err := ReadHistory(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err = h.Head(ctx)
+	if err != nil {
+		t.Fatalf("Head after old delete: %v", err)
+	}
+	if _, err := h.Find(ctx, backupfmt.Place{History: 1, Seq: 1}); err != nil {
+		t.Fatalf("Find(1, 1) after old delete: %v", err)
+	}
+	if err := h.Range(ctx, h.Segments[0].First, head, func(backupfmt.HistoryRef, Commit) error { return nil }); err != nil {
+		t.Fatalf("Range after old delete: %v", err)
 	}
 }

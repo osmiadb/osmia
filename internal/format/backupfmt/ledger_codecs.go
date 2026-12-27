@@ -424,31 +424,39 @@ func decodeLogItemMsg(msg *internalv1.LogItem) (Item, error) {
 	}
 }
 
-func validateBaseState(st BaseState) error {
+func validateBaseState(st BaseState) (opt.Val[DestinationID], error) {
+	var dest opt.Val[DestinationID]
 	for i, b := range st.Bases {
 		if !shardmap.IsValidShardID(b.ShardID) {
-			return fmt.Errorf("base %d: shard ID %q is not a canonical shard ID", i, b.ShardID)
+			return opt.None[DestinationID](), fmt.Errorf("base %d: shard ID %q is not a canonical shard ID", i, b.ShardID)
 		}
 		parsed, ok := ParseHistoryObject(b.Manifest)
 		if !ok {
-			return fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
 		}
 		fileObj, isFile := parsed.(FileObject)
 		if !isFile {
-			return fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
 		}
 		if fileObj.Shard != b.ShardID {
-			return fmt.Errorf("base %d: manifest key shard %q does not match shard %q", i, fileObj.Shard, b.ShardID)
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key shard %q does not match shard %q", i, fileObj.Shard, b.ShardID)
 		}
+		if want, hasWant := dest.Get(); hasWant && fileObj.Destination != want {
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key destination %s does not match %s", i, fileObj.Destination, want)
+		}
+		dest = opt.Some(fileObj.Destination)
 		if err := b.WalFrom.Validate(); err != nil {
-			return fmt.Errorf("base %d wal_from: %w", i, err)
+			return opt.None[DestinationID](), fmt.Errorf("base %d wal_from: %w", i, err)
 		}
 	}
-	return checkNoDuplicate(len(st.Bases), func(i, j int) int {
+	if err := checkNoDuplicate(len(st.Bases), func(i, j int) int {
 		return cmp.Compare(st.Bases[i].ShardID, st.Bases[j].ShardID)
 	}, func(i int) string {
 		return fmt.Sprintf("duplicate base shard ID %q", st.Bases[i].ShardID)
-	})
+	}); err != nil {
+		return opt.None[DestinationID](), err
+	}
+	return dest, nil
 }
 
 func validateCommit(c Commit) error {
@@ -499,6 +507,7 @@ func validateCommit(c Commit) error {
 	}); err != nil {
 		return err
 	}
+	var dest opt.Val[DestinationID]
 	for i, w := range c.WAL {
 		if !shardmap.IsValidShardID(w.ShardID) {
 			return fmt.Errorf("wal %d: shard ID %q is not a canonical shard ID", i, w.ShardID)
@@ -523,6 +532,10 @@ func validateCommit(c Commit) error {
 			if walObj.History.Index != c.Place.History || walObj.Seq != c.Place.Seq {
 				return fmt.Errorf("wal %d: object key %q belongs to history %d commit %d, not history %d commit %d", i, p.Key.String(), walObj.History.Index, walObj.Seq, c.Place.History, c.Place.Seq)
 			}
+			if want, hasWant := dest.Get(); hasWant && walObj.Destination != want {
+				return fmt.Errorf("wal %d: object key destination %s does not match %s", i, walObj.Destination, want)
+			}
+			dest = opt.Some(walObj.Destination)
 		case nil:
 			return fmt.Errorf("wal %d: payload is missing", i)
 		default:
@@ -538,8 +551,14 @@ func validateCommit(c Commit) error {
 		if len(b.State.Bases) == 0 {
 			return errors.New("new_state has no bases")
 		}
-		if err := validateBaseState(b.State); err != nil {
+		baseDest, err := validateBaseState(b.State)
+		if err != nil {
 			return err
+		}
+		if bd, hasBD := baseDest.Get(); hasBD {
+			if want, hasWant := dest.Get(); hasWant && bd != want {
+				return fmt.Errorf("new_state: manifest key destination %s does not match commit WAL destination %s", bd, want)
+			}
 		}
 	case BasesAt:
 		if b.Seq == 0 || b.Seq >= c.Place.Seq {

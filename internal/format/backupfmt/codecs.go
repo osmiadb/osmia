@@ -212,6 +212,7 @@ func validateBaseManifest(m BaseManifest) error {
 	if m.Generation > MaxBaseGen {
 		return fmt.Errorf("generation %d exceeds max %d", m.Generation, MaxBaseGen)
 	}
+	var dest opt.Val[DestinationID]
 	for i, f := range m.Files {
 		if err := validateBaseFilePath(f.Path); err != nil {
 			return fmt.Errorf("file %d: %w", i, err)
@@ -231,6 +232,10 @@ func validateBaseManifest(m BaseManifest) error {
 			if !bytes.Equal(fileObj.Hash[:], f.SHA256[:16]) {
 				return fmt.Errorf("file %d: object key hash %x does not match file sha256 prefix %x", i, fileObj.Hash, f.SHA256[:16])
 			}
+			if want, hasWant := dest.Get(); hasWant && fileObj.Destination != want {
+				return fmt.Errorf("file %d: object key destination %s does not match %s", i, fileObj.Destination, want)
+			}
+			dest = opt.Some(fileObj.Destination)
 		}
 	}
 	return checkNoDuplicate(len(m.Files), func(i, j int) int {

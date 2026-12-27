@@ -748,11 +748,15 @@ func (l *Ledger) setLast(ctx context.Context, c Commit) error {
 		l.state = backupfmt.BaseState{}
 	case backupfmt.BasesAt:
 		if !l.hasCachedBases(c.Commit.Place.History, b.Seq) {
+			destID, err := l.destinationID()
+			if err != nil {
+				return err
+			}
 			hist, err := l.currentHistory()
 			if err != nil {
 				return err
 			}
-			st, err := StateOf(ctx, l.store, hist, c)
+			st, err := StateOf(ctx, l.store, destID, hist, c)
 			if err != nil {
 				return err
 			}
@@ -791,11 +795,15 @@ func (l *Ledger) hasCachedBases(histIndex backupfmt.LogIndex, seq backupfmt.Comm
 }
 
 func (l *Ledger) read(ctx context.Context, seq backupfmt.CommitSeq) (opt.Val[Commit], error) {
+	destID, err := l.destinationID()
+	if err != nil {
+		return opt.None[Commit](), err
+	}
 	hist, err := l.currentHistory()
 	if err != nil {
 		return opt.None[Commit](), err
 	}
-	return ReadCommit(ctx, l.store, hist, seq)
+	return ReadCommit(ctx, l.store, destID, hist, seq)
 }
 
 // Commit writes in as the next commit. After an error, the caller runs Settle
@@ -867,7 +875,11 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 		Bases:            bases,
 		Nonce:            nonce,
 	}
-	if err := checkCommitWALHistory(hist, c); err != nil {
+	destID, err := l.destinationID()
+	if err != nil {
+		return 0, err
+	}
+	if err := checkCommitObjects(destID, hist, c); err != nil {
 		return 0, err
 	}
 	payload, err := backupfmt.EncodeCommit(c)
@@ -928,7 +940,11 @@ func (l *Ledger) Settle(ctx context.Context) error {
 	if lc, hasLast := cur.LastCommit.Get(); hasLast {
 		seq = lc.Seq + 1
 	}
-	key, err := backupfmt.CommitKey(hist, seq)
+	destID, err := l.destinationID()
+	if err != nil {
+		return err
+	}
+	key, err := backupfmt.CommitKey(destID, hist, seq)
 	if err != nil {
 		return err
 	}
@@ -1197,8 +1213,12 @@ func (l *Ledger) NewFile(shard ids.ShardID, sum [32]byte) (backupfmt.ObjectKey, 
 	if err != nil {
 		return backupfmt.ObjectKey{}, err
 	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, err
+	}
 	l.objects++
-	return backupfmt.FileKey(hist, bootSeq, shard, l.objects, sum)
+	return backupfmt.FileKey(destID, hist, bootSeq, shard, l.objects, sum)
 }
 
 // NewWAL returns a unique object key for external WAL of the next commit.
@@ -1213,8 +1233,12 @@ func (l *Ledger) NewWAL(sum [32]byte) (backupfmt.ObjectKey, error) {
 	if err != nil {
 		return backupfmt.ObjectKey{}, err
 	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, err
+	}
 	l.objects++
-	return backupfmt.WALKey(hist, made+1, bootSeq, l.objects, sum)
+	return backupfmt.WALKey(destID, hist, made+1, bootSeq, l.objects, sum)
 }
 
 // History returns a History reader anchored at this ledger's current log item

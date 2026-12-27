@@ -12,6 +12,7 @@ import (
 )
 
 func FuzzParseHistoryObject(f *testing.F) {
+	dest := backupfmt.DestinationIDOf(testItemID(f, 1))
 	h := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 0x11)}
 	sum := sha256.Sum256([]byte("obj"))
 	seed := func(k backupfmt.ObjectKey, err error) {
@@ -21,12 +22,14 @@ func FuzzParseHistoryObject(f *testing.F) {
 		f.Add(k.String())
 	}
 	seed(backupfmt.FirstItemKey(), nil)
-	seed(backupfmt.ItemKey(2, backupfmt.DestinationIDOf(testItemID(f, 1))))
-	seed(backupfmt.CommitKey(h, 42))
-	seed(backupfmt.WALKey(h, 9, 3, 11, sum))
-	seed(backupfmt.FileKey(h, 3, "meta", 12, sum))
+	seed(backupfmt.ItemKey(2, dest))
+	seed(backupfmt.CommitKey(dest, h, 42))
+	seed(backupfmt.WALKey(dest, h, 9, 3, 11, sum))
+	seed(backupfmt.FileKey(dest, h, 3, "meta", 12, sum))
 	f.Add("")
-	f.Add("h/00000000000000000000-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Add("h/00000000000000000001-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Add("h/00000000000000000000000000000000/00000000000000000001-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Add("h/" + dest.String() + "/00000000000000000000-01000000000000000000000000000000/main/c/00000000000000000001")
 	f.Fuzz(func(t *testing.T, s string) {
 		var key backupfmt.ObjectKey
 		var err error
@@ -44,15 +47,15 @@ func FuzzParseHistoryObject(f *testing.F) {
 		var rebuilt backupfmt.ObjectKey
 		switch o := obj.(type) {
 		case backupfmt.CommitObject:
-			rebuilt, err = backupfmt.CommitKey(o.History, o.Seq)
+			rebuilt, err = backupfmt.CommitKey(o.Destination, o.History, o.Seq)
 		case backupfmt.WALObject:
 			var full [32]byte
 			copy(full[:16], o.Hash[:])
-			rebuilt, err = backupfmt.WALKey(o.History, o.Seq, o.Boot, o.N, full)
+			rebuilt, err = backupfmt.WALKey(o.Destination, o.History, o.Seq, o.Boot, o.N, full)
 		case backupfmt.FileObject:
 			var full [32]byte
 			copy(full[:16], o.Hash[:])
-			rebuilt, err = backupfmt.FileKey(o.History, o.Boot, o.Shard, o.N, full)
+			rebuilt, err = backupfmt.FileKey(o.Destination, o.History, o.Boot, o.Shard, o.N, full)
 		}
 		if err != nil {
 			t.Fatalf("rebuild key: %v", err)
@@ -105,13 +108,14 @@ func FuzzDecodeLogItem(f *testing.F) {
 }
 
 func FuzzDecodeCommit(f *testing.F) {
+	dest := backupfmt.DestinationIDOf(testItemID(f, 1))
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 1)}
 	sum := sha256.Sum256([]byte("obj"))
-	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 1, "meta", 1, sum)
 	if err != nil {
 		f.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 2, 1, 2, sum)
 	if err != nil {
 		f.Fatal(err)
 	}

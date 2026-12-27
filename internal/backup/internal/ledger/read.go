@@ -38,9 +38,10 @@ func readItemAt(ctx context.Context, store objstore.Reader, key backupfmt.Object
 	return opt.Some(backupfmt.KnownItem{Index: index, Item: it}), nil
 }
 
-// ReadCommit returns commit seq of hist, or None when that number is free.
-func ReadCommit(ctx context.Context, store objstore.Reader, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) (opt.Val[Commit], error) {
-	key, err := backupfmt.CommitKey(hist, seq)
+// ReadCommit returns commit seq of hist under destID, or None when that number
+// is free.
+func ReadCommit(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) (opt.Val[Commit], error) {
+	key, err := backupfmt.CommitKey(destID, hist, seq)
 	if err != nil {
 		return opt.None[Commit](), err
 	}
@@ -55,13 +56,13 @@ func ReadCommit(ctx context.Context, store objstore.Reader, hist backupfmt.Histo
 	if c.Place.Seq != seq || c.Place.History != hist.Index {
 		return opt.None[Commit](), fmt.Errorf("object %s holds commit for %v", key.IdentName(), c.Place)
 	}
-	if err := checkCommitWALHistory(hist, c); err != nil {
+	if err := checkCommitObjects(destID, hist, c); err != nil {
 		return opt.None[Commit](), fmt.Errorf("object %s: %w", key.IdentName(), err)
 	}
 	return opt.Some(Commit{Commit: c, ID: id}), nil
 }
 
-func checkCommitWALHistory(hist backupfmt.HistoryRef, c backupfmt.Commit) error {
+func checkCommitObjects(destID backupfmt.DestinationID, hist backupfmt.HistoryRef, c backupfmt.Commit) error {
 	for i, w := range c.WAL {
 		obj, ok := w.Payload.(backupfmt.ObjectWAL)
 		if !ok {
@@ -72,8 +73,25 @@ func checkCommitWALHistory(hist backupfmt.HistoryRef, c backupfmt.Commit) error 
 			return fmt.Errorf("wal %d: object key %s is not a WAL key", i, obj.Key.IdentName())
 		}
 		walObj, isWAL := parsed.(backupfmt.WALObject)
-		if !isWAL || walObj.History != hist || walObj.Seq != c.Place.Seq {
-			return fmt.Errorf("wal %d: object key %s does not belong to history %d commit %d", i, obj.Key.IdentName(), hist.Index, c.Place.Seq)
+		if !isWAL || walObj.Destination != destID || walObj.History != hist || walObj.Seq != c.Place.Seq {
+			return fmt.Errorf("wal %d: object key %s does not belong to destination %s history %d commit %d", i, obj.Key.IdentName(), destID, hist.Index, c.Place.Seq)
+		}
+	}
+	if nb, ok := c.Bases.(backupfmt.NewBases); ok {
+		return checkBaseStateDestination(destID, nb.State)
+	}
+	return nil
+}
+
+func checkBaseStateDestination(destID backupfmt.DestinationID, st backupfmt.BaseState) error {
+	for i, b := range st.Bases {
+		parsed, ok := backupfmt.ParseHistoryObject(b.Manifest)
+		if !ok {
+			return fmt.Errorf("base %d: manifest key %s is not a base file key", i, b.Manifest.IdentName())
+		}
+		fileObj, isFile := parsed.(backupfmt.FileObject)
+		if !isFile || fileObj.Destination != destID {
+			return fmt.Errorf("base %d: manifest key %s does not belong to destination %s", i, b.Manifest.IdentName(), destID)
 		}
 	}
 	return nil
@@ -194,25 +212,28 @@ func lastItemFrom(ctx context.Context, store objstore.Reader, first backupfmt.Kn
 	return last, nil
 }
 
-// StateOf returns the newest base state after commit c of hist.
-func StateOf(ctx context.Context, store objstore.Reader, hist backupfmt.HistoryRef, c Commit) (backupfmt.BaseState, error) {
+// StateOf returns the newest base state after commit c of hist under destID.
+func StateOf(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, c Commit) (backupfmt.BaseState, error) {
 	switch b := c.Commit.Bases.(type) {
 	case backupfmt.NewBases:
+		if err := checkBaseStateDestination(destID, b.State); err != nil {
+			return backupfmt.BaseState{}, err
+		}
 		return b.State, nil
 	case backupfmt.NoBases:
 		return backupfmt.BaseState{}, nil
 	case backupfmt.BasesAt:
-		sOpt, err := ReadCommit(ctx, store, hist, b.Seq)
+		sOpt, err := ReadCommit(ctx, store, destID, hist, b.Seq)
 		if err != nil {
 			return backupfmt.BaseState{}, err
 		}
 		s, ok := sOpt.Get()
 		if !ok {
-			return backupfmt.BaseState{}, missingCommit(hist, b.Seq)
+			return backupfmt.BaseState{}, missingCommit(destID, hist, b.Seq)
 		}
 		nb, ok := s.Commit.Bases.(backupfmt.NewBases)
 		if !ok {
-			return backupfmt.BaseState{}, fmt.Errorf("commit %s has no new base state", commitKeyName(hist, b.Seq))
+			return backupfmt.BaseState{}, fmt.Errorf("commit %s has no new base state", commitKeyName(destID, hist, b.Seq))
 		}
 		return nb.State, nil
 	default:
@@ -220,16 +241,16 @@ func StateOf(ctx context.Context, store objstore.Reader, hist backupfmt.HistoryR
 	}
 }
 
-func commitKeyName(hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) string {
-	k, err := backupfmt.CommitKey(hist, seq)
+func commitKeyName(destID backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) string {
+	k, err := backupfmt.CommitKey(destID, hist, seq)
 	if err != nil {
-		return fmt.Sprintf("h/%d-%s/main/c/%d", hist.Index, hist.ID, seq)
+		return fmt.Sprintf("h/%s/%d-%s/main/c/%d", destID, hist.Index, hist.ID, seq)
 	}
 	return k.IdentName()
 }
 
-func missingCommit(hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) error {
-	return fmt.Errorf("%s: %w", commitKeyName(hist, seq), objstore.ErrNotFound)
+func missingCommit(destID backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) error {
+	return fmt.Errorf("%s: %w", commitKeyName(destID, hist, seq), objstore.ErrNotFound)
 }
 
 // Segment is the open range of commits in one history column.
@@ -292,7 +313,7 @@ func ReadHistory(ctx context.Context, store objstore.Reader) (*History, error) {
 		hist := it.ItemCurrent()
 		first := firstOpen(it, hist.Index)
 		end, err := lastOf(ctx, store, uint64(first-1), func(n uint64) (backupfmt.ObjectKey, error) {
-			return backupfmt.CommitKey(hist, backupfmt.CommitSeq(n))
+			return backupfmt.CommitKey(destID, hist, backupfmt.CommitSeq(n))
 		})
 		if err != nil {
 			return nil, err
@@ -370,13 +391,13 @@ func (h *History) LoadAll(ctx context.Context) error {
 }
 
 func (h *History) read(ctx context.Context, s Segment, seq backupfmt.CommitSeq) (Commit, error) {
-	cOpt, err := ReadCommit(ctx, h.store, s.History, seq)
+	cOpt, err := ReadCommit(ctx, h.store, h.Destination, s.History, seq)
 	if err != nil {
 		return Commit{}, err
 	}
 	c, ok := cOpt.Get()
 	if !ok {
-		return Commit{}, missingCommit(s.History, seq)
+		return Commit{}, missingCommit(h.Destination, s.History, seq)
 	}
 	return c, nil
 }
@@ -422,7 +443,7 @@ func (h *History) Find(ctx context.Context, place backupfmt.Place) (At, error) {
 		}
 		if s := h.Segments[i]; s.History.Index == place.History {
 			if place.Seq < s.First || place.Seq > s.End {
-				return At{}, fmt.Errorf("commit %s is outside open range %d..%d: %w", commitKeyName(s.History, place.Seq), s.First, s.End, objstore.ErrNotFound)
+				return At{}, fmt.Errorf("commit %s is outside open range %d..%d: %w", commitKeyName(h.Destination, s.History, place.Seq), s.First, s.End, objstore.ErrNotFound)
 			}
 			c, err := h.read(ctx, s, place.Seq)
 			if err != nil {
@@ -545,7 +566,7 @@ func (h *History) OldestTime(ctx context.Context, closed opt.Val[backupfmt.Place
 	s := h.Segments[oldest.Segment]
 	place := oldest.Commit.Commit.Place
 	if place.History != s.History.Index || place.Seq < s.First || place.Seq > s.End {
-		return 0, fmt.Errorf("oldest commit %s is outside open range %d..%d", commitKeyName(s.History, place.Seq), s.First, s.End)
+		return 0, fmt.Errorf("oldest commit %s is outside open range %d..%d", commitKeyName(h.Destination, s.History, place.Seq), s.First, s.End)
 	}
 	if place.Seq > s.First {
 		prev, err := h.read(ctx, s, place.Seq-1)
@@ -553,7 +574,7 @@ func (h *History) OldestTime(ctx context.Context, closed opt.Val[backupfmt.Place
 			return 0, err
 		}
 		if prev.Commit.CutTime >= oldest.Commit.Commit.CutTime {
-			return 0, fmt.Errorf("oldest commit %s cut time %d does not exceed commit %d cut time %d", commitKeyName(s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1, prev.Commit.CutTime)
+			return 0, fmt.Errorf("oldest commit %s cut time %d does not exceed commit %d cut time %d", commitKeyName(h.Destination, s.History, place.Seq), oldest.Commit.Commit.CutTime, place.Seq-1, prev.Commit.CutTime)
 		}
 		return prev.Commit.CutTime + 1, nil
 	}
@@ -561,7 +582,7 @@ func (h *History) OldestTime(ctx context.Context, closed opt.Val[backupfmt.Place
 		if fl, ok := h.Item.ItemFloor().Get(); ok && fl.Oldest == place {
 			return fl.OldestTime, nil
 		}
-		return 0, fmt.Errorf("oldest commit %s predecessor is closed and floor does not match", commitKeyName(s.History, place.Seq))
+		return 0, fmt.Errorf("oldest commit %s predecessor is closed and floor does not match", commitKeyName(h.Destination, s.History, place.Seq))
 	}
 	open, err := h.openParent(ctx, oldest.Segment, closed)
 	if err != nil {
@@ -575,7 +596,7 @@ func (h *History) OldestTime(ctx context.Context, closed opt.Val[backupfmt.Place
 		return 0, err
 	}
 	if len(st.Bases) == 0 {
-		return 0, fmt.Errorf("oldest commit %s has no bases", commitKeyName(s.History, place.Seq))
+		return 0, fmt.Errorf("oldest commit %s has no bases", commitKeyName(h.Destination, s.History, place.Seq))
 	}
 	latest := st.Bases[0].CutTime
 	for _, b := range st.Bases[1:] {
@@ -615,7 +636,7 @@ func (h *History) openParent(ctx context.Context, i int, closed opt.Val[backupfm
 
 // State returns the newest base state after at.
 func (h *History) State(ctx context.Context, at At) (backupfmt.BaseState, error) {
-	return StateOf(ctx, h.store, h.Segments[at.Segment].History, at.Commit)
+	return StateOf(ctx, h.store, h.Destination, h.Segments[at.Segment].History, at.Commit)
 }
 
 // EndState returns the newest base state at the end of segment i.
@@ -641,7 +662,7 @@ func (h *History) Range(ctx context.Context, from backupfmt.CommitSeq, to At, fn
 		if prev, hasPrev := before.Get(); hasPrev {
 			prevID, ok := c.Commit.PreviousCommitID.Get()
 			if !ok || prevID != prev.ID {
-				return fmt.Errorf("commit %s does not follow the commit before it", commitKeyName(s.History, seq))
+				return fmt.Errorf("commit %s does not follow the commit before it", commitKeyName(h.Destination, s.History, seq))
 			}
 		}
 		before = opt.Some(c)
@@ -650,7 +671,7 @@ func (h *History) Range(ctx context.Context, from backupfmt.CommitSeq, to At, fn
 		}
 	}
 	if last, hasLast := before.Get(); hasLast && last.ID != to.Commit.ID {
-		return fmt.Errorf("commit %s changed", commitKeyName(s.History, to.Commit.Commit.Place.Seq))
+		return fmt.Errorf("commit %s changed", commitKeyName(h.Destination, s.History, to.Commit.Commit.Place.Seq))
 	}
 	return nil
 }

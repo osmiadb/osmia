@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-func putCommit(t *testing.T, store objstore.Store, ownDB byte, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq, prev opt.Val[backupfmt.CommitID], cut backupfmt.UnixNanos, restorable bool, bases backupfmt.CommitBases) Commit {
+func putCommit(t *testing.T, store objstore.Store, ownDB byte, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq, prev opt.Val[backupfmt.CommitID], cut backupfmt.UnixNanos, restorable bool, bases backupfmt.CommitBases) Commit {
 	t.Helper()
 	pidRaw := make([]byte, backupfmt.ProcessIDSize)
 	pidRaw[0] = 1
@@ -47,7 +47,7 @@ func putCommit(t *testing.T, store objstore.Store, ownDB byte, hist backupfmt.Hi
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := backupfmt.CommitKey(hist, seq)
+	key, err := backupfmt.CommitKey(destID, hist, seq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +109,7 @@ func TestSearchOracle(t *testing.T) {
 	buildAndCheck := func(t *testing.T, specs []segSpec, floor opt.Val[backupfmt.Floor]) {
 		t.Helper()
 		store := objstore.NewMem()
+		destID := backupfmt.DestinationIDOf(itemID(t, byte(specs[0].logIdx)))
 		var lastHist backupfmt.HistoryRef
 		var lastID backupfmt.CommitID
 		var oracleSegs []oracleSegment
@@ -145,7 +146,7 @@ func TestSearchOracle(t *testing.T) {
 			}
 			var prev opt.Val[backupfmt.CommitID]
 			var oc []oracleCommit
-			manifestKey, err := backupfmt.FileKey(hist, 1, "meta", 1, sum)
+			manifestKey, err := backupfmt.FileKey(destID, hist, 1, "meta", 1, sum)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,7 +159,7 @@ func TestSearchOracle(t *testing.T) {
 						WalFrom: backupfmt.Place{History: sp.logIdx, Seq: 1}, TakenAt: ct,
 					}}}}
 				}
-				c := putCommit(t, store, 1, hist, seq, prev, ct, sp.rest[j], bases)
+				c := putCommit(t, store, 1, destID, hist, seq, prev, ct, sp.rest[j], bases)
 				prev = opt.Some(c.ID)
 				lastID = c.ID
 				allTimes = append(allTimes, ct-1, ct, ct+1)
@@ -177,7 +178,7 @@ func TestSearchOracle(t *testing.T) {
 					dh := identity(t, 1, sp.num, sp.hid)
 					hist := backupfmt.HistoryRef{Index: sp.logIdx, ID: dh.HistoryID()}
 					for j := range sp.cuts {
-						k, err := backupfmt.CommitKey(hist, backupfmt.CommitSeq(j+1))
+						k, err := backupfmt.CommitKey(destID, hist, backupfmt.CommitSeq(j+1))
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -190,7 +191,7 @@ func TestSearchOracle(t *testing.T) {
 					dh := identity(t, 1, sp.num, sp.hid)
 					hist := backupfmt.HistoryRef{Index: sp.logIdx, ID: dh.HistoryID()}
 					for seq := backupfmt.CommitSeq(1); seq < fl.Closed.Seq; seq++ {
-						k, err := backupfmt.CommitKey(hist, seq)
+						k, err := backupfmt.CommitKey(destID, hist, seq)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -334,20 +335,21 @@ func TestHistoryOldestRestorableStateAndRange(t *testing.T) {
 	store := objstore.NewMem()
 	dh1 := identity(t, 1, 1, 1)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	writeItem(t, store, 1, backupfmt.StartItem{
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 	})
 	sum := sha256.Sum256([]byte("m"))
-	mKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	mKey, err := backupfmt.FileKey(destID, h1, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
 	st1 := backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
 		ShardID: "meta", CheckpointLSN: 1, CutTime: 10, Manifest: mKey, WalFrom: backupfmt.Place{History: 1, Seq: 1}, TakenAt: 10,
 	}}}
-	c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NewBases{State: st1})
-	c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
-	c3 := putCommit(t, store, 1, h1, 3, opt.Some(c2.ID), 30, true, backupfmt.BasesAt{Seq: 1})
+	c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NewBases{State: st1})
+	c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
+	c3 := putCommit(t, store, 1, destID, h1, 3, opt.Some(c2.ID), 30, true, backupfmt.BasesAt{Seq: 1})
 
 	h, err := ReadHistory(t.Context(), store)
 	if err != nil {
@@ -378,7 +380,7 @@ func TestHistoryOldestRestorableStateAndRange(t *testing.T) {
 		t.Error("Range accepted changed final commit ID")
 	}
 	// Broken PreviousCommitID chain must fail.
-	key2, err := backupfmt.CommitKey(h1, 2)
+	key2, err := backupfmt.CommitKey(destID, h1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,11 +476,12 @@ func TestHistoryNextAcrossTakeoverAndEmptySegments(t *testing.T) {
 		dh2 := identity(t, 1, 2, 2)
 		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+		destID := backupfmt.DestinationIDOf(itemID(t, 1))
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
-		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
+		c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+		c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
 		writeItem(t, store, 2, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: c2.ID, ToTime: 20}),
@@ -504,11 +507,12 @@ func TestHistoryNextAcrossTakeoverAndEmptySegments(t *testing.T) {
 		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
 		h3 := backupfmt.HistoryRef{Index: 3, ID: dh3.HistoryID()}
+		destID := backupfmt.DestinationIDOf(itemID(t, 1))
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
-		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
+		c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+		c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
 		writeItem(t, store, 2, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: c2.ID, ToTime: 20}),
@@ -519,9 +523,10 @@ func TestHistoryNextAcrossTakeoverAndEmptySegments(t *testing.T) {
 				Closed: backupfmt.Place{History: 3, Seq: 1}, Oldest: backupfmt.Place{History: 3, Seq: 1}, OldestTime: 30,
 			}),
 		})
-		c3 := putCommit(t, store, 1, h3, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
+		c3 := putCommit(t, store, 1, destID, h3, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
 		h := &History{
-			store: store,
+			store:       store,
+			Destination: destID,
 			Segments: []Segment{
 				{History: h3, First: 1, End: 1},
 				{History: h2, First: 1, End: 0},
@@ -540,16 +545,17 @@ func TestHistoryNextAcrossTakeoverAndEmptySegments(t *testing.T) {
 		dh2 := identity(t, 1, 2, 2)
 		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+		destID := backupfmt.DestinationIDOf(itemID(t, 1))
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+		c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
 		writeItem(t, store, 2, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: c1.ID, ToTime: 10}),
 		})
-		h2c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 20, false, backupfmt.NoBases{})
-		putCommit(t, store, 1, h2, 2, opt.Some(h2c1.ID), 30, false, backupfmt.NoBases{})
+		h2c1 := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 20, false, backupfmt.NoBases{})
+		putCommit(t, store, 1, destID, h2, 2, opt.Some(h2c1.ID), 30, false, backupfmt.NoBases{})
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -583,10 +589,11 @@ func TestReadHistoryRetriesWhenLogMoves(t *testing.T) {
 	store := objstore.NewMem()
 	dh1 := identity(t, 1, 1, 1)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	writeItem(t, store, 1, backupfmt.StartItem{
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 	})
-	putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+	putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
 	key2, err := backupfmt.ItemKey(2, backupfmt.DestinationIDOf(itemID(t, 1)))
 	if err != nil {
 		t.Fatal(err)
@@ -623,12 +630,13 @@ func TestHistoryOldestUsesFloorOldest(t *testing.T) {
 	writeItem(t, store, 1, backupfmt.StartItem{
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 	})
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	writeItem(t, store, 2, backupfmt.CloseItem{
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh1, Current: h1,
 		Floor: fl, Retention: 10,
 	})
-	c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
-	c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
+	c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+	c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
 	h, err := ReadHistory(t.Context(), store)
 	if err != nil {
 		t.Fatal(err)
@@ -656,13 +664,23 @@ func TestReadCommitRejectsWrongPlaceAndWALHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	destA := backupfmt.DestinationIDOf(itemID(t, 1))
+	destB := backupfmt.DestinationIDOf(itemID(t, 2))
 	prevID := backupfmt.CommitIDOf([]byte("prev"))
 	sum := sha256.Sum256([]byte("w"))
-	otherHistWAL, err := backupfmt.WALKey(h1Other, 2, 1, 1, sum)
+	otherHistWAL, err := backupfmt.WALKey(destA, h1Other, 2, 1, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	key2, err := backupfmt.CommitKey(h1, 2)
+	otherDestWAL, err := backupfmt.WALKey(destB, h1, 2, 1, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDestManifest, err := backupfmt.FileKey(destB, h1, 1, "meta", 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := backupfmt.CommitKey(destA, h1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,6 +701,22 @@ func TestReadCommitRejectsWrongPlaceAndWALHistory(t *testing.T) {
 			BootSeq: 1, BootID: pid, CutTime: 10, Bases: backupfmt.NoBases{}, Nonce: nonce,
 			WAL: []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 1, Payload: backupfmt.ObjectWAL{Key: otherHistWAL}}},
 		},
+		"wrong_wal_destination_id": {
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(prevID),
+			BootSeq: 1, BootID: pid, CutTime: 10, Bases: backupfmt.NoBases{}, Nonce: nonce,
+			WAL: []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 1, Payload: backupfmt.ObjectWAL{Key: otherDestWAL}}},
+		},
+		"wrong_base_destination_id": {
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(prevID),
+			BootSeq: 1, BootID: pid, CutTime: 10, Restorable: true,
+			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+				ShardID: "meta", CheckpointLSN: 1, CutTime: 5, Manifest: otherDestManifest,
+				WalFrom: backupfmt.Place{History: 1, Seq: 1}, TakenAt: 5,
+			}}}},
+			Nonce: nonce,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			payload, err := backupfmt.EncodeCommit(c)
@@ -696,21 +730,42 @@ func TestReadCommitRejectsWrongPlaceAndWALHistory(t *testing.T) {
 			if err := store.Put(t.Context(), key2, env); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ReadCommit(t.Context(), store, h1, 2); err == nil {
+			if _, err := ReadCommit(t.Context(), store, destA, h1, 2); err == nil {
 				t.Fatalf("ReadCommit accepted %s", name)
 			}
 		})
+	}
+	// StateOf also rejects a NewBases manifest carrying another DestinationID.
+	foreignBaseCommit := Commit{Commit: backupfmt.Commit{
+		Version: backupfmt.CommitVersion,
+		Place:   backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(prevID),
+		BootSeq: 1, BootID: pid, CutTime: 10, Restorable: true,
+		Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+			ShardID: "meta", CheckpointLSN: 1, CutTime: 5, Manifest: otherDestManifest,
+			WalFrom: backupfmt.Place{History: 1, Seq: 1}, TakenAt: 5,
+		}}}},
+		Nonce: nonce,
+	}}
+	if _, err := StateOf(t.Context(), store, destA, h1, foreignBaseCommit); err == nil {
+		t.Fatal("StateOf accepted base manifest from another destination")
+	}
+	// A commit planted only under another DestinationID is invisible to ReadCommit(destA, ...).
+	otherCommitStore := objstore.NewMem()
+	putCommit(t, otherCommitStore, 1, destB, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+	if got, err := ReadCommit(t.Context(), otherCommitStore, destA, h1, 1); err != nil || got.IsSome() {
+		t.Fatalf("ReadCommit(destA) saw commit of destB: %+v, %v", got, err)
 	}
 }
 
 func TestHistoryOldestTime(t *testing.T) {
 	sum := sha256.Sum256([]byte("manifest"))
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	makeBases := func(t *testing.T, hist backupfmt.HistoryRef, cuts ...backupfmt.UnixNanos) backupfmt.NewBases {
 		t.Helper()
 		shards := []ids.ShardID{"meta", "global"}
 		bases := make([]backupfmt.ShardBase, len(cuts))
 		for i, ct := range cuts {
-			mKey, err := backupfmt.FileKey(hist, 1, shards[i], backupfmt.ObjectSeq(i+1), sum)
+			mKey, err := backupfmt.FileKey(destID, hist, 1, shards[i], backupfmt.ObjectSeq(i+1), sum)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -729,10 +784,10 @@ func TestHistoryOldestTime(t *testing.T) {
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
-		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, true, makeBases(t, h1, 10))
-		c3 := putCommit(t, store, 1, h1, 3, opt.Some(c2.ID), 20, true, backupfmt.BasesAt{Seq: 2})
-		c4 := putCommit(t, store, 1, h1, 4, opt.Some(c3.ID), 30, true, backupfmt.BasesAt{Seq: 2})
+		c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, false, backupfmt.NoBases{})
+		c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, true, makeBases(t, h1, 10))
+		c3 := putCommit(t, store, 1, destID, h1, 3, opt.Some(c2.ID), 20, true, backupfmt.BasesAt{Seq: 2})
+		c4 := putCommit(t, store, 1, destID, h1, 4, opt.Some(c3.ID), 30, true, backupfmt.BasesAt{Seq: 2})
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -763,13 +818,13 @@ func TestHistoryOldestTime(t *testing.T) {
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		p1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, makeBases(t, h1, 5))
-		p2 := putCommit(t, store, 1, h1, 2, opt.Some(p1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
+		p1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, true, makeBases(t, h1, 5))
+		p2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(p1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
 		writeItem(t, store, 2, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: p2.ID, ToTime: 20}),
 		})
-		c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 40, true, makeBases(t, h2, 25))
+		c1 := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 40, true, makeBases(t, h2, 25))
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -803,7 +858,7 @@ func TestHistoryOldestTime(t *testing.T) {
 				Closed: backupfmt.Place{History: 2, Seq: 1}, Oldest: backupfmt.Place{History: 2, Seq: 1}, OldestTime: 18,
 			}),
 		})
-		c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 30, true, makeBases(t, h2, 12, 18))
+		c1 := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 30, true, makeBases(t, h2, 12, 18))
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -816,7 +871,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		writeItem(t, storeEmpty, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		emptyC1 := putCommit(t, storeEmpty, 1, h1, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
+		emptyC1 := putCommit(t, storeEmpty, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
 		hEmpty, err := ReadHistory(t.Context(), storeEmpty)
 		if err != nil {
 			t.Fatal(err)
@@ -835,7 +890,7 @@ func TestHistoryOldestTime(t *testing.T) {
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		p1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, makeBases(t, h1, 5))
+		p1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, true, makeBases(t, h1, 5))
 		writeItem(t, store, 2, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: p1.ID, ToTime: 10}),
@@ -843,7 +898,7 @@ func TestHistoryOldestTime(t *testing.T) {
 				Closed: backupfmt.Place{History: 2, Seq: 1}, Oldest: backupfmt.Place{History: 2, Seq: 1}, OldestTime: 15,
 			}),
 		})
-		c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 30, true, makeBases(t, h2, 15))
+		c1 := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 30, true, makeBases(t, h2, 15))
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -860,10 +915,11 @@ func TestHistoryOldestTime(t *testing.T) {
 		dh2 := identity(t, 1, 2, 2)
 		h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 		h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
-		c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 30, true, makeBases(t, h2, 14))
+		c1 := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 30, true, makeBases(t, h2, 14))
 		h := &History{
-			store: store,
-			Index: 2,
+			store:       store,
+			Destination: destID,
+			Index:       2,
 			Item: backupfmt.StartItem{
 				Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 			},
@@ -893,9 +949,9 @@ func TestHistoryOldestTime(t *testing.T) {
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh1, Current: h1,
 			Floor: fl, Retention: 10,
 		})
-		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, makeBases(t, h1, 5))
-		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
-		putCommit(t, store, 1, h1, 3, opt.Some(c2.ID), 30, true, backupfmt.BasesAt{Seq: 1})
+		c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, true, makeBases(t, h1, 5))
+		c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
+		putCommit(t, store, 1, destID, h1, 3, opt.Some(c2.ID), 30, true, backupfmt.BasesAt{Seq: 1})
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -905,8 +961,9 @@ func TestHistoryOldestTime(t *testing.T) {
 			t.Fatalf("OldestTime(closed pred, matching floor) = %d, %v; want 17, nil", ot, err)
 		}
 		hMismatch := &History{
-			store: store,
-			Index: 2,
+			store:       store,
+			Destination: destID,
+			Index:       2,
 			Item: backupfmt.CloseItem{
 				Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh1, Current: h1,
 				Floor:     backupfmt.Floor{Closed: backupfmt.Place{History: 1, Seq: 2}, Oldest: backupfmt.Place{History: 1, Seq: 3}, OldestTime: 21},
@@ -926,8 +983,8 @@ func TestHistoryOldestTime(t *testing.T) {
 		writeItem(t, store, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), math.MaxInt64-1, false, backupfmt.NoBases{})
-		c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), math.MaxInt64, false, backupfmt.NoBases{})
+		c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), math.MaxInt64-1, false, backupfmt.NoBases{})
+		c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), math.MaxInt64, false, backupfmt.NoBases{})
 		h, err := ReadHistory(t.Context(), store)
 		if err != nil {
 			t.Fatal(err)
@@ -939,8 +996,8 @@ func TestHistoryOldestTime(t *testing.T) {
 		writeItem(t, store2, 1, backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 		})
-		o1 := putCommit(t, store2, 1, h1, 1, opt.None[backupfmt.CommitID](), math.MaxInt64, false, backupfmt.NoBases{})
-		o2 := putCommit(t, store2, 1, h1, 2, opt.Some(o1.ID), math.MaxInt64, false, backupfmt.NoBases{})
+		o1 := putCommit(t, store2, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), math.MaxInt64, false, backupfmt.NoBases{})
+		o2 := putCommit(t, store2, 1, destID, h1, 2, opt.Some(o1.ID), math.MaxInt64, false, backupfmt.NoBases{})
 		h2, err := ReadHistory(t.Context(), store2)
 		if err != nil {
 			t.Fatal(err)
@@ -955,8 +1012,9 @@ func TestOldestTimeBeforeAndAfterClose(t *testing.T) {
 	dh1, dh2 := identity(t, 1, 1, 1), identity(t, 1, 2, 2)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 	h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	bases := func(hist backupfmt.HistoryRef, cut backupfmt.UnixNanos) backupfmt.CommitBases {
-		key, err := backupfmt.FileKey(hist, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
+		key, err := backupfmt.FileKey(destID, hist, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -979,13 +1037,13 @@ func TestOldestTimeBeforeAndAfterClose(t *testing.T) {
 			writeItem(t, store, 1, backupfmt.StartItem{
 				Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 			})
-			p1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 10, true, bases(h1, 5))
-			p2 := putCommit(t, store, 1, h1, 2, opt.Some(p1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
+			p1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 10, true, bases(h1, 5))
+			p2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(p1.ID), 20, true, backupfmt.BasesAt{Seq: 1})
 			writeItem(t, store, 2, backupfmt.StartItem{
 				Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h2,
 				Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: p2.ID, ToTime: 20}),
 			})
-			c1 := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 40, true, bases(h2, 25))
+			c1 := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 40, true, bases(h2, 25))
 			h, err := ReadHistory(t.Context(), store)
 			if err != nil {
 				t.Fatal(err)
@@ -1022,17 +1080,19 @@ func TestOldestTimeRefusesACommitItCannotPlace(t *testing.T) {
 	dh1 := identity(t, 1, 1, 1)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 	h2 := backupfmt.HistoryRef{Index: 2, ID: dh1.HistoryID()}
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	writeItem(t, store, 1, backupfmt.StartItem{
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 	})
-	c1 := putCommit(t, store, 1, h1, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
-	c2 := putCommit(t, store, 1, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
-	c3 := putCommit(t, store, 1, h1, 3, opt.Some(c2.ID), 40, false, backupfmt.NoBases{})
-	other := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
+	c1 := putCommit(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
+	c2 := putCommit(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 20, false, backupfmt.NoBases{})
+	c3 := putCommit(t, store, 1, destID, h1, 3, opt.Some(c2.ID), 40, false, backupfmt.NoBases{})
+	other := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 30, false, backupfmt.NoBases{})
 	history := func(first, end backupfmt.CommitSeq) *History {
 		return &History{
-			store: store,
-			Index: 1,
+			store:       store,
+			Destination: destID,
+			Index:       1,
 			Item: backupfmt.CloseItem{
 				Floor: backupfmt.Floor{Oldest: c2.Commit.Place, OldestTime: 7},
 			},
@@ -1123,15 +1183,16 @@ func TestSearchBelowOldestTimeWithoutOpenParent(t *testing.T) {
 	dh2 := identity(t, 1, 2, 2)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
 	h2 := backupfmt.HistoryRef{Index: 2, ID: dh2.HistoryID()}
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
 	first := backupfmt.Place{History: 2, Seq: 1}
-	key, err := backupfmt.FileKey(h2, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
+	key, err := backupfmt.FileKey(destID, h2, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
 		ShardID: "meta", CutTime: 18, WalFrom: first, Manifest: key,
 	}}}}
-	c := putCommit(t, store, 1, h2, 1, opt.None[backupfmt.CommitID](), 18, true, base)
+	c := putCommit(t, store, 1, destID, h2, 1, opt.None[backupfmt.CommitID](), 18, true, base)
 	writeItem(t, store, 1, backupfmt.StartItem{
 		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
 	})

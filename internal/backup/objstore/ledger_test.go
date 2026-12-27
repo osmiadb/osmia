@@ -35,12 +35,34 @@ func TestSkipTo(t *testing.T) {
 		return backupfmt.HistoryRef{Index: 7, ID: hid}
 	}
 
+	destRaw := make([]byte, backupfmt.DestinationIDSize)
+	destRaw[0] = 0x11
+	dest, err := backupfmt.DestinationIDFromBytes(destRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRaw := make([]byte, backupfmt.DestinationIDSize)
+	otherRaw[0] = 0x22
+	otherDest, err := backupfmt.DestinationIDFromBytes(otherRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	for name, st := range map[string]objstore.Store{"mem": objstore.NewMem(), "file": file, "s3": s3} {
+		// Plant an object under another DestinationID at the same history index
+		// to verify HistoryIndexPrefix stays scoped to dest.
+		otherKey, err := backupfmt.CommitKey(otherDest, history(1), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutExclusive(t.Context(), otherKey, []byte("other")); err != nil {
+			t.Fatal(err)
+		}
 		var wantAfterGap, wantAfterExact []string
 		var exactKey backupfmt.ObjectKey
 		for _, b := range []byte{1, 2, 3} {
 			for seq := range uint64(5) {
-				key, err := backupfmt.CommitKey(history(b), backupfmt.CommitSeq(seq+1))
+				key, err := backupfmt.CommitKey(dest, history(b), backupfmt.CommitSeq(seq+1))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -60,7 +82,7 @@ func TestSkipTo(t *testing.T) {
 		listFrom := func(after string) []string {
 			var got []string
 			for cursor := opt.Some(objstore.SkipTo(after)); cursor.IsSome(); {
-				page, err := st.ListPage(t.Context(), backupfmt.HistoryIndexPrefix(7), cursor, 2)
+				page, err := st.ListPage(t.Context(), backupfmt.HistoryIndexPrefix(dest, 7), cursor, 2)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -71,7 +93,7 @@ func TestSkipTo(t *testing.T) {
 			}
 			return got
 		}
-		if got := listFrom(backupfmt.AfterHistory(history(2))); !slices.Equal(got, wantAfterGap) {
+		if got := listFrom(backupfmt.AfterHistory(dest, history(2))); !slices.Equal(got, wantAfterGap) {
 			t.Errorf("%s (nonexistent name): got %v, want %v", name, got, wantAfterGap)
 		}
 		if got := listFrom(exactKey.String()); !slices.Equal(got, wantAfterExact) {
@@ -94,11 +116,11 @@ func TestName(t *testing.T) {
 	}
 
 	// file:// normalization.
-	if a, b, c := mustName("file:///var/backups/", nil), mustName("file:///var/backups", nil), mustName("file://localhost/var/backups", nil); a != b || b != c || a != "file:///var/backups" {
-		t.Errorf("file names = %q, %q, %q; want file:///var/backups", a, b, c)
+	if a, b, c := mustName("file:///var/backups/", nil), mustName("file:///var/backups", nil), mustName("file://localhost/var/backups", nil); a != b || b != c || a != `file dir="/var/backups"` {
+		t.Errorf("file names = %q, %q, %q; want file dir=\"/var/backups\"", a, b, c)
 	}
-	if root := mustName("file:///", nil); root != "file:///" {
-		t.Errorf("root file name = %q, want file:///", root)
+	if root := mustName("file:///", nil); root != `file dir="/"` {
+		t.Errorf("root file name = %q, want file dir=\"/\"", root)
 	}
 
 	// s3:// trailing slash, endpoint, region, and credentials omission.
@@ -123,14 +145,36 @@ func TestName(t *testing.T) {
 			t.Errorf("Name leaked credential %q in %q", secret, baseA)
 		}
 	}
-	if strings.HasSuffix(baseA, "/") {
-		t.Errorf("s3 Name has trailing slash: %q", baseA)
-	}
 
-	pfxA := mustName("s3://my-bucket/pfx", nil)
-	pfxB := mustName("s3://my-bucket/pfx/", nil)
-	if pfxA != pfxB || pfxA != "s3://my-bucket/pfx" {
-		t.Errorf("prefix names = %q, %q; want s3://my-bucket/pfx", pfxA, pfxB)
+	pfxA := mustName("s3://b/prod", nil)
+	pfxB := mustName("s3://b/prod/", nil)
+	if pfxA != pfxB || pfxA != `s3 bucket="b" prefix="prod/" endpoint="" region=""` {
+		t.Errorf("prefix names = %q, %q; want s3 bucket=\"b\" prefix=\"prod/\" endpoint=\"\" region=\"\"", pfxA, pfxB)
+	}
+	if doubleSlash := mustName("s3://b/prod//", nil); doubleSlash == pfxA {
+		t.Errorf("s3://b/prod and s3://b/prod// collided with %q", doubleSlash)
+	}
+	if rootNoSlash, rootOneSlash, rootTwoSlash := mustName("s3://b", nil), mustName("s3://b/", nil), mustName("s3://b//", nil); rootNoSlash != rootOneSlash || rootNoSlash == rootTwoSlash {
+		t.Errorf("root slash names = %q, %q, %q; want first two equal and third distinct", rootNoSlash, rootOneSlash, rootTwoSlash)
+	}
+	// Prefix containing delimiter words or quotes cannot collide with another URL/env.
+	delimA := mustName("s3://dbbackups/prod", env(map[string]string{"AWS_REGION": "ap-northeast-1"}))
+	delimB := mustName("s3://dbbackups/prod%20endpoint=%20region=ap-northeast-1", nil)
+	if delimA == delimB {
+		t.Errorf("delimiter prefix collided with region env: %q", delimA)
+	}
+	quoteA := mustName("s3://b/prod", env(map[string]string{"AWS_ENDPOINT_URL_S3": "http://x", "AWS_REGION": "y"}))
+	quoteB := mustName(`s3://b/prod%22%20endpoint=%22http://x%22%20region=%22y`, nil)
+	if quoteA == quoteB {
+		t.Errorf("quoted prefix collided with endpoint/region env: %q", quoteA)
+	}
+	epDelimA := mustName("s3://b", env(map[string]string{"AWS_ENDPOINT_URL_S3": "http://h/p", "AWS_REGION": "r1 region=r2"}))
+	epDelimB := mustName("s3://b", env(map[string]string{"AWS_ENDPOINT_URL_S3": "http://h/p region=r1", "AWS_REGION": "r2"}))
+	if epDelimA == epDelimB {
+		t.Errorf("endpoint containing region delimiter collided with region env: %q", epDelimA)
+	}
+	if mustName("file:///b", nil) == mustName("s3://b", nil) {
+		t.Error("file:// and s3:// produced same Name")
 	}
 
 	otherRegion := mustName("s3://my-bucket/", env(map[string]string{

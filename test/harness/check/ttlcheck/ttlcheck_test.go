@@ -1281,6 +1281,29 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 			t.Fatalf("violations = %+v, want JB-5 unexpected entry put on StageDeleteOnly tuple change", fPut.Violations())
 		}
 	})
+
+	t.Run("StageWriteOnly tuple change deletes old entry and puts new entry", func(t *testing.T) {
+		tbl := makePendingTable(t, 56, true, false, "'moved'")
+		rk1, _, m1, _, _, oldUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), types.Null(), makeTS(t, past), types.StringValue("old"), types.StringValue("d")})
+		_, newRV1, _, _, _, newUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), types.Null(), makeTS(t, past), types.StringValue("updated"), types.StringValue("moved")})
+		c := initChecker(t, tbl, "t_uq_wo_upd", m1)
+
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: rk1, Value: newRV1},
+				logentry.TableDelete{Key: oldUQ1},
+				logentry.TablePut{Key: newUQ1, Value: nil},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations on StageWriteOnly tuple change: %+v", f.Violations())
+		}
+	})
 }
 
 func TestTTLCheckEvalTimeGapWindow(t *testing.T) {

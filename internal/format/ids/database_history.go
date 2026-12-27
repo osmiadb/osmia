@@ -1,6 +1,7 @@
 package ids
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -9,6 +10,11 @@ import (
 
 // HistoryIDSize is the encoded length of a HistoryID in bytes.
 const HistoryIDSize = 16
+
+// DatabaseHistorySize is the encoded length of a DatabaseHistory in bytes:
+// 16-byte database UUID, 8-byte big-endian history number, and 16-byte history
+// UUID.
+const DatabaseHistorySize = DatabaseIDSize + 8 + HistoryIDSize
 
 // HistoryNumber is the 1-based generation number of a database history.
 // Each takeover increases it by 1.
@@ -108,6 +114,35 @@ func (h DatabaseHistory) Validate() error {
 		return errors.New("database history: history ID is zero")
 	}
 	return nil
+}
+
+// DatabaseHistoryFromBytes decodes a 40-byte DatabaseHistory whose database ID,
+// history number, and history ID are all non-zero.
+func DatabaseHistoryFromBytes(b []byte) (DatabaseHistory, error) {
+	if len(b) != DatabaseHistorySize {
+		return DatabaseHistory{}, fmt.Errorf("decode database history: got %d bytes, want %d", len(b), DatabaseHistorySize)
+	}
+	dbID, err := DatabaseIDFromBytes(b[:DatabaseIDSize])
+	if err != nil {
+		return DatabaseHistory{}, fmt.Errorf("decode database history: %w", err)
+	}
+	num := HistoryNumber(binary.BigEndian.Uint64(b[DatabaseIDSize : DatabaseIDSize+8]))
+	hid, err := HistoryIDFromBytes(b[DatabaseIDSize+8:])
+	if err != nil {
+		return DatabaseHistory{}, fmt.Errorf("decode database history: %w", err)
+	}
+	return NewDatabaseHistory(dbID, num, hid)
+}
+
+// Bytes returns a copy of the 40-byte big-endian representation of h.
+func (h DatabaseHistory) Bytes() [DatabaseHistorySize]byte {
+	var out [DatabaseHistorySize]byte
+	dbBytes := h.dbID.Bytes()
+	copy(out[:DatabaseIDSize], dbBytes[:])
+	binary.BigEndian.PutUint64(out[DatabaseIDSize:DatabaseIDSize+8], uint64(h.number))
+	histBytes := h.historyID.Bytes()
+	copy(out[DatabaseIDSize+8:], histBytes[:])
+	return out
 }
 
 // DatabaseID returns the database ID of h.

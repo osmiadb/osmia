@@ -154,7 +154,11 @@ func (n *Node) appliedReady(ctx context.Context, sh *shardUnit, st journal.Leade
 // DatabaseID returns the immutable identity of this database instance once
 // Lead has loaded or initialized it on Meta.
 func (n *Node) DatabaseID() opt.Val[ids.DatabaseID] {
-	return n.dbID.Get()
+	dh, ok := n.dbID.Get().Get()
+	if !ok {
+		return opt.None[ids.DatabaseID]()
+	}
+	return opt.Some(dh.DatabaseID())
 }
 
 // AdvanceWatermarkFloor durably persists t to <data-dir>/watermark-floor

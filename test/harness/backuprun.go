@@ -456,7 +456,7 @@ func executeBackupFaultRun(
 			Target: targetNanos,
 			Mode:   obsMode,
 			Outcome: history.RestoreOutcome{Kind: history.RestorePublished{
-				NewDBID:     restoreRes.DatabaseID,
+				NewDBID:     restoreRes.DatabaseHistory.DatabaseID(),
 				RestoredDir: restoredDir,
 			}},
 		},
@@ -480,7 +480,7 @@ func executeBackupFaultRun(
 		RestoredFS:     vfs.OS{},
 		RestoredDir:    restoredDir,
 		Target:         targetNanos,
-		NewDBID:        restoreRes.DatabaseID,
+		NewHistory:     restoreRes.DatabaseHistory,
 		Mode:           mode,
 		Prefix:         opt.Some(prefix),
 		Layout:         layout,

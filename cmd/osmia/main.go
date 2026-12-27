@@ -65,7 +65,7 @@ func main() {
 					return cli.RestoreResult{}, err
 				}
 				return cli.RestoreResult{
-					DatabaseID: res.DatabaseID,
+					DatabaseID: res.DatabaseHistory.DatabaseID(),
 					CutTime:    res.CutTime,
 					ShardCount: res.ShardCount,
 				}, nil
@@ -93,7 +93,7 @@ func main() {
 					return cli.CloneResult{}, err
 				}
 				return cli.CloneResult{
-					DatabaseID: res.DatabaseID,
+					DatabaseID: res.DatabaseHistory.DatabaseID(),
 					CutTime:    res.CutTime,
 					ShardCount: res.ShardCount,
 				}, nil

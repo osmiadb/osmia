@@ -1,13 +1,14 @@
-// Package dbid owns the node's immutable DatabaseID loaded from or persisted
-// to Meta's 0x24 database_id key.
+// Package dbid owns the node's DatabaseHistory loaded from or persisted to
+// Meta's 40-byte 0x24 database_id key.
 //
 // Invariants:
 //   - All fields of Store are unexported; mu guards id across LoadOrInit and
 //     Get.
-//   - LoadOrInit closes view before committing a newly generated ID and never
-//     holds mu across view reads or WAL commits.
-//   - Corrupt persisted bytes fail with diskerr.ErrDataCorrupted and leave Get
-//     unset.
+//   - A database exists on the node when Meta carries database_id (0x24).
+//   - LoadOrInit closes view before committing a newly generated identity and
+//     never holds mu across view reads or WAL commits.
+//   - Corrupt persisted bytes (including any length other than 40 bytes or any
+//     zero component) fail with diskerr.ErrDataCorrupted and leave Get unset.
 package dbid
 
 import (
@@ -36,61 +37,69 @@ type View interface {
 }
 
 // Committer supplies the Meta leader and apply-wait callbacks used when
-// persisting a newly generated DatabaseID.
+// persisting a newly generated DatabaseHistory.
 type Committer struct {
 	Leading   func() (shardcommit.Leader, error)
 	Committed func(ctx context.Context, ans commitrequest.Answer) error
 }
 
-// Store holds the immutable DatabaseID once loaded or initialized on Meta.
-// Every field is unexported.
+// Store holds the DatabaseHistory once loaded or initialized on Meta. Every
+// field is unexported.
 type Store struct {
 	mu sync.Mutex
-	id opt.Val[ids.DatabaseID]
+	id opt.Val[ids.DatabaseHistory]
 }
 
-// New returns an empty Store with no DatabaseID loaded yet.
+// New returns an empty Store with no DatabaseHistory loaded yet.
 func New() *Store { return &Store{} }
 
-// Get returns the loaded or initialized DatabaseID, or None before LoadOrInit
-// succeeds.
-func (s *Store) Get() opt.Val[ids.DatabaseID] {
+// Get returns the loaded or initialized DatabaseHistory, or None before
+// LoadOrInit succeeds.
+func (s *Store) Get() opt.Val[ids.DatabaseHistory] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.id
 }
 
 // LoadOrInit reads keyspace.DatabaseIdKey from view (always closing view), or
-// generates and commits a new random DatabaseID via committer when absent, and
-// stores the resulting ID for subsequent Get calls.
-func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) (ids.DatabaseID, error) {
+// generates and commits a new random DatabaseHistory (new database ID, history
+// number 1, and new history ID) via committer when absent, and stores the
+// resulting identity for subsequent Get calls.
+func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) (ids.DatabaseHistory, error) {
 	key := keyspace.DatabaseIdKey()
 	val, found, gerr := view.Get(key)
 	catVer := view.CatalogVersion()
 	lsn := view.LSN()
 	gerr = errors.Join(gerr, view.Close())
 	if gerr != nil {
-		return ids.DatabaseID{}, gerr
+		return ids.DatabaseHistory{}, gerr
 	}
-	var id ids.DatabaseID
+	var id ids.DatabaseHistory
 	if found {
 		var err error
-		id, err = ids.DatabaseIDFromBytes(val)
+		id, err = ids.DatabaseHistoryFromBytes(val)
 		if err != nil {
-			return ids.DatabaseID{}, diskerr.Corrupted(fmt.Errorf("decode database ID from meta: %w", err))
+			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode database history from meta: %w", err))
 		}
 	} else {
-		var err error
-		id, err = ids.NewDatabaseID(rand.Reader)
+		dbID, err := ids.NewDatabaseID(rand.Reader)
 		if err != nil {
-			return ids.DatabaseID{}, fmt.Errorf("create initial database ID: %w", err)
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
+		}
+		histID, err := ids.NewHistoryID(rand.Reader)
+		if err != nil {
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
+		}
+		id, err = ids.NewDatabaseHistory(dbID, 1, histID)
+		if err != nil {
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
 		}
 		raw := id.Bytes()
 		unexpected := func(ans commitrequest.Answer) error {
 			if ans.Err != nil {
 				return ans.Err
 			}
-			return fmt.Errorf("persist initial database ID got answer %d", ans.Kind)
+			return fmt.Errorf("persist initial database history got answer %d", ans.Kind)
 		}
 		if _, err := (shardcommit.Committer{
 			Leading: committer.Leading,
@@ -111,7 +120,7 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 			OnAborted:    unexpected,
 			OnBuildAgain: func(_ context.Context, ans commitrequest.Answer) error { return unexpected(ans) },
 		}); err != nil {
-			return ids.DatabaseID{}, err
+			return ids.DatabaseHistory{}, err
 		}
 	}
 	s.mu.Lock()

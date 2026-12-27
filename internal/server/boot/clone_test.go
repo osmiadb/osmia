@@ -845,7 +845,7 @@ func TestBootCloneLocalAndRemote(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CloneLocal: %v", err)
 		}
-		if res.DatabaseID == (ids.DatabaseID{}) || res.ShardCount < 2 {
+		if res.DatabaseHistory.Validate() != nil || res.DatabaseHistory.Number() != 1 || res.ShardCount < 2 {
 			t.Fatalf("unexpected CloneLocal result: %+v", res)
 		}
 		if _, err := os.Stat(filepath.Join(dstDir, "shards", "meta")); err != nil {
@@ -921,7 +921,7 @@ func TestBootCloneLocalAndRemote(t *testing.T) {
 			if rerr != nil {
 				t.Fatalf("CloneRemote success path: %v", rerr)
 			}
-			if res.DatabaseID == (ids.DatabaseID{}) || res.ShardCount < 2 {
+			if res.DatabaseHistory.Validate() != nil || res.DatabaseHistory.Number() != 1 || res.ShardCount < 2 {
 				t.Fatalf("unexpected CloneRemote result: %+v", res)
 			}
 			if cerr := okSrv.Close(); cerr != nil {

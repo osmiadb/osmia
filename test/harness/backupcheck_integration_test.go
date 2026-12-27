@@ -62,6 +62,26 @@ func integShardMap(tenants int, epoch ids.ShardMapEpoch) shardmap.Map {
 	return shardmap.Map{Epoch: epoch, Ranges: ranges}
 }
 
+func testHistoryFromDBID(t testing.TB, dbID ids.DatabaseID, num ids.HistoryNumber) ids.DatabaseHistory {
+	t.Helper()
+	b := dbID.Bytes()
+	for i := range b {
+		b[i] ^= 0xa5
+	}
+	if b == ([ids.HistoryIDSize]byte{}) {
+		b[0] = 1
+	}
+	hid, err := ids.HistoryIDFromBytes(b[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, num, hid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dh
+}
+
 func buildIntegArchive(
 	t *testing.T,
 	dbID ids.DatabaseID,
@@ -92,7 +112,7 @@ func buildIntegArchive(
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawID := dbID.Bytes()
+	rawID := testHistoryFromDBID(t, dbID, 1).Bytes()
 	crcTbl := crc32.MakeTable(crc32.Castagnoli)
 	shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
 	var wms []backupfmt.ShardWatermark
@@ -484,7 +504,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
-			Target: opt.Some(tCut), NewDBID: res.DatabaseID, Mode: backupcheck.ModeRestore{}, Findings: f,
+			Target: opt.Some(tCut), NewHistory: res.DatabaseHistory, Mode: backupcheck.ModeRestore{}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -519,7 +539,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
-			Target: opt.Some(tCut), NewDBID: res.DatabaseID, Mode: backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}, Findings: f,
+			Target: opt.Some(tCut), NewHistory: res.DatabaseHistory, Mode: backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -541,13 +561,14 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		cdir := "/restored/clone"
 		shards, _ := stageArchiveForClone(t, cloneStore, mem, cdir)
 		pausedAt := ids.EpochMicrosOf(time.Unix(0, int64(tSafe)).UTC())
-		if _, err := backup.ApplyPreStartFixup(mem, cdir, shards, newID, backup.FixupClone{PausedAt: pausedAt}, clock.Real{}); err != nil {
+		newHist := testHistoryFromDBID(t, newID, 1)
+		if _, err := backup.ApplyPreStartFixup(mem, cdir, shards, newHist, backup.FixupClone{PausedAt: pausedAt}, clock.Real{}); err != nil {
 			t.Fatalf("ApplyPreStartFixup(FixupClone): %v", err)
 		}
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: cloneObjs, RestoredFS: mem, RestoredDir: cdir,
-			NewDBID: newID, Mode: backupcheck.ModeClone{PausedAt: pausedAt}, Findings: f,
+			NewHistory: newHist, Mode: backupcheck.ModeClone{PausedAt: pausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -796,12 +817,13 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			mem := vfs.NewMem()
 			dir := "/stage/" + tc.name
 			shards, _ := stageArchiveForClone(t, store, mem, dir)
-			if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newID, tc.fixupMode, clock.Real{}); err != nil {
+			newHist := testHistoryFromDBID(t, newID, 1)
+			if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, tc.fixupMode, clock.Real{}); err != nil {
 				t.Fatalf("ApplyPreStartFixup: %v", err)
 			}
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewDBID: newID, Mode: tc.checkMode, Findings: f,
+				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: tc.checkMode, Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -926,12 +948,13 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		mem := vfs.NewMem()
 		dir := "/stage/meta_dml_stop_seq_exhausted"
 		shards, _ := stageArchiveForClone(t, exStore, mem, dir)
-		if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newID, backup.FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
+		newHist := testHistoryFromDBID(t, newID, 1)
+		if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, backup.FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
 			t.Fatalf("ApplyPreStartFixup err = %v, want substring %q", err, "stop_seq exhausted")
 		}
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: exObjs, RestoredFS: mem, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: exObjs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}

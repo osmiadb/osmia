@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -46,7 +47,7 @@ type RestoreOptions struct {
 // RestoreResult summarizes a completed, atomically published restore.
 type RestoreResult struct {
 	SourceDatabaseID ids.DatabaseID
-	DatabaseID       ids.DatabaseID
+	DatabaseHistory  ids.DatabaseHistory
 	CutTime          backupfmt.UnixNanos
 	TMin             backupfmt.UnixNanos
 	TSafe            backupfmt.UnixNanos
@@ -258,9 +259,21 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	finalShards = append(finalShards, shardmap.MetaID, shardmap.GlobalID)
 	finalShards = append(finalShards, finalTenants...)
 
-	newDBID, err := pickNewDBID(opts.NewDBID, opt.Some(reader.DatabaseID()))
+	src, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
+	if errors.Is(err, diskerr.ErrDataCorrupted) {
+		return RestoreResult{}, &ArchiveError{Msg: fmt.Sprintf("restore backup: %v", err), Err: err}
+	}
 	if err != nil {
 		return RestoreResult{}, err
+	}
+	if src.DatabaseID() != reader.DatabaseID() {
+		return RestoreResult{}, &ArchiveError{
+			Msg: fmt.Sprintf("restore backup: meta database ID %s does not match archive database ID %s", src.DatabaseID(), reader.DatabaseID()),
+		}
+	}
+	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, src)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: %w", err)
 	}
 	var mode FixupMode = FixupRestore{}
 	if opts.Quiesce {
@@ -268,7 +281,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 			PausedAt: ids.EpochMicrosOf(time.Unix(0, int64(cutTime)).UTC()),
 		}
 	}
-	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newDBID, mode, clk)
+	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newHistory, mode, clk)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -279,7 +292,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	committed = true
 	return RestoreResult{
 		SourceDatabaseID: reader.DatabaseID(),
-		DatabaseID:       newDBID,
+		DatabaseHistory:  newHistory,
 		CutTime:          cutTime,
 		TMin:             reader.Window().TMin,
 		TSafe:            reader.Window().TSafe,
@@ -441,23 +454,57 @@ func metaEpochOf(m *statemachine.Machine) (opt.Val[shardmap.Map], error) {
 	return opt.Some(sm), nil
 }
 
-func pickNewDBID(override, source opt.Val[ids.DatabaseID]) (ids.DatabaseID, error) {
+// pickNewDatabaseHistory returns the identity of a database that Restore or a
+// clone makes from the database src. Its database ID and history ID both
+// differ from the ones of src.
+func pickNewDatabaseHistory(override opt.Val[ids.DatabaseID], src ids.DatabaseHistory) (ids.DatabaseHistory, error) {
+	var dbID ids.DatabaseID
 	if id, ok := override.Get(); ok {
 		if id == (ids.DatabaseID{}) {
-			return ids.DatabaseID{}, errors.New("restore backup: override database ID is zero")
+			return ids.DatabaseHistory{}, errors.New("override database ID is zero")
 		}
-		return id, nil
+		if id == src.DatabaseID() {
+			return ids.DatabaseHistory{}, fmt.Errorf("override database ID %s is the source database ID", id)
+		}
+		dbID = id
+	} else {
+		var err error
+		dbID, err = pickFreshDatabaseID(src.DatabaseID())
+		if err != nil {
+			return ids.DatabaseHistory{}, err
+		}
 	}
+	histID, err := pickFreshHistoryID(src.HistoryID())
+	if err != nil {
+		return ids.DatabaseHistory{}, err
+	}
+	return ids.NewDatabaseHistory(dbID, 1, histID)
+}
+
+func pickFreshDatabaseID(source ids.DatabaseID) (ids.DatabaseID, error) {
 	for range 4 {
 		id, err := ids.NewDatabaseID(rand.Reader)
 		if err != nil {
-			return ids.DatabaseID{}, fmt.Errorf("restore backup: generate database ID: %w", err)
+			return ids.DatabaseID{}, fmt.Errorf("generate database ID: %w", err)
 		}
-		if src, hasSrc := source.Get(); !hasSrc || id != src {
+		if id != source {
 			return id, nil
 		}
 	}
-	return ids.DatabaseID{}, errors.New("restore backup: generated database ID matched source database ID")
+	return ids.DatabaseID{}, errors.New("generated database ID matched source database ID")
+}
+
+func pickFreshHistoryID(source ids.HistoryID) (ids.HistoryID, error) {
+	for range 4 {
+		id, err := ids.NewHistoryID(rand.Reader)
+		if err != nil {
+			return ids.HistoryID{}, fmt.Errorf("generate history ID: %w", err)
+		}
+		if id != source {
+			return id, nil
+		}
+	}
+	return ids.HistoryID{}, errors.New("generated history ID matched source history ID")
 }
 
 func checkTargetDataDir(fsys vfs.FS, dataDir string) (bool, error) {

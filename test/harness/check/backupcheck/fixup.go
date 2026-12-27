@@ -39,7 +39,7 @@ type modelActiveDML struct {
 	tables []ids.ObjectID
 }
 
-func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newDBID ids.DatabaseID, mode FixupMode) error {
+func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newHistory ids.DatabaseHistory, mode FixupMode) error {
 	var (
 		pauseAt   opt.Val[ids.EpochMicros]
 		clearAuth bool
@@ -90,7 +90,7 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 	}
 
 	// Pass 2: apply one Meta entry covering identity, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
-	raw := newDBID.Bytes()
+	raw := newHistory.Bytes()
 	metaMuts := []logentry.Mutation{
 		logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
 	}

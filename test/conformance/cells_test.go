@@ -250,6 +250,25 @@ func insertPairBatchSteps(table string, startID, count int, c1, c2 *osmiav1.Valu
 	return steps
 }
 
+func insertLimBatchSteps(table string, startID, count int, c1, c2 *osmiav1.Value, note int64) []*osmiav1.SqlStep {
+	const batch = 200
+	var steps []*osmiav1.SqlStep
+	for off := 0; off < count; off += batch {
+		end := min(off+batch, count)
+		var b strings.Builder
+		fmt.Fprintf(&b, "INSERT INTO %s (id, note, tag, ord, c1, c2) VALUES ", table)
+		for i := off; i < end; i++ {
+			if i > off {
+				b.WriteString(", ")
+			}
+			id := startID + i
+			fmt.Fprintf(&b, "(%d, %d, %d, %d, $p1, $p2)", id, note, id, id)
+		}
+		steps = append(steps, sqlStep(b.String(), c1, c2))
+	}
+	return steps
+}
+
 func TestCellLimitParity64MiB(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -264,8 +283,8 @@ func TestCellLimitParity64MiB(t *testing.T) {
 				sqlStep("CREATE TABLE tx_inl (id INT64, note INT64, c1 BYTES, c2 BYTES, PRIMARY KEY (id)) SHARED"),
 				sqlStep("CREATE TABLE tx_ext (id INT64, note INT64, c1 BYTES, c2 BYTES, PRIMARY KEY (id)) SHARED"),
 				sqlStep("CREATE TABLE tx_1m (id INT64, note INT64, body BYTES, PRIMARY KEY (id)) SHARED"),
-				sqlStep("CREATE TABLE lim_inl (id INT64, note INT64, c1 STRING, c2 STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE lim_ext (id INT64, note INT64, c1 STRING, c2 STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE lim_inl (id INT64, note INT64, tag INT64, ord INT64, c1 STRING, c2 STRING, PRIMARY KEY (id), INDEX (note), INDEX (ord))"),
+				sqlStep("CREATE TABLE lim_ext (id INT64, note INT64, tag INT64, ord INT64, c1 STRING, c2 STRING, PRIMARY KEY (id), INDEX (note), INDEX (ord))"),
 			)
 
 			// 1. 64 MiB TX_TOO_LARGE (limit=writes) parity with writes deleting no cell.
@@ -392,10 +411,10 @@ func TestCellLimitParity64MiB(t *testing.T) {
 			s24 := stringValue(strings.Repeat("a", 24000))
 			sEmpty := stringValue("")
 
-			for _, st := range insertPairBatchSteps("lim_inl", 1, heavyRows, s12a, s12b, 1) {
+			for _, st := range insertLimBatchSteps("lim_inl", 1, heavyRows, s12a, s12b, 1) {
 				cl.batch(t, st)
 			}
-			for _, st := range insertPairBatchSteps("lim_ext", 1, heavyRows, s24, sEmpty, 1) {
+			for _, st := range insertLimBatchSteps("lim_ext", 1, heavyRows, s24, sEmpty, 1) {
 				cl.batch(t, st)
 			}
 			if got := gauge(t, s, "osmia_columnar_parts"); got != 0 {
@@ -407,7 +426,7 @@ func TestCellLimitParity64MiB(t *testing.T) {
 
 			measureLimits := func(phase, table string) (maxSortK int, pageIDs []int64) {
 				t.Helper()
-				sortSQL := fmt.Sprintf("SELECT id FROM %s WHERE id <= $p1 ORDER BY note", table)
+				sortSQL := fmt.Sprintf("SELECT id FROM %s WHERE tag <= $p1 ORDER BY tag", table)
 				maxSortK = probeMaxSize(t, phase+" "+table+" statement_memory", 2500, heavyRows, func(k int) bool {
 					got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sortSQL, Params: paramsOf(int64Value(int64(k)))})
 					return got.code == 0
@@ -416,7 +435,7 @@ func TestCellLimitParity64MiB(t *testing.T) {
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sortSQL, Params: paramsOf(int64Value(int64(maxSortK + 1)))})
 				checkFailure(t, fmt.Sprintf("%s %s sort k=%d", phase, table, maxSortK+1), got, wantMem)
 
-				scanSQL := fmt.Sprintf("SELECT id FROM %s WHERE note = 1 ORDER BY id", table)
+				scanSQL := fmt.Sprintf("SELECT id FROM %s WHERE note = 1 ORDER BY note, ord, id", table)
 				outP, respP := queryPage(t, cl, &osmiav1.QueryRequest{Sql: scanSQL, PageSize: 10000})
 				if outP.code != 0 || respP.GetNextPageToken() == "" {
 					t.Fatalf("%s %s page scan cutoff failed: out=%+v next=%q", phase, table, outP, respP.GetNextPageToken())
@@ -435,11 +454,11 @@ func TestCellLimitParity64MiB(t *testing.T) {
 
 			// Seal both tables into .cpart (8,192 live rows each).
 			parts := gauge(t, s, "osmia_columnar_parts")
-			for _, st := range insertPairBatchSteps("lim_inl", heavyRows+1, tinyRows, sEmpty, sEmpty, 2) {
+			for _, st := range insertLimBatchSteps("lim_inl", heavyRows+1, tinyRows, sEmpty, sEmpty, 2) {
 				cl.batch(t, st)
 			}
 			parts = cpAwaitParts(t, s, parts)
-			for _, st := range insertPairBatchSteps("lim_ext", heavyRows+1, tinyRows, sEmpty, sEmpty, 2) {
+			for _, st := range insertLimBatchSteps("lim_ext", heavyRows+1, tinyRows, sEmpty, sEmpty, 2) {
 				cl.batch(t, st)
 			}
 			cpAwaitParts(t, s, parts)

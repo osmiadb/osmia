@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -29,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -796,6 +798,103 @@ func TestTTLChunkSkipNotCountedTwice(t *testing.T) {
 	if skips != 1 || chunks < 2 {
 		t.Fatalf("skips=%d chunks=%d, want 1 skip across >= 2 chunks", skips, chunks)
 	}
+}
+
+func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
+	t.Run("est_delta_untouched_external_cell", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		due := base.Add(-time.Hour)
+		batch(t, l, step("CREATE TABLE ttl_est (id INT64, exp TIMESTAMP, big BYTES, note STRING TTL (exp) SET 'after-much-longer', PRIMARY KEY (id))"))
+		big := types.BytesValue(string(bytes.Repeat([]byte("e"), 20<<10)))
+		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO ttl_est (id, exp, big, note) VALUES (1, "+ttlTS(due)+", $p1, 'a')", big),
+		}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		tid := tableIDOf(t, l, "ttl_est")
+		countedRowSize := func() (size int64, prefixLen int64) {
+			t.Helper()
+			s, err := l.confirmedSnapshot(t.Context(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			span, err := tablekey.TableRowSpan(tid, keyspace.NoTenant().Scope())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var count int
+			if err := s.Scan(span.Start, span.End, func(k, v []byte) error {
+				_, rest, derr := rowvalue.DecodeRowIDPrefix(v)
+				if derr != nil {
+					return derr
+				}
+				size = rowvalue.CountedSize(k, v)
+				prefixLen = int64(len(v) - len(rest))
+				count++
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 {
+				t.Fatalf("row count = %d, want 1", count)
+			}
+			return size, prefixLen
+		}
+		before, beforePrefix := countedRowSize()
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, ok := out.(TTLChunkCommitted)
+		if !ok {
+			t.Fatalf("outcome = %#v, want TTLChunkCommitted", out)
+		}
+		after, afterPrefix := countedRowSize()
+		if after-before != 16 {
+			t.Fatalf("stored counted row growth = %d (before=%d after=%d), want 16", after-before, before, after)
+		}
+		// nextRow.Size() excludes the stored row ID prefix while cand.size includes it.
+		wantDelta := (after - afterPrefix) - before
+		if wantDelta <= 0 {
+			t.Fatalf("wantDelta = %d (before=%d prefix=%d after=%d prefix=%d), want > 0", wantDelta, before, beforePrefix, after, afterPrefix)
+		}
+		if len(c.Applied) != 1 || c.Applied[0].Deleted {
+			t.Fatalf("applied = %+v, want 1 non-delete update", c.Applied)
+		}
+		if got := c.Applied[0].EstDelta; got != wantDelta {
+			t.Fatalf("EstDelta = %d, want %d (before=%d after=%d afterPrefix=%d)", got, wantDelta, before, after, afterPrefix)
+		}
+	})
+
+	t.Run("read_budget_external_cells", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		due := base.Add(-time.Hour)
+		batch(t, l, step("CREATE TABLE ttl_rb (id INT64, exp TIMESTAMP, body BYTES, PRIMARY KEY (id), TTL (exp))"))
+		big1M := types.BytesValue(string(bytes.Repeat([]byte("m"), 1<<20)))
+		for i := int64(1); i <= 8; i++ {
+			if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+				step("INSERT INTO ttl_rb (id, exp, body) VALUES ($p1, "+ttlTS(due)+", $p2)", i64(i), big1M),
+			}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "ttl_rb")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, ok := out.(TTLChunkCommitted)
+		if !ok {
+			t.Fatalf("outcome = %#v, want TTLChunkCommitted", out)
+		}
+		if c.DeletedRows != 3 || c.ReachedEnd || !c.LastPK.IsSome() {
+			t.Fatalf("TTL chunk with 8 x 1 MiB rows = (deleted=%d reachedEnd=%t lastPK=%t), want (3, false, true)", c.DeletedRows, c.ReachedEnd, c.LastPK.IsSome())
+		}
+	})
 }
 
 func TestTTLChunkNeedOfWriteColumns(t *testing.T) {

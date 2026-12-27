@@ -286,6 +286,10 @@ func (l *Ledger) Begin(own ids.DatabaseHistory, now time.Time) error {
 	if err := own.Validate(); err != nil {
 		return err
 	}
+	// Saving without the stored record would drop its destinations and sent IDs.
+	if _, err := l.Load(); err != nil {
+		return err
+	}
 	itemID, err := backupfmt.NewItemID(rand.Reader)
 	if err != nil {
 		return err
@@ -363,7 +367,7 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 		if err := l.Look(ctx); err != nil {
 			return err
 		}
-		l.bootSeq = opt.Some(last.Commit.Place.Seq)
+		l.bootSeq = opt.Some(last.Commit.BootSeq)
 		return nil
 	}
 	for {
@@ -377,7 +381,7 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 			if err := l.Look(ctx); err != nil {
 				return err
 			}
-			l.bootSeq = opt.Some(seq)
+			l.bootSeq = opt.Some(last.Commit.BootSeq)
 			return nil
 		}
 		// A late commit from an earlier process arrived first and now counts.

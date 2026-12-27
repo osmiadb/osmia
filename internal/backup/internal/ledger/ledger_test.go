@@ -1365,6 +1365,78 @@ func TestBootProvesThroughLook(t *testing.T) {
 	}
 }
 
+func TestARetriedBootProvesThroughLook(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l, err := openLedger(t, &held{Store: store, armed: true}, d, own, "test://x")
+	if err == nil {
+		t.Fatal("expected lost answer on boot commit")
+	}
+	twin := New(store, &dir{data: d.data}, "test://x")
+	if _, err := twin.Load(); err != nil {
+		t.Fatal(err)
+	}
+	p := backupfmt.Place{History: 1, Seq: 2}
+	if err := twin.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+		t.Fatal(err)
+	}
+	// The retry resends the boot commit into the number that is now closed.
+	err = l.Boot(t.Context(), own, now)
+	if _, ok := errors.AsType[*OtherWriterError](err); !ok || l.Booted() {
+		t.Fatalf("retried Boot with closed boot commit = %T (%v), booted=%t; want *OtherWriterError and false", err, err, l.Booted())
+	}
+}
+
+func TestBootingAgainKeepsBootSeq(t *testing.T) {
+	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
+	l := mustOpen(t, store, d, own)
+	commit(t, l, 1)
+	commit(t, l, 2)
+	if err := l.Boot(t.Context(), own, now); err != nil {
+		t.Fatal(err)
+	}
+	if boot, ok := l.BootSeq(); !ok || boot != 1 {
+		t.Fatalf("BootSeq() after second Boot = (%d,%t), want (1,true)", boot, ok)
+	}
+	file, err := l.NewFile("meta", [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj, ok := backupfmt.ParseHistoryObject(file); !ok || obj.(backupfmt.FileObject).Boot != 1 {
+		t.Fatalf("NewFile key = %v, want boot 1", file)
+	}
+	wal, err := l.NewWAL([32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj, ok := backupfmt.ParseHistoryObject(wal); !ok || obj.(backupfmt.WALObject).Boot != 1 {
+		t.Fatalf("NewWAL key = %v, want boot 1", wal)
+	}
+	commit(t, l, 3)
+	last, ok := l.Last().Get()
+	if !ok || last.Commit.BootSeq != 1 {
+		t.Fatalf("commit after second Boot = (%+v,%t), want BootSeq 1", last, ok)
+	}
+}
+
+func TestBeginBeforeLoadKeepsRecordedDestinations(t *testing.T) {
+	d, own := &dir{}, identity(t, 1, 1, 1)
+	mustOpen(t, objstore.NewMem(), d, own)
+	before, err := LoadRecord(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := New(objstore.NewMem(), d, "test://b").Begin(own, now); err != nil {
+		t.Fatal(err)
+	}
+	after, err := LoadRecord(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Histories) != 2 || !reflect.DeepEqual(after.Histories[1], before.Histories[0]) {
+		t.Fatalf("record after Begin has %d destinations, want the new one before the unchanged old one", len(after.Histories))
+	}
+}
+
 func TestAChangedLogItemStopsTheProof(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)

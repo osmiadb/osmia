@@ -197,34 +197,6 @@ func sortedIterator(pass *analysis.Pass, call *ast.CallExpr) *ast.Ident {
 	return nil
 }
 
-// containsIterator returns the maps.Keys or maps.Values identifier when call
-// is slices.Contains(slices.Collect(maps.Keys|Values(m)), target) without
-// ellipsis arguments. It returns nil for any other call.
-func containsIterator(pass *analysis.Pass, call *ast.CallExpr) *ast.Ident {
-	if call.Ellipsis.IsValid() || len(call.Args) != 2 {
-		return nil
-	}
-	if !isFunc(pass, funcIdent(call.Fun), "slices", []string{"Contains"}) {
-		return nil
-	}
-	collect, ok := ast.Unparen(call.Args[0]).(*ast.CallExpr)
-	if !ok || collect.Ellipsis.IsValid() || len(collect.Args) != 1 {
-		return nil
-	}
-	if !isFunc(pass, funcIdent(collect.Fun), "slices", []string{"Collect"}) {
-		return nil
-	}
-	iterCall, ok := ast.Unparen(collect.Args[0]).(*ast.CallExpr)
-	if !ok {
-		return nil
-	}
-	iterID := funcIdent(iterCall.Fun)
-	if isFunc(pass, iterID, "maps", []string{"Keys", "Values"}) {
-		return iterID
-	}
-	return nil
-}
-
 // funcIdent returns the identifier that names the function of a call: f in
 // f(x), pkg.f(x), and pkg.f[T](x). It returns nil for any other expression.
 func funcIdent(fun ast.Expr) *ast.Ident {

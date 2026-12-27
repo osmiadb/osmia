@@ -114,7 +114,6 @@ func RunTo(ctx context.Context, l journal.Log, sm journal.StateMachine, target l
 	if sm.AppliedLSN() >= target {
 		return nil
 	}
-	//detcheck:allow waitLimit caps a stalled Journal run using virtual time inside synctest and a safety deadline outside
 	ctx, cancel := context.WithTimeoutCause(ctx, waitLimit, errLimit)
 	defer cancel()
 	s := &upTo{sm: sm, target: target, stop: cancel}
@@ -210,7 +209,6 @@ func Start(ctx context.Context, l journal.Log, sm journal.StateMachine) *Run {
 	ctx, cancel := context.WithCancel(ctx)
 	r := &Run{cancel: cancel, applied: sm.AppliedLSN()}
 	r.changed = sync.NewCond(&r.mu)
-	//detcheck:allow Run runs beside the test until Stop, and Wait waits for its end
 	go func() {
 		err := l.Run(ctx, tracked{sm: sm, run: r})
 		r.mu.Lock()
@@ -308,7 +306,6 @@ func (r *Run) Stop() error {
 // done runs before the look at ctx. So a wait whose end is there returns it,
 // also when ctx has ended.
 func (r *Run) wait(ctx context.Context, done func() (bool, error), late func(cause error) error) error {
-	//detcheck:allow waitLimit caps a stalled Journal wait using virtual time inside synctest and a safety deadline outside
 	ctx, cancel := context.WithTimeoutCause(ctx, waitLimit, errLimit)
 	defer cancel()
 	// A wait on changed does not see the end of ctx, so the end of ctx

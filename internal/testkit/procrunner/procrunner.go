@@ -145,7 +145,6 @@ func Start[L any](ctx context.Context, c Command, decode func(line []byte) L) (*
 	p.life, p.endLife = context.WithCancel(context.Background())
 	p.changed = sync.NewCond(&p.mu)
 	started := make(chan error, 1)
-	//detcheck:allow the goroutine keeps the thread that started the process until the process exits
 	go p.run(ctx, c.Limit, stdout, stderr, started)
 	if err := <-started; err != nil {
 		p.endLife()
@@ -185,7 +184,6 @@ func (p *Process[L]) run(ctx context.Context, limit time.Duration, stdout, stder
 	p.timersMu.Unlock()
 	started <- nil
 	errs := make(chan error, 1)
-	//detcheck:allow the process writes its two streams at the same time, so each has a reader
 	go func() { errs <- p.read(stderr, Stderr) }()
 	readErr := errors.Join(p.read(stdout, Stdout), <-errs)
 	waitErr := p.cmd.Wait()
@@ -320,7 +318,6 @@ func (p *Process[L]) AwaitStream(s Stream, limit time.Duration, done func(lines 
 func (p *Process[L]) ExitsWithin(d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
-	//detcheck:allow the wait ends with the exit or with the limit, whichever comes first
 	select {
 	case <-p.Exited():
 	case <-t.C:

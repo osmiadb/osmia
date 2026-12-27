@@ -739,7 +739,6 @@ func (s Source) CatchUp(ctx context.Context) error {
 
 // Wait blocks until the projection holds lsn, the node stops, or ctx ends.
 func (s Source) Wait(ctx context.Context, lsn logentry.LSN) error {
-	//detcheck:allow a read waits for the projection of the SHARED tables, the stop of the node, or the end of its request
 	select {
 	case <-s.store.Wait(lsn):
 	case <-s.stopCh:
@@ -802,7 +801,6 @@ func (s Source) CommitShared(
 	ans, err := commit(ctx, req)
 	defer adj.ReleaseRefTicket(req.Tenant, gen, err == nil)
 	if err == nil && ans.Kind == commitrequest.Committed && !ans.Ticket.IsZero() {
-		//detcheck:allow the ticket of a commit lasts until the shard applied its entry, the end of the term, or the end of its request
 		select {
 		case <-waitApplied(ans.LSN):
 		case <-adj.Stopped():

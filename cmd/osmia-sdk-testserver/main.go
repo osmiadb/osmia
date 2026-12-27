@@ -137,7 +137,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	serveErr := make(chan error, 1)
-	//detcheck:allow serve HTTP listener until Shutdown or Close returns
 	go func() {
 		serveErr <- srv.Serve(ln)
 	}()
@@ -232,7 +231,6 @@ func untilStopSignal() (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, stopSignals...)
-	//detcheck:allow watch stop signals of the process; exits when ctx is canceled
 	go func() {
 		select {
 		case <-signals:

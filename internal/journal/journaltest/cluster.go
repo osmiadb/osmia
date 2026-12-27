@@ -152,7 +152,6 @@ func NewCluster(cfg ClusterConfig) *Cluster {
 		c.net.Attach(id, func(p sim.Packet) bool { return c.deliver(p) })
 		s.At(0, sim.TickActor(id), func() { c.tick(id) })
 	}
-	//detcheck:allow the driver of the simulation runs beside the test, in its bubble.
 	go c.drive()
 	return c
 }
@@ -430,7 +429,6 @@ func (c *Cluster) WaitUntil(ctx context.Context, cond func() bool) error {
 		c.mu.Lock()
 		ch := c.stepped
 		c.mu.Unlock()
-		//detcheck:allow the wait ends at the next step or at the end of ctx, and either end checks cond again
 		select {
 		case <-ctx.Done():
 		case <-ch:

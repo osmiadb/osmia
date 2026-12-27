@@ -98,7 +98,6 @@ func (r *Replay) Wait(ctx context.Context, lsn logentry.LSN, storeErr func() err
 				return err
 			}
 		}
-		//detcheck:allow waits for a memtable flush notification or cancellation during startup replay
 		select {
 		case <-ch:
 		case <-ctx.Done():

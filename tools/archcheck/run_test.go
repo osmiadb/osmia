@@ -8,6 +8,8 @@ import (
 
 // TestRunReportsFindingsOfEveryCheck runs run on a module that breaks one rule
 // of each check, so that each check that run calls has a finding of its own.
+// Each build also has a package that only that build holds, so that each check
+// that run makes in every build has a finding that needs that build.
 func TestRunReportsFindingsOfEveryCheck(t *testing.T) {
 	// Split the comment marker so this test file holds no banned directive.
 	const line = "/" + "/"
@@ -47,6 +49,24 @@ func (File) Close() error { return nil }
 
 func Discard(f File) { _ = f.Close() }
 `)
+	writeTempFile(t, dir, "internal/unruledrelease/release.go", `//go:build !osmiatest
+
+package unruledrelease
+
+func Assert(x any) bool {
+	_, ok := x.(interface{ M() })
+	return ok
+}
+`)
+	writeTempFile(t, dir, "internal/unruledtagged/tagged.go", `//go:build osmiatest
+
+package unruledtagged
+
+func Assert(x any) bool {
+	_, ok := x.(interface{ M() })
+	return ok
+}
+`)
 	for _, root := range directiveRoots {
 		writeTempFile(t, dir, root+"/empty/empty.go", "package empty\n")
 	}
@@ -55,6 +75,9 @@ func Discard(f File) { _ = f.Close() }
 	rules := defaultRules
 	t.Cleanup(func() { defaultRules = rules })
 	defaultRules = withEdge("storage/kv", "format/colpart", false)
+	allowlist := ifaceAssertAllowlist
+	t.Cleanup(func() { ifaceAssertAllowlist = allowlist })
+	ifaceAssertAllowlist = []ifaceAssertAllowEntry{{file: "internal/gone/gone.go", src: "any", dst: "Gone", why: "no file has it"}}
 
 	var out strings.Builder
 	code, err := run(&out)
@@ -65,6 +88,10 @@ func Discard(f File) { _ = f.Close() }
 	for _, want := range []string{
 		"storage/kv reaches format/colpart",                    // checkRuleInvariants
 		"internal/unruled has no architecture rule",            // check
+		"internal/unruledrelease has no architecture rule",     // check, release build
+		"internal/unruledtagged has no architecture rule",      // check, osmiatest build
+		"internal/unruledrelease/release.go:6: type assertion", // checkDefsAndIfaceAsserts, release build
+		"internal/unruledtagged/tagged.go:6: type assertion",   // checkDefsAndIfaceAsserts, osmiatest build
 		"forbidden directive " + line + "nolint",               // checkBannedDirectives
 		"switch over defs token internal/gen/defs/sample.Kind", // checkDefsTablesPkgs
 		"non-empty anonymous interface",                        // checkIfaceAssertsPkgs

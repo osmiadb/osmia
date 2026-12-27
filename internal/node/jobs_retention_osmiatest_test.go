@@ -604,6 +604,7 @@ func TestJobMetricsTracksJobDataPutDeleteAndDeleteRange(t *testing.T) {
 		coord := queryprocessor.NewJobCoordinator(p)
 		checkGauge := func(label string, sid ids.ShardID) uint64 {
 			t.Helper()
+			synctest.Wait()
 			ms, gerr := n.jobs.JobMetrics()
 			if gerr != nil {
 				t.Fatal(gerr)

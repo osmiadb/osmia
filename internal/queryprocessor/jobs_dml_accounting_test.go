@@ -96,6 +96,18 @@ func runOneCrossChunk(t *testing.T, l *Processor, maxRows int, hooks CrossTenant
 	return nil, nil
 }
 
+func startCrossSQL(t *testing.T, l *Processor, sql string) ids.JobID {
+	t.Helper()
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: sql,
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parseJobIDTest(t, res.JobID)
+}
+
 func TestDMLChunkErrorClassifierTable(t *testing.T) {
 	memErr := dberr.New(reasons.SizeLimitExceeded, "mem", dberr.Field(reasons.MetadataLimit, "statement_memory"))
 	otherSizeErr := dberr.New(reasons.SizeLimitExceeded, "row", dberr.Field(reasons.MetadataLimit, "row_bytes"))
@@ -103,32 +115,31 @@ func TestDMLChunkErrorClassifierTable(t *testing.T) {
 		name         string
 		err          error
 		maxRows      int
-		wantClass    dmlChunkErrClass
-		wantLSN      logentry.LSN
+		wantClass    classifiedDMLErr
 		wantOutcome  opt.Val[TenantTxOutcome]
 		wantConflict bool
 		wantErrBack  bool
 	}{
-		{name: "canceled", err: context.Canceled, maxRows: 4, wantClass: dmlErrInterrupted, wantOutcome: opt.None[TenantTxOutcome](), wantErrBack: true},
-		{name: "deadline_exceeded", err: context.DeadlineExceeded, maxRows: 4, wantClass: dmlErrInterrupted, wantOutcome: opt.None[TenantTxOutcome](), wantErrBack: true},
-		{name: "leader_lost", err: dberr.New(reasons.LeaderUnavailable, "lost"), maxRows: 4, wantClass: dmlErrNotLeader, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "counter_deleted", err: commitrequest.CounterDeleted{}, maxRows: 4, wantClass: dmlErrRetryConflict, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
-		{name: "conflict_error", err: conflictError{last: 42}, maxRows: 4, wantClass: dmlErrRetryConflict, wantLSN: 42, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
-		{name: "definition_changed", err: txn.DefinitionChanged{}, maxRows: 4, wantClass: dmlErrRetryConflict, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
-		{name: "tx_conflict", err: dberr.New(reasons.TxConflict, "conflict"), maxRows: 4, wantClass: dmlErrRetryConflict, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
-		{name: "snapshot_expired", err: dberr.New(reasons.SnapshotExpired, "expired"), maxRows: 4, wantClass: dmlErrRetryNoConflict, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "buffer_full", err: dberr.New(reasons.BufferFull, "full"), maxRows: 4, wantClass: dmlErrRetryNoConflict, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "quota_exceeded", err: dberr.New(reasons.TenantQuotaExceeded, "quota"), maxRows: 4, wantClass: dmlErrRetryNoConflict, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "server_busy", err: dberr.New(reasons.ServerBusy, "busy"), maxRows: 4, wantClass: dmlErrRetryNoConflict, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "commit_unknown", err: dberr.New(reasons.CommitResultUnknown, "unknown"), maxRows: 4, wantClass: dmlErrRetryNoConflict, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "tx_too_large_split", err: dberr.New(reasons.TxTooLarge, "big"), maxRows: 4, wantClass: dmlErrTooLarge, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "tx_too_large_single", err: dberr.New(reasons.TxTooLarge, "big"), maxRows: 1, wantClass: dmlErrPermanent, wantOutcome: opt.Some(TenantTxAborted)},
-		{name: "statement_memory_split", err: memErr, maxRows: 4, wantClass: dmlErrTooLarge, wantOutcome: opt.Some(TenantTxRetry)},
-		{name: "statement_memory_single", err: memErr, maxRows: 1, wantClass: dmlErrPermanent, wantOutcome: opt.Some(TenantTxAborted)},
-		{name: "other_size_limit", err: otherSizeErr, maxRows: 4, wantClass: dmlErrPermanent, wantOutcome: opt.Some(TenantTxAborted)},
-		{name: "permanent_division_by_zero", err: dberr.New(reasons.DivisionByZero, "div0"), maxRows: 4, wantClass: dmlErrPermanent, wantOutcome: opt.Some(TenantTxAborted)},
-		{name: "permanent_disk_full", err: diskfull.Err(dberr.Sprintf("full")), maxRows: 4, wantClass: dmlErrPermanent, wantOutcome: opt.Some(TenantTxAborted)},
-		{name: "unclassified", err: errors.New("io"), maxRows: 4, wantClass: dmlErrUnclassified, wantOutcome: opt.Some(TenantTxRetry), wantErrBack: true},
+		{name: "canceled", err: context.Canceled, maxRows: 4, wantClass: dmlErrInterrupted{}, wantOutcome: opt.None[TenantTxOutcome](), wantErrBack: true},
+		{name: "deadline_exceeded", err: context.DeadlineExceeded, maxRows: 4, wantClass: dmlErrInterrupted{}, wantOutcome: opt.None[TenantTxOutcome](), wantErrBack: true},
+		{name: "leader_lost", err: dberr.New(reasons.LeaderUnavailable, "lost"), maxRows: 4, wantClass: dmlErrNotLeader{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "counter_deleted", err: commitrequest.CounterDeleted{}, maxRows: 4, wantClass: dmlErrRetryConflict{}, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
+		{name: "conflict_error", err: conflictError{last: 42}, maxRows: 4, wantClass: dmlErrRetryConflict{lastLSN: 42}, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
+		{name: "definition_changed", err: txn.DefinitionChanged{}, maxRows: 4, wantClass: dmlErrRetryConflict{}, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
+		{name: "tx_conflict", err: dberr.New(reasons.TxConflict, "conflict"), maxRows: 4, wantClass: dmlErrRetryConflict{}, wantOutcome: opt.Some(TenantTxRetry), wantConflict: true},
+		{name: "snapshot_expired", err: dberr.New(reasons.SnapshotExpired, "expired"), maxRows: 4, wantClass: dmlErrRetryNoConflict{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "buffer_full", err: dberr.New(reasons.BufferFull, "full"), maxRows: 4, wantClass: dmlErrRetryNoConflict{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "quota_exceeded", err: dberr.New(reasons.TenantQuotaExceeded, "quota"), maxRows: 4, wantClass: dmlErrRetryNoConflict{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "server_busy", err: dberr.New(reasons.ServerBusy, "busy"), maxRows: 4, wantClass: dmlErrRetryNoConflict{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "commit_unknown", err: dberr.New(reasons.CommitResultUnknown, "unknown"), maxRows: 4, wantClass: dmlErrRetryNoConflict{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "tx_too_large_split", err: dberr.New(reasons.TxTooLarge, "big"), maxRows: 4, wantClass: dmlErrTooLarge{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "tx_too_large_single", err: dberr.New(reasons.TxTooLarge, "big"), maxRows: 1, wantClass: dmlErrPermanent{reason: reasons.TxTooLarge, message: dberr.New(reasons.TxTooLarge, "big").Error()}, wantOutcome: opt.Some(TenantTxAborted)},
+		{name: "statement_memory_split", err: memErr, maxRows: 4, wantClass: dmlErrTooLarge{}, wantOutcome: opt.Some(TenantTxRetry)},
+		{name: "statement_memory_single", err: memErr, maxRows: 1, wantClass: dmlErrPermanent{reason: reasons.SizeLimitExceeded, message: memErr.Error()}, wantOutcome: opt.Some(TenantTxAborted)},
+		{name: "other_size_limit", err: otherSizeErr, maxRows: 4, wantClass: dmlErrPermanent{reason: reasons.SizeLimitExceeded, message: otherSizeErr.Error()}, wantOutcome: opt.Some(TenantTxAborted)},
+		{name: "permanent_division_by_zero", err: dberr.New(reasons.DivisionByZero, "div0"), maxRows: 4, wantClass: dmlErrPermanent{reason: reasons.DivisionByZero, message: dberr.New(reasons.DivisionByZero, "div0").Error()}, wantOutcome: opt.Some(TenantTxAborted)},
+		{name: "permanent_disk_full", err: diskfull.Err(dberr.Sprintf("full")), maxRows: 4, wantClass: dmlErrPermanent{reason: reasons.DiskFull, message: diskfull.Err(dberr.Sprintf("full")).Error()}, wantOutcome: opt.Some(TenantTxAborted)},
+		{name: "unclassified", err: errors.New("io"), maxRows: 4, wantClass: dmlErrUnclassified{}, wantOutcome: opt.Some(TenantTxRetry), wantErrBack: true},
 	}
 
 	l, tn, _ := newDMLAccountingEnv(t)
@@ -138,16 +149,16 @@ func TestDMLChunkErrorClassifierTable(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := classifyDMLError(tc.err, tc.maxRows)
-			if got.class != tc.wantClass || got.lastLSN != tc.wantLSN {
-				t.Fatalf("classifyDMLError(%v, %d) = %+v, want class=%d lastLSN=%d", tc.err, tc.maxRows, got, tc.wantClass, tc.wantLSN)
+			if got != tc.wantClass {
+				t.Fatalf("classifyDMLError(%v, %d) = %#v, want %#v", tc.err, tc.maxRows, got, tc.wantClass)
 			}
-			gotOut, gotConflict := dmlChunkStatsOutcome(got.class)
+			gotOut, gotConflict := dmlChunkStatsOutcome(got)
 			if gotOut != tc.wantOutcome || gotConflict != tc.wantConflict {
-				t.Fatalf("dmlChunkStatsOutcome(%d) = (%v, %t), want (%v, %t)", got.class, gotOut, gotConflict, tc.wantOutcome, tc.wantConflict)
+				t.Fatalf("dmlChunkStatsOutcome(%#v) = (%v, %t), want (%v, %t)", got, gotOut, gotConflict, tc.wantOutcome, tc.wantConflict)
 			}
 
 			// Single-partition outcome mapping.
-			if tc.wantClass != dmlErrPermanent {
+			if _, isPerm := tc.wantClass.(dmlErrPermanent); !isPerm {
 				outS, errS := classifyDMLChunkErr(t.Context(), coord, l, ActiveDMLTask{TableID: tblID, JobID: ids.JobID{}, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, tc.err, tc.maxRows)
 				if tc.wantErrBack {
 					if !errors.Is(errS, tc.err) || outS != nil {
@@ -199,6 +210,66 @@ func TestDMLChunkPreExecFailuresAndStops(t *testing.T) {
 		batch(t, l,
 			step("ALTER TABLE ft RENAME TO ft_old"),
 			step("CREATE TABLE ft (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		)
+		take()
+		out := listAndRunOneDMLChunk(t, l, 10)
+		if out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
+			t.Fatalf("out = %#v, want OBJECT_NOT_FOUND", out)
+		}
+		assertSingleAbort(t, take())
+	})
+	t.Run("single_slot_table_missing", func(t *testing.T) {
+		l, tn, take := newDMLAccountingEnv(t)
+		jid := startSingleUpdate(t, l, tn, "START JOB UPDATE ft SET v = v + 1")
+		activeKey, err := keyspace.ActiveDmlJobKey(keyspaceTenantOf(tn), jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, ok := readKV(t, l, activeKey)
+		if !ok {
+			t.Fatal("missing active job record")
+		}
+		rec, err := jobfmt.DecodeJobRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dmlSpec := rec.Spec.(jobfmt.DMLJobSpec)
+		dmlSpec.TargetTableID = 999999
+		rec.Spec = dmlSpec
+		enc, err := jobfmt.EncodeJobRecord(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitDirectKV(t, l, logentry.TablePut{Key: activeKey, Value: enc})
+		take()
+		out := listAndRunOneDMLChunk(t, l, 10)
+		if out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
+			t.Fatalf("out = %#v, want OBJECT_NOT_FOUND", out)
+		}
+		assertSingleAbort(t, take())
+	})
+	t.Run("single_source_identity_mismatch", func(t *testing.T) {
+		l, tn, take := newDMLAccountingEnv(t)
+		batch(t, l, step("CREATE TABLE dst (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+		startSingleUpdate(t, l, tn, "START JOB INSERT INTO dst (id, v) SELECT id, v FROM ft")
+		batch(t, l,
+			step("ALTER TABLE ft RENAME TO ft_old"),
+			step("CREATE TABLE ft (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		)
+		take()
+		out := listAndRunOneDMLChunk(t, l, 10)
+		if out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
+			t.Fatalf("out = %#v, want OBJECT_NOT_FOUND", out)
+		}
+		assertSingleAbort(t, take())
+	})
+	t.Run("single_ref_identity_mismatch", func(t *testing.T) {
+		l, tn, take := newDMLAccountingEnv(t)
+		batch(t, l, step("CREATE TABLE ref_tbl (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+		startSingleUpdate(t, l, tn, "START JOB UPDATE ft SET v = v + 1 WHERE EXISTS (SELECT 1 FROM ref_tbl WHERE ref_tbl.id = ft.id)")
+		batch(t, l,
+			step("ALTER TABLE ref_tbl RENAME TO ref_old"),
+			step("CREATE TABLE ref_tbl (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		)
 		take()
 		out := listAndRunOneDMLChunk(t, l, 10)
@@ -389,6 +460,80 @@ func TestDMLChunkPreExecFailuresAndStops(t *testing.T) {
 		}
 		assertSingleAbort(t, take())
 	})
+	t.Run("cross_source_identity_mismatch", func(t *testing.T) {
+		l, _, take := newDMLAccountingEnv(t)
+		batch(t, l, step("CREATE TABLE dst (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+		startCrossSQL(t, l, "START JOB CROSS TENANT INSERT INTO dst (id, v) SELECT id, v FROM ft")
+		take()
+		out, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{
+			AttachTenant: func(keyspace.Tenant) {
+				batch(t, l,
+					step("ALTER TABLE ft RENAME TO ft_old"),
+					step("CREATE TABLE ft (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+				)
+			},
+		})
+		if err != nil || out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
+			t.Fatalf("cross source identity mismatch = (%#v, %v), want OBJECT_NOT_FOUND", out, err)
+		}
+		assertSingleAbort(t, take())
+	})
+	t.Run("cross_ref_identity_mismatch", func(t *testing.T) {
+		l, _, take := newDMLAccountingEnv(t)
+		batch(t, l, step("CREATE TABLE ref_tbl (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+		startCrossSQL(t, l, "START JOB CROSS TENANT UPDATE ft SET v = v + 1 WHERE EXISTS (SELECT 1 FROM ref_tbl WHERE ref_tbl.id = ft.id)")
+		take()
+		out, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{
+			AttachTenant: func(keyspace.Tenant) {
+				batch(t, l,
+					step("ALTER TABLE ref_tbl RENAME TO ref_old"),
+					step("CREATE TABLE ref_tbl (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+				)
+			},
+		})
+		if err != nil || out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
+			t.Fatalf("cross ref identity mismatch = (%#v, %v), want OBJECT_NOT_FOUND", out, err)
+		}
+		assertSingleAbort(t, take())
+	})
+	t.Run("cross_param_bind_failure", func(t *testing.T) {
+		l, _, take := newDMLAccountingEnv(t)
+		res, _, err := l.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB CROSS TENANT UPDATE ft SET v = $p",
+			Cap: internalcap.MintLoopbackJob(),
+		}, ParamMap{"p": {State: ParamValue, Value: types.Int64Value(42)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid := parseJobIDTest(t, res.JobID)
+		pKey, err := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, ok := readKV(t, l, pKey)
+		if !ok {
+			t.Fatal("missing payload")
+		}
+		pl, err := jobfmt.DecodeDMLExecPayload(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pl.Params = nil
+		enc, err := jobfmt.EncodeDMLExecPayload(pl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitDirectKV(t, l, logentry.TablePut{Key: pKey, Value: enc})
+		take()
+		out, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := out.(DMLChunkFailed); !ok {
+			t.Fatalf("cross param bind failure = %#v, want DMLChunkFailed", out)
+		}
+		assertSingleAbort(t, take())
+	})
 	t.Run("cross_bind_failure", func(t *testing.T) {
 		l, _, take := newDMLAccountingEnv(t)
 		startCrossUpdate(t, l, "ft")
@@ -512,13 +657,58 @@ func TestDMLChunkCommitOutcomesAndUnclassifiedRetries(t *testing.T) {
 		})
 	}
 
+	for _, r := range []struct {
+		name         string
+		err          error
+		want         TenantTxOutcome
+		wantConflict uint64
+	}{
+		{name: "permanent", err: dberr.New(reasons.CheckViolation, "x"), want: TenantTxAborted, wantConflict: 0},
+		{name: "conflict", err: dberr.New(reasons.TxConflict, "x"), want: TenantTxRetry, wantConflict: 1},
+	} {
+		for _, cross := range []bool{false, true} {
+			mode := "single"
+			if cross {
+				mode = "cross"
+			}
+			t.Run(mode+"_commit_err_"+r.name, func(t *testing.T) {
+				l, tn, take := newDMLAccountingEnv(t)
+				if cross {
+					startCrossSQL(t, l, "START JOB CROSS TENANT UPDATE ft SET v = v + 1")
+				} else {
+					startSingleUpdate(t, l, tn, "START JOB UPDATE ft SET v = v + 1")
+				}
+				orig := l.adj
+				l.adj = &dmlCaptureAdjudicator{Adjudicator: orig, commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+					if req.FencePrecondition != nil {
+						l.adj = orig
+						return commitrequest.Answer{}, r.err
+					}
+					return orig.Commit(ctx, req)
+				}}
+				take()
+				if cross {
+					if _, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					listAndRunOneDMLChunk(t, l, 10)
+				}
+				samples := take()
+				if len(samples) != 1 || samples[0].Outcome != r.want || samples[0].ConflictCount != r.wantConflict {
+					t.Fatalf("samples = %+v, want 1 %v with conflict=%d", samples, r.want, r.wantConflict)
+				}
+			})
+		}
+	}
+
 	t.Run("single_unclassified_retries_record_zero_aborts", func(t *testing.T) {
 		l, tn, take := newDMLAccountingEnv(t)
 		startSingleUpdate(t, l, tn, "START JOB UPDATE ft SET v = v + 1")
 		orig := l.adj
 		fails := 0
 		l.adj = &dmlCaptureAdjudicator{Adjudicator: orig, commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-			if fails < 3 {
+			if req.FencePrecondition != nil && fails < 3 {
 				fails++
 				return commitrequest.Answer{}, errors.New("io")
 			}
@@ -551,7 +741,7 @@ func TestDMLChunkCommitOutcomesAndUnclassifiedRetries(t *testing.T) {
 		orig := l.adj
 		fails := 0
 		l.adj = &dmlCaptureAdjudicator{Adjudicator: orig, commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-			if fails < 3 {
+			if req.FencePrecondition != nil && fails < 3 {
 				fails++
 				return commitrequest.Answer{}, errors.New("io")
 			}
@@ -655,6 +845,51 @@ func TestDMLChunkPurgeOriginAndProgressOnly(t *testing.T) {
 		}
 	})
 
+	t.Run("cross_zero_match_tenant_counts_commit", func(t *testing.T) {
+		l, _, take := newDMLAccountingEnv(t)
+		startCrossSQL(t, l, "START JOB CROSS TENANT UPDATE ft SET v = v + 1 WHERE v = 999")
+		take()
+		out, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := out.(DMLChunkAdvanced); !ok {
+			t.Fatalf("out = %#v, want DMLChunkAdvanced", out)
+		}
+		samples := take()
+		if len(samples) != 1 || samples[0].Outcome != TenantTxCommitted || samples[0].ScanBytes == 0 {
+			t.Fatalf("samples = %+v, want 1 TenantTxCommitted with ScanBytes > 0", samples)
+		}
+	})
+
+	t.Run("cross_resuming_empty_tail_counts_commit", func(t *testing.T) {
+		l, tn, take := newDMLAccountingEnv(t)
+		startCrossSQL(t, l, "START JOB CROSS TENANT UPDATE ft SET v = v + 1")
+		take()
+		out1, err := runOneCrossChunk(t, l, 1, CrossTenantChunkHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := out1.(DMLChunkAdvanced); !ok {
+			t.Fatalf("chunk 1 out = %#v, want DMLChunkAdvanced", out1)
+		}
+		if _, err := l.ExecuteTx(t.Context(), tn, []Step{step("DELETE FROM ft WHERE id > 1")}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		take()
+		out2, err := runOneCrossChunk(t, l, 1, CrossTenantChunkHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := out2.(DMLChunkAdvanced); !ok {
+			t.Fatalf("chunk 2 out = %#v, want DMLChunkAdvanced", out2)
+		}
+		samples := take()
+		if len(samples) != 1 || samples[0].Outcome != TenantTxCommitted || samples[0].ScanBytes != 0 {
+			t.Fatalf("resuming empty tail samples = %+v, want 1 TenantTxCommitted with ScanBytes == 0", samples)
+		}
+	})
+
 	t.Run("cross_purge_then_reinsert_keeps_discovery_origin", func(t *testing.T) {
 		l, tn, take := newDMLAccountingEnv(t)
 		startCrossUpdate(t, l, "ft")
@@ -713,7 +948,7 @@ func assertSingleAbort(t *testing.T, samples []TenantTxSample) {
 
 func assertOnlyRetriesAndOneCommit(t *testing.T, samples []TenantTxSample) {
 	t.Helper()
-	var commits, aborts, conflicts uint64
+	var retries, commits, aborts, conflicts uint64
 	for _, s := range samples {
 		conflicts += s.ConflictCount
 		switch s.Outcome {
@@ -722,9 +957,10 @@ func assertOnlyRetriesAndOneCommit(t *testing.T, samples []TenantTxSample) {
 		case TenantTxAborted:
 			aborts++
 		case TenantTxRetry:
+			retries++
 		}
 	}
-	if aborts != 0 || conflicts != 0 || commits != 1 {
-		t.Fatalf("samples = %+v -> commits=%d aborts=%d conflicts=%d, want commit=1 abort=0 conflict=0", samples, commits, aborts, conflicts)
+	if retries != 3 || aborts != 0 || conflicts != 0 || commits != 1 {
+		t.Fatalf("samples = %+v -> retries=%d commits=%d aborts=%d conflicts=%d, want retry=3 commit=1 abort=0 conflict=0", samples, retries, commits, aborts, conflicts)
 	}
 }

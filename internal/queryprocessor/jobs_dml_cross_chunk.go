@@ -534,6 +534,28 @@ func executeCrossTenantRowChunk(
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
+	stepAdded := false
+	finishErr := func(ft opt.Val[jobfmt.JobTenantRef], err error, cl classifiedDMLErr) (DMLChunkOutcome, error) {
+		if !stepAdded {
+			accum.addStep(ss.elapsedSince(chunkStart), nil)
+			stepAdded = true
+		}
+		recordDMLChunkErr(&accum, p.stats, tn, cl)
+		cerr := closeTx()
+		if cerr != nil {
+			if _, isPerm := cl.(dmlErrPermanent); isPerm {
+				return nil, cerr
+			}
+		}
+		out, ferr := handleClassifiedCrossDMLChunkErr(ctx, c, task, ft, err, cl, hooks.BeforeBarrier)
+		return out, errors.Join(ferr, cerr)
+	}
+	failErr := func(ft opt.Val[jobfmt.JobTenantRef], err error) (DMLChunkOutcome, error) {
+		return finishErr(ft, err, classifyDMLError(err, maxRows))
+	}
+	failAbort := func(ft opt.Val[jobfmt.JobTenantRef], reason reasons.Error, msg string) (DMLChunkOutcome, error) {
+		return finishErr(ft, nil, dmlErrPermanent{reason: reason, message: msg})
+	}
 
 	rowSlotTables, serr := dmlSpec.SlotTableIDs()
 	if serr != nil {
@@ -542,21 +564,14 @@ func executeCrossTenantRowChunk(
 	for _, tid := range rowSlotTables {
 		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
 		if err != nil {
-			accum.addStep(ss.elapsedSince(chunkStart), nil)
-			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-			return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
+			return failErr(opt.None[jobfmt.JobTenantRef](), err)
 		}
 		if !foundDesc {
-			accum.addStep(ss.elapsedSince(chunkStart), nil)
-			accum.finishOutcome(p.stats, tn, TenantTxAborted)
-			if cerr := closeTx(); cerr != nil {
-				return nil, cerr
-			}
 			msg := "target table no longer exists"
 			if tid != dmlSpec.TargetTableID {
 				msg = "source table no longer exists"
 			}
-			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, msg, opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+			return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.ObjectNotFound, msg)
 		}
 		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
 		if err != nil {
@@ -564,36 +579,24 @@ func executeCrossTenantRowChunk(
 		}
 		tbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {
-			accum.addStep(ss.elapsedSince(chunkStart), nil)
-			accum.finishOutcome(p.stats, tn, TenantTxAborted)
-			if cerr := closeTx(); cerr != nil {
-				return nil, cerr
-			}
 			msg := "target table no longer exists"
 			if tid != dmlSpec.TargetTableID {
 				msg = "source table no longer exists"
 			}
-			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, msg, opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+			return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.ObjectNotFound, msg)
 		}
 		res, hasRes := tbl.DMLReservation.Get()
 		if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
 			return DMLChunkStopped{}, nil
 		}
 		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
-			accum.addStep(ss.elapsedSince(chunkStart), nil)
-			accum.finishOutcome(p.stats, tn, TenantTxAborted)
-			if cerr := closeTx(); cerr != nil {
-				return nil, cerr
-			}
-			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+			return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
 		}
 	}
 
 	rawProg, hasProg, err := tx.Get(nil, progKey)
 	if err != nil {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
+		return failErr(ftRef, err)
 	}
 	afterPK := opt.None[[]byte]()
 	var (
@@ -615,9 +618,7 @@ func executeCrossTenantRowChunk(
 		bucketProcessed = prog.ProcessedRows
 		rawCursor, foundCursor, gerr := tx.Get(nil, cursorKey)
 		if gerr != nil {
-			accum.addStep(ss.elapsedSince(chunkStart), nil)
-			finishDMLChunkAccum(&accum, p.stats, tn, gerr, maxRows)
-			return classifyCrossDMLChunkErr(ctx, c, task, ftRef, gerr, maxRows, hooks.BeforeBarrier)
+			return failErr(ftRef, gerr)
 		}
 		legacyPK, _ := legacyPKOpt.Get()
 		if !foundCursor && len(curAR.PrimaryKey) == 0 && len(legacyPK) == 0 {
@@ -648,9 +649,7 @@ func executeCrossTenantRowChunk(
 			bucketProcessed = prog.ProcessedRows
 		}
 		if found, rerr := checkEmptySpanInTx(tx, gapStart, gapEnd); rerr != nil {
-			accum.addStep(ss.elapsedSince(chunkStart), nil)
-			finishDMLChunkAccum(&accum, p.stats, tn, rerr, maxRows)
-			return classifyCrossDMLChunkErr(ctx, c, task, ftRef, rerr, maxRows, hooks.BeforeBarrier)
+			return failErr(ftRef, rerr)
 		} else if found {
 			return DMLChunkConflict{}, nil
 		}
@@ -662,63 +661,33 @@ func executeCrossTenantRowChunk(
 	fencePre := &commitrequest.FencePrecondition{Token: fencetoken.Digest{}}
 	curFence, fenced, ferr := interactive.FenceAt(tx.Lookup, tn)
 	if ferr != nil {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		finishDMLChunkAccum(&accum, p.stats, tn, ferr, maxRows)
-		return classifyCrossDMLChunkErr(ctx, c, task, ftRef, ferr, maxRows, hooks.BeforeBarrier)
+		return failErr(ftRef, ferr)
 	}
 	if _, derr := commitrequest.DecideFence(curFence, fenced, *fencePre, commitrequest.FenceTransition{}); derr != nil {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		accum.finishOutcome(p.stats, tn, TenantTxAborted)
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
-		}
 		fe := p.fenceError(tn, derr)
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.TenantFenced, fe.Error(), ftRef, hooks.BeforeBarrier)
+		return failAbort(ftRef, reasons.TenantFenced, fe.Error())
 	}
 
 	cp, err := p.plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tn)}, nil)
 	if err != nil {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		cerr := closeTx()
-		out, ferr := classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
-		return out, errors.Join(ferr, cerr)
+		return failErr(ftRef, err)
 	}
 	boundTargetID, boundSourceID, boundRefIDs, idErr := dmlJobTableIDs(cp.Bound.Plan)
 	if idErr != nil {
 		return nil, errors.Join(idErr, closeTx())
 	}
 	if boundTargetID != dmlSpec.TargetTableID {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		accum.finishOutcome(p.stats, tn, TenantTxAborted)
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
-		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.ObjectNotFound, "target table identity changed since job registration")
 	}
 	if boundSourceID != dmlSpecSourceID(dmlSpec) {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		accum.finishOutcome(p.stats, tn, TenantTxAborted)
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
-		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "source table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.ObjectNotFound, "source table identity changed since job registration")
 	}
 	if !slices.Equal(boundRefIDs, payload.ReferencedTableIDs) {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		accum.finishOutcome(p.stats, tn, TenantTxAborted)
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
-		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "referenced table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.ObjectNotFound, "referenced table identity changed since job registration")
 	}
 	pv, err := boundParamValues(chunkParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
-		accum.addStep(ss.elapsedSince(chunkStart), nil)
-		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		cerr := closeTx()
-		out, ferr := classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
-		return out, errors.Join(ferr, cerr)
+		return failErr(ftRef, err)
 	}
 	acct := tx.Account().Statement()
 	chunkRes, err := exec.ExecuteDMLChunk(tx, acct, cp.Bound.Plan, pv, p.lead, exec.DMLChunkOptions{
@@ -729,27 +698,24 @@ func executeCrossTenantRowChunk(
 		FrozenNow:     time.UnixMicro(int64(dmlSpec.FrozenNow)),
 	})
 	accum.addStep(ss.elapsedSince(chunkStart), acct)
+	stepAdded = true
 	if err != nil {
-		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		cerr := closeTx()
-		out, ferr := classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
-		return out, errors.Join(ferr, cerr)
+		return failErr(ftRef, err)
 	}
 
 	// If a freshly discovered tenant vanished before s opened (e.g. concurrent
 	// PURGE TENANT or DELETE), advance 0x27 as a progress-only commit without
 	// attributing tenant stats.
-	progressOnly := !resuming && chunkRes.ReachedEnd && chunkRes.ProcessedRows == 0 && acct.ScannedBytes() == 0
+	if !resuming && acct.ScannedBytes() == 0 {
+		accum = tenantTxAccum{}
+	}
 
 	nextBucketProcessed := bucketProcessed + chunkRes.ProcessedRows
 	var nextCursor jobfmt.ProgressCursor
 	if chunkRes.ReachedEnd {
 		if hadCursor {
 			if err := tx.Delete(cursorKey); err != nil {
-				if !progressOnly {
-					finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-				}
-				return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
+				return failErr(ftRef, err)
 			}
 		}
 		nextCursor = jobfmt.CursorAfterTenant{TenantID: tenantID}
@@ -767,10 +733,7 @@ func executeCrossTenantRowChunk(
 			return nil, eerr
 		}
 		if err := tx.Put(cursorKey, encodedCur); err != nil {
-			if !progressOnly {
-				finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-			}
-			return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
+			return failErr(ftRef, err)
 		}
 		// Zero tenant PK bytes in 0x27: mid-tenant PK lives exclusively in 0x2b.
 		nextCursor = jobfmt.CursorAfterRow{TenantID: opt.Some(tenantID), PrimaryKey: nil}
@@ -785,26 +748,15 @@ func executeCrossTenantRowChunk(
 		return nil, err
 	}
 	if err := tx.Put(progKey, encodedProg); err != nil {
-		if !progressOnly {
-			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		}
-		return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
+		return failErr(ftRef, err)
 	}
 
 	req, failure, err := tx.Request()
 	if err != nil {
-		if !progressOnly {
-			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		}
-		return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
+		return failErr(ftRef, err)
 	}
 	if failure != nil {
-		if !progressOnly {
-			finishDMLChunkAccum(&accum, p.stats, tn, failure, maxRows)
-		}
-		cerr := closeTx()
-		out, ferr := classifyCrossDMLChunkErr(ctx, c, task, ftRef, failure, maxRows, hooks.BeforeBarrier)
-		return out, errors.Join(ferr, cerr)
+		return failErr(ftRef, failure)
 	}
 	req.Tenant = sharedrefs.RefTenant(tn)
 	req.FencePrecondition = fencePre
@@ -816,52 +768,36 @@ func executeCrossTenantRowChunk(
 	ans, err := p.adj.Commit(ctx, req)
 	if err != nil {
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
-			if !progressOnly {
-				accum.finishOutcome(p.stats, tn, TenantTxAborted)
-			}
 			fe := p.fenceError(tn, err)
-			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.TenantFenced, fe.Error(), ftRef, hooks.BeforeBarrier)
+			return finishErr(ftRef, err, dmlErrPermanent{reason: reasons.TenantFenced, message: fe.Error()})
 		}
-		if !progressOnly {
-			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
-		}
-		return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
+		return failErr(ftRef, err)
 	}
 	switch ans.Kind {
 	case commitrequest.Aborted:
-		if !progressOnly {
-			accum.addConflict()
-			accum.finishOutcome(p.stats, tn, TenantTxRetry)
-		}
+		accum.addConflict()
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.BuildAgain:
-		if !progressOnly {
-			accum.addConflict()
-			accum.finishOutcome(p.stats, tn, TenantTxRetry)
-		}
+		accum.addConflict()
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.Catalog}, nil
 	case commitrequest.Unknown:
-		if !progressOnly {
-			accum.finishOutcome(p.stats, tn, TenantTxRetry)
-		}
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:
-		if !progressOnly {
-			accum.setCommitted(commitResult{
-				commitTime: ans.CommitTime,
-				writeBytes: uint64(max(0, txAcct.Writes())),
-			})
-			accum.finishOutcome(p.stats, tn, TenantTxCommitted)
-		}
+		accum.setCommitted(commitResult{
+			commitTime: ans.CommitTime,
+			writeBytes: uint64(max(0, txAcct.Writes())),
+		})
+		accum.finishOutcome(p.stats, tn, TenantTxCommitted)
 		p.snapshots.Expire()
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return nil, err
 		}
 		return DMLChunkAdvanced{ProcessedRows: nextBucketProcessed, Done: false}, nil
 	default:
-		if !progressOnly {
-			accum.finishOutcome(p.stats, tn, TenantTxRetry)
-		}
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	}
 }
@@ -910,15 +846,16 @@ var crossDMLGlobalFailure = reasons.NewTable(reasons.Cases[bool]{
 	Internal:              false,
 })
 
-func classifyCrossDMLChunkErr(ctx context.Context, c *JobCoordinator, task CrossTenantDMLTask, failedTenant opt.Val[jobfmt.JobTenantRef], err error, maxRows int, beforeBarrier func() context.Context) (DMLChunkOutcome, error) {
-	cl := classifyDMLError(err, maxRows)
-	switch cl.class {
+func handleClassifiedCrossDMLChunkErr(ctx context.Context, c *JobCoordinator, task CrossTenantDMLTask, failedTenant opt.Val[jobfmt.JobTenantRef], err error, cl classifiedDMLErr, beforeBarrier func() context.Context) (DMLChunkOutcome, error) {
+	switch cl := cl.(type) {
 	case dmlErrInterrupted, dmlErrUnclassified:
 		return nil, err
 	case dmlErrNotLeader:
 		return DMLChunkNotLeader{}, nil
-	case dmlErrRetryConflict, dmlErrRetryNoConflict:
+	case dmlErrRetryConflict:
 		return DMLChunkConflict{LastLSN: cl.lastLSN}, nil
+	case dmlErrRetryNoConflict:
+		return DMLChunkConflict{}, nil
 	case dmlErrTooLarge:
 		return DMLChunkTooLarge{}, nil
 	case dmlErrPermanent:
@@ -927,6 +864,11 @@ func classifyCrossDMLChunkErr(ctx context.Context, c *JobCoordinator, task Cross
 			ft = opt.None[jobfmt.JobTenantRef]()
 		}
 		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, cl.reason, cl.message, ft, beforeBarrier)
+	default:
+		return nil, err
 	}
-	return nil, err
+}
+
+func classifyCrossDMLChunkErr(ctx context.Context, c *JobCoordinator, task CrossTenantDMLTask, failedTenant opt.Val[jobfmt.JobTenantRef], err error, maxRows int, beforeBarrier func() context.Context) (DMLChunkOutcome, error) {
+	return handleClassifiedCrossDMLChunkErr(ctx, c, task, failedTenant, err, classifyDMLError(err, maxRows), beforeBarrier)
 }

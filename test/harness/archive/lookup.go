@@ -12,6 +12,18 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+func maxBaseCut(bases opt.Val[backupfmt.BaseState]) (backupfmt.UnixNanos, bool) {
+	st, ok := bases.Get()
+	if !ok || len(st.Bases) == 0 {
+		return 0, false
+	}
+	mx := st.Bases[0].CutTime
+	for _, sb := range st.Bases[1:] {
+		mx = max(mx, sb.CutTime)
+	}
+	return mx, true
+}
+
 func (d Destination) computeRestorableRange() opt.Val[RestorableRange] {
 	type interval struct {
 		lo         backupfmt.UnixNanos
@@ -37,21 +49,21 @@ func (d Destination) computeRestorableRange() opt.Val[RestorableRange] {
 				lo = hi
 				if hasOldest {
 					lo = oldestTime
-				} else if st, ok := rec.bases.Get(); ok && len(st.Bases) > 0 {
-					lo = st.Bases[0].CutTime
-					for _, sb := range st.Bases[1:] {
-						lo = max(lo, sb.CutTime)
-					}
+				} else if mx, ok := maxBaseCut(rec.bases); ok {
+					lo = mx
 				}
 			} else if i > 0 && j == 0 && rec.info.Commit.CutTime > prevHi {
 				// Times strictly before a takeover's first commit clamp to the
 				// parent cut; the takeover commit itself begins at its CutTime.
 				lo = rec.info.Commit.CutTime
 			} else {
-				lo = prevHi
+				if prevHi == math.MaxInt64 {
+					continue
+				}
+				lo = prevHi + 1
 			}
 			if hi < lo {
-				hi = lo
+				continue
 			}
 			intervals = append(intervals, interval{lo: lo, hi: hi, restorable: rec.info.ComputedRestorable})
 			prevHi = hi
@@ -77,19 +89,12 @@ func (d Destination) computeRestorableRange() opt.Val[RestorableRange] {
 		if !iv.restorable {
 			if !inGap {
 				inGap = true
-				gapAfter = iv.lo
-				if iv.lo > intervals[i-1].hi {
-					gapAfter = iv.lo - 1
-				}
+				gapAfter = iv.lo - 1
 			}
 			continue
 		}
 		if inGap {
-			through := intervals[i-1].hi
-			if iv.lo > through {
-				through = iv.lo - 1
-			}
-			gaps = append(gaps, TimeGap{After: gapAfter, Through: through})
+			gaps = append(gaps, TimeGap{After: gapAfter, Through: iv.lo - 1})
 			inGap = false
 		}
 	}
@@ -156,24 +161,13 @@ func (d Destination) resolveCommit(t backupfmt.UnixNanos) (segIdx, commitIdx int
 //   - seq 1 with no open parent segment: expected = max base CutTime (finding
 //     if the commit has no bases).
 //   - seq > 1 with no open predecessor (closed by Floor.Closed): do not read
-//     closed commits; require max base CutTime < fl.OldestTime <= oldest.CutTime.
+//     closed commits; require max base CutTime < fl.OldestTime <= oldest.EffectiveCutTime.
 func (d Destination) verifyFloorOldestTime(fl backupfmt.Floor) (opt.Val[backupfmt.UnixNanos], string) {
 	segIdx, commitIdx, found := d.locateCommit(fl.Oldest)
 	if !found {
 		return opt.None[backupfmt.UnixNanos](), fmt.Sprintf("floor oldest commit %v is not on the active lineage", fl.Oldest)
 	}
 	rec := &d.segments[segIdx].commits[commitIdx]
-	maxBaseCut := func() (backupfmt.UnixNanos, bool) {
-		st, ok := rec.bases.Get()
-		if !ok || len(st.Bases) == 0 {
-			return 0, false
-		}
-		mx := st.Bases[0].CutTime
-		for _, sb := range st.Bases[1:] {
-			mx = max(mx, sb.CutTime)
-		}
-		return mx, true
-	}
 
 	var want backupfmt.UnixNanos
 	switch {
@@ -189,19 +183,19 @@ func (d Destination) verifyFloorOldestTime(fl backupfmt.Floor) (opt.Val[backupfm
 	case rec.info.Commit.Place.Seq == 1 && segIdx > 0:
 		want = rec.info.Commit.CutTime
 	case rec.info.Commit.Place.Seq == 1:
-		mx, ok := maxBaseCut()
+		mx, ok := maxBaseCut(rec.bases)
 		if !ok {
 			return opt.None[backupfmt.UnixNanos](), fmt.Sprintf("floor oldest commit %v has no bases", fl.Oldest)
 		}
 		want = mx
 	default:
 		// Predecessor is closed by Floor.Closed; never read closed commits.
-		mx, ok := maxBaseCut()
+		mx, ok := maxBaseCut(rec.bases)
 		if !ok {
 			return opt.None[backupfmt.UnixNanos](), fmt.Sprintf("floor oldest commit %v has no bases", fl.Oldest)
 		}
-		if fl.OldestTime <= mx || fl.OldestTime > rec.info.Commit.CutTime {
-			return opt.None[backupfmt.UnixNanos](), fmt.Sprintf("floor oldest_time %d outside (%d, %d] for oldest commit %v with closed predecessor", fl.OldestTime, mx, rec.info.Commit.CutTime, fl.Oldest)
+		if fl.OldestTime <= mx || fl.OldestTime > rec.info.EffectiveCutTime {
+			return opt.None[backupfmt.UnixNanos](), fmt.Sprintf("floor oldest_time %d outside (%d, %d] for oldest commit %v with closed predecessor", fl.OldestTime, mx, rec.info.EffectiveCutTime, fl.Oldest)
 		}
 		gotSeg, gotCommit, _, _, ok := d.resolveCommit(fl.OldestTime)
 		if !ok || d.segments[gotSeg].commits[gotCommit].info.Commit.Place != fl.Oldest {
@@ -242,14 +236,8 @@ func (d Destination) At(t backupfmt.UnixNanos) LookupResult {
 			return OutsideRetention{Time: t, Reason: OutsideBeforeOldest}
 		}
 	} else if len(d.segments) > 0 && len(d.segments[0].commits) > 0 {
-		if st, ok := d.segments[0].commits[0].bases.Get(); ok && len(st.Bases) > 0 {
-			minBase := st.Bases[0].CutTime
-			for _, sb := range st.Bases[1:] {
-				minBase = max(minBase, sb.CutTime)
-			}
-			if t < minBase {
-				return OutsideRetention{Time: t, Reason: OutsideBeforeOldest}
-			}
+		if minBase, ok := maxBaseCut(d.segments[0].commits[0].bases); ok && t < minBase {
+			return OutsideRetention{Time: t, Reason: OutsideBeforeOldest}
 		}
 	}
 
@@ -265,7 +253,7 @@ func (d Destination) At(t backupfmt.UnixNanos) LookupResult {
 	if !rec.info.ComputedRestorable {
 		return NotRestorable{
 			Time:   t,
-			Commit: rec.info,
+			Commit: cloneCommitInfo(rec.info),
 			Reason: "commit is not restorable",
 		}
 	}
@@ -297,7 +285,7 @@ func (d Destination) buildSnapshot(
 	if !ok {
 		return NotRestorable{
 			Time:   eff,
-			Commit: rec.info,
+			Commit: cloneCommitInfo(rec.info),
 			Reason: "commit has no base state",
 		}
 	}
@@ -310,7 +298,7 @@ func (d Destination) buildSnapshot(
 		if sb.CutTime > eff {
 			return NotRestorable{
 				Time:   eff,
-				Commit: rec.info,
+				Commit: cloneCommitInfo(rec.info),
 				Reason: "shard base cut_time exceeds effective time",
 			}
 		}
@@ -318,7 +306,7 @@ func (d Destination) buildSnapshot(
 		if !ok {
 			return NotRestorable{
 				Time:   eff,
-				Commit: rec.info,
+				Commit: cloneCommitInfo(rec.info),
 				Reason: "shard manifest is unavailable",
 			}
 		}
@@ -328,7 +316,7 @@ func (d Destination) buildSnapshot(
 			if !hasObj {
 				return NotRestorable{
 					Time:   eff,
-					Commit: rec.info,
+					Commit: cloneCommitInfo(rec.info),
 					Reason: "base file object key is missing",
 				}
 			}
@@ -336,7 +324,7 @@ func (d Destination) buildSnapshot(
 			if !exists {
 				return NotRestorable{
 					Time:   eff,
-					Commit: rec.info,
+					Commit: cloneCommitInfo(rec.info),
 					Reason: "base file object is unavailable",
 				}
 			}
@@ -367,10 +355,12 @@ func (d Destination) buildSnapshot(
 				Entry:  bytes.Clone(ifr.frame.Entry),
 			})
 		}
+		manifest := cm.manifest
+		manifest.Files = slices.Clone(manifest.Files)
 		shards = append(shards, ShardSnapshot{
 			ShardID:  sb.ShardID,
 			Base:     sb,
-			Manifest: cm.manifest,
+			Manifest: manifest,
 			Files:    files,
 			WAL:      frames,
 		})
@@ -378,7 +368,7 @@ func (d Destination) buildSnapshot(
 	return Snapshot{
 		RequestedTime: req,
 		EffectiveTime: eff,
-		Commit:        rec.info,
+		Commit:        cloneCommitInfo(rec.info),
 		Shards:        shards,
 	}
 }

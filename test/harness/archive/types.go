@@ -27,12 +27,13 @@
 //     share the same cut), the commit's cut when it is seq 1 with an open
 //     parent, the latest base cut time when it is seq 1 with no open parent
 //     (finding if it has no bases), or strictly above the latest base cut time
-//     and at most the commit's cut when its predecessor is closed. Any
+//     and at most the commit's effective cut time when its predecessor is closed. Any
 //     mismatch against Floor.OldestTime is a finding, and lookups use the
 //     reader's computed value whenever the predecessor is open or seq is 1.
 package archive
 
 import (
+	"bytes"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -290,7 +291,42 @@ func (d Destination) Floor() opt.Val[backupfmt.Floor] { return d.floor }
 func (d Destination) Histories() []HistoryInfo { return slices.Clone(d.histories) }
 
 // OpenCommits returns all open commits on the active lineage, oldest first.
-func (d Destination) OpenCommits() []CommitInfo { return slices.Clone(d.commits) }
+func (d Destination) OpenCommits() []CommitInfo {
+	if d.commits == nil {
+		return nil
+	}
+	out := make([]CommitInfo, len(d.commits))
+	for i, ci := range d.commits {
+		out[i] = cloneCommitInfo(ci)
+	}
+	return out
+}
+
+func cloneCommitInfo(ci CommitInfo) CommitInfo {
+	ci.Commit.Ends = slices.Clone(ci.Commit.Ends)
+	if ci.Commit.WAL != nil {
+		wal := slices.Clone(ci.Commit.WAL)
+		for i := range wal {
+			if in, ok := wal[i].Payload.(backupfmt.InlineWAL); ok {
+				in.Frames = bytes.Clone(in.Frames)
+				wal[i].Payload = in
+			}
+		}
+		ci.Commit.WAL = wal
+	}
+	if nb, ok := ci.Commit.Bases.(backupfmt.NewBases); ok {
+		nb.State = cloneBaseState(nb.State)
+		ci.Commit.Bases = nb
+	}
+	if ci.Frames != nil {
+		frames := slices.Clone(ci.Frames)
+		for i := range frames {
+			frames[i].Frame.Entry = bytes.Clone(frames[i].Frame.Entry)
+		}
+		ci.Frames = frames
+	}
+	return ci
+}
 
 // Unused returns the sorted object keys not used by the log or any open
 // commit on the active lineage.

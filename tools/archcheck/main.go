@@ -617,7 +617,8 @@ func check(r Rules, pkgs []Package) []string {
 			findings = append(findings, checkSuiteImports(p, boundaryAllowedInternal, boundaryPolicy)...)
 		case isUnder(p.ImportPath, "test/harness/archive"):
 			findings = append(findings, checkSuiteImports(p, archiveAllowedInternal, archivePolicy)...)
-			findings = append(findings, checkModuleImports(p, archiveAllowedModule, archiveModulePolicy)...)
+			findings = append(findings, checkModuleImports(prod, archiveProdAllowedModule, archiveModulePolicy)...)
+			findings = append(findings, checkModuleImports(tests, archiveAllowedModule, archiveModulePolicy)...)
 		case isUnder(p.ImportPath, "test/harness/history"):
 			findings = append(findings, checkSuiteImports(p, historyAllowedInternal, historyPolicy)...)
 			findings = append(findings, checkModuleImports(p, historyAllowedModule, historyModulePolicy)...)
@@ -629,7 +630,8 @@ func check(r Rules, pkgs []Package) []string {
 			findings = append(findings, checkModuleImports(p, workloadAllowedModule, workloadModulePolicy)...)
 		case isUnder(p.ImportPath, "test/harness/check"):
 			findings = append(findings, checkSuiteImports(p, checkAllowedInternal, checkPolicy)...)
-			findings = append(findings, checkModuleImports(p, checkAllowedModule, checkModulePolicy)...)
+			findings = append(findings, checkModuleImports(prod, checkAllowedModule, checkModulePolicy)...)
+			findings = append(findings, checkModuleImports(tests, checkTestAllowedModule, checkModulePolicy)...)
 		default:
 			if from, ok := strings.CutPrefix(p.ImportPath, prefix); ok {
 				findings = append(findings, checkPackage(r, p, from)...)

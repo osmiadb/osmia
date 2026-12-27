@@ -21,13 +21,13 @@ const (
 	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/ids, internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
-	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
+	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/archive, test/harness/history, test/harness/sqlmodel, and test/harness/workload (and test/harness/archive/archivetest in their tests); test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
 	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access/codec, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/leakcheck"
 	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
 	archivePolicy           = "test/harness/archive may import only internal/format/..., internal/opt, and internal/testkit/leakcheck"
-	archiveModulePolicy     = "test/harness/archive/... may import of the module outside internal/ only test/harness/archive/archivetest from test/harness/archive"
+	archiveModulePolicy     = "test/harness/archive/... may import of the module outside internal/ only test/harness/archive/archivetest from test/harness/archive tests"
 	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	sqlmodelModulePolicy    = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
@@ -72,12 +72,17 @@ func archiveAllowedInternal(to string) bool {
 	return archiveInternal.allows(to)
 }
 
-// archiveAllowedModule reports whether <from> under test/harness/archive may
-// import <to> of the module outside internal/: only the archive tests may
-// import the companion builder package test/harness/archive/archivetest.
+// archiveAllowedModule reports whether test files of <from> under
+// test/harness/archive may import <to> of the module outside internal/: only
+// the archive tests may import the companion builder package
+// test/harness/archive/archivetest.
 func archiveAllowedModule(from, to string) bool {
 	return from == "test/harness/archive" && to == "test/harness/archive/archivetest"
 }
+
+// archiveProdAllowedModule reports whether non-test code under
+// test/harness/archive may import <to> of the module outside internal/: none.
+func archiveProdAllowedModule(string, string) bool { return false }
 
 var sqlmodelInternal = internalAllowlist{
 	exact:    []string{"opt", "queryprocessor/catalog", "queryprocessor/sql/syntax", "testkit/leakcheck"},
@@ -211,12 +216,12 @@ var checkOracles = []string{
 
 // checkAllowedModule reports whether the package <from> under
 // test/harness/check may import the package <to> of the module: every package
-// under test/harness/check may import the history, the model of SQL, and the
-// workload definitions; test/harness/check may import checkcore and the
-// registered oracle packages; each registered oracle may import checkcore; and
-// checkcore imports no package under test/harness/check.
+// under test/harness/check may import test/harness/archive, the history, the
+// model of SQL, and the workload definitions; test/harness/check may import
+// checkcore and the registered oracle packages; each registered oracle may
+// import checkcore; and checkcore imports no package under test/harness/check.
 func checkAllowedModule(from, to string) bool {
-	if under(to, []string{"test/harness/history", "test/harness/sqlmodel", "test/harness/workload"}) {
+	if to == "test/harness/archive" || under(to, []string{"test/harness/history", "test/harness/sqlmodel", "test/harness/workload"}) {
 		return true
 	}
 	switch {
@@ -227,6 +232,13 @@ func checkAllowedModule(from, to string) bool {
 	default:
 		return false
 	}
+}
+
+// checkTestAllowedModule reports whether test files of <from> under
+// test/harness/check may import <to> of the module: everything
+// checkAllowedModule permits, plus test/harness/archive/archivetest.
+func checkTestAllowedModule(from, to string) bool {
+	return to == "test/harness/archive/archivetest" || checkAllowedModule(from, to)
 }
 
 // cmdInternal are the packages of internal/ outside internal/gen that the

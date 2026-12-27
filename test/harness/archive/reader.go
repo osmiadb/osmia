@@ -84,6 +84,9 @@ func Read(objs map[string][]byte) (opt.Val[Destination], []Finding) {
 		if errMsg != "" {
 			r.add(FindingOldestTimeMismatch, r.floorKey, "%s", errMsg)
 		}
+		if segIdx, commitIdx, found := d.locateCommit(fl.Oldest); found && !d.segments[segIdx].commits[commitIdx].info.ComputedRestorable {
+			r.add(FindingInvalidLog, r.floorKey, "floor oldest commit %v is not restorable", fl.Oldest)
+		}
 		d.oldestTime = oldestTime
 	}
 	d.restorable = d.computeRestorableRange()
@@ -168,15 +171,19 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 					r.add(FindingInvalidLog, e.key, "takeover history number %d does not follow %d", it.Identity.Number(), identity.Number())
 					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 				}
-				cut, hasCut := it.Cut.Get()
-				if !hasCut {
-					r.add(FindingInvalidLog, e.key, "takeover start item is missing cut")
-					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-				}
-				parent, exists := r.histories[cut.History.Index]
-				if !exists || parent.Ref.ID != cut.History.ID {
-					r.add(FindingInvalidLog, e.key, "takeover cut references unknown history %d-%s", cut.History.Index, cut.History.ID)
-					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+				if cut, hasCut := it.Cut.Get(); hasCut {
+					parent, exists := r.histories[cut.History.Index]
+					if !exists || parent.Ref.ID != cut.History.ID {
+						r.add(FindingInvalidLog, e.key, "takeover cut references unknown history %d-%s", cut.History.Index, cut.History.ID)
+						return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+					}
+				} else {
+					want := backupfmt.Place{History: e.idx, Seq: 1}
+					fl, hasFl := it.Floor.Get()
+					if !hasFl || fl.Closed != want || fl.Oldest != want {
+						r.add(FindingInvalidLog, e.key, "takeover start item without cut requires floor closed and oldest at %v", want)
+						return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+					}
 				}
 			}
 			if fl, hasFl := it.Floor.Get(); hasFl {
@@ -351,8 +358,8 @@ func (r *readerState) readSegment(seg *segment) {
 	var prevID opt.Val[backupfmt.CommitID]
 	var prevSeq backupfmt.CommitSeq
 	var prevCutTime opt.Val[backupfmt.UnixNanos]
-	var prevSelectableCut opt.Val[backupfmt.UnixNanos]
 	var curBases opt.Val[backupfmt.BaseState]
+	sawBases := false
 	basesBySeq := map[backupfmt.CommitSeq]backupfmt.BaseState{}
 
 	for _, e := range found {
@@ -383,24 +390,33 @@ func (r *readerState) readSegment(seg *segment) {
 				r.add(FindingCommitIDChain, e.key, "previous_commit_id mismatch at %v: got %v, want %s", commit.Place, gotPrev, pID)
 			}
 		}
-		if prevCut, hasPrevCut := prevCutTime.Get(); hasPrevCut && commit.CutTime < prevCut {
+		prevOpenCut := prevCutTime
+		if prevCut, hasPrevCut := prevOpenCut.Get(); hasPrevCut && commit.CutTime < prevCut {
 			r.add(FindingInvalidCommit, e.key, "commit cut_time %d regressed below previous %d", commit.CutTime, prevCut)
 		}
 		prevID = opt.Some(cid)
 		prevSeq = e.seq
 		prevCutTime = opt.Some(commit.CutTime)
 
-		if cc, hasCC := seg.childCut.Get(); hasCC && e.seq == cc.Seq && cid != cc.CommitID {
-			r.add(FindingCutMismatch, e.key, "cut commit %v ID %s does not match cut.CommitID %s", commit.Place, cid, cc.CommitID)
+		if pc, hasPC := seg.parentCut.Get(); hasPC && e.seq == 1 && commit.CutTime < pc.ToTime {
+			r.add(FindingCutMismatch, e.key, "takeover first commit %v cut_time %d precedes parent cut to_time %d", commit.Place, commit.CutTime, pc.ToTime)
+		}
+		if cc, hasCC := seg.childCut.Get(); hasCC && e.seq == cc.Seq {
+			if cid != cc.CommitID {
+				r.add(FindingCutMismatch, e.key, "cut commit %v ID %s does not match cut.CommitID %s", commit.Place, cid, cc.CommitID)
+			}
+			if cc.ToTime > commit.CutTime {
+				r.add(FindingCutMismatch, e.key, "cut to_time %d exceeds cut commit %v cut_time %d", cc.ToTime, commit.Place, commit.CutTime)
+			}
 		}
 
 		selectable := !hasFloor || !commit.Place.Before(fl.Oldest)
-		curBases = r.advanceBases(e.key, seg.history, firstOpen, selectable, commit, curBases, basesBySeq)
+		curBases, sawBases = r.advanceBases(e.key, seg.history, firstOpen, selectable, commit, curBases, sawBases, basesBySeq)
 
-		commitFrames := r.readCommitWAL(e.key, seg, commit)
+		commitFrames := r.readCommitWAL(e.key, seg, commit, prevOpenCut)
 		if selectable {
 			if st, hasSt := curBases.Get(); hasSt {
-				r.verifyCommitBases(e.key, seg.history, commit, st, fl, hasFloor)
+				r.verifyCommitBases(e.key, seg, commit, st, fl, hasFloor)
 			}
 		} else if st, hasSt := curBases.Get(); hasSt {
 			for _, sb := range st.Bases {
@@ -412,11 +428,10 @@ func (r *readerState) readSegment(seg *segment) {
 
 		computedRestorable := false
 		if selectable {
-			computedRestorable = r.computeCommitRestorable(e.key, seg, commit, curBases, prevSelectableCut)
+			computedRestorable = r.computeCommitRestorable(e.key, seg, commit, curBases, prevOpenCut)
 			if commit.Restorable && !computedRestorable {
 				r.add(FindingFalseRestorable, e.key, "commit %v is marked restorable but cannot be restored", commit.Place)
 			}
-			prevSelectableCut = opt.Some(commit.CutTime)
 		}
 
 		effCut := commit.CutTime
@@ -447,39 +462,47 @@ func (r *readerState) advanceBases(
 	selectable bool,
 	commit backupfmt.Commit,
 	cur opt.Val[backupfmt.BaseState],
+	sawBases bool,
 	basesBySeq map[backupfmt.CommitSeq]backupfmt.BaseState,
-) opt.Val[backupfmt.BaseState] {
+) (opt.Val[backupfmt.BaseState], bool) {
 	switch b := commit.Bases.(type) {
 	case backupfmt.NoBases:
-		return opt.None[backupfmt.BaseState]()
+		if sawBases {
+			r.add(FindingInvalidCommit, key, "commit %v has NoBases after earlier base state", commit.Place)
+		}
+		return opt.None[backupfmt.BaseState](), sawBases
 	case backupfmt.NewBases:
 		st := cloneBaseState(b.State)
 		basesBySeq[commit.Place.Seq] = st
-		return opt.Some(st)
+		return opt.Some(st), true
 	case backupfmt.BasesAt:
 		if b.Seq < firstOpen {
 			if selectable {
 				r.add(FindingClosedBaseRef, key, "commit %v BasesAt references closed commit %d-%s seq %d", commit.Place, hist.Index, hist.ID, b.Seq)
 			}
-			return opt.None[backupfmt.BaseState]()
+			return opt.None[backupfmt.BaseState](), true
 		}
 		ref, ok := basesBySeq[b.Seq]
 		if !ok {
 			r.add(FindingInvalidCommit, key, "commit %v BasesAt seq %d does not hold NewBases", commit.Place, b.Seq)
-			return cur
+			return cur, true
 		}
 		curSt, hasCur := cur.Get()
 		if !hasCur || !equalBaseStates(curSt, ref) {
 			r.add(FindingBasesMismatch, key, "commit %v BasesAt seq %d disagrees with sequentially tracked base state", commit.Place, b.Seq)
 		}
-		return cur
+		return cur, true
 	default:
 		r.add(FindingInvalidCommit, key, "commit %v has unknown Bases shape %T", commit.Place, commit.Bases)
-		return opt.None[backupfmt.BaseState]()
+		return opt.None[backupfmt.BaseState](), sawBases
 	}
 }
 
-func (r *readerState) readCommitWAL(commitKey string, seg *segment, commit backupfmt.Commit) []CommitFrame {
+func (r *readerState) readCommitWAL(commitKey string, seg *segment, commit backupfmt.Commit, prevOpenCut opt.Val[backupfmt.UnixNanos]) []CommitFrame {
+	endByShard := make(map[ids.ShardID]logentry.LSN, len(commit.Ends))
+	for _, se := range commit.Ends {
+		endByShard[se.ShardID] = se.LSN
+	}
 	var out []CommitFrame
 	for i, w := range commit.WAL {
 		var payload []byte
@@ -538,6 +561,17 @@ func (r *readerState) readCommitWAL(commitKey string, seg *segment, commit backu
 			if fr.Meta.Time > commit.CutTime {
 				r.add(FindingInvalidWAL, walObjLabel, "shard %q WAL frame LSN %d time %d exceeds commit cut_time %d", w.ShardID, fr.Meta.LSN, fr.Meta.Time, commit.CutTime)
 			}
+			endLSN, hasEnd := endByShard[w.ShardID]
+			if !hasEnd {
+				r.add(FindingInvalidWAL, walObjLabel, "shard %q WAL frame LSN %d has no entry in commit %v ends", w.ShardID, fr.Meta.LSN, commit.Place)
+				wantLSN++
+				continue
+			}
+			if fr.Meta.LSN > endLSN {
+				r.add(FindingInvalidWAL, walObjLabel, "shard %q WAL frame LSN %d exceeds commit %v end LSN %d", w.ShardID, fr.Meta.LSN, commit.Place, endLSN)
+				wantLSN++
+				continue
+			}
 			if seg.frameLookup[w.ShardID] == nil {
 				seg.frameLookup[w.ShardID] = map[logentry.LSN]indexedFrame{}
 			}
@@ -546,6 +580,9 @@ func (r *readerState) readCommitWAL(commitKey string, seg *segment, commit backu
 					r.add(FindingDuplicateLSN, walObjLabel, "shard %q LSN %d differs from earlier frame in history %d-%s", w.ShardID, fr.Meta.LSN, seg.history.Index, seg.history.ID)
 				}
 			} else {
+				if prevCut, hasPrevCut := prevOpenCut.Get(); hasPrevCut && fr.Meta.Time <= prevCut {
+					r.add(FindingInvalidWAL, walObjLabel, "shard %q WAL frame LSN %d time %d is at or before previous commit cut_time %d", w.ShardID, fr.Meta.LSN, fr.Meta.Time, prevCut)
+				}
 				seg.frameLookup[w.ShardID][fr.Meta.LSN] = indexedFrame{place: commit.Place, frame: fr}
 			}
 			out = append(out, CommitFrame{ShardID: w.ShardID, Frame: fr})
@@ -560,7 +597,7 @@ func (r *readerState) readCommitWAL(commitKey string, seg *segment, commit backu
 
 func (r *readerState) verifyCommitBases(
 	commitKey string,
-	hist backupfmt.HistoryRef,
+	seg *segment,
 	commit backupfmt.Commit,
 	st backupfmt.BaseState,
 	fl backupfmt.Floor,
@@ -576,29 +613,58 @@ func (r *readerState) verifyCommitBases(
 		if sb.WalFrom.Compare(commit.Place) > 0 {
 			r.add(FindingInvalidCommit, commitKey, "shard %q base wal_from %v is after commit place %v", sb.ShardID, sb.WalFrom, commit.Place)
 		}
-		r.verifyManifestAndFiles(commitKey, hist, sb)
+		shardFrames := seg.frameLookup[sb.ShardID]
+		for _, lsn := range slices.Sorted(maps.Keys(shardFrames)) {
+			if lsn <= sb.CheckpointLSN {
+				continue
+			}
+			if ifr := shardFrames[lsn]; ifr.place.Before(sb.WalFrom) {
+				r.add(FindingInvalidCommit, commitKey, "shard %q base wal_from %v skips open commit %v with WAL LSN %d after checkpoint %d", sb.ShardID, sb.WalFrom, ifr.place, lsn, sb.CheckpointLSN)
+			}
+		}
+		r.verifyManifestAndFiles(commitKey, seg.history, sb)
+	}
+}
+
+// isCutAncestor reports whether ancestor equals descendant or is reachable
+// from descendant by following StartItem.Cut links (including cuts before
+// Floor.Closed, because blobs owned by a closed ancestor remain valid).
+func (r *readerState) isCutAncestor(ancestor, descendant backupfmt.HistoryRef) bool {
+	walk := descendant
+	for {
+		if walk == ancestor {
+			return true
+		}
+		hi, ok := r.histories[walk.Index]
+		if !ok || hi.Ref.ID != walk.ID {
+			return false
+		}
+		cut, hasCut := hi.Cut.Get()
+		if !hasCut {
+			return false
+		}
+		walk = cut.History
 	}
 }
 
 func (r *readerState) verifyManifestAndFiles(commitKey string, commitHist backupfmt.HistoryRef, sb backupfmt.ShardBase) {
 	mKey := sb.Manifest.String()
+	parsed, ok := backupfmt.ParseHistoryObject(sb.Manifest)
+	if !ok {
+		r.add(FindingInvalidManifest, mKey, "manifest key is not a history object")
+		return
+	}
+	fo, isFile := parsed.(backupfmt.FileObject)
+	if !isFile || fo.Shard != sb.ShardID {
+		r.add(FindingInvalidManifest, mKey, "manifest key does not match shard %q", sb.ShardID)
+		return
+	}
+	if !r.isCutAncestor(fo.History, commitHist) {
+		r.add(FindingInvalidManifest, mKey, "manifest history %d-%s is not an ancestor of history %d-%s", fo.History.Index, fo.History.ID, commitHist.Index, commitHist.ID)
+		return
+	}
 	cm, cached := r.manifests[mKey]
 	if !cached {
-		parsed, ok := backupfmt.ParseHistoryObject(sb.Manifest)
-		if !ok {
-			r.add(FindingInvalidManifest, mKey, "manifest key is not a history object")
-			return
-		}
-		fo, isFile := parsed.(backupfmt.FileObject)
-		if !isFile || fo.Shard != sb.ShardID {
-			r.add(FindingInvalidManifest, mKey, "manifest key does not match shard %q", sb.ShardID)
-			return
-		}
-		owner, ok := r.histories[fo.History.Index]
-		if !ok || owner.Ref.ID != fo.History.ID || fo.History.Index > commitHist.Index {
-			r.add(FindingInvalidManifest, mKey, "manifest history %d-%s is not a valid history at or before %d", fo.History.Index, fo.History.ID, commitHist.Index)
-			return
-		}
 		raw, exists := r.objs[mKey]
 		if !exists {
 			r.add(FindingMissingObject, mKey, "commit references missing manifest for shard %q", sb.ShardID)
@@ -642,23 +708,22 @@ func (r *readerState) verifyBaseFile(manifestKey string, manifestHist backupfmt.
 		return
 	}
 	fKey := objKey.String()
+	parsed, ok := backupfmt.ParseHistoryObject(objKey)
+	if !ok {
+		r.add(FindingBaseFile, fKey, "base file %q object key is not a history object", bf.Path)
+		return
+	}
+	fo, isFile := parsed.(backupfmt.FileObject)
+	if !isFile || fo.Shard != shard {
+		r.add(FindingBaseFile, fKey, "base file %q object key does not match shard %q", bf.Path, shard)
+		return
+	}
+	if !r.isCutAncestor(fo.History, manifestHist) {
+		r.add(FindingBaseFile, fKey, "base file %q history %d-%s is not an ancestor of history %d-%s", bf.Path, fo.History.Index, fo.History.ID, manifestHist.Index, manifestHist.ID)
+		return
+	}
 	cf, cached := r.files[fKey]
 	if !cached {
-		parsed, ok := backupfmt.ParseHistoryObject(objKey)
-		if !ok {
-			r.add(FindingBaseFile, fKey, "base file %q object key is not a history object", bf.Path)
-			return
-		}
-		fo, isFile := parsed.(backupfmt.FileObject)
-		if !isFile || fo.Shard != shard {
-			r.add(FindingBaseFile, fKey, "base file %q object key does not match shard %q", bf.Path, shard)
-			return
-		}
-		owner, ok := r.histories[fo.History.Index]
-		if !ok || owner.Ref.ID != fo.History.ID || fo.History.Index > manifestHist.Index {
-			r.add(FindingBaseFile, fKey, "base file %q history %d-%s is not a valid history at or before %d", bf.Path, fo.History.Index, fo.History.ID, manifestHist.Index)
-			return
-		}
 		raw, exists := r.objs[fKey]
 		if !exists {
 			r.add(FindingMissingObject, fKey, "manifest references missing base file %q", bf.Path)
@@ -701,7 +766,7 @@ func (r *readerState) computeCommitRestorable(
 	seg *segment,
 	commit backupfmt.Commit,
 	curBases opt.Val[backupfmt.BaseState],
-	prevSelectableCut opt.Val[backupfmt.UnixNanos],
+	prevOpenCut opt.Val[backupfmt.UnixNanos],
 ) bool {
 	st, hasBases := curBases.Get()
 	if !hasBases || len(commit.Ends) == 0 {
@@ -719,7 +784,7 @@ func (r *readerState) computeCommitRestorable(
 		return false
 	}
 	restorable := true
-	prevCut, hasPrevCut := prevSelectableCut.Get()
+	prevCut, hasPrevCut := prevOpenCut.Get()
 	for _, se := range commit.Ends {
 		sb, ok := baseByShard[se.ShardID]
 		if !ok {

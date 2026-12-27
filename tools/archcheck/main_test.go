@@ -491,6 +491,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 				prefix + "storage/statemachine",
 				prefix + "node",
 				prefix + "server",
+				module + "/test/harness/archive/archivetest",
 			},
 			XTestImports: []string{
 				prefix + "testkit/leakcheck",
@@ -594,6 +595,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		"test/harness/archive imports internal/storage/statemachine; " + archivePolicy,
 		"test/harness/archive imports internal/node; " + archivePolicy,
 		"test/harness/archive imports internal/server; " + archivePolicy,
+		"test/harness/archive imports test/harness/archive/archivetest; " + archiveModulePolicy,
 		"test/harness/archive imports test/harness; " + archiveModulePolicy,
 		"test/harness/archive imports test/harness/check; " + archiveModulePolicy,
 		"test/harness/archive imports test/harness/history; " + archiveModulePolicy,
@@ -907,6 +909,17 @@ func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
 				module + "/test/harness",
 			},
 		},
+		{
+			ImportPath: module + "/test/harness/check/backupcheck",
+			Imports: []string{
+				module + "/test/harness/archive",
+				module + "/test/harness/archive/archivetest",
+			},
+			XTestImports: []string{
+				module + "/test/harness/archive",
+				module + "/test/harness/archive/archivetest",
+			},
+		},
 	}
 	want := []string{
 		"test/harness/check imports test/harness/check/other; " + checkModulePolicy,
@@ -919,6 +932,7 @@ func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
 		"test/harness/check/other imports test/harness/check/checkcore; " + checkModulePolicy,
 		"test/harness/check/other imports test/harness/check; " + checkModulePolicy,
 		"test/harness/check/other imports test/harness; " + checkModulePolicy,
+		"test/harness/check/backupcheck imports test/harness/archive/archivetest; " + checkModulePolicy,
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)

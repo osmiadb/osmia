@@ -1001,6 +1001,86 @@ func TestSecondTakeoverClosedCutAndLostDraft(t *testing.T) {
 		}
 	})
 
+	t.Run("takeover_without_cut_and_floor_at_first", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 6))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		h2 := mustStart(t, b, 2, 2, 2,
+			opt.None[backupfmt.Cut](),
+			opt.Some(backupfmt.Floor{
+				Closed:     backupfmt.Place{History: 2, Seq: 1},
+				Oldest:     backupfmt.Place{History: 2, Seq: 1},
+				OldestTime: 300,
+			}),
+			300,
+		)
+		m2 := mustBase(t, b, h2, 1, metaShard, 1, 300, backupfmt.Place{History: 2, Seq: 1}, "m2")
+		mustCommit(t, b, h2, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    310,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		d := mustReadClean(t, b.Objects())
+		assertRestorableMatchesAt(t, d, 290, 320)
+		if out, ok := d.At(299).(archive.OutsideRetention); !ok || out.Reason != archive.OutsideBeforeOldest {
+			t.Fatalf("At(299) = %#v, want OutsideBeforeOldest", d.At(299))
+		}
+		if s := mustSnapshot(t, d.At(300)); s.Commit.History != h2 {
+			t.Fatalf("At(300) history = %v, want h2", s.Commit.History)
+		}
+	})
+
+	t.Run("takeover_without_cut_rejected_without_exact_floor", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			floor opt.Val[backupfmt.Floor]
+		}{
+			{
+				name:  "missing_floor",
+				floor: opt.None[backupfmt.Floor](),
+			},
+			{
+				name: "oldest_past_first",
+				floor: opt.Some(backupfmt.Floor{
+					Closed:     backupfmt.Place{History: 2, Seq: 1},
+					Oldest:     backupfmt.Place{History: 2, Seq: 2},
+					OldestTime: 300,
+				}),
+			},
+			{
+				name: "closed_before_new_history",
+				floor: opt.Some(backupfmt.Floor{
+					Closed:     backupfmt.Place{History: 1, Seq: 1},
+					Oldest:     backupfmt.Place{History: 2, Seq: 1},
+					OldestTime: 300,
+				}),
+			},
+		}
+		for i, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				b := archivetest.New(mustDBID(t, byte(10+i)))
+				mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+				mustStart(t, b, 2, 2, 2, opt.None[backupfmt.Cut](), tc.floor, 300)
+				d, findings := archive.Read(b.Objects())
+				if d.IsSome() {
+					t.Fatalf("expected None for cutless takeover %s, got destination", tc.name)
+				}
+				assertHasFinding(t, findings, archive.FindingInvalidLog)
+			})
+		}
+	})
+
 	t.Run("lost_draft_next_to_winner", func(t *testing.T) {
 		b := archivetest.New(mustDBID(t, 3))
 		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
@@ -1577,7 +1657,7 @@ func TestLogAndWALEdgeCases(t *testing.T) {
 		b := archivetest.New(mustDBID(t, 9))
 		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
 		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
-		mustCommit(t, b, h1, backupfmt.Commit{
+		_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
 			Place:      backupfmt.Place{History: 1, Seq: 1},
 			BootSeq:    1,
 			CutTime:    100,
@@ -1585,12 +1665,50 @@ func TestLogAndWALEdgeCases(t *testing.T) {
 			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
 			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
 		})
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(cid1),
+			BootSeq:          1,
+			CutTime:          200,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+			WAL:              []backupfmt.CommitWAL{mustInlineWAL(t, metaShard, walFrame(2, 150, "x"))},
+			Bases:            backupfmt.BasesAt{Seq: 1},
+		})
 		d := mustReadClean(t, b.Objects())
-		s1 := mustSnapshot(t, d.At(100))
+		open := d.OpenCommits()
+		open[0].Commit.Ends[0].LSN = 999
+		open[0].Commit.Bases.(backupfmt.NewBases).State.Bases[0].CheckpointLSN = 999
+		open[1].Frames[0].Frame.Entry[0] = 'Z'
+		open[1].Commit.WAL[0].Payload.(backupfmt.InlineWAL).Frames[0] ^= 0xff
+
+		s1 := mustSnapshot(t, d.At(200))
 		s1.Shards[0].Files[0].Data[0] ^= 0xff
-		s2 := mustSnapshot(t, d.At(100))
+		s1.Shards[0].Manifest.Files[0].Path = "mutated.sst"
+		s1.Commit.Frames[0].Frame.Entry[0] = 'Q'
+
+		open2 := d.OpenCommits()
+		if open2[0].Commit.Ends[0].LSN != 1 {
+			t.Fatalf("mutating OpenCommits Ends mutated Destination: got %d", open2[0].Commit.Ends[0].LSN)
+		}
+		if open2[0].Commit.Bases.(backupfmt.NewBases).State.Bases[0].CheckpointLSN != 1 {
+			t.Fatalf("mutating OpenCommits Bases mutated Destination")
+		}
+		if open2[1].Commit.WAL[0].Payload.(backupfmt.InlineWAL).Frames[0] == open[1].Commit.WAL[0].Payload.(backupfmt.InlineWAL).Frames[0] {
+			t.Fatal("mutating OpenCommits InlineWAL mutated Destination")
+		}
+		if got := string(open2[1].Frames[0].Frame.Entry); got != "x" {
+			t.Fatalf("mutating Snapshot.Commit Frames mutated Destination: got %q", got)
+		}
+		s2 := mustSnapshot(t, d.At(200))
 		if s2.Shards[0].Files[0].Data[0] == s1.Shards[0].Files[0].Data[0] {
 			t.Fatal("mutating returned Snapshot file bytes mutated Destination cache")
+		}
+		if s2.Shards[0].Manifest.Files[0].Path != "state.sst" {
+			t.Fatalf("mutating returned Snapshot manifest Files mutated Destination cache: got %q", s2.Shards[0].Manifest.Files[0].Path)
+		}
+		if got := string(s2.Shards[0].WAL[0].Entry); got != "x" {
+			t.Fatalf("mutating returned OpenCommits frame entry mutated At(): got %q", got)
 		}
 		if d.LogLen() != 1 || d.CurrentHistory() != h1 || d.Identity().DatabaseID() != b.DBID() {
 			t.Fatalf("unexpected identity/logLen/current: %v %v %v", d.Identity(), d.LogLen(), d.CurrentHistory())
@@ -1786,6 +1904,46 @@ func TestFloorOldestTimeMatchesReaderSearch(t *testing.T) {
 		}
 	})
 
+	t.Run("first_open_seq_gt1_closed_predecessor_parent_cut", func(t *testing.T) {
+		build := func(oldestTime backupfmt.UnixNanos) map[string][]byte {
+			b := archivetest.New(mustDBID(t, 57))
+			h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+			p2 := backupfmt.Place{History: 1, Seq: 2}
+			m1 := mustBase(t, b, h1, 1, metaShard, 1, 150, p2, "m1")
+			_, h1c2 := mustCommit(t, b, h1, backupfmt.Commit{
+				Place:            p2,
+				PreviousCommitID: opt.Some(backupfmt.CommitIDOf([]byte("closed-1"))),
+				BootSeq:          1,
+				CutTime:          200,
+				Restorable:       true,
+				Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+			})
+			h2 := mustStart(t, b, 2, 2, 2,
+				opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: h1c2, ToTime: 180}),
+				opt.Some(backupfmt.Floor{Closed: p2, Oldest: p2, OldestTime: oldestTime}),
+				250,
+			)
+			m2 := mustBase(t, b, h2, 1, metaShard, 1, 180, backupfmt.Place{History: 2, Seq: 1}, "m2")
+			mustCommit(t, b, h2, backupfmt.Commit{
+				Place:      backupfmt.Place{History: 2, Seq: 1},
+				BootSeq:    1,
+				CutTime:    250,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+			})
+			return b.Objects()
+		}
+
+		d := mustReadClean(t, build(180))
+		assertRestorableMatchesAt(t, d, 170, 260)
+		for _, bad := range []backupfmt.UnixNanos{150, 181, 190, 200} {
+			_, findings := archive.Read(build(bad))
+			assertHasFinding(t, findings, archive.FindingOldestTimeMismatch)
+		}
+	})
+
 	t.Run("first_commit_with_open_parent", func(t *testing.T) {
 		build := func(oldestTime backupfmt.UnixNanos) map[string][]byte {
 			b := archivetest.New(mustDBID(t, 53))
@@ -1875,4 +2033,1029 @@ func TestFloorOldestTimeMatchesReaderSearch(t *testing.T) {
 		_, findings := archive.Read(b.Objects())
 		assertHasFinding(t, findings, archive.FindingOldestTimeMismatch)
 	})
+}
+
+func assertRestorableMatchesAt(t *testing.T, d archive.Destination, lo, hi backupfmt.UnixNanos) {
+	t.Helper()
+	rng, has := d.Restorable().Get()
+	covered := func(x backupfmt.UnixNanos) bool {
+		if !has || x < rng.First || x > rng.Last {
+			return false
+		}
+		for _, g := range rng.Gaps {
+			if x > g.After && x <= g.Through {
+				return false
+			}
+		}
+		return true
+	}
+	for x := lo; x <= hi; x++ {
+		res := d.At(x)
+		_, isSnap := res.(archive.Snapshot)
+		if isSnap != covered(x) {
+			t.Fatalf("t=%d: At()=%T (%#v), Restorable(%+v, has=%t) covers=%t", x, res, res, rng, has, covered(x))
+		}
+	}
+}
+
+func TestRestorableMatchesAtAcrossBoundaries(t *testing.T) {
+	t.Run("initial_nobases_then_restorable", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 60))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		p2 := backupfmt.Place{History: 1, Seq: 2}
+		_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: false,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NoBases{},
+		})
+		m2 := mustBase(t, b, h1, 1, metaShard, 1, 100, p2, "m2")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            p2,
+			PreviousCommitID: opt.Some(cid1),
+			BootSeq:          1,
+			CutTime:          200,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		d := mustReadClean(t, b.Objects())
+		rng, ok := d.Restorable().Get()
+		if !ok || rng.First != 101 || rng.Last != 200 || len(rng.Gaps) != 0 {
+			t.Fatalf("Restorable = %+v (ok=%t), want [101, 200] with no gaps", rng, ok)
+		}
+		assertRestorableMatchesAt(t, d, 90, 210)
+	})
+
+	t.Run("same_cut_time_nonrestorable_middle_commit", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 61))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		p2 := backupfmt.Place{History: 1, Seq: 2}
+		p3 := backupfmt.Place{History: 1, Seq: 3}
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
+		_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		_, cid2 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            p2,
+			PreviousCommitID: opt.Some(cid1),
+			BootSeq:          1,
+			CutTime:          100,
+			Restorable:       false,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+			Bases:            backupfmt.BasesAt{Seq: 1},
+		})
+		m3 := mustBase(t, b, h1, 1, metaShard, 2, 100, p3, "m3")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            p3,
+			PreviousCommitID: opt.Some(cid2),
+			BootSeq:          1,
+			CutTime:          200,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m3}}},
+		})
+		d := mustReadClean(t, b.Objects())
+		rng, ok := d.Restorable().Get()
+		if !ok || rng.First != 100 || rng.Last != 200 || len(rng.Gaps) != 0 {
+			t.Fatalf("Restorable = %+v (ok=%t), want [100, 200] with no gaps", rng, ok)
+		}
+		assertRestorableMatchesAt(t, d, 90, 210)
+	})
+
+	t.Run("same_cut_time_initial_nobases_hides_second", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 62))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		p2 := backupfmt.Place{History: 1, Seq: 2}
+		_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: false,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NoBases{},
+		})
+		m2 := mustBase(t, b, h1, 1, metaShard, 1, 100, p2, "m2")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            p2,
+			PreviousCommitID: opt.Some(cid1),
+			BootSeq:          1,
+			CutTime:          100,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		d := mustReadClean(t, b.Objects())
+		if d.Restorable().IsSome() {
+			t.Fatalf("expected no restorable range, got %+v", d.Restorable())
+		}
+		assertRestorableMatchesAt(t, d, 90, 110)
+	})
+
+	t.Run("takeover_first_commit_nonrestorable_gap", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 63))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		_, h1c1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		h2 := mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: h1c1, ToTime: 100}), opt.None[backupfmt.Floor](), 250)
+		m2 := mustBase(t, b, h2, 1, metaShard, 1, 100, backupfmt.Place{History: 2, Seq: 1}, "m2")
+		_, h2c1 := mustCommit(t, b, h2, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    250,
+			Restorable: false,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		m3 := mustBase(t, b, h2, 1, metaShard, 2, 250, backupfmt.Place{History: 2, Seq: 2}, "m3")
+		mustCommit(t, b, h2, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 2, Seq: 2},
+			PreviousCommitID: opt.Some(h2c1),
+			BootSeq:          1,
+			CutTime:          300,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m3}}},
+		})
+		d := mustReadClean(t, b.Objects())
+		rng, ok := d.Restorable().Get()
+		if !ok || !slices.Equal(rng.Gaps, []archive.TimeGap{{After: 249, Through: 250}}) {
+			t.Fatalf("Restorable = %+v (ok=%t), want gap [{After:249 Through:250}]", rng, ok)
+		}
+		assertRestorableMatchesAt(t, d, 90, 310)
+	})
+}
+
+func TestOldestBaseAfterOpenPredecessorCut(t *testing.T) {
+	b := archivetest.New(mustDBID(t, 64))
+	h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+	p1 := backupfmt.Place{History: 1, Seq: 1}
+	p2 := backupfmt.Place{History: 1, Seq: 2}
+	b1 := mustBase(t, b, h1, 1, metaShard, 1, 90, p1, "b1")
+	_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+		Place:      p1,
+		BootSeq:    1,
+		CutTime:    100,
+		Restorable: false,
+		Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{b1}}},
+	})
+	b2 := mustBase(t, b, h1, 1, metaShard, 2, 150, p1, "b2-late")
+	mustCommit(t, b, h1, backupfmt.Commit{
+		Place:            p2,
+		PreviousCommitID: opt.Some(cid1),
+		BootSeq:          1,
+		CutTime:          200,
+		Restorable:       true,
+		Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+		WAL:              []backupfmt.CommitWAL{mustInlineWAL(t, metaShard, walFrame(2, 150, "x"))},
+		Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{b2}}},
+	})
+	mustClose(t, b, 2, 1, h1, backupfmt.Floor{Closed: p1, Oldest: p2, OldestTime: 101}, 250)
+	dOpt, findings := archive.Read(b.Objects())
+	assertHasFinding(t, findings, archive.FindingFalseRestorable)
+	d, ok := dOpt.Get()
+	if !ok {
+		t.Fatal("expected Destination with findings")
+	}
+	assertRestorableMatchesAt(t, d, 95, 205)
+}
+
+func TestWalFromAndLateAndOutOfRangeWAL(t *testing.T) {
+	t.Run("wal_from_skips_open_commit_with_wal_after_checkpoint", func(t *testing.T) {
+		build := func(walFrom backupfmt.Place) map[string][]byte {
+			b := archivetest.New(mustDBID(t, 65))
+			h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+			_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+				Place:      backupfmt.Place{History: 1, Seq: 1},
+				BootSeq:    1,
+				CutTime:    100,
+				Restorable: false,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:      backupfmt.NoBases{},
+			})
+			_, cid2 := mustCommit(t, b, h1, backupfmt.Commit{
+				Place:            backupfmt.Place{History: 1, Seq: 2},
+				PreviousCommitID: opt.Some(cid1),
+				BootSeq:          1,
+				CutTime:          200,
+				Restorable:       false,
+				Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+				WAL:              []backupfmt.CommitWAL{mustInlineWAL(t, metaShard, walFrame(2, 150, "needed"))},
+				Bases:            backupfmt.NoBases{},
+			})
+			m3 := mustBase(t, b, h1, 1, metaShard, 1, 90, walFrom, "m3")
+			mustCommit(t, b, h1, backupfmt.Commit{
+				Place:            backupfmt.Place{History: 1, Seq: 3},
+				PreviousCommitID: opt.Some(cid2),
+				BootSeq:          1,
+				CutTime:          300,
+				Restorable:       true,
+				Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 3}},
+				WAL:              []backupfmt.CommitWAL{mustInlineWAL(t, metaShard, walFrame(3, 250, "next"))},
+				Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m3}}},
+			})
+			return b.Objects()
+		}
+		mustReadClean(t, build(backupfmt.Place{History: 1, Seq: 2}))
+		_, findings := archive.Read(build(backupfmt.Place{History: 1, Seq: 3}))
+		assertHasFinding(t, findings, archive.FindingInvalidCommit)
+	})
+
+	t.Run("late_wal_entry_at_or_before_prev_cut", func(t *testing.T) {
+		for _, entryTime := range []backupfmt.UnixNanos{150, 200} {
+			b := archivetest.New(mustDBID(t, 66))
+			h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+			m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+			_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+				Place:      backupfmt.Place{History: 1, Seq: 1},
+				BootSeq:    1,
+				CutTime:    100,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+			})
+			_, cid2 := mustCommit(t, b, h1, backupfmt.Commit{
+				Place:            backupfmt.Place{History: 1, Seq: 2},
+				PreviousCommitID: opt.Some(cid1),
+				BootSeq:          1,
+				CutTime:          200,
+				Restorable:       true,
+				Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:            backupfmt.BasesAt{Seq: 1},
+			})
+			mustCommit(t, b, h1, backupfmt.Commit{
+				Place:            backupfmt.Place{History: 1, Seq: 3},
+				PreviousCommitID: opt.Some(cid2),
+				BootSeq:          1,
+				CutTime:          300,
+				Restorable:       true,
+				Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 2}},
+				WAL:              []backupfmt.CommitWAL{mustInlineWAL(t, metaShard, walFrame(2, entryTime, "late"))},
+				Bases:            backupfmt.BasesAt{Seq: 1},
+			})
+			_, findings := archive.Read(b.Objects())
+			assertHasFinding(t, findings, archive.FindingInvalidWAL)
+		}
+	})
+
+	t.Run("wal_entry_past_commit_end", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 67))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(cid1),
+			BootSeq:          1,
+			CutTime:          200,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			WAL:              []backupfmt.CommitWAL{mustInlineWAL(t, metaShard, walFrame(3, 150, "past-end"))},
+			Bases:            backupfmt.BasesAt{Seq: 1},
+		})
+		dOpt, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidWAL)
+		d, ok := dOpt.Get()
+		if !ok {
+			t.Fatal("expected Destination with findings")
+		}
+		snap := mustSnapshot(t, d.Latest())
+		if len(shardByID(t, snap, metaShard).WAL) != 0 {
+			t.Fatalf("out-of-range WAL leaked into snapshot: %+v", shardByID(t, snap, metaShard).WAL)
+		}
+	})
+
+	t.Run("wal_entry_for_shard_missing_from_ends", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 68))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			WAL:        []backupfmt.CommitWAL{mustInlineWAL(t, globalShard, walFrame(2, 100, "no-end"))},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidWAL)
+	})
+}
+
+func TestTakeoverCutTimeBounds(t *testing.T) {
+	build := func(toTime, childCut backupfmt.UnixNanos) map[string][]byte {
+		b := archivetest.New(mustDBID(t, 69))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		_, c1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		_, c2 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(c1),
+			BootSeq:          1,
+			CutTime:          200,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:            backupfmt.BasesAt{Seq: 1},
+		})
+		h2 := mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: c2, ToTime: toTime}), opt.None[backupfmt.Floor](), 300)
+		m2 := mustBase(t, b, h2, 1, metaShard, 1, min(toTime, childCut), backupfmt.Place{History: 2, Seq: 1}, "m2")
+		mustCommit(t, b, h2, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    childCut,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		return b.Objects()
+	}
+
+	t.Run("cut_to_time_after_cut_commit", func(t *testing.T) {
+		_, findings := archive.Read(build(250, 400))
+		assertHasFinding(t, findings, archive.FindingCutMismatch)
+	})
+
+	t.Run("child_first_commit_before_to_time", func(t *testing.T) {
+		_, findings := archive.Read(build(200, 150))
+		assertHasFinding(t, findings, archive.FindingCutMismatch)
+	})
+}
+
+func TestBaseReuseShardAndLineageBoundaries(t *testing.T) {
+	t.Run("cross_shard_base_file_cache_bypass", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 70))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		metaFile, err := b.PutBaseFile(h1, 1, metaShard, archivetest.FileSpec{Path: "state.sst", Data: []byte("meta-only")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mBase, err := b.PutBaseWithFiles(h1, 1, metaShard, 1, 100, p1, []backupfmt.BaseFile{metaFile}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gBase, err := b.PutBaseWithFiles(h1, 1, globalShard, 1, 100, p1, []backupfmt.BaseFile{metaFile}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}, {ShardID: globalShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{mBase, gBase}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingBaseFile)
+	})
+
+	t.Run("cross_shard_manifest_cache_bypass", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 71))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		mBase := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
+		gBad := mBase
+		gBad.ShardID = globalShard
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}, {ShardID: globalShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{mBase, gBad}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidManifest)
+	})
+
+	t.Run("dead_branch_base_file_and_manifest_reuse", func(t *testing.T) {
+		build := func(reuseManifest bool) (map[string][]byte, string) {
+			b := archivetest.New(mustDBID(t, 72))
+			h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+			m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+			_, h1c1 := mustCommit(t, b, h1, backupfmt.Commit{
+				Place:      backupfmt.Place{History: 1, Seq: 1},
+				BootSeq:    1,
+				CutTime:    100,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+			})
+			h2 := mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: h1c1, ToTime: 100}), opt.None[backupfmt.Floor](), 200)
+			deadFile, err := b.PutBaseFile(h2, 1, metaShard, archivetest.FileSpec{Path: "state.sst", Data: []byte("from-dead-h2")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m2, err := b.PutBaseWithFiles(h2, 1, metaShard, 1, 100, backupfmt.Place{History: 2, Seq: 1}, []backupfmt.BaseFile{deadFile}, 200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustCommit(t, b, h2, backupfmt.Commit{
+				Place:      backupfmt.Place{History: 2, Seq: 1},
+				BootSeq:    1,
+				CutTime:    200,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+			})
+			h3 := mustStart(t, b, 3, 3, 3, opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: h1c1, ToTime: 100}), opt.None[backupfmt.Floor](), 300)
+			var m3 backupfmt.ShardBase
+			var deadKey string
+			if reuseManifest {
+				m3 = m2
+				deadKey = m2.Manifest.String()
+			} else {
+				m3, err = b.PutBaseWithFiles(h3, 1, metaShard, 1, 100, backupfmt.Place{History: 3, Seq: 1}, []backupfmt.BaseFile{deadFile}, 300)
+				if err != nil {
+					t.Fatal(err)
+				}
+				obj, ok := deadFile.Object.Get()
+				if !ok {
+					t.Fatal("dead file missing object key")
+				}
+				deadKey = obj.String()
+			}
+			mustCommit(t, b, h3, backupfmt.Commit{
+				Place:      backupfmt.Place{History: 3, Seq: 1},
+				BootSeq:    1,
+				CutTime:    300,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m3}}},
+			})
+			return b.Objects(), deadKey
+		}
+
+		objsFile, deadFileKey := build(false)
+		dOpt, findings := archive.Read(objsFile)
+		assertHasFinding(t, findings, archive.FindingBaseFile)
+		d, ok := dOpt.Get()
+		if !ok || !slices.Contains(d.Unused(), deadFileKey) {
+			t.Fatalf("dead file %q must stay in Unused, got ok=%t unused=%v", deadFileKey, ok, d.Unused())
+		}
+
+		objsMan, deadManKey := build(true)
+		dOpt, findings = archive.Read(objsMan)
+		assertHasFinding(t, findings, archive.FindingInvalidManifest)
+		d, ok = dOpt.Get()
+		if !ok || !slices.Contains(d.Unused(), deadManKey) {
+			t.Fatalf("dead manifest %q must stay in Unused, got ok=%t unused=%v", deadManKey, ok, d.Unused())
+		}
+	})
+
+	t.Run("closed_parent_base_file_remains_legal", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 73))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		parentFile, err := b.PutBaseFile(h1, 1, metaShard, archivetest.FileSpec{Path: "state.sst", Data: []byte("closed-parent-blob")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m1, err := b.PutBaseWithFiles(h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, []backupfmt.BaseFile{parentFile}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, h1c1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		h2 := mustStart(t, b, 2, 2, 2,
+			opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: h1c1, ToTime: 100}),
+			opt.Some(backupfmt.Floor{Closed: backupfmt.Place{History: 2, Seq: 1}, Oldest: backupfmt.Place{History: 2, Seq: 1}, OldestTime: 300}),
+			300,
+		)
+		m2, err := b.PutBaseWithFiles(h2, 1, metaShard, 1, 300, backupfmt.Place{History: 2, Seq: 1}, []backupfmt.BaseFile{parentFile}, 300)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustCommit(t, b, h2, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    300,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		d := mustReadClean(t, b.Objects())
+		parentObj, _ := parentFile.Object.Get()
+		if slices.Contains(d.Unused(), parentObj.String()) {
+			t.Fatalf("closed parent blob %q reused by h2 must not be in Unused", parentObj.String())
+		}
+	})
+}
+
+func TestNoBasesAfterBasesIsFinding(t *testing.T) {
+	b := archivetest.New(mustDBID(t, 74))
+	h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+	m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+	_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+		Place:      backupfmt.Place{History: 1, Seq: 1},
+		BootSeq:    1,
+		CutTime:    100,
+		Restorable: true,
+		Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+	})
+	_, cid2 := mustCommit(t, b, h1, backupfmt.Commit{
+		Place:            backupfmt.Place{History: 1, Seq: 2},
+		PreviousCommitID: opt.Some(cid1),
+		BootSeq:          1,
+		CutTime:          200,
+		Restorable:       false,
+		Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:            backupfmt.NoBases{},
+	})
+	mustCommit(t, b, h1, backupfmt.Commit{
+		Place:            backupfmt.Place{History: 1, Seq: 3},
+		PreviousCommitID: opt.Some(cid2),
+		BootSeq:          1,
+		CutTime:          300,
+		Restorable:       false,
+		Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:            backupfmt.NoBases{},
+	})
+	_, findings := archive.Read(b.Objects())
+	count := 0
+	for _, f := range findings {
+		if f.Kind == archive.FindingInvalidCommit {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 FindingInvalidCommit findings for NoBases after NewBases, got %d: %v", count, findings)
+	}
+}
+
+func TestFloorOldestMustBeRestorable(t *testing.T) {
+	b := archivetest.New(mustDBID(t, 75))
+	h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+	p1 := backupfmt.Place{History: 1, Seq: 1}
+	p2 := backupfmt.Place{History: 1, Seq: 2}
+	m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
+	_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+		Place:      p1,
+		BootSeq:    1,
+		CutTime:    100,
+		Restorable: true,
+		Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+	})
+	mustCommit(t, b, h1, backupfmt.Commit{
+		Place:            p2,
+		PreviousCommitID: opt.Some(cid1),
+		BootSeq:          1,
+		CutTime:          200,
+		Restorable:       false,
+		Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 3}},
+		Bases:            backupfmt.BasesAt{Seq: 1},
+	})
+	mustClose(t, b, 2, 1, h1, backupfmt.Floor{Closed: p1, Oldest: p2, OldestTime: 101}, 250)
+	_, findings := archive.Read(b.Objects())
+	assertHasFinding(t, findings, archive.FindingInvalidLog)
+}
+
+func TestUntestedGuards(t *testing.T) {
+	t.Run("missing_wal_object", func(t *testing.T) {
+		fx := makeIntegrityFixture(t)
+		objs := cloneObjs(fx.objs)
+		delete(objs, fx.walKey)
+		_, findings := archive.Read(objs)
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("missing_manifest", func(t *testing.T) {
+		fx := makeIntegrityFixture(t)
+		objs := cloneObjs(fx.objs)
+		delete(objs, fx.manifest)
+		_, findings := archive.Read(objs)
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("missing_base_file", func(t *testing.T) {
+		fx := makeIntegrityFixture(t)
+		objs := cloneObjs(fx.objs)
+		delete(objs, fx.fileKey)
+		_, findings := archive.Read(objs)
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("missing_first_open_commit", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 80))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p2 := backupfmt.Place{History: 1, Seq: 2}
+		p3 := backupfmt.Place{History: 1, Seq: 3}
+		m3 := mustBase(t, b, h1, 1, metaShard, 1, 100, p3, "m3")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:            p3,
+			PreviousCommitID: opt.Some(backupfmt.CommitIDOf([]byte("missing-2"))),
+			BootSeq:          1,
+			CutTime:          300,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m3}}},
+		})
+		mustClose(t, b, 2, 1, h1, backupfmt.Floor{Closed: p2, Oldest: p3, OldestTime: 201}, 300)
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("missing_commit_up_to_cut", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 81))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		h2 := mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{
+			History:  h1,
+			Seq:      2,
+			CommitID: backupfmt.CommitIDOf([]byte("missing-cut-2")),
+			ToTime:   150,
+		}), opt.None[backupfmt.Floor](), 200)
+		m2 := mustBase(t, b, h2, 1, metaShard, 1, 150, backupfmt.Place{History: 2, Seq: 1}, "m2")
+		mustCommit(t, b, h2, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    200,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("segment_without_commits_closed_floor", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 82))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		mustClose(t, b, 2, 1, h1, backupfmt.Floor{Closed: p1, Oldest: p1, OldestTime: 100}, 100)
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("segment_without_commits_ancestor_cut", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 83))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		h2 := mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{
+			History:  h1,
+			Seq:      1,
+			CommitID: backupfmt.CommitIDOf([]byte("missing-h1-1")),
+			ToTime:   100,
+		}), opt.None[backupfmt.Floor](), 200)
+		m2 := mustBase(t, b, h2, 1, metaShard, 1, 100, backupfmt.Place{History: 2, Seq: 1}, "m2")
+		mustCommit(t, b, h2, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    200,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m2}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("segment_without_commits_takeover", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 84))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		_, cid1 := mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: cid1, ToTime: 100}), opt.None[backupfmt.Floor](), 200)
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingMissingObject)
+	})
+
+	t.Run("wrong_database_id_on_objects", func(t *testing.T) {
+		fx := makeIntegrityFixture(t)
+		otherDB := mustDBID(t, 99)
+		for _, tc := range []struct {
+			name string
+			key  string
+		}{
+			{name: "commit", key: fx.c1Key},
+			{name: "wal", key: fx.walKey},
+			{name: "manifest", key: fx.manifest},
+			{name: "base_file", key: fx.fileKey},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				objs := cloneObjs(fx.objs)
+				_, payload, err := backupfmt.DecodeEnvelope(objs[tc.key])
+				if err != nil {
+					t.Fatal(err)
+				}
+				objs[tc.key] = rewrap(t, otherDB, payload)
+				_, findings := archive.Read(objs)
+				assertHasFinding(t, findings, archive.FindingEnvelope)
+			})
+		}
+	})
+
+	t.Run("wrong_shard_on_manifest_and_base_file", func(t *testing.T) {
+		bMan := archivetest.New(mustDBID(t, 85))
+		h1 := mustStart(t, bMan, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		gPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
+			Version:       backupfmt.ManifestVersion,
+			DatabaseID:    bMan.DBID(),
+			ShardID:       globalShard,
+			CheckpointLSN: 1,
+			CutTime:       100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaManKey, err := backupfmt.FileKey(h1, 1, metaShard, 1, sha256.Sum256(gPayload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bMan.PutEnvelope(metaManKey.String(), gPayload); err != nil {
+			t.Fatal(err)
+		}
+		gBad := backupfmt.ShardBase{
+			ShardID:       globalShard,
+			CheckpointLSN: 1,
+			CutTime:       100,
+			Manifest:      metaManKey,
+			WalFrom:       p1,
+			TakenAt:       100,
+		}
+		mustCommit(t, bMan, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: globalShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{gBad}}},
+		})
+		_, findings := archive.Read(bMan.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidManifest)
+
+		bFile := archivetest.New(mustDBID(t, 86))
+		fh1 := mustStart(t, bFile, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		metaFile, err := bFile.PutBaseFile(fh1, 1, metaShard, archivetest.FileSpec{Path: "state.sst", Data: []byte("meta")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fgBase, err := bFile.PutBaseWithFiles(fh1, 1, globalShard, 1, 100, p1, []backupfmt.BaseFile{metaFile}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustCommit(t, bFile, fh1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: globalShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{fgBase}}},
+		})
+		_, findings = archive.Read(bFile.Objects())
+		assertHasFinding(t, findings, archive.FindingBaseFile)
+	})
+
+	t.Run("wrong_owner_history_on_manifest", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 87))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		loser := backupfmt.HistoryRef{Index: 1, ID: mustHistID(t, 0x77)}
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		badMan := mustBase(t, b, loser, 1, metaShard, 1, 100, p1, "loser")
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{badMan}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidManifest)
+	})
+
+	t.Run("commit_place_mismatch_against_key", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 88))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, b, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		cPayload, err := backupfmt.EncodeCommit(backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(backupfmt.CommitIDOf([]byte("prev"))),
+			BootSeq:          1,
+			BootID:           mustProcessID(t, b),
+			Nonce:            mustNonce(t, b),
+			CutTime:          100,
+			Restorable:       true,
+			Ends:             []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		k1, err := backupfmt.CommitKey(h1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.PutEnvelope(k1.String(), cPayload); err != nil {
+			t.Fatal(err)
+		}
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidCommit)
+	})
+
+	t.Run("wal_lsn_bounds_and_missing_tail", func(t *testing.T) {
+		bBounds := archivetest.New(mustDBID(t, 89))
+		h1 := mustStart(t, bBounds, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		m1 := mustBase(t, bBounds, h1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		encBounds, err := archivetest.EncodeWALFrames([]archivetest.WALFrameSpec{walFrame(3, 100, "wrong-lsn")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustCommit(t, bBounds, h1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 3}},
+			WAL: []backupfmt.CommitWAL{{
+				ShardID:  metaShard,
+				FirstLSN: 2,
+				LastLSN:  2,
+				Payload:  backupfmt.InlineWAL{Frames: encBounds},
+			}},
+			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m1}}},
+		})
+		_, findings := archive.Read(bBounds.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidWAL)
+
+		bTail := archivetest.New(mustDBID(t, 90))
+		th1 := mustStart(t, bTail, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		tm1 := mustBase(t, bTail, th1, 1, metaShard, 1, 100, backupfmt.Place{History: 1, Seq: 1}, "m1")
+		encTail, err := archivetest.EncodeWALFrames([]archivetest.WALFrameSpec{walFrame(2, 100, "only-2")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustCommit(t, bTail, th1, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 1, Seq: 1},
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 3}},
+			WAL: []backupfmt.CommitWAL{{
+				ShardID:  metaShard,
+				FirstLSN: 2,
+				LastLSN:  3,
+				Payload:  backupfmt.InlineWAL{Frames: encTail},
+			}},
+			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{tm1}}},
+		})
+		_, findings = archive.Read(bTail.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidWAL)
+	})
+
+	t.Run("history_number_mismatch", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 91))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		mustStart(t, b, 2, 3, 2, opt.Some(backupfmt.Cut{
+			History:  h1,
+			Seq:      1,
+			CommitID: backupfmt.CommitIDOf([]byte("c1")),
+			ToTime:   100,
+		}), opt.None[backupfmt.Floor](), 200)
+		d, findings := archive.Read(b.Objects())
+		if d.IsSome() {
+			t.Fatal("expected None for mismatched history number")
+		}
+		assertHasFinding(t, findings, archive.FindingInvalidLog)
+	})
+
+	t.Run("unknown_parent_of_cut", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 92))
+		mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		wrongParent := backupfmt.HistoryRef{Index: 1, ID: mustHistID(t, 0x55)}
+		mustStart(t, b, 2, 2, 2, opt.Some(backupfmt.Cut{
+			History:  wrongParent,
+			Seq:      1,
+			CommitID: backupfmt.CommitIDOf([]byte("c1")),
+			ToTime:   100,
+		}), opt.None[backupfmt.Floor](), 200)
+		d, findings := archive.Read(b.Objects())
+		if d.IsSome() {
+			t.Fatal("expected None for unknown parent history in cut")
+		}
+		assertHasFinding(t, findings, archive.FindingInvalidLog)
+	})
+
+	t.Run("close_item_wrong_identity", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 93))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		mustClose(t, b, 2, 2, h1, backupfmt.Floor{
+			Closed:     backupfmt.Place{History: 1, Seq: 1},
+			Oldest:     backupfmt.Place{History: 1, Seq: 1},
+			OldestTime: 100,
+		}, 200)
+		d, findings := archive.Read(b.Objects())
+		if d.IsSome() {
+			t.Fatal("expected None for close item with wrong identity")
+		}
+		assertHasFinding(t, findings, archive.FindingInvalidLog)
+	})
+
+	t.Run("multi_shard_max_base_time_not_first_shard", func(t *testing.T) {
+		build := func(withFloor bool, oldestTime backupfmt.UnixNanos) map[string][]byte {
+			b := archivetest.New(mustDBID(t, 94))
+			h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+			p1 := backupfmt.Place{History: 1, Seq: 1}
+			m := mustBase(t, b, h1, 1, metaShard, 1, 120, p1, "m")
+			g := mustBase(t, b, h1, 1, globalShard, 1, 150, p1, "g")
+			mustCommit(t, b, h1, backupfmt.Commit{
+				Place:      p1,
+				BootSeq:    1,
+				CutTime:    200,
+				Restorable: true,
+				Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}, {ShardID: globalShard, LSN: 1}},
+				Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{m, g}}},
+			})
+			if withFloor {
+				mustClose(t, b, 2, 1, h1, backupfmt.Floor{Closed: p1, Oldest: p1, OldestTime: oldestTime}, 200)
+			}
+			return b.Objects()
+		}
+
+		dNoFloor := mustReadClean(t, build(false, 0))
+		rng, ok := dNoFloor.Restorable().Get()
+		if !ok || rng.First != 150 || rng.Last != 200 {
+			t.Fatalf("no-floor Restorable = %+v (ok=%t), want [150, 200]", rng, ok)
+		}
+		assertRestorableMatchesAt(t, dNoFloor, 110, 210)
+
+		dFloor := mustReadClean(t, build(true, 150))
+		assertRestorableMatchesAt(t, dFloor, 110, 210)
+		_, findings := archive.Read(build(true, 120))
+		assertHasFinding(t, findings, archive.FindingOldestTimeMismatch)
+	})
+}
+
+func mustProcessID(t *testing.T, b *archivetest.Builder) backupfmt.ProcessID {
+	t.Helper()
+	pid, err := b.NextProcessID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func mustNonce(t *testing.T, b *archivetest.Builder) backupfmt.CommitNonce {
+	t.Helper()
+	n, err := b.NextNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

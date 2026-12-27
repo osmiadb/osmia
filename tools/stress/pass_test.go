@@ -740,6 +740,19 @@ func TestIncrementalFlushBoundaries(t *testing.T) {
 	if got := readFile(t, failures); !strings.Contains(got, "p/e\tTestLate\tdeadline\t1\n") {
 		t.Errorf("failures after deadline stop = %q, want p/e deadline", got)
 	}
+	// A package that hits Go's -timeout flushes immediately on package end.
+	p.stopped = false
+	p.pkgs = map[string]*pkgRun{}
+	p.handle([]byte(ev("start", "p/t", "")), now)
+	p.handle([]byte(ev("run", "p/t", "TestTimeout")), now)
+	p.handle([]byte(out("p/t", "", "panic: test timed out after 1m0s\n")), now)
+	p.handle([]byte(ended("fail", "p/t", "", 60)), now)
+	if flushes != 6 {
+		t.Errorf("flushes after timed-out package = %d, want 6", flushes)
+	}
+	if got := readFile(t, failures); !strings.Contains(got, "p/t\tTestTimeout\tdeadline\t1\n") {
+		t.Errorf("failures after timed-out package = %q, want p/t deadline", got)
+	}
 	checkDirEntries(t, dir, "failures.tsv", "times.tsv")
 }
 

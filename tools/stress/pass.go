@@ -149,9 +149,6 @@ func (p *pass) run(e env, args []string) (string, error) {
 			}
 		case now := <-stallC:
 			stall, stallC = nil, nil
-			if p.stopped {
-				break
-			}
 			last, ok := p.oldest()
 			if !ok {
 				break
@@ -171,9 +168,6 @@ func (p *pass) run(e env, args []string) (string, error) {
 			killC = kill.C()
 		case now := <-deadlineC:
 			deadline, deadlineC = nil, nil
-			if p.stopped {
-				break
-			}
 			if stall != nil {
 				stall.Stop()
 				stall, stallC = nil, nil
@@ -356,14 +350,13 @@ func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 	leaves := pkg.running(true)
 	if pkg.timedOut {
 		p.recordDeadline(pkg, leaves, now)
-		p.flushResults()
-		return
-	}
-	for _, test := range topLevels(leaves) {
-		p.name(pkg, test, kindFailed)
-	}
-	if !pkg.named {
-		p.name(pkg, noTest, kindPackage)
+	} else {
+		for _, test := range topLevels(leaves) {
+			p.name(pkg, test, kindFailed)
+		}
+		if !pkg.named {
+			p.name(pkg, noTest, kindPackage)
+		}
 	}
 	p.flushResults()
 }
@@ -526,9 +519,6 @@ func (p *pass) logf(format string, args ...any) {
 }
 
 func (p *pass) flushResults() {
-	if p.flush == nil {
-		return
-	}
 	if err := p.flush(); err != nil && p.err == nil {
 		p.err = err
 	}

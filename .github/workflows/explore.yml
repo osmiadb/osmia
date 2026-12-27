@@ -129,7 +129,7 @@ env:
       units-storage                 1      race-rest       13m     25m
       units-node                    1      race-rest       12m     35m
       units-adjudicator             1      race-rest       12m     35m
-      units-tools                   1      race-rest       13m     25m
+      units-tools                   1      race-rest       13m     35m
       units-query                   1      race-rest       13m     25m
       units-sdkcontract             1      race-rest       13m     25m
       units-background-free         1      race-rest       13m     25m
@@ -151,7 +151,7 @@ env:
       conformance-race-release      12     race-rest       12m     35m
       conformance-race-osmiatest    12     race-rest       12m     35m
       early-connection              1      test-release    5m      25m
-      fuzz                          4      test-osmiatest  20m     10m
+      fuzz                          4      test-osmiatest  20m     35m
 
 jobs:
   plan:
@@ -716,7 +716,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Keep the output of the tests
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: output-${{ matrix.name }}-again-${{ matrix.attempt }}

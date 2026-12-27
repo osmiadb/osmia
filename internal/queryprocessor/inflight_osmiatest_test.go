@@ -1048,10 +1048,12 @@ func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
 	}
 	assertZero("Transaction error")
 
-	// StartJob: error and kill.
+	// StartJob: success and kill.
 	_, _, err := p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM len_hook", Cap: internalcap.MintLoopbackJob()}, nil)
-	wantReason(t, "StartJob error", err, reasons.Unimplemented)
-	assertZero("StartJob error")
+	if err != nil {
+		t.Fatalf("StartJob on hooked table failed: %v", err)
+	}
+	assertZero("StartJob")
 
 	jobCtx := make(chan context.Context, 1)
 	jobRelease := make(chan struct{})
@@ -1354,7 +1356,9 @@ func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {
 	if jobSnap.Kind != inflight.KindQuery {
 		t.Fatalf("StartJob kind = %v, want QUERY", jobSnap.Kind)
 	}
-	wantReason(t, "StartJob", jobErr, reasons.Unimplemented)
+	if jobErr != nil {
+		t.Fatalf("StartJob on hooked table failed: %v", jobErr)
+	}
 
 	// ExecuteCatalogTx registers with kind = 'BATCH_TX'.
 	testport.SetFault(testport.Disk, testport.CommitApplyHold, true)

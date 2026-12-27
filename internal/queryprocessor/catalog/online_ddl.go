@@ -110,7 +110,7 @@ type PendingDDLHeader struct {
 
 // PendingDDL is the closed set of in-progress staged ALTER TABLE operations
 // attached to a Table descriptor. MatchPendingDDL dispatches exhaustively over
-// all 8 variants.
+// all 9 variants.
 type PendingDDL interface {
 	DDLHeader() PendingDDLHeader
 	withHeader(PendingDDLHeader) PendingDDL
@@ -125,6 +125,7 @@ type PendingDDLCases[R any] struct {
 	AddUnique           func(PendingAddUnique) R
 	AddCheck            func(PendingAddCheck) R
 	AddLink             func(PendingAddLink) R
+	AddOnDelete         func(PendingAddOnDelete) R
 	SetNotNull          func(PendingSetNotNull) R
 	SetColumnTenantType func(PendingSetColumnTenantType) R
 	BackfillColumn      func(PendingBackfillColumn) R
@@ -143,6 +144,7 @@ type pendingDDLVisitor interface {
 	addUnique(PendingAddUnique)
 	addCheck(PendingAddCheck)
 	addLink(PendingAddLink)
+	addOnDelete(PendingAddOnDelete)
 	setNotNull(PendingSetNotNull)
 	setColumnTenantType(PendingSetColumnTenantType)
 	backfillColumn(PendingBackfillColumn)
@@ -154,11 +156,12 @@ type pendingDDLMatcher[R any] struct {
 	out   R
 }
 
-func (m *pendingDDLMatcher[R]) addIndex(p PendingAddIndex)     { m.out = m.cases.AddIndex(p) }
-func (m *pendingDDLMatcher[R]) addUnique(p PendingAddUnique)   { m.out = m.cases.AddUnique(p) }
-func (m *pendingDDLMatcher[R]) addCheck(p PendingAddCheck)     { m.out = m.cases.AddCheck(p) }
-func (m *pendingDDLMatcher[R]) addLink(p PendingAddLink)       { m.out = m.cases.AddLink(p) }
-func (m *pendingDDLMatcher[R]) setNotNull(p PendingSetNotNull) { m.out = m.cases.SetNotNull(p) }
+func (m *pendingDDLMatcher[R]) addIndex(p PendingAddIndex)       { m.out = m.cases.AddIndex(p) }
+func (m *pendingDDLMatcher[R]) addUnique(p PendingAddUnique)     { m.out = m.cases.AddUnique(p) }
+func (m *pendingDDLMatcher[R]) addCheck(p PendingAddCheck)       { m.out = m.cases.AddCheck(p) }
+func (m *pendingDDLMatcher[R]) addLink(p PendingAddLink)         { m.out = m.cases.AddLink(p) }
+func (m *pendingDDLMatcher[R]) addOnDelete(p PendingAddOnDelete) { m.out = m.cases.AddOnDelete(p) }
+func (m *pendingDDLMatcher[R]) setNotNull(p PendingSetNotNull)   { m.out = m.cases.SetNotNull(p) }
 func (m *pendingDDLMatcher[R]) setColumnTenantType(p PendingSetColumnTenantType) {
 	m.out = m.cases.SetColumnTenantType(p)
 }
@@ -189,6 +192,12 @@ type PendingAddCheck struct {
 type PendingAddLink struct {
 	Header PendingDDLHeader
 	LinkID LinkID
+}
+
+// PendingAddOnDelete tracks an ON DELETE EMIT INTO hook being validated online.
+type PendingAddOnDelete struct {
+	Header PendingDDLHeader
+	HookID ids.DeleteHookID
 }
 
 // PendingSetNotNull tracks a column being validated for NOT NULL.
@@ -335,6 +344,7 @@ func (p PendingAddIndex) DDLHeader() PendingDDLHeader            { return p.Head
 func (p PendingAddUnique) DDLHeader() PendingDDLHeader           { return p.Header }
 func (p PendingAddCheck) DDLHeader() PendingDDLHeader            { return p.Header }
 func (p PendingAddLink) DDLHeader() PendingDDLHeader             { return p.Header }
+func (p PendingAddOnDelete) DDLHeader() PendingDDLHeader         { return p.Header }
 func (p PendingSetNotNull) DDLHeader() PendingDDLHeader          { return p.Header }
 func (p PendingSetColumnTenantType) DDLHeader() PendingDDLHeader { return p.Header }
 func (p PendingBackfillColumn) DDLHeader() PendingDDLHeader      { return p.Header }
@@ -344,6 +354,7 @@ func (p PendingAddIndex) withHeader(h PendingDDLHeader) PendingDDL            { 
 func (p PendingAddUnique) withHeader(h PendingDDLHeader) PendingDDL           { p.Header = h; return p }
 func (p PendingAddCheck) withHeader(h PendingDDLHeader) PendingDDL            { p.Header = h; return p }
 func (p PendingAddLink) withHeader(h PendingDDLHeader) PendingDDL             { p.Header = h; return p }
+func (p PendingAddOnDelete) withHeader(h PendingDDLHeader) PendingDDL         { p.Header = h; return p }
 func (p PendingSetNotNull) withHeader(h PendingDDLHeader) PendingDDL          { p.Header = h; return p }
 func (p PendingSetColumnTenantType) withHeader(h PendingDDLHeader) PendingDDL { p.Header = h; return p }
 func (p PendingBackfillColumn) withHeader(h PendingDDLHeader) PendingDDL      { p.Header = h; return p }
@@ -353,6 +364,7 @@ func (p PendingAddIndex) acceptPendingDDL(v pendingDDLVisitor)            { v.ad
 func (p PendingAddUnique) acceptPendingDDL(v pendingDDLVisitor)           { v.addUnique(p) }
 func (p PendingAddCheck) acceptPendingDDL(v pendingDDLVisitor)            { v.addCheck(p) }
 func (p PendingAddLink) acceptPendingDDL(v pendingDDLVisitor)             { v.addLink(p) }
+func (p PendingAddOnDelete) acceptPendingDDL(v pendingDDLVisitor)         { v.addOnDelete(p) }
 func (p PendingSetNotNull) acceptPendingDDL(v pendingDDLVisitor)          { v.setNotNull(p) }
 func (p PendingSetColumnTenantType) acceptPendingDDL(v pendingDDLVisitor) { v.setColumnTenantType(p) }
 func (p PendingBackfillColumn) acceptPendingDDL(v pendingDDLVisitor)      { v.backfillColumn(p) }
@@ -393,6 +405,9 @@ func pendingDDLMessages(list []PendingDDL) ([]*internalv1.PendingDdl, error) {
 			},
 			AddLink: func(op PendingAddLink) *internalv1.PendingDdl {
 				return &internalv1.PendingDdl{Op: &internalv1.PendingDdl_AddLink{AddLink: &internalv1.PendingAddLink{LinkId: uint32(op.LinkID)}}}
+			},
+			AddOnDelete: func(op PendingAddOnDelete) *internalv1.PendingDdl {
+				return &internalv1.PendingDdl{Op: &internalv1.PendingDdl_AddOnDelete{AddOnDelete: &internalv1.PendingAddOnDelete{HookId: uint32(op.HookID)}}}
 			},
 			SetNotNull: func(op PendingSetNotNull) *internalv1.PendingDdl {
 				return &internalv1.PendingDdl{Op: &internalv1.PendingDdl_SetNotNull{SetNotNull: &internalv1.PendingSetNotNull{ColumnId: uint32(op.ColumnID)}}}
@@ -478,6 +493,11 @@ func pendingDDLsOf(msgs []*internalv1.PendingDdl) ([]PendingDDL, error) {
 				return nil, fmt.Errorf("pending DDL entry %d has nil add_link payload", i)
 			}
 			out[i] = PendingAddLink{Header: h, LinkID: LinkID(op.AddLink.GetLinkId())}
+		case *internalv1.PendingDdl_AddOnDelete:
+			if op.AddOnDelete == nil {
+				return nil, fmt.Errorf("pending DDL entry %d has nil add_on_delete payload", i)
+			}
+			out[i] = PendingAddOnDelete{Header: h, HookID: ids.DeleteHookID(op.AddOnDelete.GetHookId())}
 		case *internalv1.PendingDdl_SetNotNull:
 			if op.SetNotNull == nil {
 				return nil, fmt.Errorf("pending DDL entry %d has nil set_not_null payload", i)
@@ -546,6 +566,7 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 	ownedUniques := map[ConstraintID]SchemaStage{}
 	ownedChecks := map[ConstraintID]SchemaStage{}
 	ownedLinks := map[LinkID]SchemaStage{}
+	ownedHooks := map[ids.DeleteHookID]SchemaStage{}
 
 	indexByID := func(id IndexID) (Index, bool) {
 		for _, ix := range t.Indexes {
@@ -578,6 +599,14 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 			}
 		}
 		return Link{}, false
+	}
+	hookByID := func(id ids.DeleteHookID) (OnDeleteEmit, bool) {
+		for _, h := range t.OnDeleteEmits {
+			if h.ID == id {
+				return h, true
+			}
+		}
+		return OnDeleteEmit{}, false
 	}
 	checkOwnedCol := func(id ColumnID, stage SchemaStage) error {
 		if id == 0 {
@@ -699,6 +728,26 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 					return fmt.Errorf("the table %d pending add_link %d stage %s disagrees with link stage %s", t.ID, op.LinkID, h.Stage, l.Stage)
 				}
 				ownedLinks[op.LinkID] = h.Stage
+				return nil
+			},
+			AddOnDelete: func(op PendingAddOnDelete) error {
+				if h.Stage != StageWriteOnly {
+					return fmt.Errorf("the table %d pending add_on_delete must be WRITE_ONLY, got %s", t.ID, h.Stage)
+				}
+				if op.HookID == 0 {
+					return fmt.Errorf("the table %d pending add_on_delete has hook ID 0", t.ID)
+				}
+				if _, dup := ownedHooks[op.HookID]; dup {
+					return fmt.Errorf("the table %d has two pending DDL entries for delete hook %d", t.ID, op.HookID)
+				}
+				hook, found := hookByID(op.HookID)
+				if !found {
+					return fmt.Errorf("the table %d pending add_on_delete references missing delete hook %d", t.ID, op.HookID)
+				}
+				if hook.Stage != h.Stage {
+					return fmt.Errorf("the table %d pending add_on_delete %d stage %s disagrees with delete hook stage %s", t.ID, op.HookID, h.Stage, hook.Stage)
+				}
+				ownedHooks[op.HookID] = h.Stage
 				return nil
 			},
 			SetNotNull: func(op PendingSetNotNull) error {
@@ -895,6 +944,18 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 		for _, cid := range l.Columns {
 			if !isPublicCol(cid) {
 				return own, fmt.Errorf("the link %q of the table %d references non-public column %d", l.Name, t.ID, cid)
+			}
+		}
+	}
+	for _, h := range t.OnDeleteEmits {
+		if h.Stage != StagePublic {
+			if st, ok := ownedHooks[h.ID]; !ok || st != h.Stage {
+				return own, fmt.Errorf("the non-public delete hook %q of the table %d has no matching pending DDL", h.Name, t.ID)
+			}
+		}
+		for _, cid := range h.ReferencedColumnIDs {
+			if !isPublicCol(cid) {
+				return own, fmt.Errorf("the delete hook %q of the table %d references non-public column %d", h.Name, t.ID, cid)
 			}
 		}
 	}

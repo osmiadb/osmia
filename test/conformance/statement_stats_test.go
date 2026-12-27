@@ -148,13 +148,13 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 	}
 	itx.call(t, "RollbackTx", rollbackMessage)
 
-	// StartJob is recorded on its executing shard with UNIMPLEMENTED and reason = NULL.
+	// StartJob is recorded on its executing shard with OK and reason = NULL.
 	_, jobErr := e.admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 		Tag: "ss.start_job",
 		Sql: "START JOB ALTER TABLE ss.items ADD ON DELETE EMIT INTO ss.q (id) VALUES (id)",
 	})
-	if connect.CodeOf(jobErr) != connect.CodeUnimplemented {
-		t.Fatalf("StartJob err = %v, want UNIMPLEMENTED", jobErr)
+	if jobErr != nil {
+		t.Fatalf("StartJob err = %v, want nil", jobErr)
 	}
 	// ControlJob and Control (KILL QUERY) are excluded.
 	_, _ = e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{
@@ -248,8 +248,8 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 	if startJob == nil {
 		t.Fatal("missing ss.start_job row")
 	}
-	if startJob["grpc_code"].GetStringValue() != "UNIMPLEMENTED" || !isValNull(startJob["reason"]) {
-		t.Errorf("ss.start_job = (code=%q, reason=%v), want UNIMPLEMENTED and NULL",
+	if startJob["grpc_code"].GetStringValue() != "OK" || !isValNull(startJob["reason"]) {
+		t.Errorf("ss.start_job = (code=%q, reason=%v), want OK and NULL",
 			startJob["grpc_code"].GetStringValue(), startJob["reason"])
 	}
 	if txOK == nil {

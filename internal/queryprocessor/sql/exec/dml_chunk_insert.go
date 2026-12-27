@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -95,9 +94,6 @@ func (d *tableDML) insertSelectChunk(
 	opts DMLChunkOptions,
 ) (DMLChunkResult, error) {
 	dst := d.tables.table(p.Table.TableRef)
-	if len(dst.Def.OnDeleteEmits) > 0 {
-		return DMLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-	}
 	d.uses.UseTable(dst.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
 	fill, err := fillTenant(d.tenant, &p.Table.Def.ColumnSchema, p.Table.NameIdent, p.FillsTenant)
 	if err != nil {
@@ -179,17 +175,18 @@ func (d *tableDML) insertSelectChunk(
 		return int64(next.Size()), int64(held), nil
 	}
 
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, srcTable, need, opt.None[bind.EvalExpr](), env, opts, writeFactor, func(old codec.KVRow, _ int) (int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, srcTable, need, opt.None[bind.EvalExpr](), env, opts, writeFactor, func(old codec.KVRow, _ int) (int64, int64, int64, error) {
 		ok, werr := allTermsHold(cs.srcWhere, old.Values(), env)
 		if werr != nil || !ok {
-			return 0, 0, werr
+			return 0, 0, 0, werr
 		}
 		if cs.unnest == nil {
 			outVals, eerr := evalProjectItems(cs.items, old.Values(), env)
 			if eerr != nil {
-				return 0, 0, eerr
+				return 0, 0, 0, eerr
 			}
-			return applyOut(outVals)
+			est, held, aerr := applyOut(outVals)
+			return est, 0, held, aerr
 		}
 		var estTotal, heldTotal int64
 		uerr := r.unnest(cs.unnest, env, old.Values(), func(uRow []types.Value, _ int) (bool, error) {
@@ -210,7 +207,7 @@ func (d *tableDML) insertSelectChunk(
 			heldTotal += held
 			return true, nil
 		})
-		return estTotal, heldTotal, uerr
+		return estTotal, 0, heldTotal, uerr
 	})
 	if err != nil {
 		return DMLChunkResult{}, err

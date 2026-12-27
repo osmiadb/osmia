@@ -190,6 +190,9 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		}
 		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
 	case syntax.AlterAddOnDelete:
+		if b.s.ec.job {
+			return bindStartJobAddOnDelete(b, act, a)
+		}
 		err = bindAlterAddOnDelete(b, act, a)
 	case syntax.AlterDropOnDelete:
 		err = bindAlterDropOnDelete(act, a)

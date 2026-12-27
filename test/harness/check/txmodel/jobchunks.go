@@ -324,6 +324,10 @@ func checkBackfillChunk(m *Model, shard opt.Val[ids.ShardID], c JobBackfillChunk
 			}
 			return struct{}{}
 		},
+		AddOnDelete: func(catalog.PendingAddOnDelete) struct{} {
+			checkValidationOnlyChunk(tbl.ID, c.Meta.JobID, ch, add)
+			return struct{}{}
+		},
 		SetNotNull: func(op catalog.PendingSetNotNull) struct{} {
 			checkValidationOnlyChunk(tbl.ID, c.Meta.JobID, ch, add)
 			if hasRange {

@@ -779,8 +779,10 @@ func TestCrossTenantDMLChunkGuardsStatsCleanupAndErrors(t *testing.T) {
 	}
 	commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(hookTbl.ID), Value: hookBytes})
 	tasks, _ = coord.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
-	if out, err := coord.ExecuteCrossTenantDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 1, CrossTenantChunkHooks{}); err != nil || out != (DMLChunkFailed{Reason: reasons.Unimplemented}) {
-		t.Fatalf("chunk with OnDeleteEmits = (%#v, %v), want UNIMPLEMENTED", out, err)
+	if out, err := coord.ExecuteCrossTenantDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 1, CrossTenantChunkHooks{}); err != nil {
+		t.Fatalf("chunk with OnDeleteEmits unexpected error: (%#v, %v)", out, err)
+	} else if _, isFailed := out.(DMLChunkFailed); isFailed {
+		t.Fatalf("chunk with OnDeleteEmits failed unexpectedly: %#v", out)
 	}
 	// Restore clean descriptor before killing and testing target_id_check.
 	cleanBytes, err := catalog.EncodeDescriptor(savedA)

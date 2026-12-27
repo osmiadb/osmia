@@ -71,10 +71,7 @@ type TTLChunkRequest struct {
 
 // TTLBlockedTarget identifies a hook target (and optional tenant) that returned
 // BUFFER_FULL or TENANT_QUOTA_EXCEEDED earlier in the current TTL pass.
-type TTLBlockedTarget struct {
-	Target string
-	Tenant opt.Val[keyspace.Tenant]
-}
+type TTLBlockedTarget = exec.TTLBlockedTarget
 
 // TTLChunkOutcome is the sealed outcome of running one table TTL chunk.
 type TTLChunkOutcome interface {
@@ -218,9 +215,8 @@ func shardOwnsTable(p *Processor, shardID ids.ShardID, t *catalog.Table) bool {
 }
 
 // ListShardTTLTables returns every live table owned by shardID that declares a
-// row TTL or at least one public column TTL (excluding tables with delete hooks
-// until delete-hook execution is wired). It reads locally applied state without
-// opening a foreground snapshot.
+// row TTL or at least one public column TTL. It reads locally applied state
+// without opening a foreground snapshot.
 func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.ShardID) ([]TTLTableTarget, error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -242,7 +238,7 @@ func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.Shard
 			return derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 || !shardOwnsTable(p, shardID, tbl) {
+		if !isTbl || !tableHasTTL(tbl) || !shardOwnsTable(p, shardID, tbl) {
 			return nil
 		}
 		sn, on, found, nerr := catScan.ObjectValidNamesByID(catalog.KindTable, id)
@@ -357,7 +353,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+		if !isTbl || !tableHasTTL(tbl) {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -394,7 +390,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+	if !isTbl || !tableHasTTL(tbl) {
 		return TTLChunkTableGone{}, nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, req.TableID)
@@ -420,7 +416,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	selPlan, updPlan, opts, err := buildTTLPlans(tx, tbl, schemaName, tableName, tn, leaderNow, req)
+	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, leaderNow, req)
 	if err != nil {
 		return classifyTTLChunkErr(err)
 	}
@@ -594,6 +590,7 @@ func formatTTLTimestampLiteral(t time.Time) string {
 
 func buildTTLPlans(
 	tx exec.Txn,
+	scan catalog.Scan,
 	tbl *catalog.Table,
 	schemaName, tableName string,
 	tn tenant.Key,
@@ -653,8 +650,12 @@ func buildTTLPlans(
 	if perr != nil {
 		return nil, nil, exec.TTLChunkOptions{}, perr
 	}
-	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog()}
+	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog(), Scan: scan}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
+	deleteHooks, err := bind.CompileDeleteHooks(cat, tbl, schemaName+"."+tableName, false)
+	if err != nil {
+		return nil, nil, exec.TTLChunkOptions{}, err
+	}
 	boundSel, err := bind.Bind(parsedSel, cat, bReq)
 	if err != nil {
 		return nil, nil, exec.TTLChunkOptions{}, err
@@ -699,6 +700,8 @@ func buildTTLPlans(
 		MaxScanRows:          req.MaxScanRows,
 		AfterPK:              req.AfterPK,
 		OnlyPKs:              onlyPKs,
+		DeleteHooks:          deleteHooks,
+		BlockedTargets:       req.BlockedTargets,
 		ExpireBeforeDeadline: testport.Enabled && testport.Defect(testport.DefectTableTTLExpireBeforeDeadline),
 	}
 	return selPlan, updPlan, opts, nil
@@ -740,7 +743,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+		if !isTbl || !tableHasTTL(tbl) {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -755,7 +758,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 		return opt.None[time.Time](), err
 	}
 	tbl, isTbl := d.(*catalog.Table)
-	if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+	if !isTbl || !tableHasTTL(tbl) {
 		return opt.None[time.Time](), nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, tableID)

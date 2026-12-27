@@ -104,15 +104,6 @@ func TestCrossTenantDMLRegistrationAuthSlotsAndPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fail-closed gates (C-C1): ON DELETE EMIT INTO hooks.
-	for name, sql := range map[string]string{
-		"cross hook delete": "START JOB CROSS TENANT DELETE FROM hook_t",
-		"cross hook update": "START JOB CROSS TENANT UPDATE hook_t SET note = 'x'",
-	} {
-		_, _, ferr := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Cap: internalcap.MintLoopbackJob()}, nil)
-		wantReason(t, name, ferr, reasons.Unimplemented)
-	}
-
 	// Reject non-tenant target and cross-type / global subqueries.
 	for name, sql := range map[string]string{
 		"global target":     "START JOB CROSS TENANT DELETE FROM g_t",

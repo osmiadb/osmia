@@ -168,7 +168,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if !hasName {
 		tableNameStr = "table"
 	}
-	backfill, err := prepareBackfillTarget(catReader, tbl, tableNameStr, task.Target)
+	backfill, err := prepareBackfillTarget(catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -228,7 +228,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 
 	ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
-	env := &bind.Env{Now: tx.Time(), IDs: p.lead}
+	env := &bind.Env{Now: tx.Time(), IDs: p.lead, Work: tx.Account().Statement()}
 	var (
 		chunkRows      int
 		readBytes      int
@@ -544,7 +544,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 
 		if nextCursor == nil {
 			ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
-			env := &bind.Env{Now: tx.Time(), IDs: p.lead}
+			env := &bind.Env{Now: tx.Time(), IDs: p.lead, Work: tx.Account().Statement()}
 			var (
 				chunkRows   int
 				readBytes   int
@@ -570,7 +570,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 					if derr != nil {
 						return derr
 					}
-					row, derr := st.Row(nil, backfill.need())
+					row, derr := st.Row(txCellLookup{tx: tx}, backfill.need())
 					if derr != nil {
 						return derr
 					}

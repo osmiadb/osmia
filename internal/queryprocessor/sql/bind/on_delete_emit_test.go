@@ -284,9 +284,16 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 		t.Errorf("existing ADD ON DELETE missing EMIT privilege: %+v", b.Privileges)
 	}
 
-	// START JOB ADD ON DELETE stays UNIMPLEMENTED (records EMIT privilege).
+	// START JOB ADD ON DELETE binds to a DDLJobPlan and records EMIT privilege.
 	b, err = c.bindPublic(t, "START JOB ALTER TABLE items ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)")
-	wantBindErr(t, "START JOB ADD ON DELETE", err, reasons.Unimplemented, "", "")
+	if err != nil {
+		t.Fatalf("START JOB ADD ON DELETE: %v", err)
+	}
+	if plan, ok := b.Statement.(*DDLJobPlan); !ok {
+		t.Fatalf("START JOB ADD ON DELETE bound to %T, want *DDLJobPlan", b.Statement)
+	} else if _, isAdd := plan.Op.(AddOnDeleteJobOp); !isAdd {
+		t.Fatalf("START JOB ADD ON DELETE op = %T, want AddOnDeleteJobOp", plan.Op)
+	}
 	if !hasEventPriv(b.Privileges, authz.PrivEmit, "public", "cleanup", true) {
 		t.Errorf("START JOB ADD ON DELETE missing EMIT privilege: %+v", b.Privileges)
 	}
@@ -309,7 +316,7 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	_, err = c.bindPublic(t, "START JOB ALTER TABLE items DROP ON DELETE h")
 	wantBindErr(t, "START JOB DROP ON DELETE", err, reasons.InvalidRequest, "", "")
 
-	// TTL + ON DELETE combinations remain UNIMPLEMENTED publicly.
+	// TTL + ON DELETE combinations bind cleanly.
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -317,12 +324,13 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	}{
 		{"CREATE row TTL + ON DELETE", "CREATE TABLE tr (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO cleanup (id) VALUES (id))", c},
 		{"CREATE col TTL + ON DELETE", "CREATE TABLE tc (id INT64, at TIMESTAMP, note Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))", c},
-		{"ALTER SET TTL on hooked table", "ALTER TABLE items SET TTL (NOW())", c},
-		{"ALTER col SET TTL on hooked table", "ALTER TABLE items ALTER COLUMN id SET TTL (NOW()) SET 0", c},
-		{"ALTER ADD COLUMN TTL on hooked table", "ALTER TABLE items ADD COLUMN memo Nullable(STRING) TTL (NOW()) SET NULL", c},
+		{"ALTER SET TTL on hooked table", "ALTER TABLE items SET TTL (TIMESTAMP '2026-01-01T00:00:00Z')", c},
+		{"ALTER col SET TTL on hooked table", "ALTER TABLE items ALTER COLUMN v SET TTL (TIMESTAMP '2026-01-01T00:00:00Z') SET 0", c},
+		{"ALTER ADD COLUMN TTL on hooked table", "ALTER TABLE items ADD COLUMN memo Nullable(STRING) TTL (TIMESTAMP '2026-01-01T00:00:00Z') SET NULL", c},
 	} {
-		_, err := c.bindPublic(t, tc.sql)
-		wantBindErr(t, "public "+tc.name, err, reasons.Unimplemented, "", "")
+		if _, err := c.bindPublic(t, tc.sql); err != nil {
+			t.Errorf("public %s: unexpected bind error: %v", tc.name, err)
+		}
 	}
 	if err := func() error {
 		b, err := c.bindPublic(t, "CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))")
@@ -339,18 +347,20 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	}(); err != nil {
 		t.Fatalf("create ttl_only: %v", err)
 	}
-	_, err = c.bindOnDelete(t, "ALTER TABLE ttl_only ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog(), Request{})
-	wantBindErr(t, "same-tx ADD ON DELETE on TTL table", err, reasons.Unimplemented, "", "")
+	if _, err := c.bindOnDelete(t, "ALTER TABLE ttl_only ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)", newHookCatalog(), Request{}); err != nil {
+		t.Errorf("same-tx ADD ON DELETE on TTL table: unexpected bind error: %v", err)
+	}
 
-	// DML jobs on hooked tables remain UNIMPLEMENTED.
+	// DML jobs on hooked tables bind cleanly.
 	c.createTable(t, "CREATE TABLE src_items (id INT64, v INT64, PRIMARY KEY (id))")
 	for _, sql := range []string{
 		"START JOB DELETE FROM items WHERE id > 0",
 		"START JOB UPDATE items SET v = v WHERE id > 0",
 		"START JOB INSERT INTO items (id, v) SELECT id, v FROM src_items",
 	} {
-		_, err := c.bindPublic(t, sql)
-		wantBindErr(t, sql, err, reasons.Unimplemented, "", "")
+		if _, err := c.bindPublic(t, sql); err != nil {
+			t.Errorf("%s: unexpected bind error: %v", sql, err)
+		}
 	}
 }
 
@@ -551,7 +561,7 @@ func TestOnDeleteExpressionsPrivilegesAndEvents(t *testing.T) {
 		wantBindErr(t, sql, err, reasons.InvalidRequest, "", "")
 	}
 
-	// Existing table requires START JOB for ADD ON DELETE (and StartJob is UNIMPLEMENTED until job runner lands).
+	// Existing table requires START JOB for ADD ON DELETE.
 	_, err = c.bindOnDelete(t, "ALTER TABLE child ADD ON DELETE h2 EMIT INTO opt_ev", c, Request{})
 	wantBindErr(t, "existing ADD ON DELETE without START JOB", err, reasons.InvalidRequest, "", "")
 	// Same-tx ADD ON DELETE on a new table succeeds and records EMIT privilege on the target.
@@ -562,8 +572,9 @@ func TestOnDeleteExpressionsPrivilegesAndEvents(t *testing.T) {
 	if !hasEventPriv(addBound.Privileges, authz.PrivEmit, "public", "opt_ev", true) {
 		t.Fatalf("ALTER TABLE ADD ON DELETE missing EMIT privilege on opt_ev: %+v", addBound.Privileges)
 	}
-	_, err = c.bindOnDelete(t, "START JOB ALTER TABLE child ADD ON DELETE h2 EMIT INTO opt_ev", c, Request{})
-	wantBindErr(t, "existing START JOB ADD ON DELETE", err, reasons.Unimplemented, "", "")
+	if _, err := c.bindOnDelete(t, "START JOB ALTER TABLE child ADD ON DELETE h2 EMIT INTO opt_ev", c, Request{}); err != nil {
+		t.Fatalf("existing START JOB ADD ON DELETE: %v", err)
+	}
 	_, err = c.bindOnDelete(t, "START JOB ALTER TABLE child DROP ON DELETE h", c, Request{})
 	wantBindErr(t, "START JOB DROP ON DELETE", err, reasons.InvalidRequest, "", "")
 }

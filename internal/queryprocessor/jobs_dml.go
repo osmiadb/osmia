@@ -287,11 +287,6 @@ func startDMLJobOnce(
 		return StartJobResult{}, TxMeta{}, err
 	}
 
-	if len(targetTbl.Def.OnDeleteEmits) > 0 {
-		err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
 	targetTableID := targetTbl.Def.ID
 	targetNamespaceID, err := lookupTableNamespaceID(tx, targetTbl)
 	if err != nil {
@@ -344,11 +339,6 @@ func startDMLJobOnce(
 		liveTbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {
 			return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tid, desc))
-		}
-		if tid == targetTableID && len(liveTbl.OnDeleteEmits) > 0 {
-			err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-			recordOutcome(err, nil)
-			return StartJobResult{}, TxMeta{}, err
 		}
 		// DDL slots (PendingDDL) are separate from DML slots and are not checked here.
 		if res, hasRes := liveTbl.DMLReservation.Get(); hasRes {

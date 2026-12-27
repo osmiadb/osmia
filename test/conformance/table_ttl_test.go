@@ -331,27 +331,3 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 		t.Fatalf("skip_check oldest_overdue_seconds = %v, want 0 after delete", ttlOldestOverdue(t, s, "skip_check"))
 	}
 }
-
-func TestTableTTLAndDeleteHooksRemainUnimplemented(t *testing.T) {
-	parallel(t)
-	s := startIn(t, configSingleNode)
-	cl := newClient(t, s, entryGRPC)
-	cl.execDDL(t,
-		sqlStep("CREATE QUEUE cleanup (id INT64)"),
-		sqlStep("CREATE TABLE hooked (id INT64, at TIMESTAMP, memo Nullable(STRING), PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))"),
-		sqlStep("CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))"),
-	)
-	for _, sql := range []string{
-		"CREATE TABLE tr (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO cleanup (id) VALUES (id))",
-		"CREATE TABLE tc (id INT64, at TIMESTAMP, note Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))",
-		"ALTER TABLE hooked SET TTL (at)",
-		"ALTER TABLE hooked ALTER COLUMN memo SET TTL (at) SET NULL",
-		"ALTER TABLE hooked ADD COLUMN extra Nullable(STRING) TTL (at) SET NULL",
-	} {
-		cl.execDDLFails(t, unimplemented, sqlStep(sql))
-	}
-	cl.execDDLFails(t, unimplemented,
-		sqlStep("CREATE TABLE ttl_same (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))"),
-		sqlStep("ALTER TABLE ttl_same ADD ON DELETE h EMIT INTO cleanup (id) VALUES (id)"),
-	)
-}

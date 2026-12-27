@@ -243,16 +243,17 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 
 	// 3. system.statement_stats records execution_count, grpc_code, reason,
 	//    and $name-preserving StatementShapeOf for START JOB statements.
-	const paramTag = "jm.unimpl.param"
+	const paramTag = "jm.hook.param"
 	const wantParamSQL = "START JOB DELETE FROM jm.hook WHERE id = $id AND k = ?"
 	for i := int64(1); i <= 2; i++ {
 		_, jerr := admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 			Tag:    paramTag,
 			Sql:    "START JOB DELETE FROM jm.hook WHERE id = $id AND k = 1",
 			Params: map[string]*osmiav1.Value{"id": int64Value(i)},
+			DryRun: true,
 		})
-		if connect.CodeOf(jerr) != connect.CodeUnimplemented {
-			t.Fatalf("param StartJob %d err = %v, want UNIMPLEMENTED", i, jerr)
+		if jerr != nil {
+			t.Fatalf("param StartJob %d err = %v, want nil", i, jerr)
 		}
 	}
 	const dupTag = "jm.dup.index"
@@ -281,8 +282,8 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	if paramStats == nil {
 		t.Fatalf("missing system.statement_stats row for tag %q", paramTag)
 	}
-	if paramStats["execution_count"].GetUint64Value() != 2 || paramStats["grpc_code"].GetStringValue() != "UNIMPLEMENTED" || !isValNull(paramStats["reason"]) {
-		t.Fatalf("param stats = %+v, want execution_count=2 grpc_code=UNIMPLEMENTED reason=NULL", paramStats)
+	if paramStats["execution_count"].GetUint64Value() != 2 || paramStats["grpc_code"].GetStringValue() != "OK" || !isValNull(paramStats["reason"]) {
+		t.Fatalf("param stats = %+v, want execution_count=2 grpc_code=OK reason=NULL", paramStats)
 	}
 	if got := paramStats["statement"].GetStringValue(); got != wantParamSQL {
 		t.Fatalf("param stats statement = %q, want %q", got, wantParamSQL)

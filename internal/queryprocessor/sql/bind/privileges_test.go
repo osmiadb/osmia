@@ -177,9 +177,6 @@ func (c *privCatalog) scan(lower, upper []byte, fn func(key, value []byte) error
 		return c.scanErr
 	}
 	for ns, objs := range c.names {
-		if ns == catalog.NoNamespace {
-			continue
-		}
 		for name, target := range objs {
 			k := catalog.NameKey(ns, name)
 			if len(lower) > 0 && string(k) < string(lower) {

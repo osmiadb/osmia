@@ -38,9 +38,6 @@ func bindAlterAddOnDelete(b alterBinder, act *syntax.SchemaAlteration, a *altera
 	if err != nil {
 		return err
 	}
-	if tableHasTTL(t) {
-		return notBuilt(dberr.Sprintf("this server does not build ON DELETE EMIT INTO delete hooks on a table with TTL"))
-	}
 	return bindOneOnDeleteEmit(ddlBinder(b), t, a.full, act.OnDelete)
 }
 
@@ -50,6 +47,9 @@ func bindAlterDropOnDelete(act *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	name := act.OnDeleteName.Name
+	if err := checkPendingOnDeleteDrop(t, a.full, name); err != nil {
+		return err
+	}
 	i := slices.IndexFunc(t.OnDeleteEmits, func(h catalog.OnDeleteEmit) bool {
 		return h.Stage == catalog.StagePublic && h.Name == name
 	})

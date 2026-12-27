@@ -5,8 +5,10 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -100,20 +102,20 @@ func recordDeleteHookUses(uses SchemaUseRecorder, table bind.Table) {
 	}
 }
 
-// validateDeleteHooks evaluates every StagePublic and StageWriteOnly ON DELETE
-// EMIT INTO hook attached to table for row, enforcing event validation, single
-// event size (1 MiB), and cumulative per-row delete write cap (64 MiB),
-// without emitting any event.
-func (d *tableDML) validateDeleteHooks(table bind.Table, ct codec.Table, row codec.Row, env *bind.Env) error {
+// ValidateRowDeleteHooks evaluates every hook in table.DeleteHooks against
+// row in tenant tn, enforcing expression errors, target defaults, generated
+// columns, NOT NULL, CHECK constraints, the 1 MiB event cap, and the 64 MiB
+// per-row row_delete_writes total without emitting any event.
+func ValidateRowDeleteHooks(acct *account.Statement, table bind.Table, ct codec.Table, row codec.Row, tn tenant.Key, env *bind.Env) error {
 	if len(table.DeleteHooks) == 0 {
 		return nil
 	}
-	total, err := rowwrite.DeleteWriteSize(d.acct, ct, row)
+	total, err := rowwrite.DeleteWriteSize(acct, ct, row)
 	if err != nil {
 		return err
 	}
 	for _, h := range table.DeleteHooks {
-		ev, matched, err := buildDeleteHookEvent(h, d.tenant, row.Values, env, [16]byte{})
+		ev, matched, err := buildDeleteHookEvent(h, tn, row.Values, env, [16]byte{})
 		if err != nil {
 			return wrapDeleteHookErr(err, table.NameIdent, h)
 		}
@@ -128,40 +130,116 @@ func (d *tableDML) validateDeleteHooks(table bind.Table, ct codec.Table, row cod
 	return nil
 }
 
+// validateDeleteHooks evaluates every StagePublic and StageWriteOnly ON DELETE
+// EMIT INTO hook attached to table for row, enforcing event validation, single
+// event size (1 MiB), and cumulative per-row delete write cap (64 MiB),
+// without emitting any event.
+func (d *tableDML) validateDeleteHooks(table bind.Table, ct codec.Table, row codec.Row, env *bind.Env) error {
+	return ValidateRowDeleteHooks(d.acct, table, ct, row, d.tenant, env)
+}
+
+type stagedDeleteHookEmit struct {
+	target catalog.StreamRef
+	event  logentry.StreamEvent
+	size   int64
+}
+
+// TTLBlockedTarget identifies a hook target (and optional tenant) that returned
+// BUFFER_FULL or TENANT_QUOTA_EXCEEDED earlier in the current TTL pass.
+type TTLBlockedTarget struct {
+	Target string
+	Tenant opt.Val[keyspace.Tenant]
+}
+
+func isHookTargetBlocked(blocked map[TTLBlockedTarget]struct{}, target string, tn keyspace.Tenant) bool {
+	if len(blocked) == 0 {
+		return false
+	}
+	if _, whole := blocked[TTLBlockedTarget{Target: target}]; whole {
+		return true
+	}
+	if tn.HasTenant() {
+		_, perTenant := blocked[TTLBlockedTarget{Target: target, Tenant: opt.Some(tn)}]
+		return perTenant
+	}
+	return false
+}
+
+func buildRowDeleteHookEvents(
+	acct *account.Statement,
+	lead Leader,
+	table bind.Table,
+	ct codec.Table,
+	row codec.Row,
+	tn tenant.Key,
+	env *bind.Env,
+	blocked map[TTLBlockedTarget]struct{},
+) (staged []stagedDeleteHookEmit, emitBytes int64, hitBlocked bool, err error) {
+	if len(table.DeleteHooks) == 0 {
+		return nil, 0, false, nil
+	}
+	total, err := rowwrite.DeleteWriteSize(acct, ct, row)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	ktn := keyspace.NoTenant()
+	if id, ok := tn.Get(); ok {
+		ktn = keyspace.ForTenant(tn.TypeID(), id)
+	}
+	for _, h := range table.DeleteHooks {
+		if h.Stage != catalog.StagePublic {
+			continue
+		}
+		ev, matched, err := buildDeleteHookEvent(h, tn, row.Values, env, lead.NewV7())
+		if err != nil {
+			return nil, 0, false, wrapDeleteHookErr(err, table.NameIdent, h)
+		}
+		if !matched {
+			continue
+		}
+		if isHookTargetBlocked(blocked, h.Target.NameIdent.String(), ktn) {
+			return nil, 0, true, nil
+		}
+		evSize := int64(access.EventWriteSize(ev))
+		total += evSize
+		if total > account.WritesMax {
+			return nil, 0, false, rowDeleteWritesLimitErr(table.NameIdent, h, total)
+		}
+		staged = append(staged, stagedDeleteHookEmit{
+			target: streamInTenant(h.Target, tn),
+			event:  ev,
+			size:   evSize,
+		})
+		emitBytes += evSize
+	}
+	return staged, emitBytes, false, nil
+}
+
+func stageDeleteHookEmits(events StreamStager, precond access.PreconditionRecorder, lead Leader, staged []stagedDeleteHookEmit, wroteTarget map[catalog.ObjectID]bool) error {
+	for _, se := range staged {
+		if _, err := emitEvent(events, lead, se.target, se.event, Visibility{Kind: bind.VisibleAtCommit}); err != nil {
+			return err
+		}
+		if !wroteTarget[se.target.ID] {
+			wroteTarget[se.target.ID] = true
+			access.WroteStream(precond, se.target)
+		}
+	}
+	return nil
+}
+
 // emitDeleteHooks evaluates and stages every matching StagePublic ON DELETE
 // EMIT INTO hook in declaration order per deleted row in removed.
 func (d *tableDML) emitDeleteHooks(table bind.Table, ct codec.Table, removed []rowwrite.Change, env *bind.Env) error {
 	wroteTarget := map[catalog.ObjectID]bool{}
 	for _, ch := range removed {
 		oldKV, _ := ch.Old.Get()
-		row := oldKV.Row()
-		total, err := rowwrite.DeleteWriteSize(d.acct, ct, row)
+		staged, _, _, err := buildRowDeleteHookEvents(d.acct, d.lead, table, ct, oldKV.Row(), d.tenant, env, nil)
 		if err != nil {
 			return err
 		}
-		for _, h := range table.DeleteHooks {
-			if h.Stage != catalog.StagePublic {
-				continue
-			}
-			ev, matched, err := buildDeleteHookEvent(h, d.tenant, row.Values, env, d.lead.NewV7())
-			if err != nil {
-				return wrapDeleteHookErr(err, table.NameIdent, h)
-			}
-			if !matched {
-				continue
-			}
-			total += int64(access.EventWriteSize(ev))
-			if total > account.WritesMax {
-				return rowDeleteWritesLimitErr(table.NameIdent, h, total)
-			}
-			targetRef := streamInTenant(h.Target, d.tenant)
-			if _, err := emitEvent(d.events, d.lead, targetRef, ev, Visibility{Kind: bind.VisibleAtCommit}); err != nil {
-				return err
-			}
-			if !wroteTarget[targetRef.ID] {
-				wroteTarget[targetRef.ID] = true
-				access.WroteStream(d.precond, targetRef)
-			}
+		if err := stageDeleteHookEmits(d.events, d.precond, d.lead, staged, wroteTarget); err != nil {
+			return err
 		}
 	}
 	return nil

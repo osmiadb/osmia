@@ -172,17 +172,18 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 		name   string
 		tn     tenant.Key
 		sql    string
+		dryRun bool
 		shards []ids.ShardID
 		want   reasons.Error
 	}{
-		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil, reasons.Error{}},
-		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
-		{"CROSS TENANT hooked", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jht", nil, reasons.Unimplemented},
-		{"one tenant", tn, "START JOB DELETE FROM jht", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
-		{"no tenant", tenant.Key{}, "START JOB DELETE FROM jgh", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
+		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", false, nil, reasons.Error{}},
+		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", false, []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
+		{"one tenant", tn, "START JOB DELETE FROM jht", true, []ids.ShardID{"shard_2"}, reasons.Error{}},
+		{"CROSS TENANT hooked", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jht", false, []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
+		{"no tenant", tenant.Key{}, "START JOB DELETE FROM jgh", true, []ids.ShardID{shardmap.GlobalID}, reasons.Error{}},
 	} {
 		e.router.catchUpCalls = nil
-		_, _, err := e.query.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, Cap: internalcap.MintLoopbackJob()}, nil)
+		_, _, err := e.query.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, DryRun: c.dryRun, Cap: internalcap.MintLoopbackJob()}, nil)
 		if c.want == (reasons.Error{}) {
 			if err != nil {
 				t.Errorf("StartJob of %s = %v, want nil", c.name, err)

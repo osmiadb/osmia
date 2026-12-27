@@ -132,11 +132,11 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// StartJob binds then fails with UNIMPLEMENTED and MUST record.
+	// StartJob binds and succeeds on a hooked table and MUST record.
 	tagJob, _ := ids.ParseTag("job.start")
 	_, _, jobErr := l.StartJob(WithRequestTag(t.Context(), opt.Some(tagJob)), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM stats_hook", Cap: internalcap.MintLoopbackJob()}, nil)
-	if jobErr == nil {
-		t.Fatal("expected StartJob to return UNIMPLEMENTED")
+	if jobErr != nil {
+		t.Fatalf("expected StartJob to succeed, got %v", jobErr)
 	}
 	// Syntax error MUST be excluded.
 	tagBad, _ := ids.ParseTag("syntax.excluded")
@@ -195,8 +195,8 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 			}
 		case tagJob:
 			sawJob = true
-			if s.GRPCCode != uint32(connect.CodeUnimplemented) || s.Reason.IsSome() {
-				t.Errorf("StartJob sample = (code=%d, reason=%+v), want UNIMPLEMENTED and nil reason", s.GRPCCode, s.Reason)
+			if s.GRPCCode != 0 || s.Reason.IsSome() {
+				t.Errorf("StartJob sample = (code=%d, reason=%+v), want OK and nil reason", s.GRPCCode, s.Reason)
 			}
 		}
 	}

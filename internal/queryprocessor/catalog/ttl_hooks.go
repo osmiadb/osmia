@@ -313,6 +313,47 @@ func RemoveIncomingDeleteHook(d Descriptor, tableID ObjectID, hookID ids.DeleteH
 	})
 }
 
+// SetIncomingDeleteHookStage returns a cloned *Stream or *Queue descriptor
+// with the entry matching (tableID, hookID) transitioned from wantStage to
+// nextStage. It returns an error when the descriptor cannot carry incoming
+// delete hooks, the entry is missing, or its stage differs from wantStage.
+func SetIncomingDeleteHookStage(d Descriptor, tableID ObjectID, hookID ids.DeleteHookID, wantStage, nextStage SchemaStage) (Descriptor, error) {
+	update := func(hooks []IncomingDeleteHook) ([]IncomingDeleteHook, error) {
+		i := slices.IndexFunc(hooks, func(h IncomingDeleteHook) bool {
+			return h.Table == tableID && h.Hook == hookID
+		})
+		if i < 0 {
+			return nil, fmt.Errorf("incoming delete hook (%d, %d) not found on %s %d", tableID, hookID, d.Object().Kind, d.Object().ID)
+		}
+		if hooks[i].Stage != wantStage {
+			return nil, fmt.Errorf("incoming delete hook (%d, %d) on %s %d has stage %s, want %s", tableID, hookID, d.Object().Kind, d.Object().ID, hooks[i].Stage, wantStage)
+		}
+		out := slices.Clone(hooks)
+		out[i].Stage = nextStage
+		return out, nil
+	}
+	switch d := d.(type) {
+	case *Stream:
+		next, err := update(d.IncomingDeleteHooks)
+		if err != nil {
+			return nil, err
+		}
+		cp := d.Clone()
+		cp.IncomingDeleteHooks = next
+		return cp, nil
+	case *Queue:
+		next, err := update(d.IncomingDeleteHooks)
+		if err != nil {
+			return nil, err
+		}
+		cp := d.Clone()
+		cp.IncomingDeleteHooks = next
+		return cp, nil
+	default:
+		return nil, fmt.Errorf("object %d of kind %s cannot carry incoming delete hooks", d.Object().ID, d.Object().Kind)
+	}
+}
+
 // RemoveIncomingDeleteHooksByTable returns a cloned *Stream or *Queue
 // descriptor with every incoming delete hook belonging to tableID removed when
 // present, or (d, false) otherwise.

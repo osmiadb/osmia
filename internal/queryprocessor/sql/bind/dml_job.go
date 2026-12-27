@@ -18,10 +18,8 @@ import (
 // INSERT ... SELECT requires partition correspondence between source and
 // destination, forbids reading the destination anywhere, and for CROSS TENANT
 // requires omitting the destination tenant column or assigning it directly
-// from the source tenant column; subqueries, WITH queries, and LINK paths must
-// not read the target/destination table; and destination tables with ON DELETE
-// EMIT INTO hooks are rejected with UNIMPLEMENTED after privileges have been
-// collected on out.
+// from the source tenant column; and subqueries, WITH queries, and LINK paths
+// must not read the target/destination table.
 func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 	var target Table
 	var kind dberr.ConstMsg
@@ -72,9 +70,6 @@ func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 		if checkTenantTables && !p.Target.Def.Shared && (!p.Target.Def.HasTenant() || p.Target.Def.TenantTypeID() != target.Def.TenantTypeID()) {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot read table %s through a LINK path; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(jobPrefix), dberr.Const(kind), p.Target.NameIdent))
 		}
-	}
-	if len(target.Def.OnDeleteEmits) > 0 {
-		return notBuilt(dberr.Sprintf("this server does not run START JOB %s on a table with ON DELETE EMIT INTO hooks", dberr.Const(kind)))
 	}
 	return nil
 }

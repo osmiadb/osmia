@@ -41,6 +41,29 @@ type DeleteHook struct {
 	UsedTypes    []UsedType
 }
 
+// CompileDeleteHooks compiles the ON DELETE EMIT INTO hooks attached to t
+// (whose qualified name is tableFull) using cat. When forDelete is true, only
+// StagePublic hooks are compiled; otherwise both StagePublic and
+// StageWriteOnly hooks are compiled for write-time validation.
+func CompileDeleteHooks(cat Catalog, t *catalog.Table, tableFull string, forDelete bool) ([]DeleteHook, error) {
+	if len(t.OnDeleteEmits) == 0 {
+		return nil, nil
+	}
+	schema, object := catalog.SplitName(tableFull)
+	b := dmlBinder(newBinder(bindConfig{catalog: cat}, nil, 0))
+	return b.deleteHooks(Table{
+		TableRef: catalog.TableRef{
+			Def:       t,
+			Name:      tableFull,
+			NameIdent: qualifiedIdent(tableFull),
+		},
+		Schema:  schema,
+		Object:  object,
+		As:      object,
+		AsIdent: nameIdent("table", object),
+	}, forDelete)
+}
+
 // deleteHooks compiles the ON DELETE EMIT INTO hooks attached to t. When
 // forDelete is true, only StagePublic hooks are compiled; otherwise both
 // StagePublic and StageWriteOnly hooks are compiled for write-time validation.

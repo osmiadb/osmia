@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -44,6 +45,14 @@ func TestDeletedTablesSavepointAndHookSetConflict(t *testing.T) {
 	h2 := catalog.OnDeleteEmit{Name: "h2", Target: catalog.QueueTarget{ID: 51}, Stage: catalog.StageWriteOnly}
 	t1Snap := hookTableDef(t, 10, h1)
 	t2Snap := hookTableDef(t, 20, h2)
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000dd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2Snap.PendingDDL = []catalog.PendingDDL{catalog.PendingAddOnDelete{
+		Header: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly},
+		HookID: t2Snap.OnDeleteEmits[0].ID,
+	}}
 	t3Snap := hookTableDef(t, 30, h1)
 
 	tx := New(hookSnapshot(t, 1, t1Snap, t2Snap, t3Snap), &counter{}, request(t))
@@ -125,6 +134,7 @@ func TestDeletedTablesSavepointAndHookSetConflict(t *testing.T) {
 	}
 	t2Promoted := t2Snap.Clone()
 	t2Promoted.OnDeleteEmits[0].Stage = catalog.StagePublic
+	t2Promoted.PendingDDL = nil
 	promoted := hookSnapshot(t, 2, t2Promoted)
 	if _, err := tx2.BuildAgain(req2, promoted, promoted.Catalog(), &changeRecorder{}); func() bool { _, ok := errors.AsType[DefinitionChanged](err); return !ok }() {
 		t.Fatalf("BuildAgain after WRITE_ONLY->PUBLIC transition = %v, want DefinitionChanged", err)

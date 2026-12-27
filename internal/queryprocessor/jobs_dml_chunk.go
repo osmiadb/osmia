@@ -318,15 +318,12 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if err != nil {
 			return nil, err
 		}
-		tbl, isTbl := desc.(*catalog.Table)
+		_, isTbl := desc.(*catalog.Table)
 		if !isTbl {
 			if tid == dmlSpec.TargetTableID {
 				return failAbort(reasons.ObjectNotFound, "target table no longer exists")
 			}
 			return failAbort(reasons.ObjectNotFound, "source table no longer exists")
-		}
-		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
-			return failAbort(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
 		}
 	}
 
@@ -551,9 +548,13 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:
+		emitted, settled, purged := streamOpStats(req.StreamOps)
 		accum.setCommitted(commitResult{
 			commitTime: ans.CommitTime,
 			writeBytes: uint64(max(0, txAcct.Writes())),
+			emitted:    emitted,
+			settled:    settled,
+			purged:     purged,
 		})
 		accum.finishOutcome(p.stats, tn, TenantTxCommitted)
 		p.snapshots.Expire()

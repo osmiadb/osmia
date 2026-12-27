@@ -412,6 +412,7 @@ func PendingExceptionsWithProgress(
 			AddUnique:           func(op catalog.PendingAddUnique) struct{} { pe.uniques[op.ConstraintID] = el; return struct{}{} },
 			AddCheck:            func(op catalog.PendingAddCheck) struct{} { pe.checks[op.ConstraintID] = el; return struct{}{} },
 			AddLink:             func(op catalog.PendingAddLink) struct{} { pe.links[op.LinkID] = el; return struct{}{} },
+			AddOnDelete:         func(catalog.PendingAddOnDelete) struct{} { return struct{}{} },
 			SetNotNull:          func(catalog.PendingSetNotNull) struct{} { return struct{}{} },
 			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) struct{} { return struct{}{} },
 			BackfillColumn:      func(op catalog.PendingBackfillColumn) struct{} { pe.columns[op.ColumnID] = el; return struct{}{} },

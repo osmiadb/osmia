@@ -618,10 +618,10 @@ func TestAuthJWTScopeMatrixStreamsConsumeExtendAndJobs(t *testing.T) {
 	_, err = admJWT.db.Extend(t.Context(), &osmiav1.ExtendRequest{Tenant: t0, Receipt: "bad", Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "public.s_glob"}})
 	assertPermDenied(t, "bound admin Extend global scheduled with t0", err)
 
-	// StartJob / ControlJob on (T_0, id_0) pass Entry Cap to UNIMPLEMENTED vs PERMISSION_DENIED.
+	// StartJob / ControlJob on (T_0, id_0) pass Entry Cap to OK vs PERMISSION_DENIED.
 	const jobSQL = "START JOB INSERT INTO public.job_tbl (id) SELECT id FROM public.job_src"
 	_, err = jobJWT.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: t0, Sql: jobSQL})
-	assertCode(t, "bound StartJob with JOB", err, connect.CodeUnimplemented)
+	assertOK(t, "bound StartJob with JOB", err)
 	_, err = noJobJWT.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: t0, Sql: jobSQL})
 	assertPermDenied(t, "bound StartJob without JOB", err)
 	_, err = admJWT.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: t1, Sql: jobSQL})

@@ -2112,6 +2112,22 @@ func twoDestinations(t *testing.T, own ids.DatabaseHistory) (long, short *objsto
 	return long, short, d
 }
 
+// nameHead makes the record of store name its head: a session there ends with a
+// commit that never arrives, so no commit there clears one that is unanswered
+// at another destination.
+func nameHead(t *testing.T, store objstore.Store, d *dir, own ids.DatabaseHistory, url string, cut backupfmt.UnixNanos) {
+	t.Helper()
+	m := &mount{Store: store}
+	l, err := openLedger(t, m, d, own, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.failCommit = true
+	if err := l.Commit(t.Context(), CommitInput{CutTime: cut, Restorable: true}); !errors.Is(err, errDown) {
+		t.Fatalf("Commit = %v, want %v", err, errDown)
+	}
+}
+
 func TestContentSwitchDropsDestinationState(t *testing.T) {
 	own := identity(t, 1, 1, 1)
 
@@ -2134,16 +2150,48 @@ func TestContentSwitchDropsDestinationState(t *testing.T) {
 
 	t.Run("unanswered_commit", func(t *testing.T) {
 		long, short, d := twoDestinations(t, own)
-		m := &mount{Store: short, failCommit: true}
-		l := New(m, d, "test://short")
+		nameHead(t, short, d, own, "test://short", 100)
+		m := &mount{Store: long, failCommit: true}
+		l := New(m, d, "test://long")
 		if err := l.Boot(t.Context(), own, now); !errors.Is(err, errDown) {
 			t.Fatalf("Boot with failing commit = %v, want %v", err, errDown)
 		}
-		m.Store, m.failCommit = long, false
+		m.Store, m.failCommit = short, false
 		if err := l.Boot(t.Context(), own, now); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := openLedger(t, long, d, own, "test://long"); err != nil {
+		if _, err := openLedger(t, short, d, own, "test://short"); err != nil {
+			t.Fatalf("start on the switched destination: %v", err)
+		}
+	})
+
+	t.Run("proof_probe_and_unanswered_commit", func(t *testing.T) {
+		long, short, d := twoDestinations(t, own)
+		nameHead(t, short, d, own, "test://short", 100)
+		m := &mount{Store: long}
+		l, err := openLedger(t, m, d, own, "test://long")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := l.Proved(); !ok {
+			t.Fatal("no proved commit before the switch")
+		}
+		m.failCommit = true
+		if err := l.Commit(t.Context(), CommitInput{CutTime: 10, Restorable: true}); !errors.Is(err, errDown) {
+			t.Fatalf("Commit = %v, want %v", err, errDown)
+		}
+		m.Store = &overwriteStore{Store: short}
+		if err := l.Boot(t.Context(), own, now); !errors.Is(err, objstore.ErrConditionalCreateUnsupported) {
+			t.Fatalf("Boot on overwriting store = %v, want ErrConditionalCreateUnsupported", err)
+		}
+		if seq, ok := l.Proved(); ok {
+			t.Fatalf("Proved() = %d after the switch, want none", seq)
+		}
+		m.Store, m.failCommit = short, false
+		if err := l.Boot(t.Context(), own, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openLedger(t, short, d, own, "test://short"); err != nil {
 			t.Fatalf("start on the switched destination: %v", err)
 		}
 	})

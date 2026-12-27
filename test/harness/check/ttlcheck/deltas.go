@@ -8,9 +8,11 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -23,16 +25,14 @@ import (
 )
 
 type eventKey struct {
-	targetID    ids.ObjectID
-	hasTenant   bool
-	tenant      string
-	cols        string
-	hasOrderKey bool
-	orderKey    string
-	headers     string
+	targetID ids.ObjectID
+	tenant   opt.Val[string]
+	cols     string
+	orderKey opt.Val[string]
+	headers  string
 }
 
-func (c *Checker) expectedEventKey(ev sqlmodel.TTLEmittedEvent, hasTenant bool, tnRef string) (eventKey, error) {
+func (c *Checker) expectedEventKey(ev sqlmodel.TTLEmittedEvent, tnOpt opt.Val[string]) (eventKey, error) {
 	targetID, ok := eventTargetID(ev.Target)
 	if !ok {
 		return eventKey{}, fmt.Errorf("ttlcheck: unsupported ON DELETE hook target %T", ev.Target)
@@ -47,14 +47,12 @@ func (c *Checker) expectedEventKey(ev sqlmodel.TTLEmittedEvent, hasTenant bool, 
 		return eventKey{}, fmt.Errorf("ttlcheck: missing event target descriptor %d", targetID)
 	}
 	ek := eventKey{
-		targetID:  targetID,
-		hasTenant: hasTenant,
-		tenant:    tnRef,
-		cols:      checkcore.EventValuesText(cols, ev.Row),
+		targetID: targetID,
+		tenant:   tnOpt,
+		cols:     checkcore.EventValuesText(cols, ev.Row),
 	}
 	if okVal, has := ev.OrderingKey.Get(); has && !okVal.IsNull() && okVal.String != nil {
-		ek.hasOrderKey = true
-		ek.orderKey = *okVal.String
+		ek.orderKey = opt.Some(*okVal.String)
 	}
 	hdrMap := map[string]string{}
 	if hv, has := ev.Headers.Get(); has && !hv.IsNull() && hv.Map != nil {
@@ -82,17 +80,19 @@ func (c *Checker) actualEventKey(targetID ids.ObjectID, ev logentry.StreamEvent)
 	if err != nil {
 		return eventKey{}, err
 	}
-	tnRef := ""
+	var tnRef opt.Val[string]
 	if ev.HasTenant {
-		tnRef = c.layout.Ref(ev.TenantTypeID, ev.Tenant)
+		tnRef = opt.Some(c.layout.Ref(ev.TenantTypeID, ev.Tenant))
+	}
+	var orderKey opt.Val[string]
+	if ev.HasOrderingKey {
+		orderKey = opt.Some(ev.OrderingKey.Raw())
 	}
 	ek := eventKey{
-		targetID:    targetID,
-		hasTenant:   ev.HasTenant,
-		tenant:      tnRef,
-		cols:        checkcore.EventValuesText(cols, vals),
-		hasOrderKey: ev.HasOrderingKey,
-		orderKey:    ev.OrderingKey.Raw(),
+		targetID: targetID,
+		tenant:   tnRef,
+		cols:     checkcore.EventValuesText(cols, vals),
+		orderKey: orderKey,
 	}
 	hdrMap := map[string]string{}
 	for _, h := range ev.Headers {
@@ -173,7 +173,7 @@ func (a *entryDeltaAccum) recordFwd(key string, off uint16, set bool) {
 	a.touched = true
 }
 
-func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals []history.Value, oldRowID uint64, newVals []history.Value, newRowID uint64) error {
+func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals []history.Value, oldRowID ids.RowID, newVals []history.Value, newRowID ids.RowID) error {
 	var oldTyped, newTyped []types.Value
 	var err error
 	if oldVals != nil {
@@ -220,7 +220,7 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 		return err
 	}
 	if oldVals != nil && newVals == nil && oldRowID != 0 {
-		mk, merr := tablekey.RowIdMapKey(tbl.ID, kt, ids.RowID(oldRowID))
+		mk, merr := tablekey.RowIdMapKey(tbl.ID, kt, oldRowID)
 		if merr != nil {
 			return merr
 		}
@@ -234,10 +234,10 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 	if err != nil {
 		return err
 	}
-	oldOff := tablekey.BitmapChunkOffset(ids.RowID(oldRowID))
-	oldChunk := tablekey.BitmapChunkID(ids.RowID(oldRowID))
-	newOff := tablekey.BitmapChunkOffset(ids.RowID(newRowID))
-	newChunk := tablekey.BitmapChunkID(ids.RowID(newRowID))
+	oldOff := tablekey.BitmapChunkOffset(oldRowID)
+	oldChunk := tablekey.BitmapChunkID(oldRowID)
+	newOff := tablekey.BitmapChunkOffset(newRowID)
+	newChunk := tablekey.BitmapChunkID(newRowID)
 	for _, spec := range specs {
 		oldFwd := map[string]bool{}
 		var oldRevKey []byte
@@ -247,7 +247,7 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 			if eerr != nil {
 				return eerr
 			}
-			oldRevKey, err = tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, ids.RowID(oldRowID))
+			oldRevKey, err = tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, oldRowID)
 			if err != nil {
 				return err
 			}
@@ -268,7 +268,7 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 			if eerr != nil {
 				return eerr
 			}
-			newRevKey, err = tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, ids.RowID(newRowID))
+			newRevKey, err = tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, newRowID)
 			if err != nil {
 				return err
 			}
@@ -402,6 +402,48 @@ func uniqueKeys(tbl *catalog.Table, typed []types.Value, includeDeleteOnly bool)
 			continue
 		}
 		out[string(k)] = true
+	}
+	return out, nil
+}
+
+// logicalUniqueKeys returns one key per non-StageDeleteOnly UNIQUE constraint
+// whose constrained columns are all non-NULL, omitting the row primary key so
+// distinct rows carrying the same tuple collide.
+func logicalUniqueKeys(tbl *catalog.Table, kt keyspace.Tenant, typed []types.Value) ([]string, error) {
+	if typed == nil || len(tbl.Uniques) == 0 {
+		return nil, nil
+	}
+	var out []string
+	for _, u := range tbl.Uniques {
+		if u.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		vals := make([]tablekey.EntryValue, len(u.Columns))
+		hasNull := false
+		for i, cid := range u.Columns {
+			col, err := codec.EntryColumnOf(tbl, cid)
+			if err != nil {
+				return nil, fmt.Errorf("unique constraint %q of table %d: %w", u.Name, tbl.ID, err)
+			}
+			v := typed[col.Pos]
+			if v.IsNull() {
+				hasNull = true
+				break
+			}
+			kv, err := codec.KeyValue(col.Typ, v)
+			if err != nil {
+				return nil, fmt.Errorf("unique constraint %q of table %d: %w", u.Name, tbl.ID, err)
+			}
+			vals[i] = tablekey.EntryOf(kv, false)
+		}
+		if hasNull {
+			continue
+		}
+		k, err := tablekey.UniqueEntryKey(tbl.ID, u.ID, kt, vals, nil)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, string(k))
 	}
 	return out, nil
 }

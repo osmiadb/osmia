@@ -9,13 +9,24 @@
 //     and at most one tenant (TN-1 / JB-5), and that tenant is not fenced in
 //     0x1e at LSN - 1 (TN-4).
 //   - Row and column TTL semantics are evaluated via test/harness/sqlmodel
-//     against the pre-commit KV snapshot at LSN - 1 and Entry.LeaderTime:
-//     deleted rows have a non-NULL expired row TTL deadline and emit every
+//     against the pre-commit KV snapshot at LSN - 1 (and, for SHARED tables
+//     referenced from a non-Global shard, against shardmap.GlobalID's KV state
+//     at Entry.RefLSN when present, recorded with O(changed rows) per-key
+//     history using shard-local Entry.LSN). Because the server evaluates at
+//     snapshot taken time <= Entry.LeaderTime, an entry is accepted if one
+//     common evaluation time T in [Entry.LeaderTime - 10s, Entry.LeaderTime]
+//     explains every row's outcome (trying Entry.LeaderTime first, then
+//     deadlines inside that bounded window minus 1us). Deadlines older than
+//     that window keep strict Row-TTL precedence, and every actual expiry must
+//     satisfy deadline <= Entry.LeaderTime.
+//   - Deleted rows have a non-NULL expired row TTL deadline and emit every
 //     matching StagePublic ON DELETE hook event; updated rows have no expired
 //     row TTL deadline, change only expired column TTL columns (holding the
 //     evaluated replacement and obeying the no-op rule) and recomputed
 //     GENERATED columns, preserve every other StagePublic column byte-for-byte
-//     (including external 0x2c values via KV lookup), match exact 0x00/0x01
+//     (including external 0x2c values via KV lookup), leave no duplicate
+//     logical (constraintID, non-NULL column tuple) UNIQUE entry in post-chunk
+//     state (allowing valid same-chunk unique handoffs), match exact 0x00/0x01
 //     bitmap index, 0x03 unique, and 0x19 row_id_map deltas, and emit zero
 //     StreamAppend events.
 //   - External 0x2c row_cell mutations are not validated here (txmodel owns
@@ -31,12 +42,12 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -70,27 +81,10 @@ func SceneNames() []string {
 	}
 }
 
-type shardKV struct {
-	rows          map[ids.ObjectID]map[string][]byte
-	cells         map[string][]byte
-	fences        map[string]keyspace.TenantFence
-	fwdChunks     map[string][]byte
-	revEntries    map[string][]byte
-	uniqueEntries map[string]bool
-	rowIDMaps     map[string][]byte
-}
-
-func newShardKV() *shardKV {
-	return &shardKV{
-		rows:          map[ids.ObjectID]map[string][]byte{},
-		cells:         map[string][]byte{},
-		fences:        map[string]keyspace.TenantFence{},
-		fwdChunks:     map[string][]byte{},
-		revEntries:    map[string][]byte{},
-		uniqueEntries: map[string]bool{},
-		rowIDMaps:     map[string][]byte{},
-	}
-}
+// maxEvalTimeLag bounds how far below Entry.LeaderTime a single common
+// evaluation time T may sit to account for the snapshot-taken to commit-stamp
+// gap while preserving strict Row-TTL precedence for older deadlines.
+const maxEvalTimeLag = 10 * time.Second
 
 // Checker maintains catalog state and per-shard pre-commit KV snapshots so
 // every TableTTLChunk commit is verified strictly against its owning shard's
@@ -108,6 +102,8 @@ type Checker struct {
 	streamNames map[string]ids.ObjectID
 	eventName   map[ids.ObjectID]string
 	shards      map[ids.ShardID]*shardKV
+	globalRows  map[ids.ObjectID]map[string][]kvVersion
+	globalCells map[string][]kvVersion
 }
 
 // NewChecker creates an empty Checker under layout. When multiShard is true,
@@ -127,7 +123,18 @@ func NewChecker(layout sqlmodel.TenantLayout, multiShard bool) *Checker {
 		streamNames: map[string]ids.ObjectID{},
 		eventName:   map[ids.ObjectID]string{},
 		shards:      map[ids.ShardID]*shardKV{},
+		globalRows:  map[ids.ObjectID]map[string][]kvVersion{},
+		globalCells: map[string][]kvVersion{},
 	}
+}
+
+func (c *Checker) globalRowsTable(tid ids.ObjectID) map[string][]kvVersion {
+	m := c.globalRows[tid]
+	if m == nil {
+		m = map[string][]kvVersion{}
+		c.globalRows[tid] = m
+	}
+	return m
 }
 
 func (c *Checker) shardState(shard ids.ShardID) *shardKV {
@@ -154,7 +161,7 @@ func (c *Checker) Observe(shard ids.ShardID, e logentry.Entry, sync bool) error 
 	if shard == shardmap.MetaID {
 		return nil
 	}
-	return c.applyShardKV(c.shardState(shard), e)
+	return c.applyShardKV(c.shardState(shard), shard, e)
 }
 
 func (c *Checker) applyCatalog(e logentry.Entry) error {
@@ -260,16 +267,32 @@ func deleteKeysInSpan[V any](m map[string]V, sp keyspace.Span) {
 	}
 }
 
-func (c *Checker) applyShardKV(st *shardKV, e logentry.Entry) error {
+func (c *Checker) applyShardKV(st *shardKV, shard ids.ShardID, e logentry.Entry) error {
+	recordGlobal := c.multiShard && shard == shardmap.GlobalID && e.LSN > 0
 	for _, mut := range e.Mutations {
 		switch m := mut.(type) {
 		case logentry.TableDeleteRange:
 			sp := keyspace.Span{Start: m.Lower, End: m.Upper}
 			for _, tid := range slices.Sorted(maps.Keys(st.rows)) {
 				rows := st.rows[tid]
+				if recordGlobal {
+					hist := c.globalRowsTable(tid)
+					for _, k := range slices.Sorted(maps.Keys(rows)) {
+						if sp.Contains([]byte(k)) {
+							recordVersion(hist, k, e.LSN, opt.None[[]byte]())
+						}
+					}
+				}
 				deleteKeysInSpan(rows, sp)
 				if len(rows) == 0 {
 					delete(st.rows, tid)
+				}
+			}
+			if recordGlobal {
+				for _, k := range slices.Sorted(maps.Keys(st.cells)) {
+					if sp.Contains([]byte(k)) {
+						recordVersion(c.globalCells, k, e.LSN, opt.None[[]byte]())
+					}
 				}
 			}
 			deleteKeysInSpan(st.cells, sp)
@@ -279,15 +302,15 @@ func (c *Checker) applyShardKV(st *shardKV, e logentry.Entry) error {
 			deleteKeysInSpan(st.uniqueEntries, sp)
 			deleteKeysInSpan(st.rowIDMaps, sp)
 		case logentry.TablePut:
-			c.applyShardPut(st, m)
+			c.applyShardPut(st, recordGlobal, e.LSN, m)
 		case logentry.TableDelete:
-			c.applyShardDelete(st, m)
+			c.applyShardDelete(st, recordGlobal, e.LSN, m)
 		}
 	}
 	return nil
 }
 
-func (c *Checker) applyShardPut(st *shardKV, m logentry.TablePut) {
+func (c *Checker) applyShardPut(st *shardKV, recordGlobal bool, localLSN logentry.LSN, m logentry.TablePut) {
 	k := m.Key
 	ks := string(k)
 	switch {
@@ -299,9 +322,17 @@ func (c *Checker) applyShardPut(st *shardKV, m logentry.TablePut) {
 		if st.rows[tid] == nil {
 			st.rows[tid] = map[string][]byte{}
 		}
-		st.rows[tid][ks] = bytes.Clone(m.Value)
+		val := bytes.Clone(m.Value)
+		st.rows[tid][ks] = val
+		if recordGlobal {
+			recordVersion(c.globalRowsTable(tid), ks, localLSN, opt.Some(val))
+		}
 	case bytes.HasPrefix(k, keys.RowCell.Tag()):
-		st.cells[ks] = bytes.Clone(m.Value)
+		val := bytes.Clone(m.Value)
+		st.cells[ks] = val
+		if recordGlobal {
+			recordVersion(c.globalCells, ks, localLSN, opt.Some(val))
+		}
 	case bytes.HasPrefix(k, keys.TenantFence.Tag()):
 		if tf, err := keyspace.DecodeTenantFence(m.Value); err == nil {
 			st.fences[ks] = tf
@@ -319,7 +350,7 @@ func (c *Checker) applyShardPut(st *shardKV, m logentry.TablePut) {
 	}
 }
 
-func (c *Checker) applyShardDelete(st *shardKV, m logentry.TableDelete) {
+func (c *Checker) applyShardDelete(st *shardKV, recordGlobal bool, localLSN logentry.LSN, m logentry.TableDelete) {
 	k := m.Key
 	ks := string(k)
 	switch {
@@ -329,12 +360,28 @@ func (c *Checker) applyShardDelete(st *shardKV, m logentry.TableDelete) {
 			return
 		}
 		if rows := st.rows[tid]; rows != nil {
+			if _, existed := rows[ks]; existed && recordGlobal {
+				recordVersion(c.globalRowsTable(tid), ks, localLSN, opt.None[[]byte]())
+			}
 			delete(rows, ks)
 			if len(rows) == 0 {
 				delete(st.rows, tid)
 			}
+		} else if recordGlobal {
+			if hist := c.globalRows[tid]; hist != nil {
+				if _, seen := hist[ks]; seen {
+					recordVersion(hist, ks, localLSN, opt.None[[]byte]())
+				}
+			}
 		}
 	case bytes.HasPrefix(k, keys.RowCell.Tag()):
+		if recordGlobal {
+			if _, existed := st.cells[ks]; existed {
+				recordVersion(c.globalCells, ks, localLSN, opt.None[[]byte]())
+			} else if _, seen := c.globalCells[ks]; seen {
+				recordVersion(c.globalCells, ks, localLSN, opt.None[[]byte]())
+			}
+		}
 		delete(st.cells, ks)
 	case bytes.HasPrefix(k, keys.TenantFence.Tag()):
 		delete(st.fences, ks)
@@ -388,94 +435,6 @@ func (c *Checker) buildCatalog() (*sqlmodel.Catalog, error) {
 		}
 	}
 	return cat, nil
-}
-
-type kvCellLookup struct {
-	puts  map[string][]byte
-	dels  map[string]bool
-	prior map[string][]byte
-}
-
-func (l kvCellLookup) Lookup(key []byte) ([]byte, bool, error) {
-	if v, ok := l.puts[string(key)]; ok {
-		return v, true, nil
-	}
-	if l.dels[string(key)] {
-		return nil, false, nil
-	}
-	if v, ok := l.prior[string(key)]; ok {
-		return v, true, nil
-	}
-	return nil, false, nil
-}
-
-func rowHasMark(raw []byte) bool {
-	has := false
-	_ = rowvalue.WalkMarks(raw, func(_ uint32, _ rowvalue.Mark) error {
-		has = true
-		return nil
-	})
-	return has
-}
-
-type ttlTablesSource struct {
-	checker *Checker
-	cat     *sqlmodel.Catalog
-	shard   *shardKV
-	global  *shardKV
-}
-
-func (s *ttlTablesSource) Def(id ids.ObjectID) (*catalog.Table, bool) {
-	t, _, ok := s.cat.TableByID(id)
-	return t, ok
-}
-
-func (s *ttlTablesSource) tableKV(t *catalog.Table) *shardKV {
-	if t.Shared && s.global != nil {
-		return s.global
-	}
-	return s.shard
-}
-
-func (s *ttlTablesSource) Rows(id ids.ObjectID, tn string) ([]sqlmodel.Row, error) {
-	t, ok := s.Def(id)
-	if !ok {
-		return nil, fmt.Errorf("%w: table %d", sqlmodel.ErrNoTable, id)
-	}
-	kv := s.tableKV(t)
-	rawRows := kv.rows[id]
-	look := kvCellLookup{prior: kv.cells}
-	out := make([]sqlmodel.Row, 0, len(rawRows))
-	for _, rk := range slices.Sorted(maps.Keys(rawRows)) {
-		rkText, vals, _, err := checkcore.DecodeRowValues(t, []byte(rk), rawRows[rk], look, codec.Every())
-		if err != nil {
-			return nil, fmt.Errorf("ttlcheck: decode table %d row %x: %w", id, rk, err)
-		}
-		if tn != "" {
-			if rowTn, has := s.checker.layout.RowTenant(t, vals); has && rowTn != tn {
-				continue
-			}
-		}
-		out = append(out, sqlmodel.Row{Key: rkText, Values: vals})
-	}
-	slices.SortFunc(out, func(a, b sqlmodel.Row) int { return strings.Compare(a.Key, b.Key) })
-	return out, nil
-}
-
-func (s *ttlTablesSource) Row(id ids.ObjectID, ref string) ([]history.Value, bool, error) {
-	if _, ok := s.Def(id); !ok {
-		return nil, false, fmt.Errorf("%w: table %d", sqlmodel.ErrNoTable, id)
-	}
-	rows, err := s.Rows(id, "")
-	if err != nil {
-		return nil, false, err
-	}
-	for _, r := range rows {
-		if r.Key == ref {
-			return r.Values, true, nil
-		}
-	}
-	return nil, false, nil
 }
 
 type parsedTTLEntry struct {
@@ -639,11 +598,14 @@ func (c *Checker) singleTableAndTenant(f *checkcore.Findings, shard ids.ShardID,
 }
 
 // CheckAndApply validates one committed TableTTLChunk entry e on shard at lsn
-// against shard's pre-commit KV state at LSN - 1 and e.LeaderTime, records
-// violations and scenes into f, and then applies e to shard's KV state.
+// against shard's pre-commit KV state at LSN - 1 (reading SHARED tables from
+// shardmap.GlobalID at e.RefLSN when present) and a single common evaluation
+// time T <= e.LeaderTime, records violations and scenes into f, and then
+// applies e to shard's KV state using e.LSN as the shard-local LSN for Global
+// version history.
 func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, e logentry.Entry) error {
 	st := c.shardState(shard)
-	defer func() { _ = c.applyShardKV(st, e) }()
+	defer func() { _ = c.applyShardKV(st, shard, e) }()
 
 	pe := c.parseEntry(f, shard, lsn, e)
 	tbl, ktOpt, ok := c.singleTableAndTenant(f, shard, lsn, pe)
@@ -677,28 +639,27 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		cat:     cat,
 		shard:   st,
 		global:  c.shards[shardmap.GlobalID],
+		refLSN:  e.RefLSN,
 	}
 	preLook := kvCellLookup{prior: st.cells}
 	postLook := kvCellLookup{puts: pe.cellPuts, dels: pe.cellDels, prior: st.cells}
 	hasRowIDs := catalog.HasRowIDs(tbl)
-	tnRef := ""
-	hasTenant := false
-	if kt, has := ktOpt.Get(); has {
-		hasTenant = true
-		tid, _ := kt.ID()
-		tnRef = c.layout.Ref(kt.TypeID(), tid)
+	kt := keyspace.NoTenant()
+	var tnRefOpt opt.Val[string]
+	if k, has := ktOpt.Get(); has {
+		kt = k
+		tid, _ := k.ID()
+		tnRefOpt = opt.Some(c.layout.Ref(k.TypeID(), tid))
 	}
 
-	allRowKeys := sortedRowKeys(pe)
-	var wantEmits []eventKey
-	deltas := newEntryDeltaAccum()
-	postUniqueSet := map[string]bool{}
+	postUniqueCounts := map[string]int{}
 	postUniqueReady := false
-	buildPostUniqueSet := func() error {
+	buildPostUniqueCounts := func() error {
 		if postUniqueReady || len(tbl.Uniques) == 0 {
 			postUniqueReady = true
 			return nil
 		}
+		tnRef, hasTenant := tnRefOpt.Get()
 		preRows := st.rows[tbl.ID]
 		for _, rk := range slices.Sorted(maps.Keys(preRows)) {
 			if pe.rowDels[rk] {
@@ -714,7 +675,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			if derr != nil {
 				return derr
 			}
-			if tbl.HasTenant() {
+			if tbl.HasTenant() && hasTenant {
 				if rTn, has := c.layout.RowTenant(tbl, vals); has && rTn != tnRef {
 					continue
 				}
@@ -723,140 +684,274 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			if terr != nil {
 				return terr
 			}
-			uks, uerr := uniqueKeys(tbl, typed, false)
+			uks, uerr := logicalUniqueKeys(tbl, kt, typed)
 			if uerr != nil {
 				return uerr
 			}
-			for _, uk := range slices.Sorted(maps.Keys(uks)) {
-				if postUniqueSet[uk] {
-					postUniqueSet["dup:"+uk] = true
-				}
-				postUniqueSet[uk] = true
+			for _, uk := range uks {
+				postUniqueCounts[uk]++
 			}
 		}
 		postUniqueReady = true
 		return nil
 	}
 
-	addJB5 := func(format string, args ...any) {
-		if f != nil {
-			f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk "+format, append([]any{shard, lsn}, args...)...)
+	addJB5On := func(dst *checkcore.Findings, format string, args ...any) {
+		if dst != nil {
+			dst.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk "+format, append([]any{shard, lsn}, args...)...)
 		}
 	}
 
+	type decodedTTLRow struct {
+		rk       string
+		oldVals  []history.Value
+		oldRowID ids.RowID
+		isPut    bool
+		newVals  []history.Value
+		newRowID ids.RowID
+	}
+
+	allRowKeys := sortedRowKeys(pe)
+	decodedRows := make([]decodedTTLRow, 0, len(allRowKeys))
 	for _, rk := range allRowKeys {
 		oldRaw, existed := st.rows[tbl.ID][rk]
 		if !existed {
-			addJB5("mutates row %x of table %d that does not exist in pre-commit state at LSN %d", rk, tbl.ID, lsn-1)
+			addJB5On(f, "mutates row %x of table %d that does not exist in pre-commit state at LSN %d", rk, tbl.ID, lsn-1)
 			continue
 		}
-		_, oldVals, oldRowID, derr := checkcore.DecodeRowValues(tbl, []byte(rk), oldRaw, preLook, codec.Every())
+		_, oldVals, oldRowIDRaw, derr := checkcore.DecodeRowValues(tbl, []byte(rk), oldRaw, preLook, codec.Every())
 		if derr != nil {
-			addJB5("pre-commit row %x of table %d failed to decode: %v", rk, tbl.ID, derr)
+			addJB5On(f, "pre-commit row %x of table %d failed to decode: %v", rk, tbl.ID, derr)
 			continue
 		}
 		newRaw, isPut := pe.rowPuts[rk]
-		bigCell := rowHasMark(oldRaw) || (isPut && rowHasMark(newRaw))
-		if bigCell && f != nil {
-			f.RecordScene(SceneTTLBigCellChecked, 1)
-		}
-
-		res, err := bt.EvalRow(preSrc, oldVals, e.LeaderTime, sqlmodel.TTLOptions{})
-		if err != nil {
-			return fmt.Errorf("ttlcheck: eval TTL for table %d row %x: %w", tbl.ID, rk, err)
-		}
-		if !isPut {
-			del, ok := res.(sqlmodel.TTLDelete)
-			if !ok {
-				addJB5("deleted row %x of table %d, but pre-image TTL evaluation gave %s", rk, tbl.ID, describeTTLResult(res))
-				continue
-			}
+		if rowHasMark(oldRaw) || (isPut && rowHasMark(newRaw)) {
 			if f != nil {
-				f.RecordScene(SceneTTLRowDeleted, 1)
-			}
-			for _, em := range del.Emits {
-				ek, eerr := c.expectedEventKey(em, hasTenant, tnRef)
-				if eerr != nil {
-					return eerr
-				}
-				wantEmits = append(wantEmits, ek)
-			}
-			if err := deltas.addRowDelta(tbl, []byte(rk), oldVals, oldRowID, nil, 0); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Updated row.
-		_, newVals, newRowID, nerr := checkcore.DecodeRowValues(tbl, []byte(rk), newRaw, postLook, codec.Every())
-		if nerr != nil {
-			addJB5("post-commit row %x of table %d failed to decode: %v", rk, tbl.ID, nerr)
-			continue
-		}
-		if sk, isSkip := res.(sqlmodel.TTLSkip); isSkip && sk.Fails == sqlmodel.FailUnique {
-			if err := buildPostUniqueSet(); err != nil {
-				return err
-			}
-			hasDup := false
-			for _, uk := range slices.Sorted(maps.Keys(postUniqueSet)) {
-				if strings.HasPrefix(uk, "dup:") {
-					hasDup = true
-					break
-				}
-			}
-			if !hasDup {
-				res, err = bt.EvalRow(preSrc, oldVals, e.LeaderTime, sqlmodel.TTLOptions{SkipUniqueCheck: true})
-				if err != nil {
-					return fmt.Errorf("ttlcheck: re-eval TTL for table %d row %x: %w", tbl.ID, rk, err)
-				}
+				f.RecordScene(SceneTTLBigCellChecked, 1)
 			}
 		}
-		upd, ok := res.(sqlmodel.TTLUpdate)
-		if !ok {
-			addJB5("updated row %x of table %d, but pre-image TTL evaluation gave %s", rk, tbl.ID, describeTTLResult(res))
-			continue
+		dr := decodedTTLRow{
+			rk:       rk,
+			oldVals:  oldVals,
+			oldRowID: ids.RowID(oldRowIDRaw),
+			isPut:    isPut,
 		}
-		if hasRowIDs && newRowID != oldRowID {
-			addJB5("changed row_id of updated row %x on table %d from %d to %d", rk, tbl.ID, oldRowID, newRowID)
-		}
-		allowedChanged := map[catalog.ColumnID]bool{}
-		for _, cid := range upd.ExpiredColumns {
-			allowedChanged[cid] = true
-		}
-		for _, cid := range upd.RecomputedColumns {
-			allowedChanged[cid] = true
-		}
-		for i, col := range tbl.Columns {
-			if col.Stage != catalog.StagePublic {
+		if isPut {
+			_, newVals, newRowIDRaw, nerr := checkcore.DecodeRowValues(tbl, []byte(rk), newRaw, postLook, codec.Every())
+			if nerr != nil {
+				addJB5On(f, "post-commit row %x of table %d failed to decode: %v", rk, tbl.ID, nerr)
 				continue
 			}
-			sameOld := sqlmodel.SameStoredValues(oldVals[i:i+1], newVals[i:i+1])
-			sameWant := sqlmodel.SameStoredValues(newVals[i:i+1], upd.NewRow[i:i+1])
-			if !sameOld && !allowedChanged[col.ID] {
-				addJB5("updated non-expired column %q on table %d row %x", col.Name, tbl.ID, rk)
-			}
-			if !sameWant {
-				addJB5("column %q on table %d row %x holds %s, want %s", col.Name, tbl.ID, rk, history.RowText(newVals[i:i+1]), history.RowText(upd.NewRow[i:i+1]))
+			dr.newVals = newVals
+			dr.newRowID = ids.RowID(newRowIDRaw)
+			if len(tbl.Uniques) > 0 {
+				if err := buildPostUniqueCounts(); err != nil {
+					return err
+				}
+				newTyped, terr := typedRowForEntries(tbl, newVals)
+				if terr != nil {
+					return terr
+				}
+				uks, uerr := logicalUniqueKeys(tbl, kt, newTyped)
+				if uerr != nil {
+					return uerr
+				}
+				for _, uk := range uks {
+					if postUniqueCounts[uk] > 1 {
+						addJB5On(f, "updated row %x of table %d leaves duplicate UNIQUE constraint entry", rk, tbl.ID)
+						break
+					}
+				}
 			}
 		}
-		if f != nil {
-			f.RecordScene(SceneTTLColumnUpdated, 1)
+		decodedRows = append(decodedRows, dr)
+	}
+
+	evalEntryAt := func(evalTime time.Time, stopOnFirst bool) (checkcore.Findings, error) {
+		var sf checkcore.Findings
+		var wantEmits []eventKey
+		deltas := newEntryDeltaAccum()
+		for _, r := range decodedRows {
+			res, err := bt.EvalRow(preSrc, r.oldVals, evalTime, sqlmodel.TTLOptions{})
+			if err != nil {
+				return checkcore.Findings{}, fmt.Errorf("ttlcheck: eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
+			}
+			if !r.isPut {
+				del, ok := res.(sqlmodel.TTLDelete)
+				if !ok {
+					addJB5On(&sf, "deleted row %x of table %d, but pre-image TTL evaluation gave %s", r.rk, tbl.ID, describeTTLResult(res))
+					if stopOnFirst {
+						return sf, nil
+					}
+					continue
+				}
+				sf.RecordScene(SceneTTLRowDeleted, 1)
+				for _, em := range del.Emits {
+					ek, eerr := c.expectedEventKey(em, tnRefOpt)
+					if eerr != nil {
+						return checkcore.Findings{}, eerr
+					}
+					wantEmits = append(wantEmits, ek)
+				}
+				if err := deltas.addRowDelta(tbl, []byte(r.rk), r.oldVals, r.oldRowID, nil, 0); err != nil {
+					return checkcore.Findings{}, err
+				}
+				continue
+			}
+
+			// Updated row.
+			if sk, isSkip := res.(sqlmodel.TTLSkip); isSkip && sk.Fails == sqlmodel.FailUnique {
+				res, err = bt.EvalRow(preSrc, r.oldVals, evalTime, sqlmodel.TTLOptions{SkipUniqueCheck: true})
+				if err != nil {
+					return checkcore.Findings{}, fmt.Errorf("ttlcheck: re-eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
+				}
+			}
+			upd, ok := res.(sqlmodel.TTLUpdate)
+			if !ok {
+				addJB5On(&sf, "updated row %x of table %d, but pre-image TTL evaluation gave %s", r.rk, tbl.ID, describeTTLResult(res))
+				if stopOnFirst {
+					return sf, nil
+				}
+				continue
+			}
+			if hasRowIDs && r.newRowID != r.oldRowID {
+				addJB5On(&sf, "changed row_id of updated row %x on table %d from %d to %d", r.rk, tbl.ID, r.oldRowID, r.newRowID)
+				if stopOnFirst {
+					return sf, nil
+				}
+			}
+			allowedChanged := map[catalog.ColumnID]bool{}
+			for _, cid := range upd.ExpiredColumns {
+				allowedChanged[cid] = true
+			}
+			for _, cid := range upd.RecomputedColumns {
+				allowedChanged[cid] = true
+			}
+			for i, col := range tbl.Columns {
+				if col.Stage != catalog.StagePublic {
+					continue
+				}
+				sameOld := sqlmodel.SameStoredValues(r.oldVals[i:i+1], r.newVals[i:i+1])
+				sameWant := sqlmodel.SameStoredValues(r.newVals[i:i+1], upd.NewRow[i:i+1])
+				if !sameOld && !allowedChanged[col.ID] {
+					addJB5On(&sf, "updated non-expired column %q on table %d row %x", col.Name, tbl.ID, r.rk)
+					if stopOnFirst {
+						return sf, nil
+					}
+				}
+				if !sameWant {
+					addJB5On(&sf, "column %q on table %d row %x holds %s, want %s", col.Name, tbl.ID, r.rk, history.RowText(r.newVals[i:i+1]), history.RowText(upd.NewRow[i:i+1]))
+					if stopOnFirst {
+						return sf, nil
+					}
+				}
+			}
+			sf.RecordScene(SceneTTLColumnUpdated, 1)
 			if len(upd.RecomputedColumns) > 0 {
-				f.RecordScene(SceneTTLGeneratedRecomputed, 1)
+				sf.RecordScene(SceneTTLGeneratedRecomputed, 1)
+			}
+			if err := deltas.addRowDelta(tbl, []byte(r.rk), r.oldVals, r.oldRowID, r.newVals, r.newRowID); err != nil {
+				return checkcore.Findings{}, err
 			}
 		}
-		if err := deltas.addRowDelta(tbl, []byte(rk), oldVals, oldRowID, newVals, newRowID); err != nil {
-			return err
+
+		if err := c.checkEmits(&sf, shard, lsn, pe, wantEmits); err != nil {
+			return checkcore.Findings{}, err
+		}
+		if stopOnFirst && len(sf.Violations()) > 0 {
+			return sf, nil
+		}
+		if err := c.checkEntryDeltas(&sf, shard, lsn, st, pe, deltas); err != nil {
+			return checkcore.Findings{}, err
+		}
+		return sf, nil
+	}
+
+	primary, err := evalEntryAt(e.LeaderTime, false)
+	if err != nil {
+		return err
+	}
+	if len(primary.Violations()) == 0 {
+		if f != nil {
+			f.AddScenes(primary.Scenes())
+		}
+		return nil
+	}
+
+	// Retry with candidate evaluation times in [LeaderTime - maxEvalTimeLag, LeaderTime)
+	// derived from row and column deadlines in the entry; one common T must
+	// explain every row.
+	minTime := e.LeaderTime.Add(-maxEvalTimeLag)
+	lo, hi := minTime, e.LeaderTime
+	var rawCands []time.Time
+	for _, r := range decodedRows {
+		rowDL, colDLs, derr := bt.Deadlines(preSrc, r.oldVals)
+		if derr != nil {
+			return fmt.Errorf("ttlcheck: eval TTL deadlines for table %d row %x: %w", tbl.ID, r.rk, derr)
+		}
+		if d, has := rowDL.Get(); has {
+			if !r.isPut {
+				if d.After(lo) {
+					lo = d
+				}
+			} else if !d.After(e.LeaderTime) {
+				before := d.Add(-time.Microsecond)
+				if before.Before(hi) {
+					hi = before
+				}
+			}
+		}
+		for _, cd := range colDLs {
+			if !cd.Before(minTime) && !cd.After(e.LeaderTime) {
+				rawCands = append(rawCands, cd.Add(-time.Microsecond))
+			}
+		}
+	}
+	if !lo.After(hi) {
+		if hi.Before(e.LeaderTime) {
+			rawCands = append(rawCands, hi)
+		}
+		var cands []time.Time
+		for _, cand := range rawCands {
+			if cand.Before(e.LeaderTime) && !cand.Before(lo) && !cand.After(hi) {
+				cands = append(cands, cand)
+			}
+		}
+		slices.SortFunc(cands, func(a, b time.Time) int { return b.Compare(a) })
+		cands = slices.CompactFunc(cands, time.Time.Equal)
+		for _, cand := range cands {
+			sf, cerr := evalEntryAt(cand, true)
+			if cerr != nil {
+				return cerr
+			}
+			if len(sf.Violations()) == 0 {
+				if f != nil {
+					f.AddScenes(sf.Scenes())
+				}
+				return nil
+			}
 		}
 	}
 
-	if err := c.checkEmits(f, shard, lsn, pe, wantEmits); err != nil {
-		return err
-	}
-	if err := c.checkEntryDeltas(f, shard, lsn, st, pe, deltas); err != nil {
-		return err
+	if f != nil {
+		for _, v := range primary.Violations() {
+			f.AddRawViolation(v)
+		}
+		f.AddScenes(primary.Scenes())
 	}
 	return nil
+}
+
+func cmpOptString(a, b opt.Val[string]) int {
+	av, aOK := a.Get()
+	bv, bOK := b.Get()
+	if aOK != bOK {
+		if !aOK {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(av, bv)
 }
 
 func (c *Checker) checkEmits(f *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, pe parsedTTLEntry, want []eventKey) error {
@@ -890,9 +985,9 @@ func (c *Checker) checkEmits(f *checkcore.Findings, shard ids.ShardID, lsn logen
 		return slices.SortedFunc(maps.Keys(m), func(a, b eventKey) int {
 			return cmp.Or(
 				cmp.Compare(a.targetID, b.targetID),
-				strings.Compare(a.tenant, b.tenant),
+				cmpOptString(a.tenant, b.tenant),
 				strings.Compare(a.cols, b.cols),
-				strings.Compare(a.orderKey, b.orderKey),
+				cmpOptString(a.orderKey, b.orderKey),
 				strings.Compare(a.headers, b.headers),
 			)
 		})

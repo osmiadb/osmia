@@ -578,11 +578,11 @@ func verifyJobScenarioRun(
 	if err != nil {
 		return keepErr(fmt.Errorf("build job scenario ops: %w", err))
 	}
-	globalCommits, shardOf, _, _, err := check.BuildEpochCommits(mr.frames)
+	globalCommits, shardOf, localOf, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		return keepErr(err)
 	}
-	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
+	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
 	if err != nil {
 		return keepErr(err)
 	}

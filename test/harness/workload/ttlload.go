@@ -3,7 +3,6 @@ package workload
 import (
 	"bytes"
 	"strings"
-	"time"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -44,7 +43,6 @@ type TTLOpKind uint8
 const (
 	TTLOpRowDelete TTLOpKind = iota + 1
 	TTLOpColumnUpdate
-	TTLOpTenantMixed
 	TTLOpFenceInsert
 	TTLOpPauseBackground
 	TTLOpResumeBackground
@@ -71,13 +69,6 @@ func TTLBigBytes(b byte) history.Value {
 // threshold repeating ch.
 func TTLBigString(ch string) history.Value {
 	return history.StringValue(strings.Repeat(ch, ttlLargeBytes))
-}
-
-// TTLTimestampValue formats t as a UTC TIMESTAMP history value truncated to
-// microseconds.
-func TTLTimestampValue(t time.Time) history.Value {
-	u := t.UTC().Truncate(time.Microsecond)
-	return history.TimestampValue(u.Unix(), int32(u.Nanosecond()))
 }
 
 // TTLCreateSteps returns the DDL statements creating the TTL workload stream
@@ -120,7 +111,7 @@ func PlanTTLOp(kind TTLOpKind, tenant string, id int64, rowTS, colTS string) TTL
 				history.StringValue("u"),
 			},
 		}
-	case TTLOpTenantMixed, TTLOpFenceInsert:
+	case TTLOpFenceInsert:
 		if tenant == "" {
 			tenant = TTLFencedTenant
 		}

@@ -190,7 +190,8 @@ func TestRunFaultsTableTTLIgnoreBackgroundPaused(t *testing.T) {
 					return err
 				}
 				defer client.close()
-				pauseSpec := workload.PlanTTLOp(workload.TTLOpPauseBackground, "", 0, "", "")
+				steps := workload.TTLQuiesceSteps(301, past)
+				pauseSpec, rowSpec, resumeSpec := steps[0], steps[1], steps[2]
 				ctrl, err := sendControlSQL(ctx, client.db, srv.rec, srv.worker, 0, pauseSpec.Action, workload.KindBackground, "", pauseSpec.SQL)
 				if err != nil {
 					return err
@@ -198,7 +199,6 @@ func TestRunFaultsTableTTLIgnoreBackgroundPaused(t *testing.T) {
 				if ctrl.Outcome != history.OK || !ctrl.Changed {
 					return fmt.Errorf("PAUSE BACKGROUND failed: outcome=%s changed=%t reason=%s error=%s", ctrl.Outcome, ctrl.Changed, ctrl.Reason, ctrl.Error)
 				}
-				rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 301, past, "")
 				insOp := workload.ExecuteTxOp("", history.Step{SQL: rowSpec.SQL, Params: rowSpec.Params}, workload.MarkerStep(nextMark))
 				insOp.MinLatestCatalog = true
 				nextMark++
@@ -228,7 +228,6 @@ func TestRunFaultsTableTTLIgnoreBackgroundPaused(t *testing.T) {
 				if got != 1 {
 					return fmt.Errorf("without defect, paused row 301 expired during PAUSE BACKGROUND (rows=%d)", got)
 				}
-				resumeSpec := workload.PlanTTLOp(workload.TTLOpResumeBackground, "", 0, "", "")
 				rctrl, err := sendControlSQL(ctx, client.db, srv.rec, srv.worker, 0, resumeSpec.Action, workload.KindBackground, "", resumeSpec.SQL)
 				if err != nil {
 					return err

@@ -91,13 +91,13 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 }
 
 // Violations returns the violations that the checks of c found.
@@ -158,10 +158,12 @@ type TxChecker struct {
 }
 
 // CheckRunTransactions runs the checks of CheckTransactions on the history
-// ops and the commits of a run on the shards of shardOf, with the record of
-// the Consumers consumes and life-scoped DiskSpaceWindow marks windows under
+// ops and the commits of a run on the shards of shardOf (with optional
+// merged-to-shard-local LSN map localOf from BuildEpochCommits so RefLSN
+// lookups resolve against shard-local Global LSNs), with the record of the
+// Consumers consumes and life-scoped DiskSpaceWindow marks windows under
 // layout, and returns the checker.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
 	c := &TxChecker{
 		layout:     layout,
 		ops:        ops,
@@ -207,7 +209,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	// Pass 2: the state of the commits, with the reads of the SHARED tables
 	// of each commit after the start of the send that made it.
 	for _, d := range decoded {
-		if err := c.apply(d); err != nil {
+		if err := c.apply(d, localOf); err != nil {
 			return nil, err
 		}
 	}
@@ -399,8 +401,12 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit
 
 // apply checks the commit cm against the batch of its marker, and applies it
 // to the model.
-func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
+func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]logentry.LSN) error {
 	cm, e, ch := d.Commit, d.Entry, d.Ch
+	ttlEntry := e
+	if local, ok := localOf[cm.LSN]; ok {
+		ttlEntry.LSN = local
+	}
 	if d.Sync {
 		// The entry that catches a Data Shard up with a version of the
 		// catalog of Meta, which the checks of the catalog check
@@ -419,7 +425,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}); err != nil {
 			return err
 		}
-		if err := c.ttl.Observe(c.shardOrGlobal(cm.LSN), e, true); err != nil {
+		if err := c.ttl.Observe(c.shardOrGlobal(cm.LSN), ttlEntry, true); err != nil {
 			return err
 		}
 		return c.applyQuiesce(cm.LSN, e, quiescecheck.OriginCatalogSync)
@@ -713,7 +719,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		return err
 	}
 	if isTableTTL {
-		if err := c.ttl.CheckAndApply(&c.findings, dataShard, cm.LSN, e); err != nil {
+		if err := c.ttl.CheckAndApply(&c.findings, dataShard, cm.LSN, ttlEntry); err != nil {
 			return err
 		}
 	} else {
@@ -721,7 +727,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		if obsShard == "" {
 			obsShard = shardmap.GlobalID
 		}
-		if err := c.ttl.Observe(obsShard, e, false); err != nil {
+		if err := c.ttl.Observe(obsShard, ttlEntry, false); err != nil {
 			return err
 		}
 	}

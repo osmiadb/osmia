@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -843,4 +844,844 @@ func mustColName(t *testing.T, s string) types.ValidName {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestTTLCheckPostChunkUniqueCollisionsAndHandoff(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	past := base.Add(-time.Hour)
+	future := base.Add(time.Hour)
+	nullableTS, err := types.NullableOf(types.Of(types.Timestamp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullableStr, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeTable := func(setSQL string) *catalog.Table {
+		tbl := catalog.NewTable(50)
+		idCol := mustCol(t, tbl, "id", types.Of(types.Int64))
+		mustCol(t, tbl, "row_exp", nullableTS)
+		mustCol(t, tbl, "col_exp", nullableTS)
+		uqCol := mustCol(t, tbl, "uq", nullableStr)
+		if err := tbl.SetPrimaryKey("pk", []catalog.ColumnID{idCol}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tbl.AddUnique("u_uq", []catalog.ColumnID{uqCol}); err != nil {
+			t.Fatal(err)
+		}
+		tbl.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "row_exp"}})
+		posUQ, _ := tbl.ColumnIndex(uqCol)
+		tbl.Columns[posUQ].TTL = opt.Some(catalog.ColumnTTLSpec{
+			Expr:    catalog.Expression{SQL: "col_exp"},
+			SetExpr: catalog.Expression{SQL: setSQL},
+		})
+		return tbl
+	}
+
+	t.Run("pre-existing unique collision rejected", func(t *testing.T) {
+		tbl := makeTable("'dup'")
+		c := NewChecker(sqlmodel.DefaultTenantLayout(), false)
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				mustDescPut(t, tbl),
+				mustNamePut(t, catalog.PublicID, "t_uq_pre", catalog.KindTable, tbl.ID),
+			},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		rk1, _, m1, _, _, oldUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), types.Null(), makeTS(t, past), types.StringValue("a")})
+		_, _, m2, _, _, _, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(2), types.Null(), makeTS(t, future), types.StringValue("dup")})
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 2, Mutations: slices.Concat(m1, m2)}, false); err != nil {
+			t.Fatal(err)
+		}
+		_, newRV1, _, _, _, newUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), types.Null(), makeTS(t, past), types.StringValue("dup")})
+
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: rk1, Value: newRV1},
+				logentry.TableDelete{Key: oldUQ1},
+				logentry.TablePut{Key: newUQ1, Value: nil},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "duplicate UNIQUE") {
+			t.Fatalf("violations = %+v, want JB-5 duplicate UNIQUE collision", f.Violations())
+		}
+	})
+
+	t.Run("intra-chunk unique collision rejected", func(t *testing.T) {
+		tbl := makeTable("'x'")
+		c := NewChecker(sqlmodel.DefaultTenantLayout(), false)
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				mustDescPut(t, tbl),
+				mustNamePut(t, catalog.PublicID, "t_uq_intra", catalog.KindTable, tbl.ID),
+			},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		rk1, _, m1, _, _, oldUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), types.Null(), makeTS(t, past), types.StringValue("a")})
+		rk2, _, m2, _, _, oldUQ2, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(2), types.Null(), makeTS(t, past), types.StringValue("b")})
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 2, Mutations: slices.Concat(m1, m2)}, false); err != nil {
+			t.Fatal(err)
+		}
+		_, newRV1, _, _, _, newUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), types.Null(), makeTS(t, past), types.StringValue("x")})
+		_, newRV2, _, _, _, newUQ2, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(2), types.Null(), makeTS(t, past), types.StringValue("x")})
+
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: rk1, Value: newRV1},
+				logentry.TableDelete{Key: oldUQ1},
+				logentry.TablePut{Key: newUQ1, Value: nil},
+				logentry.TablePut{Key: rk2, Value: newRV2},
+				logentry.TableDelete{Key: oldUQ2},
+				logentry.TablePut{Key: newUQ2, Value: nil},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "duplicate UNIQUE") {
+			t.Fatalf("violations = %+v, want JB-5 duplicate UNIQUE for intra-chunk collision", f.Violations())
+		}
+	})
+
+	t.Run("valid same-chunk unique handoff accepted", func(t *testing.T) {
+		tbl := makeTable("'v'")
+		c := NewChecker(sqlmodel.DefaultTenantLayout(), false)
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				mustDescPut(t, tbl),
+				mustNamePut(t, catalog.PublicID, "t_uq_handoff", catalog.KindTable, tbl.ID),
+			},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		// Row 1 holds 'v' and expires via row TTL, freeing 'v' for row 2 in the same chunk.
+		rk1, _, m1, _, _, oldUQ1, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(1), makeTS(t, past), types.Null(), types.StringValue("v")})
+		rk2, _, m2, _, _, oldUQ2, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(2), types.Null(), makeTS(t, past), types.StringValue("z")})
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 2, Mutations: slices.Concat(m1, m2)}, false); err != nil {
+			t.Fatal(err)
+		}
+		_, newRV2, _, _, _, newUQ2, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, []types.Value{types.Int64Value(2), types.Null(), makeTS(t, past), types.StringValue("v")})
+
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{
+				logentry.TableDelete{Key: rk1},
+				logentry.TableDelete{Key: oldUQ1},
+				logentry.TablePut{Key: rk2, Value: newRV2},
+				logentry.TableDelete{Key: oldUQ2},
+				logentry.TablePut{Key: newUQ2, Value: nil},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations on valid same-chunk unique handoff: %+v", f.Violations())
+		}
+	})
+}
+
+func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nullableTS, err := types.NullableOf(types.Of(types.Timestamp))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tbl := catalog.NewTable(60)
+	idCol := mustCol(t, tbl, "id", types.Of(types.Int64))
+	mustCol(t, tbl, "row_exp", nullableTS)
+	mustCol(t, tbl, "col1_exp", nullableTS)
+	mustCol(t, tbl, "col2_exp", nullableTS)
+	c1Col := mustCol(t, tbl, "c1", types.Of(types.String))
+	c2Col := mustCol(t, tbl, "c2", types.Of(types.String))
+	if err := tbl.SetPrimaryKey("pk", []catalog.ColumnID{idCol}); err != nil {
+		t.Fatal(err)
+	}
+	tbl.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "row_exp"}})
+	pos1, _ := tbl.ColumnIndex(c1Col)
+	tbl.Columns[pos1].TTL = opt.Some(catalog.ColumnTTLSpec{Expr: catalog.Expression{SQL: "col1_exp"}, SetExpr: catalog.Expression{SQL: "'gone1'"}})
+	pos2, _ := tbl.ColumnIndex(c2Col)
+	tbl.Columns[pos2].TTL = opt.Some(catalog.ColumnTTLSpec{Expr: catalog.Expression{SQL: "col2_exp"}, SetExpr: catalog.Expression{SQL: "'gone2'"}})
+
+	setup := func(t *testing.T, rows [][]types.Value) (*Checker, [][]byte) {
+		t.Helper()
+		c := NewChecker(sqlmodel.DefaultTenantLayout(), false)
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				mustDescPut(t, tbl),
+				mustNamePut(t, catalog.PublicID, "t_gap", catalog.KindTable, tbl.ID),
+			},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		var muts []logentry.Mutation
+		var rks [][]byte
+		for _, vals := range rows {
+			rk, _, rm, _, _, _, _ := rowEntryMuts(t, tbl, tenant.Key{}, 0, vals)
+			rks = append(rks, rk)
+			muts = append(muts, rm...)
+		}
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 2, Mutations: muts}, false); err != nil {
+			t.Fatal(err)
+		}
+		return c, rks
+	}
+
+	encodeVal := func(t *testing.T, vals []types.Value) []byte {
+		t.Helper()
+		_, rv, _ := encodeRowAndCells(t, tbl, tenant.Key{}, 0, vals)
+		return rv
+	}
+
+	t.Run("column update with row deadline inside gap window accepted", func(t *testing.T) {
+		rowExp := base.Add(-250 * time.Microsecond)
+		col1Exp := base.Add(-2 * time.Millisecond)
+		c, rks := setup(t, [][]types.Value{{
+			types.Int64Value(1), makeTS(t, rowExp), makeTS(t, col1Exp), types.Null(), types.StringValue("a"), types.StringValue("b"),
+		}})
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{logentry.TablePut{
+				Key: rks[0],
+				Value: encodeVal(t, []types.Value{
+					types.Int64Value(1), makeTS(t, rowExp), makeTS(t, col1Exp), types.Null(), types.StringValue("gone1"), types.StringValue("b"),
+				}),
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations: %+v", f.Violations())
+		}
+	})
+
+	t.Run("second column deadline inside gap window accepted", func(t *testing.T) {
+		col1Exp := base.Add(-2 * time.Millisecond)
+		col2Exp := base.Add(-250 * time.Microsecond)
+		c, rks := setup(t, [][]types.Value{{
+			types.Int64Value(1), types.Null(), makeTS(t, col1Exp), makeTS(t, col2Exp), types.StringValue("a"), types.StringValue("b"),
+		}})
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{logentry.TablePut{
+				Key: rks[0],
+				Value: encodeVal(t, []types.Value{
+					types.Int64Value(1), types.Null(), makeTS(t, col1Exp), makeTS(t, col2Exp), types.StringValue("gone1"), types.StringValue("b"),
+				}),
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations: %+v", f.Violations())
+		}
+	})
+
+	t.Run("row deadline older than bounded window still flags precedence", func(t *testing.T) {
+		for _, age := range []time.Duration{maxEvalTimeLag + time.Second, time.Hour} {
+			rowExp := base.Add(-age)
+			col1Exp := base.Add(-age - time.Second)
+			c, rks := setup(t, [][]types.Value{{
+				types.Int64Value(1), makeTS(t, rowExp), makeTS(t, col1Exp), types.Null(), types.StringValue("a"), types.StringValue("b"),
+			}})
+			var f checkcore.Findings
+			if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+				LeaderTime: base,
+				TTLOrigin:  true,
+				Mutations: []logentry.Mutation{logentry.TablePut{
+					Key: rks[0],
+					Value: encodeVal(t, []types.Value{
+						types.Int64Value(1), makeTS(t, rowExp), makeTS(t, col1Exp), types.Null(), types.StringValue("gone1"), types.StringValue("b"),
+					}),
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !checkInv(&f, "JB-5", "TTLDelete") {
+				t.Fatalf("age=%s violations = %+v, want JB-5 TTLDelete", age, f.Violations())
+			}
+		}
+	})
+
+	t.Run("delete with deadline after LeaderTime still rejected", func(t *testing.T) {
+		rowExp := base.Add(time.Microsecond)
+		c, rks := setup(t, [][]types.Value{{
+			types.Int64Value(1), makeTS(t, rowExp), types.Null(), types.Null(), types.StringValue("a"), types.StringValue("b"),
+		}})
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: rks[0]}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "TTLNoChange") {
+			t.Fatalf("violations = %+v, want JB-5 TTLNoChange", f.Violations())
+		}
+	})
+
+	t.Run("conflicting evaluation times across rows in one entry rejected", func(t *testing.T) {
+		row1Exp := base.Add(-500 * time.Microsecond)
+		col1Exp := base.Add(-2 * time.Millisecond)
+		row2Exp := base.Add(-200 * time.Microsecond)
+		c, rks := setup(t, [][]types.Value{
+			{types.Int64Value(1), makeTS(t, row1Exp), makeTS(t, col1Exp), types.Null(), types.StringValue("a"), types.StringValue("b")},
+			{types.Int64Value(2), makeTS(t, row2Exp), types.Null(), types.Null(), types.StringValue("c"), types.StringValue("d")},
+		})
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{
+					Key: rks[0],
+					Value: encodeVal(t, []types.Value{
+						types.Int64Value(1), makeTS(t, row1Exp), makeTS(t, col1Exp), types.Null(), types.StringValue("gone1"), types.StringValue("b"),
+					}),
+				},
+				logentry.TableDelete{Key: rks[1]},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "TTLNoChange") && !checkInv(&f, "JB-5", "TTLDelete") {
+			t.Fatalf("violations = %+v, want JB-5 for incompatible row evaluation times", f.Violations())
+		}
+	})
+}
+
+func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	past := base.Add(-time.Hour)
+	future := base.Add(24 * time.Hour)
+	nullableInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := sqlmodel.DefaultTenantLayout()
+	nt := &catalog.NominalType{ID: ids.ObjectID(layout.Base()), Base: types.Of(types.String), IsTenant: true}
+	gType := types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
+
+	plans := catalog.NewTable(70)
+	plans.Shared = true
+	pID := mustCol(t, plans, "id", types.Of(types.Int64))
+	mustCol(t, plans, "exp", types.Of(types.Timestamp))
+	if err := plans.SetPrimaryKey("pk", []catalog.ColumnID{pID}); err != nil {
+		t.Fatal(err)
+	}
+
+	items := catalog.NewTable(71)
+	gCol := mustCol(t, items, "g", gType)
+	iID := mustCol(t, items, "id", types.Of(types.Int64))
+	linkCol := mustCol(t, items, "plan_id", nullableInt)
+	items.TenantColumn = gCol
+	items.TenantType = ids.TenantTypeID(nt.ID)
+	if err := items.SetPrimaryKey("pk", []catalog.ColumnID{iID}); err != nil {
+		t.Fatal(err)
+	}
+	items.Links = []catalog.Link{{
+		ID:           1,
+		Name:         "plan",
+		Columns:      []catalog.ColumnID{linkCol},
+		TargetTable:  plans.ID,
+		TargetSchema: catalog.PublicName,
+		TargetName:   "plans",
+		Enforced:     false,
+	}}
+	items.MaxLinkID = 1
+	items.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "plan.exp"}})
+
+	tn1, err := tenant.Parse(ids.TenantTypeID(nt.ID), "t1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shard1 := ids.ShardID("shard_1")
+
+	setup := func(t *testing.T, planIDVal types.Value) (*Checker, []byte) {
+		t.Helper()
+		c := NewChecker(layout, true)
+		if err := c.Observe(shardmap.MetaID, logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				mustDescPut(t, nt),
+				mustNamePut(t, catalog.PublicID, sqlmodel.TenantTypeName, catalog.KindType, nt.ID),
+				mustDescPut(t, plans),
+				mustNamePut(t, catalog.PublicID, "plans", catalog.KindTable, plans.ID),
+				mustDescPut(t, items),
+				mustNamePut(t, catalog.PublicID, "items", catalog.KindTable, items.ID),
+			},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		// Global LSN 1: parent plan 10 is expired.
+		_, _, pPastMuts, _, _, _, _ := rowEntryMuts(t, plans, tenant.Key{}, 0, []types.Value{types.Int64Value(10), makeTS(t, past)})
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 1, Mutations: pPastMuts}, false); err != nil {
+			t.Fatal(err)
+		}
+		// Global LSN 2: parent plan 10 moves to the future.
+		_, _, pFutMuts, _, _, _, _ := rowEntryMuts(t, plans, tenant.Key{}, 0, []types.Value{types.Int64Value(10), makeTS(t, future)})
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 2, Mutations: pFutMuts}, false); err != nil {
+			t.Fatal(err)
+		}
+		itemRK, _, iMuts, _, _, _, _ := rowEntryMuts(t, items, tn1, 0, []types.Value{types.StringValue("t1"), types.Int64Value(1), planIDVal})
+		if err := c.Observe(shard1, logentry.Entry{LSN: 1, Mutations: iMuts}, false); err != nil {
+			t.Fatal(err)
+		}
+		return c, itemRK
+	}
+
+	t.Run("expired SHARED parent at RefLSN passes despite future commit at RefLSN+1", func(t *testing.T) {
+		c, itemRK := setup(t, types.Int64Value(10))
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
+			LeaderTime: base,
+			RefLSN:     opt.Some[logentry.LSN](1),
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations at RefLSN=1: %+v", f.Violations())
+		}
+	})
+
+	t.Run("future SHARED parent at RefLSN flags JB-5", func(t *testing.T) {
+		c, itemRK := setup(t, types.Int64Value(10))
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
+			LeaderTime: base,
+			RefLSN:     opt.Some[logentry.LSN](2),
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "TTLNoChange") {
+			t.Fatalf("violations = %+v, want JB-5 TTLNoChange", f.Violations())
+		}
+	})
+
+	t.Run("deleted SHARED parent via delete range honors RefLSN", func(t *testing.T) {
+		newWithDeleteRange := func(t *testing.T) (*Checker, []byte) {
+			t.Helper()
+			c := NewChecker(layout, true)
+			if err := c.Observe(shardmap.MetaID, logentry.Entry{
+				LSN: 1,
+				Mutations: []logentry.Mutation{
+					mustDescPut(t, nt),
+					mustNamePut(t, catalog.PublicID, sqlmodel.TenantTypeName, catalog.KindType, nt.ID),
+					mustDescPut(t, plans),
+					mustNamePut(t, catalog.PublicID, "plans", catalog.KindTable, plans.ID),
+					mustDescPut(t, items),
+					mustNamePut(t, catalog.PublicID, "items", catalog.KindTable, items.ID),
+				},
+			}, false); err != nil {
+				t.Fatal(err)
+			}
+			// Global LSN 1: parent plan 10 is expired.
+			_, _, pPastMuts, _, _, _, _ := rowEntryMuts(t, plans, tenant.Key{}, 0, []types.Value{types.Int64Value(10), makeTS(t, past)})
+			if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 1, Mutations: pPastMuts}, false); err != nil {
+				t.Fatal(err)
+			}
+			// Global LSN 2 deletes all rows of plans via range delete directly from expired state.
+			if err := c.Observe(shardmap.GlobalID, logentry.Entry{
+				LSN:       2,
+				Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.TableRow.Tag(), Upper: []byte{keys.TableRow.Tag()[0] + 1}}},
+			}, false); err != nil {
+				t.Fatal(err)
+			}
+			itemRK, _, iMuts, _, _, _, _ := rowEntryMuts(t, items, tn1, 0, []types.Value{types.StringValue("t1"), types.Int64Value(1), types.Int64Value(10)})
+			if err := c.Observe(shard1, logentry.Entry{LSN: 1, Mutations: iMuts}, false); err != nil {
+				t.Fatal(err)
+			}
+			return c, itemRK
+		}
+		c, itemRK := newWithDeleteRange(t)
+		var fAt1 checkcore.Findings
+		if err := c.CheckAndApply(&fAt1, shard1, 2, logentry.Entry{
+			LeaderTime: base,
+			RefLSN:     opt.Some[logentry.LSN](1),
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(fAt1.Violations()) != 0 {
+			t.Fatalf("unexpected violations at RefLSN=1 after later delete range: %+v", fAt1.Violations())
+		}
+		// At RefLSN=2 the parent row was deleted by the range delete, so deleting the child flags JB-5.
+		c2, itemRK2 := newWithDeleteRange(t)
+		var fAt2 checkcore.Findings
+		if err := c2.CheckAndApply(&fAt2, shard1, 2, logentry.Entry{
+			LeaderTime: base,
+			RefLSN:     opt.Some[logentry.LSN](2),
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK2}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&fAt2, "JB-5", "TTLNoChange") {
+			t.Fatalf("violations at RefLSN=2 = %+v, want JB-5 TTLNoChange", fAt2.Violations())
+		}
+	})
+
+	t.Run("NULL link flags JB-5", func(t *testing.T) {
+		c, itemRK := setup(t, types.Null())
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
+			LeaderTime: base,
+			RefLSN:     opt.Some[logentry.LSN](1),
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "TTLNoChange") {
+			t.Fatalf("violations = %+v, want JB-5 TTLNoChange for NULL link", f.Violations())
+		}
+	})
+
+	t.Run("dangling non-enforced link flags JB-5", func(t *testing.T) {
+		c, itemRK := setup(t, types.Int64Value(999))
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
+			LeaderTime: base,
+			RefLSN:     opt.Some[logentry.LSN](1),
+			TTLOrigin:  true,
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "TTLNoChange") {
+			t.Fatalf("violations = %+v, want JB-5 TTLNoChange for dangling link", f.Violations())
+		}
+	})
+}
+
+func TestTTLCheckStructuralAndEntryDeltaGuards(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	past := base.Add(-time.Hour)
+	nullableStr, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tbl1 := catalog.NewTable(80)
+	id1 := mustCol(t, tbl1, "id", types.Of(types.Int64))
+	mustCol(t, tbl1, "exp", types.Of(types.Timestamp))
+	tag1 := mustCol(t, tbl1, "tag", types.Of(types.String))
+	uq1 := mustCol(t, tbl1, "uq", nullableStr)
+	if err := tbl1.SetPrimaryKey("pk", []catalog.ColumnID{id1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl1.AddUnique("u_uq", []catalog.ColumnID{uq1}); err != nil {
+		t.Fatal(err)
+	}
+	tbl1.Indexes = []catalog.Index{{ID: 1, Column: tag1, Stage: catalog.StagePublic, KeyVersion: catalog.NewEntryKeyVersion}}
+	tbl1.MaxIndexID = 1
+	posTag1, _ := tbl1.ColumnIndex(tag1)
+	tbl1.Columns[posTag1].TTL = opt.Some(catalog.ColumnTTLSpec{Expr: catalog.Expression{SQL: "exp"}, SetExpr: catalog.Expression{SQL: "'gone'"}})
+	posUQ1, _ := tbl1.ColumnIndex(uq1)
+	tbl1.Columns[posUQ1].TTL = opt.Some(catalog.ColumnTTLSpec{Expr: catalog.Expression{SQL: "exp"}, SetExpr: catalog.Expression{SQL: "'new_uq'"}})
+
+	tbl2 := catalog.NewTable(81)
+	id2 := mustCol(t, tbl2, "id", types.Of(types.Int64))
+	mustCol(t, tbl2, "exp", types.Of(types.Timestamp))
+	if err := tbl2.SetPrimaryKey("pk", []catalog.ColumnID{id2}); err != nil {
+		t.Fatal(err)
+	}
+	tbl2.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "exp"}})
+
+	setup := func(t *testing.T) (c *Checker, rk1, rk2, oldFwd, oldRev, oldUQ []byte, newRV1, newFwd, newRev, newUQ []byte) {
+		t.Helper()
+		c = NewChecker(sqlmodel.DefaultTenantLayout(), false)
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				mustDescPut(t, tbl1),
+				mustNamePut(t, catalog.PublicID, "t1", catalog.KindTable, tbl1.ID),
+				mustDescPut(t, tbl2),
+				mustNamePut(t, catalog.PublicID, "t2", catalog.KindTable, tbl2.ID),
+			},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		var m1, m2 []logentry.Mutation
+		rk1, _, m1, oldFwd, oldRev, oldUQ, _ = rowEntryMuts(t, tbl1, tenant.Key{}, 1, []types.Value{types.Int64Value(1), makeTS(t, past), types.StringValue("a"), types.StringValue("old_uq")})
+		rk2, _, m2, _, _, _, _ = rowEntryMuts(t, tbl2, tenant.Key{}, 0, []types.Value{types.Int64Value(2), makeTS(t, past)})
+		if err := c.Observe(shardmap.GlobalID, logentry.Entry{LSN: 2, Mutations: slices.Concat(m1, m2)}, false); err != nil {
+			t.Fatal(err)
+		}
+		_, newRV1, _, newFwd, newRev, newUQ, _ = rowEntryMuts(t, tbl1, tenant.Key{}, 1, []types.Value{types.Int64Value(1), makeTS(t, past), types.StringValue("gone"), types.StringValue("new_uq")})
+		return c, rk1, rk2, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ
+	}
+
+	validUpdMuts := func(rk1, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ []byte) []logentry.Mutation {
+		chunk, err := bitmap.ApplyChunk(nil, []uint16{tablekey.BitmapChunkOffset(1)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []logentry.Mutation{
+			logentry.TablePut{Key: rk1, Value: newRV1},
+			logentry.TableDelete{Key: oldFwd},
+			logentry.TableDelete{Key: oldRev},
+			logentry.TableDelete{Key: oldUQ},
+			logentry.TablePut{Key: newFwd, Value: chunk},
+			logentry.TablePut{Key: newRev, Value: []byte{0}},
+			logentry.TablePut{Key: newUQ, Value: nil},
+		}
+	}
+
+	run := func(t *testing.T, muts []logentry.Mutation) *checkcore.Findings {
+		t.Helper()
+		c, _, _, _, _, _, _, _, _, _ := setup(t)
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+			t.Fatal(err)
+		}
+		return &f
+	}
+
+	t.Run("disallowed key put", func(t *testing.T) {
+		f := run(t, []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: []byte{1}}})
+		if !checkInv(f, "TX-2", "writes disallowed key") {
+			t.Fatalf("violations = %+v, want TX-2 writes disallowed key", f.Violations())
+		}
+	})
+
+	t.Run("disallowed key delete", func(t *testing.T) {
+		f := run(t, []logentry.Mutation{logentry.TableDelete{Key: keyspace.ControlStateKey()}})
+		if !checkInv(f, "TX-2", "deletes disallowed key") {
+			t.Fatalf("violations = %+v, want TX-2 deletes disallowed key", f.Violations())
+		}
+	})
+
+	t.Run("disallowed StreamDelete", func(t *testing.T) {
+		f := run(t, []logentry.Mutation{logentry.StreamDelete{Stream: 20, Drop: true}})
+		if !checkInv(f, "TX-2", "StreamDelete") {
+			t.Fatalf("violations = %+v, want TX-2 StreamDelete", f.Violations())
+		}
+	})
+
+	t.Run("zero rows with entry mutation", func(t *testing.T) {
+		_, _, _, oldFwd, _, _, _, _, _, _ := setup(t)
+		f := run(t, []logentry.Mutation{logentry.TableDelete{Key: oldFwd}})
+		if !checkInv(f, "JB-5", "without mutating any table row") {
+			t.Fatalf("violations = %+v, want JB-5 without mutating any table row", f.Violations())
+		}
+	})
+
+	t.Run("unknown table", func(t *testing.T) {
+		ghost := catalog.NewTable(999)
+		gid := mustCol(t, ghost, "id", types.Of(types.Int64))
+		if err := ghost.SetPrimaryKey("pk", []catalog.ColumnID{gid}); err != nil {
+			t.Fatal(err)
+		}
+		ghostRK, _, _, _, _, _, _ := rowEntryMuts(t, ghost, tenant.Key{}, 0, []types.Value{types.Int64Value(1)})
+		f := run(t, []logentry.Mutation{logentry.TableDelete{Key: ghostRK}})
+		if !checkInv(f, "JB-5", "unknown table") {
+			t.Fatalf("violations = %+v, want JB-5 unknown table", f.Violations())
+		}
+	})
+
+	t.Run("mixed tables", func(t *testing.T) {
+		_, rk1, rk2, _, _, _, _, _, _, _ := setup(t)
+		f := run(t, []logentry.Mutation{logentry.TableDelete{Key: rk1}, logentry.TableDelete{Key: rk2}})
+		if !checkInv(f, "JB-5", "mixes rows from tables") {
+			t.Fatalf("violations = %+v, want JB-5 mixes rows from tables", f.Violations())
+		}
+	})
+
+	t.Run("missing pre-image row", func(t *testing.T) {
+		ghostRK, _, _, _, _, _, _ := rowEntryMuts(t, tbl2, tenant.Key{}, 0, []types.Value{types.Int64Value(404), makeTS(t, past)})
+		f := run(t, []logentry.Mutation{logentry.TableDelete{Key: ghostRK}})
+		if !checkInv(f, "JB-5", "does not exist in pre-commit state") {
+			t.Fatalf("violations = %+v, want JB-5 missing pre-image row", f.Violations())
+		}
+	})
+
+	t.Run("changed row_id", func(t *testing.T) {
+		c, rk1, _, oldFwd, oldRev, oldUQ, _, _, _, newUQ := setup(t)
+		_, rvWrongID, _, newFwd2, newRev2, _, _ := rowEntryMuts(t, tbl1, tenant.Key{}, 2, []types.Value{types.Int64Value(1), makeTS(t, past), types.StringValue("gone"), types.StringValue("new_uq")})
+		chunk2, err := bitmap.ApplyChunk(nil, []uint16{tablekey.BitmapChunkOffset(2)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f checkcore.Findings
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
+			LeaderTime: base,
+			TTLOrigin:  true,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: rk1, Value: rvWrongID},
+				logentry.TableDelete{Key: oldFwd},
+				logentry.TableDelete{Key: oldRev},
+				logentry.TableDelete{Key: oldUQ},
+				logentry.TablePut{Key: newFwd2, Value: chunk2},
+				logentry.TablePut{Key: newRev2, Value: []byte{0}},
+				logentry.TablePut{Key: newUQ, Value: nil},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !checkInv(&f, "JB-5", "changed row_id") {
+			t.Fatalf("violations = %+v, want JB-5 changed row_id", f.Violations())
+		}
+	})
+
+	t.Run("stream metadata without StreamAppend", func(t *testing.T) {
+		_, _, rk2, _, _, _, _, _, _, _ := setup(t)
+		metaKey := append(slices.Clone(keys.StreamMeta.Tag()), 1)
+		f := run(t, []logentry.Mutation{
+			logentry.TableDelete{Key: rk2},
+			logentry.TablePut{Key: metaKey, Value: []byte{1}},
+		})
+		if !checkInv(f, "JB-5", "without emitting any StreamAppend") {
+			t.Fatalf("violations = %+v, want JB-5 stream metadata without StreamAppend", f.Violations())
+		}
+	})
+
+	t.Run("missing unique_entry put", func(t *testing.T) {
+		_, rk1, _, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ := setup(t)
+		baseMuts := validUpdMuts(rk1, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ)
+		muts := slices.DeleteFunc(baseMuts, func(m logentry.Mutation) bool {
+			p, ok := m.(logentry.TablePut)
+			return ok && bytes.Equal(p.Key, newUQ)
+		})
+		f := run(t, muts)
+		if !checkInv(f, "JB-5", "missing unique_entry put") {
+			t.Fatalf("violations = %+v, want JB-5 missing unique_entry put", f.Violations())
+		}
+	})
+
+	t.Run("missing bitmap entry put", func(t *testing.T) {
+		_, rk1, _, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ := setup(t)
+		baseMuts := validUpdMuts(rk1, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ)
+		muts := slices.DeleteFunc(baseMuts, func(m logentry.Mutation) bool {
+			p, ok := m.(logentry.TablePut)
+			return ok && bytes.Equal(p.Key, newFwd)
+		})
+		f := run(t, muts)
+		if !checkInv(f, "JB-5", "missing entry put") {
+			t.Fatalf("violations = %+v, want JB-5 missing entry put", f.Violations())
+		}
+	})
+
+	t.Run("wrong bitmap entry put bytes", func(t *testing.T) {
+		_, rk1, _, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ := setup(t)
+		muts := validUpdMuts(rk1, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ)
+		for i, m := range muts {
+			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, newFwd) {
+				muts[i] = logentry.TablePut{Key: newFwd, Value: []byte{0xff, 0xff}}
+			}
+		}
+		f := run(t, muts)
+		if !checkInv(f, "JB-5", "want ") {
+			t.Fatalf("violations = %+v, want JB-5 wrong entry put bytes", f.Violations())
+		}
+	})
+
+	t.Run("unexpected entry put", func(t *testing.T) {
+		_, rk1, _, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ := setup(t)
+		muts := validUpdMuts(rk1, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ)
+		extraKey := append(slices.Clone(keys.UniqueEntry.Tag()), 0xaa)
+		muts = append(muts, logentry.TablePut{Key: extraKey, Value: nil})
+		f := run(t, muts)
+		if !checkInv(f, "JB-5", "unexpected entry put") {
+			t.Fatalf("violations = %+v, want JB-5 unexpected entry put", f.Violations())
+		}
+	})
+
+	t.Run("unexpected entry delete", func(t *testing.T) {
+		_, rk1, _, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ := setup(t)
+		muts := validUpdMuts(rk1, oldFwd, oldRev, oldUQ, newRV1, newFwd, newRev, newUQ)
+		extraKey := append(slices.Clone(keys.UniqueEntry.Tag()), 0xbb)
+		muts = append(muts, logentry.TableDelete{Key: extraKey})
+		f := run(t, muts)
+		if !checkInv(f, "JB-5", "deletes unexpected entry key") {
+			t.Fatalf("violations = %+v, want JB-5 deletes unexpected entry key", f.Violations())
+		}
+	})
+}
+
+func TestTTLCheckEventKeyDeterministicOrder(t *testing.T) {
+	c := NewChecker(sqlmodel.DefaultTenantLayout(), false)
+	stream := &catalog.Stream{
+		ID:     90,
+		OnFull: catalog.OnFullReject,
+		Schema: catalog.EventSchema{
+			ColumnSchema: catalog.ColumnSchema{
+				Columns:     []catalog.Column{catalog.NewColumn(1, mustColName(t, "k"), types.Of(types.String))},
+				MaxColumnID: 1,
+			},
+		},
+	}
+	c.streams[stream.ID] = stream
+	mkEv := func(hasOrd bool, ord string) []byte {
+		t.Helper()
+		b, err := codec.EncodeEventColumns(stream.Schema.Columns, []types.Value{types.StringValue("x")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := logentry.StreamEvent{
+			EventID:        [16]byte{1},
+			Seq:            1,
+			Payload:        logentry.NewEventBytes(b),
+			HasOrderingKey: hasOrd,
+			OrderingKey:    logentry.NewEventText(ord),
+		}
+		raw, err := logentry.EncodeStreamEvent(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if got := cmpOptString(opt.None[string](), opt.Some("")); got >= 0 {
+		t.Fatalf("cmpOptString(None, Some(\"\")) = %d, want < 0", got)
+	}
+	if got := cmpOptString(opt.Some(""), opt.None[string]()); got <= 0 {
+		t.Fatalf("cmpOptString(Some(\"\"), None) = %d, want > 0", got)
+	}
+	if got := cmpOptString(opt.Some(""), opt.Some("")); got != 0 {
+		t.Fatalf("cmpOptString(Some(\"\"), Some(\"\")) = %d, want 0", got)
+	}
+	// None and Some("") are distinct event keys.
+	want := []eventKey{{targetID: stream.ID, cols: "k=\"x\""}}
+	pe := parsedTTLEntry{
+		streamAppends: []logentry.StreamAppend{{
+			Stream:   logentry.StreamID(stream.ID),
+			Position: 1,
+			Events:   [][]byte{mkEv(true, "")},
+		}},
+	}
+	var f checkcore.Findings
+	if err := c.checkEmits(&f, shardmap.GlobalID, 1, pe, want); err != nil {
+		t.Fatal(err)
+	}
+	vs := f.Violations()
+	if len(vs) != 2 || !strings.Contains(vs[0].Message, "missing 1") || !strings.Contains(vs[1].Message, "unexpected") {
+		t.Fatalf("violations = %+v, want [missing, unexpected] distinguishing None from Some(\"\")", vs)
+	}
 }

@@ -131,6 +131,8 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 //   - schedules holds Schedule check state.
 //   - outbox holds outbox check state, or nil when the history has no outbox
 //     request (outboxcheck.UsesOutbox).
+//   - ttl holds table TTL check state, or nil when no committed entry carries
+//     Entry.TTLOrigin.
 //   - findings collects violations and scene counts across all checks.
 type TxChecker struct {
 	layout           sqlmodel.TenantLayout
@@ -182,7 +184,6 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		fences:     fencecheck.NewChecker(layout),
 		schedules:  schedulecheck.NewChecker(),
 		quiesce:    quiescecheck.NewChecker(consumes),
-		ttl:        ttlcheck.NewChecker(layout, shardOf != nil),
 	}
 	c.idem.Index().TenantLayout = layout
 	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)
@@ -205,6 +206,9 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	decoded, err := c.attribute(commits)
 	if err != nil {
 		return nil, err
+	}
+	if slices.ContainsFunc(decoded, func(d txmodel.DecodedCommit) bool { return d.Entry.TTLOrigin }) {
+		c.ttl = ttlcheck.NewChecker(c.layout, c.multiShard)
 	}
 	// Pass 2: the state of the commits, with the reads of the SHARED tables
 	// of each commit after the start of the send that made it.
@@ -425,19 +429,22 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		}); err != nil {
 			return err
 		}
-		if err := c.ttl.Observe(c.shardOrGlobal(cm.LSN), ttlEntry, true); err != nil {
-			return err
+		if c.ttl != nil {
+			if err := c.ttl.Observe(c.shardOrGlobal(cm.LSN), ttlEntry, true); err != nil {
+				return err
+			}
 		}
 		return c.applyQuiesce(cm.LSN, e, quiescecheck.OriginCatalogSync)
 	}
 	shard := c.shardOf[cm.LSN]
 	dataShard := c.shardOrGlobal(cm.LSN)
+	markers := d.Markers
 	var (
 		dsClass    txmodel.DataShardCommitClass
 		hasDSClass bool
 		isTableTTL bool
 	)
-	if dataShard != shardmap.MetaID {
+	if dataShard != shardmap.MetaID && (len(markers) == 0 || e.TTLOrigin) {
 		cls, derr := txmodel.DispatchDataShardCommit(txmodel.DataShardCommitInput{
 			Model:              c.model,
 			Shard:              dataShard,
@@ -464,7 +471,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		})
 	}
 	stmts := c.probes.Statements()
-	markers := d.Markers
 	cellScenes := txmodel.CheckCells(c.model, ch, func(inv, format string, args ...any) {
 		c.findings.AddViolation(inv, "the committed entry at LSN %d "+format, append([]any{cm.LSN}, args...)...)
 	})
@@ -722,7 +728,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		if err := c.ttl.CheckAndApply(&c.findings, dataShard, cm.LSN, ttlEntry); err != nil {
 			return err
 		}
-	} else {
+	} else if c.ttl != nil {
 		obsShard := shard
 		if obsShard == "" {
 			obsShard = shardmap.GlobalID

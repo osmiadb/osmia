@@ -30,6 +30,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 	addAll(servers,
 		check.StreamSceneNames,
 		check.ColumnarSceneNames,
+		check.CellSceneNames(),
 		harness.LimitProbeSceneNames,
 		check.UnsettledSceneNames,
 		check.SkipSceneNames,
@@ -368,6 +369,13 @@ func TestShortRunMergeReports(t *testing.T) {
 				}
 			}
 		}
+		for _, sc := range check.CellSceneNames() {
+			mZero := baseMerged()
+			mZero.servers[sc] = 0
+			if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("short merge zero cell scene %s: probs=%v", sc, probs)
+			}
+		}
 	})
 }
 
@@ -435,6 +443,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			check.WatchCompletionSceneNames(),
 			check.JobServerSceneNames(),
 			check.JobCompletionSceneNames(),
+			check.CellSceneNames(),
 		)
 		return rep
 	}
@@ -539,6 +548,14 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			joined := strings.Join(completionOutcomeProblems(harness.CompletionSize, r), "\n")
 			if !strings.Contains(joined, sc) || !strings.Contains(joined, "the M35 Job oracle checks") {
 				t.Errorf("completion outcome zero Job completion scene %s: probs=%q", sc, joined)
+			}
+		}
+		for _, sc := range check.CellSceneNames() {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			joined := strings.Join(completionOutcomeProblems(harness.CompletionSize, r), "\n")
+			if !strings.Contains(joined, sc) || !strings.Contains(joined, "the external cells") {
+				t.Errorf("completion outcome zero cell scene %s: probs=%q", sc, joined)
 			}
 		}
 	}

@@ -1010,7 +1010,17 @@ func (sc *serverScenario) evalUniqueDiskCrash(
 	if sc.watch != nil && len(sc.watch.anchors) > 0 {
 		out.watchRowsOK = make([]bool, len(sc.watch.anchors))
 		for i, a := range sc.watch.anchors {
-			out.watchRowsOK[i] = watchCrashAnchorRowMatches(liveLayers, a)
+			matched, merr := watchCrashAnchorRowMatches(liveLayers, a)
+			if merr != nil {
+				vs = append(vs, history.Violation{
+					Check:     history.CheckNameHistory,
+					Invariant: "WT-1",
+					Message:   fmt.Sprintf("watch crash anchor %s could not decode row: %v", a.label, merr),
+				})
+				out.watchRowsOK[i] = true
+				continue
+			}
+			out.watchRowsOK[i] = matched
 		}
 	}
 	out.lsns = lsns

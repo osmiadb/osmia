@@ -41,6 +41,8 @@ type Model struct {
 	rows    map[catalog.ObjectID]map[string]StoredRow
 	rawRows map[catalog.ObjectID]map[string][]byte
 	keys    map[catalog.ObjectID]map[string]string
+	// cells holds the latest committed raw 0x2c row_cell payloads by raw key.
+	cells map[string][]byte
 	// jobRecords tracks the latest committed Meta job record (0x06) by job ID.
 	jobRecords map[ids.JobID]jobfmt.JobRecord
 	// jobLeases tracks live committed table_job_lease (0x29) raw keys by table ID.
@@ -185,6 +187,7 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		rows:          map[catalog.ObjectID]map[string]StoredRow{},
 		rawRows:       map[catalog.ObjectID]map[string][]byte{},
 		keys:          map[catalog.ObjectID]map[string]string{},
+		cells:         map[string][]byte{},
 		jobRecords:    map[ids.JobID]jobfmt.JobRecord{},
 		jobLeases:     map[catalog.ObjectID]map[string]bool{},
 		jobProgress:   map[shardProgressKey]appliedProgress{},
@@ -346,6 +349,9 @@ type EntryChanges struct {
 	// is the key of a row of a table with a descriptor, and that decodes.
 	Deletes, Other [][]byte
 	DeletedRows    map[string]RowRef
+	// Cells holds point mutations on 0x2c row_cell keys, in the order of the
+	// entry. Range deletes covering 0x2c keys stay in Ranges.
+	Cells []logentry.Mutation
 	// Records holds the value of each record of an idempotency key that the
 	// entry writes, by its key, and RecordDeletes are the keys of the
 	// records that it deletes.
@@ -457,6 +463,7 @@ func NewEntryChanges() *EntryChanges {
 		Deletes:        nil,
 		Other:          nil,
 		DeletedRows:    map[string]RowRef{},
+		Cells:          nil,
 		Records:        map[string][]byte{},
 		RecordDeletes:  nil,
 		Ranges:         nil,
@@ -557,8 +564,13 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Counter = true
 			case bytes.HasPrefix(eff.Key, keys.TableRow.Tag()):
 				rowPuts = append(rowPuts, eff)
+			case bytes.HasPrefix(eff.Key, keys.RowCell.Tag()):
+				ch.Cells = append(ch.Cells, eff)
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.Records[string(eff.Key)] = eff.Value
+			case bytes.HasPrefix(eff.Key, keys.RowCell.Tag()):
+				ch.Cells = append(ch.Cells, eff)
+				continue
 			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.Entries[string(eff.Key)] = true
 				ch.EntryValues[string(eff.Key)] = eff.Value
@@ -644,6 +656,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: nil, Deleted: true})
 				continue
+			case bytes.HasPrefix(eff.Key, keys.RowCell.Tag()):
+				ch.Cells = append(ch.Cells, eff)
+				continue
 			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.Entries[string(eff.Key)] = false
 				delete(ch.EntryValues, string(eff.Key))
@@ -691,6 +706,7 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			return nil, fmt.Errorf("a mutation of the type %T, which the load does not cause", eff)
 		}
 	}
+	look := ch.cellLookup(m)
 	for _, p := range rowPuts {
 		id, err := checkcore.RowTable(p.Key)
 		if err != nil {
@@ -706,7 +722,7 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 		}
 		ch.Puts[string(p.Key)] = p.Value
 		ch.RowTables[string(p.Key)] = t
-		if r, err := DecodeRow(t, p.Key, p.Value); err != nil {
+		if r, err := DecodeRowWithLookup(t, p.Key, p.Value, look); err != nil {
 			ch.Broken[string(p.Key)] = err
 		} else {
 			ch.Stored[string(p.Key)] = r
@@ -802,7 +818,7 @@ func (ch *EntryChanges) Markers(m *Model) []int64 {
 // have no name.
 func (ch *EntryChanges) TableEffects() []string {
 	out := slices.Sorted(maps.Keys(ch.Names))
-	if len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.Ranges) > 0 || len(ch.Entries) > 0 {
+	if len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.Ranges) > 0 || len(ch.Entries) > 0 || len(ch.Cells) > 0 {
 		out = append(out, "rows")
 	}
 	slices.Sort(out)
@@ -814,7 +830,7 @@ func (ch *EntryChanges) TableEffects() []string {
 func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 	return len(ch.Names) == 0 && len(ch.Tables) == 0 && len(ch.Types) == 0 && len(ch.TypeNames) == 0 && !ch.Counter && !ch.System &&
 		len(ch.Puts) == 0 && len(ch.Orphans) == 0 && len(ch.Deletes) == 0 &&
-		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
+		len(ch.Ranges) == 0 && len(ch.Entries) == 0 && len(ch.Cells) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
 		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.JobProgress) == 0 && len(ch.Jobs) == 0 && len(ch.TenantJobs) == 0 && len(ch.JobLeases) == 0 && len(ch.ActiveDMLJobs) == 0 && len(ch.JobData) == 0 && len(ch.Auth) == 0
@@ -825,7 +841,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 func (ch *EntryChanges) HasNonStatsEffects() bool {
 	return len(ch.Names) > 0 || len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.TypeNames) > 0 || ch.Counter || ch.System ||
 		len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 ||
-		len(ch.Ranges) > 0 || len(ch.Entries) > 0 ||
+		len(ch.Ranges) > 0 || len(ch.Entries) > 0 || len(ch.Cells) > 0 ||
 		len(ch.Counters) > 0 || len(ch.RowIDCounters) > 0 || len(ch.Other) > 0 ||
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
@@ -841,7 +857,7 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
 	if len(ch.Names) > 0 || len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.TypeNames) > 0 || ch.Counter || ch.System ||
 		len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.DroppedObjects) > 0 ||
-		len(ch.Ranges) > 0 || len(ch.Entries) > 0 ||
+		len(ch.Ranges) > 0 || len(ch.Entries) > 0 || len(ch.Cells) > 0 ||
 		len(ch.Counters) > 0 || len(ch.RowIDCounters) > 0 || len(ch.Other) > 0 ||
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.Fences) > 0 ||
@@ -913,6 +929,11 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 		for _, key := range slices.Sorted(maps.Keys(m.rowIDMaps)) {
 			if span.Contains([]byte(key)) {
 				delete(m.rowIDMaps, key)
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(m.cells)) {
+			if span.Contains([]byte(key)) {
+				delete(m.cells, key)
 			}
 		}
 		for _, pk := range slices.SortedFunc(maps.Keys(m.jobProgress), compareShardProgressKey) {
@@ -1056,6 +1077,14 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 	}
 	for _, r := range ch.Ranges {
 		m.deleteJobRowCursorsInRange(shard, r)
+	}
+	for _, mut := range ch.Cells {
+		switch mm := mut.(type) {
+		case logentry.TablePut:
+			m.cells[string(mm.Key)] = bytes.Clone(mm.Value)
+		case logentry.TableDelete:
+			delete(m.cells, string(mm.Key))
+		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {
 		written := ch.Entries[key]

@@ -639,7 +639,7 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 	if err != nil {
 		return nil
 	}
-	kv, err := st.Row(nil, codec.Every())
+	kv, err := st.Row(MapCellLookup(s.m.Tables), codec.Every())
 	if err != nil {
 		return nil
 	}
@@ -1057,10 +1057,11 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 			name = fmt.Sprintf("%d", id)
 		}
 		pend, _ := jobcheck.PendingExceptionsWithProgress(t, jobRecs, progressByShard, hasShardMap || len(jobRecs) > 0)
+		look := MapCellLookup(m.Tables)
 		var rows [][]history.Value
 		for _, key := range ks {
 			shard := shardOfTableRow(layout, t, []byte(key))
-			r, problem := checkStateRow(t, []byte(key), []byte(m.Tables[key]), func(colID catalog.ColumnID) bool {
+			r, problem := checkStateRow(t, []byte(key), []byte(m.Tables[key]), look, func(colID catalog.ColumnID) bool {
 				return pend.HasColumn(colID) && pend.MayLackColumn(colID, shard, []byte(key))
 			})
 			if problem != "" {
@@ -1083,8 +1084,8 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 // storedRow holds a decoded table row.
 type storedRow = txmodel.StoredRow
 
-func checkStateRow(t *catalog.Table, key, value []byte, mayLack func(catalog.ColumnID) bool) (storedRow, string) {
-	r, err := txmodel.DecodeRow(t, key, value)
+func checkStateRow(t *catalog.Table, key, value []byte, look codec.Lookup, mayLack func(catalog.ColumnID) bool) (storedRow, string) {
+	r, err := txmodel.DecodeRowWithLookup(t, key, value, look)
 	if err != nil {
 		return storedRow{}, fmt.Sprintf("does not decode: %v", err)
 	}

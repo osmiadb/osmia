@@ -262,6 +262,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 				res.Violations = append(res.Violations, check.CheckRemovedKeys(sb.commits, liveStates[sid], liveLayers[sid])...)
 			}
 			res.Violations = append(res.Violations, check.CheckShardPlacement(liveLayers, commitsByShard)...)
+			res.Violations = append(res.Violations, check.CheckShardRowCells(liveLayers)...)
 			refVs, matched, err := check.CheckRefKV(filepath.Join(dataDir, node.RefKVDir), liveLayers[shardmap.GlobalID], liveStates[shardmap.GlobalID].LSN)
 			if err != nil {
 				return err
@@ -283,6 +284,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 		}
 	} else {
 		res.Violations = append(res.Violations, check.CheckShardPlacement(replayLayers, commitsByShard)...)
+		res.Violations = append(res.Violations, check.CheckShardRowCells(replayLayers)...)
 	}
 	commitOpIdx := make(map[checkcore.CommitRef]int, len(globalCommits))
 	commitOpID := make(map[checkcore.CommitRef]int, len(globalCommits))

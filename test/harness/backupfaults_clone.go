@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -733,11 +734,21 @@ func snapshotTableRowsByName(m *statemachine.Machine, tablesByID map[ids.ObjectI
 	out := map[string]map[string][]byte{}
 	kvStore, _ := m.Layers()
 	err := kvStore.Scan(nil, nil, func(k, v []byte) error {
-		if !bytes.HasPrefix(k, keys.TableRow.Tag()) {
-			return nil
-		}
-		tid, err := checkcore.RowTable(k)
-		if err != nil {
+		var tid catalog.ObjectID
+		switch {
+		case bytes.HasPrefix(k, keys.TableRow.Tag()):
+			var err error
+			tid, err = checkcore.RowTable(k)
+			if err != nil {
+				return nil
+			}
+		case bytes.HasPrefix(k, keys.RowCell.Tag()):
+			id, _, _, err := tablekey.DecodeRowCellPrefix(k, 0)
+			if err != nil {
+				return nil
+			}
+			tid = catalog.ObjectID(id)
+		default:
 			return nil
 		}
 		name := tableNames[tid]

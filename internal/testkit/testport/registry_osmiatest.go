@@ -281,6 +281,10 @@ var registry = []Entry{
 	{Name: JobChunkBuiltAgain, GoIdent: "JobChunkBuiltAgain", Kind: PortScene, Description: "ExecuteDDLChunk observed commitrequest.BuildAgain while committing a backfill or validation chunk"},
 	{Name: CommitHistoryPoolDropped, GoIdent: "CommitHistoryPoolDropped", Kind: PortScene, Description: "CommitHistory Pool dropped a segment to stay within the node-wide cap"},
 	{Name: CommitHistoryAgeEmptied, GoIdent: "CommitHistoryAgeEmptied", Kind: PortScene, Description: "CommitHistory Pool Trim finished with no applied segment in any member of the pool"},
+	{Name: DefectCellKeptOnShrink, GoIdent: "DefectCellKeptOnShrink", Kind: PortDefect, Description: "Omits deleting an external row_cell entry when an UPDATE shrinks or nulls a live column"},
+	{Name: DefectCellKeptAfterDropColumn, GoIdent: "DefectCellKeptAfterDropColumn", Kind: PortDefect, Description: "Omits deleting an external row_cell entry of a dropped column on the next row write"},
+	{Name: DefectCellComparedByLength, GoIdent: "DefectCellComparedByLength", Kind: PortDefect, Description: "Compares old and new external cell marks by encoded length only in changeWriter.cells, skipping the cell put when a replacement has the same length"},
+	{Name: DefectCellLostByBuildAgain, GoIdent: "DefectCellLostByBuildAgain", Kind: PortDefect, Description: "Keeps the external mark in the rebuilt table_row entry during BuildAgain while omitting its buffered row_cell put"},
 }
 
 // retired holds the names that entries of the registry had before, and that

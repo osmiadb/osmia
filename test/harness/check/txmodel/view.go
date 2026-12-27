@@ -532,11 +532,18 @@ func CheckRow(t *catalog.Table, key, value []byte) (StoredRow, string) {
 // DecodeRow decodes the row of t with the key and the value. The row keeps a
 // NULL in a column that does not allow NULL, which CheckState reports.
 func DecodeRow(t *catalog.Table, key, value []byte) (StoredRow, error) {
+	return DecodeRowWithLookup(t, key, value, nil)
+}
+
+// DecodeRowWithLookup decodes the row of t with the key and the value,
+// resolving external row_cell marks through look. The row keeps a NULL in a
+// column that does not allow NULL, which CheckState reports.
+func DecodeRowWithLookup(t *catalog.Table, key, value []byte, look codec.Lookup) (StoredRow, error) {
 	st, err := (codec.Table{TableRef: catalog.TableRef{Def: checkcore.Nullable(t)}}).DecodeStored(key, value)
 	if err != nil {
 		return StoredRow{Key: "", Values: nil, RowID: 0}, err
 	}
-	kv, err := st.Row(nil, codec.Every())
+	kv, err := st.Row(look, codec.Every())
 	if err != nil {
 		return StoredRow{Key: "", Values: nil, RowID: 0}, err
 	}
@@ -585,10 +592,11 @@ func EntryRowViolations(lsn logentry.LSN, ch *EntryChanges) []history.Violation 
 // updates of existing rows that already lacked the field).
 func EntryRowViolationsWithModel(m *Model, lsn logentry.LSN, ch *EntryChanges) []history.Violation {
 	var vs []history.Violation
+	look := ch.cellLookup(m)
 	for _, key := range slices.Sorted(maps.Keys(ch.Puts)) {
 		t := ch.RowTables[key]
 		value := ch.Puts[key]
-		r, err := DecodeRow(t, []byte(key), value)
+		r, err := DecodeRowWithLookup(t, []byte(key), value, look)
 		if err != nil {
 			vs = append(vs, StateViolation("the committed entry at LSN %d writes the row %x of the table %d, which does not decode: %v", lsn, key, t.ID, err))
 			continue

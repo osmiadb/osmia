@@ -254,7 +254,7 @@ func checkAlterEntry(fe commitlog.FrameEntry, e logentry.Entry, kind alterKind) 
 				add("deletes the key %x, which is no name and no grant move of a rename", m.Key)
 			}
 		case logentry.TableDeleteRange:
-			if bytes.HasPrefix(m.Lower, keys.TableRow.Tag()) {
+			if bytes.HasPrefix(m.Lower, keys.TableRow.Tag()) || bytes.HasPrefix(m.Lower, keys.RowCell.Tag()) {
 				add("deletes the range [%x, %x) of rows", m.Lower, m.Upper)
 			}
 		default:
@@ -281,11 +281,16 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 		vs = append(vs, onlineViolation("OP-1", "the entry at LSN %d of %q of the sync of the immediate ALTER TABLE of the catalog version %d %s", fe.LSN, fe.ShardID, v, fmt.Sprintf(format, args...)))
 	}
 	rowTable := func(key []byte) (uint64, bool) {
-		if !bytes.HasPrefix(key, keys.TableRow.Tag()) {
+		switch {
+		case bytes.HasPrefix(key, keys.TableRow.Tag()):
+			id, _, _, err := tablekey.DecodeTableRowPrefix(key, 0)
+			return uint64(id), err == nil
+		case bytes.HasPrefix(key, keys.RowCell.Tag()):
+			id, _, _, err := tablekey.DecodeRowCellPrefix(key, 0)
+			return uint64(id), err == nil
+		default:
 			return 0, false
 		}
-		id, _, _, err := tablekey.DecodeTableRowPrefix(key, 0)
-		return uint64(id), err == nil
 	}
 	for _, m := range e.Mutations {
 		switch m := m.(type) {

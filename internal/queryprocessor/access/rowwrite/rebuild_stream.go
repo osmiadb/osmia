@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 var errRebuildCellLimit = errors.New("rebuild row cell memory exceeds limit")
@@ -73,6 +74,20 @@ func newRebuildCellLookup(ch txn.RowChange, before func([]byte) ([]byte, bool, e
 func (l *rebuildCellLookup) bufferedPayload(id catalog.ColumnID) ([]byte, bool) {
 	p, ok := l.buffered[id]
 	return p, ok
+}
+
+func (l *rebuildCellLookup) dropBufferedPuts(ops *cellOps) {
+	if len(l.buffered) == 0 {
+		return
+	}
+	ops.puts = slices.DeleteFunc(ops.puts, func(cp cellPut) bool {
+		_, colID, err := rowvalue.DecodeCellKey(cp.key)
+		if err != nil {
+			return false
+		}
+		_, isBuffered := l.buffered[catalog.ColumnID(colID)]
+		return isBuffered
+	})
 }
 
 func (l *rebuildCellLookup) Lookup(cellKey []byte) ([]byte, bool, error) {
@@ -518,6 +533,9 @@ func (b Builder) rebuildOneRow(
 					return Change{}, err
 				}
 			}
+			if defectOn(testport.DefectCellLostByBuildAgain) {
+				rowLook.dropBufferedPuts(&pc.cells)
+			}
 			if err := cw.rebuilt(c, pc, written); err != nil {
 				return Change{}, withStepIndex(err, ch.Step)
 			}
@@ -543,6 +561,9 @@ func (b Builder) rebuildOneRow(
 			return Change{}, err
 		}
 	case rowClaimNone:
+	}
+	if defectOn(testport.DefectCellLostByBuildAgain) {
+		rowLook.dropBufferedPuts(&pc.cells)
 	}
 	if err := cw.rebuilt(c, pc, written); err != nil {
 		return Change{}, withStepIndex(err, ch.Step)

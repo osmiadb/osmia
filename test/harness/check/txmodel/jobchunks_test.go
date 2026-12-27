@@ -1,6 +1,9 @@
 package txmodel
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -552,4 +556,65 @@ func TestJobRecordImmutableFields(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestColumnBackfillDefaultOverSmallThresholdCells(t *testing.T) {
+	bigDefault := strings.Repeat("d", 600)
+	s := newChunkScene(t, chunkBase(), catalog.StartBackfillColumn{Column: catalog.Column{
+		Name: "big", Type: types.Of(types.String), Default: &catalog.Expression{SQL: "'" + bigDefault + "'"},
+	}}, intRows(5, 6)...)
+
+	var buf [binary.MaxVarintLen64]byte
+	payload := []byte(bigDefault)
+	mark := rowvalue.Mark{
+		EncodedLength: uint64(len(payload)),
+		MemorySize:    uint64(types.ValueSlotBytes + len(payload)),
+		SHA256:        sha256.Sum256(payload),
+		HasPrefix:     true,
+	}
+	copy(mark.StringPrefix[:], payload[:rowvalue.MarkStringPrefixBytes])
+
+	buildRowAndCell := func(i int, v int64) (logentry.TablePut, logentry.TablePut) {
+		n := binary.PutVarint(buf[:], v)
+		var val []byte
+		val = binary.AppendUvarint(val, 2)
+		val = binary.AppendUvarint(val, uint64(n)+1)
+		val = append(val, buf[:n]...)
+		val = rowvalue.EncodeMarkField(val, 3, mark)
+		ck, err := rowvalue.CellKey(s.rks[i], 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: s.rks[i], Value: val}, logentry.TablePut{Key: ck, Value: payload}
+	}
+
+	row0, cell0 := buildRowAndCell(0, 5)
+	row1, cell1 := buildRowAndCell(1, 6)
+	checkAll := func(muts ...logentry.Mutation) (cellVs, jobVs []string) {
+		ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		CheckCells(s.m, ch, func(inv, format string, args ...any) {
+			cellVs = append(cellVs, inv+": "+fmt.Sprintf(format, args...))
+		})
+		jc, ok := ClassifyJobCommit(s.m, opt.Some(shardmap.GlobalID), chunkLeaderTime, ch)
+		if !ok {
+			t.Fatal("ClassifyJobCommit refused column backfill chunk with row_cell puts")
+		}
+		CheckJobCommit(s.m, opt.Some(shardmap.GlobalID), jc, ch, func(inv, format string, args ...any) {
+			jobVs = append(jobVs, inv+": "+fmt.Sprintf(format, args...))
+		})
+		return cellVs, jobVs
+	}
+
+	cellVs, jobVs := checkAll(row0, cell0, row1, cell1, s.done(2))
+	requireClean(t, cellVs)
+	requireClean(t, jobVs)
+
+	cellVs, jobVs = checkAll(row0, cell0, row1, s.done(2))
+	if len(cellVs) != 1 || !strings.Contains(cellVs[0], "TX-2:") || !strings.Contains(cellVs[0], hex.EncodeToString(cell1.Key)) {
+		t.Fatalf("missing cell put CheckCells violations = %v, want 1 TX-2 naming %x", cellVs, cell1.Key)
+	}
+	requireOnly(t, jobVs, "wrote undecodable row")
 }

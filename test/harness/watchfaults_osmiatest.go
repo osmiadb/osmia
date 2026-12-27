@@ -761,10 +761,10 @@ func runWatchCrashOpsMarked(ctx context.Context, addr string, ctl *control, work
 	return state, nil
 }
 
-func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watchCrashAnchor) bool {
+func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watchCrashAnchor) (bool, error) {
 	wantQty, hasQty := a.wantQty.Get()
 	if !hasQty {
-		return true
+		return true, nil
 	}
 	model := liveLayers[a.shardID]
 	var targetID ids.ObjectID
@@ -786,22 +786,22 @@ func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watc
 		break
 	}
 	if targetID == 0 {
-		return false
+		return false, nil
 	}
 	var tbl *catalog.Table
 	if raw, ok := model.Tables[string(catalog.DescriptorKey(targetID))]; ok {
 		d, err := catalog.DecodeDescriptor(targetID, []byte(raw))
 		if err != nil {
-			return false
+			return false, nil
 		}
 		t, ok := d.(*catalog.Table)
 		if !ok {
-			return false
+			return false, nil
 		}
 		tbl = t
 	}
 	if tbl == nil {
-		return false
+		return false, nil
 	}
 	idCol, qtyCol := -1, -1
 	for i, c := range tbl.Columns {
@@ -813,7 +813,7 @@ func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watc
 		}
 	}
 	if idCol < 0 || qtyCol < 0 {
-		return false
+		return false, nil
 	}
 	for k, v := range model.Tables {
 		kb := []byte(k)
@@ -827,14 +827,17 @@ func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watc
 		}
 		need := codec.NewNeed(len(tbl.Columns)).Value(idCol).Value(qtyCol).Build()
 		_, vals, _, err := checkcore.DecodeRowValues(tbl, kb, []byte(v), nil, need)
-		if err != nil || idCol >= len(vals) || qtyCol >= len(vals) {
-			continue
+		if err != nil {
+			return false, fmt.Errorf("decode watch anchor row %x of table %d: %w", kb, targetID, err)
+		}
+		if idCol >= len(vals) || qtyCol >= len(vals) {
+			return false, fmt.Errorf("watch anchor row %x of table %d has %d columns, want id=%d and qty=%d", kb, targetID, len(vals), idCol, qtyCol)
 		}
 		if vals[idCol].Int64 != nil && vals[qtyCol].Int64 != nil && *vals[idCol].Int64 == a.wantID && *vals[qtyCol].Int64 == wantQty {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func checkWatchCrashAnchors(b int, anchors []watchCrashAnchor, shardIDs []ids.ShardID, lsns crashLSNs, rowsOK []bool) []history.Violation {

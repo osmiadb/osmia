@@ -66,6 +66,12 @@ func stateLeft() string {
 	if dmlChunkRows != 0 {
 		left = append(left, fmt.Sprintf("dml chunk rows override is %d", dmlChunkRows))
 	}
+	if historyWindow != 0 {
+		left = append(left, fmt.Sprintf("history window override is %s", historyWindow))
+	}
+	if historyPoolCap != 0 {
+		left = append(left, fmt.Sprintf("history pool cap override is %d", historyPoolCap))
+	}
 	clockMu.Lock()
 	defer clockMu.Unlock()
 	if clockStopped {
@@ -83,6 +89,7 @@ func keepState(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	f, s, d, small, chunkRows := maps.Clone(faults), maps.Clone(scenes), maps.Clone(defects), smallThresholds, dmlChunkRows
+	hWin, hCap := historyWindow, historyPoolCap
 	clockMu.Lock()
 	defer clockMu.Unlock()
 	stopped, at := clockStopped, clockAt
@@ -90,6 +97,7 @@ func keepState(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		faults, scenes, defects, smallThresholds, dmlChunkRows = f, s, d, small, chunkRows
+		historyWindow, historyPoolCap = hWin, hCap
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		clockStopped, clockAt = stopped, at
@@ -278,6 +286,32 @@ func TestDMLChunkRowsAndRegisterHold(t *testing.T) {
 	SetFault(Disk, DMLJobRegisterHold, true)
 	if !Fault(Disk, DMLJobRegisterHold) {
 		t.Fatal("DMLJobRegisterHold did not turn on")
+	}
+}
+
+func TestHistoryOverrides(t *testing.T) {
+	keepState(t)
+	if got := HistoryWindow(330 * time.Second); got != 330*time.Second {
+		t.Fatalf("HistoryWindow default = %s, want 330s", got)
+	}
+	if got := HistoryPoolCap(16 << 20); got != 16<<20 {
+		t.Fatalf("HistoryPoolCap default = %d, want 16 MiB", got)
+	}
+	SetHistoryWindow(500 * time.Millisecond)
+	SetHistoryPoolCap(64 << 10)
+	if got := HistoryWindow(330 * time.Second); got != 500*time.Millisecond {
+		t.Fatalf("HistoryWindow override = %s, want 500ms", got)
+	}
+	if got := HistoryPoolCap(16 << 20); got != 64<<10 {
+		t.Fatalf("HistoryPoolCap override = %d, want 64 KiB", got)
+	}
+	SetHistoryWindow(-1)
+	SetHistoryPoolCap(0)
+	if got := HistoryWindow(330 * time.Second); got != 330*time.Second {
+		t.Fatalf("HistoryWindow after clear = %s, want 330s", got)
+	}
+	if got := HistoryPoolCap(16 << 20); got != 16<<20 {
+		t.Fatalf("HistoryPoolCap after clear = %d, want 16 MiB", got)
 	}
 }
 

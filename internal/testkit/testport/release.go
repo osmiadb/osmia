@@ -59,6 +59,18 @@ func WatchHistoryBudget(defaultBytes int64) int64 { return defaultBytes }
 // SetWatchHistoryBudget does nothing in the release build.
 func SetWatchHistoryBudget(int64) {}
 
+// HistoryWindow returns defaultWindow in the release build.
+func HistoryWindow(defaultWindow time.Duration) time.Duration { return defaultWindow }
+
+// SetHistoryWindow does nothing in the release build.
+func SetHistoryWindow(time.Duration) {}
+
+// HistoryPoolCap returns defaultBytes in the release build.
+func HistoryPoolCap(defaultBytes int64) int64 { return defaultBytes }
+
+// SetHistoryPoolCap does nothing in the release build.
+func SetHistoryPoolCap(int64) {}
+
 // DMLChunkRows returns release in the release build.
 func DMLChunkRows(release, _ int64) int64 { return release }
 

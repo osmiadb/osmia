@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -97,6 +98,7 @@ type Pool struct {
 	onFail   func(error)
 	limit    opt.Val[int64]
 	segFloor int64
+	trimSpan time.Duration
 	mem      *memlimit.Account
 
 	used          atomic.Int64
@@ -168,11 +170,16 @@ func NewPool(clk clock.Clock, onFail func(error), opts ...PoolOption) *Pool {
 	if cfg.segFloor <= 0 {
 		cfg.segFloor = DefaultPoolSegmentFloor
 	}
+	trimSpan := SegmentSpan
+	if w := historyWindowOverride(); w > 0 {
+		trimSpan = max(time.Nanosecond, w/2)
+	}
 	return &Pool{
 		clk:      clk,
 		onFail:   onFail,
 		limit:    cfg.limit,
 		segFloor: cfg.segFloor,
+		trimSpan: trimSpan,
 		mem:      cfg.mem,
 	}
 }
@@ -204,8 +211,9 @@ func (p *Pool) Add(h *CommitHistory) {
 	}
 }
 
-// Start registers the 30 s Maintenance trim task on ex and schedules its first
-// run one full SegmentSpan after start so opening a node remains quiet.
+// Start registers the Maintenance trim task on ex and schedules its first
+// run one trimSpan (SegmentSpan, or half the overridden window) after start so
+// opening a node remains quiet.
 func (p *Pool) Start(ex *background.Executor) {
 	if ex == nil {
 		return
@@ -214,7 +222,7 @@ func (p *Pool) Start(ex *background.Executor) {
 	p.mu.Lock()
 	p.task = t
 	p.unlock()
-	t.Schedule(p.clk.Now().Add(SegmentSpan))
+	t.Schedule(p.clk.Now().Add(p.trimSpan))
 }
 
 // Close stops the periodic trim task if started and releases the shared
@@ -261,14 +269,21 @@ func (p *Pool) Trim() {
 	// The relief that this hold of mu may block runs at the end, after every
 	// member lost its expired segments.
 	p.mu.Unlock()
+	anyApplied := false
 	for _, h := range members {
 		h.mu.Lock()
 		prev := h.totalSizeLocked()
 		h.trimExpiredLocked(h.nowLocked())
+		if len(h.segments) > 0 {
+			anyApplied = true
+		}
 		h.finishMutationLocked(prev)
 		h.mu.unlockNoRelieve()
 	}
 	p.relieve()
+	if len(members) > 0 && !anyApplied {
+		sceneAgeEmptied()
+	}
 }
 
 // CheckInvariants verifies each registered member's invariants and that used
@@ -298,7 +313,7 @@ func (p *Pool) CheckInvariants() error {
 
 func (p *Pool) step(context.Context) (background.Next, error) {
 	p.Trim()
-	return background.Next{At: p.clk.Now().Add(SegmentSpan)}, nil
+	return background.Next{At: p.clk.Now().Add(p.trimSpan)}, nil
 }
 
 func (p *Pool) addUsed(delta int64) {
@@ -406,17 +421,21 @@ func (c *CommitHistory) tryDropOneForPool() (locked, dropped bool) {
 		return false, false
 	}
 	prev := c.totalSizeLocked()
+	skipLimited := defectHistoryDropSkipsLimited()
 	switch {
 	case len(c.segments) > 0:
-		c.dropOldestLocked(true)
+		c.dropOldestLocked(true, skipLimited)
 		dropped = true
 	case len(c.pending) > 0:
-		c.dropOldestLocked(false)
+		c.dropOldestLocked(false, skipLimited)
 		dropped = true
 	}
 	if dropped {
 		c.finishMutationLocked(prev)
 	}
 	c.mu.unlockNoRelieve()
+	if dropped {
+		scenePoolDropped()
+	}
 	return true, dropped
 }

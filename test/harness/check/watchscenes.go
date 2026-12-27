@@ -20,6 +20,8 @@ func WatchServerSceneNames() []string {
 		testport.WatchHistoryTrimmed,
 		testport.WatchFenceEvicted,
 		testport.KillWatchDiskFullAdmitted,
+		testport.CommitHistoryPoolDropped,
+		testport.CommitHistoryAgeEmptied,
 	}
 }
 

@@ -25,6 +25,8 @@ func TestWatchSceneNamesAreUniqueDisjointAndCopied(t *testing.T) {
 		testport.WatchHistoryTrimmed,
 		testport.WatchFenceEvicted,
 		testport.KillWatchDiskFullAdmitted,
+		testport.CommitHistoryPoolDropped,
+		testport.CommitHistoryAgeEmptied,
 	}
 	if !slices.Equal(srv, wantSrv) {
 		t.Fatalf("WatchServerSceneNames() = %v, want %v", srv, wantSrv)

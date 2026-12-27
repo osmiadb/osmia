@@ -182,6 +182,7 @@ const (
 	DefectTableTTLExpireBeforeDeadline        = "tablettl_expire_before_deadline"
 	DefectTableTTLSkipFenceCheck              = "tablettl_skip_fence_check"
 	DefectTableTTLIgnoreBackgroundPaused      = "tablettl_ignore_background_paused"
+	DefectHistoryDropSkipsLimited             = "history_drop_skips_limited"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"
@@ -233,4 +234,6 @@ const (
 	JobDDLAborted                  = "job_ddl_aborted"
 	JobStopBarrierAcked            = "job_stop_barrier_acked"
 	JobChunkBuiltAgain             = "job_chunk_built_again"
+	CommitHistoryPoolDropped       = "commit_history_pool_dropped"
+	CommitHistoryAgeEmptied        = "commit_history_age_emptied"
 )

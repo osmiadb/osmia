@@ -229,6 +229,7 @@ var registry = []Entry{
 	{Name: DefectTableTTLExpireBeforeDeadline, GoIdent: "DefectTableTTLExpireBeforeDeadline", Kind: PortDefect, Description: "Expires rows or columns via table TTL before their evaluated deadline reaches leader time"},
 	{Name: DefectTableTTLSkipFenceCheck, GoIdent: "DefectTableTTLSkipFenceCheck", Kind: PortDefect, Description: "Runs table TTL expiration commits for a fenced tenant without waiting for unfence"},
 	{Name: DefectTableTTLIgnoreBackgroundPaused, GoIdent: "DefectTableTTLIgnoreBackgroundPaused", Kind: PortDefect, Description: "Runs table TTL expiration commits while background_paused is true"},
+	{Name: DefectHistoryDropSkipsLimited, GoIdent: "DefectHistoryDropSkipsLimited", Kind: PortDefect, Description: "Drops applied and pending CommitHistory segments by age or node cap without raising limited"},
 	{Name: CpartSealed, GoIdent: "CpartSealed", Kind: PortScene, Description: "A seal of the Columnar Store installs its `.cpart` files and raises the sealed watermark"},
 	{Name: CpartRewritten, GoIdent: "CpartRewritten", Kind: PortScene, Description: "A rewrite of the Columnar Store replaces a `.cpart` file with the files of its rows that are still live"},
 	{Name: CpartSingleTenantUnlinked, GoIdent: "CpartSingleTenantUnlinked", Kind: PortScene, Description: "A purge or a truncate of a tenant retires a `.cpart` file that holds only rows of the tenant, with no rewrite"},
@@ -278,6 +279,8 @@ var registry = []Entry{
 	{Name: JobDDLAborted, GoIdent: "JobDDLAborted", Kind: PortScene, Description: "Meta aborted an online DDL job and committed JobStateFailed"},
 	{Name: JobStopBarrierAcked, GoIdent: "JobStopBarrierAcked", Kind: PortScene, Description: "AwaitStopBarrier completed local chunk cancellation and catalog sync for a stop fence"},
 	{Name: JobChunkBuiltAgain, GoIdent: "JobChunkBuiltAgain", Kind: PortScene, Description: "ExecuteDDLChunk observed commitrequest.BuildAgain while committing a backfill or validation chunk"},
+	{Name: CommitHistoryPoolDropped, GoIdent: "CommitHistoryPoolDropped", Kind: PortScene, Description: "CommitHistory Pool dropped a segment to stay within the node-wide cap"},
+	{Name: CommitHistoryAgeEmptied, GoIdent: "CommitHistoryAgeEmptied", Kind: PortScene, Description: "CommitHistory Pool Trim finished with no applied segment in any member of the pool"},
 }
 
 // retired holds the names that entries of the registry had before, and that

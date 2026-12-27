@@ -98,10 +98,67 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	if run.waits {
 		l.plan = l.plan.WithAged()
 	}
+	if run.noStraddles {
+		l.plan = withoutStraddles(l.plan)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, removedWALDir), 0o755); err != nil {
 		return nil, fmt.Errorf("make the directory of the removed WAL segments: %w", err)
 	}
 	return l, nil
+}
+
+// withoutStraddles replaces each interactive Transaction that stays open while
+// other requests commit with those requests, recursively: each
+// BetweenStraddle and BetweenForced Transaction, and each planned BetweenPlain
+// barrier around a DDL op. It also drops the replay that AddKeys pairs with a
+// removed Transaction by its idempotency key, as the replay would otherwise run
+// alone as a planned Transaction. All other requests keep their order,
+// including each inner ALTER and its planned TX_CONFLICT expectation.
+func withoutStraddles(plan workload.TxLoad) workload.TxLoad {
+	removed := map[string]bool{}
+	var unwrap func(ops []workload.TxOp) []workload.TxOp
+	unwrap = func(ops []workload.TxOp) []workload.TxOp {
+		var out []workload.TxOp
+		for _, op := range ops {
+			if tx, ok := op.Transaction(); ok {
+				key, keyed := tx.Idempotency.Get()
+				if keyed && removed[key.Key] {
+					continue
+				}
+				if cont, ok := tx.Continuation.Get(); ok {
+					if btw, ok := cont.Between.Get(); ok {
+						unwrapPlain := op.Planned && op.FailsWith == ""
+						if inner := btw.Match(workload.TxBetweenCases[[]workload.TxOp]{
+							FenceRace: func(workload.BetweenFenceRace) []workload.TxOp { return nil },
+							Forced:    func(b workload.BetweenForced) []workload.TxOp { return append([]workload.TxOp{b.First}, b.More...) },
+							Straddle:  func(b workload.BetweenStraddle) []workload.TxOp { return append([]workload.TxOp{b.First}, b.More...) },
+							Plain: func(b workload.BetweenPlain) []workload.TxOp {
+								if !unwrapPlain {
+									return nil
+								}
+								return append([]workload.TxOp{b.First}, b.More...)
+							},
+						}); len(inner) > 0 {
+							if keyed {
+								removed[key.Key] = true
+							}
+							out = append(out, unwrap(inner)...)
+							continue
+						}
+					}
+				}
+			}
+			out = append(out, op)
+		}
+		return out
+	}
+	workers := make([]workload.TxWorker, len(plan.Workers))
+	for i, w := range plan.Workers {
+		w.Ops = unwrap(w.Ops)
+		workers[i] = w
+	}
+	plan.Workers = workers
+	return plan
 }
 
 // runServerRun runs the lives of run in the directory dir, and checks the

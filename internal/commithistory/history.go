@@ -183,13 +183,17 @@ type CommitHistory struct {
 }
 
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
-// is floor, configured with MaxHistoryBytes (overridable by testport in
-// test-only builds), Window, SegmentSpan, and clock.Monotonic unless opts
+// is floor, configured with MaxHistoryBytes and Window (both overridable by
+// testport in test-only builds), SegmentSpan, and clock.Monotonic unless opts
 // override them.
 func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
+	window := Window
+	if w := historyWindowOverride(); w > 0 {
+		window = w
+	}
 	cfg := config{
 		maxBytes: testport.WatchHistoryBudget(MaxHistoryBytes),
-		window:   Window,
+		window:   window,
 		segSpan:  SegmentSpan,
 		now:      clock.Monotonic,
 	}
@@ -330,9 +334,10 @@ func (c *CommitHistory) compactEmptyPendingLocked() {
 
 func (c *CommitHistory) trimExpiredLocked(now time.Time) {
 	dropped := 0
+	skipLimited := defectHistoryDropSkipsLimited()
 	for dropped < len(c.segments) && now.Sub(c.segments[dropped].lastAt) > c.window {
 		maxLSN := c.segments[dropped].maxLSN
-		if !c.segments[dropped].empty() {
+		if !skipLimited && !c.segments[dropped].empty() {
 			c.conflict.limited = max(c.conflict.limited, maxLSN)
 			c.watchOnly.limited = max(c.watchOnly.limited, maxLSN)
 			c.backfill.limited = max(c.backfill.limited, maxLSN)
@@ -345,11 +350,11 @@ func (c *CommitHistory) trimExpiredLocked(now time.Time) {
 	}
 }
 
-func (c *CommitHistory) dropOldestLocked(applied bool) {
+func (c *CommitHistory) dropOldestLocked(applied, skipLimited bool) {
 	if applied {
 		seg := c.segments[0]
 		c.appliedKeyBytes -= seg.keyBytes
-		if !seg.empty() {
+		if !skipLimited && !seg.empty() {
 			c.conflict.limited = max(c.conflict.limited, seg.maxLSN)
 			c.watchOnly.limited = max(c.watchOnly.limited, seg.maxLSN)
 			c.backfill.limited = max(c.backfill.limited, seg.maxLSN)
@@ -359,7 +364,7 @@ func (c *CommitHistory) dropOldestLocked(applied bool) {
 	}
 	ps := c.pending[0]
 	c.pendingKeyBytes -= ps.keyBytes
-	if ps.rangeCount > 0 {
+	if !skipLimited && ps.rangeCount > 0 {
 		c.conflict.limited = max(c.conflict.limited, ps.maxLSN)
 		c.backfill.limited = max(c.backfill.limited, ps.maxLSN)
 	}
@@ -373,7 +378,7 @@ func (c *CommitHistory) evictToBudgetLocked() {
 		if !hasApplied && !hasPending {
 			break
 		}
-		c.dropOldestLocked(hasApplied && (!hasPending || c.segments[0].maxLSN <= c.pending[0].maxLSN))
+		c.dropOldestLocked(hasApplied && (!hasPending || c.segments[0].maxLSN <= c.pending[0].maxLSN), false)
 	}
 }
 

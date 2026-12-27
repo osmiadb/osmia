@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 type skipLog struct {
@@ -54,8 +55,7 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		base := clk.Now()
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 
 		var (
 			paused   atomic.Bool
@@ -154,8 +154,7 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		base := clk.Now()
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 
 		tbl := makeTestTable(20, "shared_t", false)
 		dead := base.Add(-5 * time.Second)
@@ -262,8 +261,7 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 
 		tbl := makeTestTable(30, "t", true)
 		tnA := keyspace.ForTenant(1, "a")
@@ -364,8 +362,7 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		base := clk.Now()
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 
 		tbl := makeTestTable(40, "idle", false)
 		due := base.Add(15 * time.Second)
@@ -432,6 +429,7 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 func TestRunnerNoOverlapPerShard(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
+		// The free mode, so that the steps run on goroutines and could overlap.
 		ex := background.New(background.Options{Clock: clk})
 		defer func() { _ = ex.Close() }()
 
@@ -479,8 +477,7 @@ func TestRunnerNoOverlapPerShard(t *testing.T) {
 func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 
 		var listCalls atomic.Int32
 		var hasTable atomic.Bool
@@ -537,8 +534,7 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 func TestRunnerRetriesAfterChunkError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 		tbl := makeTestTable(70, "err_tbl", false)
 		var calls atomic.Int32
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -583,8 +579,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			base := clk.Now()
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			var paused atomic.Bool
 			due := base.Add(15 * time.Second)
 			tbl := makeTestTable(71, "pz", false)
@@ -624,8 +619,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 	t.Run("held_at_commit", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			tbl := makeTestTable(72, "held", false)
 			var calls int
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -673,8 +667,7 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		base := clk.Now()
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 		tbl := makeTestTable(73, "sd", false)
 		past := base.Add(-2 * time.Hour)
 		future := base.Add(30 * time.Minute)
@@ -741,8 +734,7 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 		tbl := makeTestTable(74, "tl", false)
 		committed := map[string]bool{}
 		var reportErrs, scans int
@@ -799,8 +791,7 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 		hot := makeTestTable(75, "hot", false)
 		cold := makeTestTable(76, "cold", false)
 		var coldRuns, hotRuns int
@@ -854,8 +845,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 	t.Run("coalesce_data_wakes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			tbl := makeTestTable(78, "coal", false)
 			var runs atomic.Int32
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -918,8 +908,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 	t.Run("catalog_dirty_restored_on_list_error", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			tbl := makeTestTable(79, "dirty", false)
 			var listCalls atomic.Int32
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -960,8 +949,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 func TestRunnerConflictingTenantDoesNotStarveOtherTenants(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk})
-		defer func() { _ = ex.Close() }()
+		ex := backgroundtest.New(t, clk)
 		hot, cold := keyspace.ForTenant(1, "a"), keyspace.ForTenant(1, "b")
 		hotN, coldN := 0, 0
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -1006,8 +994,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 	t.Run("empty_too_large_shrinks_to_one", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			var gotCaps []int
 			var errs int
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -1042,8 +1029,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 	t.Run("scan_too_large_halves_and_skips_bad_pk", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			var gotCaps []int
 			var errs int
 			var later bool
@@ -1092,8 +1078,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			base := clk.Now()
 			due := base.Add(time.Hour)
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			var errs int
 			var later bool
 			var pass int
@@ -1147,8 +1132,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 	t.Run("retry_group_keeps_remaining_keys_when_not_reached_end", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			committed := map[string]bool{}
 			step := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -1210,8 +1194,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			base := clk.Now()
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			due := base.Add(10 * time.Second)
 			calls := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -1258,8 +1241,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			base := clk.Now()
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			due := base.Add(20 * time.Millisecond)
 			calls := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -1307,14 +1289,16 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			base := clk.Now()
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			due := base.Add(20 * time.Millisecond)
+			// The leader time moves apart from the clock of the executor, so
+			// that no timer of the executor races with the data wake below.
+			leaderNow := base
 			calls := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
+				Now:                func() time.Time { return leaderNow },
 				ShardLeading:       func(ids.ShardID) bool { return true },
 				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
 				IsDiskFull:         func() bool { return false },
@@ -1329,12 +1313,12 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 					calls++
 					if calls <= 2 {
 						return queryprocessor.TTLChunkCommitted{
-							LeaderNow:          clk.Now(),
+							LeaderNow:          leaderNow,
 							NextFutureDeadline: opt.Some(due),
 							ReachedEnd:         true,
 						}, nil
 					}
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{LeaderNow: leaderNow, ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1346,10 +1330,8 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			if calls != 2 {
 				t.Fatalf("calls after first data wake = %d, want 2", calls)
 			}
-			// Advance to 20ms (still inside 100ms coalesce window, but due is now reached).
-			if _, err := clk.Advance(20 * time.Millisecond); err != nil {
-				t.Fatal(err)
-			}
+			// The deadline is due while the 100ms coalesce window is still open.
+			leaderNow = due
 			r.WakeAllData(true)
 			ex.RunUntilQuiet()
 			if calls != 3 {
@@ -1513,8 +1495,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 	t.Run("shared_data_size_retry_tail_and_retry_missing_last_pk", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			committed := map[string]bool{}
 			step := 0
 			errs := 0
@@ -1568,8 +1549,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			step := 0
 			errs := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
@@ -1612,8 +1592,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 	t.Run("scan_cap_ladder_reset_and_retry_clears_cap_and_after", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			step := 0
 			var gotCaps []int
 			var retryHasCap, retryHasAfter bool
@@ -1697,8 +1676,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 		// set, so the retry request itself must clear MaxScanRows.
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			ex := background.New(background.Options{Clock: clk})
-			defer func() { _ = ex.Close() }()
+			ex := backgroundtest.New(t, clk)
 			step := 0
 			var retryHasCap bool
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })

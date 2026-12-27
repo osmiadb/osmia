@@ -175,6 +175,9 @@ func TestTheNodeAccountsItsMemtablesAndChunkCache(t *testing.T) {
 			// A query with no tenant binds on the Meta processor, and no
 			// Data Shard binds for it.
 			beforeMeta := n.memory.Used(memlimit.PlanCache)
+			if beforeMeta <= 0 {
+				t.Fatalf("Used(PlanCache) before meta query = %d, want > 0", beforeMeta)
+			}
 			if err := p.Query(t.Context(), tenant.Key{}, "SELECT 1 AS meta_bound", nil, &collectRows{}); err != nil {
 				t.Fatal(err)
 			}

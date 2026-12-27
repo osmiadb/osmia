@@ -74,26 +74,54 @@ func testIdentity(t testing.TB, db ids.DatabaseID, num ids.HistoryNumber, h byte
 	return dh
 }
 
+func testDestinationID(t testing.TB, b byte) backupfmt.DestinationID {
+	t.Helper()
+	return backupfmt.DestinationIDOf(testItemID(t, b))
+}
+
 func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 0x01)}
 	h2 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 0x02)}
 	h3 := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 0x01)}
+	dest := testDestinationID(t, 0xab)
+	otherDest := testDestinationID(t, 0xcd)
 	sum := sha256.Sum256([]byte("payload"))
 	var wantHash [16]byte
 	copy(wantHash[:], sum[:16])
 
-	itemKey, err := backupfmt.ItemKey(7)
+	firstKey := backupfmt.FirstItemKey()
+	if firstKey.String() != "log/00000000000000000001" {
+		t.Fatalf("FirstItemKey() = %q, want log/00000000000000000001", firstKey.String())
+	}
+	if parsed, ok := backupfmt.ParseLogItemKey(firstKey); !ok || parsed.Index != 1 || parsed.Destination.IsSome() {
+		t.Fatalf("ParseLogItemKey(first) = %+v, %t; want index 1 with no destination", parsed, ok)
+	}
+	if k1, err := backupfmt.ItemKey(1, dest); err != nil || k1 != firstKey {
+		t.Fatalf("ItemKey(1, dest) = %q, %v; want %q", k1.String(), err, firstKey.String())
+	}
+	if rt, err := backupfmt.ParseObjectKey(firstKey.String()); err != nil || rt != firstKey {
+		t.Fatalf("ParseObjectKey(%q) = %q, %v", firstKey.String(), rt.String(), err)
+	}
+
+	itemKey, err := backupfmt.ItemKey(7, dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if idx, ok := backupfmt.ItemIndex(itemKey); !ok || idx != 7 {
-		t.Fatalf("ItemIndex(%q) = %d, %t; want 7, true", itemKey.String(), idx, ok)
+	wantItemKey := "log/00000000000000000007-" + dest.String()
+	if itemKey.String() != wantItemKey {
+		t.Fatalf("ItemKey(7, dest) = %q, want %q", itemKey.String(), wantItemKey)
+	}
+	if parsed, ok := backupfmt.ParseLogItemKey(itemKey); !ok || parsed.Index != 7 || !reflect.DeepEqual(parsed.Destination, opt.Some(dest)) {
+		t.Fatalf("ParseLogItemKey(%q) = %+v, %t; want index 7 dest %s", itemKey.String(), parsed, ok, dest.String())
 	}
 	if rt, err := backupfmt.ParseObjectKey(itemKey.String()); err != nil || rt != itemKey {
 		t.Fatalf("ParseObjectKey(%q) = %q, %v", itemKey.String(), rt.String(), err)
 	}
+	if parsedDest, err := backupfmt.ParseDestinationID(dest.String()); err != nil || parsedDest != dest {
+		t.Fatalf("ParseDestinationID(%q) = %v, %v; want %v", dest.String(), parsedDest, err, dest)
+	}
 
-	commitKey, err := backupfmt.CommitKey(h1, 42)
+	commitKey, err := backupfmt.CommitKey(dest, h1, 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,11 +132,11 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if !ok {
 		t.Fatalf("ParseHistoryObject(%q) failed", commitKey.String())
 	}
-	if want := (backupfmt.CommitObject{History: h1, Seq: 42}); parsedCommit != want {
+	if want := (backupfmt.CommitObject{Destination: dest, History: h1, Seq: 42}); parsedCommit != want {
 		t.Fatalf("ParseHistoryObject(commit) = %+v, want %+v", parsedCommit, want)
 	}
 
-	walKey, err := backupfmt.WALKey(h1, 9, 3, 11, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 9, 3, 11, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,11 +147,11 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if !ok {
 		t.Fatalf("ParseHistoryObject(%q) failed", walKey.String())
 	}
-	if want := (backupfmt.WALObject{History: h1, Seq: 9, Boot: 3, N: 11, Hash: wantHash}); parsedWAL != want {
+	if want := (backupfmt.WALObject{Destination: dest, History: h1, Seq: 9, Boot: 3, N: 11, Hash: wantHash}); parsedWAL != want {
 		t.Fatalf("ParseHistoryObject(wal) = %+v, want %+v", parsedWAL, want)
 	}
 
-	fileKey, err := backupfmt.FileKey(h1, 3, "shard_2", 12, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 3, "shard_2", 12, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,19 +162,37 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	if !ok {
 		t.Fatalf("ParseHistoryObject(%q) failed", fileKey.String())
 	}
-	if want := (backupfmt.FileObject{History: h1, Boot: 3, Shard: "shard_2", N: 12, Hash: wantHash}); parsedFile != want {
+	if want := (backupfmt.FileObject{Destination: dest, History: h1, Boot: 3, Shard: "shard_2", N: 12, Hash: wantHash}); parsedFile != want {
 		t.Fatalf("ParseHistoryObject(file) = %+v, want %+v", parsedFile, want)
 	}
 
+	// DestinationPrefix and HistoryPrefix scope objects cleanly per destination and history.
+	destPfx := backupfmt.DestinationPrefix(dest)
+	if destPfx != "h/"+dest.String()+"/" {
+		t.Fatalf("DestinationPrefix = %q, want %q", destPfx, "h/"+dest.String()+"/")
+	}
+	histPfx := backupfmt.HistoryPrefix(dest, h1)
+	if histPfx != destPfx+"00000000000000000001-"+h1.ID.String()+"/" {
+		t.Fatalf("HistoryPrefix = %q", histPfx)
+	}
+	for _, k := range []backupfmt.ObjectKey{commitKey, walKey, fileKey} {
+		if !strings.HasPrefix(k.String(), destPfx) || !strings.HasPrefix(k.String(), histPfx) {
+			t.Errorf("key %q missing prefix %q or %q", k.String(), destPfx, histPfx)
+		}
+		if strings.HasPrefix(k.String(), backupfmt.DestinationPrefix(otherDest)) {
+			t.Errorf("key %q matched other destination prefix", k.String())
+		}
+	}
+
 	// AfterHistory orders strictly after h1's objects and before h2 and h3.
-	after := backupfmt.AfterHistory(h1)
+	after := backupfmt.AfterHistory(dest, h1)
 	for _, k := range []backupfmt.ObjectKey{commitKey, walKey, fileKey} {
 		if k.String() >= after {
 			t.Errorf("key %q is not before AfterHistory %q", k.String(), after)
 		}
 	}
 	for _, next := range []backupfmt.HistoryRef{h2, h3} {
-		k, err := backupfmt.CommitKey(next, 1)
+		k, err := backupfmt.CommitKey(dest, next, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,44 +202,75 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 	}
 
 	// Invalid constructors.
-	if _, err := backupfmt.ItemKey(0); err == nil {
-		t.Error("ItemKey(0) succeeded")
+	if _, err := backupfmt.ItemKey(0, dest); err == nil {
+		t.Error("ItemKey(0, dest) succeeded")
 	}
-	if _, err := backupfmt.CommitKey(backupfmt.HistoryRef{}, 1); err == nil {
+	if _, err := backupfmt.ItemKey(1, backupfmt.DestinationID{}); err == nil {
+		t.Error("ItemKey(1, zero) succeeded")
+	}
+	if _, err := backupfmt.ItemKey(2, backupfmt.DestinationID{}); err == nil {
+		t.Error("ItemKey(2, zero) succeeded")
+	}
+	if _, err := backupfmt.CommitKey(backupfmt.DestinationID{}, h1, 1); err == nil {
+		t.Error("CommitKey accepted zero DestinationID")
+	}
+	if _, err := backupfmt.CommitKey(dest, backupfmt.HistoryRef{}, 1); err == nil {
 		t.Error("CommitKey accepted zero HistoryRef")
 	}
-	if _, err := backupfmt.CommitKey(h1, 0); err == nil {
+	if _, err := backupfmt.CommitKey(dest, h1, 0); err == nil {
 		t.Error("CommitKey accepted seq 0")
 	}
-	if _, err := backupfmt.WALKey(h1, 0, 1, 1, sum); err == nil {
+	if _, err := backupfmt.WALKey(backupfmt.DestinationID{}, h1, 1, 1, 1, sum); err == nil {
+		t.Error("WALKey accepted zero DestinationID")
+	}
+	if _, err := backupfmt.WALKey(dest, h1, 0, 1, 1, sum); err == nil {
 		t.Error("WALKey accepted seq 0")
 	}
-	if _, err := backupfmt.WALKey(h1, 1, 0, 1, sum); err == nil {
+	if _, err := backupfmt.WALKey(dest, h1, 1, 0, 1, sum); err == nil {
 		t.Error("WALKey accepted boot 0")
 	}
-	if _, err := backupfmt.WALKey(h1, 1, 1, 0, sum); err == nil {
+	if _, err := backupfmt.WALKey(dest, h1, 1, 1, 0, sum); err == nil {
 		t.Error("WALKey accepted object seq 0")
 	}
-	if _, err := backupfmt.FileKey(h1, 0, "meta", 1, sum); err == nil {
+	if _, err := backupfmt.FileKey(backupfmt.DestinationID{}, h1, 1, "meta", 1, sum); err == nil {
+		t.Error("FileKey accepted zero DestinationID")
+	}
+	if _, err := backupfmt.FileKey(dest, h1, 0, "meta", 1, sum); err == nil {
 		t.Error("FileKey accepted boot 0")
 	}
-	if _, err := backupfmt.FileKey(h1, 1, "bad", 1, sum); err == nil {
+	if _, err := backupfmt.FileKey(dest, h1, 1, "bad", 1, sum); err == nil {
 		t.Error("FileKey accepted bad shard")
 	}
-	if _, err := backupfmt.FileKey(h1, 1, "meta", 0, sum); err == nil {
+	if _, err := backupfmt.FileKey(dest, h1, 1, "meta", 0, sum); err == nil {
 		t.Error("FileKey accepted object seq 0")
 	}
 
-	h1Prefix := backupfmt.HistoryIndexPrefix(1) + h1.ID.String()
+	h1Prefix := backupfmt.HistoryIndexPrefix(dest, 1) + h1.ID.String()
 	zeroHash := strings.Repeat("0", 32)
 	hHex := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 0xab)}
 	invalid := []string{
 		"log/00000000000000000000",
 		"log/1",
 		"log/00000000000000000001x",
-		"h/00000000000000000000-" + h1.ID.String() + "/main/c/00000000000000000001",
-		"h/00000000000000000001-" + zeroHash + "/main/c/00000000000000000001",
-		"h/00000000000000000001-" + strings.ToUpper(hHex.ID.String()) + "/main/c/00000000000000000001",
+		"log/00000000000000000001-" + dest.String(),
+		"log/00000000000000000001-",
+		"log/00000000000000000002",
+		"log/00000000000000000002-",
+		"log/00000000000000000002-" + zeroHash,
+		"log/00000000000000000002-" + strings.ToUpper(dest.String()),
+		"log/00000000000000000002-" + dest.String()[:31],
+		"log/00000000000000000002-" + dest.String() + "0",
+		"log/00000000000000000002-" + dest.String() + "x",
+		"log/00000000000000000002-" + dest.String() + "-extra",
+		"log/2-" + dest.String(),
+		"log/00000000000000000000-" + dest.String(),
+		"h/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + zeroHash + "/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + strings.ToUpper(dest.String()) + "/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + dest.String()[:31] + "/00000000000000000001-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + dest.String() + "/00000000000000000000-" + h1.ID.String() + "/main/c/00000000000000000001",
+		"h/" + dest.String() + "/00000000000000000001-" + zeroHash + "/main/c/00000000000000000001",
+		"h/" + dest.String() + "/00000000000000000001-" + strings.ToUpper(hHex.ID.String()) + "/main/c/00000000000000000001",
 		h1Prefix + "/main/c/00000000000000000000",
 		h1Prefix + "/main/w/00000000000000000000-00000000000000000001-00000000000000000001-" + zeroHash,
 		h1Prefix + "/main/w/00000000000000000001-00000000000000000000-00000000000000000001-" + zeroHash,
@@ -204,7 +281,9 @@ func TestLedgerKeyConstructorsAndParsing(t *testing.T) {
 		h1Prefix + "/f/00000000000000000001/bad/00000000000000000001-" + zeroHash,
 		h1Prefix + "/unknown/foo",
 		"h/no-slash",
-		"h/nosdash/main/c/00000000000000000001",
+		"h/" + dest.String(),
+		"h/" + dest.String() + "/no-slash",
+		"h/" + dest.String() + "/nosdash/main/c/00000000000000000001",
 	}
 	for _, bad := range invalid {
 		if got, err := backupfmt.ParseObjectKey(bad); err == nil {
@@ -230,6 +309,24 @@ func TestLedgerIDConstructorsRejectZeroAndBadLength(t *testing.T) {
 	if _, err := backupfmt.ItemIDFromBytes(zeros16[:15]); err == nil {
 		t.Error("ItemIDFromBytes(15) succeeded")
 	}
+	if _, err := backupfmt.DestinationIDFromBytes(zeros16); err == nil {
+		t.Error("DestinationIDFromBytes(zeros) succeeded")
+	}
+	if _, err := backupfmt.DestinationIDFromBytes(zeros16[:15]); err == nil {
+		t.Error("DestinationIDFromBytes(15) succeeded")
+	}
+	for _, bad := range []string{
+		"",
+		strings.Repeat("0", 32),
+		strings.Repeat("A", 32),
+		strings.Repeat("a", 31),
+		strings.Repeat("a", 33),
+		strings.Repeat("a", 31) + "z",
+	} {
+		if _, err := backupfmt.ParseDestinationID(bad); err == nil {
+			t.Errorf("ParseDestinationID(%q) succeeded", bad)
+		}
+	}
 	if _, err := backupfmt.ProcessIDFromBytes(zeros16); err == nil {
 		t.Error("ProcessIDFromBytes(zeros) succeeded")
 	}
@@ -246,13 +343,15 @@ func TestLedgerIDConstructorsRejectZeroAndBadLength(t *testing.T) {
 
 func TestBaseFileObjectRoundTripAndValidation(t *testing.T) {
 	dbID := testDBID(t)
+	dest := testDestinationID(t, 1)
+	otherDest := testDestinationID(t, 2)
 	h := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
 	sum := sha256.Sum256([]byte("kv"))
-	fileKey, err := backupfmt.FileKey(h, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h, 1, 1, 1, sum)
+	walKey, err := backupfmt.WALKey(dest, h, 1, 1, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,20 +379,96 @@ func TestBaseFileObjectRoundTripAndValidation(t *testing.T) {
 	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
 		t.Error("EncodeBaseManifest accepted marker key in BaseFile.Object")
 	}
+	otherShardKey, err := backupfmt.FileKey(dest, h, 1, "global", 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.Files = []backupfmt.BaseFile{{Path: "kv/MANIFEST", SHA256: sum, Size: 2, Object: opt.Some(otherShardKey)}}
+	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
+		t.Error("EncodeBaseManifest accepted file key of another shard")
+	}
+	otherSum := sha256.Sum256([]byte("other"))
+	otherHashKey, err := backupfmt.FileKey(dest, h, 1, "meta", 1, otherSum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.Files = []backupfmt.BaseFile{{Path: "kv/MANIFEST", SHA256: sum, Size: 2, Object: opt.Some(otherHashKey)}}
+	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
+		t.Error("EncodeBaseManifest accepted file key with mismatched hash")
+	}
+	otherDestKey, err := backupfmt.FileKey(otherDest, h, 1, "meta", 2, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.Files = []backupfmt.BaseFile{
+		{Path: "kv/000001.sst", SHA256: sum, Size: 2, Object: opt.Some(fileKey)},
+		{Path: "kv/MANIFEST", SHA256: sum, Size: 2, Object: opt.Some(otherDestKey)},
+	}
+	if _, err := backupfmt.EncodeBaseManifest(bad); err == nil {
+		t.Error("EncodeBaseManifest accepted files from different destinations")
+	}
+	rawBad, err := proto.Marshal(&internalv1.BaseManifest{
+		ManifestVersion: backupfmt.ManifestVersion,
+		DatabaseId:      dbIDBytes(dbID),
+		ShardId:         "meta",
+		CheckpointLsn:   5,
+		Files:           []*internalv1.BaseFile{{Path: "kv/MANIFEST", Sha256: sum[:], Size: 2, Object: otherShardKey.String()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backupfmt.DecodeBaseManifest(rawBad); err == nil {
+		t.Error("DecodeBaseManifest accepted file key of another shard")
+	}
+	rawBadHash, err := proto.Marshal(&internalv1.BaseManifest{
+		ManifestVersion: backupfmt.ManifestVersion,
+		DatabaseId:      dbIDBytes(dbID),
+		ShardId:         "meta",
+		CheckpointLsn:   5,
+		Files:           []*internalv1.BaseFile{{Path: "kv/MANIFEST", Sha256: sum[:], Size: 2, Object: otherHashKey.String()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backupfmt.DecodeBaseManifest(rawBadHash); err == nil {
+		t.Error("DecodeBaseManifest accepted file key with mismatched hash")
+	}
+	rawBadDest, err := proto.Marshal(&internalv1.BaseManifest{
+		ManifestVersion: backupfmt.ManifestVersion,
+		DatabaseId:      dbIDBytes(dbID),
+		ShardId:         "meta",
+		CheckpointLsn:   5,
+		Files: []*internalv1.BaseFile{
+			{Path: "kv/000001.sst", Sha256: sum[:], Size: 2, Object: fileKey.String()},
+			{Path: "kv/MANIFEST", Sha256: sum[:], Size: 2, Object: otherDestKey.String()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backupfmt.DecodeBaseManifest(rawBadDest); err == nil {
+		t.Error("DecodeBaseManifest accepted files from different destinations")
+	}
+}
+
+func dbIDBytes(id ids.DatabaseID) []byte {
+	b := id.Bytes()
+	return b[:]
 }
 
 func TestLedgerCodecsRoundTrip(t *testing.T) {
 	dbID := testDBID(t)
+	dest := testDestinationID(t, 1)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
 	h2 := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 2)}
 	id1 := testIdentity(t, dbID, 1, 1)
 	id2 := testIdentity(t, dbID, 2, 2)
 	sum := sha256.Sum256([]byte("obj"))
-	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 2, 1, 2, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,11 +511,13 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 
 	commits := []backupfmt.Commit{
 		{
-			Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1),
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1),
 			CutTime: 0, Restorable: false, Bases: backupfmt.NoBases{}, Nonce: testNonce(t, 1),
 		},
 		{
-			Place: backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(cid1),
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(cid1),
 			BootSeq: 1, BootID: testProcessID(t, 1), CutTime: -5, Restorable: true,
 			Ends: []backupfmt.ShardEnd{{ShardID: "meta", LSN: 0, WalBytesSinceBase: 0, HoleLSN: opt.Some(logentry.LSN(0))}},
 			WAL: []backupfmt.CommitWAL{
@@ -355,7 +532,8 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 			Nonce: testNonce(t, 2),
 		},
 		{
-			Place: backupfmt.Place{History: 1, Seq: 3}, PreviousCommitID: opt.Some(cid1),
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 3}, PreviousCommitID: opt.Some(cid1),
 			BootSeq: 1, BootID: testProcessID(t, 1), CutTime: 50, Restorable: false,
 			LastRestorable: opt.Some(backupfmt.Place{History: 1, Seq: 2}),
 			Bases:          backupfmt.BasesAt{Seq: 2},
@@ -374,15 +552,16 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 	}
 
 	rec := backupfmt.BackupRecord{
+		Version: backupfmt.BackupRecordVersion,
 		Histories: []backupfmt.LocalHistory{{
 			URL:           "file:///backup",
+			DestinationID: opt.Some(backupfmt.DestinationIDOf(items[0].ItemID())),
 			LastItem:      opt.Some(backupfmt.KnownItem{Index: 1, Item: items[0]}),
 			PendingItem:   opt.Some(items[1].(backupfmt.StartItem)),
 			LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 2, ID: cid1}),
 			SentCommitIDs: []backupfmt.CommitID{cid1},
 		}},
-		Source:   opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h2, Cut: cut}),
-		Takeover: true,
+		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h2, Cut: cut}),
 	}
 	recBytes, err := backupfmt.EncodeBackupRecord(rec)
 	if err != nil {
@@ -397,6 +576,8 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	dbID := testDBID(t)
 	dbBytes := dbID.Bytes()
+	dest := testDestinationID(t, 1)
+	otherDest := testDestinationID(t, 2)
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
 	h1Bytes := h1.ID.Bytes()
 	idBytes := testItemID(t, 1).Bytes()
@@ -404,11 +585,19 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	nonceBytes := testNonce(t, 1).Bytes()
 	cid := testCommitID(t, "c1").Bytes()
 	sum := sha256.Sum256([]byte("obj"))
-	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 1, "meta", 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 2, 1, 2, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDestFileKey, err := backupfmt.FileKey(otherDest, h1, 1, "global", 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDestWALKey, err := backupfmt.WALKey(otherDest, h1, 2, 1, 3, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,9 +683,14 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		})
 	}
 
+	otherShardFileKey, err := backupfmt.FileKey(dest, h1, 1, "global", 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
 	validCommit := func() *internalv1.LedgerCommit {
 		return &internalv1.LedgerCommit{
-			Place: &internalv1.LogPlace{History: 1, Seq: 2}, PreviousCommitId: cid[:],
+			Version: 1,
+			Place:   &internalv1.LogPlace{History: 1, Seq: 2}, PreviousCommitId: cid[:],
 			BootSeq: 1, BootId: bootBytes[:], CutTimeUnixNano: new(int64(10)),
 			Restorable: new(true),
 			Ends:       []*internalv1.ShardEnd{{ShardId: "meta", Lsn: new(uint64(1)), WalBytesSinceBase: new(uint64(0))}},
@@ -510,15 +704,63 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		}
 	}
 	for name, mut := range map[string]func(*internalv1.LedgerCommit){
-		"missing place":           func(m *internalv1.LedgerCommit) { m.Place = nil },
-		"missing prev commit ID":  func(m *internalv1.LedgerCommit) { m.PreviousCommitId = nil },
-		"seq 1 with prev ID":      func(m *internalv1.LedgerCommit) { m.Place.Seq = 1 },
-		"missing boot_seq":        func(m *internalv1.LedgerCommit) { m.BootSeq = 0 },
-		"boot_seq > seq":          func(m *internalv1.LedgerCommit) { m.BootSeq = 3 },
-		"missing boot_id":         func(m *internalv1.LedgerCommit) { m.BootId = nil },
-		"missing cut_time":        func(m *internalv1.LedgerCommit) { m.CutTimeUnixNano = nil },
-		"missing restorable":      func(m *internalv1.LedgerCommit) { m.Restorable = nil },
-		"missing nonce":           func(m *internalv1.LedgerCommit) { m.Nonce = nil },
+		"missing version":            func(m *internalv1.LedgerCommit) { m.Version = 0 },
+		"wrong version":              func(m *internalv1.LedgerCommit) { m.Version = 2 },
+		"missing place":              func(m *internalv1.LedgerCommit) { m.Place = nil },
+		"missing prev commit ID":     func(m *internalv1.LedgerCommit) { m.PreviousCommitId = nil },
+		"seq 1 with prev ID":         func(m *internalv1.LedgerCommit) { m.Place.Seq = 1 },
+		"missing boot_seq":           func(m *internalv1.LedgerCommit) { m.BootSeq = 0 },
+		"boot_seq > seq":             func(m *internalv1.LedgerCommit) { m.BootSeq = 3 },
+		"missing boot_id":            func(m *internalv1.LedgerCommit) { m.BootId = nil },
+		"missing cut_time":           func(m *internalv1.LedgerCommit) { m.CutTimeUnixNano = nil },
+		"missing restorable":         func(m *internalv1.LedgerCommit) { m.Restorable = nil },
+		"missing nonce":              func(m *internalv1.LedgerCommit) { m.Nonce = nil },
+		"unset bases":                func(m *internalv1.LedgerCommit) { m.Bases = nil },
+		"unset bases non-restorable": func(m *internalv1.LedgerCommit) { m.Restorable = new(false); m.Bases = nil },
+		"nil no_bases":               func(m *internalv1.LedgerCommit) { m.Bases = &internalv1.LedgerCommit_NoBases{} },
+		"restorable with no_bases": func(m *internalv1.LedgerCommit) {
+			m.Bases = &internalv1.LedgerCommit_NoBases{NoBases: &internalv1.NoBases{}}
+		},
+		"restorable with empty new_state": func(m *internalv1.LedgerCommit) {
+			m.Bases = &internalv1.LedgerCommit_NewState{NewState: &internalv1.BaseState{}}
+		},
+		"non-restorable with empty new_state": func(m *internalv1.LedgerCommit) {
+			m.Restorable = new(false)
+			m.Bases = &internalv1.LedgerCommit_NewState{NewState: &internalv1.BaseState{}}
+		},
+		"base wrong shard": func(m *internalv1.LedgerCommit) { m.GetNewState().Bases[0].Manifest = otherShardFileKey.String() },
+		"base mismatched destination": func(m *internalv1.LedgerCommit) {
+			ns := m.GetNewState()
+			ns.Bases = append(ns.Bases, &internalv1.ShardBase{
+				ShardId: "global", CheckpointLsn: new(uint64(1)), CutTimeUnixNano: new(int64(5)),
+				Manifest: otherDestFileKey.String(), LiveBytes: new(uint64(10)),
+				WalFrom: &internalv1.LogPlace{History: 1, Seq: 1}, TakenAtUnixNano: new(int64(6)),
+			})
+		},
+		"base mismatched destination without wal": func(m *internalv1.LedgerCommit) {
+			m.Wal = nil
+			ns := m.GetNewState()
+			ns.Bases = append(ns.Bases, &internalv1.ShardBase{
+				ShardId: "global", CheckpointLsn: new(uint64(1)), CutTimeUnixNano: new(int64(5)),
+				Manifest: otherDestFileKey.String(), LiveBytes: new(uint64(10)),
+				WalFrom: &internalv1.LogPlace{History: 1, Seq: 1}, TakenAtUnixNano: new(int64(6)),
+			})
+		},
+		"wal and base different destinations": func(m *internalv1.LedgerCommit) {
+			k, err := backupfmt.FileKey(otherDest, h1, 1, "meta", 1, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.GetNewState().Bases[0].Manifest = k.String()
+		},
+		"wal mismatched destination": func(m *internalv1.LedgerCommit) {
+			m.Wal = append(m.Wal, &internalv1.CommitWal{ShardId: "global", FirstLsn: 1, LastLsn: 1, Payload: &internalv1.CommitWal_Object{Object: otherDestWALKey.String()}})
+		},
+		"wal mismatched destination without bases": func(m *internalv1.LedgerCommit) {
+			m.Restorable = new(false)
+			m.Bases = &internalv1.LedgerCommit_NoBases{NoBases: &internalv1.NoBases{}}
+			m.Wal = append(m.Wal, &internalv1.CommitWal{ShardId: "global", FirstLsn: 1, LastLsn: 1, Payload: &internalv1.CommitWal_Object{Object: otherDestWALKey.String()}})
+		},
 		"last_restorable >= self": func(m *internalv1.LedgerCommit) { m.LastRestorable = &internalv1.LogPlace{History: 1, Seq: 2} },
 		"end missing lsn":         func(m *internalv1.LedgerCommit) { m.Ends[0].Lsn = nil },
 		"end missing wal_bytes":   func(m *internalv1.LedgerCommit) { m.Ends[0].WalBytesSinceBase = nil },
@@ -529,14 +771,14 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		},
 		"wal wrong history index": func(m *internalv1.LedgerCommit) {
 			wrongHist := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(t, 2)}
-			k, err := backupfmt.WALKey(wrongHist, 2, 1, 2, sum)
+			k, err := backupfmt.WALKey(dest, wrongHist, 2, 1, 2, sum)
 			if err != nil {
 				t.Fatal(err)
 			}
 			m.Wal[0].Payload = &internalv1.CommitWal_Object{Object: k.String()}
 		},
 		"wal wrong seq": func(m *internalv1.LedgerCommit) {
-			k, err := backupfmt.WALKey(h1, 3, 1, 2, sum)
+			k, err := backupfmt.WALKey(dest, h1, 3, 1, 2, sum)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -566,28 +808,175 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		})
 	}
 	if _, err := backupfmt.EncodeCommit(backupfmt.Commit{
-		Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1), Nonce: testNonce(t, 1),
+		Version: backupfmt.CommitVersion,
+		Place:   backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1), Nonce: testNonce(t, 1),
 	}); err == nil {
 		t.Error("EncodeCommit accepted nil Bases")
 	}
+	encodable := backupfmt.Commit{
+		Version: backupfmt.CommitVersion,
+		Place:   backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(t, 1), Nonce: testNonce(t, 1),
+		Bases: backupfmt.NoBases{},
+	}
+	if _, err := backupfmt.EncodeCommit(encodable); err != nil {
+		t.Fatalf("EncodeCommit: %v", err)
+	}
+	unversioned := encodable
+	unversioned.Version = 0
+	if _, err := backupfmt.EncodeCommit(unversioned); err == nil {
+		t.Error("EncodeCommit accepted version 0")
+	}
+	emptyBases := encodable
+	emptyBases.Bases = backupfmt.NewBases{}
+	if _, err := backupfmt.EncodeCommit(emptyBases); err == nil {
+		t.Error("EncodeCommit accepted empty NewBases")
+	}
+	if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{}); err == nil {
+		t.Error("EncodeBackupRecord accepted version 0")
+	}
 
-	// BackupRecord validation: pending item cannot be a CloseItem; empty URL rejected.
+	// StartItem floor consistency checks.
+	h2Bytes := testHistoryID(t, 2).Bytes()
+	startFloorCases := map[string]struct {
+		index   uint64
+		num     uint64
+		hid     []byte
+		cutSeq  uint64
+		closed  *internalv1.LogPlace
+		oldest  *internalv1.LogPlace
+		wantErr bool
+	}{
+		"index1_no_cut_first":     {index: 1, num: 1, hid: h1Bytes[:], closed: &internalv1.LogPlace{History: 1, Seq: 1}, oldest: &internalv1.LogPlace{History: 1, Seq: 1}, wantErr: false},
+		"index1_no_cut_past1":     {index: 1, num: 1, hid: h1Bytes[:], closed: &internalv1.LogPlace{History: 1, Seq: 1}, oldest: &internalv1.LogPlace{History: 1, Seq: 2}, wantErr: true},
+		"index2_no_cut_first":     {index: 2, num: 2, hid: h2Bytes[:], closed: &internalv1.LogPlace{History: 2, Seq: 1}, oldest: &internalv1.LogPlace{History: 2, Seq: 1}, wantErr: false},
+		"index2_no_cut_parent":    {index: 2, num: 2, hid: h2Bytes[:], closed: &internalv1.LogPlace{History: 1, Seq: 1}, oldest: &internalv1.LogPlace{History: 1, Seq: 1}, wantErr: true},
+		"index2_no_cut_past1":     {index: 2, num: 2, hid: h2Bytes[:], closed: &internalv1.LogPlace{History: 2, Seq: 1}, oldest: &internalv1.LogPlace{History: 2, Seq: 2}, wantErr: true},
+		"index2_cut_at_oldest":    {index: 2, num: 2, hid: h2Bytes[:], cutSeq: 3, closed: &internalv1.LogPlace{History: 1, Seq: 1}, oldest: &internalv1.LogPlace{History: 1, Seq: 3}, wantErr: false},
+		"index2_cut_before_old":   {index: 2, num: 2, hid: h2Bytes[:], cutSeq: 3, closed: &internalv1.LogPlace{History: 1, Seq: 1}, oldest: &internalv1.LogPlace{History: 1, Seq: 4}, wantErr: true},
+		"index2_cut_new_first":    {index: 2, num: 2, hid: h2Bytes[:], cutSeq: 3, closed: &internalv1.LogPlace{History: 2, Seq: 1}, oldest: &internalv1.LogPlace{History: 2, Seq: 1}, wantErr: false},
+		"index2_cut_new_past1":    {index: 2, num: 2, hid: h2Bytes[:], cutSeq: 3, closed: &internalv1.LogPlace{History: 2, Seq: 1}, oldest: &internalv1.LogPlace{History: 2, Seq: 2}, wantErr: true},
+		"index2_cut_mixed_parent": {index: 2, num: 2, hid: h2Bytes[:], cutSeq: 3, closed: &internalv1.LogPlace{History: 1, Seq: 1}, oldest: &internalv1.LogPlace{History: 2, Seq: 1}, wantErr: true},
+	}
+	for name, tc := range startFloorCases {
+		t.Run("start_floor/"+name, func(t *testing.T) {
+			m := validStart()
+			m.Number = tc.num
+			m.Current = &internalv1.LogHistory{Index: tc.index, Id: tc.hid}
+			if tc.cutSeq > 0 {
+				m.Cut = &internalv1.LogCut{
+					History: &internalv1.LogHistory{Index: 1, Id: h1Bytes[:]}, Seq: tc.cutSeq,
+					CommitId: cid[:], ToTimeUnixNano: new(int64(1)),
+				}
+			}
+			m.Floor = &internalv1.LogFloor{Closed: tc.closed, Oldest: tc.oldest, OldestTimeUnixNano: new(int64(1))}
+			_, err := backupfmt.DecodeLogItem(marshal(m))
+			if tc.wantErr && err == nil {
+				t.Errorf("DecodeLogItem accepted invalid start floor (%s)", name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("DecodeLogItem rejected valid start floor (%s): %v", name, err)
+			}
+		})
+	}
+
+	// StartItem at index >= 2 must have cut or floor; cut without floor is valid.
+	t.Run("start_index2_without_cut_or_floor", func(t *testing.T) {
+		own := testIdentity(t, dbID, 2, 2)
+		st := backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: testItemID(t, 2), WrittenAt: 10,
+			Identity: own, Current: backupfmt.HistoryRef{Index: 2, ID: own.HistoryID()},
+		}
+		if _, err := backupfmt.EncodeLogItem(st); err == nil {
+			t.Error("EncodeLogItem accepted index 2 start with neither cut nor floor")
+		}
+		raw := validStart()
+		raw.Number = 2
+		raw.Current = &internalv1.LogHistory{Index: 2, Id: h2Bytes[:]}
+		if _, err := backupfmt.DecodeLogItem(marshal(raw)); err == nil {
+			t.Error("DecodeLogItem accepted index 2 start with neither cut nor floor")
+		}
+		// With cut and without floor: valid in both encode and decode.
+		st.Cut = opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(t, "c1"), ToTime: 10})
+		data, err := backupfmt.EncodeLogItem(st)
+		if err != nil {
+			t.Fatalf("EncodeLogItem rejected index 2 start with cut and no floor: %v", err)
+		}
+		if _, err := backupfmt.DecodeLogItem(data); err != nil {
+			t.Fatalf("DecodeLogItem rejected index 2 start with cut and no floor: %v", err)
+		}
+	})
+
+	// BackupRecord validation: version required; pending item cannot be a CloseItem; empty URL rejected.
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{})); err == nil {
+		t.Error("DecodeBackupRecord accepted missing version")
+	}
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{Version: 2})); err == nil {
+		t.Error("DecodeBackupRecord accepted unsupported version")
+	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
 		Histories: []*internalv1.LocalHistory{{Url: "file:///a", PendingItem: validClose()}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted CloseItem as pending item")
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
 		Histories: []*internalv1.LocalHistory{{Url: ""}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted empty URL")
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
-		Histories: []*internalv1.LocalHistory{{Url: "file:///a", LastItem: &internalv1.KnownItem{Index: 0, Item: validStart()}}},
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: idBytes[:], LastItem: &internalv1.KnownItem{Index: 0, Item: validStart()}}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted last item index 0")
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", LastItem: &internalv1.KnownItem{Index: 1, Item: validStart()}}},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted last item without destination_id")
+	}
+	otherIDBytes := testItemID(t, 2).Bytes()
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: otherIDBytes[:], LastItem: &internalv1.KnownItem{Index: 1, Item: validStart()}}},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted mismatched destination_id for item 1")
+	}
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: make([]byte, backupfmt.DestinationIDSize)}},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted zero destination_id")
+	}
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: idBytes[:15]}},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted short destination_id")
+	}
+	later, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: otherIDBytes[:], LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}}},
+	}))
+	if err != nil {
+		t.Fatalf("DecodeBackupRecord rejected distinct destination_id for item 2: %v", err)
+	}
+	// Item 1 also has the ID check, so only a later item shows that the record
+	// needs a destination_id at all.
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}}},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted item 2 without destination_id")
+	}
+	later.Histories[0].DestinationID = opt.None[backupfmt.DestinationID]()
+	if _, err := backupfmt.EncodeBackupRecord(later); err == nil {
+		t.Error("EncodeBackupRecord accepted item 2 without destination_id")
+	}
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
 		Histories: []*internalv1.LocalHistory{{Url: "file:///a", LastCommit: &internalv1.CommitRef{Seq: 0, Id: cid[:]}}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted last commit seq 0")

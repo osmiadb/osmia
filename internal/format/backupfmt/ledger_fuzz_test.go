@@ -12,6 +12,7 @@ import (
 )
 
 func FuzzParseHistoryObject(f *testing.F) {
+	dest := backupfmt.DestinationIDOf(testItemID(f, 1))
 	h := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 0x11)}
 	sum := sha256.Sum256([]byte("obj"))
 	seed := func(k backupfmt.ObjectKey, err error) {
@@ -20,12 +21,15 @@ func FuzzParseHistoryObject(f *testing.F) {
 		}
 		f.Add(k.String())
 	}
-	seed(backupfmt.ItemKey(1))
-	seed(backupfmt.CommitKey(h, 42))
-	seed(backupfmt.WALKey(h, 9, 3, 11, sum))
-	seed(backupfmt.FileKey(h, 3, "meta", 12, sum))
+	seed(backupfmt.FirstItemKey(), nil)
+	seed(backupfmt.ItemKey(2, dest))
+	seed(backupfmt.CommitKey(dest, h, 42))
+	seed(backupfmt.WALKey(dest, h, 9, 3, 11, sum))
+	seed(backupfmt.FileKey(dest, h, 3, "meta", 12, sum))
 	f.Add("")
-	f.Add("h/00000000000000000000-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Add("h/00000000000000000001-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Add("h/00000000000000000000000000000000/00000000000000000001-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Add("h/" + dest.String() + "/00000000000000000000-01000000000000000000000000000000/main/c/00000000000000000001")
 	f.Fuzz(func(t *testing.T, s string) {
 		var key backupfmt.ObjectKey
 		var err error
@@ -43,15 +47,15 @@ func FuzzParseHistoryObject(f *testing.F) {
 		var rebuilt backupfmt.ObjectKey
 		switch o := obj.(type) {
 		case backupfmt.CommitObject:
-			rebuilt, err = backupfmt.CommitKey(o.History, o.Seq)
+			rebuilt, err = backupfmt.CommitKey(o.Destination, o.History, o.Seq)
 		case backupfmt.WALObject:
 			var full [32]byte
 			copy(full[:16], o.Hash[:])
-			rebuilt, err = backupfmt.WALKey(o.History, o.Seq, o.Boot, o.N, full)
+			rebuilt, err = backupfmt.WALKey(o.Destination, o.History, o.Seq, o.Boot, o.N, full)
 		case backupfmt.FileObject:
 			var full [32]byte
 			copy(full[:16], o.Hash[:])
-			rebuilt, err = backupfmt.FileKey(o.History, o.Boot, o.Shard, o.N, full)
+			rebuilt, err = backupfmt.FileKey(o.Destination, o.History, o.Boot, o.Shard, o.N, full)
 		}
 		if err != nil {
 			t.Fatalf("rebuild key: %v", err)
@@ -71,7 +75,7 @@ func FuzzDecodeLogItem(f *testing.F) {
 		backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: id1, Current: h1},
 		backupfmt.StartItem{
 			Version: backupfmt.LogItemVersion, ID: testItemID(f, 2), WrittenAt: 2, Identity: id2, Current: h2,
-			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 3}), Floor: opt.Some(fl),
+			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 2, CommitID: testCommitID(f, "c1"), ToTime: 3}), Floor: opt.Some(fl),
 		},
 		backupfmt.CloseItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 3), WrittenAt: 3, Identity: id2, Current: h2, Floor: fl, Retention: 100},
 	} {
@@ -104,24 +108,33 @@ func FuzzDecodeLogItem(f *testing.F) {
 }
 
 func FuzzDecodeCommit(f *testing.F) {
+	dest := backupfmt.DestinationIDOf(testItemID(f, 1))
 	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 1)}
 	sum := sha256.Sum256([]byte("obj"))
-	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	fileKey, err := backupfmt.FileKey(dest, h1, 1, "meta", 1, sum)
 	if err != nil {
 		f.Fatal(err)
 	}
-	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	walKey, err := backupfmt.WALKey(dest, h1, 2, 1, 2, sum)
 	if err != nil {
 		f.Fatal(err)
 	}
 	for _, c := range []backupfmt.Commit{
-		{Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 1, Bases: backupfmt.NoBases{}, Nonce: testNonce(f, 1)},
+		{Version: backupfmt.CommitVersion, Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 1, Bases: backupfmt.NoBases{}, Nonce: testNonce(f, 1)},
 		{
-			Place: backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(testCommitID(f, "c1")),
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(testCommitID(f, "c1")),
 			BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 2, Restorable: true,
 			WAL:   []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 2, Payload: backupfmt.ObjectWAL{Key: walKey}}},
 			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{ShardID: "meta", Manifest: fileKey, WalFrom: backupfmt.Place{History: 1, Seq: 1}}}}},
 			Nonce: testNonce(f, 2),
+		},
+		{
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 3}, PreviousCommitID: opt.Some(testCommitID(f, "c2")),
+			BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 3, Restorable: true,
+			Bases: backupfmt.BasesAt{Seq: 2},
+			Nonce: testNonce(f, 3),
 		},
 	} {
 		b, err := backupfmt.EncodeCommit(c)
@@ -165,14 +178,15 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 	}
 	st := backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: dh, Current: h1}
 	b, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Version: backupfmt.BackupRecordVersion,
 		Histories: []backupfmt.LocalHistory{{
-			URL:         "file:///b",
-			LastItem:    opt.Some(backupfmt.KnownItem{Index: 1, Item: st}),
-			PendingItem: opt.Some(st),
-			LastCommit:  opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
+			URL:           "file:///b",
+			DestinationID: opt.Some(backupfmt.DestinationIDOf(st.ID)),
+			LastItem:      opt.Some(backupfmt.KnownItem{Index: 1, Item: st}),
+			PendingItem:   opt.Some(st),
+			LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
 		}},
-		Source:   opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
-		Takeover: true,
+		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
 	})
 	if err != nil {
 		f.Fatal(err)
@@ -197,5 +211,63 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 		if err != nil || !reflect.DeepEqual(rt, rec) {
 			t.Fatalf("BackupRecord round-trip = %#v, %v; want %#v", rt, err, rec)
 		}
+	})
+}
+
+func FuzzParseDestinationID(f *testing.F) {
+	f.Add(backupfmt.DestinationIDOf(testItemID(f, 0xab)).String())
+	f.Add("")
+	f.Add("00000000000000000000000000000000")
+	f.Add("AB000000000000000000000000000000")
+	f.Fuzz(func(t *testing.T, s string) {
+		var id backupfmt.DestinationID
+		var err error
+		fuzzcheck.AllocPerByte(t, len(s), 128, func() {
+			id, err = backupfmt.ParseDestinationID(s)
+		})
+		if err != nil {
+			return
+		}
+		fuzzcheck.SameBytes(t, "destination ID", []byte(s), []byte(id.String()))
+	})
+}
+
+func FuzzParseLogItemKey(f *testing.F) {
+	dest := backupfmt.DestinationIDOf(testItemID(f, 0xcd))
+	f.Add(backupfmt.FirstItemKey().String())
+	k2, err := backupfmt.ItemKey(2, dest)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(k2.String())
+	f.Add("")
+	f.Add("log/00000000000000000002")
+	f.Add("log/00000000000000000001-" + dest.String())
+	f.Fuzz(func(t *testing.T, s string) {
+		var key backupfmt.ObjectKey
+		var err error
+		fuzzcheck.AllocPerByte(t, len(s), 128, func() {
+			key, err = backupfmt.ParseObjectKey(s)
+		})
+		if err != nil {
+			return
+		}
+		parsed, ok := backupfmt.ParseLogItemKey(key)
+		if !ok {
+			return
+		}
+		var rebuilt backupfmt.ObjectKey
+		if destID, hasDest := parsed.Destination.Get(); hasDest {
+			rebuilt, err = backupfmt.ItemKey(parsed.Index, destID)
+		} else {
+			if parsed.Index != 1 {
+				t.Fatalf("ParseLogItemKey(%q) omitted destination for index %d", s, parsed.Index)
+			}
+			rebuilt = backupfmt.FirstItemKey()
+		}
+		if err != nil {
+			t.Fatalf("rebuild log item key: %v", err)
+		}
+		fuzzcheck.SameBytes(t, "log item key", []byte(s), []byte(rebuilt.String()))
 	})
 }

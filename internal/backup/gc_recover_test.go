@@ -3,7 +3,6 @@ package backup
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"net/http"
 	"os"
@@ -507,8 +506,7 @@ func TestIncompleteSweepRemovesOwnWatermarksAndMarkerIgnoringForeign(t *testing.
 		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		enc := base64.RawURLEncoding.EncodeToString([]byte(key))
-		p := filepath.Join(tmpDir, "p."+tok+"."+enc)
+		p := filepath.Join(tmpDir, "p."+tok+"."+strings.ReplaceAll(key, "/", ","))
 		if err := os.WriteFile(p, []byte("staged"), 0o600); err != nil {
 			t.Fatal(err)
 		}

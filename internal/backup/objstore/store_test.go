@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
@@ -505,13 +506,19 @@ func TestFileStoreCleanupStagedTempFiles(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	marker := backupfmt.MarkerKey()
-	enc := base64.RawURLEncoding.EncodeToString([]byte(marker.String()))
+	writer, err := backupfmt.ParseWriterID("w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := backupfmt.WatermarksKey(writer)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tmpDir := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	staged := filepath.Join(tmpDir, "p.0123456789abcdef."+enc)
+	staged := filepath.Join(tmpDir, "p.0123456789abcdef."+strings.ReplaceAll(key.String(), "/", ","))
 	if err := os.WriteFile(staged, []byte("orphan"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -523,14 +530,91 @@ func TestFileStoreCleanupStagedTempFiles(t *testing.T) {
 	}
 	// ListIncomplete discovers staged temp files and AbortIncomplete removes them.
 	inc, err := st.ListIncomplete(t.Context(), "")
-	if err != nil || len(inc) != 1 || inc[0].Key != marker {
-		t.Fatalf("ListIncomplete = %+v, %v; want 1 marker entry", inc, err)
+	if err != nil || len(inc) != 1 || inc[0].Key != key {
+		t.Fatalf("ListIncomplete = %+v, %v; want 1 entry of %s", inc, err, key)
 	}
 	if err := st.AbortIncomplete(t.Context(), inc[0]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staged temp file still exists: %v", err)
+	}
+}
+
+// longestKeys returns the longest key of each kind that the key constructors
+// make.
+func longestKeys(t *testing.T) []backupfmt.ObjectKey {
+	t.Helper()
+	dest, err := backupfmt.ParseDestinationID(strings.Repeat("f", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hid, err := ids.HistoryIDFromBytes(bytes.Repeat([]byte{0xff}, ids.HistoryIDSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := backupfmt.ParseWriterID(strings.Repeat("w", 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist := backupfmt.HistoryRef{Index: math.MaxUint64, ID: hid}
+	shard := ids.ShardID("shard_18446744073709551615")
+	sum := sha256.Sum256([]byte("longest"))
+	must := func(k backupfmt.ObjectKey, err error) backupfmt.ObjectKey {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	return []backupfmt.ObjectKey{
+		must(backupfmt.ItemKey(math.MaxUint64, dest)),
+		must(backupfmt.CommitKey(dest, hist, math.MaxUint64)),
+		must(backupfmt.WALKey(dest, hist, math.MaxUint64, math.MaxUint64, math.MaxUint64, sum)),
+		must(backupfmt.FileKey(dest, hist, math.MaxUint64, shard, math.MaxUint64, sum)),
+		must(backupfmt.WatermarksKey(writer)),
+		must(backupfmt.ObjectBlobKey(shard, sum)),
+		must(backupfmt.BaseManifestKey(shard, math.MaxUint64, backupfmt.MaxBaseGen)),
+		must(backupfmt.WalSegmentKey(shard, math.MaxUint64, math.MaxUint64)),
+	}
+}
+
+func TestFileStoreWritesTheLongestKeys(t *testing.T) {
+	st, err := objstore.Open(t.Context(), "file://"+t.TempDir(), objstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	data := []byte("data")
+
+	for _, key := range longestKeys(t) {
+		if err := st.PutExclusive(t.Context(), key, data); err != nil {
+			t.Fatalf("PutExclusive(%s): %v", key, err)
+		}
+		if err := st.Put(t.Context(), key, data); err != nil {
+			t.Fatalf("Put(%s): %v", key, err)
+		}
+		if err := st.Delete(t.Context(), key); err != nil {
+			t.Fatalf("Delete(%s): %v", key, err)
+		}
+		up, err := st.StartMultipart(t.Context(), key, int64(len(data)))
+		if err != nil {
+			t.Fatalf("StartMultipart(%s): %v", key, err)
+		}
+		part, err := st.UploadPart(t.Context(), up, 1, data)
+		if err != nil {
+			t.Fatalf("UploadPart(%s): %v", key, err)
+		}
+		inc, err := st.ListIncomplete(t.Context(), key.String())
+		if err != nil || len(inc) != 1 || inc[0].Key != key || inc[0].UploadID != up.UploadID {
+			t.Fatalf("ListIncomplete(%s) = %+v, %v; want upload %s", key, inc, err, up.UploadID)
+		}
+		if err := st.CompleteMultipart(t.Context(), up, []objstore.CompletedPart{part}); err != nil {
+			t.Fatalf("CompleteMultipart(%s): %v", key, err)
+		}
+		if got, err := st.Get(t.Context(), key); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("Get(%s) = %q, %v; want %q", key, got, err, data)
+		}
 	}
 }
 

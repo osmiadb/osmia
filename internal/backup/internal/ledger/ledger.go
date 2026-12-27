@@ -27,9 +27,28 @@
 //     that it was closed. Nothing is released or deleted for an unproved commit.
 //   - History.Search is the only mapping from a time to a commit, used by both
 //     restore and retention.
+//   - What a process holds about a destination (the last commit and its bases,
+//     the commit without an answer, the proof, the probe, and the boot commit)
+//     belongs to the active entry of the record. It is dropped when another
+//     entry becomes active.
 //   - The record holds at most 8 destinations and records only what the data
 //     directory saw at each destination. The caller supplies the own
 //     ids.DatabaseHistory.
+//   - Every name except log/1 carries the ID of log item 1, the DestinationID.
+//     A reader ignores names with another ID, and refuses an object that names
+//     one. The record keeps the DestinationID, and Boot, Close, and Check
+//     compare it with log/1. Nothing under another DestinationID is touched.
+//
+// # Limits
+//
+//   - The record on the disk holds the newest commit only as a sent ID. When
+//     the destination loses that exact commit, a start cannot tell it from one
+//     that never arrived, and uses the number again. WAL that is gone by then
+//     shows as a gap.
+//   - An entry of the record follows the content. When the last known item is
+//     found under another URL, the entry gets that URL. After a server uses a
+//     copy of a destination, it does not go back to the first one; it refuses
+//     that one as lost.
 package ledger
 
 import (
@@ -46,18 +65,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 )
-
-// maxHistories bounds the number of destinations retained in a BackupRecord.
-// A data directory that forgot a destination cannot continue it.
-const maxHistories = 8
-
-// Local keeps the record of the data directory. Save makes data durable before
-// it returns, and a data directory that goes back to an earlier state takes the
-// record back with it.
-type Local interface {
-	Load() (opt.Val[[]byte], error)
-	Save(data []byte) error
-}
 
 // OldFormatError reports that the destination holds the old backup marker
 // format rather than a log.
@@ -170,57 +177,6 @@ func (l *Ledger) Load() (bool, error) {
 	return len(rec.Histories) > 0, nil
 }
 
-// LoadRecord returns the record of a data directory, or an empty BackupRecord
-// when none exists yet.
-func LoadRecord(local Local) (backupfmt.BackupRecord, error) {
-	data, err := local.Load()
-	if err != nil {
-		return backupfmt.BackupRecord{}, err
-	}
-	raw, ok := data.Get()
-	if !ok {
-		return backupfmt.BackupRecord{}, nil
-	}
-	_, payload, err := backupfmt.DecodeEnvelope(raw)
-	if err != nil {
-		return backupfmt.BackupRecord{}, fmt.Errorf("read backup record: %w", err)
-	}
-	rec, err := backupfmt.DecodeBackupRecord(payload)
-	if err != nil {
-		return backupfmt.BackupRecord{}, fmt.Errorf("read backup record: %w", err)
-	}
-	return rec, nil
-}
-
-// EncodeRecord wraps rec in the backup object envelope.
-func EncodeRecord(rec backupfmt.BackupRecord) ([]byte, error) {
-	dbID, err := recordDatabaseID(rec)
-	if err != nil {
-		return nil, err
-	}
-	payload, err := backupfmt.EncodeBackupRecord(rec)
-	if err != nil {
-		return nil, err
-	}
-	return backupfmt.EncodeEnvelope(dbID, payload)
-}
-
-func recordDatabaseID(rec backupfmt.BackupRecord) (ids.DatabaseID, error) {
-	if len(rec.Histories) > 0 {
-		h := rec.Histories[0]
-		if pend, ok := h.PendingItem.Get(); ok {
-			return pend.Identity.DatabaseID(), nil
-		}
-		if last, ok := h.LastItem.Get(); ok {
-			return last.Item.ItemIdentity().DatabaseID(), nil
-		}
-	}
-	if src, ok := rec.Source.Get(); ok {
-		return src.DatabaseID, nil
-	}
-	return ids.DatabaseID{}, errors.New("encode backup record: no database ID in record")
-}
-
 func (l *Ledger) save(rec backupfmt.BackupRecord) error {
 	data, err := EncodeRecord(rec)
 	if err != nil {
@@ -304,20 +260,17 @@ func (l *Ledger) Begin(own ids.DatabaseHistory, now time.Time) error {
 		Current:   backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
 	}
 	next := backupfmt.LocalHistory{
-		URL:         l.url,
-		PendingItem: opt.Some(start),
+		URL:           l.url,
+		DestinationID: opt.Some(backupfmt.DestinationIDOf(itemID)),
+		PendingItem:   opt.Some(start),
 	}
 	rec.Histories = pushHistory(rec.Histories, next)
 	if err := l.save(rec); err != nil {
 		return err
 	}
+	l.dropDestinationState()
 	l.own = opt.Some(own)
 	return nil
-}
-
-func pushHistory(list []backupfmt.LocalHistory, h backupfmt.LocalHistory) []backupfmt.LocalHistory {
-	out := slices.Insert(slices.Clone(list), 0, h)
-	return out[:min(len(out), maxHistories)]
 }
 
 // Booted reports whether this process has made and proved its boot commit.
@@ -331,6 +284,7 @@ func (l *Ledger) Ready() bool { return l.Booted() && !l.sending.IsSome() }
 // nothing before it knows that the destination is empty or matches own and this
 // data directory's record. After an error, the caller runs Boot again.
 func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Time) error {
+	l.bootSeq = opt.None[backupfmt.CommitSeq]()
 	if err := own.Validate(); err != nil {
 		return err
 	}
@@ -423,7 +377,11 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.T
 		if !ok {
 			continue
 		}
-		there, err := ReadItem(ctx, l.store, known.Index)
+		destID, hasDest := h.DestinationID.Get()
+		if !hasDest {
+			return errors.New("backup ledger record entry has last item without destination ID")
+		}
+		there, err := ReadItem(ctx, l.store, destID, known.Index)
 		if err != nil {
 			return err
 		}
@@ -440,13 +398,23 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.T
 		if thereItem.Item.ItemIdentity() != own {
 			return l.classifyDestination(ctx, own)
 		}
+		if known.Index > 1 {
+			firstOpt, err := ReadFirstItem(ctx, l.store)
+			if err != nil {
+				return err
+			}
+			firstItem, ok := firstOpt.Get()
+			if !ok || backupfmt.DestinationIDOf(firstItem.Item.ItemID()) != destID {
+				return &LostError{msg: "backup destination is missing log item 1"}
+			}
+		}
 		if err := l.promoteHistory(rec, i, h); err != nil {
 			return err
 		}
 		return nil
 	}
 
-	first, err := ReadItem(ctx, l.store, 1)
+	first, err := ReadFirstItem(ctx, l.store)
 	if err != nil {
 		return err
 	}
@@ -468,13 +436,12 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.T
 			return l.promoteHistory(rec, i, h)
 		}
 		if missingKnown {
-			lastOpt, err := LastItem(ctx, l.store)
+			lastItem, err := lastItemFrom(ctx, l.store, firstItem)
 			if err != nil {
+				if errors.Is(err, objstore.ErrNotFound) {
+					return &LostError{msg: "backup destination log disappeared during check"}
+				}
 				return err
-			}
-			lastItem, ok := lastOpt.Get()
-			if !ok {
-				return &LostError{msg: "backup destination log disappeared during check"}
 			}
 			if lastItem.Item.ItemIdentity() != own {
 				return classifyIdentityError(lastItem.Item.ItemIdentity(), own)
@@ -524,13 +491,25 @@ func (l *Ledger) promoteHistory(rec backupfmt.BackupRecord, i int, h backupfmt.L
 	}
 	h.URL = l.url
 	rec.Histories = slices.Clone(rec.Histories)
-	if i != 0 {
-		rec.Histories = slices.Delete(rec.Histories, i, i+1)
-		rec.Histories = pushHistory(rec.Histories, h)
-	} else {
+	if i == 0 {
 		rec.Histories[0] = h
+		return l.save(rec)
 	}
-	return l.save(rec)
+	rec.Histories = slices.Delete(rec.Histories, i, i+1)
+	rec.Histories = pushHistory(rec.Histories, h)
+	if err := l.save(rec); err != nil {
+		return err
+	}
+	l.dropDestinationState()
+	return nil
+}
+
+// dropDestinationState forgets what the process holds about the destination of
+// the entry that was active.
+func (l *Ledger) dropDestinationState() {
+	l.last, l.state = opt.None[Commit](), backupfmt.BaseState{}
+	l.sending, l.proved = opt.None[[]byte](), opt.None[backupfmt.CommitSeq]()
+	l.bootSeq, l.probed = opt.None[backupfmt.CommitSeq](), false
 }
 
 func (l *Ledger) classifyDestination(ctx context.Context, own ids.DatabaseHistory) error {
@@ -556,10 +535,20 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 		}
 		var nextIndex backupfmt.LogIndex = 1
 		known, hasKnown := cur.LastItem.Get()
+		var destID backupfmt.DestinationID
+		var nextOpt opt.Val[backupfmt.KnownItem]
+		var err error
 		if hasKnown {
+			var hasDest bool
+			destID, hasDest = cur.DestinationID.Get()
+			if !hasDest {
+				return errors.New("follow backup log: active destination has no destination ID")
+			}
 			nextIndex = known.Index + 1
+			nextOpt, err = ReadItem(ctx, l.store, destID, nextIndex)
+		} else {
+			nextOpt, err = ReadFirstItem(ctx, l.store)
 		}
-		nextOpt, err := ReadItem(ctx, l.store, nextIndex)
 		if err != nil {
 			return err
 		}
@@ -569,14 +558,18 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 		case !hasNext && !hasPend:
 			return nil
 		case !hasNext:
-			err := l.putItem(ctx, nextIndex, pend)
+			putDest := destID
+			if nextIndex == 1 {
+				putDest = backupfmt.DestinationIDOf(pend.ID)
+			}
+			err := l.putItem(ctx, nextIndex, putDest, pend)
 			if err == nil {
 				continue
 			}
 			if !errors.Is(err, objstore.ErrAlreadyExists) {
 				return err
 			}
-			checkOpt, rerr := ReadItem(ctx, l.store, nextIndex)
+			checkOpt, rerr := ReadItem(ctx, l.store, putDest, nextIndex)
 			if rerr != nil {
 				return rerr
 			}
@@ -584,6 +577,9 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 				return fmt.Errorf("follow backup log: item %d reported already existing but is not present: %w", nextIndex, err)
 			}
 		case hasPend && nextKnown.Item.ItemID() == pend.ID:
+			if nextKnown.Index == 1 {
+				cur.DestinationID = opt.Some(backupfmt.DestinationIDOf(nextKnown.Item.ItemID()))
+			}
 			cur.LastItem = opt.Some(nextKnown)
 			cur.PendingItem = opt.None[backupfmt.StartItem]()
 			if err := l.saveCur(cur); err != nil {
@@ -622,7 +618,19 @@ func asOwnClose(next, known backupfmt.Item, own ids.DatabaseHistory) (backupfmt.
 	return c, c.Identity == own && c.Current == known.ItemCurrent()
 }
 
-func (l *Ledger) putItem(ctx context.Context, index backupfmt.LogIndex, it backupfmt.Item) error {
+func (l *Ledger) destinationID() (backupfmt.DestinationID, error) {
+	cur, ok := l.cur()
+	if !ok {
+		return backupfmt.DestinationID{}, errors.New("backup ledger has no active destination")
+	}
+	destID, ok := cur.DestinationID.Get()
+	if !ok {
+		return backupfmt.DestinationID{}, errors.New("backup ledger active destination has no destination ID")
+	}
+	return destID, nil
+}
+
+func (l *Ledger) putItem(ctx context.Context, index backupfmt.LogIndex, destID backupfmt.DestinationID, it backupfmt.Item) error {
 	payload, err := backupfmt.EncodeLogItem(it)
 	if err != nil {
 		return err
@@ -631,7 +639,7 @@ func (l *Ledger) putItem(ctx context.Context, index backupfmt.LogIndex, it backu
 	if err != nil {
 		return err
 	}
-	key, err := backupfmt.ItemKey(index)
+	key, err := backupfmt.ItemKey(index, destID)
 	if err != nil {
 		return err
 	}
@@ -648,7 +656,11 @@ func (l *Ledger) probe(ctx context.Context) error {
 	if !ok {
 		return errors.New("probe backup destination: no known log item")
 	}
-	err := l.putItem(ctx, known.Index, known.Item)
+	destID, err := l.destinationID()
+	if err != nil {
+		return err
+	}
+	err = l.putItem(ctx, known.Index, destID, known.Item)
 	if err == nil {
 		return objstore.ErrConditionalCreateUnsupported
 	}
@@ -662,6 +674,15 @@ func (l *Ledger) probe(ctx context.Context) error {
 // findLast settles any late commit sent for the number after LastCommit and
 // verifies that LastCommit still exists unchanged and is not closed.
 func (l *Ledger) findLast(ctx context.Context) error {
+	if cur, _ := l.cur(); !cur.LastCommit.IsSome() {
+		known, _ := cur.LastItem.Get()
+		if floor, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
+			place := backupfmt.Place{History: known.Item.ItemCurrent().Index, Seq: 1}
+			if place.Before(floor.Closed) {
+				return &OtherWriterError{msg: "backup destination log closed commit 1"}
+			}
+		}
+	}
 	for {
 		cur, _ := l.cur()
 		var nextSeq backupfmt.CommitSeq = 1
@@ -730,15 +751,21 @@ func (l *Ledger) setLast(ctx context.Context, c Commit) error {
 	case backupfmt.NoBases:
 		l.state = backupfmt.BaseState{}
 	case backupfmt.BasesAt:
-		hist, err := l.currentHistory()
-		if err != nil {
-			return err
+		if !l.hasCachedBases(c.Commit.Place.History, b.Seq) {
+			destID, err := l.destinationID()
+			if err != nil {
+				return err
+			}
+			hist, err := l.currentHistory()
+			if err != nil {
+				return err
+			}
+			st, err := StateOf(ctx, l.store, destID, hist, c)
+			if err != nil {
+				return err
+			}
+			l.state = st
 		}
-		st, err := StateOf(ctx, l.store, hist, c)
-		if err != nil {
-			return err
-		}
-		l.state = st
 	}
 	if len(c.Commit.WAL) > 0 {
 		wals := make([]backupfmt.CommitWAL, len(c.Commit.WAL))
@@ -754,12 +781,33 @@ func (l *Ledger) setLast(ctx context.Context, c Commit) error {
 	return nil
 }
 
+func (l *Ledger) hasCachedBases(histIndex backupfmt.LogIndex, seq backupfmt.CommitSeq) bool {
+	prev, ok := l.last.Get()
+	if !ok || prev.Commit.Place.History != histIndex {
+		return false
+	}
+	switch pb := prev.Commit.Bases.(type) {
+	case backupfmt.NewBases:
+		return prev.Commit.Place.Seq == seq
+	case backupfmt.BasesAt:
+		return pb.Seq == seq
+	case backupfmt.NoBases:
+		return false
+	default:
+		return false
+	}
+}
+
 func (l *Ledger) read(ctx context.Context, seq backupfmt.CommitSeq) (opt.Val[Commit], error) {
+	destID, err := l.destinationID()
+	if err != nil {
+		return opt.None[Commit](), err
+	}
 	hist, err := l.currentHistory()
 	if err != nil {
 		return opt.None[Commit](), err
 	}
-	return ReadCommit(ctx, l.store, hist, seq)
+	return ReadCommit(ctx, l.store, destID, hist, seq)
 }
 
 // Commit writes in as the next commit. After an error, the caller runs Settle
@@ -818,6 +866,7 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 		return 0, err
 	}
 	c := backupfmt.Commit{
+		Version:          backupfmt.CommitVersion,
 		Place:            backupfmt.Place{History: hist.Index, Seq: seq},
 		PreviousCommitID: prevID,
 		BootSeq:          bootSeq,
@@ -830,7 +879,11 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 		Bases:            bases,
 		Nonce:            nonce,
 	}
-	if err := checkCommitWALHistory(hist, c); err != nil {
+	destID, err := l.destinationID()
+	if err != nil {
+		return 0, err
+	}
+	if err := checkCommitObjects(destID, hist, c); err != nil {
 		return 0, err
 	}
 	payload, err := backupfmt.EncodeCommit(c)
@@ -891,16 +944,23 @@ func (l *Ledger) Settle(ctx context.Context) error {
 	if lc, hasLast := cur.LastCommit.Get(); hasLast {
 		seq = lc.Seq + 1
 	}
-	key, err := backupfmt.CommitKey(hist, seq)
+	destID, err := l.destinationID()
 	if err != nil {
 		return err
 	}
+	key, err := backupfmt.CommitKey(destID, hist, seq)
+	if err != nil {
+		return err
+	}
+	c, id, err := backupfmt.DecodeCommit(payload)
+	if err != nil {
+		return err
+	}
+	if c.Place != (backupfmt.Place{History: hist.Index, Seq: seq}) {
+		return fmt.Errorf("settle backup commit %d of history %d: the commit without an answer is for %v", seq, hist.Index, c.Place)
+	}
 	err = l.store.PutExclusive(ctx, key, env)
 	if err == nil {
-		c, id, derr := backupfmt.DecodeCommit(payload)
-		if derr != nil {
-			return derr
-		}
 		return l.accept(ctx, Commit{Commit: c, ID: id})
 	}
 	if !errors.Is(err, objstore.ErrAlreadyExists) {
@@ -953,7 +1013,11 @@ func (l *Ledger) Look(ctx context.Context) error {
 		return err
 	}
 	made, hasMade := l.Made()
-	thereOpt, err := ReadItem(ctx, l.store, known.Index)
+	destID, err := l.destinationID()
+	if err != nil {
+		return err
+	}
+	thereOpt, err := ReadItem(ctx, l.store, destID, known.Index)
 	if err != nil {
 		return err
 	}
@@ -977,11 +1041,53 @@ func (l *Ledger) Look(ctx context.Context) error {
 	return nil
 }
 
+// Check verifies that the last known log item is still present with the same
+// ID and, when past item 1, that log item 1 is still present. It writes nothing
+// to the destination or the record.
+func (l *Ledger) Check(ctx context.Context) error {
+	known, ok := l.Item()
+	if !ok {
+		return errors.New("check backup log: ledger has no known log item")
+	}
+	return l.checkLog(ctx, known)
+}
+
+func (l *Ledger) checkLog(ctx context.Context, known backupfmt.KnownItem) error {
+	destID, err := l.destinationID()
+	if err != nil {
+		return err
+	}
+	thereOpt, err := ReadItem(ctx, l.store, destID, known.Index)
+	if err != nil {
+		return err
+	}
+	there, exists := thereOpt.Get()
+	if !exists || there.Item.ItemID() != known.Item.ItemID() {
+		return &LostError{msg: fmt.Sprintf("backup destination no longer has log item %d", known.Index)}
+	}
+	if known.Index > 1 {
+		firstOpt, err := ReadFirstItem(ctx, l.store)
+		if err != nil {
+			return err
+		}
+		firstItem, ok := firstOpt.Get()
+		if !ok || backupfmt.DestinationIDOf(firstItem.Item.ItemID()) != destID {
+			return &LostError{msg: "backup destination is missing log item 1"}
+		}
+	}
+	return nil
+}
+
 // Close writes a CloseItem advancing the floor when floor strictly advances
 // without moving either place or OldestTime back. If another writer writes
 // first, Close follows the new log state and re-checks monotonicity before
-// retrying or returning without writing.
+// retrying or returning without writing. It checks the log before the create,
+// so that it writes nothing to a destination that lacks the known item, and
+// after it, so that a loss in between is reported.
 func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor, retention backupfmt.DurationNanos) error {
+	if !l.Booted() {
+		return errors.New("close backup log: ledger has not booted")
+	}
 	if err := floor.Validate(); err != nil {
 		return err
 	}
@@ -999,18 +1105,42 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 	if err != nil {
 		return err
 	}
+	known, hasKnown := l.Item()
+	if !hasKnown {
+		return errors.New("close backup log: ledger has no known log item")
+	}
+	curIndex := known.Item.ItemCurrent().Index
+	// floor.Validate ensures Closed is not after Oldest, so checking Oldest
+	// bounds both places.
+	if floor.Oldest.History > curIndex {
+		return fmt.Errorf("close backup log: floor %v is after current history %d", floor, curIndex)
+	}
+	made, hasMade := l.Made()
+	if floor.Oldest.History == curIndex && (!hasMade || floor.Oldest.Seq > made) {
+		return fmt.Errorf("close backup log: floor %v is after last made commit %d", floor, made)
+	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return err
+	}
 	for {
 		known, hasKnown := l.Item()
 		if !hasKnown {
 			return errors.New("close backup log: ledger has no known log item")
 		}
+		noOp := false
 		if prev, hasPrev := known.Item.ItemFloor().Get(); hasPrev {
 			if floor.Closed.Before(prev.Closed) || floor.Oldest.Before(prev.Oldest) || floor.OldestTime < prev.OldestTime {
-				return nil
+				noOp = true
+			} else if floor.Closed == prev.Closed && floor.Oldest == prev.Oldest {
+				noOp = true
 			}
-			if floor.Closed == prev.Closed && floor.Oldest == prev.Oldest {
-				return nil
-			}
+		}
+		if err := l.checkLog(ctx, known); err != nil {
+			return err
+		}
+		if noOp {
+			return nil
 		}
 		id, err := backupfmt.NewItemID(rand.Reader)
 		if err != nil {
@@ -1025,12 +1155,18 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 			Floor:     floor,
 			Retention: retention,
 		}
-		err = l.putItem(ctx, known.Index+1, next)
+		err = l.putItem(ctx, known.Index+1, destID, next)
 		if err == nil {
+			if cerr := l.checkLog(ctx, known); cerr != nil {
+				return cerr
+			}
 			return l.follow(ctx, own)
 		}
 		if !errors.Is(err, objstore.ErrAlreadyExists) {
 			return err
+		}
+		if cerr := l.checkLog(ctx, known); cerr != nil {
+			return cerr
 		}
 		if err := l.follow(ctx, own); err != nil {
 			return err
@@ -1081,8 +1217,12 @@ func (l *Ledger) NewFile(shard ids.ShardID, sum [32]byte) (backupfmt.ObjectKey, 
 	if err != nil {
 		return backupfmt.ObjectKey{}, err
 	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, err
+	}
 	l.objects++
-	return backupfmt.FileKey(hist, bootSeq, shard, l.objects, sum)
+	return backupfmt.FileKey(destID, hist, bootSeq, shard, l.objects, sum)
 }
 
 // NewWAL returns a unique object key for external WAL of the next commit.
@@ -1097,8 +1237,12 @@ func (l *Ledger) NewWAL(sum [32]byte) (backupfmt.ObjectKey, error) {
 	if err != nil {
 		return backupfmt.ObjectKey{}, err
 	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, err
+	}
 	l.objects++
-	return backupfmt.WALKey(hist, made+1, bootSeq, l.objects, sum)
+	return backupfmt.WALKey(destID, hist, made+1, bootSeq, l.objects, sum)
 }
 
 // History returns a History reader anchored at this ledger's current log item
@@ -1108,12 +1252,17 @@ func (l *Ledger) History() (*History, error) {
 	if !ok {
 		return nil, errors.New("backup ledger has no known log item")
 	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return nil, err
+	}
 	made, _ := l.Made()
 	hist := known.Item.ItemCurrent()
 	return &History{
-		store: l.store,
-		Index: known.Index,
-		Item:  known.Item,
+		store:       l.store,
+		Destination: destID,
+		Index:       known.Index,
+		Item:        known.Item,
 		Segments: []Segment{{
 			History: hist,
 			First:   firstOpen(known.Item, hist.Index),

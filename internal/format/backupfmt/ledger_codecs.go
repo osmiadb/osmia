@@ -248,9 +248,23 @@ func validateStartItem(s StartItem) error {
 			return fmt.Errorf("start with cut has history number %d, want at least 2", s.Identity.Number())
 		}
 	}
+	if s.Current.Index > 1 && !s.Cut.IsSome() && !s.Floor.IsSome() {
+		return fmt.Errorf("start item at index %d has neither cut nor floor", s.Current.Index)
+	}
 	if fl, ok := s.Floor.Get(); ok {
 		if err := validateFloorAgainstCurrent(fl, s.Current); err != nil {
 			return err
+		}
+		first := Place{History: s.Current.Index, Seq: 1}
+		if fl.Closed != first || fl.Oldest != first {
+			cut, hasCut := s.Cut.Get()
+			if !hasCut {
+				return fmt.Errorf("start floor %v without cut must be at %v", fl, first)
+			}
+			cutPlace := Place{History: cut.History.Index, Seq: cut.Seq}
+			if cutPlace.Before(fl.Oldest) {
+				return fmt.Errorf("start cut %v is before floor oldest %v", cutPlace, fl.Oldest)
+			}
 		}
 	}
 	return nil
@@ -410,30 +424,45 @@ func decodeLogItemMsg(msg *internalv1.LogItem) (Item, error) {
 	}
 }
 
-func validateBaseState(st BaseState) error {
+func validateBaseState(st BaseState) (opt.Val[DestinationID], error) {
+	var dest opt.Val[DestinationID]
 	for i, b := range st.Bases {
 		if !shardmap.IsValidShardID(b.ShardID) {
-			return fmt.Errorf("base %d: shard ID %q is not a canonical shard ID", i, b.ShardID)
+			return opt.None[DestinationID](), fmt.Errorf("base %d: shard ID %q is not a canonical shard ID", i, b.ShardID)
 		}
 		parsed, ok := ParseHistoryObject(b.Manifest)
 		if !ok {
-			return fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
 		}
-		if _, isFile := parsed.(FileObject); !isFile {
-			return fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
+		fileObj, isFile := parsed.(FileObject)
+		if !isFile {
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key %q is not a base file key", i, b.Manifest.String())
 		}
+		if fileObj.Shard != b.ShardID {
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key shard %q does not match shard %q", i, fileObj.Shard, b.ShardID)
+		}
+		if want, hasWant := dest.Get(); hasWant && fileObj.Destination != want {
+			return opt.None[DestinationID](), fmt.Errorf("base %d: manifest key destination %s does not match %s", i, fileObj.Destination, want)
+		}
+		dest = opt.Some(fileObj.Destination)
 		if err := b.WalFrom.Validate(); err != nil {
-			return fmt.Errorf("base %d wal_from: %w", i, err)
+			return opt.None[DestinationID](), fmt.Errorf("base %d wal_from: %w", i, err)
 		}
 	}
-	return checkNoDuplicate(len(st.Bases), func(i, j int) int {
+	if err := checkNoDuplicate(len(st.Bases), func(i, j int) int {
 		return cmp.Compare(st.Bases[i].ShardID, st.Bases[j].ShardID)
 	}, func(i int) string {
 		return fmt.Sprintf("duplicate base shard ID %q", st.Bases[i].ShardID)
-	})
+	}); err != nil {
+		return opt.None[DestinationID](), err
+	}
+	return dest, nil
 }
 
 func validateCommit(c Commit) error {
+	if c.Version != CommitVersion {
+		return fmt.Errorf("unsupported commit version %d, want %d", c.Version, CommitVersion)
+	}
 	if err := c.Place.Validate(); err != nil {
 		return err
 	}
@@ -478,6 +507,7 @@ func validateCommit(c Commit) error {
 	}); err != nil {
 		return err
 	}
+	var dest opt.Val[DestinationID]
 	for i, w := range c.WAL {
 		if !shardmap.IsValidShardID(w.ShardID) {
 			return fmt.Errorf("wal %d: shard ID %q is not a canonical shard ID", i, w.ShardID)
@@ -502,6 +532,10 @@ func validateCommit(c Commit) error {
 			if walObj.History.Index != c.Place.History || walObj.Seq != c.Place.Seq {
 				return fmt.Errorf("wal %d: object key %q belongs to history %d commit %d, not history %d commit %d", i, p.Key.String(), walObj.History.Index, walObj.Seq, c.Place.History, c.Place.Seq)
 			}
+			if want, hasWant := dest.Get(); hasWant && walObj.Destination != want {
+				return fmt.Errorf("wal %d: object key destination %s does not match %s", i, walObj.Destination, want)
+			}
+			dest = opt.Some(walObj.Destination)
 		case nil:
 			return fmt.Errorf("wal %d: payload is missing", i)
 		default:
@@ -510,9 +544,21 @@ func validateCommit(c Commit) error {
 	}
 	switch b := c.Bases.(type) {
 	case NoBases:
+		if c.Restorable {
+			return errors.New("restorable commit must have bases")
+		}
 	case NewBases:
-		if err := validateBaseState(b.State); err != nil {
+		if len(b.State.Bases) == 0 {
+			return errors.New("new_state has no bases")
+		}
+		baseDest, err := validateBaseState(b.State)
+		if err != nil {
 			return err
+		}
+		if bd, hasBD := baseDest.Get(); hasBD {
+			if want, hasWant := dest.Get(); hasWant && bd != want {
+				return fmt.Errorf("new_state: manifest key destination %s does not match commit WAL destination %s", bd, want)
+			}
 		}
 	case BasesAt:
 		if b.Seq == 0 || b.Seq >= c.Place.Seq {
@@ -533,6 +579,7 @@ func encodeCommitMsg(c Commit) (*internalv1.LedgerCommit, error) {
 	bootID := c.BootID.Bytes()
 	nonce := c.Nonce.Bytes()
 	msg := &internalv1.LedgerCommit{
+		Version:         c.Version,
 		Place:           encodePlaceMsg(c.Place),
 		BootSeq:         uint64(c.BootSeq),
 		BootId:          bootID[:],
@@ -584,6 +631,7 @@ func encodeCommitMsg(c Commit) (*internalv1.LedgerCommit, error) {
 	}
 	switch b := c.Bases.(type) {
 	case NoBases:
+		msg.Bases = &internalv1.LedgerCommit_NoBases{NoBases: &internalv1.NoBases{}}
 	case NewBases:
 		bs := make([]*internalv1.ShardBase, len(b.State.Bases))
 		for i, sb := range b.State.Bases {
@@ -607,6 +655,9 @@ func encodeCommitMsg(c Commit) (*internalv1.LedgerCommit, error) {
 func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 	if msg == nil {
 		return Commit{}, errors.New("commit is missing")
+	}
+	if msg.Version != CommitVersion {
+		return Commit{}, fmt.Errorf("unsupported commit version %d, want %d", msg.Version, CommitVersion)
 	}
 	place, err := decodePlaceMsg(msg.Place)
 	if err != nil {
@@ -695,9 +746,15 @@ func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 			}
 		}
 	}
-	var bases CommitBases = NoBases{}
+	var bases CommitBases
 	switch b := msg.Bases.(type) {
 	case nil:
+		return Commit{}, errors.New("bases is missing")
+	case *internalv1.LedgerCommit_NoBases:
+		if b.NoBases == nil {
+			return Commit{}, errors.New("no_bases is nil")
+		}
+		bases = NoBases{}
 	case *internalv1.LedgerCommit_NewState:
 		if b.NewState == nil {
 			return Commit{}, errors.New("new_state is nil")
@@ -749,6 +806,7 @@ func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 		return Commit{}, err
 	}
 	c := Commit{
+		Version:          msg.Version,
 		Place:            place,
 		PreviousCommitID: prev,
 		BootSeq:          CommitSeq(msg.BootSeq),
@@ -768,9 +826,16 @@ func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 }
 
 func validateBackupRecord(rec BackupRecord) error {
+	if rec.Version != BackupRecordVersion {
+		return fmt.Errorf("unsupported backup record version %d, want %d", rec.Version, BackupRecordVersion)
+	}
 	for i, h := range rec.Histories {
 		if h.URL == "" {
 			return fmt.Errorf("history %d: url is empty", i)
+		}
+		destID, hasDest := h.DestinationID.Get()
+		if hasDest && destID == (DestinationID{}) {
+			return fmt.Errorf("history %d: destination ID is zero", i)
 		}
 		if last, ok := h.LastItem.Get(); ok {
 			if last.Index == 0 {
@@ -778,6 +843,12 @@ func validateBackupRecord(rec BackupRecord) error {
 			}
 			if _, err := encodeLogItemMsg(last.Item); err != nil {
 				return fmt.Errorf("history %d: last item: %w", i, err)
+			}
+			if !hasDest {
+				return fmt.Errorf("history %d: destination ID is missing with last item", i)
+			}
+			if last.Index == 1 && destID != DestinationIDOf(last.Item.ItemID()) {
+				return fmt.Errorf("history %d: destination ID does not match log item 1 ID", i)
 			}
 		}
 		if pend, ok := h.PendingItem.Get(); ok {
@@ -818,12 +889,16 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 		return nil, err
 	}
 	msg := &internalv1.BackupRecord{
-		Takeover: rec.Takeover,
+		Version: rec.Version,
 	}
 	if len(rec.Histories) > 0 {
 		msg.Histories = make([]*internalv1.LocalHistory, len(rec.Histories))
 		for i, h := range rec.Histories {
 			lh := &internalv1.LocalHistory{Url: h.URL}
+			if destID, ok := h.DestinationID.Get(); ok {
+				b := destID.Bytes()
+				lh.DestinationId = b[:]
+			}
 			if last, ok := h.LastItem.Get(); ok {
 				itemMsg, err := encodeLogItemMsg(last.Item)
 				if err != nil {
@@ -867,7 +942,10 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 	if msg == nil {
 		return BackupRecord{}, errors.New("backup record is missing")
 	}
-	rec := BackupRecord{Takeover: msg.Takeover}
+	if msg.Version != BackupRecordVersion {
+		return BackupRecord{}, fmt.Errorf("unsupported backup record version %d, want %d", msg.Version, BackupRecordVersion)
+	}
+	rec := BackupRecord{Version: msg.Version}
 	if len(msg.Histories) > 0 {
 		rec.Histories = make([]LocalHistory, len(msg.Histories))
 		for i, h := range msg.Histories {
@@ -875,6 +953,13 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 				return BackupRecord{}, fmt.Errorf("history %d is nil", i)
 			}
 			lh := LocalHistory{URL: h.Url}
+			if len(h.DestinationId) > 0 {
+				destID, err := DestinationIDFromBytes(h.DestinationId)
+				if err != nil {
+					return BackupRecord{}, fmt.Errorf("history %d: %w", i, err)
+				}
+				lh.DestinationID = opt.Some(destID)
+			}
 			if h.LastItem != nil {
 				if h.LastItem.Index == 0 {
 					return BackupRecord{}, fmt.Errorf("history %d: last item index is 0", i)

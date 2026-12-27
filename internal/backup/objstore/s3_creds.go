@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
@@ -347,6 +348,38 @@ type credEnv struct {
 	sharedCfg  *config.SharedConfig
 }
 
+// resolveS3Region returns the region and the shared config profile that lookup
+// names. AWS_REGION wins over AWS_DEFAULT_REGION, and both win over the region
+// of the profile. The region is "" when none of them names one. With isolateEnv
+// no shared config file is read. It never falls back to $HOME/.aws.
+func resolveS3Region(ctx context.Context, isolateEnv bool, lookup func(string) (string, bool)) (string, opt.Val[config.SharedConfig], error) {
+	region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
+	configFile := lookupString(lookup, "AWS_CONFIG_FILE")
+	credsFile := lookupString(lookup, "AWS_SHARED_CREDENTIALS_FILE")
+	profile := cmp.Or(lookupString(lookup, "AWS_PROFILE"), lookupString(lookup, "AWS_DEFAULT_PROFILE"))
+	if isolateEnv || (configFile == "" && credsFile == "" && profile == "") {
+		return region, opt.None[config.SharedConfig](), nil
+	}
+	// Always pass explicit non-nil slices so LoadSharedConfigProfile never
+	// falls back to os.UserHomeDir() / $HOME/.aws.
+	cfgFiles := []string{}
+	if configFile != "" {
+		cfgFiles = []string{configFile}
+	}
+	credFiles := []string{}
+	if credsFile != "" {
+		credFiles = []string{credsFile}
+	}
+	loaded, err := config.LoadSharedConfigProfile(ctx, cmp.Or(profile, config.DefaultSharedConfigProfile), func(o *config.LoadSharedConfigOptions) {
+		o.ConfigFiles = cfgFiles
+		o.CredentialsFiles = credFiles
+	})
+	if err != nil {
+		return "", opt.None[config.SharedConfig](), &ConfigError{msg: "backup s3 configuration: failed to load shared AWS config"}
+	}
+	return cmp.Or(region, loaded.Region), opt.Some(loaded), nil
+}
+
 // resolveS3Credentials resolves region and credentials solely from lookup and
 // fsys without calling config.LoadDefaultConfig or reading ambient os.Getenv or
 // $HOME/.aws. Configured sources that are invalid or unusable return
@@ -358,7 +391,6 @@ func resolveS3Credentials(
 	isolateEnv bool,
 	lookup func(string) (string, bool),
 ) (string, aws.CredentialsProvider, error) {
-	region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
 	accessKey := cmp.Or(lookupString(lookup, "AWS_ACCESS_KEY_ID"), lookupString(lookup, "AWS_ACCESS_KEY"))
 	secretKey := cmp.Or(lookupString(lookup, "AWS_SECRET_ACCESS_KEY"), lookupString(lookup, "AWS_SECRET_KEY"))
 	sessionToken := lookupString(lookup, "AWS_SESSION_TOKEN")
@@ -369,43 +401,19 @@ func resolveS3Credentials(
 	if accessKey != "" {
 		staticCreds = credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken)
 	}
-	if isolateEnv {
-		if region == "" {
-			return "", nil, &ConfigError{msg: "backup s3 configuration: AWS_REGION or AWS_DEFAULT_REGION must be set"}
-		}
-		return region, staticCreds, nil
-	}
-
-	configFile := lookupString(lookup, "AWS_CONFIG_FILE")
-	credsFile := lookupString(lookup, "AWS_SHARED_CREDENTIALS_FILE")
-	profile := cmp.Or(lookupString(lookup, "AWS_PROFILE"), lookupString(lookup, "AWS_DEFAULT_PROFILE"))
-
-	var sharedCfg *config.SharedConfig
-	if configFile != "" || credsFile != "" || profile != "" {
-		// Always pass explicit non-nil slices so LoadSharedConfigProfile never
-		// falls back to os.UserHomeDir() / $HOME/.aws.
-		cfgFiles := []string{}
-		if configFile != "" {
-			cfgFiles = []string{configFile}
-		}
-		credFiles := []string{}
-		if credsFile != "" {
-			credFiles = []string{credsFile}
-		}
-		loaded, err := config.LoadSharedConfigProfile(ctx, cmp.Or(profile, config.DefaultSharedConfigProfile), func(o *config.LoadSharedConfigOptions) {
-			o.ConfigFiles = cfgFiles
-			o.CredentialsFiles = credFiles
-		})
-		if err != nil {
-			return "", nil, &ConfigError{msg: "backup s3 configuration: failed to load shared AWS config"}
-		}
-		sharedCfg = &loaded
-		if region == "" {
-			region = sharedCfg.Region
-		}
+	region, profileCfg, err := resolveS3Region(ctx, isolateEnv, lookup)
+	if err != nil {
+		return "", nil, err
 	}
 	if region == "" {
 		return "", nil, &ConfigError{msg: "backup s3 configuration: AWS_REGION or AWS_DEFAULT_REGION must be set"}
+	}
+	if isolateEnv {
+		return region, staticCreds, nil
+	}
+	var sharedCfg *config.SharedConfig
+	if loaded, ok := profileCfg.Get(); ok {
+		sharedCfg = &loaded
 	}
 
 	env := credEnv{
@@ -426,7 +434,6 @@ func resolveS3Credentials(
 	containerFullURI := lookupString(lookup, "AWS_CONTAINER_CREDENTIALS_FULL_URI")
 
 	var creds aws.CredentialsProvider
-	var err error
 	switch {
 	case staticCreds != nil:
 		creds = staticCreds

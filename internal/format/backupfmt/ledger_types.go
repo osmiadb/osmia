@@ -16,6 +16,12 @@ import (
 // LogItemVersion is the current format version of a log item.
 const LogItemVersion uint32 = 1
 
+// CommitVersion is the current format version of a ledger commit.
+const CommitVersion uint32 = 1
+
+// BackupRecordVersion is the current format version of a backup record.
+const BackupRecordVersion uint32 = 1
+
 // LogIndex is the 1-based position of an item in a destination log.
 type LogIndex uint64
 
@@ -51,6 +57,43 @@ func (id ItemID) Bytes() [ItemIDSize]byte { return id.b }
 
 // String returns id as lowercase hexadecimal.
 func (id ItemID) String() string { return hex.EncodeToString(id.b[:]) }
+
+// DestinationIDSize is the encoded length of a DestinationID in bytes.
+const DestinationIDSize = ItemIDSize
+
+// DestinationID identifies one destination log. It equals the ItemID of log
+// item 1.
+type DestinationID struct{ b [DestinationIDSize]byte }
+
+// DestinationIDOf returns the DestinationID for log item 1's ItemID.
+func DestinationIDOf(firstItemID ItemID) DestinationID {
+	return DestinationID(firstItemID)
+}
+
+// DestinationIDFromBytes decodes a 16-byte non-zero DestinationID.
+func DestinationIDFromBytes(b []byte) (DestinationID, error) {
+	v, err := fromNonZero16("destination ID", b)
+	return DestinationID{b: v}, err
+}
+
+// ParseDestinationID decodes a 32-character lowercase hexadecimal non-zero
+// DestinationID.
+func ParseDestinationID(s string) (DestinationID, error) {
+	b, ok := decodeLowerHex16(s)
+	if !ok {
+		return DestinationID{}, errors.New("parse destination ID: want 32 lowercase hexadecimal digits")
+	}
+	if b == ([DestinationIDSize]byte{}) {
+		return DestinationID{}, errors.New("parse destination ID: value is all zeros")
+	}
+	return DestinationID{b: b}, nil
+}
+
+// Bytes returns a copy of id's bytes.
+func (id DestinationID) Bytes() [DestinationIDSize]byte { return id.b }
+
+// String returns id as 32 lowercase hexadecimal digits.
+func (id DestinationID) String() string { return hex.EncodeToString(id.b[:]) }
 
 // ProcessIDSize is the encoded length of a ProcessID in bytes.
 const ProcessIDSize = 16
@@ -206,7 +249,11 @@ type Floor struct {
 	Closed Place
 	// Oldest is the first commit that a restore can choose.
 	Oldest Place
-	// OldestTime is the oldest time that a restore takes.
+	// OldestTime is the first time that the search maps to Oldest: one
+	// nanosecond after the cut of the commit before it. When Oldest is the
+	// first commit of a history with an open parent, it is the cut time of
+	// Oldest. When Oldest is the first commit of a history and no parent
+	// history is open, it is the latest cut time of its bases.
 	OldestTime UnixNanos
 }
 
@@ -384,7 +431,8 @@ type CommitBases interface {
 // NoBases indicates that no commit up to this one has published base state.
 type NoBases struct{}
 
-// NewBases carries the updated BaseState directly in the commit.
+// NewBases carries the updated BaseState directly in the commit. It has at
+// least one base; NoBases is the only form for none.
 type NewBases struct {
 	State BaseState
 }
@@ -401,6 +449,7 @@ func (BasesAt) isCommitBases()  {}
 
 // Commit holds the decoded payload of one commit object in a history column.
 type Commit struct {
+	Version          uint32
 	Place            Place
 	PreviousCommitID opt.Val[CommitID]
 	BootSeq          CommitSeq
@@ -438,6 +487,7 @@ type BackupSource struct {
 // destination.
 type LocalHistory struct {
 	URL           string
+	DestinationID opt.Val[DestinationID]
 	LastItem      opt.Val[KnownItem]
 	PendingItem   opt.Val[StartItem]
 	LastCommit    opt.Val[CommitRef]
@@ -447,7 +497,7 @@ type LocalHistory struct {
 // BackupRecord holds what a data directory knows about the destinations it
 // wrote to, most recent first.
 type BackupRecord struct {
+	Version   uint32
 	Histories []LocalHistory
 	Source    opt.Val[BackupSource]
-	Takeover  bool
 }

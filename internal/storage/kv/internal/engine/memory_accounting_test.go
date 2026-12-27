@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"path"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -9,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 func TestTableReadersAndBlockCacheAccounting(t *testing.T) {
@@ -87,25 +88,14 @@ func TestTableReadersAndBlockCacheAccounting(t *testing.T) {
 				t.Fatalf("Used(TableReaders) after compaction = %d, want < %d", afterCompact, beforeCompact)
 			}
 
-			// Exercise concurrent reader/forget so forgotten readers never leak.
-			var df manifest.DataFile
-			for _, r := range e.current().Runs(0) {
-				if files := r.Files(); len(files) > 0 {
-					df = files[0]
-					break
-				}
+			// A data file that a read opened holds bytes until Close.
+			mustWrite(t, e, "", set("z/survivor", "value"))
+			mustFlush(t, e)
+			if _, err := e.tables.reader(firstDataFile(t, e)); err != nil {
+				t.Fatal(err)
 			}
-			if df.Name != (base.FileName{}) {
-				if err := testworkers.Start(4, func(i int) error {
-					if i == 0 {
-						e.tables.forget(df.Name)
-						return nil
-					}
-					_, err := e.tables.reader(df)
-					return err
-				}).Wait(); err != nil {
-					t.Fatal(err)
-				}
+			if got := b.Used(memlimit.TableReaders); got <= 0 {
+				t.Fatalf("Used(TableReaders) before Engine.Close = %d, want > 0", got)
 			}
 
 			if err := e.Close(); err != nil {
@@ -121,6 +111,67 @@ func TestTableReadersAndBlockCacheAccounting(t *testing.T) {
 				t.Fatalf("Used(BlockCache) after Pool.Close = %d, want 0", got)
 			}
 		})
+	}
+}
+
+// firstDataFile returns the first data file of level 0.
+func firstDataFile(t *testing.T, e *Engine) manifest.DataFile {
+	t.Helper()
+	for _, r := range e.current().Runs(0) {
+		if files := r.Files(); len(files) > 0 {
+			return files[0]
+		}
+	}
+	t.Fatal("level 0 holds no data file")
+	return manifest.DataFile{}
+}
+
+// TestATableForgottenDuringItsOpenIsNotCounted forgets a data file inside the
+// open of its Reader. No later call releases the bytes of that Reader, so the
+// open must not count them.
+func TestATableForgottenDuringItsOpenIsNotCounted(t *testing.T) {
+	var onOpen func(name string)
+	fsys := &vfstest.HookFS{Base: vfs.NewMem()}
+	fsys.OnOpen = func(base vfs.FS, name string) (vfs.File, error) {
+		if onOpen != nil {
+			onOpen(path.Base(name))
+		}
+		return base.Open(name)
+	}
+	b := memlimit.NewBudget(0)
+	f := testFixed()
+	pool := NewPool(f, nil, b, nil)
+	o := options(fsys, f, nil)
+	o.Pool = pool
+	e := mustOpen(t, o)
+	mustWrite(t, e, "", set("a", "1"))
+	mustFlush(t, e)
+
+	// Drop the Reader and the open file of the data file, when a step opened
+	// them, so that the next read opens both.
+	df := firstDataFile(t, e)
+	e.tables.forget(df.Name)
+	if err := e.files.Evict(df.Name.String()); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Used(memlimit.TableReaders); got != 0 {
+		t.Fatalf("Used(TableReaders) with no Reader = %d, want 0", got)
+	}
+	forgotten := false
+	onOpen = func(name string) {
+		if name == df.Name.String() && !forgotten {
+			forgotten = true
+			e.tables.forget(df.Name)
+		}
+	}
+	if _, err := e.tables.reader(df); err != nil {
+		t.Fatal(err)
+	}
+	if !forgotten {
+		t.Fatalf("the open of the Reader did not open the file %s", df.Name)
+	}
+	if got := b.Used(memlimit.TableReaders); got != 0 {
+		t.Fatalf("Used(TableReaders) after forget during the open = %d, want 0", got)
 	}
 }
 

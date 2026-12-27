@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,7 +69,7 @@ func TestObserveMemoryExportsCountedUsersOnly(t *testing.T) {
 				prefix := `osmia_memory_bytes{use="` + rule.Name + `"}`
 				got := scrapeLine(t, r, prefix)
 				if rule.Counted {
-					line := prefix + " " + formatInt(want[rule.Name])
+					line := prefix + " " + strconv.FormatInt(want[rule.Name], 10)
 					if got != line {
 						t.Errorf("series %q = %q, want %q", rule.Name, got, line)
 					}
@@ -87,18 +88,4 @@ func TestObserveMemoryExportsCountedUsersOnly(t *testing.T) {
 			}
 		})
 	}
-}
-
-func formatInt(n int64) string {
-	var buf [32]byte
-	i := len(buf)
-	if n == 0 {
-		return "0"
-	}
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

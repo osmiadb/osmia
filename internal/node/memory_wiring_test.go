@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // TestTheNodeAccountsItsMemtablesAndChunkCache seals a Row Group of a table
@@ -171,10 +172,21 @@ func TestTheNodeAccountsItsMemtablesAndChunkCache(t *testing.T) {
 			if got := n.memory.Used(memlimit.BlockCache); got <= 0 || got != n.pool.CacheBytes() {
 				t.Errorf("Used(BlockCache) = %d, pool.CacheBytes() = %d, want equal and > 0", got, n.pool.CacheBytes())
 			}
-			if got := n.memory.Used(memlimit.PlanCache); got <= 0 {
-				t.Errorf("Used(PlanCache) = %d, want > 0", got)
+			// A query with no tenant binds on the Meta processor, and no
+			// Data Shard binds for it.
+			beforeMeta := n.memory.Used(memlimit.PlanCache)
+			if err := p.Query(t.Context(), tenant.Key{}, "SELECT 1 AS meta_bound", nil, &collectRows{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := n.memory.Used(memlimit.PlanCache); got <= beforeMeta {
+				t.Errorf("Used(PlanCache) after a query of the Meta processor = %d, want > %d", got, beforeMeta)
 			}
 
+			// The collectors of a scrape run at the same time, and one of them
+			// can open a table Reader after the collector of the memory read
+			// its value. The first scrape opens those Readers, so that the
+			// second one reads values that no longer change.
+			scrapeMetricLines(t, reg)
 			lines := scrapeMetricLines(t, reg)
 			for u := range memlimit.Users() {
 				rule := u.Rule()

@@ -113,10 +113,11 @@ func TestOnDeleteEmitForegroundCreateAlterAndGates(t *testing.T) {
 		cl.execDDLFails(t, failure{code: connect.CodeUnimplemented}, sqlStep(sql))
 	}
 	// DML jobs on hooked tables stay UNIMPLEMENTED.
+	cl.execDDL(t, sqlStep("CREATE TABLE g_src (id INT64, note STRING, active BOOL, PRIMARY KEY (id))"))
 	for _, sql := range []string{
 		"START JOB DELETE FROM g_items WHERE id > 0",
 		"START JOB UPDATE g_items SET active = FALSE WHERE id > 0",
-		"START JOB INSERT INTO g_items (id, note, active) SELECT id, note, active FROM g_items",
+		"START JOB INSERT INTO g_items (id, note, active) SELECT id, note, active FROM g_src",
 	} {
 		cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, sql)
 	}

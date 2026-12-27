@@ -536,7 +536,9 @@ func TestAuthJWTScopeMatrixStreamsConsumeExtendAndJobs(t *testing.T) {
 	parallel(t)
 	e := newJWTMatrixEnv(t)
 	if err := execCatalogErr(t, e.admin,
-		"CREATE TABLE job_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)",
+		"CREATE QUEUE job_q (tn tk_string, id INT64) TENANT KEY (tn)",
+		"CREATE TABLE job_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id), ON DELETE EMIT INTO job_q (id) VALUES (id)) TENANT KEY (tn)",
+		"CREATE TABLE job_src (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)",
 		"CREATE STREAM s_ten (tn tk_string, kind STRING) TENANT KEY (tn)",
 		"CREATE CONSUMER c_ten ON s_ten",
 		"CREATE QUEUE q_ten (tn tk_string, kind STRING) TENANT KEY (tn)",
@@ -559,9 +561,11 @@ func TestAuthJWTScopeMatrixStreamsConsumeExtendAndJobs(t *testing.T) {
 	).client
 	jobJWT := e.newBoundJWTWithCustomRole(t, "job", "job-sub",
 		"GRANT SELECT, INSERT, JOB ON TABLE public.job_tbl TO %s",
+		"GRANT SELECT, JOB ON TABLE public.job_src TO %s",
 	).client
 	noJobJWT := e.newBoundJWTWithCustomRole(t, "nojob", "nojob-sub",
 		"GRANT SELECT, INSERT ON TABLE public.job_tbl TO %s",
+		"GRANT SELECT ON TABLE public.job_src TO %s",
 	).client
 	admJWT := e.newBoundJWTClient(t, "rpcadm", jwtMatrixID0, "rpc-adm", []string{"admin"}).client
 
@@ -615,7 +619,7 @@ func TestAuthJWTScopeMatrixStreamsConsumeExtendAndJobs(t *testing.T) {
 	assertPermDenied(t, "bound admin Extend global scheduled with t0", err)
 
 	// StartJob / ControlJob on (T_0, id_0) pass Entry Cap to UNIMPLEMENTED vs PERMISSION_DENIED.
-	const jobSQL = "START JOB INSERT INTO public.job_tbl (id) SELECT id FROM public.job_tbl"
+	const jobSQL = "START JOB INSERT INTO public.job_tbl (id) SELECT id FROM public.job_src"
 	_, err = jobJWT.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: t0, Sql: jobSQL})
 	assertCode(t, "bound StartJob with JOB", err, connect.CodeUnimplemented)
 	_, err = noJobJWT.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: t0, Sql: jobSQL})

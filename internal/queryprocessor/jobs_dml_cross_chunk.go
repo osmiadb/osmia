@@ -91,36 +91,47 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		}
 	}()
 
-	rawDesc, foundDesc, err := s.Get(keyspace.DescriptorKey(dmlSpec.TargetTableID))
-	if err != nil {
-		return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
-	}
-	if !foundDesc {
-		if cerr := closeS(); cerr != nil {
-			return nil, cerr
+	slotTables := dmlSpecSlotTables(dmlSpec)
+	for _, tid := range slotTables {
+		rawDesc, foundDesc, err := s.Get(keyspace.DescriptorKey(tid))
+		if err != nil {
+			return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
 		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table no longer exists", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
-	}
-	desc, err := catalog.DecodeDescriptor(dmlSpec.TargetTableID, rawDesc)
-	if err != nil {
-		return nil, err
-	}
-	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl {
-		if cerr := closeS(); cerr != nil {
-			return nil, cerr
+		if !foundDesc {
+			if cerr := closeS(); cerr != nil {
+				return nil, cerr
+			}
+			msg := "target table no longer exists"
+			if tid != dmlSpec.TargetTableID {
+				msg = "source table no longer exists"
+			}
+			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, msg, opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
 		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table no longer exists", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
-	}
-	res, hasRes := tbl.DMLReservation.Get()
-	if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
-		return DMLChunkStopped{}, nil
-	}
-	if len(tbl.OnDeleteEmits) > 0 {
-		if cerr := closeS(); cerr != nil {
-			return nil, cerr
+		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
+		if err != nil {
+			return nil, err
 		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		tbl, isTbl := desc.(*catalog.Table)
+		if !isTbl {
+			if cerr := closeS(); cerr != nil {
+				return nil, cerr
+			}
+			msg := "target table no longer exists"
+			if tid != dmlSpec.TargetTableID {
+				msg = "source table no longer exists"
+			}
+			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, msg, opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		}
+		res, hasRes := tbl.DMLReservation.Get()
+		if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
+			return DMLChunkStopped{}, nil
+		}
+		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
+			if cerr := closeS(); cerr != nil {
+				return nil, cerr
+			}
+			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		}
 	}
 	chunkParams, err := decodeDMLJobParams(payload.Params)
 	if err != nil {
@@ -141,7 +152,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		out, ferr := classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), bindErr, maxRows, hooks.BeforeBarrier)
 		return out, errors.Join(ferr, cerr)
 	}
-	boundTargetID, boundRefIDs, idErr := dmlJobTableIDs(checkCP.Bound.Plan)
+	boundTargetID, boundSourceID, boundRefIDs, idErr := dmlJobTableIDs(checkCP.Bound.Plan)
 	if idErr != nil {
 		return nil, errors.Join(idErr, checkTx.Close())
 	}
@@ -150,6 +161,12 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 			return nil, cerr
 		}
 		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+	}
+	if boundSourceID != dmlSpecSourceID(dmlSpec) {
+		if cerr := checkTx.Close(); cerr != nil {
+			return nil, cerr
+		}
+		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "source table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
 	}
 	if !slices.Equal(boundRefIDs, payload.ReferencedTableIDs) {
 		if cerr := checkTx.Close(); cerr != nil {
@@ -177,7 +194,8 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	if err != nil {
 		return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
 	}
-	work, err := nextBucketWork(workSnap.Scan, owned, task.TableID, task.TenantTypeID, task.JobID, false)
+	scanTableID := dmlSpecSourceID(dmlSpec)
+	work, err := nextBucketWork(workSnap.Scan, owned, scanTableID, task.TenantTypeID, task.JobID, false)
 	if err != nil {
 		return nil, errors.Join(err, workSnap.Close())
 	}
@@ -308,40 +326,7 @@ func checkCrossTenantDMLPrivilege(c *JobCoordinator, ctx context.Context, tenant
 	}) {
 		return false, nil
 	}
-	d, found, err := s.Catalog().Reader(s.Get).Descriptor(spec.TargetTableID)
-	if err != nil || !found {
-		return false, err
-	}
-	if _, isTbl := d.(*catalog.Table); !isTbl {
-		return false, nil
-	}
-	nsID, hasNS := spec.TargetNamespaceID.Get()
-	if !hasNS {
-		return false, nil
-	}
-	schemaName, objName, _, ok, err := catalog.NewNameCache(s.Scan).Object(nsID, spec.TargetTableID, catalog.KindTable)
-	if err != nil || !ok {
-		return false, err
-	}
-	target := authz.TableTarget(schemaName, objName)
-	dmlPriv := authz.PrivUpdate
-	if _, isDel := spec.Statement.(jobfmt.DMLDelete); isDel {
-		dmlPriv = authz.PrivDelete
-	}
-	if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: dmlPriv, Target: target}) {
-		return false, nil
-	}
-	if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivJob, Target: target}) {
-		return false, nil
-	}
-	for _, req := range boundPrivs {
-		lookupReq := req
-		lookupReq.LinkPath = opt.None[authz.LinkPath]()
-		if !authSnap.HasRolesPrivilege(roles, lookupReq) {
-			return false, nil
-		}
-	}
-	return true, nil
+	return checkDMLSlotPrivileges(s, authSnap, roles, spec, boundPrivs)
 }
 
 func commitCrossProgressOnly(
@@ -538,36 +523,46 @@ func executeCrossTenantRowChunk(
 		}
 	}()
 
-	rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(dmlSpec.TargetTableID))
-	if err != nil {
-		return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
-	}
-	if !foundDesc {
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
+	for _, tid := range dmlSpecSlotTables(dmlSpec) {
+		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
+		if err != nil {
+			return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
 		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table no longer exists", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
-	}
-	desc, err := catalog.DecodeDescriptor(dmlSpec.TargetTableID, rawDesc)
-	if err != nil {
-		return nil, err
-	}
-	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl {
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
+		if !foundDesc {
+			if cerr := closeTx(); cerr != nil {
+				return nil, cerr
+			}
+			msg := "target table no longer exists"
+			if tid != dmlSpec.TargetTableID {
+				msg = "source table no longer exists"
+			}
+			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, msg, opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
 		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table no longer exists", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
-	}
-	res, hasRes := tbl.DMLReservation.Get()
-	if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
-		return DMLChunkStopped{}, nil
-	}
-	if len(tbl.OnDeleteEmits) > 0 {
-		if cerr := closeTx(); cerr != nil {
-			return nil, cerr
+		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
+		if err != nil {
+			return nil, err
 		}
-		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		tbl, isTbl := desc.(*catalog.Table)
+		if !isTbl {
+			if cerr := closeTx(); cerr != nil {
+				return nil, cerr
+			}
+			msg := "target table no longer exists"
+			if tid != dmlSpec.TargetTableID {
+				msg = "source table no longer exists"
+			}
+			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, msg, opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		}
+		res, hasRes := tbl.DMLReservation.Get()
+		if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
+			return DMLChunkStopped{}, nil
+		}
+		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
+			if cerr := closeTx(); cerr != nil {
+				return nil, cerr
+			}
+			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+		}
 	}
 
 	rawProg, hasProg, err := tx.Get(nil, progKey)
@@ -651,7 +646,7 @@ func executeCrossTenantRowChunk(
 		out, ferr := classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
 		return out, errors.Join(ferr, cerr)
 	}
-	boundTargetID, boundRefIDs, idErr := dmlJobTableIDs(cp.Bound.Plan)
+	boundTargetID, boundSourceID, boundRefIDs, idErr := dmlJobTableIDs(cp.Bound.Plan)
 	if idErr != nil {
 		return nil, errors.Join(idErr, closeTx())
 	}
@@ -660,6 +655,12 @@ func executeCrossTenantRowChunk(
 			return nil, cerr
 		}
 		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "target table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
+	}
+	if boundSourceID != dmlSpecSourceID(dmlSpec) {
+		if cerr := closeTx(); cerr != nil {
+			return nil, cerr
+		}
+		return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.ObjectNotFound, "source table identity changed since job registration", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
 	}
 	if !slices.Equal(boundRefIDs, payload.ReferencedTableIDs) {
 		if cerr := closeTx(); cerr != nil {

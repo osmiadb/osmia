@@ -394,9 +394,15 @@ func (b dmlBinder) recordInsertSelectJobSource(q *syntax.Query, cross bool) erro
 	if !ok || first.Name == nil {
 		return nil
 	}
+	if first.Name.Schema != nil && first.Name.Schema.Name == catalog.SystemName {
+		return nil
+	}
 	if first.Name.Schema == nil && slices.ContainsFunc(q.With, func(cte *syntax.CTE) bool {
 		return cte != nil && cte.Name != nil && cte.Name.Name == first.Name.Name.Name
 	}) {
+		return nil
+	}
+	if target, _, found, lerr := lookupObject(first.Name, b.s.cfg.catalog.Uses); lerr == nil && found && target.Kind != catalog.KindTable {
 		return nil
 	}
 	src, srcSchema, err := table(first.Name, b.s.cfg.catalog.Uses)

@@ -11,35 +11,48 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// validateDMLJob checks the DML job rules on a bound UPDATE or DELETE
-// statement: for CROSS TENANT jobs, the target must be a TENANT KEY table and
-// every subquery, WITH, or LINK table must be SHARED or share the target's
-// tenant type; subqueries, WITH queries, and LINK paths must not read the
-// target table; and tables with ON DELETE EMIT INTO hooks are rejected with
-// UNIMPLEMENTED after privileges have been collected on out.
+// validateDMLJob checks the DML job rules on a bound UPDATE, DELETE, or
+// INSERT ... SELECT statement: for CROSS TENANT jobs, the target (and source,
+// for INSERT ... SELECT) must be a TENANT KEY table of one tenant type and
+// every subquery, WITH, or LINK table must be SHARED or share that tenant type;
+// INSERT ... SELECT requires partition correspondence between source and
+// destination, forbids reading the destination anywhere, and for CROSS TENANT
+// requires omitting the destination tenant column or assigning it directly
+// from the source tenant column; subqueries, WITH queries, and LINK paths must
+// not read the target/destination table; and destination tables with ON DELETE
+// EMIT INTO hooks are rejected with UNIMPLEMENTED after privileges have been
+// collected on out.
 func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 	var target Table
 	var kind dberr.ConstMsg
+	var ins *Insert
 	switch s := st.(type) {
 	case *Update:
 		target, kind = s.Table, "UPDATE"
 	case *Delete:
 		target, kind = s.Table, "DELETE"
+	case *Insert:
+		target, kind, ins = s.Table, "INSERT", s
 	default:
 		return nil
 	}
 	if target.Def == nil {
 		return nil
 	}
-	if cross && !target.Def.HasTenant() {
+	if ins != nil {
+		if err := validateInsertJob(ins, cross); err != nil {
+			return err
+		}
+	} else if cross && !target.Def.HasTenant() {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT %s requires a TENANT KEY target table, but %s has no TENANT KEY", dberr.Const(kind), target.NameIdent))
 	}
 	targetID := target.Def.ID
+	checkTenantTables := cross || (ins != nil && target.Def.HasTenant())
 	for _, sq := range out.subqueries {
 		if queryReadsTable(sq.Query, targetID) {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB %s cannot read the target table %s in a subquery or WITH", dberr.Const(kind), target.NameIdent))
 		}
-		if cross {
+		if checkTenantTables {
 			if err := checkCrossDMLQueryTables(sq.Query, target.Def.TenantTypeID(), kind); err != nil {
 				return err
 			}
@@ -52,12 +65,101 @@ func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 		if p.Target.Def.ID == targetID {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB %s cannot read the target table %s through a LINK path", dberr.Const(kind), target.NameIdent))
 		}
-		if cross && !p.Target.Def.Shared && (!p.Target.Def.HasTenant() || p.Target.Def.TenantTypeID() != target.Def.TenantTypeID()) {
+		if checkTenantTables && !p.Target.Def.Shared && (!p.Target.Def.HasTenant() || p.Target.Def.TenantTypeID() != target.Def.TenantTypeID()) {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT %s cannot read table %s through a LINK path; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(kind), p.Target.NameIdent))
 		}
 	}
 	if len(target.Def.OnDeleteEmits) > 0 {
 		return notBuilt(dberr.Sprintf("this server does not run START JOB %s on a table with ON DELETE EMIT INTO hooks", dberr.Const(kind)))
+	}
+	return nil
+}
+
+func validateInsertJob(ins *Insert, cross bool) error {
+	dst := ins.Table
+	if cross && !dst.Def.HasTenant() {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT INSERT requires a TENANT KEY destination table, but %s has no TENANT KEY", dst.NameIdent))
+	}
+	if ins.Query == nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB takes INSERT ... SELECT, and no INSERT ... VALUES; send the INSERT with ExecuteTx")
+	}
+	if ins.Query.Grouped() {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use top-level GROUP BY, HAVING, or aggregate functions")
+	}
+	if len(ins.Query.From) == 0 {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT requires a table as the first item of FROM")
+	}
+	src, isTable := ins.Query.From[0].Source.(*Table)
+	if !isTable || src.Def == nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT requires a table as the first item of FROM")
+	}
+	if len(ins.Query.From) > 2 {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT allows only a table and an optional unnest in FROM")
+	}
+	if len(ins.Query.From) == 2 {
+		if _, isUnnest := ins.Query.From[1].Source.(*Unnest); !isUnnest {
+			return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT allows only unnest as the second item of FROM")
+		}
+	}
+	if src.Def.ID == dst.Def.ID {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB INSERT ... SELECT cannot read the destination table %s", dst.NameIdent))
+	}
+	switch {
+	case dst.Def.HasTenant():
+		if !src.Def.HasTenant() || src.Def.TenantTypeID() != dst.Def.TenantTypeID() {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB INSERT ... SELECT cannot copy from %s into %s; both tables must declare the same TENANT KEY type", src.NameIdent, dst.NameIdent))
+		}
+		if cross {
+			dstPos, _ := dst.Def.ColumnIndex(dst.Def.TenantColumn)
+			srcPos, _ := src.Def.ColumnIndex(src.Def.TenantColumn)
+			if idx := slices.Index(ins.Targets, int(dstPos)); idx >= 0 {
+				if idx >= len(ins.Query.Items) {
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT INSERT must omit the destination TENANT KEY column %s or assign it directly from the source TENANT KEY column", dberr.IdentOf(dst.Def.Columns[dstPos])))
+				}
+				slot, ok := ins.Query.Items[idx].LocalSlot()
+				if !ok || slot != int(srcPos) {
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT INSERT must omit the destination TENANT KEY column %s or assign it directly from the source TENANT KEY column %s", dberr.IdentOf(dst.Def.Columns[dstPos]), dberr.IdentOf(src.Def.Columns[srcPos])))
+				}
+			}
+		}
+	default:
+		if src.Def.HasTenant() {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB INSERT ... SELECT cannot copy from TENANT KEY table %s into non-tenant table %s", src.NameIdent, dst.NameIdent))
+		}
+	}
+	return nil
+}
+
+func checkInsertJobQuerySyntax(q *syntax.Query) error {
+	if q == nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB takes INSERT ... SELECT, and no INSERT ... VALUES; send the INSERT with ExecuteTx")
+	}
+	if len(q.Unions) > 0 || len(q.Selects) != 1 || q.Selects[0] == nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use UNION")
+	}
+	if len(q.OrderBy) > 0 || q.OrderSwitch != nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use ORDER BY")
+	}
+	if q.Limit != nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use LIMIT")
+	}
+	sel := q.Selects[0]
+	if sel.Distinct {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use DISTINCT")
+	}
+	if len(sel.GroupBy) > 0 || sel.Having != nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use GROUP BY or HAVING")
+	}
+	if slices.ContainsFunc(sel.Items, func(item *syntax.SelectItem) bool {
+		return item.Expr != nil && callsAggregate(item.Expr)
+	}) {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use top-level aggregate functions")
+	}
+	if sel.From == nil {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT requires a table as the first item of FROM")
+	}
+	if hasStandaloneUnnest(q) {
+		return dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
 	}
 	return nil
 }
@@ -131,8 +233,9 @@ func CheckDMLJobOptionalAssignments(optional []opt.Val[OptionalID], pv *ParamVal
 	return nil
 }
 
-// CheckDMLJobSyntaxStmt reports whether j is a single-partition UPDATE or
-// DELETE DML job (not CROSS TENANT, not ALTER TABLE, not INSERT).
+// CheckDMLJobSyntaxStmt reports whether j is a single-partition UPDATE,
+// DELETE, or INSERT DML job (not CROSS TENANT, not ALTER TABLE, not
+// dead_letters).
 func CheckDMLJobSyntaxStmt(j *syntax.StartJob) bool {
 	if j == nil || j.CrossTenant {
 		return false
@@ -142,13 +245,15 @@ func CheckDMLJobSyntaxStmt(j *syntax.StartJob) bool {
 		return s.Table != nil
 	case *syntax.Delete:
 		return s.Table != nil && s.DeadLetters == nil
+	case *syntax.Insert:
+		return s.Table != nil && s.DeadLetters == nil
 	default:
 		return false
 	}
 }
 
-// CheckCrossTenantDMLJobSyntaxStmt reports whether j is a CROSS TENANT UPDATE
-// or DELETE DML job (not INSERT, not ALTER TABLE, not dead_letters).
+// CheckCrossTenantDMLJobSyntaxStmt reports whether j is a CROSS TENANT UPDATE,
+// DELETE, or INSERT DML job (not ALTER TABLE, not dead_letters).
 func CheckCrossTenantDMLJobSyntaxStmt(j *syntax.StartJob) bool {
 	if j == nil || !j.CrossTenant {
 		return false
@@ -157,6 +262,8 @@ func CheckCrossTenantDMLJobSyntaxStmt(j *syntax.StartJob) bool {
 	case *syntax.Update:
 		return s.Table != nil
 	case *syntax.Delete:
+		return s.Table != nil && s.DeadLetters == nil
+	case *syntax.Insert:
 		return s.Table != nil && s.DeadLetters == nil
 	default:
 		return false

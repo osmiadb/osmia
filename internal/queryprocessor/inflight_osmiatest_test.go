@@ -875,6 +875,7 @@ func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
 	var full atomic.Bool
 	p, hookAdj := startWithDiskFull(t, &full, true)
 	batch(t, p, step("CREATE TABLE len_t (id INT64, PRIMARY KEY (id))"))
+	batch(t, p, step("CREATE QUEUE len_q (id INT64)"), step("CREATE TABLE len_hook (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO len_q (id) VALUES (id))"))
 	for i := range 2000 {
 		if i%500 == 0 {
 			var steps []Step
@@ -1048,7 +1049,7 @@ func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
 	assertZero("Transaction error")
 
 	// StartJob: error and kill.
-	_, _, err := p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB CROSS TENANT INSERT INTO len_t (id) SELECT id FROM len_t", Cap: internalcap.MintLoopbackJob()}, nil)
+	_, _, err := p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM len_hook", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantReason(t, "StartJob error", err, reasons.Unimplemented)
 	assertZero("StartJob error")
 
@@ -1268,6 +1269,7 @@ func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {
 
 	// KILL QUERY is admitted under DISK_FULL and terminates a live query.
 	batch(t, p, step("CREATE TABLE dft (id INT64, PRIMARY KEY (id))"))
+	batch(t, p, step("CREATE QUEUE dft_q (id INT64)"), step("CREATE TABLE dft_hook (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO dft_q (id) VALUES (id))"))
 	for i := range 2000 {
 		if i%500 == 0 {
 			var steps []Step
@@ -1337,7 +1339,7 @@ func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {
 	var jobSnap inflight.Snapshot
 	jobWorkers := testworkers.Start(2, func(i int) error {
 		if i == 0 {
-			_, _, jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB CROSS TENANT INSERT INTO dft (id) SELECT id FROM dft", Cap: internalcap.MintLoopbackJob()}, nil)
+			_, _, jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM dft_hook", Cap: internalcap.MintLoopbackJob()}, nil)
 			return nil
 		}
 		<-jobEntered

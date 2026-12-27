@@ -115,6 +115,18 @@ func (m *mixedUpsert) execute() (Result, error) {
 	}
 }
 
+func (m *mixedUpsert) executePreRows(preScope *account.Statement) (Result, error) {
+	for attempt := 1; ; attempt++ {
+		res, done, err := m.runAttempt(attempt, preScope)
+		if err != nil {
+			return Result{}, err
+		}
+		if done {
+			return res, nil
+		}
+	}
+}
+
 func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Result, bool, error) {
 	sp, err := m.d.tx.Savepoint()
 	if err != nil {

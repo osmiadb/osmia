@@ -79,6 +79,9 @@ func killJobsOnDrop(
 						rec.ProcessedRows = stopped.processed
 					}
 				}
+				if derr := clearCrossTenantDMLReservationsForJob(tx, dmlSpecSlotTables(dmlSpec), jid); derr != nil {
+					return derr
+				}
 				payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
 				if perr != nil {
 					return dberr.Internal(perr)

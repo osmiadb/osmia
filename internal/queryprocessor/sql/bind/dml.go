@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // bindInsert binds INSERT INTO <table> [(<column>, ...)] VALUES (...), ...
@@ -34,6 +33,11 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
 			return nil, err
 		}
+		if b.s.ec.cross && t.Def.HasTenant() {
+			if err := b.s.out.recordTenantTypePriv(authz.PrivAnyTenant, t.Def.TenantType); err != nil {
+				return nil, err
+			}
+		}
 		if s.Query != nil {
 			if err := b.recordInsertSelectJobSource(s.Query, b.s.ec.cross); err != nil {
 				return nil, err
@@ -45,31 +49,14 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 		if s.OnRowErrorSkip {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use ON ROW ERROR SKIP")
 		}
-		if hasStandaloneUnnest(s.Query) {
-			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
-		}
-		sc := newScope(nil)
-		if targets, terr := insertColumns(s.Columns, t.row()); terr == nil {
-			sc.level.targets = make([]types.Type, len(targets))
-			for i, pos := range targets {
-				sc.level.targets[i] = t.row().cols[pos].Type
-			}
-		}
-		if _, _, _, err := b.bindRowQuery(s.Query, sc); err != nil {
-			return nil, err
-		}
-		if s.OnConflict != nil {
-			if _, err := b.onConflict(s.OnConflict, t); err != nil {
-				return nil, err
-			}
-		}
-		return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB INSERT"))
 	}
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
-	if t.DeleteHooks, err = b.deleteHooks(t, false); err != nil {
-		return nil, err
+	if !b.s.ec.job {
+		if t.DeleteHooks, err = b.deleteHooks(t, false); err != nil {
+			return nil, err
+		}
 	}
 	targets, err := insertColumns(s.Columns, t.row())
 	if err != nil {
@@ -77,6 +64,17 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 	}
 	out := &Insert{Table: t, OnRowErrorSkip: s.OnRowErrorSkip}
 	if s.Query != nil {
+		if b.s.ec.job {
+			// Record ON CONFLICT privileges and bind the query even if the
+			// top-level shape is rejected so authorization precedes bind errors.
+			if err := checkInsertJobQuerySyntax(s.Query); err != nil {
+				if s.OnConflict != nil {
+					_, _ = b.onConflict(s.OnConflict, t)
+				}
+				_, _, _, _ = b.bindRowQuery(s.Query, insertTargetScope(t.row(), targets))
+				return nil, err
+			}
+		}
 		if out.Query, out.RowIndexed, out.StreamDirect, err = b.bindInsertQuery(s.Query, t.row(), targets); err != nil {
 			return nil, err
 		}

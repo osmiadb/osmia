@@ -706,7 +706,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		cases: []startJobCase{
 			{
 				name:   "insert_select",
-				wantOK: connect.CodeUnimplemented,
+				wantOK: 0,
 				grants: []string{
 					"GRANT INSERT ON TABLE s1.job_dst TO %s",
 					"GRANT JOB ON TABLE s1.job_dst TO %s",
@@ -1018,7 +1018,7 @@ var authMatrixEndpointCases = []authEndpointCase{
 		_, oerr := other.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("ep1"), Sql: "START JOB INSERT INTO s1.secret_tbl (id) SELECT id FROM s1.secret_tbl"})
 		assertPermDenied(t, "other StartJob", oerr)
 		_, aerr := app.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("ep1"), Sql: "START JOB INSERT INTO s1.secret_tbl (id) SELECT id FROM s1.secret_tbl"})
-		assertCode(t, "app StartJob", aerr, connect.CodeUnimplemented)
+		assertCode(t, "app StartJob", aerr, connect.CodeInvalidArgument)
 	}},
 	{"ControlJob", func(t *testing.T, e *authMatrixEnv, _, other, _, unauth, _ authMatrixClient) {
 		const missingID = "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"

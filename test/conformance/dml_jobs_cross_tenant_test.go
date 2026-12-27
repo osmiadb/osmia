@@ -63,9 +63,8 @@ func TestCrossTenantDMLJobLifecycleAndRules(t *testing.T) {
 				)
 			}
 
-			// Fail-closed gates: CROSS TENANT INSERT SELECT and ON DELETE EMIT INTO hooks.
+			// Fail-closed gate: ON DELETE EMIT INTO hooks remain UNIMPLEMENTED.
 			for _, unimpl := range []string{
-				"START JOB CROSS TENANT INSERT INTO ct_t (id, note, flag) SELECT id, 'x', 0 FROM ct_ref",
 				"START JOB CROSS TENANT DELETE FROM ct_hook",
 			} {
 				out, _, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{Sql: unimpl})

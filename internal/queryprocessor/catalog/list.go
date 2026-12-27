@@ -216,12 +216,11 @@ func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (sc
 	return schemaName, objName, true, objFound, err
 }
 
-// ObjectValidNamesByID returns the validated schema and object names of the
-// object with wantKind and wantID by scanning namespaces and their names. It
-// stops at the first match.
-func (s Scan) ObjectValidNamesByID(wantKind ObjectKind, wantID ObjectID) (schemaName, objName types.ValidName, found bool, err error) {
+// locateObjectByID scans namespaces and their entries for (wantKind, wantID),
+// stopping at the first match.
+func (s Scan) locateObjectByID(wantKind ObjectKind, wantID ObjectID) (nsID ObjectID, schemaRaw, objRaw string, found bool, err error) {
 	if wantID == 0 {
-		return types.ValidName{}, types.ValidName{}, false, nil
+		return 0, "", "", false, nil
 	}
 	type nsEntry struct {
 		id   ObjectID
@@ -234,32 +233,51 @@ func (s Scan) ObjectValidNamesByID(wantKind ObjectKind, wantID ObjectID) (schema
 		}
 		return nil
 	}); err != nil {
-		return types.ValidName{}, types.ValidName{}, false, err
+		return 0, "", "", false, err
 	}
 	for _, ns := range namespaces {
+		var matched string
 		err := s.Names(ns.id, func(name string, target NameTarget) error {
 			if target.Kind == wantKind && target.ID == wantID {
-				sn, serr := types.ParseName("schema", ns.name)
-				if serr != nil {
-					return serr
-				}
-				on, oerr := types.ParseName("object", name)
-				if oerr != nil {
-					return oerr
-				}
-				schemaName, objName, found = sn, on, true
+				matched = name
 				return errStopScan
 			}
 			return nil
 		})
 		if errors.Is(err, errStopScan) {
-			return schemaName, objName, true, nil
+			return ns.id, ns.name, matched, true, nil
 		}
 		if err != nil {
-			return types.ValidName{}, types.ValidName{}, false, err
+			return 0, "", "", false, err
 		}
 	}
-	return types.ValidName{}, types.ValidName{}, false, nil
+	return 0, "", "", false, nil
+}
+
+// ObjectLocationByID resolves the current namespace ID and validated schema and
+// object names for (wantKind, wantID) by scanning namespaces and their names.
+func (s Scan) ObjectLocationByID(wantKind ObjectKind, wantID ObjectID) (nsID ObjectID, schemaName, objName types.ValidName, found bool, err error) {
+	nsID, schemaRaw, objRaw, found, err := s.locateObjectByID(wantKind, wantID)
+	if err != nil || !found {
+		return 0, types.ValidName{}, types.ValidName{}, false, err
+	}
+	schemaName, err = types.ParseName("schema", schemaRaw)
+	if err != nil {
+		return 0, types.ValidName{}, types.ValidName{}, false, err
+	}
+	objName, err = types.ParseName("object", objRaw)
+	if err != nil {
+		return 0, types.ValidName{}, types.ValidName{}, false, err
+	}
+	return nsID, schemaName, objName, true, nil
+}
+
+// ObjectValidNamesByID returns the validated schema and object names of the
+// object with wantKind and wantID by scanning namespaces and their names. It
+// stops at the first match.
+func (s Scan) ObjectValidNamesByID(wantKind ObjectKind, wantID ObjectID) (schemaName, objName types.ValidName, found bool, err error) {
+	_, schemaName, objName, found, err = s.ObjectLocationByID(wantKind, wantID)
+	return schemaName, objName, found, err
 }
 
 // ObjectFullNameByID returns the "<schema>.<object>" name of the object with

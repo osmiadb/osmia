@@ -343,10 +343,11 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 	wantBindErr(t, "same-tx ADD ON DELETE on TTL table", err, reasons.Unimplemented, "", "")
 
 	// DML jobs on hooked tables remain UNIMPLEMENTED.
+	c.createTable(t, "CREATE TABLE src_items (id INT64, v INT64, PRIMARY KEY (id))")
 	for _, sql := range []string{
 		"START JOB DELETE FROM items WHERE id > 0",
 		"START JOB UPDATE items SET v = v WHERE id > 0",
-		"START JOB INSERT INTO items (id, v) SELECT id, v FROM items",
+		"START JOB INSERT INTO items (id, v) SELECT id, v FROM src_items",
 	} {
 		_, err := c.bindPublic(t, sql)
 		wantBindErr(t, sql, err, reasons.Unimplemented, "", "")

@@ -45,12 +45,17 @@ func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning
 // each column is one that the target takes: no value changes its type. It
 // also reports whether the query is row-indexed and direct, as bindRowQuery
 // does.
-func (b dmlBinder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
+func insertTargetScope(w writeRow, targets []int) *scope {
 	sc := newScope(nil)
 	sc.level.targets = make([]types.Type, len(targets))
 	for i, pos := range targets {
 		sc.level.targets[i] = w.cols[pos].Type
 	}
+	return sc
+}
+
+func (b dmlBinder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
+	sc := insertTargetScope(w, targets)
 	out, indexed, direct, err := b.bindRowQuery(q, sc)
 	if err != nil {
 		return nil, false, false, err

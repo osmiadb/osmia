@@ -288,10 +288,10 @@ func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			want := failure{code: connect.CodeUnimplemented}
 			cl.fails(t, want, sqlStep("SELECT id FROM items ORDER BY 1"))
-			cl.startJobFails(t, want, "START JOB INSERT INTO items (id) SELECT id FROM items")
+			cl.startJobFails(t, want, "START JOB ALTER TABLE items ADD ON DELETE EMIT INTO unbuilt_q (id) VALUES (id)")
 		},
 	}, func(t *testing.T, admin *client) {
-		admin.execDDL(t, sqlStep(createItems))
+		admin.execDDL(t, sqlStep(createItems), sqlStep("CREATE QUEUE unbuilt_q (id INT64)"))
 	})
 }
 

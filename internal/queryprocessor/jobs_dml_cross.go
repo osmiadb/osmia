@@ -51,8 +51,8 @@ type CrossTenantDMLTask struct {
 	StopSeq      uint64
 }
 
-// startCrossTenantDMLJob registers one START JOB CROSS TENANT { UPDATE | DELETE }
-// statement on the Meta Shard p.
+// startCrossTenantDMLJob registers one START JOB CROSS TENANT
+// { UPDATE | DELETE | INSERT ... SELECT } statement on the Meta Shard p.
 func startCrossTenantDMLJob(p *Processor, ctx context.Context, req StartJobRequest, params ParamMap, parsed *syntax.Parsed) (StartJobResult, TxMeta, error) {
 	if _, hasTenant := req.Tenant.Get(); hasTenant {
 		return StartJobResult{}, TxMeta{}, dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB CROSS TENANT; send it without a tenant ID")
@@ -243,7 +243,7 @@ func startCrossTenantDMLJobOnce(
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	targetTbl, dmlStmt, err := dmlJobTargetOf(cp.Bound.Plan)
+	targetTbl, srcTblOpt, dmlStmt, err := dmlJobTargetOf(cp.Bound.Plan)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -253,7 +253,12 @@ func startCrossTenantDMLJobOnce(
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	boundTargetID, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
+	if srcTbl, hasSrc := srcTblOpt.Get(); hasSrc && (!srcTbl.Def.HasTenant() || srcTbl.Def.TenantTypeID() != targetTbl.Def.TenantTypeID()) {
+		err := dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT INSERT requires source %s and destination %s to declare the same TENANT KEY type", srcTbl.NameIdent, targetTbl.NameIdent))
+		recordOutcome(err, nil)
+		return StartJobResult{}, TxMeta{}, err
+	}
+	boundTargetID, boundSourceID, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -304,6 +309,11 @@ func startCrossTenantDMLJobOnce(
 	}
 
 	targetTableID := targetTbl.Def.ID
+	slotTables := dmlSlotTables(targetTableID, boundSourceID)
+	slotIdents := map[ids.ObjectID]dberr.Ident{targetTableID: targetTbl.NameIdent}
+	if srcTbl, hasSrc := srcTblOpt.Get(); hasSrc {
+		slotIdents[srcTbl.Def.ID] = srcTbl.NameIdent
+	}
 	nsTarget, foundNS, err := tx.Catalog().Name(catalog.NoNamespace, targetTbl.Schema)
 	if err != nil {
 		recordOutcome(err, nil)
@@ -317,37 +327,43 @@ func startCrossTenantDMLJobOnce(
 	}
 	targetNamespaceID := nsTarget.ID
 	// Slot check: reject with JOB_IN_PROGRESS if any 0x29 lease (after one
-	// reconcile) or DMLReservation exists. PendingDDL is intentionally not checked.
-	if err := CheckCrossTenantDMLSlot(tx, targetTableID); err != nil {
-		if _, isSlot := errors.AsType[*CrossTenantDMLSlotError](err); !isSlot {
-			recordOutcome(err, nil)
+	// reconcile) or DMLReservation exists on any slot table in sorted ID order.
+	// PendingDDL is intentionally not checked.
+	liveTables := make(map[ids.ObjectID]*catalog.Table, len(slotTables))
+	for _, tid := range slotTables {
+		tblIdent := slotIdents[tid]
+		if err := CheckCrossTenantDMLSlot(tx, tid); err != nil {
+			if _, isSlot := errors.AsType[*CrossTenantDMLSlotError](err); !isSlot {
+				recordOutcome(err, nil)
+			}
+			return StartJobResult{}, TxMeta{}, err
 		}
-		return StartJobResult{}, TxMeta{}, err
-	}
-	rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(targetTableID))
-	if err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if !foundDesc {
-		err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", targetTbl.NameIdent),
-			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-			dberr.FieldIdent(reasons.MetadataObjectName, targetTbl.NameIdent))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	desc, err := catalog.DecodeDescriptor(targetTableID, rawDesc)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
-	liveTbl, isTbl := desc.(*catalog.Table)
-	if !isTbl {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", targetTableID, desc))
-	}
-	if len(liveTbl.OnDeleteEmits) > 0 {
-		err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
+		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
+		if err != nil {
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
+		if !foundDesc {
+			err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", tblIdent),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
+				dberr.FieldIdent(reasons.MetadataObjectName, tblIdent))
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
+		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
+		if err != nil {
+			return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+		}
+		liveTbl, isTbl := desc.(*catalog.Table)
+		if !isTbl {
+			return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tid, desc))
+		}
+		if tid == targetTableID && len(liveTbl.OnDeleteEmits) > 0 {
+			err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
+		liveTables[tid] = liveTbl
 	}
 	if req.DryRun {
 		if err := closeTx(); err != nil {
@@ -397,16 +413,6 @@ func startCrossTenantDMLJobOnce(
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	cloned := liveTbl.Clone()
-	cloned.DMLReservation = opt.Some(catalog.DMLSlotReservation{
-		JobID:   jobID,
-		StopSeq: 0,
-		Paused:  false,
-	})
-	descBytes, err := catalog.EncodeDescriptor(cloned)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
@@ -419,9 +425,21 @@ func startCrossTenantDMLJobOnce(
 		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
-	if err := tx.Put(keyspace.DescriptorKey(targetTableID), descBytes); err != nil {
-		recordOutcome(err, tx.Account())
-		return StartJobResult{}, TxMeta{}, err
+	for _, tid := range slotTables {
+		cloned := liveTables[tid].Clone()
+		cloned.DMLReservation = opt.Some(catalog.DMLSlotReservation{
+			JobID:   jobID,
+			StopSeq: 0,
+			Paused:  false,
+		})
+		descBytes, err := catalog.EncodeDescriptor(cloned)
+		if err != nil {
+			return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+		}
+		if err := tx.Put(keyspace.DescriptorKey(tid), descBytes); err != nil {
+			recordOutcome(err, tx.Account())
+			return StartJobResult{}, TxMeta{}, err
+		}
 	}
 
 	privs, nonLifecycle, err := resolvePrivilegeEntries(tx.Catalog(), tenant.Key{}, true, cp.Bound, parsed.Statement.Kind())
@@ -569,15 +587,17 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardI
 	if err != nil {
 		return nil, err
 	}
+	seenJobs := make(map[ids.JobID]bool)
 	for _, named := range tables {
 		tbl := named.Def
 		if !tbl.HasTenant() {
 			continue
 		}
 		res, hasRes := tbl.DMLReservation.Get()
-		if !hasRes || res.Paused {
+		if !hasRes || res.Paused || seenJobs[res.JobID] {
 			continue
 		}
+		seenJobs[res.JobID] = true
 		tt := tbl.TenantTypeID()
 		owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tt)
 		if len(owned) == 0 {

@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -55,9 +56,9 @@ func keyspaceTenantOf(tn tenant.Key) keyspace.Tenant {
 	return keyspace.ForTenant(tn.TypeID(), id)
 }
 
-// startDMLJob registers one single-partition START JOB { UPDATE | DELETE } on
-// the owning Data Shard (Tenant Shard for a single-tenant job, Global Shard
-// for a non-tenant job).
+// startDMLJob registers one single-partition START JOB { UPDATE | DELETE |
+// INSERT ... SELECT } on the owning Data Shard (Tenant Shard for a
+// single-tenant job, Global Shard for a non-tenant job).
 func startDMLJob(p *Processor, ctx context.Context, req StartJobRequest, params ParamMap, parsed *syntax.Parsed) (StartJobResult, TxMeta, error) {
 	_, hasTenant := req.Tenant.Get()
 	if !hasTenant && req.Fence.Has() {
@@ -240,12 +241,12 @@ func startDMLJobOnce(
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	targetTbl, dmlStmt, err := dmlJobTargetOf(cp.Bound.Plan)
+	targetTbl, srcTblOpt, dmlStmt, err := dmlJobTargetOf(cp.Bound.Plan)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	boundTargetID, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
+	boundTargetID, boundSourceID, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -292,6 +293,11 @@ func startDMLJobOnce(
 		return StartJobResult{}, TxMeta{}, err
 	}
 	targetTableID := targetTbl.Def.ID
+	slotTables := dmlSlotTables(targetTableID, boundSourceID)
+	slotIdents := map[ids.ObjectID]dberr.Ident{targetTableID: targetTbl.NameIdent}
+	if srcTbl, hasSrc := srcTblOpt.Get(); hasSrc {
+		slotIdents[srcTbl.Def.ID] = srcTbl.NameIdent
+	}
 	nsTarget, foundNS, err := tx.Catalog().Name(catalog.NoNamespace, targetTbl.Schema)
 	if err != nil {
 		recordOutcome(err, nil)
@@ -304,44 +310,47 @@ func startDMLJobOnce(
 		return StartJobResult{}, TxMeta{}, err
 	}
 	targetNamespaceID := nsTarget.ID
-	// Record a point read on the target table descriptor so a racing
-	// Meta-owned DMLReservation or DROP conflicts cleanly at commit time.
-	rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(targetTableID))
-	if err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if !foundDesc {
-		err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", targetTbl.NameIdent),
-			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-			dberr.FieldIdent(reasons.MetadataObjectName, targetTbl.NameIdent))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	desc, err := catalog.DecodeDescriptor(targetTableID, rawDesc)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
-	liveTbl, isTbl := desc.(*catalog.Table)
-	if !isTbl {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", targetTableID, desc))
-	}
-	if len(liveTbl.OnDeleteEmits) > 0 {
-		err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	// DDL slots (PendingDDL) are separate from DML slots and are not checked here.
-	if res, hasRes := liveTbl.DMLReservation.Get(); hasRes {
-		jid := dberr.IdentOf(res.JobID)
-		err := dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %s is held by active DML job %s; wait for the job to finish or kill it before starting another", targetTbl.NameIdent, jid),
-			dberr.FieldIdent(reasons.MetadataJobId, jid))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
+	// Record point reads on every slot table descriptor in sorted ID order so
+	// a racing Meta-owned DMLReservation or DROP conflicts cleanly at commit.
+	for _, tid := range slotTables {
+		tblIdent := slotIdents[tid]
+		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
+		if err != nil {
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
+		if !foundDesc {
+			err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", tblIdent),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
+				dberr.FieldIdent(reasons.MetadataObjectName, tblIdent))
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
+		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
+		if err != nil {
+			return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+		}
+		liveTbl, isTbl := desc.(*catalog.Table)
+		if !isTbl {
+			return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tid, desc))
+		}
+		if tid == targetTableID && len(liveTbl.OnDeleteEmits) > 0 {
+			err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
+		// DDL slots (PendingDDL) are separate from DML slots and are not checked here.
+		if res, hasRes := liveTbl.DMLReservation.Get(); hasRes {
+			jid := dberr.IdentOf(res.JobID)
+			err := dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %s is held by active DML job %s; wait for the job to finish or kill it before starting another", tblIdent, jid),
+				dberr.FieldIdent(reasons.MetadataJobId, jid))
+			recordOutcome(err, nil)
+			return StartJobResult{}, TxMeta{}, err
+		}
 	}
 
 	ktn := keyspaceTenantOf(req.Tenant)
-	if err := checkDataShardDMLSlots(tx, ktn, targetTableID, targetTbl.NameIdent); err != nil {
+	if err := checkDataShardDMLSlots(tx, ktn, slotTables, slotIdents); err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
@@ -371,13 +380,21 @@ func startDMLJobOnce(
 		commitCtx  = ctx
 	)
 	if p.leases != nil {
-		reg, err = p.leases.BeginRegistration(ctx, jobID, []ids.ObjectID{targetTableID})
+		reg, err = p.leases.BeginRegistration(ctx, jobID, slotTables)
 		if err != nil {
 			err = mapLeaseErr(err)
 			recordOutcome(err, nil)
 			return StartJobResult{}, TxMeta{}, err
 		}
-		leaseEpoch, _ = reg.Epoch(targetTableID)
+		leaseEpoch = 0
+		for _, tid := range slotTables {
+			if ep, ok := reg.Epoch(tid); ok {
+				leaseEpoch = max(leaseEpoch, ep)
+			}
+		}
+		if leaseEpoch == 0 {
+			leaseEpoch = 1
+		}
 		commitCtx = reg.Context()
 	} else if p.sharedRefs.IsMultiShard() {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("data shard is missing table job lease tracker"))
@@ -561,53 +578,127 @@ func startDMLJobOnce(
 	return StartJobResult{JobID: jobID.String()}, TxMeta{}, nil
 }
 
-func dmlJobTargetOf(pl plan.Plan) (bind.Table, jobfmt.DMLStatement, error) {
-	switch s := pl.(type) {
-	case *plan.Update:
-		return s.Scan.Table, jobfmt.DMLUpdate{}, nil
-	case *plan.Delete:
-		return s.Scan.Table, jobfmt.DMLDelete{}, nil
+func dmlSlotTables(targetID, sourceID ids.ObjectID) []ids.ObjectID {
+	if sourceID == 0 || sourceID == targetID {
+		return []ids.ObjectID{targetID}
+	}
+	if sourceID < targetID {
+		return []ids.ObjectID{sourceID, targetID}
+	}
+	return []ids.ObjectID{targetID, sourceID}
+}
+
+func dmlSpecSlotTables(spec jobfmt.DMLJobSpec) []ids.ObjectID {
+	if ins, ok := spec.Statement.(jobfmt.DMLInsertSelect); ok {
+		return dmlSlotTables(spec.TargetTableID, ins.Source)
+	}
+	return []ids.ObjectID{spec.TargetTableID}
+}
+
+func dmlSpecSourceID(spec jobfmt.DMLJobSpec) ids.ObjectID {
+	if ins, ok := spec.Statement.(jobfmt.DMLInsertSelect); ok {
+		return ins.Source
+	}
+	return spec.TargetTableID
+}
+
+func dmlJobPrivilege(stmt jobfmt.DMLStatement) authz.Privilege {
+	switch stmt.(type) {
+	case jobfmt.DMLDelete:
+		return authz.PrivDelete
+	case jobfmt.DMLInsertSelect:
+		return authz.PrivInsert
 	default:
-		return bind.Table{}, nil, dberr.Internal(fmt.Errorf("unexpected bound DML job plan %T", pl))
+		return authz.PrivUpdate
 	}
 }
 
-// dmlJobTableIDs returns the target table ID and the strictly ascending,
-// deduplicated list of non-target table IDs referenced by pl's scans,
-// subqueries, WITH CTEs, and LINK paths.
-func dmlJobTableIDs(pl plan.Plan) (targetID ids.ObjectID, refIDs []ids.ObjectID, err error) {
-	target, _, err := dmlJobTargetOf(pl)
+func insertSourceTable(srcNode plan.Node) (bind.Table, error) {
+	proj, ok := srcNode.(*plan.Project)
+	if !ok {
+		return bind.Table{}, dberr.Internal(fmt.Errorf("unexpected INSERT ... SELECT query root %T", srcNode))
+	}
+	switch in := proj.Input.(type) {
+	case *plan.Scan:
+		return in.Table, nil
+	case *plan.Filter:
+		if sc, ok := in.Input.(*plan.Scan); ok {
+			return sc.Table, nil
+		}
+		return bind.Table{}, dberr.Internal(fmt.Errorf("unexpected INSERT ... SELECT filter input %T", in.Input))
+	case *plan.Join:
+		if len(in.Items) > 0 {
+			if sc, ok := in.Items[0].Input.(*plan.Scan); ok {
+				return sc.Table, nil
+			}
+		}
+		return bind.Table{}, dberr.Internal(fmt.Errorf("unexpected INSERT ... SELECT join input %T", in))
+	default:
+		return bind.Table{}, dberr.Internal(fmt.Errorf("unexpected INSERT ... SELECT source input %T", proj.Input))
+	}
+}
+
+func dmlJobTargetOf(pl plan.Plan) (bind.Table, opt.Val[bind.Table], jobfmt.DMLStatement, error) {
+	switch s := pl.(type) {
+	case *plan.Update:
+		return s.Scan.Table, opt.None[bind.Table](), jobfmt.DMLUpdate{}, nil
+	case *plan.Delete:
+		return s.Scan.Table, opt.None[bind.Table](), jobfmt.DMLDelete{}, nil
+	case *plan.Insert:
+		src, err := insertSourceTable(s.Source)
+		if err != nil {
+			return bind.Table{}, opt.None[bind.Table](), nil, err
+		}
+		if src.Def == nil || src.Def.ID == 0 {
+			return bind.Table{}, opt.None[bind.Table](), nil, dberr.Internal(errors.New("bound DML INSERT ... SELECT source table has no object ID"))
+		}
+		return s.Table, opt.Some(src), jobfmt.DMLInsertSelect{Source: src.Def.ID}, nil
+	default:
+		return bind.Table{}, opt.None[bind.Table](), nil, dberr.Internal(fmt.Errorf("unexpected bound DML job plan %T", pl))
+	}
+}
+
+// dmlJobTableIDs returns the target table ID, the source table ID (equal to
+// targetID for UPDATE/DELETE), and the strictly ascending, deduplicated list
+// of other table IDs referenced by pl's scans, subqueries, WITH CTEs, and LINK
+// paths.
+func dmlJobTableIDs(pl plan.Plan) (targetID, sourceID ids.ObjectID, refIDs []ids.ObjectID, err error) {
+	target, srcOpt, _, err := dmlJobTargetOf(pl)
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	if target.Def == nil || target.Def.ID == 0 {
-		return 0, nil, dberr.Internal(errors.New("bound DML job target table has no object ID"))
+		return 0, 0, nil, dberr.Internal(errors.New("bound DML job target table has no object ID"))
 	}
 	targetID = target.Def.ID
+	sourceID = targetID
+	if src, hasSrc := srcOpt.Get(); hasSrc {
+		sourceID = src.Def.ID
+	}
 	for _, sc := range plan.Scans(pl) {
-		if sc.Table.Def == nil || sc.Table.Def.ID == 0 || sc.Table.Def.ID == targetID {
+		if sc.Table.Def == nil || sc.Table.Def.ID == 0 || sc.Table.Def.ID == targetID || sc.Table.Def.ID == sourceID {
 			continue
 		}
 		refIDs = append(refIDs, sc.Table.Def.ID)
 	}
 	for _, path := range plan.Paths(pl) {
-		if path.Target.Def == nil || path.Target.Def.ID == 0 || path.Target.Def.ID == targetID {
+		if path.Target.Def == nil || path.Target.Def.ID == 0 || path.Target.Def.ID == targetID || path.Target.Def.ID == sourceID {
 			continue
 		}
 		refIDs = append(refIDs, path.Target.Def.ID)
 	}
 	if len(refIDs) == 0 {
-		return targetID, nil, nil
+		return targetID, sourceID, nil, nil
 	}
 	slices.Sort(refIDs)
-	return targetID, slices.Compact(refIDs), nil
+	return targetID, sourceID, slices.Compact(refIDs), nil
 }
 
-func releaseKilledDMLJobLease(ctx context.Context, owner *Processor, jobID ids.JobID, tableID ids.ObjectID) error {
-	if tableID == 0 || owner.leases == nil {
+func releaseKilledDMLJobLease(ctx context.Context, owner *Processor, jobID ids.JobID, tableIDs []ids.ObjectID) error {
+	if len(tableIDs) == 0 || owner.leases == nil {
 		return nil
 	}
-	return mapLeaseErr(owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, []ids.ObjectID{tableID}, nil))
+	return mapLeaseErr(owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, tableIDs, nil))
 }
 
 func encodeDMLJobParams(table bind.ParamTable, params ParamMap) ([]jobfmt.NamedParamValue, error) {
@@ -652,9 +743,10 @@ func decodeDMLJobParams(stored []jobfmt.NamedParamValue) (ParamMap, error) {
 	return out, nil
 }
 
-func checkDataShardDMLSlots(tx *txn.Tx, ktn keyspace.Tenant, tableID ids.ObjectID, tableIdent dberr.Ident) error {
+func checkDataShardDMLSlots(tx *txn.Tx, ktn keyspace.Tenant, slotTables []ids.ObjectID, idents map[ids.ObjectID]dberr.Ident) error {
 	active := 0
 	var minHolder ids.JobID
+	var holderTable ids.ObjectID
 	hasHolder := false
 	err := tx.Scan(nil, keys.ActiveDmlJob.Tag(), keys.ActiveDmlJob.End(), func(key, value []byte) error {
 		active++
@@ -673,9 +765,12 @@ func checkDataShardDMLSlots(tx *txn.Tx, ktn keyspace.Tenant, tableID ids.ObjectI
 		if !isDML {
 			return nil
 		}
-		if dmlSpecHoldsTable(dmlSpec, tableID) {
-			if !hasHolder || jid.Compare(minHolder) < 0 {
-				minHolder, hasHolder = jid, true
+		for _, tableID := range slotTables {
+			if dmlSpecHoldsTable(dmlSpec, tableID) {
+				if !hasHolder || jid.Compare(minHolder) < 0 {
+					minHolder, holderTable, hasHolder = jid, tableID, true
+				}
+				break
 			}
 		}
 		return nil
@@ -685,7 +780,7 @@ func checkDataShardDMLSlots(tx *txn.Tx, ktn keyspace.Tenant, tableID ids.ObjectI
 	}
 	if hasHolder {
 		jid := dberr.IdentOf(minHolder)
-		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %s is held by active DML job %s; wait for the job to finish or kill it before starting another", tableIdent, jid),
+		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table %s is held by active DML job %s; wait for the job to finish or kill it before starting another", idents[holderTable], jid),
 			dberr.FieldIdent(reasons.MetadataJobId, jid))
 	}
 	if active >= MaxDataShardUnfinishedJobs {

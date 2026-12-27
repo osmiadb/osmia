@@ -375,8 +375,8 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 					ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", "global", "sc_g", map[string]string{"column_name": "secret"}),
 					scaleGlobalRows)
 			}
-			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 10 {
-				t.Fatalf("sc_g column TTL commitlog entry delta = %d, want >= 10 chunks for 70 MiB dataset", delta)
+			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 17 {
+				t.Fatalf("sc_g column TTL commitlog entry delta = %d, want >= 17 chunks for 70 MiB dataset", delta)
 			} else {
 				t.Logf("sc_g column TTL commitlog entry delta = %d", delta)
 			}

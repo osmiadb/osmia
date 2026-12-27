@@ -404,6 +404,15 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	}) {
 		t.Fatalf("pj_ct_pause did not commit mid-tenant before BUFFER_FULL")
 	}
+	// The coordinator folds processed_rows into a cross-tenant job after the
+	// chunks commit, and it does not update a PAUSED job. The job cannot finish
+	// while it stalls, so wait for the fold before PAUSE JOB.
+	if !procrunner.Until(consumePatience, func() bool {
+		row := queryJobIDs(t, s1.cl, "", "", "SELECT * FROM system.jobs WHERE id = '"+ctPauseID+"'")[ctPauseID]
+		return row["processed_rows"].GetUint64Value() > 0
+	}) {
+		t.Fatalf("pj_ct_pause processed_rows stayed 0 before PAUSE JOB")
+	}
 	if pRes, pErr := s1.cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{
 		Sql: fmt.Sprintf("PAUSE JOB '%s'", ctPauseID),
 	}); outcomeOf(t, "PAUSE pj_ct_pause", pRes, pErr).code != 0 || pRes.GetState() != "PAUSED" {
@@ -580,17 +589,20 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{paramStDone}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
 		t.Fatalf("pre-purge KV scan missing historical completed job param canary %q", paramStDone)
 	}
+	// Each PK at a job's cursor position is also the key of a table row, so
+	// these scans show only that the PK is on disk, not that a cursor holds it.
+	// The per-job processed_rows checks after the restart show the cursors.
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{stFailCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
-		t.Fatalf("pre-purge KV scan missing single-tenant 0x2b cursor canary %q", stFailCursor)
+		t.Fatalf("pre-purge KV scan missing single-tenant cursor-position PK %q", stFailCursor)
 	}
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ctAdvCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
-		t.Fatalf("pre-purge KV scan missing cross-tenant 0x2b cursor canary %q", ctAdvCursor)
+		t.Fatalf("pre-purge KV scan missing cross-tenant cursor-position PK %q", ctAdvCursor)
 	}
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ctPauseCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
-		t.Fatalf("pre-purge KV scan missing cross-tenant PAUSED 0x2b cursor canary %q", ctPauseCursor)
+		t.Fatalf("pre-purge KV scan missing cross-tenant PAUSED cursor-position PK %q", ctPauseCursor)
 	}
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ddlCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
-		t.Fatalf("pre-purge KV scan missing online DDL 0x2b cursor canary %q", ddlCursor)
+		t.Fatalf("pre-purge KV scan missing online DDL cursor-position PK %q", ddlCursor)
 	}
 	t.Logf("pre-purge scan ok: files=%d bytes=%d hitFiles=%d processed=(stFail=%d ctAdv=%d ctPause=%d ddl=%d)",
 		preScan.totalFiles, preScan.totalBytes, len(allScannedHitFiles(preScan)),

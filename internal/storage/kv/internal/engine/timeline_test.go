@@ -126,7 +126,7 @@ func TestDeleteRangeElapsedOriginAndCoalescedOlderOrigin(t *testing.T) {
 	mustFlush(t, e)
 
 	// Negative Elapsed must be rejected before changing memtable state.
-	if err := e.Write([]memtable.Op{memtable.DeleteRangeElapsed(keyRange("b", "c"), -time.Second)}, nil); err == nil {
+	if err := e.Write([]memtable.Op{memtable.DeleteRangeElapsed(keyRange("b", "c"), -time.Second)}, nil, nil); err == nil {
 		t.Fatal("negative Elapsed was accepted")
 	}
 

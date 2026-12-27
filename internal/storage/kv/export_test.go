@@ -15,7 +15,7 @@ import (
 // tests writes it in place of b, so that a delete of a range removes the
 // sets that come after it in the same batch.
 func RangeDeletionsLast(b *Batch) *Batch {
-	out := &Batch{buf: b.buf, large: b.large, applied: b.applied}
+	out := &Batch{buf: b.buf, large: b.large, applied: b.applied, onDurable: b.onDurable}
 	for _, last := range []bool{false, true} {
 		for _, o := range b.ops {
 			if (o.kind == opDeleteRange) == last {

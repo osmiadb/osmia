@@ -19,8 +19,8 @@ import (
 // monotonic engine clock for one Engine. Every field is guarded by mu so a
 // snapshot observes all of them from one instant.
 //
-// Lock order: Engine.writeMu -> owner lock around Insert -> stepGate.mu ->
-// spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
+// Lock order: lock of the owner around Write -> Engine.writeMu ->
+// stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
 // versionState runs no caller closure while holding mu.
 type versionState struct {
 	owner   *Engine
@@ -55,13 +55,13 @@ type versionState struct {
 	// record of the manifest when no batch of this open has one. It is nil
 	// when there is none.
 	applied []byte
-	// writing is true while a Reservation is open: its batch goes into
-	// the active memtable, so no freeze runs.
+	// writing is true while a Write inserts into the active memtable, so no
+	// freeze runs.
 	writing bool
 	// freezeWanted asks for a freeze of the active memtable as soon as no
-	// memtable waits for its flush, no Reservation is open, and no
-	// FlushBusy.Wait caller holds its slot (including after returning release
-	// until the caller retries ArmHoldAtFlush or gives up).
+	// memtable waits for its flush, no Write inserts into the active memtable,
+	// and no FlushBusy.Wait caller holds its slot (including after returning
+	// release until the caller retries ArmHoldAtFlush or gives up).
 	freezeWanted bool
 	// changed is closed and made again at each change that a waiting Flush
 	// or FlushBusy.Wait may wait for.
@@ -79,7 +79,7 @@ type versionState struct {
 
 	// stepBytesMax holds the manifest-level bound of StepBytesMax, updated on
 	// open and every manifest switch. memStepMax holds the flush bound across
-	// active and frozen memtables, updated on open, Insert, and flush install.
+	// active and frozen memtables, updated on open, Write, and flush install.
 	stepBytesMax atomic.Int64
 	memStepMax   atomic.Int64
 }
@@ -195,7 +195,7 @@ func (v *versionState) chargeMemLocked() {
 
 // freezeLocked freezes the active memtable, which takes the place of the
 // frozen memtable, and makes a new active memtable. The caller holds mu, no
-// memtable waits for its flush, and no Reservation is open.
+// memtable waits for its flush, and no Write inserts into it.
 func (v *versionState) freezeLocked() {
 	v.active.m.Freeze()
 	v.frozen, v.active = v.active, v.newMem()
@@ -222,16 +222,17 @@ func (v *versionState) freezeIfWantedLocked() bool {
 	return true
 }
 
-// reserveAttempt marks writing = true and returns the active memtable without
-// waiting. When the active memtable is full and no frozen memtable or hold
-// waiter blocks freezing, it freezes the active memtable first. Otherwise it
-// records a deferred freeze and returns allowFull = true so Insert may append
-// past the target size and range-deletion limit.
-func (v *versionState) reserveAttempt() (m *mem, allowFull, froze bool, err error) {
+// beginWrite marks writing = true and returns the active memtable and the next
+// batch sequence number without waiting. When the active memtable is full and
+// no frozen memtable or hold waiter blocks freezing, it freezes the active
+// memtable first. Otherwise it records a deferred freeze and lets Write append
+// past the target size and range-deletion limit. needsTime reports whether the
+// caller must read the engine clock before inserting.
+func (v *versionState) beginWrite(ranges, live bool) (m *mem, seq uint64, needsTime, froze bool, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.usable(); err != nil {
-		return nil, false, false, err
+		return nil, 0, false, false, err
 	}
 	if v.active.m.Full() {
 		if v.frozen == nil && !v.holds.hasBusyLocked() {
@@ -241,30 +242,11 @@ func (v *versionState) reserveAttempt() (m *mem, allowFull, froze bool, err erro
 		} else {
 			v.active.full = true
 			v.freezeWanted = true
-			allowFull = true
 		}
 	}
 	v.writing = true
-	return v.active, allowFull, froze, nil
-}
-
-// beginInsert validates the active memtable and usable state before inserting
-// into m outside mu, returning the next batch sequence number. If it returns
-// a non-nil error or badRoom == true, it clears writing = false before
-// returning.
-func (v *versionState) beginInsert(m *mem, allowFull bool) (seq uint64, badRoom bool, err error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if err := v.usable(); err != nil {
-		v.writing = false
-		return 0, false, err
-	}
-	seq = v.seq + 1
-	if v.active != m || (!allowFull && m.m.Full()) {
-		v.writing = false
-		return seq, true, nil
-	}
-	return seq, false, nil
+	needsTime = ranges || (live && v.active.oldestWrite.IsZero())
+	return v.active, v.seq + 1, needsTime, froze, nil
 }
 
 // finishInsert clears writing, updates memtable accounting and batch metadata
@@ -294,15 +276,6 @@ func (v *versionState) finishInsert(m *mem, seq uint64, applied []byte, hasRange
 		v.updateMemStepMaxLocked()
 	}
 	return froze
-}
-
-// endReservation clears writing with no batch inserted and runs any pending
-// freeze request.
-func (v *versionState) endReservation() (froze bool) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.writing = false
-	return v.freezeIfWantedLocked()
 }
 
 // requestFreeze asks for a freeze of the active memtable when usable and
@@ -394,12 +367,6 @@ func (v *versionState) durableApplied() ([]byte, error) {
 		return nil, nil
 	}
 	return slices.Clone(rec), nil
-}
-
-func (v *versionState) needsOldestWrite(m *mem) bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return m.oldestWrite.IsZero()
 }
 
 func (v *versionState) stepSnapshot() (f *mem, cur *manifest.State, fd flushed, dense denseCandidates, err error) {

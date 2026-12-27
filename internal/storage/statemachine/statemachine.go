@@ -155,10 +155,10 @@ const (
 	// Views stopped, and before the Machine records the error that broke the
 	// layer.
 	StageBrokenReport
-	// StageWriteReserved runs in a write that changes the Columnar Store,
-	// after the Table / State layer reserved the room of its batch, and
-	// before the write takes the store lock of the Views.
-	StageWriteReserved
+	// StageBeforeStoreWrite runs in a write that changes the Columnar Store,
+	// before the write takes the store lock of the Views and calls Write on
+	// the Table / State layer.
+	StageBeforeStoreWrite
 )
 
 // Options are the options of Open.
@@ -422,9 +422,9 @@ func (m *Machine) RangeDeletes() uint64 { return m.rangeDeletes.Load() }
 // that opens again starts from the durable state, which holds no part of the
 // entry.
 //
-// Apply does not wait for KV memtable flushes. When the Table / State layer
-// breaks, Apply returns the error that broke it, and the layer calls OnBroken
-// of the Options.
+// Apply writes through non-waiting KV Write and does not wait for KV memtable
+// flushes. When the Table / State layer breaks, Apply returns the error that
+// broke it, and the layer calls OnBroken of the Options.
 func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 	if m.failure() != nil {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, m.stopped())
@@ -605,26 +605,21 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 // writeWithStore writes the batch b to the Table / State layer, and then
 // runs change, which changes the Columnar Store to the files that b names,
 // under the store lock of the Views: a View takes the keys and the files of
-// one state. The lock comes after the reservation of the write, and neither
-// ReserveWrite nor Insert waits for a flush, so a View never waits for a flush. When retires
-// is true, change retires files, and a hold of the files of the Store before
-// change keeps them on the disk until a flush made b durable: the Table /
-// State layer releases the hold then. When the write fails, the hold ends
-// at once, and change does not run, so it retired nothing.
+// one state. KV Write never waits for a flush, so a View never waits for a
+// flush. When retires is true, change retires files, and a hold of the files of
+// the Store before change keeps them on the disk until a flush made b durable:
+// the Table / State layer releases the hold then. When the write fails, the
+// hold ends at once, and change does not run, so it retired nothing.
 func (m *Machine) writeWithStore(b *kv.Batch, retires bool, change func() error) error {
-	r, err := m.tables.ReserveWrite()
-	if err != nil {
-		return err
-	}
-	defer r.Release()
-	commitStage(StageWriteReserved)
+	commitStage(StageBeforeStoreWrite)
 	m.views.storeMu.Lock()
 	defer m.views.storeMu.Unlock()
 	var onDurable func()
 	if retires {
 		onDurable = m.col.store.Snapshot().Close
+		b.SetOnDurable(onDurable)
 	}
-	if err := r.Insert(b, onDurable); err != nil {
+	if err := m.tables.Write(b); err != nil {
 		if onDurable != nil {
 			onDurable()
 		}

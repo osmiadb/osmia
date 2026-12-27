@@ -162,7 +162,7 @@ func (s *store) WriteBatch(writes []kvtest.Write, applied []byte) error {
 			return fmt.Errorf("the write %v has an unknown kind", w)
 		}
 	}
-	return s.check(s.e.Write(ops, applied))
+	return s.check(s.e.Write(ops, applied, nil))
 }
 
 func (s *store) Applied() ([]byte, error) { return s.e.Applied() }

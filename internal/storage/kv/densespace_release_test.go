@@ -206,7 +206,7 @@ func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 			for i := start; i < min(start+rowsPerBatch, numRows); i++ {
 				ops = append(ops, memtable.Set(fmt.Appendf(nil, "r/%06d", i), payload))
 			}
-			if err := e.Write(ops, nil); err != nil {
+			if err := e.Write(ops, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := e.Freeze(); err != nil {
@@ -235,7 +235,7 @@ func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 					ops = append(ops, memtable.Delete(fmt.Appendf(nil, "r/%06d", i)))
 				}
 			}
-			if err := e.Write(ops, nil); err != nil {
+			if err := e.Write(ops, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := e.Freeze(); err != nil {
@@ -246,7 +246,7 @@ func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 				t.Fatalf("stage delete run %d: StepIfRoom = (%+v, %v), want StepFlush", g, r, err)
 			}
 		}
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("z/0"), []byte("0"))}, nil); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("z/0"), []byte("0"))}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := e.Freeze(); err != nil {
@@ -268,7 +268,7 @@ func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 		// Refill level 0 to Level0RunsMax (4) without running unfrozen steps,
 		// then freeze z/4 so it waits behind the full level 0.
 		for g := 1; g < int(f.Level0RunsMax); g++ {
-			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "z/%d", g), fmt.Appendf(nil, "%d", g))}, nil); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "z/%d", g), fmt.Appendf(nil, "%d", g))}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := e.Freeze(); err != nil {
@@ -279,7 +279,7 @@ func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 				t.Fatalf("fill L0 run %d: StepIfRoom = (%+v, %v), want StepFlush", g, r, err)
 			}
 		}
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("z/4"), []byte("4"))}, nil); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("z/4"), []byte("4"))}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := e.Freeze(); err != nil {

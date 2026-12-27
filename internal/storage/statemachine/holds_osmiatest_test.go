@@ -976,7 +976,7 @@ func TestFlushBusyHoldRetryKeepsSlotAndTakeSnapshotReleasesIt(t *testing.T) {
 			<-entered
 
 			// Exceed the 12 KiB small memtable size while flush 1 is held so
-			// the next ReserveWrite queues a deferred freeze.
+			// the next Write queues a deferred freeze.
 			big := bytes.Repeat([]byte("x"), 16<<10)
 			if err := m.Apply(2, encodeKV(t, 2, big)); err != nil {
 				t.Fatal(err)

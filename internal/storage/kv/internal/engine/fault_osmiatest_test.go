@@ -119,7 +119,7 @@ func checkBroken(t *testing.T, e *Engine, d *faultDisk, b *breaks, first error, 
 	t.Helper()
 	_, snapErr := e.View()
 	calls := map[string]error{
-		"Write":  e.Write([]memtable.Op{set("x", "1")}, []byte("x")),
+		"Write":  e.Write([]memtable.Op{set("x", "1")}, []byte("x"), nil),
 		"Freeze": e.Freeze(),
 		"Flush":  e.Flush(),
 		"View":   snapErr,

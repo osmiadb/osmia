@@ -194,9 +194,8 @@ type Views struct {
 	// storeMu orders a View with a change of the Table / State layer and
 	// of the Columnar Store together: the change holds it, and a View takes
 	// the keys and the files under its read lock, so that the files of a
-	// View are those that its keys name. The change takes it only after the
-	// Table / State layer reserved the room of its batch, so it waits for
-	// no flush while it holds it.
+	// View are those that its keys name. KV Write never waits for a flush, so
+	// the change waits for no flush while it holds storeMu.
 	storeMu sync.RWMutex
 	// durable is the LSN of the durable state of the Table / State layer.
 	durable logentry.LSN

@@ -6,8 +6,8 @@ import "sync"
 // concurrent value-file liveness scans that run without holding mu, and owns
 // the byte/file summary of the last completed step.
 //
-// Lock order: Engine.writeMu -> owner lock around Insert -> stepGate.mu ->
-// spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
+// Lock order: lock of the owner around Write -> Engine.writeMu ->
+// stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu / memPool.mu.
 // stepGate runs no caller closure while holding mu.
 type stepGate struct {
 	mu sync.Mutex

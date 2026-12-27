@@ -14,7 +14,7 @@ import (
 // flushed is what the batches of a frozen memtable gave the engine, which
 // the step of its flush reads under mu: the applied record of the memtable,
 // the times of its batches with a delete of a range, the oldest write time
-// in LiveTimeline mode, and the functions that its batches gave Insert for
+// in LiveTimeline mode, and the functions that its batches gave Write for
 // their durability.
 type flushed struct {
 	applied     []byte
@@ -108,7 +108,7 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func
 // swap makes next the state in memory, and drops the flushed memtable f from
 // the list of the memtables, in one change under versionState.mu. f stays
 // pinned while a snapshot holds it. A freeze that waited for the flush runs
-// in the same change when no Reservation is open and no FlushBusy waiter holds
+// in the same change when no Write is inserting and no FlushBusy waiter holds
 // its slot. Otherwise it waits until both conditions end.
 func (e *Engine) swap(next *manifest.State, f *mem, sum stateSummary, w stepWrite) bool {
 	if splitSwap {

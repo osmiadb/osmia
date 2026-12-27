@@ -124,7 +124,7 @@ func readWhileWriting(t *testing.T, e *Engine, step func() (bool, error)) {
 	})
 	var werr error
 	for v := 1; v <= versions && werr == nil; v++ {
-		werr = e.Write(versionBatch(v), []byte(strconv.Itoa(v)))
+		werr = e.Write(versionBatch(v), []byte(strconv.Itoa(v)), nil)
 		if werr == nil && v%7 == 0 {
 			werr = e.Freeze()
 		}

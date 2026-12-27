@@ -141,7 +141,7 @@ func TestAWriteDoesNotWaitWhileAMemtableWaitsForItsFlush(t *testing.T) {
 		full := e.versions.active
 		// Write on a full active memtable returns immediately while a frozen
 		// memtable awaits flush, and records a deferred freeze.
-		if err := e.Write(nil, []byte("last")); err != nil {
+		if err := e.Write(nil, []byte("last"), nil); err != nil {
 			t.Fatalf("Write failed while frozen memtable waited: %v", err)
 		}
 		e.versions.mu.Lock()
@@ -197,7 +197,7 @@ func TestAMemtableWithTheMostRangeDeletionsDoesNotWaitWhileFrozenFlushes(t *test
 		if second.m.RangeDeletions() != 5 || e.versions.frozen != first {
 			t.Fatalf("the batch of 5 range deletions left %d in the active memtable, and the frozen memtable changed: %t", second.m.RangeDeletions(), e.versions.frozen != first)
 		}
-		if err := e.Write([]memtable.Op{set("z", "3")}, []byte("r3")); err != nil {
+		if err := e.Write([]memtable.Op{set("z", "3")}, []byte("r3"), nil); err != nil {
 			t.Fatalf("Write on memtable past range-deletion limit failed: %v", err)
 		}
 		if e.versions.active != second {

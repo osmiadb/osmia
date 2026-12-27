@@ -45,15 +45,15 @@
 // call of AfterFlush of the flush that made its batches durable, so the
 // owner removed that data when Flush returns.
 //
-// ReserveWrite and Insert of its Reservation split a Write in two.
-// ReserveWrite acquires the write lock and freezes a full active memtable when
-// no frozen memtable or FlushBusy hold slot blocks freezing, without waiting
-// for a flush. Insert never waits. So an owner that holds a lock of
-// its own around Insert, which its readers take, takes that lock only after
-// ReserveWrite returned. Insert can take a function that the flush that
-// makes its batch durable calls, after the durable state holds the batch,
-// and before AfterFlush. The owner releases there what only the durable
-// state before that batch needs, as for AfterFlush, but for one batch.
+// Write never waits for a flush: it freezes a full active memtable when no
+// frozen memtable or FlushBusy hold slot blocks freezing, and otherwise marks a
+// deferred freeze and appends directly to the active memtable. So an owner
+// that holds a lock of its own around Write, which its readers take, never
+// waits for a flush under that lock. A Batch can carry an onDurable function
+// that the flush that makes the batch durable calls, after the durable state
+// holds the batch, and before AfterFlush. The owner releases there what only
+// the durable state before that batch needs, as for AfterFlush, but for one
+// batch.
 //
 // A flush writes whole memtables, in the order of the batches. So after a
 // crash, the Store holds exactly the batches of the last flush that ended:

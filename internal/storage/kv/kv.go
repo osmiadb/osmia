@@ -89,10 +89,11 @@ var ErrClosed = errors.New("the key-value store is closed")
 // value after Write keeps no other bytes of the batch. A large value has at
 // least the bytes of the threshold of a large value of the storage engine.
 type Batch struct {
-	buf     []byte
-	ops     []op
-	large   [][]byte
-	applied []byte
+	buf       []byte
+	ops       []op
+	large     [][]byte
+	applied   []byte
+	onDurable func()
 }
 
 // opKind is the kind of a write of a Batch.
@@ -189,6 +190,14 @@ func (b *Batch) DeleteRangeElapsed(lower, upper []byte, elapsed time.Duration) {
 // SetApplied gives the batch the applied record. The Store keeps the record
 // of the last batch that has one.
 func (b *Batch) SetApplied(record []byte) { b.applied = clone(record) }
+
+// SetOnDurable sets the function that the flush that makes the batch durable
+// calls once for each Write that takes the batch, after the durable state
+// holds the batch and before AfterFlush.
+// When Write fails, or the Store breaks before that flush, no one calls fn.
+// fn may call Batches, Unflushed, and DurableApplied, and no other method of
+// the Store. fn can be nil.
+func (b *Batch) SetOnDurable(fn func()) { b.onDurable = fn }
 
 // clone returns a copy of b that is not nil, so that an empty key or value
 // stays apart from no value.

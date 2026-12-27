@@ -107,13 +107,13 @@ func TestAViewDoesNotWaitWhileFlushIsBlocked(t *testing.T) {
 	})
 }
 
-// TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing breaks the
-// Table / State layer after the write of an install reserved its room, and
-// before it takes the store lock of the Views: the write of the batch fails
-// with the error of the break, the install retires no file, and its hold of
-// the files of the Store ends at once, so the file leaves the disk as soon
-// as the Store retires it.
-func TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing(t *testing.T) {
+// TestAnInstallWhoseLayerBreaksBeforeItsWriteRetiresNothing breaks the
+// Table / State layer before the write of an install takes the store lock of
+// the Views and calls Write: the write of the batch fails with the error of
+// the break, the install retires no file, and its hold of the files of the
+// Store ends at once, so the file leaves the disk as soon as the Store
+// retires it.
+func TestAnInstallWhoseLayerBreaksBeforeItsWriteRetiresNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var armed atomic.Bool
 		entered, release := make(chan struct{}), make(chan struct{})
@@ -151,15 +151,15 @@ func TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing(t *testing.T
 			t.Fatal(err)
 		}
 		// The flush of the frozen memtable waits at the disk, and fails when
-		// the write has its room.
+		// the commit reaches the write.
 		armed.Store(true)
 		if err := it.m.tables.Freeze(); err != nil {
 			t.Fatal(err)
 		}
 		<-entered
-		var reserved atomic.Bool
+		var atWrite atomic.Bool
 		SetCommitHook(func(stage CommitStage) {
-			if stage != StageWriteReserved || !reserved.CompareAndSwap(false, true) {
+			if stage != StageBeforeStoreWrite || !atWrite.CompareAndSwap(false, true) {
 				return
 			}
 			close(release)
@@ -167,8 +167,8 @@ func TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing(t *testing.T
 		})
 		t.Cleanup(func() { SetCommitHook(nil) })
 		retired, err := in.commit()
-		if !reserved.Load() {
-			t.Fatal("the commit of the install reserved no room")
+		if !atWrite.Load() {
+			t.Fatal("the commit of the install did not reach the write stage")
 		}
 		if !errors.Is(err, diskErr) || retired {
 			t.Fatalf("the commit of the install after the break = %t, %v, want the error of the break", retired, err)

@@ -80,15 +80,11 @@
 // its bytes, and also while the step still removes the files that it
 // replaced.
 //
-// A write has two parts. ReserveWrite acquires writeMu and prepares the active
-// memtable without waiting for a flush, returning a Reservation. Insert of the
-// Reservation then takes the batch and ends it, and Release ends it with no
-// batch. Neither ReserveWrite nor Insert waits for a flush or for another
-// goroutine other than an active Reservation. The lock order is
-// Engine.writeMu -> the lock of the owner around Insert (the store lock of the
-// Views of the State Machine) -> stepGate.mu -> spillGate.mu ->
-// versionState.mu -> pinPool.mu / memPool.mu. No owner calls ReserveWrite or
-// Write while it holds that lock.
+// Write acquires writeMu and appends the batch to the active memtable without
+// waiting for a flush or for another goroutine other than a concurrent Write.
+// An owner can hold its own lock around Write. The lock order is lock of the
+// owner around Write -> Engine.writeMu -> stepGate.mu -> spillGate.mu ->
+// versionState.mu -> pinPool.mu / memPool.mu.
 //
 // The step slot of the Pool, which Options.AcquireStep gives, is taken by an
 // owner before a step (step slot -> stepGate.mu). Close holds stepGate.mu and
@@ -96,29 +92,23 @@
 // This cannot deadlock because the owner stops and joins each goroutine that
 // steps the engine before calling Close.
 //
-// While a Reservation is open, the active
-// memtable takes no other batch and does not freeze, so Insert finds the
-// active memtable that ReserveWrite prepared: an active memtable that changed
-// (or became full when ReserveWrite did not leave it full) at Insert is a
-// defect. Write is ReserveWrite and then Insert.
-//
-// Insert can take a function that the flush of its batch calls after the
+// Write can take a function that the flush of its batch calls after the
 // manifest that holds the batch is durable, before AfterFlush. The memtable
 // of the batch keeps the function, so the flush of that memtable calls it.
 // The owner releases there what only the durable state before the batch
 // needs, such as a file that the batch retired. After a break no flush runs,
 // so the engine calls no more of them.
 //
-// ReserveWrite freezes the active memtable before the batch when the memtable is
+// Write freezes the active memtable before the batch when the memtable is
 // full (when it uses MemtableSize or more, or holds MemtableRangeDeletionsMax
 // range deletions or more) and no frozen memtable awaits flush and no hold
-// waiter blocks freezing. Otherwise ReserveWrite marks a deferred freeze and
-// lets Insert append directly to the active memtable, which may temporarily
-// exceed MemtableSize and MemtableRangeDeletionsMax. Insert puts its batch
-// into the active memtable outside the lock, and publishes its number under
-// the lock after the insert. A freeze does not run while a Reservation is
-// open: a freeze that is asked then runs when the Reservation ends (unless a
-// frozen memtable or hold waiter still blocks it).
+// waiter blocks freezing. Otherwise Write marks a deferred freeze and
+// appends directly to the active memtable, which may temporarily exceed
+// MemtableSize and MemtableRangeDeletionsMax. Write puts its batch into the
+// active memtable outside versionState.mu, and publishes its number under
+// versionState.mu after the insert. A freeze does not run while a Write
+// inserts into the active memtable: a freeze that is asked then runs when the
+// Write ends (unless a frozen memtable or hold waiter still blocks it).
 //
 // Pool tracks active and frozen memtable bytes across engines. HasRoom is a
 // pure check under the caller's lock, MakeRoom reads the limit once and
@@ -145,7 +135,7 @@
 //
 // Freeze asks for a freeze of the active memtable, and does not wait. The
 // freeze that is asked waits while a memtable waits for its flush, while a
-// Reservation is open, and while a FlushBusy waiter holds its slot (until the
+// Write inserts into the active memtable, and while a FlushBusy waiter holds its slot (until the
 // waiter retries ArmHoldAtFlush under its lock or gives up). So the waiter
 // can arm its hold before the freeze runs. The freeze runs in the change that
 // ends the last of these conditions. When the last FlushBusy hold releases
@@ -194,10 +184,10 @@
 // (base.ValueRefSize) and valuefile.ValueOverhead to what a data file holds
 // for an item: itemOverheadOf is the sum. fileOverheadOf is the larger of the
 // two overheads of a file. The bound holds for keys of at most
-// base.MaxKeySize bytes, the keys of the Table / State layer. Insert refuses
+// base.MaxKeySize bytes, the keys of the Table / State layer. Write refuses
 // a batch with a longer key, or a longer bound of a range: the callers never
 // write one, so it is a defect of the DB. The error has no mark of the disk,
-// so the owner stops the process with bug_detected. Insert takes no part of
+// so the owner stops the process with bug_detected. Write takes no part of
 // that batch, and the engine stays usable, because nothing changed.
 //
 // Before the step, the engine does not know how many files it writes. It
@@ -239,7 +229,7 @@
 // When the TimelineID matches but any file lacks Verified, only missing
 // Verified stamps are backfilled to localNow and persisted once.
 //
-// A batch with a delete of a range takes the time of the engine when Insert
+// A batch with a delete of a range takes the time of the engine when Write
 // starts. When TableDeleteRange carries a positive Elapsed duration, the
 // origin timestamp is max(base.UptimeOrigin(), batchTime - Elapsed), and
 // coalesced range deletions keep the oldest origin timestamp across all

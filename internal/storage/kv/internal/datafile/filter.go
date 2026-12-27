@@ -44,6 +44,10 @@ func (f *filter) mayOverlap(rng base.Range) bool {
 	return f.sf.mayOverlap(rng)
 }
 
+func (f *filter) byteSize() int64 {
+	return int64(f.bf.ByteSize()) + f.sf.byteSize() + int64(len(f.ext))
+}
+
 // appendFilter appends the canonical body of a FuseAndSuRF filter block to
 // dst: [bfLen uint32][BinaryFuse8][SuRF][extLen uint32][ext].
 func appendFilter(dst []byte, f filter) []byte {

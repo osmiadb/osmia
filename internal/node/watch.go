@@ -250,6 +250,7 @@ func initWatchRegistry(n *Node) *watchreg.Registry {
 		ShardMapEpoch:     epoch,
 		RefLSN:            refRoot.Published,
 		RefCatalogVersion: ids.CatalogVersion(refRoot.Catalog),
+		Budget:            n.memory,
 	})
 }
 

@@ -202,6 +202,7 @@ func Open(o Options) (*Engine, error) {
 	defer func() {
 		if !openOK {
 			cancelBroken()
+			e.tables.close()
 			if e.pool != nil && e.fs.Err() != nil {
 				e.pool.NotifyBroken()
 			}
@@ -232,7 +233,7 @@ func Open(o Options) (*Engine, error) {
 		return fsys.Open(filepath.Join(root, name))
 	}, nil)
 	e.blocks = pool.blocks
-	e.tables = newTables(e.fs, e.files, e.blocks, e.storeID)
+	e.tables = newTables(e.fs, e.files, e.blocks, e.storeID, pool.budget)
 	dir.SetOnRemove(e.leaving)
 	e.versions = newVersionState(e, e.fs, o.Fixed, pool.mem, pool.pins, e.broken, &e.closed, dir.Current())
 	if live, ok := e.timeline.(LiveTimeline); ok {
@@ -651,6 +652,7 @@ func (e *Engine) Close() error {
 	e.spill.lock()
 	defer e.spill.unlock()
 	err = base.JoinErr(err, e.removeMoved(moved))
+	e.tables.close()
 	err = base.JoinErr(err, e.dir.Close())
 	return base.JoinErr(err, e.files.Close())
 }

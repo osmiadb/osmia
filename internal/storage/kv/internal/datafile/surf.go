@@ -811,3 +811,13 @@ func (s *surf) sparseNodeRange(nodeID uint32) (start, end uint32) {
 	}
 	return start, end
 }
+
+func (b *bitvec) byteSize() int64 {
+	return int64(len(b.raw)) + int64(len(b.rank))*4
+}
+
+func (s *surf) byteSize() int64 {
+	return s.dLabels.byteSize() + s.dHasChild.byteSize() + s.dIsPrefixKey.byteSize() +
+		int64(len(s.sLabels)) + s.sHasChild.byteSize() + s.sLouds.byteSize() + s.sIsPrefixKey.byteSize() +
+		s.hasSuffix.byteSize() + int64(len(s.suffixes))
+}

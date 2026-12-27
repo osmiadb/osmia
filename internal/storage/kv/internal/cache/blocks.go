@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
 
@@ -97,9 +98,11 @@ type Cache struct {
 	smallTarget int64
 
 	// mu guards slots, entries, free, the three lists, bytes, smallBytes,
-	// blocks, loads, misses, and drops. Get and Peek hits hold RLock and
-	// update only atomic fields (hits and entry.freq).
+	// blocks, loads, misses, drops, and acct (Account.mu is a leaf lock).
+	// Get and Peek hits hold RLock and update only atomic fields (hits and
+	// entry.freq).
 	mu      sync.RWMutex
+	acct    *memlimit.Account
 	slots   map[Key]int32
 	entries []*entry
 	free    []int32
@@ -142,6 +145,25 @@ func New(budget int64) *Cache {
 		main:        list{head: noSlot, tail: noSlot},
 		ghost:       list{head: noSlot, tail: noSlot},
 	}
+}
+
+// NewPooled returns an empty Cache with the budget in bytes that reports its
+// live block bytes to the BlockCache account of mem.
+func NewPooled(budget int64, mem *memlimit.Budget) *Cache {
+	c := New(budget)
+	c.acct = mem.Account(memlimit.BlockCache)
+	return c
+}
+
+// Close releases the memory account of c. Calling Close on a nil Cache or more
+// than once is a no-op.
+func (c *Cache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.acct.Close()
+	c.mu.Unlock()
 }
 
 // Bytes returns the count of the bytes in the cache: the bytes of each block
@@ -301,6 +323,7 @@ func (c *Cache) insert(key Key, data []byte) {
 	}
 	c.bytes += charge
 	c.blocks++
+	c.acct.Add(charge)
 }
 
 // makeRoom drops blocks (or promotes hit blocks from the first queue to the
@@ -355,6 +378,7 @@ func (c *Cache) dropBlock(e *entry) {
 	c.bytes -= e.charge
 	c.blocks--
 	c.drops++
+	c.acct.Add(-e.charge)
 	e.data, e.charge = nil, 0
 	e.freq.Store(0)
 	if c.onDrop != nil {

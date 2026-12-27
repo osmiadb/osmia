@@ -36,10 +36,12 @@ type part struct {
 	// Guarded by Store.mu. pins counts the unreleased fileSets and the rewrites
 	// that hold the file, and builds the builds that returned it and that
 	// Install or Discard did not end yet. A Discard drops only a pin of a
-	// build, so that it never ends the pin of a reader.
-	pins   int
-	builds int
-	live   bool
+	// build, so that it never ends the pin of a reader. metaBytes is the
+	// ColumnarPartMeta charge currently held for this part.
+	pins      int
+	builds    int
+	live      bool
+	metaBytes int64
 }
 
 // unused reports whether no table holds p and nothing pins it. The caller

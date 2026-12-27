@@ -142,7 +142,7 @@ func missTwice[R any](t *testing.T, ts *tables, open func() (R, error)) (first, 
 func TestTablesCallsThatBothMissShareOneReader(t *testing.T) {
 	e, df, vf := openTablesFixture(t)
 	// The tables of the test are empty, and only the test reads them.
-	ts := newTables(e.tables.fs, e.tables.files, e.tables.blocks, e.tables.storeID)
+	ts := newTables(e.tables.fs, e.tables.files, e.tables.blocks, e.tables.storeID, nil)
 	t.Run("data file", func(t *testing.T) {
 		first, second := missTwice(t, &ts, func() (*datafile.Reader, error) { return ts.reader(df) })
 		if first != second {

@@ -96,3 +96,11 @@ func (p *Processor) EndInProgress(err error) { p.snapshots.EndAll(err) }
 // ResumeNew makes the snapshots that p takes after it live again, after
 // EndInProgress.
 func (p *Processor) ResumeNew() { p.snapshots.Resume() }
+
+// ClosePlanCache clears the plan cache of p and releases its memory account.
+func ClosePlanCache(p *Processor) {
+	if p == nil || p.reader == nil {
+		return
+	}
+	p.plans.Close()
+}

@@ -3,6 +3,7 @@ package engine
 import (
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
@@ -20,16 +21,17 @@ import (
 // when its file leaves the disk.
 //
 // Lock order: mu is a leaf lock with respect to Engine locks and manifest
-// Dir.mu. tables never acquires any Engine lock, Dir.mu, or filepool lock
-// while holding mu. manifest.Dir invokes Engine.leaving (which calls forget)
-// without holding Dir.mu; datafile.Open and valuefile.OpenFile run inside
-// once.Do after mu is released. Hits on reader and valueReader take only
-// RLock.
+// Dir.mu; memlimit.Account.mu is acquired only beneath mu. tables never
+// acquires any Engine lock, Dir.mu, or filepool lock while holding mu.
+// manifest.Dir invokes Engine.leaving (which calls forget) without holding
+// Dir.mu; datafile.Open and valuefile.OpenFile run inside once.Do after mu is
+// released. Hits on reader and valueReader take only RLock.
 type tables struct {
 	fs      *disk.FS
 	files   *filepool.Group[*disk.Reader]
 	blocks  *cache.Cache
 	storeID uint32
+	acct    *memlimit.Account
 
 	mu sync.RWMutex
 	m  map[base.FileName]*table
@@ -41,12 +43,13 @@ type tables struct {
 	onMiss func()
 }
 
-func newTables(fs *disk.FS, files *filepool.Group[*disk.Reader], blocks *cache.Cache, storeID uint32) tables {
+func newTables(fs *disk.FS, files *filepool.Group[*disk.Reader], blocks *cache.Cache, storeID uint32, budget *memlimit.Budget) tables {
 	return tables{
 		fs:      fs,
 		files:   files,
 		blocks:  blocks,
 		storeID: storeID,
+		acct:    budget.Account(memlimit.TableReaders),
 		m:       map[base.FileName]*table{},
 		v:       map[base.FileName]*valueTable{},
 	}
@@ -54,9 +57,11 @@ func newTables(fs *disk.FS, files *filepool.Group[*disk.Reader], blocks *cache.C
 
 // table is the Reader of one data file, which the first read opens once.
 type table struct {
-	once sync.Once
-	r    *datafile.Reader
-	err  error
+	once      sync.Once
+	r         *datafile.Reader
+	err       error
+	bytes     int64
+	forgotten bool
 }
 
 // valueTable is the Reader of one value file, which the first read opens
@@ -89,6 +94,15 @@ func (ts *tables) reader(f manifest.DataFile) (*datafile.Reader, error) {
 	t.once.Do(func() {
 		file := &openFile{files: ts.files, name: f.Name, size: int64(f.Size)}
 		t.r, t.err = datafile.Open(ts.fs, file, ts.storeID, f.Name, f.TailChecksum, ts.blocks)
+		if t.err == nil {
+			n := t.r.MemoryBytes()
+			ts.mu.Lock()
+			if !t.forgotten {
+				t.bytes = n
+				ts.acct.Add(n)
+			}
+			ts.mu.Unlock()
+		}
 	})
 	return t.r, t.err
 }
@@ -120,12 +134,28 @@ func (ts *tables) valueReader(f manifest.ValueFile) (*valuefile.Reader, error) {
 	return t.r, t.err
 }
 
-// forget drops the table of the name.
+// forget drops the table of the name and releases its TableReaders bytes.
 func (ts *tables) forget(name base.FileName) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	delete(ts.m, name)
+	if t, ok := ts.m[name]; ok {
+		delete(ts.m, name)
+		t.forgotten = true
+		if t.bytes != 0 {
+			ts.acct.Add(-t.bytes)
+			t.bytes = 0
+		}
+	}
 	delete(ts.v, name)
+}
+
+// close drops every cached reader and closes the TableReaders account.
+func (ts *tables) close() {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	clear(ts.m)
+	clear(ts.v)
+	ts.acct.Close()
 }
 
 // openFile is a datafile.File and a valuefile.File that opens the file through the cache of open

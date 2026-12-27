@@ -24,12 +24,12 @@ func TestAShardEvictsTheEntryUsedLeastRecently(t *testing.T) {
 	key := func(i int) cacheKey { return cacheKey{sql: fmt.Sprint(i)} }
 	limit := Entries / shards
 	for i := range limit {
-		sh.put(planEntry{key: key(i), bound: &Bound{}, size: 1})
+		sh.put(planEntry{key: key(i), bound: &Bound{}, size: 1}, nil)
 	}
 	if _, ok := sh.get(key(0)); !ok {
 		t.Fatal("the shard does not hold the first entry")
 	}
-	sh.put(planEntry{key: key(limit), bound: &Bound{}, size: 1})
+	sh.put(planEntry{key: key(limit), bound: &Bound{}, size: 1}, nil)
 	held := slices.Collect(maps.Keys(sh.entries))
 	if _, ok := sh.entries[key(0)]; !ok || len(held) != limit {
 		t.Errorf("the shard holds %d entries, and the entry used last stays %t", len(held), ok)
@@ -38,7 +38,7 @@ func TestAShardEvictsTheEntryUsedLeastRecently(t *testing.T) {
 		t.Error("the shard keeps the entry used least recently")
 	}
 	big := planEntry{key: key(-1), bound: &Bound{}, size: bytesBound / shards}
-	sh.put(big)
+	sh.put(big, nil)
 	if len(sh.entries) != 1 || sh.bytes != big.size {
 		t.Errorf("after an entry of the bytes of the shard, the shard holds %d entries of %d bytes, want the entry alone", len(sh.entries), sh.bytes)
 	}
@@ -349,8 +349,8 @@ func TestShardEvictsByCatalogRefsAndWatchabilityBytes(t *testing.T) {
 		bound: &Bound{Watchability: bind.NotWatchable(0, dberr.Const("blocked"))},
 	}
 	e2.size = planEntryBytes(e2.key.sql, e2.bound)
-	sh.put(e1)
-	sh.put(e2)
+	sh.put(e1, nil)
+	sh.put(e2, nil)
 	if len(sh.entries) != 1 || sh.bytes != e2.size {
 		t.Fatalf("after adding e2 over byte bound: len=%d bytes=%d, want 1 and %d", len(sh.entries), sh.bytes, e2.size)
 	}

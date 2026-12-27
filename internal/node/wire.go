@@ -500,6 +500,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 		o.Metrics.ObserveBackup(n.metricsCol.Backup)
 		metrics.ObserveWatches(o.Metrics, n.watches.MetricsSnapshot)
+		metrics.ObserveMemory(o.Metrics, memory)
 		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
 		metrics.ObserveTenantStats(o.Metrics, n.stats.TenantMetrics)
 		metrics.ObserveJobs(o.Metrics, func() ([]metrics.JobShardStats, error) { return jobMetrics(n) })
@@ -612,4 +613,10 @@ func (n *Node) server() sysview.Server {
 		}
 	}
 	return s
+}
+
+func closePlanCaches(shards []*shardUnit) {
+	for _, sh := range shards {
+		queryprocessor.ClosePlanCache(sh.proc)
+	}
 }

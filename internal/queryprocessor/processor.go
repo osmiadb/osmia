@@ -137,6 +137,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
@@ -333,6 +334,9 @@ type Config struct {
 	// Seats shares the node-wide FIFO heavy-statement seat pool across shards.
 	// When nil, Start allocates a private pool with max(1, GOMAXPROCS/2) seats.
 	Seats *seats.Pool
+	// Budget, when non-nil, receives estimated cached plan bytes under its
+	// PlanCache account.
+	Budget *memlimit.Budget
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -460,7 +464,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		sysJobs: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.JobsLookupFunc {
 			return multiview.SystemJobsLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook, yield)
 		},
-	})
+	}, c.Budget)
 	p.catalogs = catalogs
 	if p.router == nil {
 		dbID, err := ids.NewDatabaseID(rand.Reader)
@@ -667,7 +671,7 @@ func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) 
 	return st, nil
 }
 
-func newReader(journal Journal, storage Storage, now func() time.Time, lead exec.Leader) *reader {
+func newReader(journal Journal, storage Storage, now func() time.Time, lead exec.Leader, budget *memlimit.Budget) *reader {
 	return &reader{
 		journal:   journal,
 		storage:   storage,
@@ -675,7 +679,7 @@ func newReader(journal Journal, storage Storage, now func() time.Time, lead exec
 		lead:      lead,
 		snapshots: snapshots.NewRegistry(now),
 		catalogs:  catalog.NewVersions(),
-		plans:     &plancache.Cache{},
+		plans:     plancache.New(budget),
 	}
 }
 

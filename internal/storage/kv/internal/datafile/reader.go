@@ -260,6 +260,19 @@ func (r *Reader) Properties() Properties { return r.props }
 // HasFilter reports whether the file has a filter.
 func (r *Reader) HasFilter() bool { return r.filter != nil }
 
+// MemoryBytes returns the bytes of the root index block and filter slices
+// retained in memory by r.
+func (r *Reader) MemoryBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	n := r.root.ByteSize()
+	if r.filter != nil {
+		n += r.filter.byteSize()
+	}
+	return n
+}
+
 // MayOverlap reports whether the file may hold a key in rng. When it returns
 // false, the file holds no key in rng. It checks the file's key bounds first,
 // then queries SuRF when the file has a filter and rng has at least one bound.

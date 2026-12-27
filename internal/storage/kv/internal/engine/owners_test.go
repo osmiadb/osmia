@@ -17,7 +17,7 @@ import (
 
 func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), pinnedFixed(1<<30), nil))
-	p := newPinPool(150)
+	p := newPinPool(150, nil)
 
 	h1 := &heldMem{owner: e, state: inMemory, size: 100}
 	h2 := &heldMem{owner: e, state: inMemory, size: 100}
@@ -171,7 +171,7 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 	var limit atomic.Int64
 	limit.Store(100)
 	budget := memlimit.NewBudget(0)
-	pool := NewPool(testFixed(), limit.Load, budget.Account(memlimit.Memtables), nil)
+	pool := NewPool(testFixed(), limit.Load, budget, nil)
 	t.Cleanup(func() {
 		if err := pool.Close(); err != nil {
 			t.Errorf("Pool.Close: %v", err)
@@ -242,7 +242,7 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 // engine sets its bytes or leaves the Pool.
 func TestPoolCloseGivesBackTheMemtableBytes(t *testing.T) {
 	budget := memlimit.NewBudget(0)
-	pool := NewPool(testFixed(), nil, budget.Account(memlimit.Memtables), nil)
+	pool := NewPool(testFixed(), nil, budget, nil)
 	o := options(vfs.NewMem(), testFixed(), nil)
 	o.Dir, o.Pool = "m1", pool
 	e := mustOpen(t, o)

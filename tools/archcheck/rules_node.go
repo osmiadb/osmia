@@ -336,6 +336,12 @@ var nodeComponents = map[string]Component{
 			"journal/gate",
 		},
 	},
+	"backup/internal/ledger": {
+		MayUse: []string{
+			"backup/objstore",
+			"format/backupfmt",
+		},
+	},
 	"backup/objstore": {
 		MayUse: []string{
 			"format/backupfmt",

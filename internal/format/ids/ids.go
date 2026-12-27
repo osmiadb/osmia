@@ -26,6 +26,8 @@
 //   - ShardID: a shard. TraceID: the trace of a request.
 //   - JobID: a job (non-zero 16-byte UUID).
 //   - DatabaseID: a database instance (non-zero 16-byte UUID).
+//   - HistoryNumber, HistoryID, DatabaseHistory: a database history's 1-based
+//     number, non-zero 16-byte ID, and their combination with DatabaseID.
 //   - QueryID: a running query or transaction (non-zero 16-byte UUID).
 //   - WatchID: a Watch stream (non-zero 16-byte UUID).
 //   - Tag: a validated request tag for statistics and query inspection.

@@ -190,7 +190,7 @@ func (m *Mem) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCu
 		if !strings.HasPrefix(raw, prefix) {
 			continue
 		}
-		if hasCursor && raw <= string(cur) {
+		if hasCursor && raw <= cur.after() {
 			continue
 		}
 		k, err := backupfmt.ParseObjectKey(raw)

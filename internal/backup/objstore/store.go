@@ -339,6 +339,25 @@ func unwrapCursor(op Op, cursor opt.Val[PageCursor]) (PageCursor, bool, error) {
 	return cur, ok, nil
 }
 
+// skipMark begins a cursor returned by SkipTo. No store continuation token and
+// no object key begins with it.
+const skipMark = "\x01"
+
+// SkipTo returns a cursor with which ListPage goes on after name. The name does
+// not need an object.
+func SkipTo(name string) PageCursor { return PageCursor(skipMark + name) }
+
+// skipped returns the name of a cursor returned by SkipTo.
+func (c PageCursor) skipped() (string, bool) { return strings.CutPrefix(string(c), skipMark) }
+
+// after returns the name after which a store using keys as cursors goes on.
+func (c PageCursor) after() string {
+	if name, ok := c.skipped(); ok {
+		return name
+	}
+	return string(c)
+}
+
 func encodeIncompleteCursor(key, uploadID string) PageCursor {
 	if uploadID == "" {
 		return PageCursor(key)

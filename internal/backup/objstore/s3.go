@@ -262,7 +262,9 @@ func (s *s3Store) ListPage(ctx context.Context, prefix string, cursor opt.Val[Pa
 		Bucket:  new(s.bucket),
 		MaxKeys: new(int32(limit)),
 	}
-	if hasCursor {
+	if name, ok := cur.skipped(); ok {
+		in.StartAfter = new(s.prefix + name)
+	} else if hasCursor {
 		in.ContinuationToken = new(string(cur))
 	}
 	if fullPrefix != "" {

@@ -18,10 +18,10 @@ import (
 // pooledBitmapCache returns a bitmapCache in pool with no bound of its own
 // that matters, and a put of a chunk of 64 KiB with the LSN lsn into it.
 // applied is the Config.WaitApplied of the cache, as a predicate.
-func pooledBitmapCache(pool *memlimit.Class, applied func(logentry.LSN) bool) (c *bitmapCache, put func(lsn logentry.LSN)) {
+func pooledBitmapCache(b *memlimit.Budget, applied func(logentry.LSN) bool) (c *bitmapCache, put func(lsn logentry.LSN)) {
 	bc := newBitmapCache(0, 1<<30)
 	c = &bc
-	c.pool, c.mem, c.applied = pool, pool.Account(), applied
+	c.pool, c.mem, c.applied = b.Caches(), b.Account(memlimit.AdjudicatorCaches), applied
 	data := bytes.Repeat([]byte{1}, 64<<10)
 	return c, func(lsn logentry.LSN) {
 		c.mu.Lock()
@@ -37,15 +37,16 @@ func pooledBitmapCache(pool *memlimit.Class, applied func(logentry.LSN) bool) (c
 // the limit for two Accounts, and raises the floor. The Account of the cache
 // holds its bytes, and gives them back at its close.
 func TestTheBitmapCacheKeepsItsPartOfThePoolOfTheCachesOfTheNode(t *testing.T) {
-	pool := memlimit.NewBudget(64 << 20).Caches()
-	c, put := pooledBitmapCache(pool, func(logentry.LSN) bool { return true })
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
+	c, put := pooledBitmapCache(b, func(logentry.LSN) bool { return true })
 	for i := range 64 {
 		put(logentry.LSN(i + 1))
 	}
 	if len(c.entries) != 64 || pool.Used() != c.bytes {
 		t.Fatalf("the cache holds %d entries, and the pool %d of its %d bytes, want 64 and all", len(c.entries), pool.Used(), c.bytes)
 	}
-	others := pool.Account()
+	others := b.Account(memlimit.AdjudicatorCaches)
 	others.Add(pool.Limit())
 	put(65)
 	want := int(pool.Limit() / 2 / c.head.size)
@@ -66,12 +67,13 @@ func TestTheBitmapCacheKeepsItsPartOfThePoolOfTheCachesOfTheNode(t *testing.T) {
 // every chunk counts as applied.
 func TestThePoolKeepsTheNewestChunkOverThePart(t *testing.T) {
 	const extra = 197
-	pool := memlimit.NewBudget(64 << 20).Caches()
-	c, put := pooledBitmapCache(pool, func(logentry.LSN) bool { return true })
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
+	c, put := pooledBitmapCache(b, func(logentry.LSN) bool { return true })
 	for range extra {
-		pool.Account()
+		b.Account(memlimit.AdjudicatorCaches)
 	}
-	pool.Account().Add(pool.Limit())
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	part := pool.Limit() / (extra + 2)
 	put(1)
 	put(2)
@@ -87,17 +89,18 @@ func TestThePoolKeepsTheNewestChunkOverThePart(t *testing.T) {
 // while keeping the unapplied chunks that fit within maxBytes.
 func TestBitmapCacheKeepsMaxBytesForUnappliedChunks(t *testing.T) {
 	const extra = 197
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	data := bytes.Repeat([]byte{1}, 64<<10)
 	sz := bitmapEntrySize("chunk-001", data)
 	maxBytes := 3 * sz
 	bc := newBitmapCache(0, maxBytes)
 	c := &bc
-	c.pool, c.mem, c.applied = pool, pool.Account(), func(logentry.LSN) bool { return false }
+	c.pool, c.mem, c.applied = pool, b.Account(memlimit.AdjudicatorCaches), func(logentry.LSN) bool { return false }
 	for range extra {
-		pool.Account()
+		b.Account(memlimit.AdjudicatorCaches)
 	}
-	pool.Account().Add(pool.Limit())
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	for i := range 5 {
 		lsn := logentry.LSN(i + 1)
 		c.mu.Lock()
@@ -116,10 +119,11 @@ func TestBitmapCacheKeepsMaxBytesForUnappliedChunks(t *testing.T) {
 // entries of those LSNs alone, so its floor stays at the last applied LSN or
 // below it, and of the other entries over its part once they are applied.
 func TestThePoolTakesNoChunkThatTheShardHasNotApplied(t *testing.T) {
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	applied := logentry.LSN(10)
-	c, put := pooledBitmapCache(pool, func(lsn logentry.LSN) bool { return lsn <= applied })
-	pool.Account().Add(pool.Limit())
+	c, put := pooledBitmapCache(b, func(lsn logentry.LSN) bool { return lsn <= applied })
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	for i := range 100 {
 		put(logentry.LSN(i + 1))
 	}
@@ -138,11 +142,12 @@ func TestThePoolTakesNoChunkThatTheShardHasNotApplied(t *testing.T) {
 // that wait while they fit in their part of the pool, and drop them, so that
 // the Consumer walks the KV Store, only when the schedulers hold more.
 func TestTheBytesOfOtherShardsDropNoMemberOfTheSchedulers(t *testing.T) {
-	pool := memlimit.NewBudget(64 << 20).Caches()
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
 	cs := newConsumers(nil, nil, 0)
 	cs.maxBytes = 1 << 30
-	cs.pool, cs.mem = pool, pool.Account()
-	pool.Account().Add(pool.Limit())
+	cs.pool, cs.mem = pool, b.Account(memlimit.AdjudicatorCaches)
+	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
 	s := cs.sched(1)
 	part := pool.Limit() / 2
 	n := 0
@@ -350,7 +355,7 @@ func TestAnIdleShardMakesNoCommitOfAnotherShardWaitForASync(t *testing.T) {
 					}
 					for range 3 * 64 {
 						// The caches of the other shards hold nothing.
-						b.Caches().Account()
+						b.Account(memlimit.AdjudicatorCaches)
 					}
 					s := newLateShard()
 					var syncer, wg sync.WaitGroup
@@ -396,7 +401,7 @@ func TestNilWaitAppliedCountsEveryEntryAsApplied(t *testing.T) {
 		MaxStreamCacheBytes: 1 << 30,
 	})
 	defer a.StopWaiting()
-	other := pool.Account()
+	other := b.Account(memlimit.AdjudicatorCaches)
 	defer other.Close()
 	other.Add(pool.Limit())
 	// Start opens 3 pool Accounts (bitmap, stream, consumer); other is the 4th.

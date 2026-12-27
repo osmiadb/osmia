@@ -32,10 +32,10 @@
 // memtables of the kv.Pool, the cache of the column chunks, and the caches
 // of the Adjudicators. The history of the committed writes of each
 // Adjudicator, and of the projection of the SHARED tables, holds its memory
-// as a reservation of the budget, which lowers the limits of the pools and
-// drops its oldest segments when all histories together pass the history limit
-// of the budget. With no budget, the pools have no limit but their own bounds
-// of each shard.
+// in the CommitHistory account of the budget, which lowers the limits of the
+// pools and drops its oldest segments when all histories together pass the
+// history limit of the budget. With no budget, the pools keep their own bounds
+// while the accounts of the budget still track live bytes.
 //
 // # SHARED tables
 //
@@ -387,7 +387,8 @@ type Node struct {
 	pool    *kv.Pool
 	// memory is the budget of the memory of the node, which the memtables
 	// of the KV Pool, colCache, and the history and the caches of the
-	// Adjudicators share, or nil for no budget.
+	// Adjudicators share. It is never nil: HasLimit reports whether it has a
+	// limit.
 	memory *memlimit.Budget
 	// colCache is the chunk cache that the Columnar Stores of the shards
 	// share, and columnar runs their background maintenance tasks.
@@ -484,9 +485,9 @@ func open(o Options) (*Node, error) {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
 	memory := memlimit.NewBudget(o.MemoryBudget)
-	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget, Memtables: memory.Memtables()})
+	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget, Budget: memory})
 	stop := func(err error) { _ = o.Stop(context.Background(), err) }
-	colCache := columnar.NewPooledChunkCache(memory.Chunks())
+	colCache := columnar.NewPooledChunkCache(memory)
 	opts := statemachine.Options{
 		Tables: kv.Options{
 			OnBroken:     stop,
@@ -501,6 +502,7 @@ func open(o Options) (*Node, error) {
 
 	initMap, err := o.initialShardMap()
 	if err != nil {
+		colCache.Close()
 		return nil, errors.Join(err, pool.Close())
 	}
 	var cl clusterLog
@@ -520,6 +522,7 @@ func open(o Options) (*Node, error) {
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
+			colCache.Close()
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
 		}
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
@@ -531,6 +534,7 @@ func open(o Options) (*Node, error) {
 			Gate:               walGate,
 		})
 		if err != nil {
+			colCache.Close()
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
 		}
 		initialWALShards = c.ShardIDs()
@@ -544,6 +548,7 @@ func open(o Options) (*Node, error) {
 		if tu != nil {
 			cause = errors.Join(cause, tu.Close())
 		}
+		colCache.Close()
 		return errors.Join(cause, pool.Close())
 	}
 	var scanned scannedShardDirs
@@ -623,6 +628,7 @@ func open(o Options) (*Node, error) {
 		if cerr := tu.Close(); cerr != nil {
 			cause = errors.Join(cause, fmt.Errorf("close token usage tracker: %w", cerr))
 		}
+		colCache.Close()
 		if cerr := pool.Close(); cerr != nil {
 			cause = errors.Join(cause, fmt.Errorf("close the KV pool: %w", cerr))
 		}
@@ -1127,6 +1133,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	if cerr := n.ref.Close(); cerr != nil {
 		err = errors.Join(err, cerr)
 	}
+	n.colCache.Close()
 	if n.pool != nil {
 		if cerr := n.pool.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close the KV pool: %w", cerr))

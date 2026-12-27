@@ -221,7 +221,7 @@ func Open(o Options) (*Engine, error) {
 	pool := o.Pool
 	sharedPool := pool != nil
 	if pool == nil {
-		pool = NewPool(o.Fixed, nil, nil)
+		pool = NewPool(o.Fixed, nil, nil, nil)
 	}
 	e.pool = pool
 	e.sharedPool = sharedPool

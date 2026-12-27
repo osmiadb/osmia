@@ -28,7 +28,7 @@ func TestMemoryGateWakeOnStoreBreakAndClose(t *testing.T) {
 	t.Run("break_on_flush_io_error", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			budget := memlimit.NewBudget(128 << 20)
-			pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 128 << 20, Memtables: budget.Memtables()})
+			pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 128 << 20, Budget: budget})
 			t.Cleanup(func() { _ = pool.Close() })
 			g := gate.New(gate.Config{Memory: pool})
 			t.Cleanup(g.Close)
@@ -131,7 +131,7 @@ func TestMemoryGateWakeOnStoreBreakAndClose(t *testing.T) {
 	t.Run("store_close", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			budget := memlimit.NewBudget(128 << 20)
-			pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 128 << 20, Memtables: budget.Memtables()})
+			pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 128 << 20, Budget: budget})
 			t.Cleanup(func() { _ = pool.Close() })
 			g := gate.New(gate.Config{Memory: pool})
 			t.Cleanup(g.Close)
@@ -183,7 +183,7 @@ func TestMemoryGateWakeOnStoreBreakAndClose(t *testing.T) {
 func TestReplayWithPoolBoundsMemory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := memlimit.NewBudget(128 << 20)
-		pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 128 << 20, Memtables: budget.Memtables()})
+		pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 128 << 20, Budget: budget})
 		t.Cleanup(func() { _ = pool.Close() })
 		limit := pool.Stats().MemtableLimit
 		entryLen := int(max(int64(64<<10), min(int64(512<<10), limit/64)))

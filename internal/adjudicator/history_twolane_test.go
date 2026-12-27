@@ -40,7 +40,7 @@ func TestAdjudicatorCommitForcesApplyBeforeRecordPendingAndSharedHistory(t *test
 	synctest.Test(t, func(t *testing.T) {
 		b := memlimit.NewBudget(64 << 20)
 		shared := commithistory.NewCommitHistory(0)
-		histMem := b.Reservation()
+		histMem := b.Account(memlimit.CommitHistory)
 		shared.Reserve(histMem)
 		defer histMem.Close()
 

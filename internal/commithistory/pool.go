@@ -32,12 +32,14 @@ type poolConfig struct {
 // PoolOption configures a Pool at construction time.
 type PoolOption func(*poolConfig)
 
-// WithPoolBudget binds the Pool to the HistoryLimit and one shared Reservation
-// account of b. A nil Budget disables the node-wide limit.
+// WithPoolBudget binds the Pool to the HistoryLimit and one shared
+// CommitHistory account of b. A nil Budget or a Budget with no limit disables
+// the node-wide limit; an unlimited non-nil Budget still tracks bytes in
+// b.Used(memlimit.CommitHistory).
 func WithPoolBudget(b *memlimit.Budget) PoolOption {
 	return func(cfg *poolConfig) {
 		cfg.limit = b.HistoryLimit()
-		cfg.mem = b.Reservation()
+		cfg.mem = b.Account(memlimit.CommitHistory)
 	}
 }
 

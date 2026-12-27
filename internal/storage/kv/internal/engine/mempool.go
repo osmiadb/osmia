@@ -4,6 +4,8 @@ import (
 	"math"
 	"slices"
 	"sync"
+
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
 // memPoolEntry holds one Engine's memtable accounting under memPool.mu so that
@@ -23,11 +25,13 @@ func (en *memPoolEntry) held() int64 { return en.active + en.frozen }
 // startup replay, and invokes OnFreed callbacks outside all locks after every
 // flush and when a store closes or breaks.
 //
-// Lock order: versionState.mu -> memPool.mu. The pool reads no Engine field
-// and acquires no Engine lock while it holds mu.
+// Lock order: versionState.mu -> memPool.mu -> memlimit.Account.mu. The pool
+// reads no Engine field and acquires no Engine lock while it holds mu.
 type memPool struct {
 	// limit returns the limit of the sum, or nil for no limit.
 	limit func() int64
+	// acct, when non-nil, tracks used.
+	acct *memlimit.Account
 
 	mu sync.Mutex
 	// entries holds the open engines of the pool, and used holds the sum of
@@ -42,8 +46,8 @@ type memPool struct {
 	onFreed       []func()
 }
 
-func newMemPool(limit func() int64) *memPool {
-	return &memPool{limit: limit}
+func newMemPool(limit func() int64, acct *memlimit.Account) *memPool {
+	return &memPool{limit: limit, acct: acct}
 }
 
 // set sets the active and frozen memtable bytes of e. The caller holds e's
@@ -65,6 +69,7 @@ func (p *memPool) set(e *Engine, active, frozen int64, hasFrozen bool) {
 	en.frozen = frozen
 	en.hasFrozen = hasFrozen
 	p.used += en.held() - prev
+	p.acct.Set(p.used)
 	p.mu.Unlock()
 }
 
@@ -79,6 +84,13 @@ func (p *memPool) leave(e *Engine) {
 		p.used -= en.held()
 		return true
 	})
+	p.acct.Set(p.used)
+	p.mu.Unlock()
+}
+
+func (p *memPool) closeAccount() {
+	p.mu.Lock()
+	p.acct.Close()
 	p.mu.Unlock()
 }
 

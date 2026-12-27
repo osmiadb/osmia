@@ -21,6 +21,7 @@ func TestTheMemtablesOfA64ShardNodeStayWithinItsBudget(t *testing.T) {
 	const budget = 512 << 20
 	f := base.LoadFixed(budget)
 	checkMemtablesOfThePool(t, f, func() *kv.Pool {
-		return kv.NewPool(kv.PoolOptions{MemoryBudget: budget, Memtables: memlimit.NewBudget(budget).Memtables()})
+		b := memlimit.NewBudget(budget)
+		return kv.NewPool(kv.PoolOptions{MemoryBudget: budget, Budget: b})
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -93,7 +94,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 
 func TestPinPoolConcurrentClaimOldestVsUnpinAndClose(t *testing.T) {
 	f := pinnedFixed(1 << 30)
-	pool := NewPool(f, nil, nil)
+	pool := NewPool(f, nil, nil, nil)
 	t.Cleanup(func() {
 		if err := pool.Close(); err != nil {
 			t.Errorf("Pool.Close: %v", err)
@@ -169,7 +170,8 @@ func TestPinPoolConcurrentClaimOldestVsUnpinAndClose(t *testing.T) {
 func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 	var limit atomic.Int64
 	limit.Store(100)
-	pool := NewPool(testFixed(), limit.Load, nil)
+	budget := memlimit.NewBudget(0)
+	pool := NewPool(testFixed(), limit.Load, budget.Account(memlimit.Memtables), nil)
 	t.Cleanup(func() {
 		if err := pool.Close(); err != nil {
 			t.Errorf("Pool.Close: %v", err)
@@ -200,8 +202,8 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 		t.Fatalf("memPool bytes = %d, want 130", got)
 	}
 	mp.set(e3, 80, 0, false)
-	if got := mp.bytes(); got != 170 {
-		t.Fatalf("memPool bytes after update = %d, want 170", got)
+	if got := mp.bytes(); got != 170 || budget.Used(memlimit.Memtables) != 170 {
+		t.Fatalf("memPool bytes=%d budget.Used=%d after update, want 170", got, budget.Used(memlimit.Memtables))
 	}
 
 	// Leave removes entry and subtracts its held bytes cleanly.
@@ -217,8 +219,8 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 	if e3Present || afterE3 != 2 {
 		t.Fatalf("after e3.Close: e3Present=%t len=%d, want false, 2", e3Present, afterE3)
 	}
-	if got := mp.bytes(); got != 90 {
-		t.Fatalf("memPool bytes after e3.Close = %d, want 90", got)
+	if got := mp.bytes(); got != 90 || budget.Used(memlimit.Memtables) != 90 {
+		t.Fatalf("memPool bytes=%d budget.Used=%d after e3.Close, want 90", got, budget.Used(memlimit.Memtables))
 	}
 	if err := e1.Close(); err != nil {
 		t.Fatal(err)
@@ -230,8 +232,39 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 	finalLen := len(mp.entries)
 	finalUsed := mp.used
 	mp.mu.Unlock()
-	if finalLen != 0 || finalUsed != 0 {
-		t.Fatalf("after closing all engines: len=%d used=%d, want 0, 0", finalLen, finalUsed)
+	if finalLen != 0 || finalUsed != 0 || budget.Used(memlimit.Memtables) != 0 {
+		t.Fatalf("after closing all engines: len=%d used=%d budget.Used=%d, want 0", finalLen, finalUsed, budget.Used(memlimit.Memtables))
+	}
+}
+
+// TestPoolCloseGivesBackTheMemtableBytes closes a Pool while it still counts
+// memtable bytes: the budget counts none of them from then on, also after an
+// engine sets its bytes or leaves the Pool.
+func TestPoolCloseGivesBackTheMemtableBytes(t *testing.T) {
+	budget := memlimit.NewBudget(0)
+	pool := NewPool(testFixed(), nil, budget.Account(memlimit.Memtables), nil)
+	o := options(vfs.NewMem(), testFixed(), nil)
+	o.Dir, o.Pool = "m1", pool
+	e := mustOpen(t, o)
+	pool.mem.set(e, 50, 0, false)
+	if got := budget.Used(memlimit.Memtables); got != 50 {
+		t.Fatalf("Used(Memtables) = %d, want 50", got)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := budget.Used(memlimit.Memtables); got != 0 {
+		t.Fatalf("Used(Memtables) after Pool.Close = %d, want 0", got)
+	}
+	pool.mem.set(e, 70, 0, false)
+	if got := budget.Used(memlimit.Memtables); got != 0 {
+		t.Fatalf("Used(Memtables) after a set on a closed Pool = %d, want 0", got)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := budget.Used(memlimit.Memtables); got != 0 {
+		t.Fatalf("Used(Memtables) after the engine left a closed Pool = %d, want 0", got)
 	}
 }
 
@@ -325,7 +358,7 @@ func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
 
 	t.Run("largest_active_memtable", func(t *testing.T) {
 		limit := int64(1 << 40)
-		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil, nil)
 		small := openIn(t, pool, "small")
 		large := openIn(t, pool, "large")
 		mustWrite(t, small, "", set("k", string(make([]byte, 1000))))
@@ -341,7 +374,7 @@ func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
 
 	t.Run("tie_break_by_store_id", func(t *testing.T) {
 		limit := int64(1 << 40)
-		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil, nil)
 		first := openIn(t, pool, "first")
 		second := openIn(t, pool, "second")
 		if first.storeID >= second.storeID {
@@ -361,7 +394,7 @@ func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
 
 	t.Run("half_limit_threshold", func(t *testing.T) {
 		limit := int64(1400)
-		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil, nil)
 		eActive := openIn(t, pool, "active")
 		eFrozen := openIn(t, pool, "frozen")
 		// Seed a real batch so Freeze actually freezes if MakeRoom selects eActive.
@@ -387,7 +420,7 @@ func TestMemPoolMakeRoomVictimSelection(t *testing.T) {
 
 	t.Run("skip_store_with_frozen_memtable", func(t *testing.T) {
 		limit := int64(1 << 40)
-		pool := NewPool(testFixed(), func() int64 { return limit }, nil)
+		pool := NewPool(testFixed(), func() int64 { return limit }, nil, nil)
 		withFrozen := openIn(t, pool, "with_frozen")
 		withoutFrozen := openIn(t, pool, "without_frozen")
 		mustWrite(t, withFrozen, "", set("k0", "seed"))

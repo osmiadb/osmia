@@ -203,7 +203,7 @@
 // that EngineStore.
 //
 // The Pool also bounds the memory of the active and frozen memtables of all
-// its stores, at the limit of PoolOptions.Memtables: the part of the memory
+// its stores, at the limit of the memtables pool of PoolOptions.Budget: the part of the memory
 // budget of the node that the memtables take, less their part of the
 // reservations of the budget. Each store keeps memtable_size for each of its
 // memtables inside that limit. A Write that finds the memtables of the Pool

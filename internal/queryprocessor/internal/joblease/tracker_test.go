@@ -444,7 +444,7 @@ func TestTrackerReconcileRebuildsProtectsInflightAndReportsSmallest(t *testing.T
 		}
 		viewData := map[string][]byte{
 			string(kHigh): encodeActiveDML(t, jHigh, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 9, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, 10, 0, 0),
-			string(kLow):  encodeActiveDML(t, jLow, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 12, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: 30}, 10, 0, 0),
+			string(kLow):  encodeActiveDML(t, jLow, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 12, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: 30, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, 10, 0, 0),
 		}
 		viewFn := emptyView
 		tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
@@ -528,7 +528,7 @@ func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
 		}
 		scope := jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: 70000, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}
 		v := memView{data: map[string][]byte{
-			string(activeHit):   encodeActiveDML(t, jHit, scope, jobfmt.DMLInsertSelect{Source: 10}, 20, 5, 3),
+			string(activeHit):   encodeActiveDML(t, jHit, scope, jobfmt.DMLInsertSelect{Source: 10, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, 20, 5, 3),
 			string(payloadHit):  []byte("payload"),
 			string(cursorHit):   curVal,
 			string(stmtHit):     []byte("stmt"),

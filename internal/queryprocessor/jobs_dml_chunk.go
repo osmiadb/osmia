@@ -277,7 +277,10 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 
 	// Point-read DescriptorKey for every slot table so concurrent
 	// DROP/DMLReservation/alter conflicts deterministically with this chunk.
-	slotTables := dmlSpecSlotTables(dmlSpec)
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return nil, dberr.Internal(serr)
+	}
 	for _, tid := range slotTables {
 		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
 		if err != nil {
@@ -620,7 +623,10 @@ func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, 
 		return false, err
 	}
 	target := authz.TableTarget(schemaName, objName)
-	dmlPriv := dmlJobPrivilege(spec.Statement)
+	dmlPriv, perr := dmlJobPrivilege(spec.Statement)
+	if perr != nil {
+		return false, perr
+	}
 	if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: dmlPriv, Target: target}) {
 		return false, nil
 	}
@@ -628,6 +634,9 @@ func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, 
 		return false, nil
 	}
 	if ins, isIns := spec.Statement.(jobfmt.DMLInsertSelect); isIns {
+		if ins.HasConflictUpdate && !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivUpdate, Target: target}) {
+			return false, nil
+		}
 		sd, sfound, serr := s.Catalog().Reader(s.Get).Descriptor(ins.Source)
 		if serr != nil || !sfound {
 			return false, serr

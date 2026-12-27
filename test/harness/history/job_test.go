@@ -508,7 +508,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 		),
 		// j2: tenant t2, SAME idempotency key "shared-key", terminal 0x28.
 		mustDMLCommit(11,
-			logentry.TablePut{Key: mustKey(keyspace.TenantJobKey(tn2, j2)), Value: makeDMLRec(j2, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t2", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: 11}, jobfmt.StatusSucceeded{FinishedAt: 200})},
+			logentry.TablePut{Key: mustKey(keyspace.TenantJobKey(tn2, j2)), Value: makeDMLRec(j2, jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t2", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: 11, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, jobfmt.StatusSucceeded{FinishedAt: 200})},
 			logentry.TablePut{Key: append(mustKey(keyspace.IdempotencyKeyPrefix(tn2)), "shared-key"...), Value: jb2[:]},
 		),
 		// j3: tenant t1 DELETE bound to sumA (matches call 3).

@@ -58,7 +58,7 @@ func TestDMLJobRecordRoundTripAndSummaryParity(t *testing.T) {
 			rec: func() jobfmt.JobRecord {
 				r := baseDMLRecord(t, jobfmt.DMLJobSpec{
 					Scope:             jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(4)},
-					Statement:         jobfmt.DMLInsertSelect{Source: ids.ObjectID(11)},
+					Statement:         jobfmt.DMLInsertSelect{Source: ids.ObjectID(11), SourceNamespaceID: opt.Some(ids.ObjectID(2)), HasConflictUpdate: true},
 					TargetNamespaceID: opt.Some(ids.ObjectID(1)),
 					TargetTableID:     10,
 					FrozenNow:         ids.EpochMicros(500),
@@ -114,6 +114,118 @@ func TestDMLJobRecordRoundTripAndSummaryParity(t *testing.T) {
 	}
 }
 
+func TestDMLJobSpecSlotTableIDs(t *testing.T) {
+	base := jobfmt.DMLJobSpec{
+		Scope:             jobfmt.DMLCrossTenant{},
+		Statement:         jobfmt.DMLUpdate{},
+		TargetNamespaceID: opt.None[ids.ObjectID](),
+		TargetTableID:     20,
+		FrozenNow:         0,
+	}
+	if got, err := base.SlotTableIDs(); err != nil || !reflect.DeepEqual(got, []ids.ObjectID{20}) {
+		t.Fatalf("update SlotTableIDs = (%v, %v), want [20]", got, err)
+	}
+	insDesc := base
+	insDesc.Statement = jobfmt.DMLInsertSelect{Source: 10, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}
+	if got, err := insDesc.SlotTableIDs(); err != nil || !reflect.DeepEqual(got, []ids.ObjectID{10, 20}) {
+		t.Fatalf("insert source<target SlotTableIDs = (%v, %v), want [10 20]", got, err)
+	}
+	insAsc := base
+	insAsc.Statement = jobfmt.DMLInsertSelect{Source: 30, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}
+	if got, err := insAsc.SlotTableIDs(); err != nil || !reflect.DeepEqual(got, []ids.ObjectID{20, 30}) {
+		t.Fatalf("insert source>target SlotTableIDs = (%v, %v), want [20 30]", got, err)
+	}
+	insSame := base
+	insSame.Statement = jobfmt.DMLInsertSelect{Source: 20, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}
+	if got, err := insSame.SlotTableIDs(); err != nil || !reflect.DeepEqual(got, []ids.ObjectID{20}) {
+		t.Fatalf("insert source==target SlotTableIDs = (%v, %v), want [20]", got, err)
+	}
+	for name, spec := range map[string]jobfmt.DMLJobSpec{
+		"zero target": {Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLUpdate{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 0, FrozenNow: 0},
+		"zero source": {Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLInsertSelect{Source: 0, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 20, FrozenNow: 0},
+		"nil stmt":    {Scope: jobfmt.DMLCrossTenant{}, Statement: nil, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 20, FrozenNow: 0},
+	} {
+		if _, err := spec.SlotTableIDs(); err == nil {
+			t.Fatalf("%s: expected error from SlotTableIDs", name)
+		}
+	}
+	// Proto rejections for source_namespace_id and has_conflict_update on non-INSERT_SELECT
+	// and source_namespace_id = 0 on INSERT_SELECT.
+	badProtos := []struct {
+		name string
+		spec *internalv1.DMLJobSpec
+	}{
+		{
+			name: "update with source_namespace_id",
+			spec: &internalv1.DMLJobSpec{
+				Scope:             internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT,
+				RegistrationScope: internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND,
+				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE,
+				TargetTableId:     10,
+				SourceNamespaceId: new(uint64(2)),
+			},
+		},
+		{
+			name: "update with has_conflict_update",
+			spec: &internalv1.DMLJobSpec{
+				Scope:             internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT,
+				RegistrationScope: internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND,
+				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE,
+				TargetTableId:     10,
+				HasConflictUpdate: true,
+			},
+		},
+		{
+			name: "delete with source_namespace_id",
+			spec: &internalv1.DMLJobSpec{
+				Scope:             internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT,
+				RegistrationScope: internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND,
+				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE,
+				TargetTableId:     10,
+				SourceNamespaceId: new(uint64(2)),
+			},
+		},
+		{
+			name: "delete with has_conflict_update",
+			spec: &internalv1.DMLJobSpec{
+				Scope:             internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT,
+				RegistrationScope: internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND,
+				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE,
+				TargetTableId:     10,
+				HasConflictUpdate: true,
+			},
+		},
+		{
+			name: "insert select with zero source_namespace_id",
+			spec: &internalv1.DMLJobSpec{
+				Scope:             internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT,
+				RegistrationScope: internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND,
+				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_INSERT_SELECT,
+				TargetTableId:     10,
+				SourceTableId:     new(uint64(11)),
+				SourceNamespaceId: new(uint64(0)),
+			},
+		},
+	}
+	for _, tc := range badProtos {
+		t.Run(tc.name, func(t *testing.T) {
+			jid := mustJobID(t, "019512ef-0000-7000-8000-000000000077").Bytes()
+			raw, err := proto.Marshal(&internalv1.JobRecord{
+				JobId: jid[:],
+				State: internalv1.JobState_JOB_STATE_RUNNING,
+				Owner: &internalv1.JobOwner{Kind: internalv1.JobOwnerKind_JOB_OWNER_KIND_USER},
+				Spec:  &internalv1.JobRecord_DmlSpec{DmlSpec: tc.spec},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := jobfmt.DecodeJobRecord(raw); err == nil {
+				t.Fatalf("%s: expected DecodeJobRecord error", tc.name)
+			}
+		})
+	}
+}
+
 func TestDMLJobRecordRejections(t *testing.T) {
 	digest := sha256.Sum256([]byte("fence"))
 	tn := jobfmt.JobTenantRef{TypeID: 1, ID: "acme", TypeName: opt.None[string]()}
@@ -162,7 +274,10 @@ func TestDMLJobRecordRejections(t *testing.T) {
 			Scope: jobfmt.DMLCrossTenant{}, Statement: jobfmt.DMLDelete{}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 0, FrozenNow: 0,
 		})},
 		{"insert select zero source", baseDMLRecord(t, jobfmt.DMLJobSpec{
-			Scope: jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)}, Statement: jobfmt.DMLInsertSelect{Source: 0}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 1, FrozenNow: 0,
+			Scope: jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)}, Statement: jobfmt.DMLInsertSelect{Source: 0, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 1, FrozenNow: 0,
+		})},
+		{"insert select zero source namespace", baseDMLRecord(t, jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLGlobal{LeaseEpoch: ids.LeaseEpoch(1)}, Statement: jobfmt.DMLInsertSelect{Source: 2, SourceNamespaceID: opt.Some(ids.ObjectID(0)), HasConflictUpdate: false}, TargetNamespaceID: opt.None[ids.ObjectID](), TargetTableID: 1, FrozenNow: 0,
 		})},
 		{"single tenant zero type ID", baseDMLRecord(t, jobfmt.DMLJobSpec{
 			Scope: jobfmt.DMLSingleTenant{

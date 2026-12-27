@@ -258,7 +258,7 @@ func startCrossTenantDMLJobOnce(
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	boundTargetID, boundSourceID, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
+	boundTargetID, _, refTableIDs, err := dmlJobTableIDs(cp.Bound.Plan)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -309,23 +309,34 @@ func startCrossTenantDMLJobOnce(
 	}
 
 	targetTableID := targetTbl.Def.ID
-	slotTables := dmlSlotTables(targetTableID, boundSourceID)
-	slotIdents := map[ids.ObjectID]dberr.Ident{targetTableID: targetTbl.NameIdent}
-	if srcTbl, hasSrc := srcTblOpt.Get(); hasSrc {
-		slotIdents[srcTbl.Def.ID] = srcTbl.NameIdent
-	}
-	nsTarget, foundNS, err := tx.Catalog().Name(catalog.NoNamespace, targetTbl.Schema)
+	targetNamespaceID, err := lookupTableNamespaceID(tx, targetTbl)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	if !foundNS || nsTarget.Kind != catalog.KindNamespace {
-		err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the schema of the table %s does not exist", targetTbl.NameIdent),
-			dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
+	slotIdents := map[ids.ObjectID]dberr.Ident{targetTableID: targetTbl.NameIdent}
+	if srcTbl, hasSrc := srcTblOpt.Get(); hasSrc {
+		slotIdents[srcTbl.Def.ID] = srcTbl.NameIdent
+		srcNamespaceID, serr := lookupTableNamespaceID(tx, srcTbl)
+		if serr != nil {
+			recordOutcome(serr, nil)
+			return StartJobResult{}, TxMeta{}, serr
+		}
+		if ins, isIns := dmlStmt.(jobfmt.DMLInsertSelect); isIns {
+			ins.SourceNamespaceID = opt.Some(srcNamespaceID)
+			dmlStmt = ins
+		}
 	}
-	targetNamespaceID := nsTarget.ID
+	slotTables, err := (jobfmt.DMLJobSpec{
+		Scope:             nil,
+		Statement:         dmlStmt,
+		TargetNamespaceID: opt.Some(targetNamespaceID),
+		TargetTableID:     targetTableID,
+		FrozenNow:         0,
+	}).SlotTableIDs()
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+	}
 	// Slot check: reject with JOB_IN_PROGRESS if any 0x29 lease (after one
 	// reconcile) or DMLReservation exists on any slot table in sorted ID order.
 	// PendingDDL is intentionally not checked.

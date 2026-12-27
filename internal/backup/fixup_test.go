@@ -243,13 +243,13 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 		Failure:      jobfmt.JobFailure{Reason: reasons.TenantFenced, Message: "fenced"},
 		FailedTenant: opt.Some(tn1Ref),
 	}, 20, 120, 3)
-	crossKill, rawCrossKill := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblCrossKillPartner, jobfmt.StatusRunning{}, 30, 130, 4)
+	crossKill, rawCrossKill := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblCrossKillPartner, jobfmt.StatusRunning{}, 30, 130, 4)
 	crossPausedMiss, rawCrossPausedMiss := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001005", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusPaused{}, 40, 140, 5)
 	crossPausedLive, rawCrossPausedLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001006", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossPaused, jobfmt.StatusPaused{}, 50, 150, 6)
 	crossSucceeded, rawCrossSucceeded := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001007", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossDone, jobfmt.StatusSucceeded{FinishedAt: 160}, 60, 155, 7)
 	crossKilled, rawCrossKilled := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001008", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossDone, jobfmt.StatusKilled{FinishedAt: 170}, 70, 165, 8)
-	crossSelf, rawCrossSelf := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001009", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf}, tblCrossSelf, jobfmt.StatusRunning{}, 80, 175, 1)
-	crossKillOrphanPartner, rawCrossKillOrphanPartner := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001010", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblOrphanPartner, jobfmt.StatusRunning{}, 90, 185, 1)
+	crossSelf, rawCrossSelf := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001009", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblCrossSelf, jobfmt.StatusRunning{}, 80, 175, 1)
+	crossKillOrphanPartner, rawCrossKillOrphanPartner := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001010", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblOrphanPartner, jobfmt.StatusRunning{}, 90, 185, 1)
 
 	// Global 0x2a jobs.
 	gRunDDLTable, rawGRunDDLTable := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000002001", jobfmt.DMLGlobal{LeaseEpoch: 6}, jobfmt.DMLUpdate{}, tblLivePendingDDL, jobfmt.StatusRunning{}, 11, 200, 0)
@@ -264,13 +264,13 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	// Tenant shard 1 0x2a jobs.
 	t1RunLive, rawT1RunLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 5, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusRunning{}, 5, 300, 0)
 	t2PausedLive, rawT2PausedLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003002", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLDelete{}, tblLiveA, jobfmt.StatusPaused{}, 6, 310, 4)
-	t1FailDual, rawT1FailDual := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003003", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
+	t1FailDual, rawT1FailDual := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003003", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblLiveB, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblLiveA, jobfmt.StatusFailed{
 		FinishedAt:   opt.None[ids.EpochMicros](),
 		Failure:      jobfmt.JobFailure{Reason: reasons.Error{}, Message: "revoked"},
 		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 7, 320, 1)
-	t2KillSrcDropped, rawT2KillSrcDropped := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003004", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblLiveA, jobfmt.StatusRunning{}, 8, 330, 2)
-	t1KillSrcReserved, rawT1KillSrcReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003005", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblReserved}, tblLiveB, jobfmt.StatusRunning{}, 9, 340, 3)
+	t2KillSrcDropped, rawT2KillSrcDropped := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003004", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblLiveA, jobfmt.StatusRunning{}, 8, 330, 2)
+	t1KillSrcReserved, rawT1KillSrcReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003005", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 88, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblReserved, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblLiveB, jobfmt.StatusRunning{}, 9, 340, 3)
 	t1KillNonTable, rawT1KillNonTable := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003006", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 77, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, nsOnlyID, jobfmt.StatusRunning{}, 10, 350, 0)
 	t2FailKillReserved, rawT2FailKillReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003007", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 44, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblReserved, jobfmt.StatusFailed{
 		FinishedAt:   opt.None[ids.EpochMicros](),

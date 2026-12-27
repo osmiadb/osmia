@@ -150,17 +150,17 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 		Failure:      jobfmt.JobFailure{Reason: reasons.TenantFenced, Message: "fenced"},
 		FailedTenant: opt.Some(tn1Ref),
 	}, 15, 20, 2)
-	crossKill, rawCrossKill := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006003", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblCrossKillPartner, jobfmt.StatusRunning{}, 25, 30, 3)
-	crossSelf, rawCrossSelf := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf}, tblCrossSelf, jobfmt.StatusRunning{}, 35, 35, 1)
-	crossKillOrphanPartner, rawCrossKillOrphanPartner := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006006", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped}, tblOrphanPartner, jobfmt.StatusRunning{}, 45, 45, 1)
+	crossKill, rawCrossKill := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006003", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblCrossKillPartner, jobfmt.StatusRunning{}, 25, 30, 3)
+	crossSelf, rawCrossSelf := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblCrossSelf, jobfmt.StatusRunning{}, 35, 35, 1)
+	crossKillOrphanPartner, rawCrossKillOrphanPartner := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006006", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblOrphanPartner, jobfmt.StatusRunning{}, 45, 45, 1)
 
 	gRunDDL, rawGRunDDL := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006101", jobfmt.DMLGlobal{LeaseEpoch: 6}, jobfmt.DMLUpdate{}, tblPendingDDL, jobfmt.StatusRunning{}, 4, 40, 0)
-	t1FailDual, rawT1FailDual := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006201", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblLiveB}, tblLiveA, jobfmt.StatusFailed{
+	t1FailDual, rawT1FailDual := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006201", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 7, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblLiveB, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblLiveA, jobfmt.StatusFailed{
 		FinishedAt:   opt.None[ids.EpochMicros](),
 		Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
 		FailedTenant: opt.None[jobfmt.JobTenantRef](),
 	}, 5, 50, 1)
-	t2KillRes, rawT2KillRes := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006202", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblReserved}, tblLiveA, jobfmt.StatusRunning{}, 6, 60, 2)
+	t2KillRes, rawT2KillRes := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006202", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 99, CredentialTenantBound: false}, jobfmt.DMLInsertSelect{Source: tblReserved, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblLiveA, jobfmt.StatusRunning{}, 6, 60, 2)
 	t1RunCrossKillPartner, rawT1RunCrossKillPartner := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006203", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 11, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblCrossKillPartner, jobfmt.StatusRunning{}, 8, 65, 1)
 	// Same tenant as t1FailDual (6201, epoch 7) with a higher job ID so epoch 7 is scanned before epoch 3.
 	t1PausedLowEpoch, rawT1PausedLowEpoch := makeModelDMLJob(t, "019512ef-0000-7000-8000-000000006204", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 9, 68, 2)

@@ -119,7 +119,7 @@ func (d *tableDML) insertSelectChunk(
 		rowIdx       int
 		u            upserted
 		upsertUsed   []int
-		upsertNeed   codec.Need
+		upsertNeed   = codec.None()
 		mixed        *mixedUpsert
 		preScope     *account.Statement
 		mixedStarted bool

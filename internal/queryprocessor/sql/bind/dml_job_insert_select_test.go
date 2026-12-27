@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -109,6 +110,39 @@ func newInsertSelectJobCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	}
 	pc.add(catalog.PublicID, "g_hook", gHook)
 
+	// Stream sources (invalid in subqueries/WITH of TENANT KEY DML jobs).
+	tk1Stream := catalog.NewStream(70)
+	s1Tn, _ := tk1Stream.Schema.AddColumn("tn", tkType)
+	_, _ = tk1Stream.Schema.AddColumn("id", types.Of(types.Int64))
+	tk1Stream.Schema.TenantColumn = s1Tn
+	tk1Stream.Schema.TenantType = typestest.TenantTypeID
+	pc.add(catalog.PublicID, "tk1_stream", tk1Stream)
+
+	tk2Stream := catalog.NewStream(71)
+	s2Tn, _ := tk2Stream.Schema.AddColumn("tn", tk2Type)
+	_, _ = tk2Stream.Schema.AddColumn("id", types.Of(types.Int64))
+	tk2Stream.Schema.TenantColumn = s2Tn
+	tk2Stream.Schema.TenantType = typestest.TenantTypeID + 1
+	pc.add(catalog.PublicID, "tk2_stream", tk2Stream)
+
+	// LINK from tk_src to g_src (invalid for single-tenant INSERT ... SELECT).
+	tkLinkSrc := catalog.NewTable(72)
+	tlTn, _ := tkLinkSrc.AddColumn("tn", tkType)
+	tlID, _ := tkLinkSrc.AddColumn("id", types.Of(types.Int64))
+	tlGID, _ := tkLinkSrc.AddColumn("gid", types.Of(types.Int64))
+	_ = tkLinkSrc.SetPrimaryKey("_pkey", []catalog.ColumnID{tlID})
+	_, _ = tkLinkSrc.AddLink(catalog.Link{
+		Name:         "g",
+		Columns:      []catalog.ColumnID{tlGID},
+		TargetTable:  gSrc.ID,
+		TargetSchema: "public",
+		TargetName:   "g_src",
+		Stage:        catalog.StagePublic,
+	})
+	tkLinkSrc.TenantColumn = tlTn
+	tkLinkSrc.TenantType = typestest.TenantTypeID
+	pc.add(catalog.PublicID, "tk_link_src", tkLinkSrc)
+
 	return pc, tn
 }
 
@@ -169,6 +203,14 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 		{"single tenant shared to tenant rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.sh_src", tenantReq, reasons.InvalidRequest},
 		{"cross tenant subquery global rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.g_src)", globalReq, reasons.InvalidRequest},
 		{"cross tenant subquery other tenant type rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_src)", globalReq, reasons.InvalidRequest},
+		{"cross tenant subquery other tenant stream rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_stream)", globalReq, reasons.InvalidRequest},
+		{"cross tenant subquery other tenant scheduled_events rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM scheduled_events(public.tk2_stream))", globalReq, reasons.InvalidRequest},
+		{"cross tenant subquery same tenant stream rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", globalReq, reasons.InvalidRequest},
+		{"single tenant subquery global rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.g_src)", tenantReq, reasons.InvalidRequest},
+		{"single tenant subquery other tenant type rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_src)", tenantReq, reasons.InvalidRequest},
+		{"single tenant subquery same tenant stream rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", tenantReq, reasons.InvalidRequest},
+		{"single tenant subquery other tenant stream rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_stream)", tenantReq, reasons.InvalidRequest},
+		{"single tenant link to global rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT s.id, s.g.val FROM public.tk_link_src AS s", tenantReq, reasons.InvalidRequest},
 		{"cross tenant literal tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT 't1', id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 		{"cross tenant expr tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT COALESCE(tn, 't1'), id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 		{"cross tenant wrong col tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT tn2, id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
@@ -187,6 +229,9 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 			_, berr := Bind(p, Catalog{Uses: pc, Reads: pc}, tc.req)
 			if got := reasonOf(berr); got != tc.want {
 				t.Fatalf("Bind(%q) = %v (%v), want %v", tc.sql, berr, got.Reason(), tc.want.Reason())
+			}
+			if berr != nil && !strings.Contains(tc.sql, "CROSS TENANT") && strings.Contains(berr.Error(), "START JOB CROSS TENANT INSERT cannot read") {
+				t.Fatalf("non-cross-tenant error for %q wrongly mentions START JOB CROSS TENANT: %v", tc.sql, berr)
 			}
 		})
 	}

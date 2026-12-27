@@ -120,7 +120,11 @@ func failCrossTenantDMLJobOnce(
 	if newSeq < math.MaxUint64 {
 		newSeq++
 	}
-	tt, err := setCrossTenantDMLReservations(tx, dmlSpecSlotTables(dmlSpec), jobID, true, newSeq)
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return 0, 0, false, dberr.Internal(serr)
+	}
+	tt, err := setCrossTenantDMLReservations(tx, slotTables, jobID, true, newSeq)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -213,7 +217,11 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 	}
 	slotTables := []ids.ObjectID{tableID}
 	if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
-		slotTables = dmlSpecSlotTables(dmlSpec)
+		var serr error
+		slotTables, serr = dmlSpec.SlotTableIDs()
+		if serr != nil {
+			return StageTransitionResult{}, dberr.Internal(serr)
+		}
 	}
 	paused, err := clearCrossTenantDMLReservationsIfActive(tx, slotTables, jobID, rec.StopSeq)
 	if err != nil {
@@ -500,7 +508,10 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 	if rec.State().IsTerminal(jobfmt.JobKindDML) {
 		return 0, 0, 0, 0, false, false, nil
 	}
-	slotTables := dmlSpecSlotTables(dmlSpec)
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return 0, 0, 0, 0, false, false, dberr.Internal(serr)
+	}
 	allPaused := true
 	sawTable := false
 	maxResStopSeq := rec.StopSeq
@@ -611,7 +622,11 @@ func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobE
 	if newSeq < math.MaxUint64 {
 		newSeq++
 	}
-	if _, err := setCrossTenantDMLReservations(tx, dmlSpecSlotTables(dmlSpec), jobID, false, newSeq); err != nil {
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return nil, false, dberr.Internal(serr)
+	}
+	if _, err := setCrossTenantDMLReservations(tx, slotTables, jobID, false, newSeq); err != nil {
 		return nil, false, err
 	}
 	rec.StopSeq = newSeq
@@ -795,7 +810,11 @@ func finalizeKillCrossTenantDMLOnce(
 	if !folded.found || (rec.State() != jobfmt.JobStatePaused && rec.State() != jobfmt.JobStateFailed) || rec.StopSeq != folded.stopSeq {
 		return ControlJobResult{}, true, errCrossTenantStopChanged
 	}
-	rejected, err := clearCrossTenantDMLReservationsIfPaused(tx, dmlSpecSlotTables(dmlSpec), jobID, folded.stopSeq)
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return ControlJobResult{}, true, dberr.Internal(serr)
+	}
+	rejected, err := clearCrossTenantDMLReservationsIfPaused(tx, slotTables, jobID, folded.stopSeq)
 	if err != nil {
 		return ControlJobResult{}, true, err
 	}

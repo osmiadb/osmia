@@ -46,6 +46,10 @@ func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 	} else if cross && !target.Def.HasTenant() {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT %s requires a TENANT KEY target table, but %s has no TENANT KEY", dberr.Const(kind), target.NameIdent))
 	}
+	jobPrefix := dberr.ConstMsg("START JOB")
+	if cross {
+		jobPrefix = "START JOB CROSS TENANT"
+	}
 	targetID := target.Def.ID
 	checkTenantTables := cross || (ins != nil && target.Def.HasTenant())
 	for _, sq := range out.subqueries {
@@ -53,7 +57,7 @@ func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB %s cannot read the target table %s in a subquery or WITH", dberr.Const(kind), target.NameIdent))
 		}
 		if checkTenantTables {
-			if err := checkCrossDMLQueryTables(sq.Query, target.Def.TenantTypeID(), kind); err != nil {
+			if err := checkCrossDMLQueryTables(sq.Query, target.Def.TenantTypeID(), kind, jobPrefix); err != nil {
 				return err
 			}
 		}
@@ -66,7 +70,7 @@ func validateDMLJob(st Statement, cross bool, out *stmtOutput) error {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB %s cannot read the target table %s through a LINK path", dberr.Const(kind), target.NameIdent))
 		}
 		if checkTenantTables && !p.Target.Def.Shared && (!p.Target.Def.HasTenant() || p.Target.Def.TenantTypeID() != target.Def.TenantTypeID()) {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT %s cannot read table %s through a LINK path; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(kind), p.Target.NameIdent))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot read table %s through a LINK path; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(jobPrefix), dberr.Const(kind), p.Target.NameIdent))
 		}
 	}
 	if len(target.Def.OnDeleteEmits) > 0 {
@@ -164,29 +168,58 @@ func checkInsertJobQuerySyntax(q *syntax.Query) error {
 	return nil
 }
 
-func checkCrossDMLQueryTables(q *Query, targetTypeID ids.TenantTypeID, kind dberr.ConstMsg) error {
+func checkCrossDMLQueryTables(q *Query, targetTypeID ids.TenantTypeID, kind, jobPrefix dberr.ConstMsg) error {
 	if q == nil {
 		return nil
+	}
+	rejectNonTable := func(what dberr.ConstMsg, name dberr.Ident) error {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot read %s %s in a subquery or WITH; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(jobPrefix), dberr.Const(kind), dberr.Const(what), name))
 	}
 	for _, part := range q.selectParts() {
 		if part == nil {
 			continue
 		}
 		for _, item := range part.From {
-			switch src := item.Source.(type) {
-			case *Table:
-				if src.Def == nil || src.Def.Shared {
-					continue
-				}
-				if !src.Def.HasTenant() || src.Def.TenantTypeID() != targetTypeID {
-					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB CROSS TENANT %s cannot read table %s in a subquery or WITH; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(kind), src.NameIdent))
-				}
-			case *WithRef:
-				if src.Query != nil {
-					if err := checkCrossDMLQueryTables(src.Query.Query, targetTypeID, kind); err != nil {
-						return err
+			err := MatchSource(item.Source, SourceHandlers[error]{
+				Table: func(src *Table) error {
+					if src.Def == nil || src.Def.Shared {
+						return nil
 					}
-				}
+					if !src.Def.HasTenant() || src.Def.TenantTypeID() != targetTypeID {
+						return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot read table %s in a subquery or WITH; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(jobPrefix), dberr.Const(kind), src.NameIdent))
+					}
+					return nil
+				},
+				Stream: func(src *Stream) error {
+					return rejectNonTable("stream or queue", src.ObjectIdent)
+				},
+				ScheduledEvents: func(src *ScheduledEvents) error {
+					return rejectNonTable("scheduled_events", src.Stream.ObjectIdent)
+				},
+				DeadLetters: func(src *DeadLetters) error {
+					return rejectNonTable("dead_letters", src.NameIdent)
+				},
+				UnsettledEvents: func(src *UnsettledEvents) error {
+					return rejectNonTable("unsettled_events", src.NameIdent)
+				},
+				CompletedEvents: func(src *CompletedEvents) error {
+					return rejectNonTable("completed_events", src.NameIdent)
+				},
+				SystemView: func(*SystemView) error {
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot read a system view in a subquery or WITH; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(jobPrefix), dberr.Const(kind)))
+				},
+				Unnest: func(*Unnest) error {
+					return nil
+				},
+				WithRef: func(src *WithRef) error {
+					if src.Query == nil {
+						return nil
+					}
+					return checkCrossDMLQueryTables(src.Query.Query, targetTypeID, kind, jobPrefix)
+				},
+			})
+			if err != nil {
+				return err
 			}
 		}
 	}

@@ -85,7 +85,7 @@ func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKill
 		if derr != nil {
 			return fmt.Errorf("active_dml_job %s: %w", jid, derr)
 		}
-		tables, derr := specTableIDs(spec)
+		tables, derr := spec.SlotTableIDs()
 		if derr != nil {
 			return fmt.Errorf("active_dml_job %s: %w", jid, derr)
 		}

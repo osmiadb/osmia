@@ -91,7 +91,10 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		}
 	}()
 
-	slotTables := dmlSpecSlotTables(dmlSpec)
+	slotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return nil, dberr.Internal(serr)
+	}
 	for _, tid := range slotTables {
 		rawDesc, foundDesc, err := s.Get(keyspace.DescriptorKey(tid))
 		if err != nil {
@@ -194,7 +197,10 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	if err != nil {
 		return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
 	}
-	scanTableID := dmlSpecSourceID(dmlSpec)
+	scanTableID := task.TableID
+	if srcID, hasSrc := dmlSpecSourceID(dmlSpec).Get(); hasSrc {
+		scanTableID = srcID
+	}
 	work, err := nextBucketWork(workSnap.Scan, owned, scanTableID, task.TenantTypeID, task.JobID, false)
 	if err != nil {
 		return nil, errors.Join(err, workSnap.Close())
@@ -523,7 +529,11 @@ func executeCrossTenantRowChunk(
 		}
 	}()
 
-	for _, tid := range dmlSpecSlotTables(dmlSpec) {
+	rowSlotTables, serr := dmlSpec.SlotTableIDs()
+	if serr != nil {
+		return nil, dberr.Internal(serr)
+	}
+	for _, tid := range rowSlotTables {
 		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
 		if err != nil {
 			return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)

@@ -13,14 +13,22 @@ func waitGlobalJobState(t *testing.T, cl *client, jobID, want string) map[string
 	t.Helper()
 	var row map[string]*osmiav1.Value
 	eventually(t, "global job "+jobID+" state "+want, func() bool {
-		out, rows := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{
+		out, res := queryUnrecorded(t, cl, &osmiav1.QueryRequest{
 			Sql: "SELECT state, processed_rows, statement, error_reason, failed_tenant, failed_tenant_type FROM system.jobs WHERE id = '" + jobID + "'",
 		})
-		if out.code != 0 || len(rows) != 1 {
+		if out.code != 0 || len(res.GetRows()) != 1 {
 			return false
 		}
-		row = rows[0]
-		return row["state"].GetStringValue() == want
+		cols := res.GetColumns()
+		m := make(map[string]*osmiav1.Value, len(cols))
+		for i, c := range cols {
+			m[c.GetName()] = res.GetRows()[0].GetValues()[i]
+		}
+		if m["state"].GetStringValue() != want {
+			return false
+		}
+		row = m
+		return true
 	})
 	return row
 }
@@ -373,28 +381,41 @@ func TestInsertSelectDMLJobPrivilegesAndDiskFull(t *testing.T) {
 	}
 	waitCrossTenantJobState(t, adm, sjOK.GetJobId(), "SUCCEEDED")
 
-	// DISK_FULL transitions an active INSERT ... SELECT job to FAILED with DISK_FULL.
+	// DISK_FULL rejects StartJob and RESUME JOB while permitting PAUSE JOB;
+	// clearing DISK_FULL allows RESUME JOB and RESUME BACKGROUND to complete.
+	// (Transition of a running chunk to FAILED under DISK_FULL is verified
+	// deterministically in queryprocessor tests without racing RESUME BACKGROUND.)
 	if got := adm.control(t, &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"}); got.code != 0 {
 		t.Fatalf("PAUSE BACKGROUND: %+v", got)
 	}
+	stopBytes := diskStopBytesWithBearer(t, s, admTok)
+	control(fmt.Sprintf(`{"op":"space","name":"disk_space","mode":"avail","avail_bytes":%d}`, stopBytes/2))
+	if dfOut, _, _ := startJobWithHeaders(t, adm, &osmiav1.StartJobRequest{
+		Sql: "START JOB INSERT INTO df_dst (id, note) SELECT id, note FROM df_src",
+	}); dfOut.code != connect.CodeResourceExhausted || dfOut.reason != "DISK_FULL" {
+		t.Fatalf("StartJob under DISK_FULL = %+v, want RESOURCE_EXHAUSTED DISK_FULL", dfOut)
+	}
+	control(`{"op":"space","name":"disk_space","mode":"clear"}`)
 	out, sjDF, _ := startJobWithHeaders(t, adm, &osmiav1.StartJobRequest{
 		Sql: "START JOB INSERT INTO df_dst (id, note) SELECT id, note FROM df_src",
 	})
 	if out.code != 0 {
 		t.Fatalf("df StartJob = %+v", out)
 	}
-	stopBytes := diskStopBytesWithBearer(t, s, admTok)
 	control(fmt.Sprintf(`{"op":"space","name":"disk_space","mode":"avail","avail_bytes":%d}`, stopBytes/2))
-	if got := adm.control(t, &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); got.code != 0 {
-		t.Fatalf("RESUME BACKGROUND under disk full: %+v", got)
+	if pRes, pErr := adm.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("PAUSE JOB '%s'", sjDF.GetJobId())}); outcomeOf(t, "PAUSE under DISK_FULL", pRes, pErr).code != 0 || pRes.GetState() != "PAUSED" {
+		t.Fatalf("PAUSE under DISK_FULL = (%+v, %v)", pRes, pErr)
 	}
-	dfRow := waitGlobalJobState(t, adm, sjDF.GetJobId(), "FAILED")
-	if dfRow["error_reason"].GetStringValue() != "DISK_FULL" {
-		t.Fatalf("DISK_FULL job error_reason = %q, want DISK_FULL", dfRow["error_reason"].GetStringValue())
+	rRes, rErr := adm.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("RESUME JOB '%s'", sjDF.GetJobId())})
+	if rOut := outcomeOf(t, "RESUME under DISK_FULL", rRes, rErr); rOut.code != connect.CodeResourceExhausted || rOut.reason != "DISK_FULL" {
+		t.Fatalf("RESUME under DISK_FULL = %+v, want RESOURCE_EXHAUSTED DISK_FULL", rOut)
 	}
 	control(`{"op":"space","name":"disk_space","mode":"clear"}`)
 	if rRes, rErr := adm.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("RESUME JOB '%s'", sjDF.GetJobId())}); outcomeOf(t, "RESUME after DISK_FULL clear", rRes, rErr).code != 0 {
 		t.Fatalf("RESUME after DISK_FULL clear = (%+v, %v)", rRes, rErr)
+	}
+	if got := adm.control(t, &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); got.code != 0 {
+		t.Fatalf("RESUME BACKGROUND after DISK_FULL clear: %+v", got)
 	}
 	if got := waitGlobalJobState(t, adm, sjDF.GetJobId(), "SUCCEEDED")["processed_rows"].GetUint64Value(); got != 2 {
 		t.Fatalf("after DISK_FULL resume processed_rows = %d, want 2", got)

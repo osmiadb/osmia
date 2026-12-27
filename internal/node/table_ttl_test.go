@@ -34,6 +34,8 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	t.Helper()
 	listCalls = &atomic.Int32{}
 	chunkCalls = &atomic.Int32{}
+	// Applies read n.tableTTL from their own goroutines.
+	synctest.Wait()
 	if err := n.tableTTL.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -781,6 +783,8 @@ func TestTableTTLBufferFullSplitPreservesFutureDeadlineOnACK(t *testing.T) {
 			"INSERT INTO a (id, at, pad) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad400+"')",
 			fmt.Sprintf("INSERT INTO a (id, at, pad) VALUES (3, TIMESTAMP '%s', 'ok')", due.Format(time.RFC3339Nano)),
 		)
+		// Applies read n.tableTTL from their own goroutines.
+		synctest.Wait()
 		if err := n.tableTTL.Close(); err != nil {
 			w.Close()
 			t.Fatal(err)

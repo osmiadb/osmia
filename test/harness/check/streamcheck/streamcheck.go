@@ -128,8 +128,7 @@ func SameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	if spec.MaxSizePerTenant > 0 {
 		want.MaxSizePerTenant = opt.Some(spec.MaxSizePerTenant)
 	}
-	// CREATE CONSUMER owns Consumers; ON DELETE EMIT INTO owns
-	// IncomingDeleteHooks.
+	// CREATE CONSUMER owns Consumers; ON DELETE EMIT INTO owns IncomingDeleteHooks.
 	want.Consumers, want.IncomingDeleteHooks = d.Consumers, d.IncomingDeleteHooks
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)

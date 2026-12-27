@@ -135,7 +135,11 @@ func TestQueriesAndKillQuery(t *testing.T) {
 		failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"})
 
 	// Missing UUID returns ControlResponse{Count: 0, Changed: false} and emits no audit.
-	auditsBeforeMissing := len(auditEventsFromLines(t, e.s.p.logLines()))
+	const wantAuditsBeforeMissing = 14
+	auditsBeforeMissing := len(awaitLogLines(t, e.s.p, wantAuditsBeforeMissing, eventLine("audit")))
+	if auditsBeforeMissing != wantAuditsBeforeMissing {
+		t.Fatalf("audit count before missing KILL QUERY = %d, want %d", auditsBeforeMissing, wantAuditsBeforeMissing)
+	}
 	missRes, err := e.admin.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "KILL QUERY '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8099'"})
 	if err != nil || missRes.GetCount() != 0 || missRes.GetChanged() {
 		t.Fatalf("missing KILL QUERY = (%v, %v), want Count=0 Changed=false", missRes, err)
@@ -201,7 +205,10 @@ func TestQueriesAndKillQuery(t *testing.T) {
 	}
 
 	// Repeating KILL QUERY on the same ID returns Changed: false and emits no extra audit.
-	auditsAfterKill := len(auditEventsFromLines(t, e.s.p.logLines()))
+	auditsAfterKill := len(awaitLogLines(t, e.s.p, auditsBeforeMissing+1, eventLine("audit")))
+	if auditsAfterKill != auditsBeforeMissing+1 {
+		t.Fatalf("audit count after KILL QUERY = %d, want %d", auditsAfterKill, auditsBeforeMissing+1)
+	}
 	againRes, err := e.admin.db.Control(t.Context(), &osmiav1.ControlRequest{
 		Sql: "KILL QUERY $id",
 		Params: map[string]*osmiav1.Value{

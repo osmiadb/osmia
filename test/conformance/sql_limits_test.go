@@ -17,18 +17,29 @@ import (
 const rowMaxBytes = 32 << 20
 
 // The table of the tests of this file.
-const createBlobs = "CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id))"
+const (
+	createBlobs            = "CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id))"
+	createBlobsHistorySeed = "CREATE TABLE blobs_history_seed (id INT64, body STRING, PRIMARY KEY (id))"
+)
 
 // probeBlobRowValueOverhead measures the exact encoded value overhead (in bytes)
 // for a row of blobs (id INT64, body STRING) whose body uses a 4-byte length
 // prefix (same as a 32 MiB body), using only system.table_stats and /metrics.
-func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client) int {
+// shared must match the SHARED clause of blobs. It creates blobs_history_seed
+// and leaves its seeded rows in place without deleting or dropping them, so it
+// must be called at most once per server.
+func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client, shared bool) int {
 	t.Helper()
-	// Push shard_0's conflict history past meta's DDL entry so
-	// osmia_tx_history_bytes reflects shard_0 directly, then measure one row's
-	// key bytes via its exact delta.
+	// Push shard_0's conflict history past meta's DDL entry using a separate
+	// seed table whose rows are never deleted, avoiding overlapping pending
+	// DELETE keys in osmia_tx_history_bytes while measuring one row's key delta.
+	createSeed := createBlobsHistorySeed
+	if shared {
+		createSeed += " SHARED"
+	}
+	cl.execDDL(t, sqlStep(createSeed))
 	var bulk strings.Builder
-	bulk.WriteString("INSERT INTO blobs (id, body) VALUES ")
+	bulk.WriteString("INSERT INTO blobs_history_seed (id, body) VALUES ")
 	for i := range 256 {
 		if i > 0 {
 			bulk.WriteString(", ")
@@ -37,9 +48,6 @@ func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client) int {
 	}
 	if _, err := cl.rawTx(t.Context(), sqlBatch(bulk.String())); err != nil {
 		t.Fatalf("seed shard_0 history: %v", err)
-	}
-	if _, err := cl.rawTx(t.Context(), sqlBatch("DELETE FROM blobs")); err != nil {
-		t.Fatalf("clean seed rows: %v", err)
 	}
 	const sampleLen = 2 << 20 // 2 MiB shares the 4-byte varint length prefix with 32 MiB.
 	// Measure the row key length with an inline value (< 16 KiB) so
@@ -83,7 +91,7 @@ func TestARowOverTheSizeLimitFails(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createBlobs+" SHARED"))
-			overhead := probeBlobRowValueOverhead(t, s, cl)
+			overhead := probeBlobRowValueOverhead(t, s, cl, true)
 			at := strings.Repeat("a", rowMaxBytes-overhead)
 			over := at + "a"
 			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(at)))
@@ -188,7 +196,7 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 			// succeeds). A no-op UPDATE holds neither row without RETURNING
 			// and only the old row with RETURNING.
 			cl.batch(t, sqlStep("DELETE FROM blobs"))
-			overhead := probeBlobRowValueOverhead(t, s, cl)
+			overhead := probeBlobRowValueOverhead(t, s, cl, false)
 			fullRow := strings.Repeat("a", rowMaxBytes-overhead)
 			fullRowNext := strings.Repeat("b", rowMaxBytes-overhead)
 			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(fullRow)))

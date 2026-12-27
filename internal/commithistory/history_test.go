@@ -747,6 +747,121 @@ func TestCommitHistoryPendingSupersedePreservesAppliedConflict(t *testing.T) {
 	}
 }
 
+func TestCommitHistoryOverlappingDeleteDeltaBeforeAddApplied(t *testing.T) {
+	makeKey := func(prefix byte, id, keyLen int) Range {
+		buf := make([]byte, keyLen)
+		buf[0] = prefix
+		copy(buf[1:], fmt.Sprintf("%0*d", keyLen-1, id))
+		return Point(buf)
+	}
+
+	const seedCount = 256
+	for _, tc := range []struct {
+		name   string
+		keyLen int
+	}{
+		{name: "shared_key_10B", keyLen: 10},
+		{name: "non_shared_key_13B", keyLen: 13},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedKeys := make([]Range, seedCount)
+			for i := range seedCount {
+				seedKeys[i] = makeKey(0x01, i, tc.keyLen)
+			}
+			probeKey := makeKey(0x02, 999999, tc.keyLen)
+			seedBytes := int64(seedCount * tc.keyLen)
+			keyBytes := int64(tc.keyLen)
+
+			// Overlapping DELETE recorded pending while the seed INSERT is
+			// applied double-counts all 256 keys until AddApplied folds them,
+			// so observing Size before vs after AddApplied yields a negative delta.
+			h := NewCommitHistory(0)
+			var observed int64
+			h.SetSizeObserver(func(n int64) { observed = n })
+			seedTk := logentry.NewTicket(1, 1)
+			delTk := logentry.NewTicket(1, 2)
+			probeTk := logentry.NewTicket(1, 3)
+
+			h.RecordPending(seedTk, seedKeys)
+			h.AddApplied(seedTk, seedKeys)
+			h.RecordPending(delTk, seedKeys)
+			before := h.Size()
+			if before != 2*seedBytes || observed != before {
+				t.Fatalf("before AddApplied(delete): size=%d observed=%d, want %d", before, observed, 2*seedBytes)
+			}
+			h.AddApplied(delTk, seedKeys)
+			h.RecordPending(probeTk, []Range{probeKey})
+			h.AddApplied(probeTk, []Range{probeKey})
+			after := h.Size()
+			wantDelta := -int64(seedCount-1) * keyBytes
+			if after != seedBytes+keyBytes || observed != after || after-before != wantDelta {
+				t.Fatalf("after AddApplied: size=%d observed=%d delta=%d, want size=%d delta=%d",
+					after, observed, after-before, seedBytes+keyBytes, wantDelta)
+			}
+			if err := h.CheckInvariants(); err != nil {
+				t.Fatal(err)
+			}
+
+			// When the seed keys and probe key are disjoint, every valid
+			// LSN-ordered pending vs applied interleaving (where seed at LSN 1
+			// always applies before probe at LSN 2) yields the exact single-key
+			// positive delta.
+			for _, tcOrder := range []struct {
+				name              string
+				seedAppliedBefore bool
+				seedAppliedAfter  bool
+				probeAppliedAfter bool
+			}{
+				{name: "seed_pending/probe_pending", seedAppliedBefore: false, seedAppliedAfter: false, probeAppliedAfter: false},
+				{name: "seed_applied/probe_pending", seedAppliedBefore: true, seedAppliedAfter: false, probeAppliedAfter: false},
+				{name: "seed_pending/both_applied", seedAppliedBefore: false, seedAppliedAfter: true, probeAppliedAfter: true},
+				{name: "seed_applied/probe_applied", seedAppliedBefore: true, seedAppliedAfter: false, probeAppliedAfter: true},
+			} {
+				t.Run(tcOrder.name, func(t *testing.T) {
+					hd := NewCommitHistory(0)
+					var obs int64
+					hd.SetSizeObserver(func(n int64) { obs = n })
+					st := logentry.NewTicket(1, 1)
+					pt := logentry.NewTicket(1, 2)
+
+					hd.RecordPending(st, seedKeys)
+					if tcOrder.seedAppliedBefore {
+						hd.AddApplied(st, seedKeys)
+					}
+					hBefore := hd.Size()
+					if hBefore != seedBytes || obs != hBefore {
+						t.Fatalf("hBefore=%d obs=%d, want %d", hBefore, obs, seedBytes)
+					}
+					hd.RecordPending(pt, []Range{probeKey})
+					if tcOrder.seedAppliedAfter {
+						hd.AddApplied(st, seedKeys)
+					}
+					if tcOrder.probeAppliedAfter {
+						hd.AddApplied(pt, []Range{probeKey})
+					}
+					hAfter := hd.Size()
+					if hAfter != seedBytes+keyBytes || obs != hAfter || hAfter-hBefore != keyBytes {
+						t.Fatalf("hAfter=%d obs=%d delta=%d, want hAfter=%d delta=%d",
+							hAfter, obs, hAfter-hBefore, seedBytes+keyBytes, keyBytes)
+					}
+					if !tcOrder.seedAppliedBefore && !tcOrder.seedAppliedAfter {
+						hd.AddApplied(st, seedKeys)
+					}
+					if !tcOrder.probeAppliedAfter {
+						hd.AddApplied(pt, []Range{probeKey})
+					}
+					if got := hd.Size(); got != seedBytes+keyBytes || obs != got {
+						t.Fatalf("final size=%d obs=%d, want %d", got, obs, seedBytes+keyBytes)
+					}
+					if err := hd.CheckInvariants(); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestCommitHistoryAppliedTailOverflowFailsClosed(t *testing.T) {
 	h := NewCommitHistory(0)
 	row := Point([]byte("\x01r"))

@@ -17,10 +17,11 @@ import (
 
 const (
 	// DefaultRetentionMaxAge is the maximum wall-clock duration finished job
-	// records (0x06) are kept after FinishedAt.
+	// records (0x06 and 0x28) are kept after FinishedAt.
 	DefaultRetentionMaxAge = 14 * 24 * time.Hour
 	// DefaultRetentionMaxBytes is the maximum encoded key+value bytes of
-	// finished job records (0x06) retained per shard.
+	// finished job records (0x06 or 0x28, plus each DML job's 0x2b(0x03)
+	// statement) retained per shard.
 	DefaultRetentionMaxBytes = int64(128 << 20)
 	// DefaultRetentionMaxDelete bounds the number of finished job records
 	// deleted in a single retention transaction.
@@ -50,7 +51,7 @@ func defaultRetentionPolicy() retentionPolicy {
 
 // RetentionPlan holds the eviction decisions produced by PlanRetention.
 type RetentionPlan struct {
-	Evict           []ids.JobID
+	Evict           []queryprocessor.FinishedJobRef
 	More            bool
 	OldestRemaining opt.Val[ids.EpochMicros]
 }
@@ -59,8 +60,8 @@ type RetentionPlan struct {
 // clock) against each record's FinishedAt: every record strictly older than
 // maxAge is evicted first, then remaining records are evicted in ascending
 // (FinishedAt, ID) order until total finished bytes are at or below maxBytes.
-// At most maxDelete IDs are returned in Evict; More reports whether additional
-// evictions remain.
+// At most maxDelete refs are returned in Evict; More reports whether
+// additional evictions remain.
 func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.EpochMicros, maxAge time.Duration, maxBytes int64, maxDelete int) RetentionPlan {
 	if len(finished) == 0 {
 		return RetentionPlan{}
@@ -77,13 +78,13 @@ func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.Epoc
 	for _, r := range sorted {
 		totalBytes += r.Bytes
 	}
-	var evict []ids.JobID
+	var evict []queryprocessor.FinishedJobRef
 	oldest := opt.None[ids.EpochMicros]()
 	for _, r := range sorted {
 		expired := r.FinishedAt < cutoff
 		overCap := totalBytes > maxBytes
 		if expired || overCap {
-			evict = append(evict, r.ID)
+			evict = append(evict, queryprocessor.FinishedJobRef{ID: r.ID, Tenant: r.Tenant})
 			totalBytes -= r.Bytes
 			continue
 		}
@@ -107,7 +108,7 @@ func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.Epoc
 
 type retentionScan struct {
 	gen       uint64
-	cursor    opt.Val[ids.JobID]
+	cursor    opt.Val[queryprocessor.JobScanCursor]
 	counts    queryprocessor.JobShardCounts
 	finished  []queryprocessor.FinishedJobInfo
 	leaderNow ids.EpochMicros

@@ -72,7 +72,7 @@ func TestTenantStatsQueryPaginatedFullScanAndExclusions(t *testing.T) {
 		t.Errorf("read-only ExecuteTx incremented query_count")
 	}
 	txs := spy.allTenantTxs()
-	if len(txs) != beforeTx+1 || !txs[len(txs)-1].Committed {
+	if len(txs) != beforeTx+1 || txs[len(txs)-1].Outcome != TenantTxCommitted {
 		t.Fatalf("read-only ExecuteTx tenant tx = %+v, want 1 committed", txs[beforeTx:])
 	}
 
@@ -128,7 +128,7 @@ func TestTenantStatsTxReplayTruncatePurgeAndConflicts(t *testing.T) {
 		t.Fatal(err)
 	}
 	txs := spy.allTenantTxs()
-	if len(txs) != beforeTrunc+1 || !txs[len(txs)-1].Committed || txs[len(txs)-1].WriteBytes != 0 {
+	if len(txs) != beforeTrunc+1 || txs[len(txs)-1].Outcome != TenantTxCommitted || txs[len(txs)-1].WriteBytes != 0 {
 		t.Fatalf("TRUNCATE tenant tx = %+v, want committed with write_bytes=0", txs[beforeTrunc:])
 	}
 
@@ -152,7 +152,7 @@ func TestTenantStatsTxReplayTruncatePurgeAndConflicts(t *testing.T) {
 		t.Fatal(err)
 	}
 	txs = spy.allTenantTxs()
-	if len(txs) != beforeAbort+1 || txs[len(txs)-1].Committed || txs[len(txs)-1].WriteBytes != 0 {
+	if len(txs) != beforeAbort+1 || txs[len(txs)-1].Outcome != TenantTxAborted || txs[len(txs)-1].WriteBytes != 0 {
 		t.Fatalf("rolled back interactive tx = %+v, want aborted with write_bytes=0", txs[beforeAbort:])
 	}
 
@@ -353,7 +353,7 @@ func TestTenantStatsDroppedTableNotConflict(t *testing.T) {
 	})
 	wantReason(t, "concurrent DROP TABLE", err, reasons.ObjectNotFound)
 	txs := spy.allTenantTxs()
-	if len(txs) != 1 || txs[0].Committed || txs[0].ConflictCount != 0 {
+	if len(txs) != 1 || txs[0].Outcome != TenantTxAborted || txs[0].ConflictCount != 0 {
 		t.Fatalf("DROP TABLE tenant tx = %+v, want 1 aborted with ConflictCount=0", txs)
 	}
 }
@@ -423,7 +423,7 @@ func TestTenantStatsFenceBatchIncludesStep0Time(t *testing.T) {
 		t.Fatal(err)
 	}
 	txs := spy.allTenantTxs()
-	if len(txs) != 1 || !txs[0].Committed || txs[0].ExecutionTimeUs == 0 {
+	if len(txs) != 1 || txs[0].Outcome != TenantTxCommitted || txs[0].ExecutionTimeUs == 0 {
 		t.Fatalf("FENCE TENANT batch tenant tx = %+v, want committed with ExecutionTimeUs > 0", txs)
 	}
 }
@@ -482,7 +482,7 @@ func TestTenantStatsInteractiveReplayRetryConflictsAndIdleWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	txs := spy.allTenantTxs()
-	if len(txs) != 1 || !txs[0].Committed || txs[0].ExecutionTimeUs == 0 || txs[0].ExecutionTimeUs >= uint64(time.Second.Microseconds()) {
+	if len(txs) != 1 || txs[0].Outcome != TenantTxCommitted || txs[0].ExecutionTimeUs == 0 || txs[0].ExecutionTimeUs >= uint64(time.Second.Microseconds()) {
 		t.Fatalf("interactive idle-wait tenant tx = %+v, want committed with 0 < ExecutionTimeUs < 1s", txs)
 	}
 
@@ -518,7 +518,7 @@ func TestTenantStatsInteractiveReplayRetryConflictsAndIdleWait(t *testing.T) {
 		t.Fatalf("intermediate retry ExecuteTx failed: %v", err)
 	}
 	txs = spy.allTenantTxs()
-	if len(txs) != 1 || !txs[0].Committed || txs[0].ConflictCount != 1 || txs[0].ExecutionTimeUs == 0 {
+	if len(txs) != 1 || txs[0].Outcome != TenantTxCommitted || txs[0].ConflictCount != 1 || txs[0].ExecutionTimeUs == 0 {
 		t.Fatalf("intermediate retry tenant tx = %+v, want committed conflict=1 exec>0", txs)
 	}
 	if winnerLSN <= firstSnap || txs[0].Origin.LSN != firstSnap {
@@ -559,7 +559,7 @@ func TestTenantStatsInteractiveReplayRetryConflictsAndIdleWait(t *testing.T) {
 	clk.mu.Unlock()
 	wantReason(t, "retry exhaustion ExecuteTx", err, reasons.TxConflict)
 	txs = spy.allTenantTxs()
-	if len(txs) != 1 || txs[0].Committed || txs[0].ConflictCount < 3 {
+	if len(txs) != 1 || txs[0].Outcome != TenantTxAborted || txs[0].ConflictCount < 3 {
 		t.Fatalf("retry exhaustion tenant tx = %+v, want aborted with ConflictCount>=3", txs)
 	}
 }
@@ -677,7 +677,7 @@ func TestTenantStatsRetryThatFindsARecord(t *testing.T) {
 				return
 			}
 			wantReason(t, tc.name, err, want)
-			if len(got) != 1 || got[0].Committed || got[0].ConflictCount != 1 {
+			if len(got) != 1 || got[0].Outcome != TenantTxAborted || got[0].ConflictCount != 1 {
 				t.Errorf("tenant txs = %+v, want 1 aborted with ConflictCount 1", got)
 			}
 		})

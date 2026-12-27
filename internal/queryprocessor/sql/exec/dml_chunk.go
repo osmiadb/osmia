@@ -185,6 +185,7 @@ func (d *tableDML) scanChunkRows(
 				}
 				continue
 			}
+			d.acct.AddScanBytes(uint64(rowvalue.CountedSize(cand.key, curVal)))
 			old, derr := access.DecodeKVRow(src, d.acct, t, cand.key, curVal, need)
 			if derr != nil {
 				return opt.None[[]byte](), false, derr

@@ -435,6 +435,9 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 				}
 				if jobOrControl {
 					n.jobs.WakeRetention(sh.id)
+					if len(n.shards) == 1 {
+						n.jobs.WakeRetention(shardmap.GlobalID)
+					}
 				}
 			}
 		} else {

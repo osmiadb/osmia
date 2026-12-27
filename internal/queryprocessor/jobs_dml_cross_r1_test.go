@@ -662,8 +662,10 @@ func TestCrossTenantDMLChunkGuardsStatsCleanupAndErrors(t *testing.T) {
 	spy.mu.Lock()
 	txStats := slices.Clone(spy.tenantTxs)
 	spy.mu.Unlock()
-	if len(txStats) == 0 || !slices.ContainsFunc(txStats, func(e TenantTxSample) bool { return e.Committed }) {
-		t.Fatalf("tenant_stats after row chunk = %+v, want at least 1 committed entry", txStats)
+	if len(txStats) == 0 || !slices.ContainsFunc(txStats, func(e TenantTxSample) bool {
+		return e.Outcome == TenantTxCommitted && e.ScanBytes > 0 && e.WriteBytes > 0
+	}) {
+		t.Fatalf("tenant_stats after row chunk = %+v, want at least 1 committed entry with non-zero scan/write bytes", txStats)
 	}
 	curKey, _ := keyspace.JobRowCursorKey(keyspace.ForTenant(tt, "t1"), j2)
 	v1, _ := l.storage.View()

@@ -209,10 +209,12 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 			ReadShardJobSnapshot: func(context.Context, ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
 				return queryprocessor.JobShardSnapshot{}, nil
 			},
-			ReadShardJobSnapshotChunk: func(context.Context, ids.ShardID, opt.Val[ids.JobID], int) (queryprocessor.JobShardSnapshotChunk, error) {
+			ReadShardJobSnapshotChunk: func(context.Context, ids.ShardID, opt.Val[queryprocessor.JobScanCursor], int) (queryprocessor.JobShardSnapshotChunk, error) {
 				return queryprocessor.JobShardSnapshotChunk{}, nil
 			},
-			DeleteShardJobs: func(context.Context, ids.ShardID, []ids.JobID) (int, bool, error) { return 0, false, nil },
+			DeleteShardJobs: func(context.Context, ids.ShardID, []queryprocessor.FinishedJobRef) (int, bool, error) {
+				return 0, false, nil
+			},
 			ListShardActiveDMLJobs: func(context.Context, ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
 				if dmlRemaining == 0 {
 					return nil, nil

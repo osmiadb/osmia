@@ -17,12 +17,14 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -282,6 +284,180 @@ func TestJobRetention128MiBBulkEvictsOldestFirst(t *testing.T) {
 		}
 		if !kept[jobIDs[numRecords-1]] {
 			t.Fatalf("newest job %s was evicted", jobIDs[numRecords-1])
+		}
+	})
+}
+
+func TestJobRetention128MiB0x28AndGlobal0x06WithStmtCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{
+			FS:    vfs.NewMem(),
+			Dir:   "mem",
+			Clock: v,
+			Stop:  h.Stop,
+		}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Lead: %v", err)
+		}
+		defer func() {
+			if cerr := n.Close(context.Background(), true); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}()
+
+		if _, err := p.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Commit 140 finished DML jobs (alternating 0x28 tenant jobs and 0x06 global jobs)
+		// with ~1 MiB 0x2b(0x03) statement payloads (> 128 MiB DefaultRetentionMaxBytes).
+		const numRecords = 140
+		bigStmt := strings.Repeat("s", 1<<20)
+		baseAt := v.Now().Add(-time.Hour)
+		kt := keyspace.ForTenant(9, "acme")
+		noTn := keyspace.NoTenant()
+		type seededJob struct {
+			id      ids.JobID
+			tn      keyspace.Tenant
+			recKey  []byte
+			stmtKey []byte
+		}
+		jobs := make([]seededJob, numRecords)
+		for i := range numRecords {
+			var raw [ids.JobIDSize]byte
+			raw[14] = byte((i + 1) >> 8)
+			raw[15] = byte(i + 1)
+			jid, jerr := ids.JobIDFromBytes(raw[:])
+			if jerr != nil {
+				t.Fatal(jerr)
+			}
+			finAt := ids.EpochMicrosOf(baseAt.Add(time.Duration(i) * time.Second))
+			tn := noTn
+			var (
+				scope  jobfmt.DMLScope = jobfmt.DMLGlobal{LeaseEpoch: 1}
+				recKey []byte
+			)
+			if i%2 == 0 {
+				tn = kt
+				scope = jobfmt.DMLSingleTenant{
+					Tenant:                jobfmt.JobTenantRef{TypeID: 9, ID: "acme", TypeName: opt.None[string]()},
+					Registration:          jobfmt.DMLRegistrationUnbound{},
+					LeaseEpoch:            1,
+					CredentialTenantBound: false,
+				}
+				recKey, err = keyspace.TenantJobKey(kt, jid)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				recKey = keyspace.JobKey(jid)
+			}
+			stmtKey, kerr := keyspace.JobStatementKey(tn, jid)
+			if kerr != nil {
+				t.Fatal(kerr)
+			}
+			encRec, eerr := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+				ID:            jid,
+				Statement:     "",
+				Status:        jobfmt.StatusSucceeded{FinishedAt: finAt},
+				ProcessedRows: uint64(i),
+				StartedAt:     ids.EpochMicrosOf(baseAt),
+				StopSeq:       0,
+				Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+				Spec: jobfmt.DMLJobSpec{
+					Scope:             scope,
+					Statement:         jobfmt.DMLUpdate{},
+					TargetNamespaceID: opt.Some(ids.ObjectID(1)),
+					TargetTableID:     2,
+					FrozenNow:         ids.EpochMicrosOf(baseAt),
+				},
+			})
+			if eerr != nil {
+				t.Fatal(eerr)
+			}
+			encStmt, serr := jobfmt.EncodeJobStatement(jobfmt.JobStatement{Statement: bigStmt})
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			ans, cerr := n.meta.currentAdj().Commit(t.Context(), commitrequest.Request{
+				Snapshot:           n.meta.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: recKey, Value: encRec},
+					logentry.TablePut{Key: stmtKey, Value: encStmt},
+				},
+				DiskFullPolicy: commitrequest.DiskFullAllowInternal,
+			})
+			if cerr != nil || ans.Kind != commitrequest.Committed {
+				t.Fatalf("commit DML job %d = (%+v, %v)", i, ans, cerr)
+			}
+			<-n.meta.machine.Views().Wait(ans.LSN)
+			jobs[i] = seededJob{id: jid, tn: tn, recKey: recKey, stmtKey: stmtKey}
+		}
+
+		coord := queryprocessor.NewJobCoordinator(p)
+		before, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Counts.Succeeded != numRecords || int64(before.Counts.RecordBytes) <= jobrunner.DefaultRetentionMaxBytes {
+			t.Fatalf("before GC = %+v, want %d records > %d bytes", before.Counts, numRecords, jobrunner.DefaultRetentionMaxBytes)
+		}
+
+		if _, err := p.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		after, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(after.Counts.RecordBytes) > jobrunner.DefaultRetentionMaxBytes {
+			t.Fatalf("after GC RecordBytes = %d, want <= %d", after.Counts.RecordBytes, jobrunner.DefaultRetentionMaxBytes)
+		}
+		kept := make(map[ids.JobID]bool, len(after.Finished))
+		for _, f := range after.Finished {
+			kept[f.ID] = true
+		}
+		if kept[jobs[0].id] || kept[jobs[1].id] {
+			t.Fatalf("oldest 0x28 (%s) or 0x06 (%s) job was not evicted", jobs[0].id, jobs[1].id)
+		}
+		if !kept[jobs[numRecords-2].id] || !kept[jobs[numRecords-1].id] {
+			t.Fatalf("newest 0x28 (%s) or 0x06 (%s) job was evicted", jobs[numRecords-2].id, jobs[numRecords-1].id)
+		}
+		vw, err := n.meta.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = vw.Close() }()
+		for _, j := range jobs {
+			_, hasRec, gerr := vw.Get(j.recKey)
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			_, hasStmt, serr := vw.Get(j.stmtKey)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			if hasRec != kept[j.id] {
+				t.Fatalf("job %s rec present=%t, want %t", j.id, hasRec, kept[j.id])
+			}
+			if hasStmt != kept[j.id] {
+				t.Fatalf("job %s 0x2b(0x03) present=%t, want %t (atomic cleanup)", j.id, hasStmt, kept[j.id])
+			}
 		}
 	})
 }

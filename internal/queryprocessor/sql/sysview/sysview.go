@@ -48,10 +48,11 @@
 // transaction reads too, in the modes 1 and 2: the counters are keys of the
 // one shard of the transaction, so the view reads them at its snapshot.
 //
-// The view of the jobs (system.jobs) reads the job records (0x06) of the
-// target Tenant Shard in the mode 1, of the Meta Shard and the Global Shard
-// in the mode 2 (without reading any Tenant Shard), and of the Meta Shard,
-// the Global Shard, and every Tenant Shard in the mode 3.
+// The view of the jobs (system.jobs) reads the job records (0x06, 0x2a, 0x28,
+// and auxiliary 0x2b statements and cursors) of the target Tenant Shard in
+// the mode 1, of the Meta Shard and the Global Shard in the mode 2 (without
+// reading any Tenant Shard), and of the Meta Shard, the Global Shard, and
+// every Tenant Shard in the mode 3.
 //
 // The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the types, the tables, and

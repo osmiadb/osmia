@@ -253,3 +253,84 @@ func TestCrossTenantDMLWorkerRunsUnderDiskFullAndHalvesOnTooLarge(t *testing.T) 
 		}
 	})
 }
+
+func TestMetaDMLStepUpdatesRunningProgressUnlessDiskFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		jobID := testJobID(0x85)
+		spec := jobfmt.DMLJobSpec{
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.Some(ids.ObjectID(1)),
+			TargetTableID:     50,
+			FrozenNow:         1,
+		}
+		var updates []uint64
+		cfg.ListActiveMetaDMLJobs = func(context.Context) ([]queryprocessor.MetaDMLJob, error) {
+			return []queryprocessor.MetaDMLJob{{
+				Record: jobfmt.JobRecord{
+					ID:            jobID,
+					Statement:     "",
+					Status:        jobfmt.StatusRunning{},
+					ProcessedRows: 2,
+					StartedAt:     1,
+					StopSeq:       0,
+					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+					Spec:          spec,
+				},
+				Spec:               spec,
+				MetaCatalogVersion: 1,
+				TenantTypeID:       1,
+				Reservation:        opt.Some(catalog.DMLSlotReservation{JobID: jobID, StopSeq: 0, Paused: false}),
+			}}, nil
+		}
+		cfg.ReadShardProgress = func(_ context.Context, sid ids.ShardID, _ ids.TenantTypeID, jid ids.JobID) (jobfmt.JobProgress, bool, error) {
+			if sid == "shard_1" {
+				return jobfmt.JobProgress{
+					JobID:         jid,
+					StopSeq:       0,
+					ProcessedRows: 4,
+					Cursor:        jobfmt.CursorAfterTenant{TenantID: "a"},
+				}, true, nil
+			}
+			return jobfmt.JobProgress{
+				JobID:         jid,
+				StopSeq:       0,
+				ProcessedRows: 7,
+				Cursor:        jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1},
+			}, true, nil
+		}
+		cfg.UpdateJobProgress = func(_ context.Context, jid ids.JobID, rows uint64) error {
+			if jid != jobID {
+				t.Errorf("UpdateJobProgress jobID = %s, want %s", jid, jobID)
+			}
+			updates = append(updates, rows)
+			return nil
+		}
+		cfg.FinalizeCrossTenantDMLJob = func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+			t.Fatal("FinalizeCrossTenantDMLJob called while shard_1 still incomplete")
+			return queryprocessor.StageTransitionResult{}, nil
+		}
+		r.cfg.Store(&cfg)
+
+		// DISK_FULL skips periodic progress updates.
+		f.mu.Lock()
+		f.diskFull = true
+		f.mu.Unlock()
+		active, _ := r.metaDMLStep(t.Context(), &cfg)
+		if !active || len(updates) != 0 {
+			t.Fatalf("under DISK_FULL: active=%t updates=%v, want true []", active, updates)
+		}
+
+		// With disk available, metaDMLStep sums all shards' 0x27 ProcessedRows (4 + 7 = 11) and updates Meta 0x06.
+		f.mu.Lock()
+		f.diskFull = false
+		f.mu.Unlock()
+		active, _ = r.metaDMLStep(t.Context(), &cfg)
+		if !active || !slices.Equal(updates, []uint64{11}) {
+			t.Fatalf("normal disk: active=%t updates=%v, want true [11]", active, updates)
+		}
+	})
+}

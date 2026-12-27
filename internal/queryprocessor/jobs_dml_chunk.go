@@ -419,7 +419,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	})
 	accum.addStep(ss.elapsedSince(chunkStart), acct)
 	if err != nil {
-		accum.finish(p.stats, tn, false)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		_ = closeTx()
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
@@ -431,16 +431,16 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	)
 	if finished {
 		if err := tx.Delete(activeKey); err != nil {
-			accum.finish(p.stats, tn, false)
+			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 		}
 		if err := tx.Delete(payloadKey); err != nil {
-			accum.finish(p.stats, tn, false)
+			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 		}
 		if foundCursor {
 			if err := tx.Delete(cursorKey); err != nil {
-				accum.finish(p.stats, tn, false)
+				finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 				return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 			}
 		}
@@ -459,7 +459,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, eerr
 		}
 		if err := tx.Put(termKey, placeholder); err != nil {
-			accum.finish(p.stats, tn, false)
+			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 		}
 	} else {
@@ -476,18 +476,18 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, eerr
 		}
 		if err := tx.Put(cursorKey, encodedCur); err != nil {
-			accum.finish(p.stats, tn, false)
+			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 		}
 	}
 
 	req, failure, err := tx.Request()
 	if err != nil {
-		accum.finish(p.stats, tn, false)
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
 	if failure != nil {
-		accum.finish(p.stats, tn, false)
+		finishDMLChunkAccum(&accum, p.stats, tn, failure, maxRows)
 		_ = closeTx()
 		return classifyDMLChunkErr(ctx, c, p, task, failure, maxRows)
 	}
@@ -515,7 +515,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
-			accum.finish(p.stats, tn, false)
+			finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 		}
 	}
@@ -526,31 +526,32 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 
 	ans, err := p.adj.Commit(ctx, req)
 	if err != nil {
-		accum.finish(p.stats, tn, false)
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
+			accum.finishOutcome(p.stats, tn, TenantTxAborted)
 			fe := p.fenceError(tn, err)
 			return c.failDMLJob(ctx, p, task, reasons.TenantFenced, fe.Error())
 		}
+		finishDMLChunkAccum(&accum, p.stats, tn, err, maxRows)
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
 	switch ans.Kind {
 	case commitrequest.Aborted:
 		accum.addConflict()
-		accum.finish(p.stats, tn, false)
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.BuildAgain:
 		accum.addConflict()
-		accum.finish(p.stats, tn, false)
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.Catalog}, nil
 	case commitrequest.Unknown:
-		accum.finish(p.stats, tn, false)
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:
 		accum.setCommitted(commitResult{
 			commitTime: ans.CommitTime,
 			writeBytes: uint64(max(0, txAcct.Writes())),
 		})
-		accum.finish(p.stats, tn, true)
+		accum.finishOutcome(p.stats, tn, TenantTxCommitted)
 		p.snapshots.Expire()
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return nil, err
@@ -567,7 +568,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		}
 		return DMLChunkAdvanced{ProcessedRows: nextProcessed, Done: finished}, nil
 	default:
-		accum.finish(p.stats, tn, false)
+		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	}
 }
@@ -719,6 +720,63 @@ var dmlChunkErrClasses = reasons.NewTable(reasons.Cases[dmlChunkErrClass]{
 	Unimplemented:         dmlChunkErrPermanent,
 	Internal:              dmlChunkErrPermanent,
 })
+
+func finishDMLChunkAccum(accum *tenantTxAccum, rec StatsRecorder, tn tenant.Key, err error, maxRows int) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		accum.finishOutcome(rec, tn, TenantTxAborted)
+		return
+	}
+	if isLeaderLost(err) {
+		accum.finishOutcome(rec, tn, TenantTxRetry)
+		return
+	}
+	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
+		accum.addConflict()
+		accum.finishOutcome(rec, tn, TenantTxRetry)
+		return
+	}
+	if _, isConflict := errors.AsType[conflictError](err); isConflict {
+		accum.addConflict()
+		accum.finishOutcome(rec, tn, TenantTxRetry)
+		return
+	}
+	if _, defChanged := errors.AsType[txn.DefinitionChanged](err); defChanged {
+		accum.addConflict()
+		accum.finishOutcome(rec, tn, TenantTxRetry)
+		return
+	}
+	if de, isDB := errors.AsType[*dberr.Error](err); isDB {
+		switch dmlChunkErrClasses.Get(de.Reason()) {
+		case dmlChunkErrNotLeader:
+			accum.finishOutcome(rec, tn, TenantTxRetry)
+			return
+		case dmlChunkErrConflict:
+			if de.Reason() == reasons.TxConflict {
+				accum.addConflict()
+			}
+			accum.finishOutcome(rec, tn, TenantTxRetry)
+			return
+		case dmlChunkErrTooLarge:
+			if maxRows > 1 {
+				accum.finishOutcome(rec, tn, TenantTxRetry)
+				return
+			}
+			accum.finishOutcome(rec, tn, TenantTxAborted)
+			return
+		case dmlChunkErrSizeLimit:
+			if lim, ok := de.Value(reasons.MetadataLimit); ok && lim == "statement_memory" && maxRows > 1 {
+				accum.finishOutcome(rec, tn, TenantTxRetry)
+				return
+			}
+			accum.finishOutcome(rec, tn, TenantTxAborted)
+			return
+		case dmlChunkErrPermanent:
+			accum.finishOutcome(rec, tn, TenantTxAborted)
+			return
+		}
+	}
+	accum.finishOutcome(rec, tn, TenantTxAborted)
+}
 
 func classifyDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, task ActiveDMLTask, err error, maxRows int) (DMLChunkOutcome, error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

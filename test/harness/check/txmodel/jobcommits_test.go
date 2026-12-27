@@ -1473,6 +1473,26 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 			_, missVs := runJobCheck(t, m, shardmap.MetaID, 2, missingPeerEntry)
 			requireTX2(t, "Register missing target peer", missVs)
 
+			// 4. Register rejects target peer descriptor modified beyond adding the hook.
+			var badPeer catalog.Descriptor
+			if tc.isStream {
+				bs := woPeer.(*catalog.Stream).Clone()
+				bs.OnFull = catalog.OnFullDropOldest
+				badPeer = bs
+			} else {
+				bq := woPeer.(*catalog.Queue).Clone()
+				bq.MaxDeliver = 99
+				badPeer = bq
+			}
+			badPeerEntry := regEntry
+			badPeerEntry.Mutations = []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, woTbl)},
+				logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, badPeer)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+			}
+			_, badPeerVs := runJobCheck(t, m, shardmap.MetaID, 2, badPeerEntry)
+			requireTX2(t, "Register modified target peer", badPeerVs)
+
 			// Apply Register commit before testing BackfillChunk, Finalize, and Abort.
 			regCh, err := m.Decode(regEntry)
 			if err != nil {
@@ -1482,7 +1502,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// 4. BackfillChunk (validation-only progress commit) passes cleanly.
+			// 5. BackfillChunk (validation-only progress commit) passes cleanly.
 			_, _, pk1, err := tablekey.DecodeTableRowPrefix(row1Key, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -1504,7 +1524,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 				t.Fatalf("BackfillChunk PendingAddOnDelete = (%T, %v), want clean JobBackfillChunkCommit", jc, vs)
 			}
 
-			// 5. Finalize passes cleanly.
+			// 6. Finalize passes cleanly.
 			finTbl, finPeers, err := catalog.FinalizeOnlineDDL(woTbl, jid, []catalog.Descriptor{woPeer})
 			if err != nil {
 				t.Fatal(err)
@@ -1523,7 +1543,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 				t.Fatalf("Finalize PendingAddOnDelete = (%T, %v), want clean JobFinalizeCommit", jc, vs)
 			}
 
-			// 6. Abort (KILL JOB) passes cleanly on a model holding Register state.
+			// 7. Abort (KILL JOB) passes cleanly on a model holding Register state.
 			abortTbl, abortPeers, err := catalog.AbortOnlineDDL(woTbl, jid, []catalog.Descriptor{woPeer})
 			if err != nil {
 				t.Fatal(err)

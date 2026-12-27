@@ -140,12 +140,17 @@ type TTLChunkTooLarge struct {
 
 // TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
 // TENANT_QUOTA_EXCEEDED. AppliedPKs, LastPK, and ReachedEnd let the runner
-// split multi-row chunks down to one row before marking Blocked full.
+// split multi-row chunks down to one row before marking Blocked full; Skipped,
+// OldestOverdue, and NextFutureDeadline preserve observations from the
+// rejected scan when the runner splits instead of rebuilding the same range.
 type TTLChunkBufferFull struct {
-	Blocked    TTLBlockedTarget
-	AppliedPKs [][]byte
-	LastPK     opt.Val[[]byte]
-	ReachedEnd bool
+	Blocked            TTLBlockedTarget
+	AppliedPKs         [][]byte
+	Skipped            []exec.TTLSkippedRow
+	OldestOverdue      opt.Val[time.Time]
+	NextFutureDeadline opt.Val[time.Time]
+	LastPK             opt.Val[[]byte]
+	ReachedEnd         bool
 }
 
 func (TTLChunkCommitted) ttlChunkOutcome()      {}
@@ -522,22 +527,24 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return TTLChunkFenced{}, nil
 		}
 		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-			switch ttlCommitErrClasses.Get(de.Reason()) {
+			errClass := ttlCommitErrClasses.Get(de.Reason())
+			peekAfterReject := func() (opt.Val[time.Time], TTLChunkOutcome, error) {
+				if !chunkRes.UsedIndex || !chunkRes.ReachedEnd {
+					return nextFuture, nil, nil
+				}
+				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nextFuture)
+			}
+			switch errClass {
 			case ttlCommitErrDiskFull:
 				return TTLChunkHeld{DiskFull: true}, nil
 			case ttlCommitErrSizeLimit:
 				if lim, _ := de.Value(reasons.MetadataLimit); lim == "shared_data_size" {
-					nf := nextFuture
-					if chunkRes.UsedIndex && chunkRes.ReachedEnd {
-						var failOut TTLChunkOutcome
-						var perr error
-						nf, failOut, perr = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
-						if perr != nil {
-							return nil, perr
-						}
-						if failOut != nil {
-							return failOut, nil
-						}
+					nf, failOut, perr := peekAfterReject()
+					if perr != nil {
+						return nil, perr
+					}
+					if failOut != nil {
+						return failOut, nil
 					}
 					return TTLChunkSharedDataSize{
 						Applied:            chunkRes.Applied,
@@ -548,25 +555,27 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 						ReachedEnd:         chunkRes.ReachedEnd,
 					}, nil
 				}
-			case ttlCommitErrBufferFull:
-				target, _ := de.Value(reasons.MetadataObjectName)
-				return TTLChunkBufferFull{
-					Blocked:    TTLBlockedTarget{Target: target},
-					AppliedPKs: appliedPKsOf(chunkRes.Applied),
-					LastPK:     chunkRes.LastPK,
-					ReachedEnd: chunkRes.ReachedEnd,
-				}, nil
-			case ttlCommitErrTenantQuota:
+			case ttlCommitErrBufferFull, ttlCommitErrTenantQuota:
 				target, _ := de.Value(reasons.MetadataObjectName)
 				tnOpt := opt.None[keyspace.Tenant]()
-				if ktn.HasTenant() {
+				if errClass == ttlCommitErrTenantQuota && ktn.HasTenant() {
 					tnOpt = opt.Some(ktn)
 				}
+				nf, failOut, perr := peekAfterReject()
+				if perr != nil {
+					return nil, perr
+				}
+				if failOut != nil {
+					return failOut, nil
+				}
 				return TTLChunkBufferFull{
-					Blocked:    TTLBlockedTarget{Target: target, Tenant: tnOpt},
-					AppliedPKs: appliedPKsOf(chunkRes.Applied),
-					LastPK:     chunkRes.LastPK,
-					ReachedEnd: chunkRes.ReachedEnd,
+					Blocked:            TTLBlockedTarget{Target: target, Tenant: tnOpt},
+					AppliedPKs:         appliedPKsOf(chunkRes.Applied),
+					Skipped:            chunkRes.Skipped,
+					OldestOverdue:      chunkRes.OldestOverdue,
+					NextFutureDeadline: nf,
+					LastPK:             chunkRes.LastPK,
+					ReachedEnd:         chunkRes.ReachedEnd,
 				}, nil
 			case ttlCommitErrOther:
 			}

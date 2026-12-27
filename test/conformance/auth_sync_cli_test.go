@@ -282,7 +282,11 @@ roles = ["r2"]
 	}
 
 	// Dry-run first: zero mutation and zero audit events.
-	beforeDry := len(auditEventsFromLines(t, s.p.logLines()))
+	const wantAuditsBeforeDry = 2
+	beforeDry := len(awaitLogLines(t, s.p, wantAuditsBeforeDry, eventLine("audit")))
+	if beforeDry != wantAuditsBeforeDry {
+		t.Fatalf("audit count before dry-run = %d, want %d", beforeDry, wantAuditsBeforeDry)
+	}
 	dryRes := runCLI(t, []string{"auth", "sync", "--addr", s.addr, "--auth", step1Path, "--dry-run", "--format", "json"}, env, "")
 	dryRes.wantExit(t, 0)
 	dryObj := decodeAuthSyncJSON(t, dryRes)

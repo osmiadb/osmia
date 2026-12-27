@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"slices"
@@ -957,4 +958,155 @@ func TestAdmitWithoutABoundRunsNoSubtest(t *testing.T) {
 	if a.holds(t.Name()) {
 		t.Errorf("an Admission with no bound keeps the test %s", t.Name())
 	}
+}
+
+type gatedStream struct {
+	chunks  []string
+	idx     int
+	release chan struct{}
+}
+
+func (g *gatedStream) Read(p []byte) (int, error) {
+	<-g.release
+	if g.idx >= len(g.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, g.chunks[g.idx])
+	g.idx++
+	return n, nil
+}
+
+func newTestProcess() *Process[string] {
+	p := &Process[string]{decode: func(b []byte) string { return string(b) }}
+	p.changed = sync.NewCond(&p.mu)
+	return p
+}
+
+func TestLinesSnapshotVsAwaitStreamBarrier(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream Stream
+		await  func(*Process[string], func([]string) bool) ([]string, Outcome)
+	}{
+		{
+			name:   "stdout_await",
+			stream: Stdout,
+			await:  func(p *Process[string], done func([]string) bool) ([]string, Outcome) { return p.Await(0, done) },
+		},
+		{
+			name:   "stderr_await_stream",
+			stream: Stderr,
+			await: func(p *Process[string], done func([]string) bool) ([]string, Outcome) {
+				return p.AwaitStream(Stderr, 0, done)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newTestProcess()
+				pipe := &gatedStream{
+					chunks:  []string{"audit-1\n", "audit-2\n"},
+					release: make(chan struct{}),
+				}
+				var readErr error
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					readErr = p.read(pipe, tc.stream)
+					p.mu.Lock()
+					p.gone = true
+					p.changed.Broadcast()
+					p.mu.Unlock()
+				})
+				synctest.Wait()
+
+				if got := p.Lines(tc.stream); len(got) != 0 {
+					t.Fatalf("Lines before pipe read = %q, want empty snapshot", got)
+				}
+
+				var (
+					waited     []string
+					out        Outcome
+					waiterDone atomic.Bool
+				)
+				wg.Go(func() {
+					waited, out = tc.await(p, func(lines []string) bool { return len(lines) >= 2 })
+					waiterDone.Store(true)
+				})
+				synctest.Wait()
+				if waiterDone.Load() {
+					t.Fatal("await returned before any line arrived")
+				}
+
+				pipe.release <- struct{}{}
+				synctest.Wait()
+				if got := p.Lines(tc.stream); !slices.Equal(got, []string{"audit-1"}) {
+					t.Fatalf("Lines after first chunk = %q, want [audit-1]", got)
+				}
+				if waiterDone.Load() {
+					t.Fatal("await returned after only 1 of 2 lines")
+				}
+
+				pipe.release <- struct{}{}
+				synctest.Wait()
+				if !waiterDone.Load() {
+					t.Fatal("await stayed blocked after second line arrived")
+				}
+				want := []string{"audit-1", "audit-2"}
+				if out != Done || !slices.Equal(waited, want) {
+					t.Fatalf("await = (%q, %v), want (%q, Done)", waited, out, want)
+				}
+				if got := p.Lines(tc.stream); !slices.Equal(got, want) {
+					t.Fatalf("Lines after await = %q, want %q", got, want)
+				}
+
+				pipe.release <- struct{}{}
+				wg.Wait()
+				if readErr != nil {
+					t.Fatalf("read error = %v, want nil", readErr)
+				}
+			})
+		})
+	}
+
+	t.Run("eof_before_threshold", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newTestProcess()
+			pipe := &gatedStream{
+				chunks:  []string{"only-one\n"},
+				release: make(chan struct{}),
+			}
+			var readErr error
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				readErr = p.read(pipe, Stdout)
+				p.mu.Lock()
+				p.gone = true
+				p.changed.Broadcast()
+				p.mu.Unlock()
+			})
+			var (
+				waited     []string
+				out        Outcome
+				waiterDone atomic.Bool
+			)
+			wg.Go(func() {
+				waited, out = p.Await(0, func(lines []string) bool { return len(lines) >= 2 })
+				waiterDone.Store(true)
+			})
+			synctest.Wait()
+			pipe.release <- struct{}{}
+			synctest.Wait()
+			if waiterDone.Load() {
+				t.Fatal("await returned before EOF with 1 of 2 lines")
+			}
+			pipe.release <- struct{}{}
+			wg.Wait()
+			if readErr != nil {
+				t.Fatalf("read error = %v, want nil", readErr)
+			}
+			if !waiterDone.Load() || out != Exited || !slices.Equal(waited, []string{"only-one"}) {
+				t.Fatalf("await at EOF = (%q, %v, done=%t), want ([only-one], Exited, true)", waited, out, waiterDone.Load())
+			}
+		})
+	})
 }

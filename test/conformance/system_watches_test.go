@@ -274,7 +274,11 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 				Params: map[string]*osmiav1.Value{"id": nullValue()},
 			}), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"})
 
-			auditsBeforeMissing := len(auditEventsFromLines(t, e.s.p.logLines()))
+			const wantAuditsBeforeMissing = 22
+			auditsBeforeMissing := len(awaitLogLines(t, e.s.p, wantAuditsBeforeMissing, eventLine("audit")))
+			if auditsBeforeMissing != wantAuditsBeforeMissing {
+				t.Fatalf("audit count before missing KILL WATCH = %d, want %d", auditsBeforeMissing, wantAuditsBeforeMissing)
+			}
 			for _, idLit := range []string{"00000000-0000-0000-0000-000000000000", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8099"} {
 				res, err := admin.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "KILL WATCH '" + idLit + "'"})
 				if err != nil || res.GetCount() != 0 || res.GetChanged() {
@@ -528,7 +532,10 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 			}
 
 			// Repeating KILL WATCH returns Changed=false and emits no extra audit line.
-			auditsAfterKill := len(auditEventsFromLines(t, e.s.p.logLines()))
+			auditsAfterKill := len(awaitLogLines(t, e.s.p, auditsBeforeMissing+1, eventLine("audit")))
+			if auditsAfterKill != auditsBeforeMissing+1 {
+				t.Fatalf("audit count after KILL WATCH = %d, want %d", auditsAfterKill, auditsBeforeMissing+1)
+			}
 			againRes, err := admin.db.Control(t.Context(), &osmiav1.ControlRequest{
 				Sql:    "KILL WATCH $id",
 				Params: map[string]*osmiav1.Value{"id": uuidValue(staticID)},

@@ -17,6 +17,11 @@ func TestAnalyzerReportsWhatChangesFromRunToRun(t *testing.T) {
 		"github.com/osmiadb/osmia/internal/storage/consumerpkg",
 		"github.com/osmiadb/osmia/internal/storage/implpkg",
 		"github.com/osmiadb/osmia/internal/storage/wirepkg",
+		"github.com/osmiadb/osmia/internal/genheap",
+		"github.com/osmiadb/osmia/internal/storage/usesgeneric",
+		"github.com/osmiadb/osmia/internal/storage/genifacepkg",
+		"github.com/osmiadb/osmia/internal/storage/genconsumerpkg",
+		"github.com/osmiadb/osmia/internal/storage/genwirepkg",
 	)
 }
 

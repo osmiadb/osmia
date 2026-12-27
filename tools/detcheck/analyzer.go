@@ -391,7 +391,8 @@ func run(pass *analysis.Pass) (any, error) {
 					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses no crypto/rand.%s, because its result changes from run to run", n.Name), false)
 				}
 			}
-			if im, ok := pass.TypesInfo.Uses[n].(*types.Func); ok && isTrackedIfaceMethod(im) {
+			if used, ok := pass.TypesInfo.Uses[n].(*types.Func); ok && isTrackedIfaceMethod(used) {
+				im := used.Origin()
 				if _, exists := localDetRequired[im]; !exists {
 					caller := pass.Pkg.Name()
 					if curFunc != nil {
@@ -463,7 +464,7 @@ func run(pass *analysis.Pass) (any, error) {
 				return true
 			}
 			if target, ok := pass.TypesInfo.Uses[id].(*types.Func); ok {
-				refs = append(refs, refSite{pos: id.Pos(), target: target})
+				refs = append(refs, refSite{pos: id.Pos(), target: target.Origin()})
 			}
 			return true
 		})
@@ -574,7 +575,7 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 			var names []string
 			for m := range iface.NumMethods() {
-				im := iface.Method(m)
+				im := iface.Method(m).Origin()
 				if im.Pkg() != nil && im.Pkg() != pass.Pkg && isTrackedPkg(im.Pkg().Path()) {
 					if _, invoked := localDetRequired[im]; invoked {
 						names = append(names, im.Name())
@@ -742,7 +743,7 @@ func checkWiringSites(
 		}
 		reported := map[string]bool{}
 		for i := range iface.NumMethods() {
-			im := iface.Method(i)
+			im := iface.Method(i).Origin()
 			reqCaller, req := lookupDetRequired(im)
 			if !req && slices.Contains(extraMethods, im.Name()) {
 				req = true

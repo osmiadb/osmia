@@ -1,6 +1,7 @@
 package dep
 
 import (
+	"crypto/rand"
 	"encoding/json/v2"
 	"reflect"
 	"runtime"
@@ -63,7 +64,7 @@ func AllowedCannotSilenceMap(m map[string]int) { // want AllowedCannotSilenceMap
 	}
 }
 
-func AllowedCannotSilenceNewRules(m map[string]int, p *int, rv reflect.Value) { // want AllowedCannotSilenceNewRules:`calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+func AllowedCannotSilenceNewRules(m map[string]int, p *int, rv reflect.Value, b []byte) { // want AllowedCannotSilenceNewRules:`calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
 	//detcheck:allow json marshal cannot be silenced // want `allows nothing here`
 	_, _ = json.Marshal(m) // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
 	//detcheck:allow weak pointer cannot be silenced // want `allows nothing here`
@@ -72,6 +73,10 @@ func AllowedCannotSilenceNewRules(m map[string]int, p *int, rv reflect.Value) { 
 	_ = runtime.NumGoroutine() // want `calls no runtime\.NumGoroutine`
 	//detcheck:allow address extraction cannot be silenced // want `allows nothing here`
 	_ = rv.Pointer() // want `calls no reflect\.Value\.Pointer`
+	//detcheck:allow random bytes cannot be silenced // want `allows nothing here`
+	_, _ = rand.Read(b) // want `calls no crypto/rand\.Read`
+	//detcheck:allow random source cannot be silenced // want `allows nothing here`
+	_ = rand.Reader // want `uses no crypto/rand\.Reader`
 }
 
 func MissingReason(ch chan struct{}) {

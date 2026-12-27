@@ -190,6 +190,19 @@ func runTTLPass(t *testing.T, l *Processor, id ids.ObjectID, tn opt.Val[keyspace
 	}
 }
 
+func TestTTLChunkUpdatedRowReportsFutureDeadline(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	l := newEnv(t, true).start(t, clk)
+	base := clk.Now().Truncate(time.Microsecond)
+	future := base.Add(24 * time.Hour)
+	batch(t, l, step("CREATE TABLE upf (id INT64, a TIMESTAMP, b TIMESTAMP, x Nullable(STRING) TTL (a) SET NULL, y Nullable(STRING) TTL (b) SET NULL, PRIMARY KEY (id))"))
+	batch(t, l, step(fmt.Sprintf("INSERT INTO upf (id, a, b, x, y) VALUES (1, %s, %s, 'x', 'y')", ttlTS(base.Add(-time.Hour)), ttlTS(future))))
+	_, cleared, next, usedIdx, _ := runTTLPass(t, l, tableIDOf(t, l, "upf"), opt.None[keyspace.Tenant]())
+	if got, ok := next.Get(); cleared != 1 || usedIdx || !ok || !got.Equal(future) {
+		t.Fatalf("cleared=%d usedIndex=%v next=%v, want 1, false, %v", cleared, usedIdx, next, future)
+	}
+}
+
 func TestTTLChunkDependentsExistRowAndColumn(t *testing.T) {
 	t.Run("column_ttl_unique", func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
@@ -1057,7 +1070,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 	})
 }
 
-func TestR3Phase2SplitErrNoFailedPK(t *testing.T) {
+func TestTTLChunkFirstRowPhase2SplitErrReportsFailedPK(t *testing.T) {
 	t.Run("first_delete_returns_failed_pk", func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
@@ -1284,6 +1297,47 @@ func TestTTLChunkPostCommitPeekFailure(t *testing.T) {
 		}
 		if _, ok := out.(TTLChunkConflict); !ok {
 			t.Fatalf("out = %#v, want TTLChunkConflict when post-shared_data_size peek hits conflict", out)
+		}
+	})
+
+	t.Run("shared_data_size_peek_fatal_error_is_returned", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.Now().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE pksf (id INT64, exp TIMESTAMP, note STRING TTL (exp) SET 'longer', PRIMARY KEY (id), INDEX (exp)) SHARED"))
+		batch(t, l, step(fmt.Sprintf("INSERT INTO pksf (id, exp, note) VALUES (1, %s, 'x'), (2, %s, 'y')", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(time.Hour)))))
+		origAdj := l.adj
+		l.adj = &dmlCaptureAdjudicator{
+			Adjudicator: origAdj,
+			commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+				return commitrequest.Answer{}, dberr.New(reasons.SizeLimitExceeded, "shared data size exceeded", dberr.Field(reasons.MetadataLimit, "shared_data_size"))
+			},
+		}
+		defer func() { l.adj = origAdj }()
+		sentinel := errors.New("peek snapshot failed")
+		var snapCalls int
+		origCoord := l.sharedRefs
+		l.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:      sharedrefs.SingleShard(),
+			Snapshots: l.snapshots,
+			Catalogs:  l.catalogs,
+			Now:       l.now,
+			ReadLSN:   l.readLSN,
+			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
+				snapCalls++
+				if snapCalls == 2 {
+					return nil, sentinel
+				}
+				return l.confirmedSnapshot(ctx, minLSN)
+			},
+			SnapshotAt:        l.snapshot,
+			CatchUpCatalog:    l.router.CatchUpCatalog,
+			MinCatalogVersion: minCatalogVersion,
+		})
+		defer func() { l.sharedRefs = origCoord }()
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "pksf")})
+		if !errors.Is(err, sentinel) || out != nil {
+			t.Fatalf("out = %#v, err = %v, want nil outcome and %v", out, err, sentinel)
 		}
 	})
 }

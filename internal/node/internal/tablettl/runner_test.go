@@ -745,7 +745,7 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 		defer func() { _ = ex.Close() }()
 		tbl := makeTestTable(74, "tl", false)
 		committed := map[string]bool{}
-		var reportErrs int
+		var reportErrs, scans int
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
@@ -762,6 +762,7 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 			ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				if len(req.OnlyPKs) == 0 {
+					scans++
 					return queryprocessor.TTLChunkSharedDataSize{
 						Applied:    []queryprocessor.TTLAppliedRow{{PK: []byte("r1"), EstDelta: 1}, {PK: []byte("r2"), EstDelta: 1}, {PK: []byte("r3"), EstDelta: 1}, {PK: []byte("r4"), EstDelta: 1}},
 						ReachedEnd: true,
@@ -783,6 +784,14 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 		ex.RunUntilQuiet()
 		if !committed["r1"] || !committed["r2"] || committed["r3"] || !committed["r4"] || reportErrs != 1 {
 			t.Fatalf("committed=%v reportErrs=%d, want r1,r2,r4 committed and 1 error for single oversized r3", committed, reportErrs)
+		}
+		// The oversized row leaves the pass incomplete, so it runs again.
+		if _, err := clk.Advance(retryInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if scans != 2 {
+			t.Fatalf("scans after retryInterval = %d, want 2", scans)
 		}
 	})
 }
@@ -1432,7 +1441,7 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 	}
 }
 
-func TestRunnerR3Guards(t *testing.T) {
+func TestRunnerPassStateGuards(t *testing.T) {
 	t.Run("conflict_leaves_pass_incomplete_and_keeps_skip_episode", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})

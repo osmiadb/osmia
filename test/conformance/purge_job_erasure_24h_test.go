@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,22 +20,34 @@ const (
 	purgeJobUptimeLimit = 24 * time.Hour
 	purgeJobRowPadBytes = 520 << 10
 	purgeJobEvBodyBytes = 360 << 10
-	// Nine rows of 520 KiB (~4.5 MiB) ensure chunk 1 stops after row 8 on the
-	// 4 MiB read cutoff, leaving row 8's PK canary in 0x2b(0x02) when row 9
-	// triggers a deterministic failure.
+	// Nine rows of 520 KiB (~4.5 MiB) ensure chunk 1 stops after row 7 or 8
+	// on the 4 MiB read cutoff, leaving a mid-table PK canary in 0x2b(0x02)
+	// when row 9 triggers a deterministic failure.
 	purgeJobSingleFailRows = 9
 	// Seventeen rows of 520 KiB (~8.6 MiB) advance the cross-tenant 0x2b(0x02)
 	// cursor across two 4 MiB read chunks before row 17 fails.
 	purgeJobCrossAdvRows = 17
-	// Twelve rows of 520 KiB (~6.1 MiB) exceed online DDL's 2 MiB read / 4 MiB
-	// write target so chunk 1 commits a mid-tenant 0x2b(0x02) PK cursor.
-	purgeJobDDLRows = 12
+	// 1030 rows exceed BackfillMaxRows (1024) regardless of external cell
+	// splitting, guaranteeing chunk 1 inside purgedTenant commits a mid-tenant
+	// 0x2b(0x02) PK cursor at row 1024.
+	purgeJobDDLRows     = 1030
+	purgeJobDDLPadBytes = 32
 	// Four rows with 360 KiB emitted payloads into a 1 MiB REJECT stream let
 	// chunk 1 commit mid-tenant while subsequent rows retry BUFFER_FULL until
 	// PAUSE JOB runs.
 	purgeJobCrossPauseRows = 4
-	purgeJobDoneRows       = 10
-	purgeJobSweptRows      = 10
+	purgeJobDoneRows       = 3
+	purgeJobSweptRows      = 3
+	purgeJobSmallPadBytes  = 256
+	purgeJobInlinePadBytes = 12 << 10
+	// 1,600 rows of 12 KiB inline strings (~19.2 MiB) stay below the 16 KiB
+	// cell/value split thresholds so they live directly inside KV .data files
+	// and split level 6 into two .data files across DataFileSizeTarget (16 MiB),
+	// keeping each .data file at or below DataFileSlicesMax (8) after purge.
+	purgeJobSplitPadRows   = 1600
+	purgeJobKeepBatchRows  = 24
+	purgeJobRewriteStart   = 12 * time.Hour
+	purgeJobPreRewriteHold = 11 * time.Hour
 	purgeBucketCount       = 1024
 )
 
@@ -104,28 +117,111 @@ func tenantKeyPrefix(tag byte, typeID uint64, id string, extra ...byte) []byte {
 	return append(out, extra...)
 }
 
-func seedPurgeTableRows(t *testing.T, cl *client, tn, table, pkPrefix string, count int, failAt int, padByte string) []string {
+func seedPurgeRows(t *testing.T, cl *client, tn, table, kind, pkPrefix string, count int, failAt int, padByte string, padBytes int) []string {
 	t.Helper()
-	pad := strings.Repeat(padByte, purgeJobRowPadBytes)
+	pad := strings.Repeat(padByte, padBytes)
+	batchSize := 4
+	if padBytes <= 1024 {
+		batchSize = 128
+	}
 	pks := make([]string, 0, count)
-	for start := 1; start <= count; start += 4 {
-		end := min(start+3, count)
+	for start := 1; start <= count; start += batchSize {
+		end := min(start+batchSize-1, count)
 		steps := make([]*osmiav1.SqlStep, 0, end-start+1)
 		for i := start; i <= end; i++ {
-			pk := fmt.Sprintf("%s-%03d", pkPrefix, i)
+			pk := fmt.Sprintf("%s-%04d", pkPrefix, i)
 			pks = append(pks, pk)
 			flag := int64(1)
 			if i == failAt {
 				flag = 0
 			}
 			steps = append(steps, sqlStep(
-				fmt.Sprintf("INSERT INTO %s (id, flag, note, pad) VALUES ($p1, $p2, 'init', $p3)", table),
-				stringValue(pk), int64Value(flag), stringValue(pad),
+				fmt.Sprintf("INSERT INTO %s (id, kind, flag, note, pad) VALUES ($p1, $p2, $p3, 'init', $p4)", table),
+				stringValue(pk), stringValue(kind), int64Value(flag), stringValue(pad),
 			))
 		}
 		cl.batchIn(t, tn, steps...)
 	}
 	return pks
+}
+
+func seedNeighborKeepRows(t *testing.T, cl *client, tn, prefix, sentinel string, start, count int) {
+	t.Helper()
+	note := "keep-" + sentinel
+	pad := sentinel + strings.Repeat("n", purgeJobRowPadBytes-len(sentinel))
+	for i := start; i < start+count; i += 4 {
+		end := min(i+4, start+count)
+		steps := make([]*osmiav1.SqlStep, 0, end-i)
+		for j := i; j < end; j++ {
+			steps = append(steps, sqlStep(
+				"INSERT INTO pj_st (id, kind, flag, note, pad) VALUES ($p1, 'keep', 1, $p2, $p3)",
+				stringValue(fmt.Sprintf("%s-%04d", prefix, j)), stringValue(note), stringValue(pad),
+			))
+		}
+		cl.batchIn(t, tn, steps...)
+	}
+}
+
+func seedInlineDataSplitRows(t *testing.T, cl *client, tn, sentinel string) {
+	t.Helper()
+	// Keep payload strictly under 16 KiB so it stays inline in .data SST files.
+	pad := sentinel + strings.Repeat("s", purgeJobInlinePadBytes-len(sentinel))
+	for start := 0; start < purgeJobSplitPadRows; start += 32 {
+		end := min(start+32, purgeJobSplitPadRows)
+		steps := make([]*osmiav1.SqlStep, 0, end-start)
+		for i := start; i < end; i++ {
+			steps = append(steps, sqlStep(
+				"INSERT INTO pj_pad_nbr (id, note, pad) VALUES ($p1, 'pad', $p2)",
+				stringValue(fmt.Sprintf("Z-PAD-%04d", i)), stringValue(pad),
+			))
+		}
+		cl.batchIn(t, tn, steps...)
+	}
+}
+
+func assertDataFileCoLocation(t *testing.T, dir string, markers []string, sentinel string) {
+	t.Helper()
+	all := append(slices.Clone(markers), sentinel)
+	matcher, err := newByteMatcher(toByteSlices(all))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinelIdx := len(markers)
+	overlap := max(matcher.maxLen-1, 0)
+	readBuf := make([]byte, scanChunkBytes+overlap)
+	seenMarkers := make([]bool, len(markers))
+	for _, sf := range storageLayerFiles(t, dir, false) {
+		if sf.root != rootKV || !strings.HasSuffix(sf.path, ".data") {
+			continue
+		}
+		var fileMarkers []int
+		hasSentinel := false
+		seen := make(map[int]struct{})
+		_, _, ok, serr := scanStorageFileErr(sf.path, false, false, overlap, readBuf, nil, nil, nil, matcher, func(idx int) {
+			if _, dup := seen[idx]; dup {
+				return
+			}
+			seen[idx] = struct{}{}
+			if idx == sentinelIdx {
+				hasSentinel = true
+				return
+			}
+			fileMarkers = append(fileMarkers, idx)
+			seenMarkers[idx] = true
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if ok && len(fileMarkers) > 0 && !hasSentinel {
+			t.Fatalf(".data file %s holds purged canary markers %v without surviving neighbor sentinel %q",
+				sf.path, fileMarkers, sentinel)
+		}
+	}
+	for i, ok := range seenMarkers {
+		if !ok {
+			t.Fatalf("pre-purge .data co-location scan missing marker %q", markers[i])
+		}
+	}
 }
 
 func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
@@ -136,25 +232,30 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 
 	const purgedTenant = "pt2313"
 
-	// Phase 1: Create schema and probe tenant type ID so purgedTenant and
-	// neighbor share the exact same virtual bucket (neighbor > purgedTenant).
-	s0 := startScaleServerAt(t, dir, true, scaleCapNone{}, base)
+	// Phase 1: Create schema with default storage thresholds. Separate tables
+	// hold active single-tenant DML, cross-tenant UPDATE, cross-tenant DELETE,
+	// and online DDL jobs; pj_pad_nbr holds ~19 MiB of inline neighbor rows
+	// created last so level 6 splits into two .data files around 16 MiB and
+	// every .data file stays at or below DataFileSlicesMax (8) after purge,
+	// isolating the RangeDeleted rewrite at RewriteStartAge (12h).
+	s0 := startScaleServerAt(t, dir, false, scaleCapNone{}, base)
 	s0.cl.execDDL(t,
 		sqlStep(createTKString),
 		sqlStep("CREATE STREAM pj_tiny_s (tn tk_string, id STRING, body STRING) TENANT KEY (tn) WITH (max_size = '1 MiB', on_full = 'REJECT')"),
-		sqlStep("CREATE TABLE pj_probe (tn tk_string, id STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_st_fail (tn tk_string, id STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_st_done (tn tk_string, id STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_ct_adv (tn tk_string, id STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO pj_tiny_s (id, body) VALUES (id, pad)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_ct_swept (tn tk_string, id STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_ddl (tn tk_string, id STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE pj_st (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE pj_ct (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO pj_tiny_s (id, body) VALUES (id, pad)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE pj_ddl (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE pj_pad_nbr (tn tk_string, id STRING, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 	probeTok := fenceToken("pj-probe")
 	if got := s0.cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Tenant:     tenantKey(purgedTenant),
 		FenceToken: probeTok,
-		Steps:      []*osmiav1.SqlStep{sqlStep("FENCE TENANT"), sqlStep("INSERT INTO pj_probe (id) VALUES ('probe-row')")},
+		Steps: []*osmiav1.SqlStep{
+			sqlStep("FENCE TENANT"),
+			sqlStep("INSERT INTO pj_st (id, kind, flag, note, pad) VALUES ('00-probe', 'probe', 1, 'probe', 'probe')"),
+		},
 	}); got.code != 0 {
 		t.Fatalf("probe FENCE + INSERT: %+v", got)
 	}
@@ -167,12 +268,12 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	t.Logf("typeID=%d bucket=%d purged=%q neighbor=%q", typeID, tenantBucket(typeID, purgedTenant), purgedTenant, neighbor)
 
 	// Distinct canary markers across every category.
-	pkStFail := "PJPKSTF-" + randomLetters(rnd, 12)
-	pkStDone := "PJPKSTD-" + randomLetters(rnd, 12)
-	pkCtAdv := "PJPKCTA-" + randomLetters(rnd, 12)
-	pkCtPause := "PJPKCTP-" + randomLetters(rnd, 12)
-	pkCtSwept := "PJPKCTS-" + randomLetters(rnd, 12)
-	pkDDL := "PJPKDDL-" + randomLetters(rnd, 12)
+	pkStFail := "A-PJPKSTF-" + randomLetters(rnd, 12)
+	pkStDone := "B-PJPKSTD-" + randomLetters(rnd, 12)
+	pkCtAdv := "A-PJPKCTA-" + randomLetters(rnd, 12)
+	pkCtSwept := "C-PJPKCTS-" + randomLetters(rnd, 12)
+	pkCtPause := "B-PJPKCTP-" + randomLetters(rnd, 12)
+	pkDDL := "C-PJPKDDL-" + randomLetters(rnd, 12)
 
 	paramStFail := "PJPARAMSTF-" + randomLetters(rnd, 16)
 	paramStDone := "PJPARAMSTD-" + randomLetters(rnd, 16)
@@ -183,7 +284,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// job state, swept cross-tenant progress, PAUSED cross-tenant mid-tenant
 	// cursor, advanced cross-tenant mid-tenant cursor, and online DDL
 	// mid-tenant cursor.
-	s1 := startScaleServerAt(t, dir, true, scaleCapNone{}, s0Stop)
+	s1 := startScaleServerAt(t, dir, false, scaleCapNone{}, s0Stop)
 	if got := s1.cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Tenant:     tenantKey(purgedTenant),
 		FenceToken: probeTok,
@@ -192,21 +293,29 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("probe UNFENCE: %+v", got)
 	}
 
-	stFailPKs := seedPurgeTableRows(t, s1.cl, purgedTenant, "pj_st_fail", pkStFail, purgeJobSingleFailRows, purgeJobSingleFailRows, "f")
-	stDonePKs := seedPurgeTableRows(t, s1.cl, purgedTenant, "pj_st_done", pkStDone, purgeJobDoneRows, 0, "d")
-	ctAdvPKs := seedPurgeTableRows(t, s1.cl, purgedTenant, "pj_ct_adv", pkCtAdv, purgeJobCrossAdvRows, purgeJobCrossAdvRows, "c")
-	ctSweptPKs := seedPurgeTableRows(t, s1.cl, purgedTenant, "pj_ct_swept", pkCtSwept, purgeJobSweptRows, 0, "w")
-	ddlPKs := seedPurgeTableRows(t, s1.cl, purgedTenant, "pj_ddl", pkDDL, purgeJobDDLRows, 0, "l")
+	nbrKeepSeq := 0
+	seedKeep := func(n int) {
+		seedNeighborKeepRows(t, s1.cl, neighbor, "Z-PJNBR-KEEP", nbrSentinel, nbrKeepSeq, n)
+		nbrKeepSeq += n
+	}
+
+	stFailPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_st", "fail", pkStFail, purgeJobSingleFailRows, purgeJobSingleFailRows, "f", purgeJobRowPadBytes)
+	seedKeep(purgeJobKeepBatchRows)
+	seedPurgeRows(t, s1.cl, purgedTenant, "pj_st", "done", pkStDone, purgeJobDoneRows, 0, "d", purgeJobSmallPadBytes)
+	ctAdvPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "adv", pkCtAdv, purgeJobCrossAdvRows, purgeJobCrossAdvRows, "c", purgeJobRowPadBytes)
+	seedKeep(purgeJobKeepBatchRows)
+	seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "swept", pkCtSwept, purgeJobSweptRows, 0, "w", purgeJobSmallPadBytes)
+	ddlPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ddl", "ddl", pkDDL, purgeJobDDLRows, 0, "l", purgeJobDDLPadBytes)
 
 	// Cross-tenant PAUSED mid-tenant table: 360 KiB emitted payload per row
 	// fills the 1 MiB REJECT stream after 2 rows so chunk 2 retries BUFFER_FULL.
 	evBody := strings.Repeat("e", purgeJobEvBodyBytes)
 	ctPausePKs := make([]string, 0, purgeJobCrossPauseRows)
 	for i := 1; i <= purgeJobCrossPauseRows; i++ {
-		pk := fmt.Sprintf("%s-%03d", pkCtPause, i)
+		pk := fmt.Sprintf("%s-%04d", pkCtPause, i)
 		ctPausePKs = append(ctPausePKs, pk)
 		s1.cl.batchIn(t, purgedTenant, sqlStep(
-			"INSERT INTO pj_ct_pause (id, flag, note, pad) VALUES ($p1, 1, 'p', $p2)",
+			"INSERT INTO pj_ct_pause (id, kind, flag, note, pad) VALUES ($p1, 'pause', 1, 'p', $p2)",
 			stringValue(pk), stringValue(evBody),
 		))
 	}
@@ -214,20 +323,19 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// Neighbor tenant rows (same bucket, sorts after purgedTenant). Keep
 	// nbrSentinel in the unmutated pad column so the post-purge positive
 	// control verifies neighbor data survived intact on disk.
-	nbrPKAdv := "PJNBR-ADV-" + randomLetters(rnd, 8)
-	nbrPKPause := "PJNBR-PAU-" + randomLetters(rnd, 8)
-	nbrPKSwept := "PJNBR-SWP-" + randomLetters(rnd, 8)
+	nbrPKAdv := "Z-PJNBR-ADV-" + randomLetters(rnd, 8)
+	nbrPKPause := "Z-PJNBR-PAU-" + randomLetters(rnd, 8)
+	nbrPKSwept := "Z-PJNBR-SWP-" + randomLetters(rnd, 8)
 	s1.cl.batchIn(t, neighbor,
-		sqlStep("INSERT INTO pj_ct_adv (id, flag, note, pad) VALUES ($p1, 1, 'nbr-init', $p2)", stringValue(nbrPKAdv), stringValue("keep-adv-"+nbrSentinel)),
-		sqlStep("INSERT INTO pj_ct_pause (id, flag, note, pad) VALUES ($p1, 1, 'nbr-init', 'keep-pause')", stringValue(nbrPKPause)),
-		sqlStep("INSERT INTO pj_ct_swept (id, flag, note, pad) VALUES ($p1, 1, 'nbr-init', $p2)", stringValue(nbrPKSwept), stringValue("keep-swept-"+nbrSentinel)),
+		sqlStep("INSERT INTO pj_ct (id, kind, flag, note, pad) VALUES ($p1, 'adv', 1, 'nbr-init', $p2)", stringValue(nbrPKAdv), stringValue("keep-adv-"+nbrSentinel)),
+		sqlStep("INSERT INTO pj_ct_pause (id, kind, flag, note, pad) VALUES ($p1, 'pause', 1, 'nbr-init', 'keep-pause')", stringValue(nbrPKPause)),
+		sqlStep("INSERT INTO pj_ct (id, kind, flag, note, pad) VALUES ($p1, 'swept', 1, 'nbr-init', $p2)", stringValue(nbrPKSwept), stringValue("keep-swept-"+nbrSentinel)),
 	)
 
-	// 1. Single-tenant multi-chunk job that reaches SUCCEEDED (writes 0x28 +
-	//    0x2b(0x03) and historical 0x2b(0x02) SST versions).
+	// 1. Single-tenant job that reaches SUCCEEDED (writes 0x28 + 0x2b(0x03)).
 	out, sjDone, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
 		Tenant: tenantKey(purgedTenant),
-		Sql:    "START JOB UPDATE pj_st_done SET note = $sec",
+		Sql:    "START JOB UPDATE pj_st SET note = $sec WHERE kind = 'done'",
 		Params: map[string]*osmiav1.Value{"sec": stringValue(paramStDone)},
 	})
 	if out.code != 0 {
@@ -242,7 +350,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	//    mid-table PK canary, and 0x2b(0x03) normalized statement).
 	out, sjStFail, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
 		Tenant: tenantKey(purgedTenant),
-		Sql:    "START JOB UPDATE pj_st_fail SET note = $sec, flag = 10 / flag",
+		Sql:    "START JOB UPDATE pj_st SET note = $sec, flag = 10 / flag WHERE kind = 'fail'",
 		Params: map[string]*osmiav1.Value{"sec": stringValue(paramStFail)},
 	})
 	if out.code != 0 {
@@ -253,11 +361,12 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	if stFailProcessed == 0 || stFailProcessed >= purgeJobSingleFailRows-1 {
 		t.Fatalf("pj_st_fail processed = %d, want 1..%d (mid-table after chunk 1)", stFailProcessed, purgeJobSingleFailRows-2)
 	}
+	seedKeep(purgeJobKeepBatchRows)
 
 	// 3. Cross-tenant job that finishes SUCCEEDED across purgedTenant and
 	//    neighbor so its 0x27 and 0x2b(0x02) progress is already swept.
 	out, sjSwept, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
-		Sql: "START JOB CROSS TENANT UPDATE pj_ct_swept SET note = 'swept-done'",
+		Sql: "START JOB CROSS TENANT UPDATE pj_ct SET note = 'swept-done' WHERE kind = 'swept'",
 	})
 	if out.code != 0 {
 		t.Fatalf("start pj_ct_swept: %+v", out)
@@ -269,7 +378,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// 4. Cross-tenant job that advances across 2 chunks inside purgedTenant
 	//    and fails on row 17 (keeps 0x2b(purgedTenant, 0x02) mid-tenant cursor).
 	out, sjCtAdv, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
-		Sql: "START JOB CROSS TENANT UPDATE pj_ct_adv SET note = 'adv-done', flag = 10 / flag",
+		Sql: "START JOB CROSS TENANT UPDATE pj_ct SET note = 'adv-done', flag = 10 / flag WHERE kind = 'adv'",
 	})
 	if out.code != 0 {
 		t.Fatalf("start pj_ct_adv: %+v", out)
@@ -279,6 +388,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	if ctAdvProcessed < 10 || ctAdvProcessed >= purgeJobCrossAdvRows-1 {
 		t.Fatalf("pj_ct_adv processed = %d, want 10..%d (advanced across 2+ chunks inside purgedTenant)", ctAdvProcessed, purgeJobCrossAdvRows-2)
 	}
+	seedKeep(purgeJobKeepBatchRows)
 
 	// 5. Cross-tenant DELETE that commits mid-tenant then stalls on
 	//    BUFFER_FULL on pj_tiny_s, where PAUSE JOB pauses it deterministically.
@@ -300,12 +410,17 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("PAUSE pj_ct_pause = (%+v, %v)", pRes, pErr)
 	}
 	pausedAfter := queryCountInt64(t, s1.cl, purgedTenant, "SELECT count(*) FROM pj_ct_pause")
-	if pausedAfter == 0 {
-		t.Fatalf("pj_ct_pause finished deleting all purgedTenant rows instead of stopping mid-tenant")
+	if pausedAfter == 0 || pausedAfter >= purgeJobCrossPauseRows {
+		t.Fatalf("pj_ct_pause remaining purgedTenant rows = %d, want 1..%d", pausedAfter, purgeJobCrossPauseRows-1)
+	}
+	ctPauseProcessed := queryJobIDs(t, s1.cl, "", "", "SELECT * FROM system.jobs WHERE id = '"+ctPauseID+"'")[ctPauseID]["processed_rows"].GetUint64Value()
+	if ctPauseProcessed == 0 || ctPauseProcessed >= purgeJobCrossPauseRows {
+		t.Fatalf("pj_ct_pause processed_rows = %d, want 1..%d", ctPauseProcessed, purgeJobCrossPauseRows-1)
 	}
 
-	// 6. Online DDL job held mid-tenant at backfill_chunk_hold and PAUSED so
-	//    its 0x2b(purgedTenant, 0x02) PK cursor remains persisted.
+	// 6. Online DDL job held at backfill_chunk_hold. Skip any empty-bucket
+	//    span holds so the job pauses strictly mid-tenant on purgedTenant and
+	//    persists its 0x2b(purgedTenant, 0x02) PK cursor.
 	s1.clk.control(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
 	released := false
 	releaseHold := func() {
@@ -323,8 +438,25 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("start pj_ddl: %+v", out)
 	}
 	ddlID := sjDDL.GetJobId()
-	s1.clk.ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
-	// Pause background before releasing the hold so chunk 2 cannot start
+	var ddlProcessed uint64
+	for attempt := range 8 {
+		s1.clk.ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
+		// Allow Meta's ddl_coord poll (250ms) to fold 0x27 progress into 0x06.
+		procrunner.Until(time.Second, func() bool {
+			row := queryJobIDs(t, s1.cl, "", "", "SELECT * FROM system.jobs WHERE id = '"+ddlID+"'")[ddlID]
+			ddlProcessed = row["processed_rows"].GetUint64Value()
+			return ddlProcessed > 0
+		})
+		t.Logf("pj_ddl hold attempt=%d processed_rows=%d", attempt, ddlProcessed)
+		if ddlProcessed > 0 && ddlProcessed < purgeJobDDLRows {
+			break
+		}
+		if attempt == 7 {
+			t.Fatalf("pj_ddl did not advance mid-tenant after %d holds: processed_rows=%d", attempt+1, ddlProcessed)
+		}
+		s1.clk.ask(`{"op":"pass","kind":"disk","name":"backfill_chunk_hold"}`)
+	}
+	// Pause background before releasing the hold so the next chunk cannot start
 	// before PAUSE JOB runs (PAUSE JOB waits for the active worker to drain).
 	controlled(t, s1.cl, "PAUSE BACKGROUND", true)
 	releaseHold()
@@ -334,45 +466,84 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("PAUSE pj_ddl = (%+v, %v)", pRes, pErr)
 	}
 	controlled(t, s1.cl, "RESUME BACKGROUND", true)
+	ddlProcessed = queryJobIDs(t, s1.cl, "", "", "SELECT * FROM system.jobs WHERE id = '"+ddlID+"'")[ddlID]["processed_rows"].GetUint64Value()
+	if ddlProcessed == 0 || ddlProcessed >= purgeJobDDLRows {
+		t.Fatalf("pj_ddl processed_rows after PAUSE = %d, want 1..%d", ddlProcessed, purgeJobDDLRows-1)
+	}
 
-	// Ensure columnar .cpart files materialize and periodic checkpoint flushes
-	// memtables and WAL before restart.
+	// Populate pj_pad_nbr with ~19 MiB of inline neighbor rows so level 6
+	// splits into two .data files below DataFileSlicesMax (8) per file.
+	seedInlineDataSplitRows(t, s1.cl, neighbor, nbrSentinel)
+
+	// Periodic checkpoint flushes memtables and WAL before restart.
 	s1.clk.step(30 * time.Minute)
 	procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
 	uptime += s1.clk.offset()
 	s1Stop := s1.clk.now
 	s1.stopped(t)
 
-	// Phase 3: Restart and checkpoint so canaries are genuinely persisted on
-	// disk across SST / value / WAL / .cpart files before PURGE TENANT.
-	s2 := startScaleServerAt(t, dir, true, scaleCapNone{}, s1Stop)
+	// Phase 3: Restart and flush live neighbor rows until shard_2 settles to
+	// zero level 0 runs with all purged entries co-located with nbrSentinel in
+	// level 6 before PURGE TENANT. That ensures PURGE TENANT's single flush
+	// leaves level 0 below Level0MergeRuns (2), isolating the 12h-24h rewrite.
+	s2 := startScaleServerAt(t, dir, false, scaleCapNone{}, s1Stop)
+	l0Start := gauge(t, s2.s, "osmia_storage_level0_runs")
+	cp := s2.scene(t, sceneCheckpointWritten)
+	seedNeighborKeepRows(t, s2.cl, neighbor, "Z-PJNBR-SETTLE", nbrSentinel, nbrKeepSeq, 1)
+	nbrKeepSeq++
 	s2.clk.step(30 * time.Minute)
+	if !procrunner.Until(processLimit, func() bool {
+		return s2.scene(t, sceneCheckpointWritten) > cp
+	}) {
+		t.Fatalf("s2 checkpoint 1 did not run (scene=%v, start=%v)", s2.scene(t, sceneCheckpointWritten), cp)
+	}
 	procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
+	if !procrunner.Until(2*time.Second, func() bool {
+		return gauge(t, s2.s, "osmia_storage_merge_pending_bytes") == 0
+	}) {
+		t.Fatalf("s2 merge after checkpoint 1 still pending: %v", gauge(t, s2.s, "osmia_storage_merge_pending_bytes"))
+	}
+	l0After1 := gauge(t, s2.s, "osmia_storage_level0_runs")
+	if l0After1 >= l0Start {
+		cp = s2.scene(t, sceneCheckpointWritten)
+		seedNeighborKeepRows(t, s2.cl, neighbor, "Z-PJNBR-SETTLE", nbrSentinel, nbrKeepSeq, 1)
+		nbrKeepSeq++
+		s2.clk.step(30 * time.Minute)
+		if !procrunner.Until(processLimit, func() bool {
+			return s2.scene(t, sceneCheckpointWritten) > cp &&
+				gauge(t, s2.s, "osmia_storage_level0_runs") <= l0Start &&
+				gauge(t, s2.s, "osmia_storage_merge_pending_bytes") == 0
+		}) {
+			t.Fatalf("s2 checkpoint 2 did not settle L0 merge: cp=%v l0=%v (start=%v after1=%v) mergePending=%v",
+				s2.scene(t, sceneCheckpointWritten), gauge(t, s2.s, "osmia_storage_level0_runs"), l0Start, l0After1, gauge(t, s2.s, "osmia_storage_merge_pending_bytes"))
+		}
+		procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
+	}
+	t.Logf("after s2 checkpoints: osmia_storage_level0_runs=%v (start=%v after1=%v)", gauge(t, s2.s, "osmia_storage_level0_runs"), l0Start, l0After1)
 	uptime += s2.clk.offset()
 	s2Stop := s2.clk.now
 	s2.stopped(t)
 
-	// Pre-purge baseline scan: every canary category MUST appear on disk so
-	// the post-purge zero check is strictly non-vacuous.
+	// Pre-purge baseline scan: every canary category MUST appear on disk and
+	// every KV .data file holding purged canaries must also hold nbrSentinel so
+	// ordinary compaction or whole-file deletion cannot erase them before 12h.
 	stFailCursor := stFailPKs[stFailProcessed-1]
 	ctAdvCursor := ctAdvPKs[ctAdvProcessed-1]
+	ctPauseCursor := ctPausePKs[ctPauseProcessed-1]
+	ddlCursor := ddlPKs[ddlProcessed-1]
 	allCanaries := []string{
 		pkStFail, pkStDone, pkCtAdv, pkCtPause, pkCtSwept, pkDDL,
-		stFailCursor, ctAdvCursor,
+		stFailCursor, ctAdvCursor, ctPauseCursor, ddlCursor,
 		paramStFail,
 		paramStDone,
-	}
-	// Include all individual PKs from every table so no residual PK byte survives anywhere.
-	for _, list := range [][]string{stFailPKs, stDonePKs, ctAdvPKs, ctPausePKs, ctSweptPKs, ddlPKs} {
-		allCanaries = append(allCanaries, list...)
 	}
 
-	preScan := scanAllDataDirFiles(t, dir, false, toByteSlices([]string{
+	baseMarkers := []string{
 		pkStFail, pkStDone, pkCtAdv, pkCtPause, pkCtSwept, pkDDL,
-		paramStFail,
-		paramStDone,
-	}))
-	for _, label := range []string{pkStFail, pkStDone, pkCtAdv, pkCtPause, pkCtSwept, pkDDL, paramStFail, paramStDone} {
+		paramStFail, paramStDone,
+	}
+	preScan := scanAllDataDirFiles(t, dir, false, toByteSlices(baseMarkers))
+	for _, label := range baseMarkers {
 		if got := scanAllDataDirFiles(t, dir, false, [][]byte{[]byte(label)}).totalBytes; got == 0 {
 			t.Fatalf("pre-purge scan read 0 bytes for %s", label)
 		}
@@ -380,17 +551,24 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 			t.Fatalf("pre-purge baseline scan did not find canary %q on disk", label)
 		}
 	}
-	// Assert every tenant job key prefix (0x28, 0x2a, 0x2b/0x01, 0x2b/0x02, 0x2b/0x03)
-	// and both live and historical param canaries exist in pre-purge KV files.
+	assertDataFileCoLocation(t, dir, []string{
+		pkStFail, pkStDone, pkCtAdv, pkCtPause, pkCtSwept, pkDDL,
+		stFailCursor, ctAdvCursor, ctPauseCursor, ddlCursor,
+		paramStFail, paramStDone,
+	}, nbrSentinel)
+
+	// Assert every tenant job tag prefix (0x28, 0x2a, 0x2b) exists in
+	// pre-purge KV .data files. Subkey bytes under 0x2b (0x01, 0x02, 0x03) can
+	// be split from the shared tenant prefix by KV block prefix compression, so
+	// individual 0x2b(0x01/0x02) presence is verified via the uncompressed value
+	// canaries and per-job processed_rows checks below.
 	for _, pref := range []struct {
 		label string
 		bytes []byte
 	}{
 		{"0x28 tenant_job", tenantKeyPrefix(0x28, typeID, purgedTenant)},
 		{"0x2a active_dml_job", tenantKeyPrefix(0x2a, typeID, purgedTenant)},
-		{"0x2b(0x01) payload", tenantKeyPrefix(0x2b, typeID, purgedTenant, 0x01)},
-		{"0x2b(0x02) cursor", tenantKeyPrefix(0x2b, typeID, purgedTenant, 0x02)},
-		{"0x2b(0x03) stmt", tenantKeyPrefix(0x2b, typeID, purgedTenant, 0x03)},
+		{"0x2b job_data", tenantKeyPrefix(0x2b, typeID, purgedTenant)},
 	} {
 		if got := scanStorageRoots(t, dir, false, [][]byte{pref.bytes}, ".data").foundMarkerCount(rootKV); got != 1 {
 			t.Fatalf("pre-purge KV .data scan missing %s key prefix for %q", pref.label, purgedTenant)
@@ -408,16 +586,124 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ctAdvCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
 		t.Fatalf("pre-purge KV scan missing cross-tenant 0x2b cursor canary %q", ctAdvCursor)
 	}
-	t.Logf("pre-purge scan ok: files=%d bytes=%d hitFiles=%d", preScan.totalFiles, preScan.totalBytes, len(allScannedHitFiles(preScan)))
+	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ctPauseCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
+		t.Fatalf("pre-purge KV scan missing cross-tenant PAUSED 0x2b cursor canary %q", ctPauseCursor)
+	}
+	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ddlCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
+		t.Fatalf("pre-purge KV scan missing online DDL 0x2b cursor canary %q", ddlCursor)
+	}
+	t.Logf("pre-purge scan ok: files=%d bytes=%d hitFiles=%d processed=(stFail=%d ctAdv=%d ctPause=%d ddl=%d)",
+		preScan.totalFiles, preScan.totalBytes, len(allScannedHitFiles(preScan)),
+		stFailProcessed, ctAdvProcessed, ctPauseProcessed, ddlProcessed)
 
-	// Phase 4: PURGE TENANT, resume neighbor cross-tenant and DDL jobs, then
-	// advance cumulative uptime to 24h after PURGE TENANT.
-	s3 := startScaleServerAt(t, dir, true, scaleCapNone{}, s2Stop)
+	// Phase 4: Verify per-job intermediate progress on restart before PURGE
+	// TENANT, run PURGE TENANT, prove KV canaries stay on disk through ~11h
+	// (before RewriteStartAge=12h), then prove complete erasure across all
+	// roots within 24h while cross-tenant and DDL jobs remain paused/failed so
+	// any PK cursor leaked into 0x27 survives and fails the scan.
+	s3 := startScaleServerAt(t, dir, false, scaleCapNone{}, s2Stop)
+	for _, jc := range []struct {
+		label string
+		tn    string
+		id    string
+		total uint64
+	}{
+		{"pj_st_fail", purgedTenant, stFailID, purgeJobSingleFailRows},
+		{"pj_ct_adv", "", ctAdvID, purgeJobCrossAdvRows},
+		{"pj_ct_pause", "", ctPauseID, purgeJobCrossPauseRows},
+		{"pj_ddl", "", ddlID, purgeJobDDLRows},
+	} {
+		row := queryJobIDs(t, s3.cl, jc.tn, "", "SELECT * FROM system.jobs WHERE id = '"+jc.id+"'")[jc.id]
+		got := row["processed_rows"].GetUint64Value()
+		if got == 0 || got >= jc.total {
+			t.Fatalf("pre-purge %s (%s) processed_rows = %d, want 1..%d", jc.label, jc.id, got, jc.total-1)
+		}
+	}
+
+	cp3 := s3.scene(t, sceneCheckpointWritten)
 	purgeAt := s3.clk.now
 	s3.cl.batchIn(t, purgedTenant, sqlStep("PURGE TENANT"))
 
-	// Resuming the FAILED and PAUSED cross-tenant jobs skips purgedTenant and
-	// finishes the same-bucket neighbor cleanly.
+	// Purged tenant's FAILED single-tenant job is gone immediately.
+	if _, rows := queryRowsMapReq(t, s3.cl, &osmiav1.QueryRequest{
+		Tenant: tenantKey(purgedTenant),
+		Sql:    "SELECT id FROM system.jobs WHERE id = '" + stFailID + "'",
+	}); len(rows) != 0 {
+		t.Fatalf("FAILED single-tenant job survived PURGE TENANT: %+v", rows)
+	}
+
+	// Advance to 11h uptime after PURGE TENANT (past checkpoint flush, before
+	// RewriteStartAge=12h) and assert KV canaries are still present on disk.
+	s3.clk.step(purgeJobPreRewriteHold)
+	if !procrunner.Until(processLimit, func() bool {
+		return s3.scene(t, sceneCheckpointWritten) > cp3 &&
+			gauge(t, s3.s, "osmia_storage_deleted_data_files") > 0
+	}) {
+		t.Fatalf("expected checkpoint and osmia_storage_deleted_data_files > 0 at %s after PURGE TENANT (scene=%v start=%v delFiles=%v)",
+			purgeJobPreRewriteHold, s3.scene(t, sceneCheckpointWritten), cp3, gauge(t, s3.s, "osmia_storage_deleted_data_files"))
+	}
+	procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
+	preRewriteScan := scanStorageRoots(t, dir, true, toByteSlices(baseMarkers), ".data")
+	if got := preRewriteScan.foundMarkerCount(rootKV); got != len(baseMarkers) {
+		t.Fatalf("at %s after PURGE TENANT (< %s), KV .data kept only %d/%d purged canaries (extraSlices=%v); ordinary compaction dropped them early",
+			purgeJobPreRewriteHold, purgeJobRewriteStart, got, len(baseMarkers), gauge(t, s3.s, "osmia_storage_extra_slices"))
+	}
+	jobKeyPrefs := [][]byte{
+		tenantKeyPrefix(0x28, typeID, purgedTenant),
+		tenantKeyPrefix(0x2a, typeID, purgedTenant),
+		tenantKeyPrefix(0x2b, typeID, purgedTenant),
+	}
+	if got := scanStorageRoots(t, dir, true, jobKeyPrefs, ".data").foundMarkerCount(rootKV); got != len(jobKeyPrefs) {
+		t.Fatalf("at %s after PURGE TENANT (< %s), KV .data kept only %d/%d job key prefixes",
+			purgeJobPreRewriteHold, purgeJobRewriteStart, got, len(jobKeyPrefs))
+	}
+
+	allCanaryBytes := toByteSlices(allCanaries)
+	stepCap := purgeAt.Add(purgeJobUptimeLimit - 5*time.Minute)
+	hardCap := purgeAt.Add(purgeJobUptimeLimit - time.Minute)
+	deadline := purgeAt.Add(purgeJobUptimeLimit)
+	for s3.clk.now.Before(hardCap) {
+		if len(allScannedHitFiles(scanAllDataDirFiles(t, dir, true, allCanaryBytes))) == 0 {
+			break
+		}
+		if s3.clk.now.Before(stepCap) {
+			s3.clk.stepToward(time.Hour, stepCap)
+		} else {
+			s3.clk.stepToward(time.Minute, hardCap)
+		}
+		procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
+	}
+	if !procrunner.Until(5*time.Second, func() bool {
+		return len(allScannedHitFiles(scanAllDataDirFiles(t, dir, true, allCanaryBytes))) == 0
+	}) {
+		scan := scanAllDataDirFiles(t, dir, true, allCanaryBytes)
+		t.Fatalf("PURGE TENANT canary bytes survived at sincePurge=%s uptime=%s delFiles=%v delAge=%v hits=%v",
+			s3.clk.now.Sub(purgeAt),
+			uptime+s3.clk.offset(),
+			gauge(t, s3.s, "osmia_storage_deleted_data_files"),
+			gauge(t, s3.s, "osmia_storage_deleted_data_oldest_age_seconds"),
+			allScannedHitFiles(scan),
+		)
+	}
+	sincePurge := s3.clk.now.Sub(purgeAt)
+	if !s3.clk.now.Before(deadline) {
+		t.Fatalf("erasure finished at sincePurge=%s, want strictly before %s", sincePurge, purgeJobUptimeLimit)
+	}
+	if sincePurge < purgeJobRewriteStart {
+		t.Fatalf("erasure finished at sincePurge=%s, want >= %s (RewriteStartAge)", sincePurge, purgeJobRewriteStart)
+	}
+
+	// Assert zero canary bytes and zero purged job key prefixes survive right
+	// after 24h erasure and before resuming the paused/failed jobs.
+	if hits := allScannedHitFiles(scanAllDataDirFiles(t, dir, true, allCanaryBytes)); len(hits) > 0 {
+		t.Fatalf("PURGE TENANT canary bytes survived after %s since purge in %v", sincePurge, hits)
+	}
+	if hits := allScannedHitFiles(scanAllDataDirFiles(t, dir, true, jobKeyPrefs)); len(hits) > 0 {
+		t.Fatalf("PURGE TENANT job key prefixes (0x28/0x2a/0x2b) survived after %s since purge in %v", sincePurge, hits)
+	}
+
+	// Resuming the FAILED and PAUSED cross-tenant and DDL jobs skips
+	// purgedTenant and finishes the same-bucket neighbor cleanly.
 	for _, jid := range []string{ctAdvID, ctPauseID, ddlID} {
 		if rRes, rErr := s3.cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{
 			Sql: fmt.Sprintf("RESUME JOB '%s'", jid),
@@ -432,55 +718,21 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	waitJobState(t, s3.cl, ddlID, "SUCCEEDED")
 
 	// Neighbor rows survived intact and were updated/deleted as expected.
-	if got := queryRowsMapReqOrFail(t, s3.cl, neighbor, "SELECT note FROM pj_ct_adv WHERE id = '"+nbrPKAdv+"'"); got != "adv-done" {
-		t.Fatalf("neighbor pj_ct_adv note = %q, want adv-done", got)
+	if got := queryRowsMapReqOrFail(t, s3.cl, neighbor, "SELECT note FROM pj_ct WHERE id = '"+nbrPKAdv+"'"); got != "adv-done" {
+		t.Fatalf("neighbor pj_ct adv note = %q, want adv-done", got)
 	}
 	if got := queryCountInt64(t, s3.cl, neighbor, "SELECT count(*) FROM pj_ct_pause"); got != 0 {
 		t.Fatalf("neighbor pj_ct_pause remaining = %d, want 0", got)
 	}
-	if got := queryRowsMapReqOrFail(t, s3.cl, neighbor, "SELECT note FROM pj_ct_swept WHERE id = '"+nbrPKSwept+"'"); got != "swept-done" {
-		t.Fatalf("neighbor pj_ct_swept note = %q, want swept-done", got)
+	if got := queryRowsMapReqOrFail(t, s3.cl, neighbor, "SELECT note FROM pj_ct WHERE id = '"+nbrPKSwept+"'"); got != "swept-done" {
+		t.Fatalf("neighbor pj_ct swept note = %q, want swept-done", got)
 	}
-	// Purged tenant's FAILED single-tenant job is gone.
-	if _, rows := queryRowsMapReq(t, s3.cl, &osmiav1.QueryRequest{
-		Tenant: tenantKey(purgedTenant),
-		Sql:    "SELECT id FROM system.jobs WHERE id = '" + stFailID + "'",
-	}); len(rows) != 0 {
-		t.Fatalf("FAILED single-tenant job survived PURGE TENANT: %+v", rows)
-	}
-
-	allCanaryBytes := toByteSlices(allCanaries)
-	stepCap := purgeAt.Add(purgeJobUptimeLimit - 5*time.Minute)
-	hardCap := purgeAt.Add(purgeJobUptimeLimit - time.Minute)
-	deadline := purgeAt.Add(purgeJobUptimeLimit)
-	s3.clk.paceUntil(t, "all-file 24h PURGE TENANT physical erasure", 30*time.Minute, stepCap, hardCap, deadline,
-		func() bool {
-			return len(allScannedHitFiles(scanAllDataDirFiles(t, dir, true, allCanaryBytes))) == 0
-		},
-		func() string {
-			scan := scanAllDataDirFiles(t, dir, true, allCanaryBytes)
-			return fmt.Sprintf("sincePurge=%s uptime=%s delFiles=%v delAge=%v hits=%v",
-				s3.clk.now.Sub(purgeAt),
-				uptime+s3.clk.offset(),
-				gauge(t, s3.s, "osmia_storage_deleted_data_files"),
-				gauge(t, s3.s, "osmia_storage_deleted_data_oldest_age_seconds"),
-				allScannedHitFiles(scan),
-			)
-		},
-	)
-	sincePurge := s3.clk.now.Sub(purgeAt)
 	s3.stopped(t)
 
 	// Final stopped recursive scan across EVERY regular file in dir.
 	postScan := scanAllDataDirFiles(t, dir, false, allCanaryBytes)
 	if hits := allScannedHitFiles(postScan); len(hits) > 0 {
 		t.Fatalf("PURGE TENANT canary bytes survived after %s since purge in %v", sincePurge, hits)
-	}
-	// Also assert zero purged tenant job key prefixes (0x28, 0x2a, 0x2b) survive anywhere.
-	jobKeyPrefs := [][]byte{
-		tenantKeyPrefix(0x28, typeID, purgedTenant),
-		tenantKeyPrefix(0x2a, typeID, purgedTenant),
-		tenantKeyPrefix(0x2b, typeID, purgedTenant),
 	}
 	if hits := allScannedHitFiles(scanAllDataDirFiles(t, dir, false, jobKeyPrefs)); len(hits) > 0 {
 		t.Fatalf("PURGE TENANT job key prefixes (0x28/0x2a/0x2b) survived after %s since purge in %v", sincePurge, hits)

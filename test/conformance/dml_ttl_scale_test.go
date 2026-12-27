@@ -16,14 +16,28 @@ import (
 
 const (
 	scaleDMLPadBytes = 512 << 10
-	// 140 rows * 512 KiB = 70 MiB, exceeding 64 MiB total data and spanning
-	// multiple 4 MiB read and 32 MiB write chunks.
+	// 140 rows * 512 KiB = 70 MiB, exceeding 64 MiB total data. Each row is
+	// ~512 KiB, so both DML and TTL jobs cut chunks at the 4 MiB read target
+	// before reaching their 32 MiB or 64 MiB write targets.
 	scaleGlobalRows = 140
 	// 70 rows * 512 KiB = 35 MiB per tenant across two distinct tenant shards
 	// (70 MiB total across shards).
 	scaleTenantRowsEach = 70
 	scaleInsertBatch    = 10
+	// Nine rows of 520 KiB (~4.5 MiB) exceed DML's 4 MiB read cutoff so chunk 1
+	// commits mid-table before row 9 fails deterministically.
+	scaleBackupRows    = 9
+	scaleBackupPadSize = 520 << 10
 )
+
+func commitlogEntriesSum(t *testing.T, s *osmiaServer) uint64 {
+	t.Helper()
+	metrics := endpointsScrape(t, s)["osmia_commitlog_group_size"].GetMetric()
+	if len(metrics) == 0 {
+		return 0
+	}
+	return uint64(metrics[0].GetHistogram().GetSampleSum())
+}
 
 func tenantlessCommits(t *testing.T, cl *client) uint64 {
 	t.Helper()
@@ -351,7 +365,8 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 				t.Fatalf("osmia_jobs{shard_id=meta,state=SUCCEEDED} = %v, want >= 3", got)
 			}
 
-			// Global >64 MiB Column TTL then Row TTL.
+			// Global >64 MiB Column TTL then Row TTL, each spanning multiple 4 MiB read chunks.
+			commitsBefore = commitlogEntriesSum(t, s)
 			ss.clk.stepToward(2*time.Hour, gColExp.Add(5*time.Minute))
 			if !procrunner.Until(consumePatience, func() bool {
 				return ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", "global", "sc_g", map[string]string{"column_name": "secret"}) == scaleGlobalRows
@@ -360,10 +375,16 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 					ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", "global", "sc_g", map[string]string{"column_name": "secret"}),
 					scaleGlobalRows)
 			}
+			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 10 {
+				t.Fatalf("sc_g column TTL commitlog entry delta = %d, want >= 10 chunks for 70 MiB dataset", delta)
+			} else {
+				t.Logf("sc_g column TTL commitlog entry delta = %d", delta)
+			}
 			if got := queryCountInt64(t, cl, "", "SELECT count(*) FROM sc_g WHERE secret = 'CLEARED'"); got != scaleGlobalRows {
 				t.Fatalf("sc_g cleared rows = %d, want %d", got, scaleGlobalRows)
 			}
 
+			commitsBefore = commitlogEntriesSum(t, s)
 			ss.clk.stepToward(2*time.Hour, gRowExp.Add(5*time.Minute))
 			if !procrunner.Until(consumePatience, func() bool {
 				return ttlShardMetric(t, s, "osmia_table_ttl_deleted_rows_total", "global", "sc_g", nil) == scaleGlobalRows
@@ -372,11 +393,17 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 					ttlShardMetric(t, s, "osmia_table_ttl_deleted_rows_total", "global", "sc_g", nil),
 					scaleGlobalRows)
 			}
+			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 10 {
+				t.Fatalf("sc_g row TTL commitlog entry delta = %d, want >= 10 chunks for 70 MiB dataset", delta)
+			} else {
+				t.Logf("sc_g row TTL commitlog entry delta = %d", delta)
+			}
 			if got := queryCountInt64(t, cl, "", "SELECT count(*) FROM sc_g"); got != 0 {
 				t.Fatalf("sc_g remaining rows after row TTL = %d, want 0", got)
 			}
 
 			// Cross-shard >64 MiB Column TTL then Row TTL across shardA and shardB.
+			commitsBefore = commitlogEntriesSum(t, s)
 			ss.clk.stepToward(2*time.Hour, tColExp.Add(5*time.Minute))
 			if !procrunner.Until(consumePatience, func() bool {
 				a := ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", shardA, "sc_t", map[string]string{"column_name": "secret"})
@@ -388,7 +415,13 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 					shardB, ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", shardB, "sc_t", map[string]string{"column_name": "secret"}),
 					scaleTenantRowsEach, scaleTenantRowsEach)
 			}
+			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 10 {
+				t.Fatalf("sc_t column TTL commitlog entry delta = %d, want >= 10 chunks across shards", delta)
+			} else {
+				t.Logf("sc_t column TTL commitlog entry delta = %d", delta)
+			}
 
+			commitsBefore = commitlogEntriesSum(t, s)
 			ss.clk.stepToward(2*time.Hour, tRowExp.Add(5*time.Minute))
 			if !procrunner.Until(consumePatience, func() bool {
 				a := ttlShardMetric(t, s, "osmia_table_ttl_deleted_rows_total", shardA, "sc_t", nil)
@@ -399,6 +432,11 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 					shardA, ttlShardMetric(t, s, "osmia_table_ttl_deleted_rows_total", shardA, "sc_t", nil),
 					shardB, ttlShardMetric(t, s, "osmia_table_ttl_deleted_rows_total", shardB, "sc_t", nil),
 					scaleTenantRowsEach, scaleTenantRowsEach)
+			}
+			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 10 {
+				t.Fatalf("sc_t row TTL commitlog entry delta = %d, want >= 10 chunks across shards", delta)
+			} else {
+				t.Logf("sc_t row TTL commitlog entry delta = %d", delta)
 			}
 			for _, tn := range []string{tnA, tnB} {
 				if got := queryCountInt64(t, cl, tn, "SELECT count(*) FROM sc_t"); got != 0 {
@@ -426,22 +464,42 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 
 	cl.execDDL(t,
 		sqlStep(createTKString),
-		sqlStep("CREATE TABLE bk_t (tn tk_string, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE bk_g (id INT64, note STRING, PRIMARY KEY (id))"),
+		sqlStep("CREATE TABLE bk_t (tn tk_string, id INT64, n INT64, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE bk_g (id INT64, n INT64, flag INT64, note STRING, pad STRING, PRIMARY KEY (id))"),
+		sqlStep("CREATE TABLE bk_ct (tn tk_string, id INT64, n INT64, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE bk_run (id INT64, note STRING, PRIMARY KEY (id))"),
 		sqlStep("CREATE TABLE bk_done (id INT64, note STRING, PRIMARY KEY (id))"),
 		sqlStep("CREATE TABLE bk_kill (id INT64, note STRING, PRIMARY KEY (id))"),
-		sqlStep("CREATE QUEUE bk_del_q (tn tk_string, id INT64) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE bk_ct (tn tk_string, id INT64, note STRING, PRIMARY KEY (id), ON DELETE EMIT INTO bk_del_q (id) VALUES (id)) TENANT KEY (tn)"),
 	)
-	cl.batchIn(t, "ta",
-		sqlStep("INSERT INTO bk_t (id, note) VALUES (1, 'old'), (2, 'old'), (3, 'old'), (4, 'old')"),
-		sqlStep("INSERT INTO bk_ct (id, note) VALUES (1, 'c'), (2, 'c'), (3, 'c')"),
-	)
-	cl.batchIn(t, "tb",
-		sqlStep("INSERT INTO bk_ct (id, note) VALUES (4, 'c'), (5, 'c'), (6, 'c')"),
-	)
+	seedBackupRows := func(table, tn string, total, failAt int, padChar string) {
+		t.Helper()
+		pad := strings.Repeat(padChar, scaleBackupPadSize)
+		for start := 1; start <= total; start += 3 {
+			end := min(start+2, total)
+			steps := make([]*osmiav1.SqlStep, 0, end-start+1)
+			for id := start; id <= end; id++ {
+				flag := int64(1)
+				if id == failAt {
+					flag = 0
+				}
+				steps = append(steps, sqlStep(
+					fmt.Sprintf("INSERT INTO %s (id, n, flag, note, pad) VALUES ($p1, 0, $p2, 'init', $p3)", table),
+					int64Value(int64(id)), int64Value(flag), stringValue(pad),
+				))
+			}
+			if tn != "" {
+				cl.batchIn(t, tn, steps...)
+			} else {
+				cl.batch(t, steps...)
+			}
+		}
+	}
+	seedBackupRows("bk_t", "ta", scaleBackupRows, scaleBackupRows, "t")
+	seedBackupRows("bk_g", "", scaleBackupRows, scaleBackupRows, "g")
+	seedBackupRows("bk_ct", "ta", scaleBackupRows, scaleBackupRows, "a")
+	seedBackupRows("bk_ct", "tb", scaleBackupRows, 0, "b")
 	cl.batch(t,
-		sqlStep("INSERT INTO bk_g (id, note) VALUES (1, 'g0'), (2, 'g0'), (3, 'g0'), (4, 'g0')"),
+		sqlStep("INSERT INTO bk_run (id, note) VALUES (1, 'r0'), (2, 'r0')"),
 		sqlStep("INSERT INTO bk_done (id, note) VALUES (1, 'd0'), (2, 'd0')"),
 		sqlStep("INSERT INTO bk_kill (id, note) VALUES (1, 'k0'), (2, 'k0')"),
 	)
@@ -472,16 +530,39 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 	// Keep one SUCCEEDED and one KILLED DML job to confirm terminal states stay unchanged.
 	doneID := startJob("", "START JOB UPDATE bk_done SET note = 'done'")
 	waitGlobalJobState(t, cl, doneID, "SUCCEEDED")
+
+	// Advance single-tenant, global, and cross-tenant multi-chunk non-idempotent
+	// UPDATE jobs (n = n + 1) past chunk 1 before stopping deterministically on
+	// row 9 of the target tenant/table so each job persists a mid-table
+	// 0x2b(0x02) cursor in the backup and clone cut.
+	singleID := startJob("ta", "START JOB UPDATE bk_t SET n = n + 1, flag = 10 / flag, note = 't-after'")
+	globalID := startJob("", "START JOB UPDATE bk_g SET n = n + 1, flag = 10 / flag, note = 'g-after'")
+	crossID := startJob("", "START JOB CROSS TENANT UPDATE bk_ct SET n = n + 1, flag = 10 / flag, note = 'ct-after'")
+
+	singleBefore, _ := waitTenantJobState(t, cl, "ta", "", singleID, "FAILED")
+	if singleBefore == 0 || singleBefore >= scaleBackupRows-1 {
+		t.Fatalf("single job processed_rows before backup = %d, want 1..%d", singleBefore, scaleBackupRows-2)
+	}
+	globalBefore := waitGlobalJobState(t, cl, globalID, "FAILED")["processed_rows"].GetUint64Value()
+	if globalBefore == 0 || globalBefore >= scaleBackupRows-1 {
+		t.Fatalf("global job processed_rows before backup = %d, want 1..%d", globalBefore, scaleBackupRows-2)
+	}
+	crossBefore := waitCrossTenantJobState(t, cl, crossID, "FAILED")["processed_rows"].GetUint64Value()
+	crossTaBefore := queryCountInt64(t, cl, "ta", "SELECT count(*) FROM bk_ct WHERE n = 1")
+	crossTbBefore := queryCountInt64(t, cl, "tb", "SELECT count(*) FROM bk_ct WHERE n = 1")
+	// Meta's 0x06 processed_rows can lag behind a concurrent non-failing shard's
+	// last chunk commit when ta reports FAILED.
+	if crossTaBefore == 0 || crossTaBefore >= scaleBackupRows-1 || crossBefore == 0 || crossBefore > uint64(crossTaBefore+crossTbBefore) {
+		t.Fatalf("cross job progress before backup: processed=%d ta_updated=%d tb_updated=%d", crossBefore, crossTaBefore, crossTbBefore)
+	}
+
+	// Keep one KILLED job and one RUNNING job with zero chunks committed under PAUSE BACKGROUND.
 	controlled(t, cl, "PAUSE BACKGROUND", true)
 	killedID := startJob("", "START JOB UPDATE bk_kill SET note = 'killed'")
 	if res, out := control(cl, "", "KILL JOB '"+killedID+"'"); out.code != 0 || res.GetState() != "KILLED" || !res.GetChanged() {
 		t.Fatalf("KILL JOB = (%+v, %+v)", res, out)
 	}
-
-	// Register in-flight single-tenant, global, and cross-tenant DML jobs in RUNNING state.
-	singleID := startJob("ta", "START JOB UPDATE bk_t SET note = 't-after'")
-	globalID := startJob("", "START JOB UPDATE bk_g SET note = 'g-after'")
-	crossID := startJob("", "START JOB CROSS TENANT DELETE FROM bk_ct")
+	runningID := startJob("", "START JOB UPDATE bk_run SET note = 'r-after'")
 
 	clk.step(2 * time.Second)
 	waitShippedPast(t, bdir, t0.Add(time.Second))
@@ -506,44 +587,54 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name           string
-		dataDir        string
-		bootBgPaused   bool
-		resumeBgVerify bool
+		name    string
+		dataDir string
 	}{
 		// Source had PAUSE BACKGROUND active when the backup cut occurred, so
 		// restore preserves background_paused=true; restore_quiesce and clone
 		// explicitly start quiesced.
-		{name: "restore", dataDir: restoreDir, bootBgPaused: true, resumeBgVerify: true},
-		{name: "restore_quiesce", dataDir: quiesceDir, bootBgPaused: true, resumeBgVerify: true},
-		{name: "clone", dataDir: cloneDir, bootBgPaused: true, resumeBgVerify: true},
+		{name: "restore", dataDir: restoreDir},
+		{name: "restore_quiesce", dataDir: quiesceDir},
+		{name: "clone", dataDir: cloneDir},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rs := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", tc.dataDir}, nil))
 			rcl := newClient(t, rs, entryGRPC)
-			waitServerBackgroundPaused(t, rs, rcl, tc.bootBgPaused)
+			waitServerBackgroundPaused(t, rs, rcl, true)
 
 			assertUntouched := func(phase string) {
 				t.Helper()
 				procrunner.AssertQuietFor(t, time.Second, "DML job ran while "+phase, func() bool {
-					return queryCountInt64(t, rcl, "ta", "SELECT count(*) FROM bk_t WHERE note = 't-after'") == 0 &&
-						queryCountInt64(t, rcl, "", "SELECT count(*) FROM bk_g WHERE note = 'g-after'") == 0 &&
-						queryCountInt64(t, rcl, "ta", "SELECT count(*) FROM bk_ct") == 3 &&
-						queryCountInt64(t, rcl, "tb", "SELECT count(*) FROM bk_ct") == 3
+					return queryCountInt64(t, rcl, "ta", "SELECT count(*) FROM bk_t WHERE n = 1") == int64(singleBefore) &&
+						queryCountInt64(t, rcl, "", "SELECT count(*) FROM bk_g WHERE n = 1") == int64(globalBefore) &&
+						queryCountInt64(t, rcl, "ta", "SELECT count(*) FROM bk_ct WHERE n = 1") == crossTaBefore &&
+						queryCountInt64(t, rcl, "tb", "SELECT count(*) FROM bk_ct WHERE n = 1") == crossTbBefore &&
+						queryCountInt64(t, rcl, "", "SELECT count(*) FROM bk_run WHERE note = 'r-after'") == 0
 				})
 			}
 			assertUntouched("booted PAUSED")
 
 			for _, j := range []struct {
 				label, tn, id string
+				wantMin       uint64
+				wantMax       uint64
+				exact         bool
 			}{
-				{"single", "ta", singleID},
-				{"global", "", globalID},
-				{"cross", "", crossID},
+				{"single", "ta", singleID, singleBefore, singleBefore, true},
+				{"global", "", globalID, globalBefore, globalBefore, true},
+				{"cross", "", crossID, crossBefore, uint64(crossTaBefore + crossTbBefore), false},
 			} {
 				if res, out := control(rcl, j.tn, "PAUSE JOB '"+j.id+"'"); out.code != 0 || res.GetState() != "PAUSED" || res.GetChanged() {
 					t.Fatalf("%s PAUSE on boot = (%+v, %+v), want PAUSED changed=false", j.label, res, out)
 				}
+				row := queryJobIDs(t, rcl, j.tn, "", "SELECT * FROM system.jobs WHERE id = '"+j.id+"'")[j.id]
+				gotProc := row["processed_rows"].GetUint64Value()
+				if gotProc == 0 || gotProc < j.wantMin || gotProc > j.wantMax || (j.exact && gotProc != j.wantMin) {
+					t.Fatalf("%s processed_rows on boot = %d, want [%d..%d]", j.label, gotProc, j.wantMin, j.wantMax)
+				}
+			}
+			if res, out := control(rcl, "", "PAUSE JOB '"+runningID+"'"); out.code != 0 || res.GetState() != "PAUSED" || res.GetChanged() {
+				t.Fatalf("running PAUSE on boot = (%+v, %+v), want PAUSED changed=false", res, out)
 			}
 			if res, out := control(rcl, "", "RESUME JOB '"+doneID+"'"); out.code != 0 || res.GetState() != "SUCCEEDED" || res.GetChanged() {
 				t.Fatalf("terminal SUCCEEDED check = (%+v, %+v)", res, out)
@@ -555,11 +646,18 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 				t.Fatalf("PAUSE on KILLED job = %+v, want INVALID_STATE", out)
 			}
 
-			if tc.resumeBgVerify {
-				controlled(t, rcl, "RESUME BACKGROUND", true)
-				waitServerBackgroundPaused(t, rs, rcl, false)
-				assertUntouched("background resumed before RESUME JOB")
-			}
+			controlled(t, rcl, "RESUME BACKGROUND", true)
+			waitServerBackgroundPaused(t, rs, rcl, false)
+			assertUntouched("background resumed before RESUME JOB")
+
+			// Clear the deterministic division-by-zero row before resuming from
+			// each job's persisted 0x2b(0x02) cursor so previously committed
+			// rows must not be incremented a second time.
+			rcl.batchIn(t, "ta",
+				sqlStep(fmt.Sprintf("UPDATE bk_t SET flag = 1 WHERE id = %d", scaleBackupRows)),
+				sqlStep(fmt.Sprintf("UPDATE bk_ct SET flag = 1 WHERE id = %d", scaleBackupRows)),
+			)
+			rcl.batch(t, sqlStep(fmt.Sprintf("UPDATE bk_g SET flag = 1 WHERE id = %d", scaleBackupRows)))
 
 			for _, j := range []struct {
 				label, tn, id string
@@ -567,35 +665,44 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 				{"single", "ta", singleID},
 				{"global", "", globalID},
 				{"cross", "", crossID},
+				{"running", "", runningID},
 			} {
 				if res, out := control(rcl, j.tn, "RESUME JOB '"+j.id+"'"); out.code != 0 || res.GetState() != "RUNNING" || !res.GetChanged() {
 					t.Fatalf("%s RESUME = (%+v, %+v), want RUNNING changed=true", j.label, res, out)
 				}
 			}
 
-			if got, _ := waitTenantJobState(t, rcl, "ta", "", singleID, "SUCCEEDED"); got != 4 {
-				t.Fatalf("single job processed_rows = %d, want 4", got)
+			if got, _ := waitTenantJobState(t, rcl, "ta", "", singleID, "SUCCEEDED"); got != scaleBackupRows {
+				t.Fatalf("single job processed_rows = %d, want %d", got, scaleBackupRows)
 			}
-			if got := waitGlobalJobState(t, rcl, globalID, "SUCCEEDED")["processed_rows"].GetUint64Value(); got != 4 {
-				t.Fatalf("global job processed_rows = %d, want 4", got)
+			if got := waitGlobalJobState(t, rcl, globalID, "SUCCEEDED")["processed_rows"].GetUint64Value(); got != scaleBackupRows {
+				t.Fatalf("global job processed_rows = %d, want %d", got, scaleBackupRows)
 			}
-			if got := waitCrossTenantJobState(t, rcl, crossID, "SUCCEEDED")["processed_rows"].GetUint64Value(); got != 6 {
-				t.Fatalf("cross job processed_rows = %d, want 6", got)
+			if got := waitCrossTenantJobState(t, rcl, crossID, "SUCCEEDED")["processed_rows"].GetUint64Value(); got != 2*scaleBackupRows {
+				t.Fatalf("cross job processed_rows = %d, want %d", got, 2*scaleBackupRows)
 			}
-			if got := queryCountInt64(t, rcl, "ta", "SELECT count(*) FROM bk_t WHERE note = 't-after'"); got != 4 {
-				t.Fatalf("bk_t updated rows = %d, want 4", got)
+			if got := waitGlobalJobState(t, rcl, runningID, "SUCCEEDED")["processed_rows"].GetUint64Value(); got != 2 {
+				t.Fatalf("running job processed_rows = %d, want 2", got)
 			}
-			if got := queryCountInt64(t, rcl, "", "SELECT count(*) FROM bk_g WHERE note = 'g-after'"); got != 4 {
-				t.Fatalf("bk_g updated rows = %d, want 4", got)
+			for _, check := range []struct {
+				label, tn, table string
+				want             int64
+			}{
+				{"bk_t", "ta", "bk_t", scaleBackupRows},
+				{"bk_g", "", "bk_g", scaleBackupRows},
+				{"bk_ct ta", "ta", "bk_ct", scaleBackupRows},
+				{"bk_ct tb", "tb", "bk_ct", scaleBackupRows},
+			} {
+				if got := queryCountInt64(t, rcl, check.tn, "SELECT count(*) FROM "+check.table+" WHERE n = 1"); got != check.want {
+					t.Fatalf("%s rows with n = 1: got %d, want %d", check.label, got, check.want)
+				}
+				if got := queryCountInt64(t, rcl, check.tn, "SELECT count(*) FROM "+check.table+" WHERE n != 1"); got != 0 {
+					t.Fatalf("%s rows with n != 1 (duplicated or missed): got %d, want 0", check.label, got)
+				}
 			}
-			if got := queryCountInt64(t, rcl, "ta", "SELECT count(*) FROM bk_ct"); got != 0 {
-				t.Fatalf("bk_ct ta rows = %d, want 0", got)
+			if got := queryCountInt64(t, rcl, "", "SELECT count(*) FROM bk_run WHERE note = 'r-after'"); got != 2 {
+				t.Fatalf("bk_run updated rows = %d, want 2", got)
 			}
-			if got := queryCountInt64(t, rcl, "tb", "SELECT count(*) FROM bk_ct"); got != 0 {
-				t.Fatalf("bk_ct tb rows = %d, want 0", got)
-			}
-			assertQueueExactIDs(t, rcl, "ta", "bk_del_q", []int64{1, 2, 3})
-			assertQueueExactIDs(t, rcl, "tb", "bk_del_q", []int64{4, 5, 6})
 
 			if code := rs.stop(t); code != 0 {
 				t.Fatalf("%s server exit = %d, want 0", tc.name, code)

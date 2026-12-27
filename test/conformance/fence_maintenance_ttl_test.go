@@ -305,8 +305,42 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 		t.Fatalf("job after UNFENCE FORCE = (%+v, %v), want PAUSED changed=false", pRes, pErr)
 	}
 
-	// Immediately after UNFENCE, overdue Row & Column TTL rows expire on ft1.
+	// Re-fence with a different token before resuming forceJobID to prove
+	// UNFENCE TENANT FORCE cleared the job's fence binding. Keep background
+	// tasks running during the subsequent normal UNFENCE so overdue TTL expiry
+	// is isolated from RESUME BACKGROUND.
+	tok3 := fenceToken("fm-tok-3")
+	if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Tenant:     tenantKey("ft1"),
+		FenceToken: tok3,
+		Steps:      []*osmiav1.SqlStep{sqlStep("FENCE TENANT")},
+	}); got.code != 0 {
+		t.Fatalf("re-FENCE after UNFENCE FORCE: %+v", got)
+	}
 	controlled(t, cl, "RESUME BACKGROUND", true)
+	procrunner.AssertQuietFor(t, 300*time.Millisecond, "re-fenced tenant ft1 TTL stayed untouched while background ran", func() bool {
+		_, rRows := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{
+			Tenant:     tenantKey("ft1"),
+			FenceToken: tok3,
+			Sql:        "SELECT id FROM fm_row_ttl ORDER BY id",
+		})
+		_, cRows := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{
+			Tenant:     tenantKey("ft1"),
+			FenceToken: tok3,
+			Sql:        "SELECT secret FROM fm_col_ttl WHERE id = 1",
+		})
+		return len(rRows) == 2 && len(cRows) == 1 && cRows[0]["secret"].GetStringValue() == "topsecret"
+	})
+	if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Tenant:     tenantKey("ft1"),
+		FenceToken: tok3,
+		Steps:      []*osmiav1.SqlStep{sqlStep("UNFENCE TENANT")},
+	}); got.code != 0 {
+		t.Fatalf("normal UNFENCE after UNFENCE FORCE cleared binding: %+v", got)
+	}
+
+	// Immediately after UNFENCE (without advancing the clock or resuming
+	// background), overdue Row & Column TTL rows expire on ft1.
 	if !procrunner.Until(consumePatience, func() bool {
 		return queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_row_ttl") == 1 &&
 			queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_col_ttl WHERE secret = 'REDACTED'") == 1

@@ -1,5 +1,7 @@
 package types
 
+import "math"
+
 // ValueSlotBytes is the fixed in-memory size of one SQL value slot.
 const ValueSlotBytes = 64
 
@@ -65,6 +67,11 @@ func HoleValue(memSize int) Value {
 func HoleMemorySize(v Value) (int, bool) {
 	if uint8(v.kind) != holeKind {
 		return 0, false
+	}
+	// A hole shares i with the integer kinds, so the conversion checks its
+	// bound.
+	if v.i > math.MaxInt {
+		panic("types: hole memory size overflows int")
 	}
 	return int(v.i), true
 }

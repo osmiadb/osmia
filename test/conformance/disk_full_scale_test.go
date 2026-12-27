@@ -467,11 +467,12 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		)
 	}
 	// Mixed tenant KV .value files: pair each purged tenant's 2.5 MiB blob
-	// (> release large_value_threshold 16 KiB) with a kept tenant's 320 B
-	// blob (> small large_value_threshold 256 B) using sorted tenant IDs on
-	// the SAME shard so both flush into the same 64 KiB .value file and stay
-	// pinned across restart until the 12h-20h rewrite, keeping ~60 MiB of
-	// reclaimable space pinned above any W_KV variation across restart.
+	// with a kept tenant's 600 B blob using sorted tenant IDs on the SAME
+	// shard. Both blobs are above the 512 B small-threshold cell split and the
+	// 256 B small large_value_threshold, so both are cells that sort together
+	// and flush into the same 64 KiB .value file. The file stays pinned across
+	// restart until the 12h-20h rewrite, keeping ~60 MiB of reclaimable space
+	// pinned above any W_KV variation across restart.
 	const mixedPurgeBytes = 2560 << 10
 	mixedPurgeTenants := make([]string, 0, mixedPairs)
 	var mixedPurgePKs, mixedPurgeTags, mixedKeepPKs, mixedKeepTags []string
@@ -480,7 +481,7 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		ptn := pairTenants[2*i+1]
 		mixedPurgeTenants = append(mixedPurgeTenants, ptn)
 		kpk := newPK("kvtk")
-		ktag, kbody := newBlob("kvtk", 320)
+		ktag, kbody := newBlob("kvtk", 600)
 		kvKeptPKs = append(kvKeptPKs, kpk)
 		kvKeptTags = append(kvKeptTags, ktag)
 		mixedKeepPKs = append(mixedKeepPKs, kpk)

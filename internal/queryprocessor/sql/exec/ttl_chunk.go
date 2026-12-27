@@ -252,6 +252,23 @@ type ttlCandidate struct {
 	skipReason    opt.Val[metrics.TableTTLSkipReason]
 }
 
+// clearedColumns names the expired columns of cand whose stored value next
+// changes. It does not decode an old value that the chunk left in its cell.
+func clearedColumns(cand ttlCandidate, next codec.Row, targets []TTLColumnTarget, look codec.Lookup) ([]string, error) {
+	var cleared []string
+	for _, colIdx := range cand.expiredCols {
+		ct := targets[colIdx]
+		same, err := codec.SameStoredColumn(cand.old, next, int(ct.Pos), look)
+		if err != nil {
+			return nil, err
+		}
+		if !same {
+			cleared = append(cleared, ct.Name)
+		}
+	}
+	return cleared, nil
+}
+
 // ExecuteTTLChunk scans and evaluates at most one bounded chunk of row and
 // column TTLs on tx using sel (and optional upd for column TTL replacements,
 // generated columns, CHECK constraints, and incoming ENFORCED links).
@@ -806,6 +823,20 @@ func ExecuteTTLChunk(
 			stopPhase2()
 			break
 		}
+		// The old cells are compared before the write removes them from tx.
+		cleared, cerr := clearedColumns(cand, nextRow, opts.ColTTLs, look)
+		if cerr != nil {
+			rowAcct.Release()
+			sp.Rollback()
+			stop, errRes, retErr := handlePhase2Err(cand, cerr)
+			if retErr != nil {
+				return errRes, retErr
+			}
+			if stop {
+				break
+			}
+			continue
+		}
 		nextCopy := nextRow
 		if aerr := rowwrite.ApplyRow(tx, rowAcct, &t, "the row that table TTL updates", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), New: &nextCopy, N: 0}); aerr != nil {
 			rowAcct.Release()
@@ -823,14 +854,6 @@ func ExecuteTTLChunk(
 		sp.Commit()
 		wroteTable = true
 		phase2WriteBytes += rowWrite
-		var cleared []string
-		oldVals := cand.old.Values()
-		for _, colIdx := range cand.expiredCols {
-			ct := opts.ColTTLs[colIdx]
-			if !types.SameStoredValue(oldVals[ct.Pos], nextRow.Values[ct.Pos]) {
-				cleared = append(cleared, ct.Name)
-			}
-		}
 		delta := int64(len(nextRow.Key())+len(nextRow.Value())) - int64(cand.size)
 		applied = append(applied, TTLAppliedRow{
 			PK:          cand.pk,

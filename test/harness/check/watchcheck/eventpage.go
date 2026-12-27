@@ -299,6 +299,16 @@ func mergedCatalogAt(tl *RawTimeline, sid ids.ShardID, atLSN logentry.LSN, refLS
 	return pt, hasPt, refPt, hasRef
 }
 
+type mapCellLookup map[string][]byte
+
+func (l mapCellLookup) Lookup(key []byte) ([]byte, bool, error) {
+	v, ok := l[string(key)]
+	if !ok {
+		return nil, false, nil
+	}
+	return v, true, nil
+}
+
 func buildEvalState(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, layout sqlmodel.TenantLayout) (*sqlmodel.Catalog, *sqlmodel.State, error) {
 	cat := sqlmodel.NewCatalog(layout)
 	registerTables := func(p TimelinePoint, sharedOnly bool) error {
@@ -364,7 +374,7 @@ func buildEvalState(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bo
 			if err != nil {
 				return fmt.Errorf("decode row of table %d: %w", tbl.ID, err)
 			}
-			kv, err := stored.Row(nil, codec.Every())
+			kv, err := stored.Row(mapCellLookup(p.kvAfter), codec.Every())
 			if err != nil {
 				return fmt.Errorf("decode row of table %d: %w", tbl.ID, err)
 			}

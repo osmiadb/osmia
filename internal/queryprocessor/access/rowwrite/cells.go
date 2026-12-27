@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 type cellPut struct {
@@ -104,6 +105,13 @@ func (cw *changeWriter) cells(
 			if _, stillMarked := findMark(newMarks, om.ColumnID); stillMarked {
 				continue
 			}
+			_, live := cw.t.Def.ColumnIndex(om.ColumnID)
+			if live && defectOn(testport.DefectCellKeptOnShrink) {
+				continue
+			}
+			if !live && defectOn(testport.DefectCellKeptAfterDropColumn) {
+				continue
+			}
 		}
 		oldCK, err := rowvalue.CellKey(oldKey, uint32(om.ColumnID))
 		if err != nil {
@@ -114,7 +122,7 @@ func (cw *changeWriter) cells(
 	newCells := c.New.Cells()
 	for _, nm := range newMarks {
 		om, hadOld := findMark(oldMarks, nm.ColumnID)
-		if !moves && hadOld && om.EncodedLength == nm.Mark.EncodedLength && om.SHA256 == nm.Mark.SHA256 {
+		if !moves && hadOld && om.EncodedLength == nm.Mark.EncodedLength && (defectOn(testport.DefectCellComparedByLength) || om.SHA256 == nm.Mark.SHA256) {
 			continue
 		}
 		newCK, err := rowvalue.CellKey(newKey, uint32(nm.ColumnID))

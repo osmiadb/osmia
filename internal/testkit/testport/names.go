@@ -183,6 +183,10 @@ const (
 	DefectTableTTLSkipFenceCheck              = "tablettl_skip_fence_check"
 	DefectTableTTLIgnoreBackgroundPaused      = "tablettl_ignore_background_paused"
 	DefectHistoryDropSkipsLimited             = "history_drop_skips_limited"
+	DefectCellKeptOnShrink                    = "cell_kept_on_shrink"
+	DefectCellKeptAfterDropColumn             = "cell_kept_after_drop_column"
+	DefectCellComparedByLength                = "cell_compared_by_length"
+	DefectCellLostByBuildAgain                = "cell_lost_by_build_again"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"

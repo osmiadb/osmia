@@ -2,23 +2,29 @@ package backupcheck_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -827,4 +833,114 @@ func TestCheckRestoreWithPrefix(t *testing.T) {
 			t.Fatalf("violations = %+v, want OP-2 shared_read_write restored database mismatch", vs)
 		}
 	})
+}
+
+func TestCheckPreSendReportsRestoredRowCellDefects(t *testing.T) {
+	fx := newPreSendFixture(t)
+	def := catalog.NewTable(91)
+	def.Shared = true
+	pk := mustCol(t, def, "id", types.Of(types.Int64))
+	bodyCol := mustCol(t, def, "body", types.Of(types.Bytes))
+	if err := def.SetPrimaryKey("pk", []catalog.ColumnID{pk}); err != nil {
+		t.Fatal(err)
+	}
+	rk, err := codec.Table{Def: def}.RowKey([]types.Value{types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("r"), 600)
+	badPayload := bytes.Clone(payload)
+	badPayload[0] ^= 0xff
+	mark := rowvalue.Mark{
+		EncodedLength: uint64(len(payload)),
+		MemorySize:    uint64(types.ValueSlotBytes + len(payload)),
+		SHA256:        sha256.Sum256(payload),
+	}
+	rv := rowvalue.EncodeMarkField(rowvalue.AppendRowIDPrefix(nil, 1), uint32(bodyCol), mark)
+	ck, err := rowvalue.CellKey(rk, uint32(bodyCol))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		muts    []logentry.Mutation
+		wantErr string
+	}{
+		{
+			name: "clean",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: rk, Value: rv},
+				logentry.TablePut{Key: ck, Value: payload},
+			},
+		},
+		{
+			name:    "missing cell",
+			muts:    []logentry.Mutation{logentry.TablePut{Key: rk, Value: rv}},
+			wantErr: "missing row_cell " + hex.EncodeToString(ck),
+		},
+		{
+			name:    "orphan cell",
+			muts:    []logentry.Mutation{logentry.TablePut{Key: ck, Value: payload}},
+			wantErr: "orphan row_cell " + hex.EncodeToString(ck),
+		},
+		{
+			name: "wrong bytes",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: rk, Value: rv},
+				logentry.TablePut{Key: ck, Value: badPayload},
+			},
+			wantErr: "row_cell " + hex.EncodeToString(ck) + " SHA-256 mismatch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := statemachine.Open(vfs.NewMem(), "restored", statemachine.Options{
+				Tables:  kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+				Streams: stream.Options{Timeline: stream.InspectMode{}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cerr := m.Close(); cerr != nil {
+					t.Errorf("Close: %v", cerr)
+				}
+			}()
+			muts := append([]logentry.Mutation{
+				mustDescPut(t, def),
+				mustNamePut(t, "big_docs", catalog.NameTarget{Kind: catalog.KindTable, ID: def.ID}),
+			}, tc.muts...)
+			enc, err := logentry.EncodeEntry(logentry.Entry{
+				LSN:        1,
+				LeaderTime: fx.t0,
+				Mutations:  muts,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(1, enc); err != nil {
+				t.Fatal(err)
+			}
+			f := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
+				Layout:   fx.layout,
+				Restored: []*statemachine.Machine{m},
+				Findings: f,
+			}); err != nil {
+				t.Fatalf("CheckPreSend: %v", err)
+			}
+			vs := f.Violations()
+			if tc.wantErr == "" {
+				if len(vs) != 0 {
+					t.Fatalf("CheckPreSend violations = %+v, want none", vs)
+				}
+				return
+			}
+			if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+				return v.Invariant == "OP-2" && strings.Contains(v.Message, tc.wantErr)
+			}) {
+				t.Fatalf("CheckPreSend violations = %+v, want OP-2 containing %q", vs, tc.wantErr)
+			}
+		})
+	}
 }

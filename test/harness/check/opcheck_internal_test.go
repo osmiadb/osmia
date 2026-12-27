@@ -91,6 +91,27 @@ func TestCheckOnlineChangesReportsARewriteOfRows(t *testing.T) {
 	}
 }
 
+func TestCheckOnlineChangesReportsRowCellWrites(t *testing.T) {
+	cellPrefix, err := tablekey.RowCellPrefix(41, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cellKey := append(cellPrefix, 1, 2)
+	put := logentry.TablePut{Key: cellKey, Value: []byte("c")}
+	del := logentry.TableDelete{Key: cellKey}
+	span := tablekey.RowCellGroupSpan(41)
+	rng := logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, []logentry.Mutation{rng}, nil), alterOps(), nil), "OP-1", "deletes the range")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{put}), alterOps(), nil), "OP-1", "writes the row")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{del}), alterOps(), nil), "OP-1", "deletes the row")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rng}), alterOps(), nil), "OP-1", "deletes the range", "whose definition stays")
+	drop := logentry.TableDelete{Key: catalog.DescriptorKey(41)}
+	if vs := CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{drop, rng}), alterOps(), nil); len(vs) > 0 {
+		t.Fatalf("a sync that drops the table and deletes its row_cell range: got %v, want none", vs)
+	}
+}
+
 // straddleOps returns the history of a Transaction of the kind kind across
 // the DROP COLUMN of the same worker, which ends with the outcome and the
 // reason, and of the change, which ends with drop.

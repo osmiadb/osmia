@@ -218,6 +218,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.WatchCompletionSceneNames(), "the M34 Watch oracle checks"},
 		{check.JobServerSceneNames(), "the M35 Job server hooks"},
 		{check.JobCompletionSceneNames(), "the M35 Job oracle checks"},
+		{check.CellSceneNames(), "the external cells"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

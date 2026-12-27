@@ -419,6 +419,12 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	}
 	stmts := c.probes.Statements()
 	markers := d.Markers
+	cellScenes := txmodel.CheckCells(c.model, ch, func(inv, format string, args ...any) {
+		c.findings.AddViolation(inv, "the committed entry at LSN %d "+format, append([]any{cm.LSN}, args...)...)
+	})
+	for _, name := range slices.Sorted(maps.Keys(cellScenes)) {
+		c.findings.RecordScene(name, cellScenes[name])
+	}
 	var (
 		jobCommit  txmodel.JobCommit
 		isJobEntry bool

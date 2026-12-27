@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -396,6 +397,14 @@ func describeTenantOf(tn keyspace.Tenant) string {
 	return "of no tenant"
 }
 
+type viewLookup struct {
+	v *statemachine.View
+}
+
+func (l viewLookup) Lookup(key []byte) ([]byte, bool, error) {
+	return l.v.Get(key)
+}
+
 // checkFileRow checks the row r of a .cpart file, which a reader takes,
 // against the row of the KV Store with its key: the row exists with the
 // Row ID of r, and each column that the file holds has the value of the
@@ -418,14 +427,14 @@ func checkFileRow(v *statemachine.View, tbl codec.Table, t *colTenantState, r *f
 		got, ok := r.values[uint64(c.ID)]
 		vt := c.Type.ValueType()
 		if ok && projectedKind(vt.Kind()) == got.kind && uint8(vt.Scale()) == got.scale {
-			nb.Compare(i)
+			nb.Value(i)
 		}
 	}
 	st, err := tbl.DecodeStored(key, value)
 	if err != nil {
 		return false, err
 	}
-	kv, err := st.Row(nil, nb.Build())
+	kv, err := st.Row(viewLookup{v: v}, nb.Build())
 	if err != nil {
 		return false, err
 	}
@@ -455,7 +464,7 @@ func checkFileRow(v *statemachine.View, tbl codec.Table, t *colTenantState, r *f
 		}
 	}
 	if sized {
-		if want := uint32(account.RowMemorySize(len(key)+len(value), row)); r.kvBytes != want {
+		if want := uint32(account.RowMemorySize(int(rowvalue.CountedSize(key, value)), row)); r.kvBytes != want {
 			add("CL-1", "a .cpart file holds the size %d of the row %d of the tenant %s, whose row in the KV Store has the size %d", r.kvBytes, r.rowID, describeTenantOf(t.tn), want)
 		}
 	}
@@ -705,15 +714,19 @@ func encodeAgain(v *statemachine.View, tbl codec.Table, def *catalog.Table, f fi
 		if err != nil {
 			return false, err
 		}
-		kv, err := st.Row(nil, codec.NewNeed(len(tbl.Def.Columns)).Compares(pos).Build())
+		kv, err := st.Row(viewLookup{v: v}, codec.NewNeed(len(tbl.Def.Columns)).Values(pos).Build())
 		if err != nil {
 			return false, err
 		}
 		row := kv.Values()
 		r.EncTenant, r.RowID, r.PK = []byte(fr.enc), ids.RowID(fr.rowID), fr.pk
-		r.KVBytes = uint32(account.RowMemorySize(len(key)+len(value), row))
+		r.KVBytes = uint32(account.RowMemorySize(int(rowvalue.CountedSize(key, value)), row))
 		r.Values = r.Values[:0]
 		for j, c := range cols {
+			if m, isMark := st.Mark(ids.ColumnID(c.ID)); isMark && c.Kind == colpart.KindString && m.HasPrefix {
+				r.Values = append(r.Values, colpart.Value{Oversized: true, String: slices.Clone(m.StringPrefix[:])})
+				continue
+			}
 			cv, err := columnarValue(row[pos[j]], c.Kind, c.Scale)
 			if err != nil {
 				return false, err

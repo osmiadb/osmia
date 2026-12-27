@@ -120,6 +120,10 @@ func (v *preSendVerifier) ingestRestored(m *statemachine.Machine) error {
 	if v.restObs == nil {
 		v.restObs = newObservedBackupState()
 	}
+	tables, _ := m.Layers()
+	if err := codec.VerifyRowCells(tables.Scan, tables.Get); err != nil {
+		return err
+	}
 	return v.restObs.ingestMachine(v.cat, v.layout, m)
 }
 

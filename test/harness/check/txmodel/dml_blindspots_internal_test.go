@@ -256,6 +256,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 				Deletes:        nil,
 				Other:          nil,
 				DeletedRows:    nil,
+				Cells:          nil,
 				Records:        nil,
 				RecordDeletes:  nil,
 				Ranges:         ranges,

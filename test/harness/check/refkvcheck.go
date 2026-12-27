@@ -111,6 +111,7 @@ func CheckRefKV(dir string, global history.Model, globalLSN logentry.LSN) (vs []
 	}); err != nil {
 		return nil, false, fmt.Errorf("read the projection of the SHARED tables: %w", err)
 	}
+	vs = append(vs, checkRefKVRowCells(got, globalLSN)...)
 	var missing, extra, differ []string
 	for _, k := range slices.Sorted(maps.Keys(want)) {
 		v, ok := got[k]

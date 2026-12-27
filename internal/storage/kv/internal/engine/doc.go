@@ -149,8 +149,10 @@
 //
 // Close runs the steps itself, in the goroutine of its caller, after the
 // step that runs, until each batch is durable: the flushes, and the steps
-// that the order puts before a flush when level 0 is full. A frozen memtable for which
-// the order has no step is a defect, which breaks the engine. Then Close
+// that are not optional and that the order puts before a flush when level 0
+// is full. It runs no step of an optional row, so no such step takes the room
+// that a flush needs. A frozen memtable for which the order has no step is a
+// defect, which breaks the engine. Then Close
 // closes the manifest and the open files. Step and Close take turns, so the
 // owner may stop its goroutine before Close or not.
 //

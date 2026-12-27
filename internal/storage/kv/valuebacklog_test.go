@@ -2,6 +2,8 @@ package kv_test
 
 import (
 	"bytes"
+	"maps"
+	"slices"
 	"testing"
 	"testing/synctest"
 
@@ -33,7 +35,8 @@ func TestValueBacklogZeroFreeRunUntilQuietNoSpin(t *testing.T) {
 		s, ex, _ := openOwned(t, fsys, f, nil)
 
 		// Write vf1 with 1 live key ("k/0000", 1 KiB) and 1 large overwritten key
-		// ("k/0001", 4 MiB) in one value file (> 2 MiB free space below).
+		// ("k/0001", 4 MiB) in one value file (more than 4 MiB, above the 2 MiB of
+		// free space below).
 		liveVal := bytes.Repeat([]byte("a"), 1024)
 		deadVal1 := bytes.Repeat([]byte("d"), 4<<20)
 		deadVal2 := bytes.Repeat([]byte("e"), 2<<20)
@@ -46,7 +49,7 @@ func TestValueBacklogZeroFreeRunUntilQuietNoSpin(t *testing.T) {
 		if err := s.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		// Write vf2 (70 KiB dead) so unref exceeds ref + 64 KiB once merged.
+		// Write vf2 (2 MiB dead) so unref exceeds ref + 4 MiB once merged.
 		b2 := &kv.Batch{}
 		b2.Set([]byte("b/0000"), deadVal2)
 		if err := s.Write(b2); err != nil {
@@ -66,8 +69,8 @@ func TestValueBacklogZeroFreeRunUntilQuietNoSpin(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Add a 4th tiny run so the next flush triggers RowMergeLevel0 (small),
-		// pushing unref > ref + 64 KiB, while 16 KiB free blocks RowValueBacklog
-		// on vf1 (~32 KiB) so RowValueBacklog gives way to the tiny flush.
+		// pushing unref > ref + 4 MiB, while 2 MiB free blocks RowValueBacklog
+		// on vf1 (more than 4 MiB) so RowValueBacklog gives way to the tiny flush.
 		b4 := &kv.Batch{}
 		b4.Set([]byte("c/0000"), []byte("1"))
 		if err := s.Write(b4); err != nil {
@@ -113,6 +116,77 @@ func TestValueBacklogZeroFreeRunUntilQuietNoSpin(t *testing.T) {
 		got, ok, err := s.Get([]byte("k/0000"))
 		if err != nil || !ok || !bytes.Equal(got, liveVal) {
 			t.Fatalf("Get(k/0000) = (%d bytes, %t, %v), want live payload", len(got), ok, err)
+		}
+	})
+}
+
+// TestValueBacklogCloseFlushesWithoutOptionalRows verifies that Close of a
+// store with a partly-live value file that RowValueBacklog chooses, and a
+// waiting batch, on a disk whose free space holds the flush but not the
+// rewrite of that file, returns nil and keeps the batch.
+func TestValueBacklogCloseFlushesWithoutOptionalRows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := newEnforcingSpaceFS(1 << 40)
+		f := base.LoadFixed(0)
+		f.LargeValueThreshold = 256
+		f.ValueSplitMin = 1 << 10
+		f.ValueFileSizeTarget = 512 << 10 // 8 * 512 KiB = 4 MiB backlog slack
+		// The merge of level 0 waits for a fifth run, so no step before Close
+		// rewrites a value file.
+		f.Level0MergeRuns = 2
+		f.Level0RunsMax = 4
+		f.MemtableSize = 8 << 20
+		s, ex, _ := openOwnedBroken(t, fsys, f, nil)
+		write := func(sets map[string][]byte) {
+			t.Helper()
+			b := &kv.Batch{}
+			for _, k := range slices.Sorted(maps.Keys(sets)) {
+				b.Set([]byte(k), sets[k])
+			}
+			if err := s.Write(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		flushed := func(sets map[string][]byte) {
+			t.Helper()
+			write(sets)
+			if err := s.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// vf1 holds 400 KiB live and 6 MiB that the third flush overwrites.
+		live := bytes.Repeat([]byte("a"), 400<<10)
+		flushed(map[string][]byte{"k/0000": live, "k/0001": bytes.Repeat([]byte("d"), 6<<20)})
+		flushed(map[string][]byte{"b/0000": bytes.Repeat([]byte("e"), 2<<20)})
+		flushed(map[string][]byte{"k/0001": []byte("x"), "b/0000": []byte("x")})
+		flushed(map[string][]byte{"c/0000": []byte("1")})
+		// The flush of the fifth run runs, and the rewrite of vf1 does not fit.
+		fsys.set(2 << 20)
+		write(map[string][]byte{"c/0001": []byte("2")})
+		if err := s.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if s.Unflushed() {
+			t.Fatal("the fifth flush did not run")
+		}
+		if st := stats(t, s); st.ValueFiles != 2 || st.ValueGarbageBytes <= 4<<20+400<<10 {
+			t.Fatalf("setup Stats = %+v, want 2 value files and a backlog", st)
+		}
+		write(map[string][]byte{"c/0002": []byte("3")})
+		// The free space holds the flush, and not the 400 KiB that the
+		// rewrite copies.
+		fsys.set(300 << 10)
+		fsys.setEnforce(true)
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close = %v, want nil: the flush fits", err)
+		}
+		fsys.setEnforce(false)
+		reopened, _, _ := openOwned(t, fsys, f, nil)
+		for k, want := range map[string][]byte{"c/0002": []byte("3"), "k/0000": live} {
+			if got, ok, err := reopened.Get([]byte(k)); err != nil || !ok || !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s) after reopen = (%d bytes, %t, %v), want %d bytes", k, len(got), ok, err, len(want))
+			}
 		}
 	})
 }

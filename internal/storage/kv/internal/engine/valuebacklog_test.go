@@ -283,7 +283,7 @@ func TestValueBacklogNoDissolve(t *testing.T) {
 // file (1 live 256 KiB value, smallest ID under half referenced), a real data
 // file under "drop/", and a real dead value file pushing unreferenced bytes
 // past referenced + 8*ValueFileSizeTarget (32 MiB slack).
-func stageBacklogNoRoom(t *testing.T, fsys *spaceFS) (*Engine, manifest.ValueFile, base.FileName) {
+func stageBacklogNoRoom(t *testing.T, fsys *spaceFS) (*Engine, manifest.ValueFile) {
 	t.Helper()
 	f := base.LoadFixed(0)
 	f.ValueFileSizeTarget = 4 << 20 // 8 * 4 MiB = 32 MiB backlog slack
@@ -301,7 +301,6 @@ func stageBacklogNoRoom(t *testing.T, fsys *spaceFS) (*Engine, manifest.ValueFil
 		memtable.Set([]byte("a/0001"), deadPayload),
 	)
 	mustFlush(t, e)
-	dropName := e.current().Runs(0)[0].Files()[0].Name
 	if got := valueFilesOf(e); len(got) != 1 || got[0].Size < 26<<20 {
 		t.Fatalf("setup vf1 = %+v, want 1 file >= 26 MiB", got)
 	}
@@ -329,7 +328,7 @@ func stageBacklogNoRoom(t *testing.T, fsys *spaceFS) (*Engine, manifest.ValueFil
 	if len(vfs) != 2 || vfs[0].ReferencedBytes != 256<<10 || vfs[1].ReferencedBytes != 0 {
 		t.Fatalf("value files after merge = %+v, want vf1 ref=256 KiB and vf2 ref=0", vfs)
 	}
-	return e, vfs[0], dropName
+	return e, vfs[0]
 }
 
 func TestValueBacklogNoRoomGiveWay(t *testing.T) {
@@ -342,7 +341,7 @@ func TestValueBacklogNoRoomGiveWay(t *testing.T) {
 				statfsReads++
 				return orig(base, path)
 			}
-			e, vf1, _ := stageBacklogNoRoom(t, fsys)
+			e, vf1 := stageBacklogNoRoom(t, fsys)
 			// Freeze a memtable holding a DROP range delete.
 			mustWrite(t, e, "", memtable.DeleteRange(keyRange("drop/", "drop0")))
 			if err := e.Freeze(); err != nil {
@@ -399,7 +398,7 @@ func TestValueBacklogNoRoomGiveWay(t *testing.T) {
 			statfsReads++
 			return orig(base, path)
 		}
-		e, vf1, _ := stageBacklogNoRoom(t, fsys)
+		e, vf1 := stageBacklogNoRoom(t, fsys)
 		// Add two tiny L0 runs so RowMergeLevel0 holds when optional rows are skipped.
 		for i := range 2 {
 			addRun(t, e, []base.Item{val(fmt.Sprintf("m/%d", i), "x")})
@@ -484,5 +483,45 @@ func TestValueBacklogUrgentPriority(t *testing.T) {
 				t.Fatalf("StepIfRoom = %+v, want RowUrgent ahead of RowValueBacklog (target=%s)", r, targetName)
 			}
 		})
+	}
+}
+
+// TestValueBacklogCloseFlushesWithoutOptionalRows verifies that Close on a
+// disk whose free space holds the flush, but not the rewrite of the value
+// file that RowValueBacklog chooses, makes the waiting batch durable.
+func TestValueBacklogCloseFlushesWithoutOptionalRows(t *testing.T) {
+	fsys := newSpaceFS(1 << 40)
+	e, vf1 := stageBacklogNoRoom(t, fsys)
+	mustWrite(t, e, "closed", memtable.DeleteRange(keyRange("drop/", "drop0")))
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	fm, cur, _, dense, err := e.versions.stepSnapshot()
+	if err != nil || fm == nil {
+		t.Fatalf("stepSnapshot = (%v, %v), want frozen memtable", fm, err)
+	}
+	st := nextStepWith(cur, true, e.tick(), false, &e.fixed, dense, true)
+	if st.row != RowValueBacklog || st.value != vf1.ID {
+		t.Fatalf("first choice = %+v, want RowValueBacklog on vf %d", st, vf1.ID)
+	}
+	valIn, valCuts := e.inputOf(cur, st, fm)
+	flushIn, flushCuts := e.inputOf(cur, step{kind: StepFlush, row: RowFlush}, fm)
+	free := uint64(boundOf(&e.fixed, flushIn, flushCuts))
+	if valMay := uint64(boundOf(&e.fixed, valIn, valCuts)); valMay <= free || vf1.ReferencedBytes <= free {
+		t.Fatalf("the rewrite may write %d and copies %d live bytes, want more than the %d free bytes", valMay, vf1.ReferencedBytes, free)
+	}
+	fsys.set(free)
+	fsys.setEnforce(true)
+	if err := e.Close(); err != nil {
+		t.Fatalf("Close = %v, want nil: the flush fits", err)
+	}
+	fsys.setEnforce(false)
+	f := e.fixed
+	reopened := mustOpen(t, options(fsys, f, nil))
+	if rec, err := reopened.DurableApplied(); err != nil || string(rec) != "closed" {
+		t.Fatalf("DurableApplied after reopen = (%q, %v), want %q", rec, err, "closed")
+	}
+	if _, found, err := reopened.Get([]byte("drop/0000")); err != nil || found {
+		t.Fatalf("drop/0000 after reopen = (%t, %v), want deleted", found, err)
 	}
 }

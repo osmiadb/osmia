@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 )
 
 // RangeDeletionsLast returns a copy of b in which each delete of a range
@@ -69,6 +70,9 @@ func (s *EngineStore) Executor() *background.Executor { return s.executor }
 
 // Fixed returns the fixed values of the Store.
 func (s *EngineStore) Fixed() base.Fixed { return s.fixed }
+
+// NextPlan returns the plan of the next step of the storage engine of s.
+func NextPlan(s *EngineStore) (engine.Plan, error) { return s.e.Plan() }
 
 // TestClock is a clock that a test moves. It moves only when the test moves
 // it. It is safe for concurrent use.

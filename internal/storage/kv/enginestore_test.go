@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -656,5 +657,158 @@ func TestNoRoomFlushFallbackRetryPacing(t *testing.T) {
 		if err != nil || string(rec) != "batch 500" {
 			t.Fatalf("after space returned, DurableApplied = (%q, %v), want %q", rec, err, "batch 500")
 		}
+	})
+}
+
+// stageValueBacklog opens a store on the Pool pool, on a disk that holds its
+// flushes and merges but not the rewrite of its one value file, which has
+// 1 KiB live and 6 MiB dead with a backlog slack of 4 MiB. It returns when
+// the next step of the storage engine is that rewrite, no frozen memtable
+// waits, and each pace of the setup ended. The function pass runs at the
+// start of each pass of the stage of the flushes.
+func stageValueBacklog(t *testing.T, pool *kv.Pool, f base.Fixed, pass func(*kv.EngineStore)) (*kv.EngineStore, *spaceFS, *background.Executor, *clock.Virtual) {
+	t.Helper()
+	fsys := newSpaceFS(1 << 40)
+	v := clock.NewVirtual(clock.Real{})
+	start := v.Freeze().Now
+	ex := backgroundtest.New(t, v)
+	tl := kv.LiveTimeline{
+		ID:     kv.TimelineID{1},
+		Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+		WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+	}
+	var s *kv.EngineStore
+	o := kv.WithFlushPass(kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex, Pool: pool}, func() { pass(s) })
+	s, err := kv.OpenWith(fsys, "kv", o, &f)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	set := func(key string, value []byte) {
+		t.Helper()
+		var b kv.Batch
+		b.Set([]byte(key), value)
+		write(t, s, &b)
+	}
+	var b kv.Batch
+	b.Set([]byte("k/0000"), bytes.Repeat([]byte("l"), 1<<10))
+	b.Set([]byte("k/0001"), bytes.Repeat([]byte("d"), 6<<20))
+	write(t, s, &b)
+	flush(t, s)
+	for _, key := range []string{"k/0001", "c/0000", "c/0001"} {
+		set(key, []byte("x"))
+		flush(t, s)
+	}
+	// The fifth flush waits for the merge of the four runs, which leaves the
+	// 6 MiB dead.
+	fsys.set(2 << 20)
+	set("c/0002", []byte("x"))
+	if err := s.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	backgroundtest.RunFor(t, ex, v, time.Minute)
+	if st := stats(t, s); s.Unflushed() || st.ValueFiles != 1 || st.ValueGarbageBytes != 6<<20 {
+		t.Fatalf("setup Stats = %+v, unflushed %t, want one value file with 6 MiB dead", st, s.Unflushed())
+	}
+	return s, fsys, ex, v
+}
+
+// TestTheStorePacesTheRewriteOfAValueBacklog verifies the pace of the rewrite
+// of a value file that the backlog of dead value bytes asks for. With no
+// frozen memtable it is not urgent: it waits for the pace of the Pool, and
+// the Pool takes the pace of its bytes. While a frozen memtable waits, it
+// runs with no wait, and the Pool takes the pace of its bytes too.
+func TestTheStorePacesTheRewriteOfAValueBacklog(t *testing.T) {
+	fixed := func() base.Fixed {
+		f := pacedFixed()
+		f.LargeValueThreshold = 256
+		f.ValueSplitMin = 1 << 10
+		f.ValueFileSizeTarget = 512 << 10 // 8 * 512 KiB = 4 MiB backlog slack
+		f.Level0MergeRuns = 2
+		f.Level0RunsMax = 4
+		f.MemtableSize = 8 << 20
+		return f
+	}
+	// The Pool owes a pace of 10 seconds, at 1 MiB/s.
+	const owed = 10 * time.Second
+	// claim returns the wait that the Pool asks of a step that is not urgent.
+	claim := func(pool *kv.Pool, ex *background.Executor) (bool, time.Duration) {
+		turn := pool.Turn(func() {})
+		defer turn.Leave()
+		return turn.Claim(ex.Elapsed())
+	}
+	t.Run("unfrozen", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := fixed()
+			pool := newPool(t, f)
+			s, fsys, ex, v := stageValueBacklog(t, pool, f, func(*kv.EngineStore) {})
+			if p, err := kv.NextPlan(s); err != nil || p.Frozen || p.Urgent {
+				t.Fatalf("Plan = (%+v, %v), want a step that is not urgent", p, err)
+			}
+			// The rewrite renames its new value file into place. The time of that
+			// call is the time of the step on the clock of the paces.
+			var ranAt atomic.Int64
+			fsys.OnRename = func(base vfs.FS, oldname, newname string) error {
+				if strings.HasSuffix(newname, ".value") {
+					ranAt.Store(int64(ex.Elapsed()))
+				}
+				return base.Rename(oldname, newname)
+			}
+			due := ex.Elapsed() + owed
+			kv.ChargePool(pool, ex.Elapsed(), 10<<20)
+			fsys.set(1 << 40)
+			backgroundtest.RunFor(t, ex, v, owed)
+			if got := stats(t, s).ValueGarbageBytes; got != 0 {
+				t.Fatalf("at the end of the pace of the Pool, ValueGarbageBytes = %d, want the file rewritten", got)
+			}
+			if at := time.Duration(ranAt.Load()); at < due {
+				t.Fatalf("the rewrite ran at %s, want not before %s, the end of the pace of the Pool", at, due)
+			}
+			if ok, rest := claim(pool, ex); ok || rest <= 0 {
+				t.Fatalf("after the rewrite, Claim = (%t, %s), want a wait for the pace of its bytes", ok, rest)
+			}
+		})
+	})
+	t.Run("frozen", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := fixed()
+			pool := newPool(t, f)
+			var plans []bool
+			record := false
+			s, fsys, ex, _ := stageValueBacklog(t, pool, f, func(s *kv.EngineStore) {
+				if !record {
+					return
+				}
+				p, err := kv.NextPlan(s)
+				if err != nil {
+					t.Errorf("Plan: %v", err)
+				}
+				plans = append(plans, p.Frozen && p.Urgent)
+			})
+			due := ex.Elapsed() + owed
+			kv.ChargePool(pool, ex.Elapsed(), 10<<20)
+			fsys.set(1 << 40)
+			record = true
+			var b kv.Batch
+			b.Set([]byte("c/0003"), []byte("x"))
+			write(t, s, &b)
+			if err := s.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if len(plans) == 0 || !plans[0] {
+				t.Fatalf("the passes of the stage saw the plans %v, want an urgent plan of a frozen memtable", plans)
+			}
+			if st := stats(t, s); st.ValueGarbageBytes != 0 || s.Unflushed() {
+				t.Fatalf("with a pace of the Pool that runs, Stats = %+v, unflushed %t, want the rewrite and the flush with no wait", st, s.Unflushed())
+			}
+			if ok, rest := claim(pool, ex); ok || ex.Elapsed()+rest <= due {
+				t.Fatalf("after the rewrite, Claim = (%t, %s), want a wait past %s, the end of the pace owed before it", ok, rest, due)
+			}
+		})
 	})
 }

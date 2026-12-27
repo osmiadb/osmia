@@ -21,7 +21,7 @@ func TestNoValueRowDisablesValueBacklog(t *testing.T) {
 
 func TestValueBacklogNoRoomHookSeesScanBeforeFlush(t *testing.T) {
 	fsys := newSpaceFS(1 << 40)
-	e, vf1, _ := stageBacklogNoRoom(t, fsys)
+	e, vf1 := stageBacklogNoRoom(t, fsys)
 	mustWrite(t, e, "", memtable.DeleteRange(keyRange("drop/", "drop0")))
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestValueBacklogNoRoomHookSeesScanBeforeFlush(t *testing.T) {
 
 func TestValueBacklogNoRoomFreezeDuringScanRespectsWhileUnfrozen(t *testing.T) {
 	fsys := newSpaceFS(1 << 40)
-	e, vf1, _ := stageBacklogNoRoom(t, fsys)
+	e, vf1 := stageBacklogNoRoom(t, fsys)
 	var hooked bool
 	setHook(t, &onLiveScanned, func() {
 		if hooked {

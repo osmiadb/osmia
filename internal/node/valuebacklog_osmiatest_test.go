@@ -176,9 +176,35 @@ func isClosedCh(ch <-chan struct{}) bool {
 	}
 }
 
+// maxWakeups is the most wake-ups of one writer of
+// TestValueBacklogGateWakeups: one for the flush of each of the two memtables
+// that hold the room of the Pool, the frozen one and the active one. With no
+// unapplied byte, the gate opens after each flush, also when the Pool has no
+// room after it, so the writer may wake and be refused once.
+const maxWakeups = 2
+
+// refusedAfterWakeups returns an error when the gate refused the writer id
+// after it woke the writer maxWakeups times. The writer then ends, so that it
+// does not wait on a channel that the test reads no more.
+func refusedAfterWakeups(id int, wakeups int64) error {
+	if wakeups >= maxWakeups {
+		return fmt.Errorf("writer %d: the gate refused it after %d wake-ups, want at most %d", id, wakeups, maxWakeups)
+	}
+	return nil
+}
+
+// checkWakeups checks that the writer id woke at most maxWakeups times, and
+// retried at most once more than it woke.
+func checkWakeups(t *testing.T, id int, retries, wakeups int64) {
+	t.Helper()
+	if wakeups > maxWakeups || retries > wakeups+1 {
+		t.Fatalf("writer %d: retries = %d, wakeups = %d, want wakeups <= %d and retries <= wakeups + 1", id, retries, wakeups, maxWakeups)
+	}
+}
+
 // TestValueBacklogGateWakeups verifies that while writers wait at
 // journal/gate.Gate behind a flush delayed by RowValueBacklog, every wake-up
-// path wakes the writers promptly with retries <= wakeups + 1.
+// path wakes each writer promptly, at most maxWakeups times.
 func TestValueBacklogGateWakeups(t *testing.T) {
 	const writers = 2
 
@@ -193,6 +219,9 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 					if !rejected {
 						env.g.Applied(64)
 						return nil
+					}
+					if err := refusedAfterWakeups(id, wakeups[id].Load()); err != nil {
+						return err
 					}
 					retries[id].Add(1)
 					env.g.Press()
@@ -213,9 +242,7 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 				t.Fatal(err)
 			}
 			for id := range writers {
-				if r, w := retries[id].Load(), wakeups[id].Load(); r > w+1 {
-					t.Fatalf("writer %d: retries = %d, wakeups = %d, want retries <= wakeups + 1", id, r, w)
-				}
+				checkWakeups(t, id, retries[id].Load(), wakeups[id].Load())
 			}
 			if err := env.s.Close(); err != nil {
 				t.Fatal(err)
@@ -243,6 +270,9 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 					}
 					ch := full.Opened
 					observedOpened.CompareAndSwap(nil, &ch)
+					if err := refusedAfterWakeups(id, wakeups[id].Load()); err != nil {
+						return err
+					}
 					retries[id].Add(1)
 					env.g.Press()
 					woke := make(chan struct{}, 2)
@@ -282,9 +312,7 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 				t.Fatalf("writer err = %v, want context.Canceled", err)
 			}
 			for id := range writers {
-				if r, w := retries[id].Load(), wakeups[id].Load(); r > w+1 {
-					t.Fatalf("writer %d: retries = %d, wakeups = %d, want retries <= wakeups + 1", id, r, w)
-				}
+				checkWakeups(t, id, retries[id].Load(), wakeups[id].Load())
 			}
 			if err := env.s.Close(); err != nil {
 				t.Fatal(err)
@@ -303,6 +331,9 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 					if !rejected {
 						env.g.Applied(64)
 						return nil
+					}
+					if err := refusedAfterWakeups(id, wakeups[id].Load()); err != nil {
+						return err
 					}
 					retries[id].Add(1)
 					env.g.Press()
@@ -330,9 +361,7 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 				t.Fatal("pool.HasRoom(0) remained false after store close")
 			}
 			for id := range writers {
-				if r, w := retries[id].Load(), wakeups[id].Load(); r > w+1 {
-					t.Fatalf("writer %d: retries = %d, wakeups = %d, want retries <= wakeups + 1", id, r, w)
-				}
+				checkWakeups(t, id, retries[id].Load(), wakeups[id].Load())
 			}
 		})
 	})
@@ -348,6 +377,9 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 					if !rejected {
 						env.g.Applied(64)
 						return nil
+					}
+					if err := refusedAfterWakeups(id, wakeups[id].Load()); err != nil {
+						return err
 					}
 					retries[id].Add(1)
 					env.g.Press()
@@ -374,9 +406,7 @@ func TestValueBacklogGateWakeups(t *testing.T) {
 				t.Fatal("pool.HasRoom remained false after store broke")
 			}
 			for id := range writers {
-				if r, w := retries[id].Load(), wakeups[id].Load(); r > w+1 {
-					t.Fatalf("writer %d: retries = %d, wakeups = %d, want retries <= wakeups + 1", id, r, w)
-				}
+				checkWakeups(t, id, retries[id].Load(), wakeups[id].Load())
 			}
 		})
 	})

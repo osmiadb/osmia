@@ -14,41 +14,51 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
+	dto "github.com/prometheus/client_model/go"
 )
 
 const (
 	purgeJobUptimeLimit = 24 * time.Hour
-	purgeJobRowPadBytes = 520 << 10
-	purgeJobEvBodyBytes = 360 << 10
-	// Nine rows of 520 KiB (~4.5 MiB) ensure chunk 1 stops after row 7 or 8
-	// on the 4 MiB read cutoff, leaving a mid-table PK canary in 0x2b(0x02)
-	// when row 9 triggers a deterministic failure.
-	purgeJobSingleFailRows = 9
-	// Seventeen rows of 520 KiB (~8.6 MiB) advance the cross-tenant 0x2b(0x02)
-	// cursor across two 4 MiB read chunks before row 17 fails.
-	purgeJobCrossAdvRows = 17
+	// Keep table padding rows below the 16 KiB external row_cell and KV large
+	// value thresholds so they remain inline in table_row (0x01) without
+	// creating 0x2c cells for pj_st, pj_ct, or pj_ct_pause.
+	purgeJobInlinePadBytes = 12 << 10
+	// 360 rows of 12 KiB (~4.2 MiB) ensure chunk 1 stops on the 4 MiB read
+	// cutoff, leaving a mid-table PK canary in 0x2b(0x02) when row 360 fails.
+	purgeJobSingleFailRows = 360
+	// 720 rows of 12 KiB (~8.4 MiB) advance the cross-tenant 0x2b(0x02) cursor
+	// across two 4 MiB read chunks before row 720 fails.
+	purgeJobCrossAdvRows = 720
 	// 1030 rows exceed BackfillMaxRows (1024) regardless of external cell
 	// splitting, guaranteeing chunk 1 inside purgedTenant commits a mid-tenant
 	// 0x2b(0x02) PK cursor at row 1024.
 	purgeJobDDLRows     = 1030
 	purgeJobDDLPadBytes = 32
-	// Four rows with 360 KiB emitted payloads into a 1 MiB REJECT stream let
-	// chunk 1 commit mid-tenant while subsequent rows retry BUFFER_FULL until
-	// PAUSE JOB runs.
-	purgeJobCrossPauseRows = 4
+	// 100 rows with 12 KiB emitted payloads (~1.17 MiB) into a 1 MiB REJECT
+	// stream let chunk 1 commit mid-tenant while subsequent rows retry
+	// BUFFER_FULL until PAUSE JOB runs, keeping all rows below 16 KiB so no
+	// 0x2c row_cell keys exist.
+	purgeJobCrossPauseRows = 100
 	purgeJobDoneRows       = 3
 	purgeJobSweptRows      = 3
 	purgeJobSmallPadBytes  = 256
-	purgeJobInlinePadBytes = 12 << 10
-	// 1,600 rows of 12 KiB inline strings (~19.2 MiB) stay below the 16 KiB
-	// cell/value split thresholds so they live directly inside KV .data files
-	// and split level 6 into two .data files across DataFileSizeTarget (16 MiB),
-	// keeping each .data file at or below DataFileSlicesMax (8) after purge.
-	purgeJobSplitPadRows   = 1600
-	purgeJobKeepBatchRows  = 24
-	purgeJobRewriteStart   = 12 * time.Hour
-	purgeJobPreRewriteHold = 11 * time.Hour
-	purgeBucketCount       = 1024
+	// 700 inline 12 KiB rows (~8.2 MiB) in pj_pad_nbr push table_row (0x01)
+	// past DataFileSizeTarget (16 MiB) so level 6 splits inside 0x0108, keeping
+	// the first .data file (all baseMarkers) at 5 slices <= DataFileSlicesMax.
+	purgeJobSplitPadRows = 700
+	// 1,600 inline 12 KiB outbox_payload (0x20) events (~18.8 MiB) emitted
+	// under PAUSE OUTBOX live directly in KV .data files (below the 16 KiB
+	// LargeValueThreshold) and push the second level 6 .data file past
+	// DataFileSizeTarget so level 6 splits inside 0x20 (between 0x1f and 0x21).
+	// The third .data file starts at 0x20 and spans 0x20 (two slices across
+	// the emit-hour boundary), 0x21, 0x25, 0x28, and 0x2a (6 slices <=
+	// DataFileSlicesMax = 8), keeping 0x28, 0x2a, and 0x2b on disk until
+	// RewriteStartAge (12h).
+	purgeJobOutboxPadEvents = 1600
+	purgeJobKeepBatchRows   = 24
+	purgeJobRewriteStart    = 12 * time.Hour
+	purgeJobPreRewriteHold  = 11 * time.Hour
+	purgeBucketCount        = 1024
 )
 
 func tenantBucket(typeID uint64, id string) uint16 {
@@ -120,7 +130,7 @@ func tenantKeyPrefix(tag byte, typeID uint64, id string, extra ...byte) []byte {
 func seedPurgeRows(t *testing.T, cl *client, tn, table, kind, pkPrefix string, count int, failAt int, padByte string, padBytes int) []string {
 	t.Helper()
 	pad := strings.Repeat(padByte, padBytes)
-	batchSize := 4
+	batchSize := 32
 	if padBytes <= 1024 {
 		batchSize = 128
 	}
@@ -148,9 +158,9 @@ func seedPurgeRows(t *testing.T, cl *client, tn, table, kind, pkPrefix string, c
 func seedNeighborKeepRows(t *testing.T, cl *client, tn, prefix, sentinel string, start, count int) {
 	t.Helper()
 	note := "keep-" + sentinel
-	pad := sentinel + strings.Repeat("n", purgeJobRowPadBytes-len(sentinel))
-	for i := start; i < start+count; i += 4 {
-		end := min(i+4, start+count)
+	pad := sentinel + strings.Repeat("n", purgeJobSmallPadBytes-len(sentinel))
+	for i := start; i < start+count; i += 32 {
+		end := min(i+32, start+count)
 		steps := make([]*osmiav1.SqlStep, 0, end-i)
 		for j := i; j < end; j++ {
 			steps = append(steps, sqlStep(
@@ -176,6 +186,26 @@ func seedInlineDataSplitRows(t *testing.T, cl *client, tn, sentinel string) {
 			))
 		}
 		cl.batchIn(t, tn, steps...)
+	}
+}
+
+func seedInlineOutboxSplitEvents(t *testing.T, cl *client, tn, sentinel string) {
+	t.Helper()
+	// Keep event body strictly under 16 KiB so outbox_payload (0x20) stays
+	// inline in KV .data SST files and splits level 6 between 0x1f and 0x21,
+	// leaving the third .data file (holding 0x28/0x2a/0x2b) at 6 slices <=
+	// DataFileSlicesMax (8).
+	body := sentinel + strings.Repeat("v", purgeJobInlinePadBytes-len(sentinel))
+	for start := 0; start < purgeJobOutboxPadEvents; start += 32 {
+		end := min(start+32, purgeJobOutboxPadEvents)
+		steps := make([]*osmiav1.SqlStep, 0, end-start)
+		for range end - start {
+			steps = append(steps, sqlStep(
+				"EMIT ASYNC INTO pj_pad_out_s (body) VALUES ($p1)",
+				stringValue(body),
+			))
+		}
+		cl.emitIn(t, tn, steps...)
 	}
 }
 
@@ -234,10 +264,12 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 
 	// Phase 1: Create schema with default storage thresholds. Separate tables
 	// hold active single-tenant DML, cross-tenant UPDATE, cross-tenant DELETE,
-	// and online DDL jobs; pj_pad_nbr holds ~19 MiB of inline neighbor rows
-	// created last so level 6 splits into two .data files around 16 MiB and
-	// every .data file stays at or below DataFileSlicesMax (8) after purge,
-	// isolating the RangeDeleted rewrite at RewriteStartAge (12h).
+	// and online DDL jobs. pj_pad_nbr (0x0108) and pj_pad_out_s (outbox_payload
+	// 0x20, held under PAUSE OUTBOX) hold inline neighbor payloads below 16 KiB
+	// so level 6 splits into three .data files around 16 MiB and both files
+	// holding purged canaries or job keys stay at or below DataFileSlicesMax
+	// (8) after purge (5 and 6 slices), isolating the RangeDeleted rewrite at
+	// RewriteStartAge (12h).
 	s0 := startScaleServerAt(t, dir, false, scaleCapNone{}, base)
 	s0.cl.execDDL(t,
 		sqlStep(createTKString),
@@ -247,6 +279,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO pj_tiny_s (id, body) VALUES (id, pad)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ddl (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_pad_nbr (tn tk_string, id STRING, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		sqlStep("CREATE STREAM pj_pad_out_s (body STRING)"),
 	)
 	probeTok := fenceToken("pj-probe")
 	if got := s0.cl.executeTx(t, &osmiav1.ExecuteTxRequest{
@@ -299,25 +332,30 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		nbrKeepSeq += n
 	}
 
-	stFailPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_st", "fail", pkStFail, purgeJobSingleFailRows, purgeJobSingleFailRows, "f", purgeJobRowPadBytes)
+	stFailPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_st", "fail", pkStFail, purgeJobSingleFailRows, purgeJobSingleFailRows, "f", purgeJobInlinePadBytes)
 	seedKeep(purgeJobKeepBatchRows)
 	seedPurgeRows(t, s1.cl, purgedTenant, "pj_st", "done", pkStDone, purgeJobDoneRows, 0, "d", purgeJobSmallPadBytes)
-	ctAdvPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "adv", pkCtAdv, purgeJobCrossAdvRows, purgeJobCrossAdvRows, "c", purgeJobRowPadBytes)
+	ctAdvPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "adv", pkCtAdv, purgeJobCrossAdvRows, purgeJobCrossAdvRows, "c", purgeJobInlinePadBytes)
 	seedKeep(purgeJobKeepBatchRows)
 	seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "swept", pkCtSwept, purgeJobSweptRows, 0, "w", purgeJobSmallPadBytes)
 	ddlPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ddl", "ddl", pkDDL, purgeJobDDLRows, 0, "l", purgeJobDDLPadBytes)
 
-	// Cross-tenant PAUSED mid-tenant table: 360 KiB emitted payload per row
-	// fills the 1 MiB REJECT stream after 2 rows so chunk 2 retries BUFFER_FULL.
-	evBody := strings.Repeat("e", purgeJobEvBodyBytes)
+	// Cross-tenant PAUSED mid-tenant table: 12 KiB inline emitted payload per
+	// row fills the 1 MiB REJECT stream mid-tenant without creating 0x2c cells.
+	evBody := strings.Repeat("e", purgeJobInlinePadBytes)
 	ctPausePKs := make([]string, 0, purgeJobCrossPauseRows)
-	for i := 1; i <= purgeJobCrossPauseRows; i++ {
-		pk := fmt.Sprintf("%s-%04d", pkCtPause, i)
-		ctPausePKs = append(ctPausePKs, pk)
-		s1.cl.batchIn(t, purgedTenant, sqlStep(
-			"INSERT INTO pj_ct_pause (id, kind, flag, note, pad) VALUES ($p1, 'pause', 1, 'p', $p2)",
-			stringValue(pk), stringValue(evBody),
-		))
+	for start := 1; start <= purgeJobCrossPauseRows; start += 32 {
+		end := min(start+31, purgeJobCrossPauseRows)
+		steps := make([]*osmiav1.SqlStep, 0, end-start+1)
+		for i := start; i <= end; i++ {
+			pk := fmt.Sprintf("%s-%04d", pkCtPause, i)
+			ctPausePKs = append(ctPausePKs, pk)
+			steps = append(steps, sqlStep(
+				"INSERT INTO pj_ct_pause (id, kind, flag, note, pad) VALUES ($p1, 'pause', 1, 'p', $p2)",
+				stringValue(pk), stringValue(evBody),
+			))
+		}
+		s1.cl.batchIn(t, purgedTenant, steps...)
 	}
 
 	// Neighbor tenant rows (same bucket, sorts after purgedTenant). Keep
@@ -345,9 +383,9 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("pj_st_done processed = %d, want %d", got, purgeJobDoneRows)
 	}
 
-	// 2. Single-tenant multi-chunk job that fails on row 9 after committing
-	//    chunk 1 (keeps 0x2a FAILED, 0x2b(0x01) params canary, 0x2b(0x02)
-	//    mid-table PK canary, and 0x2b(0x03) normalized statement).
+	// 2. Single-tenant multi-chunk job that fails on the last row after
+	//    committing chunk 1 (keeps 0x2a FAILED, 0x2b(0x01) params canary,
+	//    0x2b(0x02) mid-table PK canary, and 0x2b(0x03) normalized statement).
 	out, sjStFail, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
 		Tenant: tenantKey(purgedTenant),
 		Sql:    "START JOB UPDATE pj_st SET note = $sec, flag = 10 / flag WHERE kind = 'fail'",
@@ -376,7 +414,8 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	}
 
 	// 4. Cross-tenant job that advances across 2 chunks inside purgedTenant
-	//    and fails on row 17 (keeps 0x2b(purgedTenant, 0x02) mid-tenant cursor).
+	//    and fails on the last row (keeps 0x2b(purgedTenant, 0x02) mid-tenant
+	//    cursor).
 	out, sjCtAdv, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
 		Sql: "START JOB CROSS TENANT UPDATE pj_ct SET note = 'adv-done', flag = 10 / flag WHERE kind = 'adv'",
 	})
@@ -385,8 +424,8 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	}
 	ctAdvID := sjCtAdv.GetJobId()
 	ctAdvProcessed := waitCrossTenantJobState(t, s1.cl, ctAdvID, "FAILED")["processed_rows"].GetUint64Value()
-	if ctAdvProcessed < 10 || ctAdvProcessed >= purgeJobCrossAdvRows-1 {
-		t.Fatalf("pj_ct_adv processed = %d, want 10..%d (advanced across 2+ chunks inside purgedTenant)", ctAdvProcessed, purgeJobCrossAdvRows-2)
+	if ctAdvProcessed < purgeJobCrossAdvRows/2 || ctAdvProcessed >= purgeJobCrossAdvRows-1 {
+		t.Fatalf("pj_ct_adv processed = %d, want %d..%d (advanced across 2+ chunks inside purgedTenant)", ctAdvProcessed, purgeJobCrossAdvRows/2, purgeJobCrossAdvRows-2)
 	}
 	seedKeep(purgeJobKeepBatchRows)
 
@@ -422,9 +461,13 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	if pausedAfter == 0 || pausedAfter >= purgeJobCrossPauseRows {
 		t.Fatalf("pj_ct_pause remaining purgedTenant rows = %d, want 1..%d", pausedAfter, purgeJobCrossPauseRows-1)
 	}
+	ctPauseDeleted := purgeJobCrossPauseRows - int(pausedAfter)
 	ctPauseProcessed := queryJobIDs(t, s1.cl, "", "", "SELECT * FROM system.jobs WHERE id = '"+ctPauseID+"'")[ctPauseID]["processed_rows"].GetUint64Value()
 	if ctPauseProcessed == 0 || ctPauseProcessed >= purgeJobCrossPauseRows {
 		t.Fatalf("pj_ct_pause processed_rows = %d, want 1..%d", ctPauseProcessed, purgeJobCrossPauseRows-1)
+	}
+	if ctPauseProcessed > uint64(ctPauseDeleted) {
+		t.Fatalf("pj_ct_pause processed_rows = %d exceeds deleted rows %d", ctPauseProcessed, ctPauseDeleted)
 	}
 
 	// 6. Online DDL job held at backfill_chunk_hold. Skip any empty-bucket
@@ -480,9 +523,14 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("pj_ddl processed_rows after PAUSE = %d, want 1..%d", ddlProcessed, purgeJobDDLRows-1)
 	}
 
-	// Populate pj_pad_nbr with ~19 MiB of inline neighbor rows so level 6
-	// splits into two .data files below DataFileSlicesMax (8) per file.
+	// Populate pj_pad_nbr (0x0108) and pj_pad_out_s (0x20, held under PAUSE
+	// OUTBOX) with inline neighbor payloads so level 6 splits into three .data
+	// files: file 1 holds 0x0104..0x0108 (5 slices <= 8), file 2 holds 0x0108..
+	// 0x20 with no purged markers or job keys, and file 3 holds 0x20..0x2b (6
+	// slices <= 8).
+	controlled(t, s1.cl, "PAUSE OUTBOX", true)
 	seedInlineDataSplitRows(t, s1.cl, neighbor, nbrSentinel)
+	seedInlineOutboxSplitEvents(t, s1.cl, neighbor, nbrSentinel)
 
 	// Periodic checkpoint flushes memtables and WAL before restart.
 	s1.clk.step(30 * time.Minute)
@@ -496,39 +544,24 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// level 6 before PURGE TENANT. That ensures PURGE TENANT's single flush
 	// leaves level 0 below Level0MergeRuns (2), isolating the 12h-24h rewrite.
 	s2 := startScaleServerAt(t, dir, false, scaleCapNone{}, s1Stop)
-	l0Start := gauge(t, s2.s, "osmia_storage_level0_runs")
-	cp := s2.scene(t, sceneCheckpointWritten)
-	seedNeighborKeepRows(t, s2.cl, neighbor, "Z-PJNBR-SETTLE", nbrSentinel, nbrKeepSeq, 1)
-	nbrKeepSeq++
-	s2.clk.step(30 * time.Minute)
-	if !procrunner.Until(processLimit, func() bool {
-		return s2.scene(t, sceneCheckpointWritten) > cp
-	}) {
-		t.Fatalf("s2 checkpoint 1 did not run (scene=%v, start=%v)", s2.scene(t, sceneCheckpointWritten), cp)
+	always := func(map[string]*dto.MetricFamily) bool { return true }
+	if _, ok := level0Settled(t, s2.s, processLimit, always); !ok {
+		t.Fatalf("s2 initial level 0 did not settle (l0=%v mergePending=%v)",
+			gauge(t, s2.s, "osmia_storage_level0_runs"), gauge(t, s2.s, "osmia_storage_merge_pending_bytes"))
 	}
-	procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
-	if !procrunner.Until(2*time.Second, func() bool {
-		return gauge(t, s2.s, "osmia_storage_merge_pending_bytes") == 0
-	}) {
-		t.Fatalf("s2 merge after checkpoint 1 still pending: %v", gauge(t, s2.s, "osmia_storage_merge_pending_bytes"))
-	}
-	l0After1 := gauge(t, s2.s, "osmia_storage_level0_runs")
-	if l0After1 >= l0Start {
-		cp = s2.scene(t, sceneCheckpointWritten)
+	drainLevel0(t, s2.s, "shard_2 purge test", processLimit, func(_ int) {
+		cp := s2.scene(t, sceneCheckpointWritten)
 		seedNeighborKeepRows(t, s2.cl, neighbor, "Z-PJNBR-SETTLE", nbrSentinel, nbrKeepSeq, 1)
 		nbrKeepSeq++
 		s2.clk.step(30 * time.Minute)
 		if !procrunner.Until(processLimit, func() bool {
-			return s2.scene(t, sceneCheckpointWritten) > cp &&
-				gauge(t, s2.s, "osmia_storage_level0_runs") <= l0Start &&
-				gauge(t, s2.s, "osmia_storage_merge_pending_bytes") == 0
+			return s2.scene(t, sceneCheckpointWritten) > cp
 		}) {
-			t.Fatalf("s2 checkpoint 2 did not settle L0 merge: cp=%v l0=%v (start=%v after1=%v) mergePending=%v",
-				s2.scene(t, sceneCheckpointWritten), gauge(t, s2.s, "osmia_storage_level0_runs"), l0Start, l0After1, gauge(t, s2.s, "osmia_storage_merge_pending_bytes"))
+			t.Fatalf("s2 settle checkpoint did not run (scene=%v, start=%v)", s2.scene(t, sceneCheckpointWritten), cp)
 		}
 		procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
-	}
-	t.Logf("after s2 checkpoints: osmia_storage_level0_runs=%v (start=%v after1=%v)", gauge(t, s2.s, "osmia_storage_level0_runs"), l0Start, l0After1)
+	}, always)
+	t.Logf("after s2 checkpoints: osmia_storage_level0_runs=%v", gauge(t, s2.s, "osmia_storage_level0_runs"))
 	uptime += s2.clk.offset()
 	s2Stop := s2.clk.now
 	s2.stopped(t)
@@ -538,7 +571,10 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// ordinary compaction or whole-file deletion cannot erase them before 12h.
 	stFailCursor := stFailPKs[stFailProcessed-1]
 	ctAdvCursor := ctAdvPKs[ctAdvProcessed-1]
-	ctPauseCursor := ctPausePKs[ctPauseProcessed-1]
+	// Use ctPauseDeleted (exact rows deleted after PAUSE JOB drains the
+	// worker) because system.jobs.processed_rows freezes at PAUSE and can lag
+	// a final committed chunk by one coordinator fold.
+	ctPauseCursor := ctPausePKs[ctPauseDeleted-1]
 	ddlCursor := ddlPKs[ddlProcessed-1]
 	allCanaries := []string{
 		pkStFail, pkStDone, pkCtAdv, pkCtPause, pkCtSwept, pkDDL,
@@ -604,9 +640,9 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	if got := scanStorageRoots(t, dir, false, toByteSlices([]string{ddlCursor}), ".data", ".value").foundMarkerCount(rootKV); got != 1 {
 		t.Fatalf("pre-purge KV scan missing online DDL cursor-position PK %q", ddlCursor)
 	}
-	t.Logf("pre-purge scan ok: files=%d bytes=%d hitFiles=%d processed=(stFail=%d ctAdv=%d ctPause=%d ddl=%d)",
+	t.Logf("pre-purge scan ok: files=%d bytes=%d hitFiles=%d processed=(stFail=%d ctAdv=%d ctPause=%d/%d ddl=%d)",
 		preScan.totalFiles, preScan.totalBytes, len(allScannedHitFiles(preScan)),
-		stFailProcessed, ctAdvProcessed, ctPauseProcessed, ddlProcessed)
+		stFailProcessed, ctAdvProcessed, ctPauseProcessed, ctPauseDeleted, ddlProcessed)
 
 	// Phase 4: Verify per-job intermediate progress on restart before PURGE
 	// TENANT, run PURGE TENANT, prove KV canaries stay on disk through ~11h

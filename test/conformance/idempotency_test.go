@@ -1,12 +1,19 @@
 package conformance
 
 import (
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -539,4 +546,182 @@ func TestTheFingerprintOfABeginIsPartOfItsRecord(t *testing.T) {
 			t.Fatalf("the commit with a fingerprint of 64 bytes = %v, want committed", got)
 		}
 	}))
+}
+
+func gaugeWithBearer(t *testing.T, s *osmiaServer, token, name string) float64 {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.baseURL()+"/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK {
+		_ = res.Body.Close()
+		t.Fatalf("GET /metrics = %d, want 200", res.StatusCode)
+	}
+	parser := expfmt.NewTextParser(model.LegacyValidation)
+	fams, err := parser.TextToMetricFamilies(res.Body)
+	if cerr := res.Body.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err != nil {
+		t.Fatalf("parse /metrics: %v", err)
+	}
+	ms := fams[name].GetMetric()
+	if len(ms) != 1 || ms[0].GetGauge() == nil {
+		t.Fatalf("/metrics has %d series of %s, want one gauge", len(ms), name)
+	}
+	return ms[0].GetGauge().GetValue()
+}
+
+func dirSizeBytes(t *testing.T, dir string) int64 {
+	t.Helper()
+	var total int64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+	return total
+}
+
+// A role with only SELECT cannot create idempotency records by sending an
+// all-read ExecuteTx with read_only=false and an idempotency key or TTL: every
+// such request fails with INVALID_REQUEST before running, leaves zero
+// idempotency records, and does not grow the data directory. Batches that
+// include a writing step keep their record and replay even when that step
+// matches zero rows.
+func TestAQueryOnlyExecuteTxRefusesAnIdempotencyKey(t *testing.T) {
+	parallel(t)
+	dir := t.TempDir()
+	recordServerConfig(t, configSingleNode)
+	p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--auth"})
+	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
+	control(`{"op":"resume"}`)
+	s := awaitServer(t, p)
+	defer func() {
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("server exited with %d, want 0", code)
+		}
+	}()
+
+	rawAdmin, err := os.ReadFile(filepath.Join(dir, "admin-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := newBearerClient(t, s, string(rawAdmin))
+	readerTok, readerHex := makeBearerToken(t)
+	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
+		Statements: []*osmiav1.SqlStep{
+			sqlStep("CREATE TABLE docs (id INT64, body STRING, PRIMARY KEY (id))"),
+			sqlStep("CREATE ROLE reader"),
+			sqlStep("GRANT SELECT ON TABLE public.docs TO reader"),
+			sqlStep("CREATE TOKEN reader_tok WITH (role = 'reader', sha256 = '" + readerHex + "')"),
+		},
+	}); err != nil {
+		t.Fatalf("admin catalog setup: %v", err)
+	}
+	const rowBytes = 4 << 20
+	if got := admin.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{{
+			Sql:    "INSERT INTO docs (id, body) VALUES (1, $body)",
+			Params: map[string]*osmiav1.Value{"body": stringValue(strings.Repeat("x", rowBytes))},
+		}},
+	}); got.code != 0 {
+		t.Fatalf("insert 4 MiB row: %v", got)
+	}
+	reader := newBearerClient(t, s, readerTok)
+	if got := reader.executeTx(t, sqlBatch("INSERT INTO docs (id, body) VALUES (2, 'denied')")); got.code != connect.CodePermissionDenied {
+		t.Fatalf("reader INSERT = %v, want PERMISSION_DENIED", got)
+	}
+	if got, res := reader.executeTxResponse(t, sqlBatch("SELECT id, body FROM docs WHERE id = 1")); got.code != 0 {
+		t.Fatalf("unkeyed reader SELECT = %v, want ok", got)
+	} else if rows := res.GetResults()[0].GetRows().GetRows(); len(rows) != 1 || len(rows[0].GetValues()[1].GetStringValue()) != rowBytes {
+		t.Fatalf("unkeyed reader SELECT returned %d rows, want one %d-byte row", len(rows), rowBytes)
+	}
+
+	const records, recordBytes = "osmia_idempotency_records", "osmia_idempotency_record_bytes"
+	beforeRecords := gaugeWithBearer(t, s, string(rawAdmin), records)
+	beforeBytes := dirSizeBytes(t, dir)
+	for i := range 10 {
+		req := &osmiav1.ExecuteTxRequest{
+			IdempotencyKey: fmt.Sprintf("ro-fill-%d", i),
+			IdempotencyTtl: durationpb.New(7 * 24 * time.Hour),
+			Steps:          sqlSteps("SELECT id, body FROM docs WHERE id = 1"),
+		}
+		checkFailure(t, fmt.Sprintf("reader keyed SELECT #%d", i), reader.executeTx(t, req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+	}
+	for _, tc := range []struct {
+		name string
+		req  *osmiav1.ExecuteTxRequest
+	}{
+		{"EXPLAIN SELECT with key", &osmiav1.ExecuteTxRequest{IdempotencyKey: "ro-ex-sel", Steps: sqlSteps("EXPLAIN SELECT id FROM docs")}},
+		{"EXPLAIN INSERT with key", &osmiav1.ExecuteTxRequest{IdempotencyKey: "ro-ex-ins", Steps: sqlSteps("EXPLAIN INSERT INTO docs (id, body) VALUES (2, 'x')")}},
+		{"SELECT and EXPLAIN SELECT with key", &osmiav1.ExecuteTxRequest{IdempotencyKey: "ro-multi", Steps: sqlSteps("SELECT id FROM docs", "EXPLAIN SELECT id FROM docs")}},
+		{"SELECT with TTL and no key", &osmiav1.ExecuteTxRequest{IdempotencyTtl: durationpb.New(time.Hour), Steps: sqlSteps("SELECT id FROM docs")}},
+	} {
+		checkFailure(t, tc.name, reader.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+	}
+	if afterRecords, afterRecBytes := gaugeWithBearer(t, s, string(rawAdmin), records), gaugeWithBearer(t, s, string(rawAdmin), recordBytes); afterRecords != beforeRecords || afterRecBytes != 0 {
+		t.Fatalf("after rejected all-read keyed batches: records=%v (want %v), record_bytes=%v (want 0)", afterRecords, beforeRecords, afterRecBytes)
+	}
+	if afterBytes := dirSizeBytes(t, dir); afterBytes != beforeBytes {
+		t.Fatalf("data directory grew from %d to %d bytes after rejected all-read keyed batches", beforeBytes, afterBytes)
+	}
+
+	// Zero-row writing steps (and mixed SELECT + zero-row write) keep their
+	// record and replay.
+	for _, tc := range []struct {
+		name  string
+		key   string
+		steps []string
+	}{
+		{"UPDATE 0 rows", "wr-upd-0", []string{"UPDATE docs SET body = 'x' WHERE id = 999"}},
+		{"DELETE 0 rows", "wr-del-0", []string{"DELETE FROM docs WHERE id = 999"}},
+		{"SELECT plus UPDATE 0 rows", "wr-mix-0", []string{"SELECT id FROM docs WHERE id = 1", "UPDATE docs SET body = 'x' WHERE id = 999"}},
+	} {
+		req := &osmiav1.ExecuteTxRequest{
+			IdempotencyKey: tc.key,
+			Steps:          sqlSteps(tc.steps...),
+		}
+		got, first := admin.executeTxResponse(t, req)
+		if got.code != 0 || first.GetReplayed() {
+			t.Fatalf("%s first = (%v, replayed=%v), want ok and not replayed", tc.name, got, first.GetReplayed())
+		}
+		got, replay := admin.executeTxResponse(t, req)
+		if got.code != 0 || !replay.GetReplayed() {
+			t.Fatalf("%s replay = (%v, replayed=%v), want ok and replayed", tc.name, got, replay.GetReplayed())
+		}
+	}
+	if got := gaugeWithBearer(t, s, string(rawAdmin), records); got != 3 {
+		t.Fatalf("after 3 zero-row writing keyed batches: records=%v, want 3", got)
+	}
+
+	// Interactive Transaction with read_only=false and an idempotency key
+	// executing only SELECT commits and replays an empty CommitTxResult.
+	tx := admin.begin(t, &osmiav1.BeginTx{IdempotencyKey: "it-ro-1"})
+	tx.run(t, sqlStep("SELECT id FROM docs WHERE id = 1"))
+	if got := tx.commit(t); got.code != 0 {
+		t.Fatalf("interactive read-only commit = %v, want ok", got)
+	}
+	replayedCommit(t, "interactive read-only replay", admin, &osmiav1.BeginTx{IdempotencyKey: "it-ro-1"})
+	if got := gaugeWithBearer(t, s, string(rawAdmin), records); got != 4 {
+		t.Fatalf("after interactive read-only keyed commit: records=%v, want 4", got)
+	}
 }

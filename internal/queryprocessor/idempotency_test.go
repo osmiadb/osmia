@@ -118,15 +118,17 @@ func readRecord(t *testing.T, e *env, name string) (idempotency.Record, bool) {
 	return r, true
 }
 
-func objectPrivBytes(t *testing.T, e *env, objName string, targetKind idempotency.PrivilegeTargetKind, priv authz.Privilege) []byte {
+func objectPrivBytes(t *testing.T, e *env, objName string, targetKind idempotency.PrivilegeTargetKind, privs ...authz.Privilege) []byte {
 	t.Helper()
 	target, found, err := catalog.Get(lastState(t, e).Get).Name(catalog.PublicID, objName)
 	if err != nil || !found {
 		t.Fatalf("object %q = (%+v, %t, %v), want found", objName, target, found, err)
 	}
-	b, err := idempotency.EncodePrivileges([]idempotency.PrivilegeEntry{
-		idempotency.ObjectPrivilege(targetKind, priv, catalog.PublicID, target.ID),
-	})
+	entries := make([]idempotency.PrivilegeEntry, 0, len(privs))
+	for _, priv := range privs {
+		entries = append(entries, idempotency.ObjectPrivilege(targetKind, priv, catalog.PublicID, target.ID))
+	}
+	b, err := idempotency.EncodePrivileges(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,9 +136,10 @@ func objectPrivBytes(t *testing.T, e *env, objName string, targetKind idempotenc
 }
 
 const (
-	createIDs = "CREATE TABLE t (id INT64, PRIMARY KEY (id))"
-	insert1   = "INSERT INTO t (id) VALUES (1)"
-	insert2   = "INSERT INTO t (id) VALUES (2)"
+	createIDs     = "CREATE TABLE t (id INT64, PRIMARY KEY (id))"
+	insert1       = "INSERT INTO t (id) VALUES (1)"
+	insert2       = "INSERT INTO t (id) VALUES (2)"
+	deleteNoMatch = "DELETE FROM t WHERE id = 999"
 )
 
 // A batch with a recorded key and the same hash runs nothing, and gets the
@@ -182,8 +185,9 @@ func TestARecordedKeyReplaysTheFirstResponseOfTheSameRequest(t *testing.T) {
 func TestTheRecordHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step(createIDs))
 	k := &keyedRun{key: "k", ttl: 90 * time.Minute, hash: 7, response: "response"}
-	k.ran(t, l, step("SELECT 1"))
+	k.ran(t, l, step(deleteNoMatch))
 	r, ok := readRecord(t, e, "k")
 	if !ok {
 		t.Fatal("the state has no record of the key")
@@ -228,10 +232,102 @@ func TestARequestAtTheExpiryTimeRunsAgain(t *testing.T) {
 	}
 }
 
-// A batch that only reads, with a key, records the key. A commit of another
-// transaction into what it read, after its snapshot, does not make it
-// conflict: it conflicts on the key of its record alone.
-func TestAKeyedBatchThatOnlyReadsConflictsOnItsKeyAlone(t *testing.T) {
+// A batch whose statements all only read (SELECT or EXPLAIN) rejects an
+// idempotency key with INVALID_REQUEST before executing, before checking any
+// recorded key, and without writing a record. A batch with a writing step
+// keeps its record and replay even when that step matches no row. An all-read
+// batch without a key still succeeds and records nothing.
+func TestAKeyedBatchThatOnlyReadsFailsBeforeRunning(t *testing.T) {
+	metrics := newRecordedMetrics()
+	e := newEnv(t, true)
+	l, err := startOn(t.Context(), e.log, e.machine.Views(), &fixedClock{t0}, metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step(createIDs))
+	// Seed an existing record to verify the pre-execution guard fires before
+	// recorded-key lookup (returns INVALID_REQUEST, not IDEMPOTENCY_KEY_REUSED).
+	(&keyedRun{key: "existing", hash: 9, response: "seed"}).ran(t, l, step(deleteNoMatch))
+
+	for _, tc := range []struct {
+		name        string
+		key         string
+		steps       []Step
+		wantGuide   string
+		forbidGuide string
+	}{
+		{"single SELECT", "ro-select", []Step{step("SELECT 1")}, "read_only", "Query"},
+		{"SELECT from table", "ro-table", []Step{step("SELECT id FROM t")}, "read_only", "Query"},
+		{"EXPLAIN SELECT", "ro-explain-select", []Step{step("EXPLAIN SELECT id FROM t")}, "read_only", "Query"},
+		{"EXPLAIN INSERT", "ro-explain-insert", []Step{step("EXPLAIN INSERT INTO t (id) VALUES (1)")}, "Query", "read_only"},
+		{"SELECT plus EXPLAIN DELETE", "ro-sel-explain-del", []Step{step("SELECT id FROM t"), step("EXPLAIN DELETE FROM t WHERE id = 1")}, "Query", "read_only"},
+		{"multiple read steps", "ro-multi", []Step{step("SELECT id FROM t"), step("EXPLAIN SELECT 1")}, "read_only", "Query"},
+		{"recorded key with SELECT", "existing", []Step{step("SELECT 1")}, "read_only", "Query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := &keyedRun{key: tc.key, hash: 1, response: "read"}
+			_, err := k.send(t, l, tc.steps...)
+			wantReason(t, tc.name, err, reasons.InvalidRequest)
+			if err != nil {
+				msg := err.Error()
+				if !strings.Contains(msg, tc.wantGuide) {
+					t.Errorf("%s: error %q does not guide caller to %s", tc.name, msg, tc.wantGuide)
+				}
+				if strings.Contains(msg, tc.forbidGuide) {
+					t.Errorf("%s: error %q should not mention %s", tc.name, msg, tc.forbidGuide)
+				}
+				if strings.Contains(msg, "TTL") || strings.Contains(msg, "idempotency_ttl") {
+					t.Errorf("%s: error %q should not mention TTL or idempotency_ttl", tc.name, msg)
+				}
+				if strings.HasSuffix(msg, ".") {
+					t.Errorf("%s: error %q ends with a period", tc.name, msg)
+				}
+			}
+			if k.responses != 0 {
+				t.Errorf("%s: Response callback ran %d times, want 0", tc.name, k.responses)
+			}
+			if tc.key != "existing" {
+				if _, ok := readRecord(t, e, tc.key); ok {
+					t.Errorf("%s: wrote an idempotency record for key %q", tc.name, tc.key)
+				}
+			}
+		})
+	}
+	wantRecords(t, metrics, 1, -1)
+
+	// Unkeyed all-read batch still succeeds and records nothing.
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("SELECT id FROM t")}, nil, nil); err != nil {
+		t.Fatalf("unkeyed all-read batch = %v, want nil", err)
+	}
+	wantRecords(t, metrics, 1, -1)
+
+	// Zero-row writing steps (and mixed SELECT + zero-row write) keep their
+	// record and replay.
+	for _, tc := range []struct {
+		name  string
+		key   string
+		steps []Step
+	}{
+		{"DELETE 0 rows", "wr-del-0", []Step{step(deleteNoMatch)}},
+		{"INSERT SELECT 0 rows", "wr-ins-0", []Step{step("INSERT INTO t (id) SELECT id FROM t WHERE id = 999")}},
+		{"SELECT plus DELETE 0 rows", "wr-mix-0", []Step{step("SELECT id FROM t"), step(deleteNoMatch)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := &keyedRun{key: tc.key, hash: 1, response: "ok-" + tc.key}
+			k.ran(t, l, tc.steps...)
+			k.replayed(t, l, "ok-"+tc.key, tc.steps...)
+			if _, ok := readRecord(t, e, tc.key); !ok {
+				t.Errorf("%s: missing idempotency record for key %q", tc.name, tc.key)
+			}
+		})
+	}
+}
+
+// A keyed batch that writes no table rows (a SELECT paired with a zero-row
+// DELETE) records only its key. A commit of another transaction into what it
+// read, after its snapshot, does not make it conflict: it conflicts on the
+// key of its record alone.
+func TestAKeyedBatchWithNoTableWritesConflictsOnItsKeyAlone(t *testing.T) {
 	metrics := newRecordedMetrics()
 	e := newEnv(t, true)
 	l, err := startOn(t.Context(), e.log, e.machine.Views(), &fixedClock{t0}, metrics)
@@ -245,17 +341,55 @@ func TestAKeyedBatchThatOnlyReadsConflictsOnItsKeyAlone(t *testing.T) {
 			batch(t, l, step(insert1))
 		}
 	}
-	k.ran(t, l, step("SELECT id FROM t"))
+	k.ran(t, l, step("SELECT id FROM t"), step(deleteNoMatch))
 	if k.responses != 1 {
 		t.Errorf("the batch ran %d times, want 1", k.responses)
 	}
 	if _, ok := readRecord(t, e, "k"); !ok {
-		t.Error("the batch that only reads did not record its key")
+		t.Error("the batch with no table writes did not record its key")
 	}
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
 	if n := metrics.conflicts[kindBatch]; n != 0 {
 		t.Errorf("the leader counted %d conflicts, want 0", n)
+	}
+}
+
+// A read_only=false interactive transaction with an idempotency key that only
+// reads (or runs 0 steps) commits and leaves an empty-response record with no
+// rows, because BeginTx cannot know later statements and callers may commit
+// without writing after reading.
+func TestAKeyedInteractiveTransactionWithOnlyReadsLeavesEmptyRecord(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	for _, tc := range []struct {
+		name  string
+		key   string
+		steps []Step
+	}{
+		{"only SELECT", "it-ro", []Step{step("SELECT 1")}},
+		{"zero steps", "it-empty", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, replayed := interactiveKey(tc.key, "")
+			if err := commitWith(t, l, k, tc.steps...); err != nil {
+				t.Fatalf("commit %s = %v, want nil", tc.name, err)
+			}
+			r, ok := readRecord(t, e, tc.key)
+			if !ok {
+				t.Fatalf("%s: expected idempotency record at commit", tc.name)
+			}
+			if r.Kind != idempotency.RecordOfTransaction || len(r.Response) != 0 {
+				t.Fatalf("%s: record = (kind=%d, responseLen=%d), want (RecordOfTransaction, 0)", tc.name, r.Kind, len(r.Response))
+			}
+			k2, replayed2 := interactiveKey(tc.key, "ignored")
+			if err := commitWith(t, l, k2, tc.steps...); err != nil {
+				t.Fatalf("replay %s = %v, want nil", tc.name, err)
+			}
+			if !replayed2.got || replayed.got {
+				t.Fatalf("%s: replayed=(first=%v, second=%v), want (false, true)", tc.name, replayed.got, replayed2.got)
+			}
+		})
 	}
 }
 
@@ -319,16 +453,19 @@ func TestBatchesWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 // of its key and its value. A batch whose record fills the limit exactly
 // commits, and one byte more fails with TX_TOO_LARGE.
 func TestTheRecordCountsTowardTheWriteLimit(t *testing.T) {
-	l := newEnv(t, true).start(t, &fixedClock{t0})
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step(createIDs))
 	key, err := idempotency.RecordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fits := account.WritesMax - int(idempotency.RecordSize(key, nil, fencetoken.Digest{}, nil))
+	privBytes := objectPrivBytes(t, e, "t", idempotency.PrivTargetTable, authz.PrivDelete, authz.PrivSelect)
+	fits := account.WritesMax - int(idempotency.RecordSize(key, nil, fencetoken.Digest{}, privBytes))
 	over := &keyedRun{key: "k", hash: 1, response: strings.Repeat("r", fits+1)}
-	_, err = over.send(t, l, step("SELECT 1"))
+	_, err = over.send(t, l, step(deleteNoMatch))
 	wantLimit(t, "a batch whose record is one byte over the limit", err, reasons.TxTooLarge, "writes")
-	(&keyedRun{key: "k", hash: 1, response: strings.Repeat("r", fits)}).ran(t, l, step("SELECT 1"))
+	(&keyedRun{key: "k", hash: 1, response: strings.Repeat("r", fits)}).ran(t, l, step(deleteNoMatch))
 }
 
 // A removal removes the records whose expiry time passed, and keeps the
@@ -341,8 +478,9 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	(&keyedRun{key: "short", ttl: time.Second, hash: 1, response: "s"}).ran(t, l, step("SELECT 1"))
-	(&keyedRun{key: "long", ttl: time.Hour, hash: 1, response: "long"}).ran(t, l, step("SELECT 1"))
+	batch(t, l, step(createIDs))
+	(&keyedRun{key: "short", ttl: time.Second, hash: 1, response: "s"}).ran(t, l, step(deleteNoMatch))
+	(&keyedRun{key: "long", ttl: time.Hour, hash: 1, response: "long"}).ran(t, l, step(deleteNoMatch))
 	longKey, err := idempotency.RecordKey(tenant.Key{}, "long")
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +496,8 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	if _, ok := readRecord(t, e, "long"); !ok {
 		t.Error("the removal removed the valid record")
 	}
-	wantRecords(t, metrics, 1, idempotency.RecordSize(longKey, []byte("long"), fencetoken.Digest{}, nil))
+	privBytes := objectPrivBytes(t, e, "t", idempotency.PrivTargetTable, authz.PrivDelete, authz.PrivSelect)
+	wantRecords(t, metrics, 1, idempotency.RecordSize(longKey, []byte("long"), fencetoken.Digest{}, privBytes))
 }
 
 // wantRecords fails the test unless the leader counted n records of bytes
@@ -378,7 +517,8 @@ func TestARemovalLeavesTheKeyOfATransactionInProgress(t *testing.T) {
 	e := newEnv(t, true)
 	c := &setClock{now: t0}
 	l := e.start(t, c)
-	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
+	batch(t, l, step(createIDs))
+	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step(deleteNoMatch))
 	c.set(t0.Add(time.Hour))
 	key, err := idempotency.RecordKey(tenant.Key{}, "k")
 	if err != nil {
@@ -406,9 +546,10 @@ func TestARemovalKeepsTheNewRecordOfAnExpiredKey(t *testing.T) {
 	e := newEnv(t, true)
 	c := &setClock{now: t0}
 	l := e.start(t, c)
-	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "old"}).ran(t, l, step("SELECT 1"))
+	batch(t, l, step(createIDs))
+	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "old"}).ran(t, l, step(deleteNoMatch))
 	c.set(t0.Add(time.Hour))
-	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "new"}).ran(t, l, step("SELECT 1"))
+	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "new"}).ran(t, l, step(deleteNoMatch))
 	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +588,8 @@ func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 		if err := commitTx(t.Context(), l, tx, l.adj.Commit); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := (&keyedRun{key: "k", hash: 1}).send(t, l, step("SELECT 1")); err == nil {
+		batch(t, l, step(createIDs))
+		if _, err := (&keyedRun{key: "k", hash: 1}).send(t, l, step(deleteNoMatch)); err == nil {
 			t.Error("a batch with the key of a record that does not decode ran")
 		}
 		if err := removeAll(t.Context(), l); err == nil {
@@ -464,7 +606,8 @@ func TestARemovalThatFailsToCommit(t *testing.T) {
 		e := newEnv(t, true)
 		c := &setClock{now: t0}
 		l := e.start(t, c)
-		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
+		batch(t, l, step(createIDs))
+		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step(deleteNoMatch))
 		c.set(t0.Add(time.Hour))
 		e.log.appendErr = journal.ErrClosed
 		if err := removeAll(t.Context(), l); err != nil {
@@ -657,7 +800,8 @@ func TestARemovalHoldsNoLiveSnapshot(t *testing.T) {
 	e := newEnv(t, true)
 	c := &setClock{now: t0}
 	l := e.start(t, c)
-	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
+	batch(t, l, step(createIDs))
+	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step(deleteNoMatch))
 	c.set(t0.Add(time.Hour))
 	reads := &snapshotsAtReads{Storage: l.storage, l: l}
 	l.storage = reads

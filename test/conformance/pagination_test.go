@@ -491,32 +491,41 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			// changed page_size or page_token with IDEMPOTENCY_KEY_REUSED.
 			idemReq := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "page-idem-key-1",
-				Steps:          []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 1, "")},
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("DELETE FROM shared WHERE id = 999"),
+					pageStep("SELECT id FROM shared ORDER BY id", 1, ""),
+				},
 			}
 			outIdem1, resIdem1 := cl.executeTxResponse(t, idemReq)
-			if outIdem1.code != 0 || resIdem1.GetReplayed() || resIdem1.GetResults()[0].GetNextPageToken() == "" {
+			if outIdem1.code != 0 || resIdem1.GetReplayed() || resIdem1.GetResults()[1].GetNextPageToken() == "" {
 				t.Fatalf("idempotent first call failed: out=%+v res=%+v", outIdem1, resIdem1)
 			}
 			outIdem2, resIdem2 := cl.executeTxResponse(t, idemReq)
 			if outIdem2.code != 0 || !resIdem2.GetReplayed() {
 				t.Fatalf("idempotent replay failed: out=%+v res=%+v", outIdem2, resIdem2)
 			}
-			if resIdem2.GetResults()[0].GetNextPageToken() != resIdem1.GetResults()[0].GetNextPageToken() ||
-				resIdem2.GetResults()[0].GetPrevPageToken() != resIdem1.GetResults()[0].GetPrevPageToken() {
+			if resIdem2.GetResults()[1].GetNextPageToken() != resIdem1.GetResults()[1].GetNextPageToken() ||
+				resIdem2.GetResults()[1].GetPrevPageToken() != resIdem1.GetResults()[1].GetPrevPageToken() {
 				t.Errorf("replayed tokens mismatch: got (%q, %q), want (%q, %q)",
-					resIdem2.GetResults()[0].GetNextPageToken(), resIdem2.GetResults()[0].GetPrevPageToken(),
-					resIdem1.GetResults()[0].GetNextPageToken(), resIdem1.GetResults()[0].GetPrevPageToken())
+					resIdem2.GetResults()[1].GetNextPageToken(), resIdem2.GetResults()[1].GetPrevPageToken(),
+					resIdem1.GetResults()[1].GetNextPageToken(), resIdem1.GetResults()[1].GetPrevPageToken())
 			}
 			outReuseSize, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "page-idem-key-1",
-				Steps:          []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 2, "")},
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("DELETE FROM shared WHERE id = 999"),
+					pageStep("SELECT id FROM shared ORDER BY id", 2, ""),
+				},
 			})
 			if outReuseSize.reason != "IDEMPOTENCY_KEY_REUSED" {
 				t.Errorf("idempotency changed page_size: got %+v, want IDEMPOTENCY_KEY_REUSED", outReuseSize)
 			}
 			outReuseTok, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "page-idem-key-1",
-				Steps:          []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 1, resIdem1.GetResults()[0].GetNextPageToken())},
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("DELETE FROM shared WHERE id = 999"),
+					pageStep("SELECT id FROM shared ORDER BY id", 1, resIdem1.GetResults()[1].GetNextPageToken()),
+				},
 			})
 			if outReuseTok.reason != "IDEMPOTENCY_KEY_REUSED" {
 				t.Errorf("idempotency changed page_token: got %+v, want IDEMPOTENCY_KEY_REUSED", outReuseTok)

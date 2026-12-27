@@ -144,8 +144,9 @@ func DataBatch(c auth.DataTxCap) BatchAuth { return dataBatchAuth{cap: c} }
 func CatalogBatch(c auth.CatalogTxCap) BatchAuth { return catalogBatchAuth{cap: c} }
 
 // Batch is a batch transaction: its statements, which run in their order.
-// A batch with ReadOnly or DryRun has no Key: the server refuses a key on it,
-// as such a batch commits nothing that a record could replay.
+// A batch with ReadOnly or DryRun, or a data batch whose statements all only
+// read (SELECT or EXPLAIN), has no Key: the server refuses a key on it, as
+// such a batch commits nothing that a record could replay.
 type Batch struct {
 	// Tenant is the tenant ID of the batch, or the zero ID for none.
 	Tenant tenant.Key
@@ -212,6 +213,11 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 			pages[i] = exec.PageRequest{Size: s.PageSize, Token: s.PageToken}
 		}
 		parsed[i] = ps
+	}
+	if !hasDDL && !b.ReadOnly && !b.DryRun && key != nil {
+		if err := keyedQueryOnlyError(parsed); err != nil {
+			return nil, TxMeta{}, err
+		}
 	}
 	if err := checkFencePlace(parsed, b.Fence); err != nil {
 		return nil, TxMeta{}, err
@@ -481,14 +487,20 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 // commit, so it has no such value to return.
 var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in a dry run cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
 
-// readOnlyStatement returns INVALID_REQUEST when parsed is not a statement
-// that a read-only transaction runs: SELECT, or EXPLAIN of a SELECT.
-func readOnlyStatement(parsed *syntax.Parsed) error {
+// isReadOnlyStatement reports whether parsed is a statement that a read-only
+// transaction runs: SELECT, or EXPLAIN of a SELECT.
+func isReadOnlyStatement(parsed *syntax.Parsed) bool {
 	stmt := parsed.Statement
 	if ex, ok := stmt.(*syntax.Explain); ok {
 		stmt = ex.Statement
 	}
-	if stmt.Kind() == statements.Select {
+	return stmt.Kind() == statements.Select
+}
+
+// readOnlyStatement returns INVALID_REQUEST when parsed is not a statement
+// that a read-only transaction runs: SELECT, or EXPLAIN of a SELECT.
+func readOnlyStatement(parsed *syntax.Parsed) error {
+	if isReadOnlyStatement(parsed) {
 		return nil
 	}
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a read-only transaction cannot run %s; it runs only SELECT and EXPLAIN of a SELECT", dberr.IdentOf(parsed.Statement.Kind())))

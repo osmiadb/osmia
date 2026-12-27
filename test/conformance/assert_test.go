@@ -560,16 +560,19 @@ func TestDynamicCountBoundIdempotency(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO items (id) VALUES (1)"))
 			idemReq := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "assert-bound-key",
-				Steps: []*osmiav1.SqlStep{{
-					Sql:    "SELECT id FROM items LIMIT $n",
-					Params: map[string]*osmiav1.Value{"n": int64Value(1)},
-					Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n"),
-				}},
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("DELETE FROM items WHERE id = 999"),
+					{
+						Sql:    "SELECT id FROM items LIMIT $n",
+						Params: map[string]*osmiav1.Value{"n": int64Value(1)},
+						Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n"),
+					},
+				},
 			}
 			if got, _ := cl.executeTxResponse(t, idemReq); got.code != 0 {
 				t.Fatalf("first idempotent ExecuteTx = %v, want ok", got)
 			}
-			idemReq.Steps[0].Assert = matchedEq(1)
+			idemReq.Steps[1].Assert = matchedEq(1)
 			wantError(t, "reused key with different CountBound", cl.executeTx(t, idemReq), connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", nil)
 		},
 	})

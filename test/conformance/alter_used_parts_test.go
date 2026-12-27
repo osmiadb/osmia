@@ -128,11 +128,11 @@ var partsChanges = []*osmiav1.SqlStep{
 
 // A batch that only read the columns whose parts another batch changed
 // after the snapshot of the first commits with the values and the types
-// that it read, also with an idempotency key, whose record it writes. A
-// batch that wrote, and used no part that the change changed, commits its
-// writes: an INSERT that names a column uses no DEFAULT of it, and a
-// column with no DEFAULT that an INSERT leaves out gets NULL in each type.
-// The server counts no conflict.
+// that it read, and so does a keyed batch that combines that read with a
+// zero-row write that uses no altered part. A batch that wrote, and used no
+// part that the change changed, commits its writes: an INSERT that names a
+// column uses no DEFAULT of it, and a column with no DEFAULT that an INSERT
+// leaves out gets NULL in each type. The server counts no conflict.
 func TestAChangeOfAPartLetsTheBatchesThatDidNotUseItCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -145,18 +145,24 @@ func TestAChangeOfAPartLetsTheBatchesThatDidNotUseItCommit(t *testing.T) {
 			read := "SELECT id, v, g, CAST(CAST(at AS TIMESTAMP) AS STRING) AS at, s FROM parts"
 			readColumns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}, {Name: "g", Type: "INT64"}, {Name: "at", Type: "Nullable(STRING)"}, {Name: "s", Type: "Nullable(Struct(a INT64, b Nullable(STRING)))"}}
 			readRow := values(int64Value(1), stringValue("a"), int64Value(10), stringValue("2026-01-15T00:00:00.000000Z"), structValue(int64Value(1), stringValue("a")))
-			for _, key := range []string{"", "read-only"} {
+			for _, tc := range []struct {
+				key   string
+				steps []string
+			}{
+				{"", []string{read}},
+				{"read-with-zero-row-write", []string{read, "DELETE FROM parts WHERE id = 999"}},
+			} {
 				partsSetUp(t, cl)
 				before := batchTxCounts(t, s)
-				req := sqlBatch(read)
-				req.IdempotencyKey = key
+				req := sqlBatch(tc.steps...)
+				req.IdempotencyKey = tc.key
 				got, res := heldBatch(t, cl, control, req, func() { cl.execDDL(t, partsChanges...) })
 				if got.code != 0 {
-					t.Fatalf("a batch with the idempotency key %q that only read = %v, want its result", key, got)
+					t.Fatalf("a batch with the idempotency key %q that only read = %v, want its result", tc.key, got)
 				}
 				checkResult(t, "the read before the changes", res.GetResults()[0], readColumns, []*osmiav1.Row{readRow}, true)
 				if after := batchTxCounts(t, s); after.conflicts != before.conflicts {
-					t.Errorf("a batch with the idempotency key %q that only read: the server counted %v conflicts, want none", key, after.conflicts-before.conflicts)
+					t.Errorf("a batch with the idempotency key %q that only read: the server counted %v conflicts, want none", tc.key, after.conflicts-before.conflicts)
 				}
 				cl.execDDL(t, sqlStep("DROP TABLE parts"))
 			}

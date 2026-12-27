@@ -408,20 +408,6 @@ func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 	}
 }
 
-// The statements and the forms that this server does not build return
-// UNIMPLEMENTED.
-func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
-	var n int
-	c := oneTable{t: items(t), reads: &n}
-	for _, sql := range []string{
-		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
-	} {
-		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
-			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
-		}
-	}
-}
-
 // modeTables returns a catalog of the tables of the tests of the modes of a
 // request:
 //

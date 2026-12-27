@@ -1101,7 +1101,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
+	ticket, err := a.appender.appendEntry(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, req.TTLOrigin, policy, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}

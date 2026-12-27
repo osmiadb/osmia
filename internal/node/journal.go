@@ -445,6 +445,7 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 				n.jobs.WakeRetention(sh.id)
 			}
 		}
+		wakeTableTTLForApply(n, sh, e, catalogChanged)
 	}
 	n.hooks.onAfterApply(lsn)
 	if sh != n.meta {

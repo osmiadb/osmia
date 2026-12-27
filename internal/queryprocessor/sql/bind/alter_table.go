@@ -144,11 +144,7 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterDropConstraint:
 		err = dropConstraint(act, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		if !b.s.cfg.allowTTLDDL {
-			if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, nsName, s.Name.Name.Name, act.TTL, act.TTLSet); err == nil {
-				err = unbuiltAction(act)
-			}
-		} else {
+		if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, nsName, s.Name.Name.Name, act.TTL, act.TTLSet); err == nil {
 			err = bindAlterTTL(b, act, a)
 		}
 	case syntax.AlterSetDataType:
@@ -202,12 +198,6 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		return nil, err
 	}
 	return &AlterTable{Full: a.full, FullIdent: qualifiedIdent(a.full), Old: t, Def: def, Peers: a.peers, Events: a.events, Origin: a.origin, Rename: a.rename, CheckLinks: a.checkLinks}, nil
-}
-
-// unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
-// this server does not run, such as table or column TTL actions.
-func unbuiltAction(s *syntax.SchemaAlteration) error {
-	return notBuilt(dberr.Sprintf("this server does not run ALTER TABLE ... %s", alterActionMsg(s.Action)))
 }
 
 // ColumnDefault returns the value of the DEFAULT of the column col of the

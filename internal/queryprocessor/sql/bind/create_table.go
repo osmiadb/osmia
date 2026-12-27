@@ -111,11 +111,6 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 	if err := checkTenantKeyColumnDef(s.Columns, s.TenantKey, full); err != nil {
 		return nil, err
 	}
-	if !b.s.cfg.allowTTLDDL {
-		if err := checkUnbuilt(s); err != nil {
-			return nil, err
-		}
-	}
 	if len(s.OnDeleteEmits) > 0 && hasDeclaredTTL(s) {
 		return nil, notBuilt(dberr.Sprintf("this server does not build a table with both TTL and ON DELETE EMIT INTO delete hooks"))
 	}
@@ -236,18 +231,6 @@ func hasDeclaredTTL(s *syntax.CreateTable) bool {
 	return len(s.InTupleTTLs) > 0 || slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil })
 }
 
-// checkUnbuilt fails with UNIMPLEMENTED when the statement s declares what
-// this server does not build: the TTL of the table or of its columns.
-func checkUnbuilt(s *syntax.CreateTable) error {
-	if len(s.InTupleTTLs) > 0 {
-		return notBuilt(dberr.Sprintf("this server does not build in-tuple TTL clauses"))
-	}
-	if slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }) {
-		return notBuilt(dberr.Sprintf("this server does not build the TTL of a standard table and of its columns"))
-	}
-	return nil
-}
-
 // tableStep binds a part of the definition of the table that the statement
 // s creates into t, which has the columns, the primary key, and the tenant
 // column of the statement. full is the name of the table, with its
@@ -266,15 +249,11 @@ func (b ddlBinder) tableSteps() []tableStep {
 	checks := func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 		return b.checkConstraints(tableDef{t}, s.Constraints, full)
 	}
-	steps := []tableStep{uniqueConstraints, b.links, expressions, autoIncrementColumns, indexes, linkIndexes, checks}
-	if b.s.cfg.allowTTLDDL {
-		steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
-			return bindCreateTableTTL(b, t, s, full)
-		})
-	}
-	steps = append(steps, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
+	steps := []tableStep{uniqueConstraints, b.links, expressions, autoIncrementColumns, indexes, linkIndexes, checks, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
+		return bindCreateTableTTL(b, t, s, full)
+	}, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 		return bindCreateTableOnDeleteEmits(b, t, s, full)
-	})
+	}}
 	return steps
 }
 

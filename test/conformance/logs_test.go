@@ -70,6 +70,7 @@ func definedEvents(t *testing.T) map[string]logEvent {
 		events.JobStateChanged,
 		events.JobFailed,
 		events.OutboxEventDiscarded,
+		events.TableTtlRowSkipped,
 		events.Audit,
 	}
 	var pairs [][2]events.Record

@@ -55,13 +55,12 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
-	if c.TTL != nil && !b.s.cfg.allowTTLDDL {
+	if c.TTL != nil {
 		if t, isTable := a.def.table(); isTable {
 			if err := recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, schemaNameOf(a.name), a.name.Name.Name, c.TTL, c.TTLSet); err != nil {
 				return nil, err
 			}
 		}
-		return nil, notBuilt(dberr.Sprintf("this server does not build the TTL of a standard table and of its columns"))
 	}
 	typ, err := ddlBinder(b).bindColumnType(c.Type)
 	if err != nil {

@@ -1371,13 +1371,12 @@ func TestAuthPrivilegeMatrixCatalogAndAuthDDL(t *testing.T) {
 	assertPermDenied(t, "inline LINK drop CREATE on s1", execCatalogErr(t, s2Alter, linkDDL))
 	assertOK(t, "inline LINK CREATE+ALTER", execCatalogErr(t, s1CreateAndS2Alter, linkDDL))
 
-	// TTL referencing LINK requires CREATE on s1 + ALTER on s2 + SELECT on s2.parent;
-	// minimal grant set reaches UNIMPLEMENTED proving authorization passed.
+	// TTL referencing LINK requires CREATE on s1 + ALTER on s2 + SELECT on s2.parent.
 	ttlLinkDDL := "CREATE TABLE s1.child_ttl (id INT64, pid INT64, LINK p (pid) TO s2.parent, PRIMARY KEY (id), TTL (p.ts))"
 	assertPermDenied(t, "TTL LINK drop CREATE on s1", execCatalogErr(t, s2AlterAndS2Select, ttlLinkDDL))
 	assertPermDenied(t, "TTL LINK drop ALTER on s2", execCatalogErr(t, s1CreateAndS2Select, ttlLinkDDL))
 	assertPermDenied(t, "TTL LINK drop SELECT on s2.parent", execCatalogErr(t, s1CreateAndS2Alter, ttlLinkDDL))
-	assertCode(t, "TTL LINK CREATE+ALTER+SELECT", execCatalogErr(t, ttlAll, ttlLinkDDL), connect.CodeUnimplemented)
+	assertOK(t, "TTL LINK CREATE+ALTER+SELECT", execCatalogErr(t, ttlAll, ttlLinkDDL))
 
 	// Data-existence independence: DROP ... IF EXISTS missing fails PERMISSION_DENIED without DROP.
 	for _, stmt := range []string{

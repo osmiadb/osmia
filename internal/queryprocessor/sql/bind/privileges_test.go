@@ -302,10 +302,10 @@ func TestPreExistenceDDLAndCascadePrivileges(t *testing.T) {
 		t.Fatalf("ALTER TABLE ADD LINK expected ALTER(public)+ALTER(other), got %+v", b.Privileges)
 	}
 
-	// Unbuilt TTL returns privilege alongside UNIMPLEMENTED.
+	// Invalid TTL expression returns privilege alongside INVALID_REQUEST.
 	b, err = bindPriv(t, pc, "ALTER TABLE public.child SET TTL (NOW())", Request{})
-	if reasonOf(err) != reasons.Unimplemented || !hasPriv(b, authz.PrivAlter, authz.SchemaTarget(pub)) {
-		t.Fatalf("ALTER TABLE SET TTL = (%+v, %v), want ALTER(public) + UNIMPLEMENTED", b.Privileges, err)
+	if reasonOf(err) != reasons.InvalidRequest || !hasPriv(b, authz.PrivAlter, authz.SchemaTarget(pub)) {
+		t.Fatalf("ALTER TABLE SET TTL = (%+v, %v), want ALTER(public) + INVALID_REQUEST", b.Privileges, err)
 	}
 
 	// Auth DDL (including token issuer) sets RequiresAdmin.
@@ -634,62 +634,71 @@ func TestStartJobFullPrivilegeCollection(t *testing.T) {
 	}
 }
 
-func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
+func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 	pc, _ := newPrivCatalog(t)
 	pub := vn(t, "schema", "public")
 	oth := vn(t, "schema", "other")
 	parentTarget := authz.TableTarget(oth, vn(t, "table", "parent"))
 
 	cases := []struct {
-		name string
-		sql  string
-		want authz.Privilege
+		name    string
+		sql     string
+		want    authz.Privilege
+		wantErr reasons.Error
 	}{
 		{
-			name: "CREATE TABLE row TTL",
-			sql:  "CREATE TABLE public.ttl_row (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))",
-			want: authz.PrivCreate,
+			name:    "CREATE TABLE row TTL",
+			sql:     "CREATE TABLE public.ttl_row (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))",
+			want:    authz.PrivCreate,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "CREATE TABLE row TTL addition RHS link",
-			sql:  "CREATE TABLE public.ttl_add (id INT64, pid INT64, created_at INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (created_at + p.id))",
-			want: authz.PrivCreate,
+			name:    "CREATE TABLE row TTL addition RHS link",
+			sql:     "CREATE TABLE public.ttl_add (id INT64, pid INT64, created_at INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (created_at + p.id))",
+			want:    authz.PrivCreate,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "CREATE TABLE column TTL",
-			sql:  "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL (p.label) SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
-			want: authz.PrivCreate,
+			name:    "CREATE TABLE column TTL",
+			sql:     "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL (p.label) SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
+			want:    authz.PrivCreate,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "ALTER TABLE SET TTL",
-			sql:  "ALTER TABLE public.child SET TTL (p.label)",
-			want: authz.PrivAlter,
+			name:    "ALTER TABLE SET TTL",
+			sql:     "ALTER TABLE public.child SET TTL (p.label)",
+			want:    authz.PrivAlter,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "ALTER TABLE SET TTL addition RHS link",
-			sql:  "ALTER TABLE public.child SET TTL (id + p.id)",
-			want: authz.PrivAlter,
+			name:    "ALTER TABLE SET TTL addition RHS link",
+			sql:     "ALTER TABLE public.child SET TTL (id + p.id)",
+			want:    authz.PrivAlter,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "ALTER TABLE SET TTL schema.table qualifier",
-			sql:  "ALTER TABLE public.child SET TTL (public.child.p.label)",
-			want: authz.PrivAlter,
+			name:    "ALTER TABLE SET TTL schema.table qualifier",
+			sql:     "ALTER TABLE public.child SET TTL (public.child.p.label)",
+			want:    authz.PrivAlter,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "ALTER TABLE ALTER COLUMN SET TTL",
-			sql:  "ALTER TABLE public.child ALTER COLUMN note SET TTL (p.label) SET ''",
-			want: authz.PrivAlter,
+			name:    "ALTER TABLE ALTER COLUMN SET TTL",
+			sql:     "ALTER TABLE public.child ALTER COLUMN note SET TTL (p.label) SET ''",
+			want:    authz.PrivAlter,
+			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name: "ALTER TABLE ADD COLUMN TTL",
-			sql:  "ALTER TABLE public.child ADD COLUMN memo STRING TTL (p.label) SET ''",
-			want: authz.PrivAlter,
+			name:    "ALTER TABLE ADD COLUMN TTL",
+			sql:     "ALTER TABLE public.child ADD COLUMN memo Nullable(STRING) TTL (p.label) SET ''",
+			want:    authz.PrivAlter,
+			wantErr: reasons.TypeMismatch,
 		},
 	}
 	for _, tc := range cases {
 		b, err := bindPriv(t, pc, tc.sql, Request{})
-		if reasonOf(err) != reasons.Unimplemented {
-			t.Errorf("%s: err = %v, want UNIMPLEMENTED", tc.name, err)
+		if reasonOf(err) != tc.wantErr {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.wantErr)
 		}
 		if !hasPriv(b, tc.want, authz.SchemaTarget(pub)) {
 			t.Errorf("%s: missing %v on public: %+v", tc.name, tc.want, b.Privileges)
@@ -745,11 +754,11 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 		t.Fatalf("existing CREATE TABLE missing TTL link target privileges = %+v, want SELECT(other.gone)", b.Privileges)
 	}
 
-	// Self-referential link in CREATE TABLE avoids OBJECT_NOT_FOUND and binds to UNIMPLEMENTED.
+	// Self-referential link in CREATE TABLE avoids OBJECT_NOT_FOUND and records SELECT.
 	ndTarget := authz.TableTarget(pub, vn(t, "table", "nd"))
 	b, err = bindPriv(t, pc, "CREATE TABLE public.nd (id INT64, pid INT64, LINK p (pid) TO public.nd, PRIMARY KEY (id), TTL (p.id))", Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("self-link CREATE TABLE TTL err = %v, want UNIMPLEMENTED", err)
+	if reasonOf(err) != reasons.TypeMismatch {
+		t.Fatalf("self-link CREATE TABLE TTL err = %v, want TYPE_MISMATCH", err)
 	}
 	if !hasPriv(b, authz.PrivCreate, authz.SchemaTarget(pub)) || !hasPriv(b, authz.PrivSelect, ndTarget) {
 		t.Fatalf("self-link CREATE TABLE TTL privileges = %+v, want CREATE(public), SELECT(public.nd)", b.Privileges)
@@ -757,8 +766,8 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 
 	// Self-referential link followed by another declared link traverses both targets.
 	b, err = bindPriv(t, pc, "CREATE TABLE public.nd2 (id INT64, pid INT64, qid INT64, LINK p (pid) TO public.nd2, LINK q (qid) TO other.parent, PRIMARY KEY (id), TTL (p.q.label))", Request{})
-	if reasonOf(err) != reasons.Unimplemented {
-		t.Fatalf("chained self-link CREATE TABLE TTL err = %v, want UNIMPLEMENTED", err)
+	if reasonOf(err) != reasons.TypeMismatch {
+		t.Fatalf("chained self-link CREATE TABLE TTL err = %v, want TYPE_MISMATCH", err)
 	}
 	nd2Target := authz.TableTarget(pub, vn(t, "table", "nd2"))
 	if !hasPriv(b, authz.PrivSelect, nd2Target) || !hasPriv(b, authz.PrivSelect, parentTarget) {

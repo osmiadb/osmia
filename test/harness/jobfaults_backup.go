@@ -258,6 +258,7 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	jf := checkcore.NewFindings(nil, nil)
 	if err := jobcheck.Check(jobcheck.Input{
 		ShardMap:  shardmap.Default(),
+		Layout:    sqlmodel.AuthTenantLayout(),
 		RawFrames: rawJobFrames,
 		Findings:  jf,
 	}); err != nil {
@@ -359,11 +360,17 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 	var jobID ids.JobID
 	var drained bool
 	srcErr := func() error {
-		if err := srcEnv.execCatalog(ctx, "CREATE TABLE jb_bk (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
+		if err := srcEnv.execCatalog(ctx, workload.CreateTenantType, "CREATE TABLE jb_bk (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
 			return err
 		}
 		if err := srcEnv.insertIntRows(ctx, "jb_bk", 1030); err != nil {
 			return err
+		}
+		if err := srcEnv.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
+			return fmt.Errorf("DML job plan: %w", err)
+		}
+		if err := srcEnv.execTTLPlan(ctx, "tenant-0", t0); err != nil {
+			return fmt.Errorf("TTL plan: %w", err)
 		}
 		if err := setFault(srcEnv.ctl, testport.Disk, testport.BackfillChunkHold, true); err != nil {
 			return err

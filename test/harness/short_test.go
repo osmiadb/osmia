@@ -405,6 +405,9 @@ func TestShortRun(t *testing.T) {
 		if missing := all.Missing(check.DMLJobSceneNames()); len(missing) > 0 {
 			t.Errorf("DML job scenes %v did not happen in the short run", missing)
 		}
+		if missing := all.Missing(check.TTLSceneNames()); len(missing) > 0 {
+			t.Errorf("TTL scenes %v did not happen in the short run", missing)
+		}
 	}
 	if testport.Enabled && *seedFlag == "" {
 		checkShortRunScenes(t, servers, all)

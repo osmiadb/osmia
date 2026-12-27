@@ -176,7 +176,7 @@ func fenceRun(s Seed, kind fenceFault, defects []string) serverRun {
 		lives = []serverLife{{load: true}, {flip: &Flip{Seed: rng.Uint64()}, want: corrupted}, {want: corrupted, restore: true}, {small: true}}
 	case fenceNoFault, fenceKill:
 	}
-	return serverRun{seed: s, defects: defects, lives: lives, script: d.script, drive: d.run, restart: d.restart}
+	return serverRun{seed: s, defects: defects, includeTTL: kind == fenceCut, lives: lives, script: d.script, drive: d.run, restart: d.restart}
 }
 
 // fenceDrive is the drive of a run of the fences.
@@ -378,13 +378,17 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 			})
 		}
 	}
-	return []workload.TxOp{
+	ops := []workload.TxOp{
 		batch(f, "", insert(), insert()),
 		batch(sib, "", insert()),
 		batch(org, ""),
 		emitting(f, "", fenceEvents),
 		emitting(sib, "", fenceEvents),
 	}
+	if d.kind == fenceCut {
+		ops = append(workload.TTLPlan(p), ops...)
+	}
+	return ops
 }
 
 // run runs the drive on the server srv, with the worker of other requests

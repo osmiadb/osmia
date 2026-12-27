@@ -30,23 +30,23 @@ import (
 )
 
 func jobKillScenes() []string {
-	return slices.Concat(check.JobServerSceneNames(), check.JobCompletionSceneNames(), check.DMLJobSceneNames())
+	return slices.Concat(check.JobServerSceneNames(), check.JobCompletionSceneNames(), check.DMLJobSceneNames(), check.TTLSceneNames())
 }
 
 func jobClockScenes() []string {
-	return []string{check.SceneClockBack, testport.JobDDLCompleted}
+	return slices.Concat([]string{check.SceneClockBack, testport.JobDDLCompleted}, check.DMLJobSceneNames(), check.TTLSceneNames())
 }
 
 func jobDisconnectScenes() []string {
-	return []string{check.SceneCutInRequest, testport.JobDDLCompleted}
+	return slices.Concat([]string{check.SceneCutInRequest, testport.JobDDLCompleted}, check.DMLJobSceneNames(), check.TTLSceneNames())
 }
 
 func jobDiskFullScenes() []string {
-	return []string{check.SceneDiskFullRejected, check.SceneDiskFullResumed, testport.JobDDLCompleted}
+	return slices.Concat([]string{check.SceneDiskFullRejected, check.SceneDiskFullResumed, testport.JobDDLCompleted}, check.DMLJobSceneNames(), check.TTLSceneNames())
 }
 
 func jobBackupDestinationScenes() []string {
-	return []string{SceneBackupUnreachableRecovered, testport.JobDDLCompleted}
+	return slices.Concat([]string{SceneBackupUnreachableRecovered, testport.JobDDLCompleted}, check.DMLJobSceneNames())
 }
 
 func (e *jobEnv) jobStateAndProgress(ctx context.Context, jid ids.JobID) (string, uint64, error) {
@@ -568,6 +568,9 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 		if err := env.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
 			return fmt.Errorf("DML job plan: %w", err)
 		}
+		if err := env.execTTLPlan(ctx, "tenant-0", jobClockStart.Add(2*time.Second)); err != nil {
+			return fmt.Errorf("TTL plan: %w", err)
+		}
 		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: check.JobServerSceneNames()}); scErr != nil {
 			return scErr
 		} else {
@@ -593,7 +596,7 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 // jumps and verifies jobcheck, txmodel, and state invariants.
 func jobClockFaultRun(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 	res, injected, err := runJobScenario(ctx, root, s, defects, func(ctx context.Context, env *jobEnv) error {
-		if err := env.execCatalog(ctx, "CREATE TABLE jb_clk (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
+		if err := env.execCatalog(ctx, workload.CreateTenantType, "CREATE TABLE jb_clk (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
 			return err
 		}
 		if err := env.execTxSQL(ctx, "INSERT INTO jb_clk (id, v) VALUES (1, 10), (2, 20)"); err != nil {
@@ -614,7 +617,16 @@ func jobClockFaultRun(ctx context.Context, root string, s Seed, defects []string
 		if _, err := env.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: jobClockStart.UTC().Format(time.RFC3339Nano)}); err != nil {
 			return err
 		}
-		return env.waitJobState(ctx, jid, "SUCCEEDED")
+		if err := env.waitJobState(ctx, jid, "SUCCEEDED"); err != nil {
+			return err
+		}
+		if err := env.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
+			return fmt.Errorf("DML job plan: %w", err)
+		}
+		if err := env.execTTLPlan(ctx, "tenant-0", jobClockStart); err != nil {
+			return fmt.Errorf("TTL plan: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, 0, err
@@ -628,7 +640,7 @@ func jobClockFaultRun(ctx context.Context, root string, s Seed, defects []string
 func jobDisconnectFaultRun(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 	cutSent := false
 	res, injected, err := runJobScenario(ctx, root, s, defects, func(ctx context.Context, env *jobEnv) error {
-		if err := env.execCatalog(ctx, "CREATE TABLE jb_disc (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
+		if err := env.execCatalog(ctx, workload.CreateTenantType, "CREATE TABLE jb_disc (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
 			return err
 		}
 		if err := env.execTxSQL(ctx, "INSERT INTO jb_disc (id, v) VALUES (1, 10), (2, 20)"); err != nil {
@@ -679,7 +691,16 @@ func jobDisconnectFaultRun(ctx context.Context, root string, s Seed, defects []s
 		if firstErr == nil && !firstID.IsZero() && retryID != firstID {
 			return fmt.Errorf("idempotent retry returned job %s, want %s", retryID, firstID)
 		}
-		return env.waitJobState(ctx, retryID, "SUCCEEDED")
+		if err := env.waitJobState(ctx, retryID, "SUCCEEDED"); err != nil {
+			return err
+		}
+		if err := env.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
+			return fmt.Errorf("DML job plan: %w", err)
+		}
+		if err := env.execTTLPlan(ctx, "tenant-0", jobClockStart); err != nil {
+			return fmt.Errorf("TTL plan: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, 0, err
@@ -697,7 +718,7 @@ func jobDiskFullFaultRun(ctx context.Context, root string, s Seed, defects []str
 	rejected := false
 	resumed := false
 	res, injected, err := runJobScenario(ctx, root, s, defects, func(ctx context.Context, env *jobEnv) error {
-		if err := env.execCatalog(ctx, "CREATE TABLE jb_df (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
+		if err := env.execCatalog(ctx, workload.CreateTenantType, "CREATE TABLE jb_df (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
 			return err
 		}
 		if err := env.execTxSQL(ctx, "INSERT INTO jb_df (id, v) VALUES (1, 10), (2, 20)"); err != nil {
@@ -741,7 +762,16 @@ func jobDiskFullFaultRun(ctx context.Context, root string, s Seed, defects []str
 		if err != nil {
 			return fmt.Errorf("StartJob after disk space recovery: %w", err)
 		}
-		return env.waitJobState(ctx, jid, "SUCCEEDED")
+		if err := env.waitJobState(ctx, jid, "SUCCEEDED"); err != nil {
+			return err
+		}
+		if err := env.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
+			return fmt.Errorf("DML job plan: %w", err)
+		}
+		if err := env.execTTLPlan(ctx, "tenant-0", jobClockStart); err != nil {
+			return fmt.Errorf("TTL plan: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, 0, err

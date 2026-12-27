@@ -100,6 +100,7 @@ type Gate struct {
 	mu        sync.Mutex
 	wal       int64
 	unapplied int64
+	closings  uint64
 	closed    bool
 	opened    chan struct{}
 }
@@ -256,6 +257,13 @@ func (g *Gate) UnappliedBytes() int64 {
 	return g.unapplied
 }
 
+// Closings returns the number of times Opened was closed.
+func (g *Gate) Closings() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closings
+}
+
 func (g *Gate) walFullLocked() bool {
 	if lim, ok := g.walLimit.Get(); ok && g.wal >= lim {
 		return true
@@ -281,6 +289,7 @@ func (g *Gate) openLocked() {
 	if g.opened != nil {
 		close(g.opened)
 		g.opened = nil
+		g.closings++
 	}
 }
 

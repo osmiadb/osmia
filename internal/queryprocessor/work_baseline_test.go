@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
@@ -13,16 +12,12 @@ import (
 
 type workCountStorage struct {
 	Storage
-	gets     uint64
 	descGets uint64
-	scans    uint64
 	scanRows uint64
 }
 
 func (s *workCountStorage) reset() {
-	s.gets = 0
 	s.descGets = 0
-	s.scans = 0
 	s.scanRows = 0
 }
 
@@ -40,7 +35,6 @@ type workCountView struct {
 }
 
 func (v workCountView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	v.s.scans++
 	return v.View.Scan(lower, upper, func(key, value []byte) error {
 		v.s.scanRows++
 		return fn(key, value)
@@ -48,7 +42,6 @@ func (v workCountView) Scan(lower, upper []byte, fn func(key, value []byte) erro
 }
 
 func (v workCountView) Get(key []byte) ([]byte, bool, error) {
-	v.s.gets++
 	if bytes.HasPrefix(key, keys.Descriptor.Tag()) {
 		v.s.descGets++
 	}
@@ -56,7 +49,6 @@ func (v workCountView) Get(key []byte) ([]byte, bool, error) {
 }
 
 type workBaselineEnv struct {
-	proc  *Processor
 	coord *JobCoordinator
 	count *workCountStorage
 }
@@ -79,7 +71,6 @@ func newWorkBaselineEnv(t *testing.T, tableCount int) *workBaselineEnv {
 	counter := &workCountStorage{Storage: p.storage}
 	p.storage = counter
 	return &workBaselineEnv{
-		proc:  p,
 		coord: NewJobCoordinator(p),
 		count: counter,
 	}
@@ -123,7 +114,7 @@ func TestWorkBaselineCatalogScans(t *testing.T) {
 	})
 
 	t.Run("ListShardTTLTablesScanRows", func(t *testing.T) {
-		measure := func(n int) uint64 {
+		workmeter.Check(t, "scan rows", sizes, workmeter.Proportional{Factor: 82}, func(n int) uint64 {
 			env := envs[n]
 			env.count.reset()
 			got, err := env.coord.ListShardTTLTables(t.Context(), shardmap.GlobalID)
@@ -134,14 +125,6 @@ func TestWorkBaselineCatalogScans(t *testing.T) {
 				t.Fatalf("ListShardTTLTables(%d) returned %d tables, want %d", n, len(got), n)
 			}
 			return env.count.scanRows
-		}
-		small := measure(sizes.Small)
-		large := measure(sizes.Large)
-		t.Logf("ListShardTTLTables scan rows: n=%d -> %d, n=%d -> %d", sizes.Small, small, sizes.Large, large)
-		if small == 0 || large <= small*20 {
-			t.Fatalf("ListShardTTLTables scan rows = (%d, %d), expected super-linear growth for %d -> %d tables", small, large, sizes.Small, sizes.Large)
-		}
+		})
 	})
 }
-
-var _ clock.Clock = (*fixedClock)(nil)

@@ -34,8 +34,6 @@ func (f *fakeTB) Fatalf(format string, args ...any) {
 	panic(fatalAbort{})
 }
 
-func (f *fakeTB) Failed() bool { return f.failed }
-
 func runCheck(unit string, s workmeter.Sizes, b workmeter.Bound, measure func(n int) uint64) (ft *fakeTB) {
 	ft = &fakeTB{}
 	defer func() {

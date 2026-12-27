@@ -231,6 +231,34 @@ func TestApplyGateCancelWhileHeldDoesNotApply(t *testing.T) {
 	})
 }
 
+// registeringCtx counts the AfterFunc registrations that are still active.
+type registeringCtx struct {
+	context.Context
+	done   chan struct{}
+	active int
+}
+
+func (c *registeringCtx) Done() <-chan struct{} { return c.done }
+
+func (c *registeringCtx) AfterFunc(func()) func() bool {
+	c.active++
+	return func() bool {
+		c.active--
+		return true
+	}
+}
+
+func TestApplyGateRunUnregistersCancelCallback(t *testing.T) {
+	ctx := &registeringCtx{Context: t.Context(), done: make(chan struct{})}
+	gated := journaltest.NewApplyGate().Log(&snapFeedLog{snaps: []*stubSnap{{lsn: 1}}})
+	if err := gated.Run(ctx, &gateSM{}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ctx.active != 0 {
+		t.Fatalf("Run left %d cancel callbacks registered, want 0", ctx.active)
+	}
+}
+
 func TestApplyGateIndependentPerShard(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gateA := journaltest.NewApplyGate()

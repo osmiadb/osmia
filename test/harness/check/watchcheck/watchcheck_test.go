@@ -2,6 +2,7 @@ package watchcheck
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -1756,6 +1758,56 @@ func TestCheckWT2SurvivingMutationsAndProbeP8(t *testing.T) {
 		}
 		if _, _, err := buildEvalState(pt, true, TimelinePoint{}, false, sqlmodel.DefaultTenantLayout()); err == nil {
 			t.Fatal("expected buildEvalState error on corrupt table row key")
+		}
+	})
+
+	t.Run("buildEvalState resolves external row_cell from kvAfter", func(t *testing.T) {
+		tbl := catalog.NewTable(92)
+		tbl.Shared = true
+		pk, err := tbl.AddColumn("id", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodyCol, err := tbl.AddColumn("body", types.Of(types.Bytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.SetPrimaryKey("pk", []catalog.ColumnID{pk}); err != nil {
+			t.Fatal(err)
+		}
+		rk, err := (codec.Table{TableRef: catalog.TableRef{Def: tbl}}).RowKey([]types.Value{types.Int64Value(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := bytes.Repeat([]byte("w"), 600)
+		mark := rowvalue.Mark{
+			EncodedLength: uint64(len(payload)),
+			MemorySize:    uint64(types.ValueSlotBytes + len(payload)),
+			SHA256:        sha256.Sum256(payload),
+		}
+		rv := rowvalue.EncodeMarkField(rowvalue.AppendRowIDPrefix(nil, 1), uint32(bodyCol), mark)
+		ck, err := rowvalue.CellKey(rk, uint32(bodyCol))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pt := TimelinePoint{
+			LSN:        1,
+			namesAfter: map[QualifiedName]catalog.NameTarget{{Namespace: catalog.PublicID, Name: "docs"}: {Kind: catalog.KindTable, ID: tbl.ID}},
+			nsIDs:      map[string]ids.ObjectID{catalog.PublicName: catalog.PublicID},
+			descsAfter: map[ids.ObjectID]catalog.Descriptor{tbl.ID: tbl},
+			kvAfter: map[string][]byte{
+				string(rk): rv,
+				string(ck): payload,
+			},
+		}
+		_, st, err := buildEvalState(TimelinePoint{}, false, pt, true, sqlmodel.DefaultTenantLayout())
+		if err != nil {
+			t.Fatalf("buildEvalState with row_cell: %v", err)
+		}
+		rows, err := st.Rows(tbl.ID, "")
+		wantBody := *history.BytesValue(payload).Bytes
+		if err != nil || len(rows) != 1 || rows[0].Values[1].Bytes == nil || *rows[0].Values[1].Bytes != wantBody {
+			t.Fatalf("rows = %+v (err=%v), want 1 row with %d-byte body", rows, err, len(payload))
 		}
 	})
 }

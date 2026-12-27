@@ -48,16 +48,6 @@ func verifyRowCellsMap(tables map[string]string) error {
 	return codec.VerifyRowCells(scan, get)
 }
 
-// CheckRowCells verifies every table_row and row_cell pair in m without a
-// catalog, returning TX-2 violations on any missing, orphan, or mismatched
-// cell.
-func CheckRowCells(m history.Model) []history.Violation {
-	if err := verifyRowCellsMap(m.Tables); err != nil {
-		return []history.Violation{ShardViolation("TX-2", "%v", err)}
-	}
-	return nil
-}
-
 // CheckShardRowCells verifies every table_row and row_cell pair in each shard
 // model of layersByShard in sorted shard order.
 func CheckShardRowCells(layersByShard map[ids.ShardID]history.Model) []history.Violation {

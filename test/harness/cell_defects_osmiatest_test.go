@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -18,8 +19,19 @@ func cellStep(sql string, params ...history.Value) history.Step {
 	return history.Step{SQL: sql, Params: params}
 }
 
+func cellCheckViolation(part string) violationKind {
+	return violationKind{
+		name: "TX-2 from txmodel.CheckCells containing " + part,
+		is: func(v history.Violation) bool {
+			return v.Invariant == "TX-2" &&
+				strings.Contains(v.Message, "the committed entry at LSN") &&
+				strings.Contains(v.Message, part)
+		},
+	}
+}
+
 func TestRunFaultsCellKeptOnShrink(t *testing.T) {
-	checkDefect(t, testport.DefectCellKeptOnShrink, ofViolation("TX-2", "row_cell "), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	checkDefect(t, testport.DefectCellKeptOnShrink, cellCheckViolation("was not deleted (shrink)"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		big := history.BytesValue(bytes.Repeat([]byte("a"), 700))
 		small := history.BytesValue(bytes.Repeat([]byte("s"), 64))
 		ins := workload.ExecuteTxOp("", p.Marked([]history.Step{
@@ -36,7 +48,7 @@ func TestRunFaultsCellKeptOnShrink(t *testing.T) {
 }
 
 func TestRunFaultsCellKeptAfterDropColumn(t *testing.T) {
-	checkDefect(t, testport.DefectCellKeptAfterDropColumn, ofViolation("TX-2", "row_cell "), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	checkDefect(t, testport.DefectCellKeptAfterDropColumn, cellCheckViolation("was not deleted (drop_column)"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		big := history.BytesValue(bytes.Repeat([]byte("a"), 700))
 		ins := workload.ExecuteTxOp("", p.Marked([]history.Step{
 			cellStep("INSERT INTO "+workload.CellTable+" (id, note, big, txt) VALUES ($p1, $p2, $p3, $p4)",
@@ -54,7 +66,7 @@ func TestRunFaultsCellKeptAfterDropColumn(t *testing.T) {
 }
 
 func TestRunFaultsCellComparedByLength(t *testing.T) {
-	checkDefect(t, testport.DefectCellComparedByLength, ofViolation("TX-2", "row_cell "), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	checkDefect(t, testport.DefectCellComparedByLength, cellCheckViolation("is missing for mark on table_row"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		bigA := history.BytesValue(bytes.Repeat([]byte("a"), 700))
 		bigB := history.BytesValue(bytes.Repeat([]byte("b"), 700))
 		ins := workload.ExecuteTxOp("", p.Marked([]history.Step{
@@ -88,7 +100,7 @@ func TestRunFaultsCellLostByBuildAgain(t *testing.T) {
 		tx.MinLatestCatalog = true
 		return []workload.TxOp{tx}
 	})
-	checkDefect(t, testport.DefectCellLostByBuildAgain, ofViolation("TX-2", "row_cell "), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+	checkDefect(t, testport.DefectCellLostByBuildAgain, cellCheckViolation("is missing for mark on table_row"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		res, n, err := inner(ctx, root, s, defects)
 		if err != nil {
 			return res, n, err

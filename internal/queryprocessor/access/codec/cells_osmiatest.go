@@ -6,22 +6,29 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
-	"sync/atomic"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const smallCellSplitThreshold = 512
 
-// cellSplitMin holds an optional test override shifted by +1 (0 means follow
-// testport.Threshold, 1 means force splitting off, n+1 means split at n bytes).
-var cellSplitMin atomic.Int64
+// cellSplitMin holds an optional test override (none follows
+// testport.Threshold; Some(0) forces splitting off; Some(n) splits at n bytes).
+var (
+	cellSplitMu  sync.Mutex
+	cellSplitMin opt.Val[int]
+)
 
 func cellSplitThreshold() int {
-	if v := cellSplitMin.Load(); v > 0 {
-		return int(v - 1)
+	cellSplitMu.Lock()
+	override, hasOverride := cellSplitMin.Get()
+	cellSplitMu.Unlock()
+	if hasOverride {
+		return override
 	}
 	if thr := testport.Threshold(math.MaxInt64, smallCellSplitThreshold); thr < math.MaxInt64 {
 		return int(thr)
@@ -35,8 +42,15 @@ func SetCellSplitForTest(minBytes int) func() {
 	if minBytes != 0 && minBytes < rowvalue.MarkStringPrefixBytes {
 		panic(fmt.Sprintf("codec: cell split threshold %d below string prefix %d", minBytes, rowvalue.MarkStringPrefixBytes))
 	}
-	prev := cellSplitMin.Swap(int64(minBytes) + 1)
-	return func() { cellSplitMin.Store(prev) }
+	cellSplitMu.Lock()
+	prev := cellSplitMin
+	cellSplitMin = opt.Some(minBytes)
+	cellSplitMu.Unlock()
+	return func() {
+		cellSplitMu.Lock()
+		cellSplitMin = prev
+		cellSplitMu.Unlock()
+	}
 }
 
 func verifyCellDigest(cellKey, payload []byte, m rowvalue.Mark) error {

@@ -397,13 +397,6 @@ func describeTenantOf(tn keyspace.Tenant) string {
 	return "of no tenant"
 }
 
-// checkFileRow checks the row r of a .cpart file, which a reader takes,
-// against the row of the KV Store with its key: the row exists with the
-// Row ID of r, and each column that the file holds has the value of the
-// row. With sized, the file also holds the size of the row. It reports
-// whether the row of the KV Store has the Row ID and the values of r, so
-// that a new encode of the row from the KV Store gives the row of the file
-// but for its size.
 type viewLookup struct {
 	v *statemachine.View
 }
@@ -412,6 +405,13 @@ func (l viewLookup) Lookup(key []byte) ([]byte, bool, error) {
 	return l.v.Get(key)
 }
 
+// checkFileRow checks the row r of a .cpart file, which a reader takes,
+// against the row of the KV Store with its key: the row exists with the
+// Row ID of r, and each column that the file holds has the value of the
+// row. With sized, the file also holds the size of the row. It reports
+// whether the row of the KV Store has the Row ID and the values of r, so
+// that a new encode of the row from the KV Store gives the row of the file
+// but for its size.
 func checkFileRow(v *statemachine.View, tbl codec.Table, t *colTenantState, r *fileRow, sized bool, add func(inv, format string, args ...any)) (bool, error) {
 	key := append(slices.Clip(t.prefix), r.pk...)
 	value, found, err := v.Get(key)

@@ -293,7 +293,7 @@ func TestCheckCellsEntryCases(t *testing.T) {
 		}
 		rowSpan := tablekey.TableRowGroupSpan(tbl.ID)
 		cellSpan := tablekey.RowCellGroupSpan(tbl.ID)
-		_, vsNoPut, _ := runCellEntry(t, m, 3,
+		chNoPut, vsNoPut, _ := runCellEntry(t, m, 3,
 			logentry.TableDeleteRange{Lower: rowSpan.Start, Upper: rowSpan.End},
 			logentry.TableDeleteRange{Lower: cellSpan.Start, Upper: cellSpan.End},
 			logentry.TablePut{Key: rk, Value: rvA},
@@ -301,15 +301,61 @@ func TestCheckCellsEntryCases(t *testing.T) {
 		if len(vsNoPut) != 1 || !strings.Contains(vsNoPut[0], hex.EncodeToString(ck)) {
 			t.Fatalf("vsNoPut = %v, want 1 TX-2 naming %x", vsNoPut, ck)
 		}
-		_, vsWithPut, scenes := runCellEntry(t, m, 3,
+		entryVs := EntryRowViolationsWithModel(m, 3, chNoPut)
+		if len(entryVs) != 1 || entryVs[0].Invariant != "TX-5" || !strings.Contains(entryVs[0].Message, hex.EncodeToString(ck)) {
+			t.Fatalf("EntryRowViolationsWithModel(Case A) = %v, want 1 TX-5 naming %x", entryVs, ck)
+		}
+		chWithPut, vsWithPut, scenes := runCellEntry(t, m, 3,
 			logentry.TableDeleteRange{Lower: rowSpan.Start, Upper: rowSpan.End},
 			logentry.TableDeleteRange{Lower: cellSpan.Start, Upper: cellSpan.End},
 			logentry.TablePut{Key: rk, Value: rvA},
 			logentry.TablePut{Key: ck, Value: bigA},
 		)
 		requireClean(t, vsWithPut)
+		if len(chWithPut.Broken) != 0 {
+			t.Fatalf("chWithPut.Broken = %v, want none", chWithPut.Broken)
+		}
 		if scenes[SceneCellWritten] != 1 {
 			t.Fatalf("scenes = %v, want %s=1", scenes, SceneCellWritten)
+		}
+	})
+
+	t.Run("cell range delete only with unchanged mark requires fresh cell put", func(t *testing.T) {
+		m := newModelWithCellTable(t, tbl)
+		ch1, vs1, _ := runCellEntry(t, m, 2,
+			logentry.TablePut{Key: rk, Value: rvA},
+			logentry.TablePut{Key: ck, Value: bigA},
+		)
+		requireClean(t, vs1)
+		if err := m.Apply(2, ch1, nil); err != nil {
+			t.Fatal(err)
+		}
+		cellSpan := tablekey.RowCellGroupSpan(tbl.ID)
+		chNoPut, vsNoPut, scenesNoPut := runCellEntry(t, m, 3,
+			logentry.TableDeleteRange{Lower: cellSpan.Start, Upper: cellSpan.End},
+			logentry.TablePut{Key: rk, Value: rvA2},
+		)
+		if len(vsNoPut) != 1 || !strings.Contains(vsNoPut[0], "is missing for mark on table_row") || !strings.Contains(vsNoPut[0], hex.EncodeToString(ck)) {
+			t.Fatalf("vsNoPut = %v, want 1 TX-2 missing put naming %x", vsNoPut, ck)
+		}
+		if scenesNoPut[SceneCellKeptOnRowWrite] != 0 {
+			t.Fatalf("scenesNoPut = %v, want %s=0", scenesNoPut, SceneCellKeptOnRowWrite)
+		}
+		entryVs := EntryRowViolationsWithModel(m, 3, chNoPut)
+		if len(entryVs) != 1 || entryVs[0].Invariant != "TX-5" || !strings.Contains(entryVs[0].Message, hex.EncodeToString(ck)) {
+			t.Fatalf("EntryRowViolationsWithModel(Case B) = %v, want 1 TX-5 naming %x", entryVs, ck)
+		}
+		chWithPut, vsWithPut, scenesWithPut := runCellEntry(t, m, 3,
+			logentry.TableDeleteRange{Lower: cellSpan.Start, Upper: cellSpan.End},
+			logentry.TablePut{Key: rk, Value: rvA2},
+			logentry.TablePut{Key: ck, Value: bigA},
+		)
+		requireClean(t, vsWithPut)
+		if len(chWithPut.Broken) != 0 {
+			t.Fatalf("chWithPut.Broken = %v, want none", chWithPut.Broken)
+		}
+		if scenesWithPut[SceneCellWritten] != 1 || scenesWithPut[SceneCellKeptOnRowWrite] != 0 {
+			t.Fatalf("scenesWithPut = %v, want %s=1 and %s=0", scenesWithPut, SceneCellWritten, SceneCellKeptOnRowWrite)
 		}
 	})
 }

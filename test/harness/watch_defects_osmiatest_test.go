@@ -13,9 +13,14 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -694,5 +699,48 @@ func TestWatchCrashPointsCatchCommitWithoutFsync(t *testing.T) {
 	}
 	if !sawWT1 {
 		t.Fatalf("commit_without_fsync did not trigger WT-1 on Watch crash anchors (anchorMark=%d, totalOps=%d)", anchorMark, len(sc.disk.Ops()))
+	}
+}
+
+func TestWatchCrashAnchorRowMatchesDecodeError(t *testing.T) {
+	def := catalog.NewTable(94)
+	def.Shared = true
+	pk, err := def.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddColumn("qty", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := def.SetPrimaryKey("pk", []catalog.ColumnID{pk}); err != nil {
+		t.Fatal(err)
+	}
+	desc, err := catalog.EncodeDescriptor(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: def.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk, err := codec.Table{Def: def}.RowKey([]types.Value{types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := map[ids.ShardID]history.Model{
+		shardmap.GlobalID: {Tables: map[string]string{
+			string(catalog.NameKey(catalog.PublicID, "w_anchor")): string(target),
+			string(catalog.DescriptorKey(def.ID)):                 string(desc),
+			string(rk):                                            "\xff\xff\xff",
+		}},
+	}
+	_, err = watchCrashAnchorRowMatches(live, watchCrashAnchor{
+		shardID: shardmap.GlobalID,
+		table:   "w_anchor",
+		wantID:  1,
+		wantQty: opt.Some(int64(7)),
+	})
+	if err == nil || !strings.Contains(err.Error(), "decode watch anchor row") {
+		t.Fatalf("watchCrashAnchorRowMatches err = %v, want decode watch anchor row error", err)
 	}
 }

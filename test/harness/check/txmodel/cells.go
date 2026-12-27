@@ -32,17 +32,27 @@ func CellSceneNames() []string {
 	}
 }
 
+func keyInRanges(key []byte, ranges []logentry.TableDeleteRange) bool {
+	for _, r := range ranges {
+		if (keyspace.Span{Start: r.Lower, End: r.Upper}).Contains(key) {
+			return true
+		}
+	}
+	return false
+}
+
 type entryCellLookup struct {
-	puts  map[string][]byte
-	dels  map[string]bool
-	prior map[string][]byte
+	puts   map[string][]byte
+	dels   map[string]bool
+	ranges []logentry.TableDeleteRange
+	prior  map[string][]byte
 }
 
 func (l entryCellLookup) Lookup(key []byte) ([]byte, bool, error) {
 	if v, ok := l.puts[string(key)]; ok {
 		return v, true, nil
 	}
-	if l.dels[string(key)] {
+	if l.dels[string(key)] || keyInRanges(key, l.ranges) {
 		return nil, false, nil
 	}
 	if l.prior != nil {
@@ -82,7 +92,7 @@ func (ch *EntryChanges) cellLookup(m *Model) entryCellLookup {
 	if m != nil {
 		prior = m.cells
 	}
-	return entryCellLookup{puts: puts, dels: dels, prior: prior}
+	return entryCellLookup{puts: puts, dels: dels, ranges: ch.Ranges, prior: prior}
 }
 
 func walkRowMarks(raw []byte) (map[uint32]rowvalue.Mark, error) {
@@ -131,16 +141,6 @@ func CheckCells(m *Model, ch *EntryChanges, add func(invariant, format string, a
 		}
 	}
 
-	rangeDeleted := func(rowKey string) bool {
-		kb := []byte(rowKey)
-		for _, r := range ch.Ranges {
-			if (keyspace.Span{Start: r.Lower, End: r.Upper}).Contains(kb) {
-				return true
-			}
-		}
-		return false
-	}
-
 	wantPuts := map[string]rowvalue.Mark{}
 	wantDels := map[string]string{}
 
@@ -151,7 +151,7 @@ func CheckCells(m *Model, ch *EntryChanges, add func(invariant, format string, a
 			continue
 		}
 		var oldMarks map[uint32]rowvalue.Mark
-		if m != nil && !rangeDeleted(rowKey) {
+		if m != nil && !keyInRanges([]byte(rowKey), ch.Ranges) {
 			if prevRaw, ok := m.rawRows[tbl.ID][rowKey]; ok {
 				if parsed, perr := walkRowMarks(prevRaw); perr == nil {
 					oldMarks = parsed
@@ -167,7 +167,7 @@ func CheckCells(m *Model, ch *EntryChanges, add func(invariant, format string, a
 			}
 			ck := string(ckBytes)
 			if newMark, stillMarked := newMarks[colID]; stillMarked {
-				if newMark.EncodedLength == oldMark.EncodedLength && newMark.SHA256 == oldMark.SHA256 {
+				if newMark.EncodedLength == oldMark.EncodedLength && newMark.SHA256 == oldMark.SHA256 && !keyInRanges(ckBytes, ch.Ranges) {
 					// Unchanged mark: no cell write or delete is expected;
 					// verify the cell still exists and matches in prior state.
 					if _, hasPut := cellPuts[ck]; hasPut || cellDels[ck] {
@@ -214,15 +214,14 @@ func CheckCells(m *Model, ch *EntryChanges, add func(invariant, format string, a
 			if !bytes.HasPrefix(key, keys.TableRow.Tag()) {
 				continue
 			}
-			rowKey := string(key)
-			if _, alsoPut := ch.Puts[rowKey]; alsoPut || rangeDeleted(rowKey) {
+			if _, alsoPut := ch.Puts[string(key)]; alsoPut || keyInRanges(key, ch.Ranges) {
 				continue
 			}
 			id, err := checkcore.RowTable(key)
 			if err != nil {
 				continue
 			}
-			prevRaw, ok := m.rawRows[id][rowKey]
+			prevRaw, ok := m.rawRows[id][string(key)]
 			if !ok {
 				continue
 			}

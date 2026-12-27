@@ -568,9 +568,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Cells = append(ch.Cells, eff)
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.Records[string(eff.Key)] = eff.Value
-			case bytes.HasPrefix(eff.Key, keys.RowCell.Tag()):
-				ch.Cells = append(ch.Cells, eff)
-				continue
 			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.Entries[string(eff.Key)] = true
 				ch.EntryValues[string(eff.Key)] = eff.Value

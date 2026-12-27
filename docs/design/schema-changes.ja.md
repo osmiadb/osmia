@@ -190,11 +190,49 @@ ALTER TABLE accounts RENAME COLUMN balance_sen TO balance;
 
 * 主キーは行を識別し、`TENANT KEY` と `SHARED` は行・イベントが属するシャードとテナント指定リクエストからの可視性を決める。どれも、オブジェクトを設計するときに決める。
 * 変える操作を持たないのは、仕組みの複雑さに見合わないためである。変えるには、処理の間の書き込みを含めて、すべての行を作り直す必要がある。
-* 変える必要が出た場合は、新しいテーブルを DDL トランザクションで作り、別のトランザクション（上限を超える場合はジョブ）で行を移してから、DDL トランザクションで名前を入れ替える。
+* 変える必要が出た場合は、新しいテーブルを作り直して行を移す。方法は、変更前後でパーティション（`TENANT KEY` の有無と型）が同じかどうかで分かれる。
+
+#### 同じパーティション内で主キーを変える場合
+
+次の 3 手順は、`notes` と `notes_new` が**同じパーティション**に属する場合（どちらも同じ `TENANT KEY` を持つ場合、またはどちらも `TENANT KEY` を持たない場合）の手順である。1 つのトランザクションや `INSERT ... SELECT` ジョブはパーティションをまたげないため、新しい `TENANT KEY` へ移る場合や別の `TENANT KEY` へ変える場合は、次の「[`TENANT KEY` を変える場合](#tenant-key-を変える場合)」を使う。
+
+たとえば、すでに `TENANT KEY (workspace_id)`、`PRIMARY KEY (id)`、列 `(id, workspace_id, created_at, body)` を持つ `notes` の主キーだけを `(created_at, id)` に変える場合は、次のようにする。
 
 ```sql
--- 1. DDL トランザクションで新しいテーブルを作る
+-- 1. DDL トランザクションで新しいテーブルを作る（既存の notes と同じ TENANT KEY にする）
+CREATE TABLE notes_new (
+  id           UUID DEFAULT uuidv7(),
+  workspace_id workspace_id,
+  created_at   TIMESTAMP DEFAULT NOW(),
+  body         STRING,
+  PRIMARY KEY (created_at, id)
+) TENANT KEY (workspace_id);
+
+-- 2. 別のデータトランザクションで行を移す（TENANT KEY がある場合はテナントごとに tenant を指定して実行する）
+INSERT INTO notes_new (id, workspace_id, created_at, body)
+SELECT id, workspace_id, created_at, body FROM notes;
+
+-- 3. 別の DDL トランザクションで古いテーブルを消し、名前を入れ替える
+DROP TABLE notes;
+ALTER TABLE notes_new RENAME TO notes;
+```
+
+* `TENANT KEY` を持たないテーブルどうしでは、手順 2 を `tenant` を指定せずに実行する。
+* 入れ替えをまたいで実行していたトランザクションは、エラーになる（[実行中のトランザクションへの影響](#実行中のトランザクションへの影響)）。
+* トランザクションの上限を超えるテーブルの行は、ジョブで写す（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)。`TENANT KEY` を持つテーブルでは `START JOB CROSS TENANT`、持たないテーブルでは `START JOB`）。ジョブの間、アプリは、新旧の両方に書く。入れ替えは、ジョブが成功した後で、別の DDL トランザクションで行う。
+
+#### `TENANT KEY` を変える場合
+
+`TENANT KEY` を持たないテーブルに `TENANT KEY` を足す場合や、別の `TENANT KEY` へ変える場合は、`EMIT ASYNC INTO` と新しいテーブルと同じ `TENANT KEY` を持つ Queue を使って移す。同じ送信元パーティションから同じ宛先パーティションの同じ Queue へ送られたイベントは、送信元のコミット順どおりに格納される（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）。
+
+次の例では、`TENANT KEY` を持たない `notes`（列は `id UUID`、`workspace_id STRING`、`body STRING`、主キーは `(id)`）を、`TENANT KEY (workspace_id)` を持つ `notes_new` へ移す。
+
+1. 新しいテーブル、同じ `TENANT KEY` を持つ Queue、切り替えの状態を持つテーブルを作る。Queue には `max_inflight_per_tenant = 1` を付け、テナント内のイベントがコミット順に 1 件ずつ処理されるようにする（[配信と順序](consumers.ja.md#配信と順序)）。既存のテナント一覧テーブルを古い側で持っている場合は、`notes_move_tenants` の代わりにそれを使える。
+
+```sql
+-- DDL トランザクション（ExecuteCatalogTx）
 CREATE TENANT TYPE IF NOT EXISTS workspace_id AS STRING;
+
 CREATE TABLE notes_new (
   id           UUID DEFAULT uuidv7(),
   workspace_id workspace_id,
@@ -202,16 +240,146 @@ CREATE TABLE notes_new (
   PRIMARY KEY (id)
 ) TENANT KEY (workspace_id);
 
--- 2. 別のデータトランザクションで行を移す
-INSERT INTO notes_new (id, workspace_id, body) SELECT id, workspace_id, body FROM notes;
+CREATE QUEUE notes_move (
+  workspace_id workspace_id,
+  kind         STRING,
+  id           Nullable(UUID),
+  body         Nullable(STRING),
+  CHECK (kind IN ('UPSERT', 'DELETE', 'CUTOVER')),
+  CHECK (
+    (kind = 'UPSERT'  AND id IS NOT NULL AND body IS NOT NULL) OR
+    (kind = 'DELETE'  AND id IS NOT NULL AND body IS NULL) OR
+    (kind = 'CUTOVER' AND id IS NULL     AND body IS NULL)
+  )
+) TENANT KEY (workspace_id) WITH (
+  max_inflight_per_tenant = 1
+);
 
--- 3. 別の DDL トランザクションで古いテーブルを消し、名前を入れ替える
-DROP TABLE notes;
-ALTER TABLE notes_new RENAME TO notes;
+CREATE TABLE notes_move_state (
+  id    INT64,
+  moved BOOL,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE notes_move_tenants (
+  workspace_id workspace_id,
+  PRIMARY KEY (workspace_id)
+);
+
+CREATE TABLE notes_ready (
+  workspace_id workspace_id,
+  id           INT64,
+  PRIMARY KEY (id)
+) TENANT KEY (workspace_id);
 ```
 
-* 入れ替えをまたいで実行していたトランザクションは、エラーになる（[実行中のトランザクションへの影響](#実行中のトランザクションへの影響)）。
-* 上限を超えるテーブルの行は、ジョブで写す（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。ジョブの間、アプリは、新旧の両方に書く。入れ替えは、ジョブが成功した後で、別の DDL トランザクションで行う。
+```sql
+-- 別のデータトランザクション（tenant 未指定）で切り替え前の状態行を作る
+INSERT INTO notes_move_state (id, moved) VALUES (1, FALSE);
+```
+
+2. 古いテーブルへのすべての書き込み（挿入・更新・削除）で、同じトランザクションの中に切り替え状態の検査（[`assert`](sql.ja.md#assert) で `matched_count = 1`）、テナントの記録、`EMIT ASYNC INTO` による Queue への送信を入れる。この変更をすべての書き込み側へ反映してから、手順 3 を始める。
+
+```sql
+-- 挿入（ExecuteTx、tenant 未指定。1 文目に assert matched_count = 1）
+SELECT id FROM notes_move_state WHERE id = 1 AND moved = FALSE;
+INSERT INTO notes_move_tenants (workspace_id)
+  VALUES (CAST($workspace_id AS workspace_id))
+  ON CONFLICT (workspace_id) DO NOTHING;
+INSERT INTO notes (id, workspace_id, body)
+  VALUES ($id, $workspace_id, $body);
+EMIT ASYNC INTO notes_move (workspace_id, kind, id, body)
+  VALUES (CAST($workspace_id AS workspace_id), 'UPSERT', $id, $body);
+```
+
+```sql
+-- 更新（ExecuteTx、tenant 未指定。1 文目に assert matched_count = 1）
+-- workspace_id が変わりうるため、先に旧テナントへ DELETE を出す
+SELECT id FROM notes_move_state WHERE id = 1 AND moved = FALSE;
+EMIT ASYNC INTO notes_move (workspace_id, kind, id)
+  VALUES (CAST(n.workspace_id AS workspace_id), 'DELETE', n.id)
+  FROM notes AS n
+  WHERE n.id = $id AND n.workspace_id <> $workspace_id;
+INSERT INTO notes_move_tenants (workspace_id)
+  VALUES (CAST($workspace_id AS workspace_id))
+  ON CONFLICT (workspace_id) DO NOTHING;
+UPDATE notes SET workspace_id = $workspace_id, body = $body WHERE id = $id;
+EMIT ASYNC INTO notes_move (workspace_id, kind, id, body)
+  VALUES (CAST(n.workspace_id AS workspace_id), 'UPSERT', n.id, n.body)
+  FROM notes AS n
+  WHERE n.id = $id;
+```
+
+```sql
+-- 削除（ExecuteTx、tenant 未指定。1 文目に assert matched_count = 1）
+-- 削除前に旧行からテナントを読んで DELETE を出す
+SELECT id FROM notes_move_state WHERE id = 1 AND moved = FALSE;
+EMIT ASYNC INTO notes_move (workspace_id, kind, id)
+  VALUES (CAST(n.workspace_id AS workspace_id), 'DELETE', n.id)
+  FROM notes AS n
+  WHERE n.id = $id;
+DELETE FROM notes WHERE id = $id;
+```
+
+3. 既存の行を、主キーの範囲で区切ったトランザクションごとに `EMIT ASYNC INTO ... FROM notes` で送る（最後の塊では `AND id < $to_id` を外す）。トランザクションは直列化可能で、送信元のコミット順に届くため、手順 2 の並行した更新や削除と重なっても、古い値での上書きや消えた行の復活は起きない。Outbox の上限で断られた場合は、配送が進むまで待ってから同じ塊を再実行する（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)、[`system.outbox`](system-views.ja.md#systemoutbox)）。
+
+```sql
+-- 塊ごとのデータトランザクション（tenant 未指定）
+INSERT INTO notes_move_tenants (workspace_id)
+  SELECT DISTINCT CAST(workspace_id AS workspace_id) FROM notes
+  WHERE id >= $from_id AND id < $to_id
+  ON CONFLICT (workspace_id) DO NOTHING;
+EMIT ASYNC INTO notes_move (workspace_id, kind, id, body)
+  VALUES (CAST(n.workspace_id AS workspace_id), 'UPSERT', n.id, n.body)
+  FROM notes AS n
+  WHERE n.id >= $from_id AND n.id < $to_id
+  ORDER BY n.id;
+```
+
+4. ワーカーで `notes_move` を購読し、受け取ったイベントのテナントを指定したトランザクションで、新しいテーブルへの反映と `ACK` を同時に確定する。移行中のイベントを `TERM` で DLQ に落として飛ばさないようにする（切り替える前に DLQ が空であることを [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で確かめる）。
+
+```sql
+-- kind = 'UPSERT'（ExecuteTx、tenant = ('workspace_id', $workspace_id)）
+INSERT INTO notes_new (workspace_id, id, body)
+  VALUES ($workspace_id, $id, $body)
+  ON CONFLICT (id) DO UPDATE SET body = excluded.body;
+ACK ON notes_move $receipt;
+```
+
+```sql
+-- kind = 'DELETE'（ExecuteTx、tenant = ('workspace_id', $workspace_id)）
+DELETE FROM notes_new WHERE id = $id;
+ACK ON notes_move $receipt;
+```
+
+```sql
+-- kind = 'CUTOVER'（ExecuteTx、tenant = ('workspace_id', $workspace_id)）
+INSERT INTO notes_ready (workspace_id, id)
+  VALUES ($workspace_id, 1)
+  ON CONFLICT (id) DO NOTHING;
+ACK ON notes_move $receipt;
+```
+
+5. 手順 3 のすべての塊が終わったら、1 つのトランザクションで古い側を移行済みに印を付けて、各対象テナントへ最後のイベント `'CUTOVER'` を送る。印が付いた後は古い側の書き込みが `assert` で拒否される。新しい側では、`notes_ready` に行 `id = 1` が入ってから（書き込みでは `SELECT id FROM notes_ready WHERE id = 1` に `assert` `matched_count = 1` を付けて）読み書きを始める。
+
+```sql
+-- 切り替えトランザクション（ExecuteTx、tenant 未指定。1 文目に assert matched_count = 1）
+UPDATE notes_move_state SET moved = TRUE WHERE id = 1 AND moved = FALSE;
+EMIT ASYNC INTO notes_move (workspace_id, kind)
+  VALUES (t.workspace_id, 'CUTOVER')
+  FROM notes_move_tenants AS t;
+```
+
+* 対象テナント数が多くて手順 5 がトランザクションや Outbox の上限を超える場合は、先に `notes_move_state` を `moved = TRUE` にするトランザクションだけを確定し、変化しなくなった `notes_move_tenants` を範囲ごとに区切って `'CUTOVER'` を送る。切り替え後に新しく作るテナントは、新しい側で直接始める。
+* 古いテーブルがすでに別の `TENANT KEY` を持つ場合は送信元パーティションが複数になるため、`notes_move_state` を送信元テナントごとに持ち、すべての送信元テナントから `'CUTOVER'` を受け取った後に新しい側を始める（異なる送信元パーティションからのイベントの順序は保証されないため、同じ行を複数の送信元から更新しうる場合は行の版番号も比較する）。
+* すべての対象テナントで `notes_ready` の行ができ、[`system.outbox`](system-views.ja.md#systemoutbox) に `notes_move` 宛ての未配送イベントがなく、DLQ も空であることを確認したうえで、アプリが補助テーブルを使わなくなったら DDL トランザクションで古いテーブルと補助オブジェクトを削除し、`notes_new` の名前を `notes` に変える。
+
+この方法を使う場合でも、次の点はアプリが扱う。
+
+* イベントの大きさの上限を超える行（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)、[イベントの構造](streams.ja.md#イベントの構造)）。テーブルの行はイベントの上限より大きくなりうるため、収まらない行はイベントに載せず別に移す。
+* `AUTO_INCREMENT`（[自動採番](tables.ja.md#自動採番)）。番号を明示して挿入すれば各テナントのカウンタはその値以上に進む。削除された末尾の番号を再利用しない場合は、移行後に `SET AUTO_INCREMENT` で進める。
+* 強制リンク（`LINK ... ENFORCED`）の順序（[リンクの検査](tables.ja.md#リンクの検査)）。親のテーブルから子のテーブルの順に移す（または移行の間だけ強制リンクを外し、後で付け直す）。
+* 削除フック（`ON DELETE EMIT INTO`）（[行の削除で発行するイベント](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)）。移行のために古いテーブルの行を消す場合は、移した行でフックが動かないよう、削除フックの `WHERE` で除く（古いテーブルを丸ごと消す `DROP TABLE` と `TRUNCATE TABLE` は削除フックを発行しない）。
 
 ## 実行中のトランザクションへの影響
 

@@ -42,10 +42,12 @@
 //
 // StepIfRoom chooses the next step, and runs it when the disk has room for
 // it (see "The bound of a step" below). For the optional rows
-// (RowDensePushDown and RowDenseLevel0), when the disk has no room,
-// StepIfRoom re-chooses in the same call with optional rows disabled; if no
-// non-optional step exists, it returns the first Result with NoRoom set so
-// the owner waits RoomRetryInterval instead of spinning. When a chosen
+// (RowValueBacklog, RowDensePushDown, and RowDenseLevel0), when the disk has
+// no room, StepIfRoom re-chooses in the same call with optional rows disabled
+// (from a fresh snapshot after a RowValueBacklog liveness scan, because that
+// scan releases stepGate.mu); if no non-optional step exists, it returns the
+// first Result with NoRoom set so the owner waits RoomRetryInterval instead
+// of spinning. When a chosen
 // non-flush step (after any optional row yields) lacks room and a frozen
 // memtable waits, StepIfRoom and StepIfRoomWhile (when frozen is true)
 // evaluate StepFlush directly, ignoring Level0RunsMax, and run the flush if
@@ -419,6 +421,12 @@
 // the next step is the step of the first row whose condition holds:
 //
 //	row               condition                               step
+//	RowValueBacklog   unreferenced value-file bytes exceed    the rewrite of the
+//	                  referenced value-file bytes plus        value file with the
+//	                  8*ValueFileSizeTarget, no RowUrgent     smallest ID under
+//	                  step is eligible, and a value file has  half referenced
+//	                  referenced bytes under half of its
+//	                  bytes of values
 //	RowFlush          a frozen memtable waits, and level 0    the flush
 //	                  has fewer runs than Level0RunsMax
 //	RowUrgent         a data file or a value file has an      the rewrite of the
@@ -454,8 +462,9 @@
 //	                  ValueSplitMin, and level 0 has fewer
 //	                  runs than Level0RunsMax
 //
-// In InspectMode, RowUrgent, RowSlices, RowDensePushDown, RowDenseLevel0,
-// RowFileSlices, RowRewrite, and RowValue never match. Of two files with the
+// In InspectMode, RowValueBacklog, RowUrgent, RowSlices, RowDensePushDown,
+// RowDenseLevel0, RowFileSlices, RowRewrite, and RowValue never match. Of two
+// files with the
 // same deadline in RowUrgent or RowRewrite, it picks the oldest place first
 // (level 6 down to level 1, then level 0 run 0 up to the newest), then a data
 // file before a value file, then the smaller data file name, then the smaller
@@ -472,6 +481,9 @@
 // and a rewrite leaves new files of one slice each, so the rewrites of
 // RowSlices end.
 //
+// RowValueBacklog comes before RowFlush so that unreferenced value bytes stay
+// bounded even when writes outpace the background speed. It never dissolves a
+// value file, so it adds no run to level 0 and does not wait for room there.
 // RowUrgent comes before the merges, so that the deleted data leaves the disk
 // in its time also when the writes keep level 0 full: then the flush waits
 // for the urgent rewrites. RowSlices comes before them too, so that
@@ -629,8 +641,9 @@
 //
 //   - with no live value, the value file leaves the state, and the rewrite
 //     writes no file;
-//   - when RowValue chose the rewrite and the live values have fewer bytes
-//     than half of ValueSplitMin, the rewrite dissolves the value file: it
+//   - when RowValue (and not RowValueBacklog) chose the rewrite and the live
+//     values have fewer bytes than half of ValueSplitMin, the rewrite
+//     dissolves the value file: it
 //     reads each live value whole, with its checksums, and writes them as
 //     values, in the order of their keys, into new data files that end at
 //     DataFileSizeTarget, as the files of a flush do. The files are a new

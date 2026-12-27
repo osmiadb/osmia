@@ -490,8 +490,10 @@ const (
 // one checks its values, it waits for that one with mayWait, and runs no step
 // without it. The caller holds e.steps.
 func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep func()) (Result, error) {
-	// After a value-file scan reports NoRoom, forceFlush re-snapshots and
-	// runs the single flush path when a frozen memtable waits.
+	// After a value-file scan reports NoRoom, an optional row re-chooses once
+	// without optional rows from a fresh snapshot; a non-optional row sets
+	// forceFlush to run the single flush path when a frozen memtable waits.
+	allowOptional := true
 	forceFlush := false
 	var noRoomResult Result
 	for {
@@ -519,15 +521,15 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			if !inspect {
 				now = e.tick()
 			}
-			st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, true)
+			st := nextStepWith(cur, f != nil, now, inspect, &e.fixed, dense, allowOptional)
 			if st.kind == StepNone {
-				return Result{}, nil
+				return noRoomResult, nil
 			}
 			if st.kind == StepRewriteValue && e.steps.valueScanActive() {
 				// Another rewrite of a value file checks its values without steps.mu.
 				// The step waits for it, and chooses again on the state after it.
 				if !mayWait {
-					return Result{}, nil
+					return noRoomResult, nil
 				}
 				e.steps.waitValueScan()
 				continue
@@ -590,7 +592,11 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep f
 			if err == nil && c.r.NoRoom {
 				stepRuns(StepNone)
 				noRoomResult = c.r
-				forceFlush = true
+				if c.st.optional {
+					allowOptional = false
+				} else {
+					forceFlush = true
+				}
 				continue
 			}
 		}

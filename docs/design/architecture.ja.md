@@ -442,7 +442,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
 
 * **適用の冪等性：** State Machine への適用は、絶対値の書き込み（キーへの値の Put と Delete、キーの範囲の削除、セグメントの決まった位置への追記）だけで行う。今の値に足す形の適用（カウンタの加算など）は使わない。カウンタ、未完了の数、処理中の数、採番の値は、リーダーが計算した結果の値をエントリに入れる。エントリは命令ではなく結果なので、適用の結果は、エントリだけで決まる。
 * **1 つの根からのチェックポイントと復旧：** KV Store のマニフェストが、永続した状態の唯一の根である。他の Store は、KV Store が名前を挙げるところまでのデータを持つ。
-  * 書く順は、「他の Store のデータのフラッシュと `fsync` → KV Store のマニフェスト入れ替え」である。KV Store は、memtable が一杯になったときと、範囲の削除を書いたときにも、持ち主の goroutine が、自分でフラッシュする（[memtable](storage-engine.ja.md#memtable)）。そのため、Stream Store `.seg`・新規 `.cpart` の `fsync` は、チェックポイントではなく、KV Store のフラッシュのステップの前に同じ `LSN` で行う。ストレージエンジンは、フラッシュのステップの前に、持ち主が渡す関数を呼ぶ（[呼び出し](storage-engine.ja.md#呼び出し)）。State Machine は、この関数で Columnar Store と Stream Store をフラッシュ・`fsync` する。
+  * 書く順は、「他の Store のデータのフラッシュと `fsync` → KV Store のマニフェスト入れ替え」である。KV Store は、memtable が一杯になったときにも、持ち主の goroutine が、自分でフラッシュする（[memtable](storage-engine.ja.md#memtable)）。そのため、Stream Store `.seg`・新規 `.cpart` の `fsync` は、チェックポイントではなく、KV Store のフラッシュのステップの前に同じ `LSN` で行う。ストレージエンジンは、フラッシュのステップの前に、持ち主が渡す関数を呼ぶ（[呼び出し](storage-engine.ja.md#呼び出し)）。State Machine は、この関数で Columnar Store と Stream Store をフラッシュ・`fsync` する。
   * State Machine は、エントリのバッチに、そのエントリが追記した Stream の終わりの位置（`stream_end`）と、適用の記録（`LSN` とコミット時刻）を入れる。リーダーの時刻が戻らないことの検査は、適用の記録のコミット時刻から始める。
   * 起動は、KV Store をマニフェストの状態で開き、各 Stream を KV Store が示す終わりの位置まで切り戻し、KV Store が示さない Stream と孤児 `.cpart` を消す。Stream が終わりの位置より少ないイベントしか持たない場合、またはマニフェストが指す `.cpart` が欠けている場合は、データの破損として止まる。その後、Journal から、適用の記録の `LSN` より後のエントリを受け取る。
   * ノードは、KV Store のフラッシュが終わった後に、その `LSN` を Journal に渡す。WAL は、その `LSN` 以下のエントリだけを持つセグメントを、古いものから 1 つずつ消し、そのたびにディレクトリを `fsync` する。そのため、クラッシュの後のセグメントは、ある `LSN` から抜けずに並ぶ。

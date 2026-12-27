@@ -301,7 +301,7 @@ kill "$OSMIA_PID"
 * **Even if an agent forgets `WHERE tenant_id = $tenant_id`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
 * **One `schema.sql` fits your whole backend in context.** Tables, Streams, Queues, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs. An official Agent Skill is not implemented.
 * **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
-* **Non-interactive CLI with structured JSON output and secret-free errors.** The implemented `osmia` CLI commands default to JSON output in non-TTY shells, so scripts and agents do not need to scrape table formatting. Errors and logs never expose row values or secrets.
+* **Non-interactive CLI with structured JSON output and secret-free errors.** Commands that print results and take `--format`, such as `osmia sql`, default to JSON output in non-TTY shells, so scripts and agents do not need to scrape table formatting. Errors and logs never expose row values or secrets.
 
 ## Start with one server, scale by adding nodes (not implemented)
 

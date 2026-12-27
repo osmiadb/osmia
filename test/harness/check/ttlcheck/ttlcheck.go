@@ -260,6 +260,9 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 }
 
 func deleteKeysInSpan[V any](m map[string]V, sp keyspace.Span) {
+	if len(m) == 0 {
+		return
+	}
 	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if sp.Contains([]byte(k)) {
 			delete(m, k)
@@ -275,27 +278,36 @@ func (c *Checker) applyShardKV(st *shardKV, shard ids.ShardID, e logentry.Entry)
 			sp := keyspace.Span{Start: m.Lower, End: m.Upper}
 			for _, tid := range slices.Sorted(maps.Keys(st.rows)) {
 				rows := st.rows[tid]
+				if len(rows) == 0 {
+					delete(st.rows, tid)
+					continue
+				}
+				var hist map[string][]kvVersion
 				if recordGlobal {
-					hist := c.globalRowsTable(tid)
-					for _, k := range slices.Sorted(maps.Keys(rows)) {
-						if sp.Contains([]byte(k)) {
+					hist = c.globalRowsTable(tid)
+				}
+				for _, k := range slices.Sorted(maps.Keys(rows)) {
+					if sp.Contains([]byte(k)) {
+						if recordGlobal {
 							recordVersion(hist, k, e.LSN, opt.None[[]byte]())
 						}
+						delete(rows, k)
 					}
 				}
-				deleteKeysInSpan(rows, sp)
 				if len(rows) == 0 {
 					delete(st.rows, tid)
 				}
 			}
-			if recordGlobal {
+			if recordGlobal && len(st.cells) > 0 {
 				for _, k := range slices.Sorted(maps.Keys(st.cells)) {
 					if sp.Contains([]byte(k)) {
 						recordVersion(c.globalCells, k, e.LSN, opt.None[[]byte]())
+						delete(st.cells, k)
 					}
 				}
+			} else {
+				deleteKeysInSpan(st.cells, sp)
 			}
-			deleteKeysInSpan(st.cells, sp)
 			deleteKeysInSpan(st.fences, sp)
 			deleteKeysInSpan(st.fwdChunks, sp)
 			deleteKeysInSpan(st.revEntries, sp)

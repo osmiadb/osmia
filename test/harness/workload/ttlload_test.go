@@ -38,7 +38,15 @@ func TestTTLLoadParsesAndUsesExternalCells(t *testing.T) {
 	if len(qs) != 3 || !qs[0].IsControl || qs[1].IsControl || !qs[2].IsControl {
 		t.Fatalf("TTLQuiesceSteps = %+v, want [pause, row insert, resume]", qs)
 	}
-	l := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
+	defaultLoad := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
+	for _, op := range defaultLoad.Setup {
+		for _, st := range op.Steps() {
+			if st.SQL == steps[1].SQL || st.SQL == steps[2].SQL || st.SQL == steps[3].SQL {
+				t.Fatalf("NewTxLoad unexpectedly includes TTL DDL %q", st.SQL)
+			}
+		}
+	}
+	l, _ := workload.NewTxLoadWithTTL(1, sqlmodel.DefaultTenantLayout())
 	ops := l.Workers[len(l.Workers)-1].Ops
 	if len(ops) < 2 {
 		t.Fatalf("TTLPlan len = %d, want >= 2", len(ops))

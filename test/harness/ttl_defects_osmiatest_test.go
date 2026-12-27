@@ -56,9 +56,10 @@ func TestRunFaultsTableTTLExpireBeforeDeadline(t *testing.T) {
 	future := t0.Add(48 * time.Hour).Format(time.RFC3339)
 	checkDefect(t, testport.DefectTableTTLExpireBeforeDeadline, ofViolation("JB-5", "TableTTLChunk"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		return runServerFault(ctx, root, serverRun{
-			seed:    s,
-			defects: defects,
-			lives:   []serverLife{{load: true, clockAt: t0, control: true}},
+			seed:       s,
+			defects:    defects,
+			lives:      []serverLife{{load: true, clockAt: t0, control: true}},
+			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future, "")
 				colSpec := workload.PlanTTLOp(workload.TTLOpColumnUpdate, "", 102, "", future)
@@ -105,9 +106,10 @@ func TestRunFaultsTableTTLSkipFenceCheck(t *testing.T) {
 	checkDefect(t, testport.DefectTableTTLSkipFenceCheck, ofViolation("TN-4", "TableTTLChunk"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		var nextMark int64
 		return runServerFault(ctx, root, serverRun{
-			seed:    s,
-			defects: defects,
-			lives:   []serverLife{{load: true, clockAt: t0, control: true}},
+			seed:       s,
+			defects:    defects,
+			lives:      []serverLife{{load: true, clockAt: t0, control: true}},
+			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				nextMark = p.Markers + 1
 				return nil
@@ -177,9 +179,10 @@ func TestRunFaultsTableTTLIgnoreBackgroundPaused(t *testing.T) {
 	checkDefect(t, testport.DefectTableTTLIgnoreBackgroundPaused, ofViolation("OP-4", "TableTTLChunk"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		var nextMark int64
 		return runServerFault(ctx, root, serverRun{
-			seed:    s,
-			defects: defects,
-			lives:   []serverLife{{load: true, clockAt: t0, control: true}},
+			seed:       s,
+			defects:    defects,
+			lives:      []serverLife{{load: true, clockAt: t0, control: true}},
+			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				nextMark = p.Markers + 1
 				return nil

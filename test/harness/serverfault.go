@@ -90,6 +90,10 @@ type serverRun struct {
 	// waits makes the load wait for the max_age of a Stream, when the seed
 	// gives it such requests (txLoad.withAged).
 	waits bool
+	// includeTTL enables TTLCreateSteps and the TTLPlan worker in the load
+	// so selected runs exercise table TTL without waking tablettl workers in
+	// unrelated fault and crash-point runs.
+	includeTTL bool
 	// lateExit makes the lives see the exit of a server process only when
 	// they wait for it, as when the harness reaps a killed process after the
 	// workers of the load end. Tests set it to fix that order.

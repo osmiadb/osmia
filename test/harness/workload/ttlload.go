@@ -5,7 +5,17 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
+
+// NewTxLoadWithTTL builds the load of NewTxLoadWithPlanner together with
+// TTLCreateSteps and a trailing TTLPlan worker so selected multi-shard runs
+// exercise table TTL without enabling background TTL scans on every run.
+func NewTxLoadWithTTL(seed uint64, layout sqlmodel.TenantLayout) (TxLoad, *Planner) {
+	l, p := newBaseTxLoad(seed, layout, true)
+	AddDMLBlindspotOps(seedRand(seed, StreamDMLBlindspots), p, &l)
+	return l, p
+}
 
 // Fixed table, stream, and tenant names used by the table TTL workload.
 const (

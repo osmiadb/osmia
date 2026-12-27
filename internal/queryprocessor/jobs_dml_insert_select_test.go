@@ -1076,7 +1076,13 @@ func TestInsertSelectSourceRenameIdentityGuards(t *testing.T) {
 		}
 		kt := keyspaceTenantOf(tn)
 		progKey := keyspace.JobProgressKey(tasks2[0].TenantTypeID, 0, jobID)
-		outRow, err := executeCrossTenantRowChunk(coord, t.Context(), l, tasks2[0], dmlSpec, payload, nil, 1, CrossTenantChunkHooks{}, kt, progKey, 0, opt.None[[]byte](), false, nil, nil)
+		discSnap, serr := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if serr != nil {
+			t.Fatalf("TenantSnapshot: %v", serr)
+		}
+		discLSN := discSnap.LSN()
+		_ = discSnap.Close()
+		outRow, err := executeCrossTenantRowChunk(coord, t.Context(), l, tasks2[0], dmlSpec, payload, nil, 1, CrossTenantChunkHooks{}, kt, progKey, 0, opt.None[[]byte](), false, nil, nil, discLSN)
 		if err != nil {
 			t.Fatalf("executeCrossTenantRowChunk: %v", err)
 		}

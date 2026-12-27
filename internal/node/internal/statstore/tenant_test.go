@@ -78,7 +78,7 @@ func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 	tnB := keyspace.ForTenant(1, "tenant-b")
 
 	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tnA, PeriodStart: p0, ExecutionTimeUs: 11, ScanBytes: 100})
-	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tnB, PeriodStart: p0, Committed: true, ExecutionTimeUs: 22, WriteBytes: 200})
+	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tnB, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 22, WriteBytes: 200})
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -142,7 +142,7 @@ func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 
 	// Pre-purge SnapshotOrigin (< purgeLSN) and CommitOrigin (<= purgeLSN) MUST be dropped!
 	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, Tenant: tnA, PeriodStart: p0, ExecutionTimeUs: 999})
-	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, Tenant: tnA, PeriodStart: p0, Committed: true, ExecutionTimeUs: 888})
+	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, Tenant: tnA, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 888})
 	ts.coord.RecordWatchPhase1Tenant(ts.id, queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, tnA, p0, 777, 666)
 	ts.coord.RecordDelivery(ts.id, queryprocessor.CommitOrigin{LSN: purgeLSN}, ts.clk.Now(), tnA, 5)
 
@@ -154,10 +154,10 @@ func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 	}
 
 	// Fresh post-purge SnapshotOrigin (>= purgeLSN) and CommitOrigin (> purgeLSN) MUST record!
-	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN}, Tenant: tnA, PeriodStart: p0, Committed: true, ExecutionTimeUs: 12})
+	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN}, Tenant: tnA, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 12})
 	ts.coord.RecordWatchPhase1Tenant(ts.id, queryprocessor.SnapshotOrigin{LSN: purgeLSN}, tnA, p0, 3, 40)
 	ts.coord.RecordDelivery(ts.id, queryprocessor.CommitOrigin{LSN: purgeLSN + 1}, ts.clk.Now(), tnA, 2)
-	ts.coord.RecordTenantTx(ts.id, TenantTxEntry{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN}, Tenant: tnA, PeriodStart: p0, Committed: true, ExecutionTimeUs: 5, IsJobChunk: true})
+	ts.coord.RecordTenantTx(ts.id, TenantTxEntry{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN}, Tenant: tnA, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 5, IsJobChunk: true})
 
 	rows = readAllTenantRows(t, ts.coord, nil)
 	var gotA, gotB *keyspace.TenantStatsValue
@@ -1127,5 +1127,33 @@ func TestTenantStatsTermFloorDropsEarlierDelivery(t *testing.T) {
 	}
 	if !hasTenantRow(t, ts, b) {
 		t.Error("a delivery of a commit after the floor was not counted")
+	}
+}
+
+func TestTenantStatsTxRetryCountsWithoutCommitOrAbort(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	tn := keyspace.ForTenant(1, "retry-tenant")
+	ts.coord.Recorder(ts.id).RecordTenantTx(queryprocessor.TenantTxSample{
+		Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+		Tenant:          tn,
+		PeriodStart:     p0,
+		Outcome:         queryprocessor.TenantTxRetry,
+		ConflictCount:   2,
+		ExecutionTimeUs: 50,
+		ScanBytes:       120,
+	})
+
+	rows := readAllTenantRows(t, ts.coord, nil)
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1: %+v", len(rows), rows)
+	}
+	got := rows[0].Value
+	if got.TxCommitCount != 0 || got.TxAbortCount != 0 || got.TxConflictCount != 2 || got.ExecutionTimeUs != 50 || got.ScanBytes != 120 || got.WriteBytes != 0 {
+		t.Fatalf("TenantTxRetry value = %+v, want commit=0 abort=0 conflict=2 exec=50 scan=120 write=0", got)
 	}
 }

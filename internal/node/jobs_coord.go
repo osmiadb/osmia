@@ -120,20 +120,44 @@ func closeJobs(r *jobrunner.Runner) error {
 	return r.Close()
 }
 
+func overlapsPrefix(lower, upper, tag, end []byte) bool {
+	return bytes.Compare(lower, end) < 0 && bytes.Compare(upper, tag) > 0
+}
+
 func touchesJobOrControl(m logentry.Mutation) bool {
-	var key []byte
 	switch m := m.(type) {
 	case logentry.TablePut:
-		key = m.Key
+		key := m.Key
+		return bytes.HasPrefix(key, keys.Job.Tag()) ||
+			bytes.HasPrefix(key, keys.ActiveDmlJob.Tag()) ||
+			bytes.HasPrefix(key, keys.TenantJob.Tag()) ||
+			bytes.HasPrefix(key, keys.ControlState.Tag())
 	case logentry.TableDelete:
-		key = m.Key
+		key := m.Key
+		return bytes.HasPrefix(key, keys.Job.Tag()) ||
+			bytes.HasPrefix(key, keys.ActiveDmlJob.Tag()) ||
+			bytes.HasPrefix(key, keys.TenantJob.Tag()) ||
+			bytes.HasPrefix(key, keys.ControlState.Tag())
+	case logentry.TableDeleteRange:
+		return overlapsPrefix(m.Lower, m.Upper, keys.Job.Tag(), keys.Job.End()) ||
+			overlapsPrefix(m.Lower, m.Upper, keys.ActiveDmlJob.Tag(), keys.ActiveDmlJob.End()) ||
+			overlapsPrefix(m.Lower, m.Upper, keys.TenantJob.Tag(), keys.TenantJob.End()) ||
+			overlapsPrefix(m.Lower, m.Upper, keys.JobData.Tag(), keys.JobData.End()) ||
+			overlapsPrefix(m.Lower, m.Upper, keys.ControlState.Tag(), keys.ControlState.End())
 	default:
 		return false
 	}
-	return bytes.HasPrefix(key, keys.Job.Tag()) ||
-		bytes.HasPrefix(key, keys.ActiveDmlJob.Tag()) ||
-		bytes.HasPrefix(key, keys.TenantJob.Tag()) ||
-		bytes.HasPrefix(key, keys.ControlState.Tag())
+}
+
+func touchesJobDataPoint(m logentry.Mutation) bool {
+	switch m := m.(type) {
+	case logentry.TablePut:
+		return bytes.HasPrefix(m.Key, keys.JobData.Tag())
+	case logentry.TableDelete:
+		return bytes.HasPrefix(m.Key, keys.JobData.Tag())
+	default:
+		return false
+	}
 }
 
 func touchesControlState(m logentry.Mutation) bool {

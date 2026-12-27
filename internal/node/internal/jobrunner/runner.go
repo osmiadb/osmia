@@ -35,12 +35,17 @@
 //     kept.
 //   - A chunk that fails with an unclassified error is reported, and the worker
 //     moves to the next job.
-//   - Finished job records (0x06) are evicted per shard (Meta, Global, and
-//     each Tenant Shard) once leader wall-clock age exceeds 14 days or total
-//     finished record bytes exceed 128 MiB (oldest FinishedAt first). Unfinished
-//     records (RUNNING, PAUSED, non-terminal DML FAILED) are never evicted.
-//     Retention respects ControlState.BackgroundPaused silent quiescence and
-//     shard leadership, and continues deleting under DISK_FULL to reclaim space.
+//   - Finished job records (0x06 on Meta and Global Shards, 0x28 on Tenant
+//     Shards) are evicted per shard once leader wall-clock age exceeds 14 days
+//     or total finished record bytes (including each evicted DML job's
+//     0x2b(0x03) statement) exceed 128 MiB (oldest (FinishedAt, ID) first),
+//     deleting the 0x2b(0x03) statement atomically in the same commit.
+//     Unfinished records (0x06 and 0x2a RUNNING, PAUSED, non-terminal DML
+//     FAILED) are never evicted. Job metrics (osmia_jobs and
+//     osmia_job_records_bytes) count records across 0x06, 0x2a, and 0x28 and
+//     total encoded bytes across 0x06, 0x2a, 0x28, and 0x2b. Retention
+//     respects ControlState.BackgroundPaused silent quiescence and shard
+//     leadership, and continues deleting under DISK_FULL to reclaim space.
 //   - Retention uses monotonic time (background.Next.After) solely for loop
 //     pacing and uses leader wall clock against FinishedAt for the 14-day age
 //     check.
@@ -111,8 +116,8 @@ type Config struct {
 	// retention step that retries with backoff.
 	ReportRetentionError        func(ctx context.Context, shardID ids.ShardID, err error)
 	ReadShardJobSnapshot        func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
-	ReadShardJobSnapshotChunk   func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (queryprocessor.JobShardSnapshotChunk, error)
-	DeleteShardJobs             func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
+	ReadShardJobSnapshotChunk   func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[queryprocessor.JobScanCursor], limit int) (queryprocessor.JobShardSnapshotChunk, error)
+	DeleteShardJobs             func(ctx context.Context, shardID ids.ShardID, jobs []queryprocessor.FinishedJobRef) (deleted int, backgroundOff bool, err error)
 	ListShardActiveDMLJobs      func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.ActiveDMLTask, error)
 	ExecuteDMLChunk             func(ctx context.Context, shardID ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error)
 	ListActiveMetaDMLJobs       func(ctx context.Context) ([]queryprocessor.MetaDMLJob, error)
@@ -160,8 +165,8 @@ type Runner struct {
 }
 
 // New constructs a Runner shell without registering background tasks.
-// WakeMeta, WakeShard, WakeRetention, WakeAll, and Close are safe no-ops
-// before Start.
+// WakeMeta, WakeShard, WakeRetention, InvalidateJobMetrics, WakeAll, and Close
+// are safe no-ops before Start.
 func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailure func(error)) *Runner {
 	idsCopy := slices.Clone(dataShardIDs)
 	workers := make([]*shardWorker, len(idsCopy))
@@ -263,6 +268,17 @@ func (r *Runner) WakeRetention(shardID ids.ShardID) {
 	}
 	if rw := r.retentionFor(shardID); rw != nil {
 		rw.invalidate()
+	}
+}
+
+// InvalidateJobMetrics invalidates shardID's cached job metrics without waking
+// or restarting its finished-job retention scan.
+func (r *Runner) InvalidateJobMetrics(shardID ids.ShardID) {
+	if r == nil {
+		return
+	}
+	if rw := r.retentionFor(shardID); rw != nil {
+		rw.invalidateMetrics()
 	}
 }
 

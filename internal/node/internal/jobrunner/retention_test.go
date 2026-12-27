@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -31,14 +32,22 @@ func TestPlanRetentionAgeBoundaryByteCapAndUnfinishedExclusion(t *testing.T) {
 	jExact := testJobID(2)
 	jNew := testJobID(3)
 
+	ref := func(id ids.JobID) queryprocessor.FinishedJobRef {
+		return queryprocessor.FinishedJobRef{ID: id, Tenant: keyspace.NoTenant()}
+	}
+	tnA := keyspace.ForTenant(1, "tenant-a")
+	refA := func(id ids.JobID) queryprocessor.FinishedJobRef {
+		return queryprocessor.FinishedJobRef{ID: id, Tenant: tnA}
+	}
+
 	// Exact 14-day boundary is retained; 14d + 1µs is evicted.
 	plan := PlanRetention([]queryprocessor.FinishedJobInfo{
 		{ID: jNew, FinishedAt: at(-time.Hour), Bytes: 100},
 		{ID: jExact, FinishedAt: at(-maxAge), Bytes: 100},
-		{ID: jExpired, FinishedAt: at(-maxAge - time.Microsecond), Bytes: 100},
+		{ID: jExpired, Tenant: tnA, FinishedAt: at(-maxAge - time.Microsecond), Bytes: 100},
 	}, now, maxAge, 1000, 10)
-	if !slices.Equal(plan.Evict, []ids.JobID{jExpired}) || plan.More {
-		t.Fatalf("age boundary plan = %+v, want [%s] more=false", plan, jExpired)
+	if !slices.Equal(plan.Evict, []queryprocessor.FinishedJobRef{refA(jExpired)}) || plan.More {
+		t.Fatalf("age boundary plan = %+v, want [%+v] more=false", plan, refA(jExpired))
 	}
 	if oldest, ok := plan.OldestRemaining.Get(); !ok || oldest != at(-maxAge) {
 		t.Fatalf("OldestRemaining = (%d, %t), want %d", oldest, ok, at(-maxAge))
@@ -51,8 +60,8 @@ func TestPlanRetentionAgeBoundaryByteCapAndUnfinishedExclusion(t *testing.T) {
 		{ID: j2, FinishedAt: at(-2 * time.Minute), Bytes: 50},
 		{ID: j1, FinishedAt: at(-2 * time.Minute), Bytes: 50},
 	}, now, maxAge, 100, 10)
-	if !slices.Equal(capPlan.Evict, []ids.JobID{j1}) || capPlan.More {
-		t.Fatalf("byte cap plan = %+v, want oldest tie-broken [%s]", capPlan, j1)
+	if !slices.Equal(capPlan.Evict, []queryprocessor.FinishedJobRef{ref(j1)}) || capPlan.More {
+		t.Fatalf("byte cap plan = %+v, want oldest tie-broken [%+v]", capPlan, ref(j1))
 	}
 
 	// maxDelete caps eviction batch and reports More=true.
@@ -61,8 +70,8 @@ func TestPlanRetentionAgeBoundaryByteCapAndUnfinishedExclusion(t *testing.T) {
 		{ID: j2, FinishedAt: at(-2 * time.Hour), Bytes: 60},
 		{ID: j3, FinishedAt: at(-1 * time.Hour), Bytes: 60},
 	}, now, maxAge, 60, 1)
-	if !slices.Equal(batchPlan.Evict, []ids.JobID{j1}) || !batchPlan.More {
-		t.Fatalf("batch cap plan = %+v, want [%s] more=true", batchPlan, j1)
+	if !slices.Equal(batchPlan.Evict, []queryprocessor.FinishedJobRef{ref(j1)}) || !batchPlan.More {
+		t.Fatalf("batch cap plan = %+v, want [%+v] more=true", batchPlan, ref(j1))
 	}
 	if oldest, ok := batchPlan.OldestRemaining.Get(); !ok || oldest != at(-time.Hour) {
 		t.Fatalf("batch cap OldestRemaining = (%d, %t), want %d", oldest, ok, at(-time.Hour))
@@ -149,7 +158,7 @@ func TestRetentionWorkerWallClockDiskFullPauseAndLeaderMetrics(t *testing.T) {
 		cfg.ReadShardJobSnapshot = func(_ context.Context, sid ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
 			return readSnap(sid), nil
 		}
-		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			snap := readSnap(sid)
 			return queryprocessor.JobShardSnapshotChunk{
 				Counts:    snap.Counts,
@@ -157,7 +166,7 @@ func TestRetentionWorkerWallClockDiskFullPauseAndLeaderMetrics(t *testing.T) {
 				LeaderNow: snap.LeaderNow,
 			}, nil
 		}
-		cfg.DeleteShardJobs = func(_ context.Context, sid ids.ShardID, jobIDs []ids.JobID) (int, bool, error) {
+		cfg.DeleteShardJobs = func(_ context.Context, sid ids.ShardID, jobs []queryprocessor.FinishedJobRef) (int, bool, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if f.paused {
@@ -166,7 +175,7 @@ func TestRetentionWorkerWallClockDiskFullPauseAndLeaderMetrics(t *testing.T) {
 			kept := recs[sid][:0]
 			n := 0
 			for _, rec := range recs[sid] {
-				if slices.Contains(jobIDs, rec.id) && rec.finishedAt.IsSome() {
+				if slices.ContainsFunc(jobs, func(ref queryprocessor.FinishedJobRef) bool { return ref.ID == rec.id }) && rec.finishedAt.IsSome() {
 					deletedIDs = append(deletedIDs, rec.id)
 					n++
 					continue
@@ -279,7 +288,7 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 			reports = append(reports, errReport{shardID: sid, err: err})
 			mu.Unlock()
 		}
-		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			mu.Lock()
 			err := curErr
 			mu.Unlock()
@@ -325,11 +334,11 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 
 		// Permanent error in chunk 2 must NOT reset backoff when chunk 1 succeeds.
 		r.metaRetention.clearMetrics()
-		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			if !start.IsSome() {
 				return queryprocessor.JobShardSnapshotChunk{
 					Counts: queryprocessor.JobShardCounts{ShardID: sid, Running: 1},
-					Next:   opt.Some(testJobID(2)),
+					Next:   opt.Some(queryprocessor.JobScanCursor{}),
 				}, nil
 			}
 			return queryprocessor.JobShardSnapshotChunk{}, errors.New("corrupt record in chunk 2")
@@ -354,14 +363,14 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		}
 
 		// A clean full step resets backoff back to base.
-		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
 		}
 		bind(r, cfg)
 		if _, err := r.retentionStep(t.Context(), r.metaRetention); err != nil {
 			t.Fatal(err)
 		}
-		cfg.ReadShardJobSnapshotChunk = func(context.Context, ids.ShardID, opt.Val[ids.JobID], int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(context.Context, ids.ShardID, opt.Val[queryprocessor.JobScanCursor], int) (queryprocessor.JobShardSnapshotChunk, error) {
 			return queryprocessor.JobShardSnapshotChunk{}, errors.New("transient")
 		}
 		bind(r, cfg)
@@ -374,7 +383,7 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		mu.Lock()
 		beforeLeaderLost := len(reports)
 		mu.Unlock()
-		cfg.ReadShardJobSnapshotChunk = func(context.Context, ids.ShardID, opt.Val[ids.JobID], int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(context.Context, ids.ShardID, opt.Val[queryprocessor.JobScanCursor], int) (queryprocessor.JobShardSnapshotChunk, error) {
 			return queryprocessor.JobShardSnapshotChunk{}, dberr.New(reasons.LeaderUnavailable, "lost")
 		}
 		bind(r, cfg)
@@ -401,7 +410,7 @@ func TestWakeMetaDoesNotScanRetentionAndChunkedScanBoundsWork(t *testing.T) {
 			mu        sync.Mutex
 			metaScans int
 		)
-		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			if sid == shardmap.MetaID {
 				mu.Lock()
 				metaScans++
@@ -469,17 +478,16 @@ func TestWakeMetaDoesNotScanRetentionAndChunkedScanBoundsWork(t *testing.T) {
 	var (
 		scanSizes []int
 		evicted   []ids.JobID
+		nextIdx   int
 	)
 	r.policy = retentionPolicy{maxAge: DefaultRetentionMaxAge, maxBytes: 1000, maxDelete: 10, scanChunk: 2}
-	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (queryprocessor.JobShardSnapshotChunk, error) {
+	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, startFrom opt.Val[queryprocessor.JobScanCursor], limit int) (queryprocessor.JobShardSnapshotChunk, error) {
 		if sid != shardmap.MetaID {
 			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
 		}
 		startIdx := 0
-		if startID, ok := startFrom.Get(); ok {
-			for startIdx < len(items) && items[startIdx].ID.Compare(startID) < 0 {
-				startIdx++
-			}
+		if startFrom.IsSome() {
+			startIdx = nextIdx
 		}
 		endIdx := min(startIdx+limit, len(items))
 		batch := items[startIdx:endIdx]
@@ -494,16 +502,21 @@ func TestWakeMetaDoesNotScanRetentionAndChunkedScanBoundsWork(t *testing.T) {
 			LeaderNow: now,
 		}
 		if endIdx < len(items) {
-			chunk.Next = opt.Some(items[endIdx].ID)
+			nextIdx = endIdx
+			chunk.Next = opt.Some(queryprocessor.JobScanCursor{})
+		} else {
+			nextIdx = 0
 		}
 		return chunk, nil
 	}
-	cfg.DeleteShardJobs = func(_ context.Context, _ ids.ShardID, idsToDel []ids.JobID) (int, bool, error) {
-		evicted = append(evicted, idsToDel...)
+	cfg.DeleteShardJobs = func(_ context.Context, _ ids.ShardID, refsToDel []queryprocessor.FinishedJobRef) (int, bool, error) {
+		for _, ref := range refsToDel {
+			evicted = append(evicted, ref.ID)
+		}
 		items = slices.DeleteFunc(items, func(it queryprocessor.FinishedJobInfo) bool {
-			return slices.Contains(idsToDel, it.ID)
+			return slices.ContainsFunc(refsToDel, func(ref queryprocessor.FinishedJobRef) bool { return ref.ID == it.ID })
 		})
-		return len(idsToDel), false, nil
+		return len(refsToDel), false, nil
 	}
 	bind(r, cfg)
 
@@ -541,11 +554,11 @@ func TestRetentionInvalidationDuringChunkedScanRescans(t *testing.T) {
 	// Each full scan has two chunks. A job record changes while the first
 	// scan reads its second chunk.
 	fullScans := 0
-	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 		chunk := queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid, Running: 1}}
 		if !start.IsSome() {
 			fullScans++
-			chunk.Next = opt.Some(testJobID(2))
+			chunk.Next = opt.Some(queryprocessor.JobScanCursor{})
 			return chunk, nil
 		}
 		if fullScans == 1 {
@@ -576,5 +589,114 @@ func TestRetentionInvalidationDuringChunkedScanRescans(t *testing.T) {
 	want := queryprocessor.JobShardCounts{ShardID: shardmap.MetaID, Running: 1, Paused: 1}
 	if !cached || got != want {
 		t.Fatalf("cached metrics = (%+v, %t), want %+v", got, cached, want)
+	}
+}
+
+func TestInvalidateJobMetricsDoesNotWakeOrRestartRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+
+		var (
+			mu          sync.Mutex
+			retScans    int
+			metricReads int
+			recordBytes uint64 = 100
+		)
+		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+			if sid == shardmap.MetaID {
+				mu.Lock()
+				retScans++
+				rb := recordBytes
+				mu.Unlock()
+				return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: rb}}, nil
+			}
+			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+		}
+		cfg.ReadShardJobSnapshot = func(_ context.Context, sid ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
+			mu.Lock()
+			if sid == shardmap.MetaID {
+				metricReads++
+			}
+			rb := recordBytes
+			mu.Unlock()
+			return queryprocessor.JobShardSnapshot{Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: rb}}, nil
+		}
+		r.Start(cfg)
+		r.executor.RunUntilQuiet()
+
+		mu.Lock()
+		retScans = 0
+		metricReads = 0
+		recordBytes = 512
+		mu.Unlock()
+
+		// InvalidateJobMetrics forces the next JobMetrics call to refresh
+		// without waking any retention scan.
+		r.InvalidateJobMetrics(shardmap.MetaID)
+		r.executor.RunUntilQuiet()
+		mu.Lock()
+		scansAfterInv := retScans
+		mu.Unlock()
+		if scansAfterInv != 0 {
+			t.Fatalf("InvalidateJobMetrics woke %d retention scans, want 0", scansAfterInv)
+		}
+		ms, err := r.JobMetrics()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotBytes uint64
+		for _, m := range ms {
+			if m.ShardID == shardmap.MetaID {
+				gotBytes = m.RecordBytes
+			}
+		}
+		if gotBytes != 512 {
+			t.Fatalf("JobMetrics after InvalidateJobMetrics = %d, want 512", gotBytes)
+		}
+		mu.Lock()
+		reads := metricReads
+		mu.Unlock()
+		if reads != 1 {
+			t.Fatalf("ReadShardJobSnapshot calls = %d, want 1", reads)
+		}
+	})
+
+	// Mid-scan InvalidateJobMetrics must NOT restart the retention scan and
+	// must prevent the completed scan from overwriting the cache with stale bytes.
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	r, cfg := f.runner(t, v)
+	r.policy.scanChunk = 1
+	fullScans := 0
+	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		if !start.IsSome() {
+			fullScans++
+			return queryprocessor.JobShardSnapshotChunk{
+				Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: 10},
+				Next:   opt.Some(queryprocessor.JobScanCursor{}),
+			}, nil
+		}
+		r.InvalidateJobMetrics(shardmap.MetaID)
+		return queryprocessor.JobShardSnapshotChunk{
+			Counts: queryprocessor.JobShardCounts{ShardID: sid, RecordBytes: 20},
+		}, nil
+	}
+	bind(r, cfg)
+
+	next1, err := r.retentionStep(t.Context(), r.metaRetention)
+	if err != nil || !next1.More {
+		t.Fatalf("step 1 = (%+v, %v), want More=true", next1, err)
+	}
+	next2, err := r.retentionStep(t.Context(), r.metaRetention)
+	if err != nil || next2.More {
+		t.Fatalf("step 2 = (%+v, %v), want More=false (no restart)", next2, err)
+	}
+	if fullScans != 1 {
+		t.Fatalf("full scans = %d, want 1", fullScans)
+	}
+	if _, cached := r.metaRetention.cachedIfFresh(); cached {
+		t.Fatal("mid-scan InvalidateJobMetrics allowed stale retention scan to populate cache")
 	}
 }

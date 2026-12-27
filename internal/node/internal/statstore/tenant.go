@@ -35,12 +35,12 @@ func maxTenantsPerPeriod() int {
 }
 
 // TenantTxEntry carries the tenant_stats delta of one completed transaction or
-// DML job chunk. IsJobChunk marks DML job chunk attribution.
+// DML job chunk attempt. IsJobChunk marks DML job chunk attribution.
 type TenantTxEntry struct {
 	Origin            queryprocessor.SnapshotOrigin
 	Tenant            keyspace.Tenant
 	PeriodStart       ids.StatsPeriodStart
-	Committed         bool
+	Outcome           queryprocessor.TenantTxOutcome
 	ConflictCount     uint64
 	ExecutionTimeUs   uint64
 	ScanBytes         uint64
@@ -514,7 +514,7 @@ func (s *tenantShardState) recordTxSample(sample queryprocessor.TenantTxSample) 
 		Origin:            sample.Origin,
 		Tenant:            sample.Tenant,
 		PeriodStart:       sample.PeriodStart,
-		Committed:         sample.Committed,
+		Outcome:           sample.Outcome,
 		ConflictCount:     sample.ConflictCount,
 		ExecutionTimeUs:   sample.ExecutionTimeUs,
 		ScanBytes:         sample.ScanBytes,
@@ -539,10 +539,12 @@ func (s *tenantShardState) recordTx(entry TenantTxEntry) {
 		EmittedEventCount: entry.EmittedEventCount,
 		SettledEventCount: entry.SettledEventCount,
 	}
-	if entry.Committed {
+	switch entry.Outcome {
+	case queryprocessor.TenantTxCommitted:
 		delta.TxCommitCount = 1
-	} else {
+	case queryprocessor.TenantTxAborted:
 		delta.TxAbortCount = 1
+	case queryprocessor.TenantTxRetry:
 	}
 	var overflow bool
 	s.mu.Lock()

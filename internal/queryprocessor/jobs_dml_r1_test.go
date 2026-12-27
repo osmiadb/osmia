@@ -835,8 +835,8 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 	spy.mu.Lock()
 	chunkStats := slices.Clone(spy.tenantTxs)
 	spy.mu.Unlock()
-	if len(chunkStats) != 1 || !chunkStats[0].Committed {
-		t.Fatalf("chunk commit tenant_stats = %+v, want 1 committed entry", chunkStats)
+	if len(chunkStats) != 1 || chunkStats[0].Outcome != TenantTxCommitted || chunkStats[0].ScanBytes == 0 || chunkStats[0].WriteBytes == 0 {
+		t.Fatalf("chunk commit tenant_stats = %+v, want 1 committed entry with non-zero scan/write bytes", chunkStats)
 	}
 
 	// Live system.jobs reports processed_rows=1 while RUNNING.
@@ -860,8 +860,17 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 			return origAdj.Commit(ctx, req)
 		},
 	}
+	spy.mu.Lock()
+	spy.tenantTxs = nil
+	spy.mu.Unlock()
 	if _, ok := listAndRunOneDMLChunk(t, l, 1).(DMLChunkConflict); !ok {
 		t.Fatal("commitrequest.Aborted did not return DMLChunkConflict")
+	}
+	spy.mu.Lock()
+	retryStats := slices.Clone(spy.tenantTxs)
+	spy.mu.Unlock()
+	if len(retryStats) != 1 || retryStats[0].Outcome != TenantTxRetry || retryStats[0].ConflictCount != 1 || retryStats[0].ScanBytes == 0 {
+		t.Fatalf("conflict retry tenant_stats = %+v, want 1 TenantTxRetry with ConflictCount=1 and ScanBytes>0", retryStats)
 	}
 	l.adj = origAdj
 

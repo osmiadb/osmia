@@ -84,13 +84,29 @@ type WatchPhase1TenantSample struct {
 	ScanBytes       uint64
 }
 
-// TenantTxSample holds the tenant_stats delta of one completed ExecuteTx or
-// Transaction execution.
+// TenantTxOutcome classifies the outcome of a transaction or DML job chunk
+// attempt recorded in system.tenant_stats.
+type TenantTxOutcome uint8
+
+const (
+	// TenantTxAborted increments tx_abort_count.
+	TenantTxAborted TenantTxOutcome = iota
+	// TenantTxCommitted increments tx_commit_count and records write, emitted,
+	// and settled counts.
+	TenantTxCommitted
+	// TenantTxRetry records a retried attempt's conflict count, execution
+	// time, and scan bytes without incrementing tx_commit_count or
+	// tx_abort_count.
+	TenantTxRetry
+)
+
+// TenantTxSample holds the tenant_stats delta of one completed ExecuteTx,
+// Transaction, or DML job chunk attempt.
 type TenantTxSample struct {
 	Origin            SnapshotOrigin
 	Tenant            keyspace.Tenant
 	PeriodStart       ids.StatsPeriodStart
-	Committed         bool
+	Outcome           TenantTxOutcome
 	ConflictCount     uint64
 	ExecutionTimeUs   uint64
 	ScanBytes         uint64
@@ -277,27 +293,35 @@ func (a *tenantTxAccum) setCommitted(cr commitResult) {
 }
 
 func (a *tenantTxAccum) finish(rec StatsRecorder, tn tenant.Key, committed bool) {
+	outcome := TenantTxAborted
+	if committed {
+		outcome = TenantTxCommitted
+	}
+	a.finishOutcome(rec, tn, outcome)
+}
+
+func (a *tenantTxAccum) finishOutcome(rec StatsRecorder, tn tenant.Key, outcome TenantTxOutcome) {
 	origin, began := a.origin.Get()
 	if rec == nil || !began || a.state != tenantTxAdmitted {
 		return
 	}
-	if committed && a.purged {
+	if outcome == TenantTxCommitted && a.purged {
 		return
 	}
 	endTime := a.snapTaken.Add(a.execTime)
-	if committed && !a.commitTime.IsZero() {
+	if outcome == TenantTxCommitted && !a.commitTime.IsZero() {
 		endTime = a.commitTime
 	}
 	sample := TenantTxSample{
 		Origin:          origin,
 		Tenant:          statsTenantOf(tn),
 		PeriodStart:     statsPeriodOf(endTime),
-		Committed:       committed,
+		Outcome:         outcome,
 		ConflictCount:   a.conflicts,
 		ExecutionTimeUs: uint64(max(0, a.execTime.Microseconds())),
 		ScanBytes:       a.scanBytes,
 	}
-	if committed {
+	if outcome == TenantTxCommitted {
 		sample.WriteBytes = a.writeBytes
 		sample.EmittedEventCount = a.emitted
 		sample.SettledEventCount = a.settled

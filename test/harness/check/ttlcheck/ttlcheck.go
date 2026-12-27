@@ -25,8 +25,8 @@
 //     evaluated replacement and obeying the no-op rule) and recomputed
 //     GENERATED columns, preserve every other StagePublic column byte-for-byte
 //     (including external 0x2c values via KV lookup), leave no duplicate
-//     logical (constraintID, non-NULL column tuple) UNIQUE entry in post-chunk
-//     state (allowing valid same-chunk unique handoffs), match exact 0x00/0x01
+//     logical (constraintID, non-NULL column tuple) StagePublic UNIQUE entry in
+//     post-chunk state (allowing valid same-chunk unique handoffs), match exact 0x00/0x01
 //     bitmap index, 0x03 unique, and 0x19 row_id_map deltas, and emit zero
 //     StreamAppend events.
 //   - External 0x2c row_cell mutations are not validated here (txmodel owns

@@ -189,23 +189,23 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 		}
 	}
 
-	oldU, err := uniqueKeys(tbl, oldTyped, true)
+	oldU, err := uniqueKeys(tbl, oldTyped)
 	if err != nil {
 		return err
 	}
-	newU, err := uniqueKeys(tbl, newTyped, false)
+	newU, err := uniqueKeys(tbl, newTyped)
 	if err != nil {
 		return err
 	}
 	for _, k := range slices.Sorted(maps.Keys(oldU)) {
-		if !newU[k] {
+		if _, kept := newU[k]; !kept {
 			a.uniqueDels[k] = true
 			delete(a.uniquePuts, k)
 			a.touched = true
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(newU)) {
-		if !oldU[k] {
+		if _, had := oldU[k]; !had && newU[k] != catalog.StageDeleteOnly {
 			a.uniquePuts[k] = true
 			delete(a.uniqueDels, k)
 			a.touched = true
@@ -388,8 +388,8 @@ func (c *Checker) checkEntryDeltas(f *checkcore.Findings, shard ids.ShardID, lsn
 	return nil
 }
 
-func uniqueKeys(tbl *catalog.Table, typed []types.Value, includeDeleteOnly bool) (map[string]bool, error) {
-	out := map[string]bool{}
+func uniqueKeys(tbl *catalog.Table, typed []types.Value) (map[string]catalog.SchemaStage, error) {
+	out := map[string]catalog.SchemaStage{}
 	if typed == nil {
 		return out, nil
 	}
@@ -398,16 +398,13 @@ func uniqueKeys(tbl *catalog.Table, typed []types.Value, includeDeleteOnly bool)
 		return nil, err
 	}
 	for i, k := range ks {
-		if !includeDeleteOnly && tbl.Uniques[i].Stage == catalog.StageDeleteOnly {
-			continue
-		}
-		out[string(k)] = true
+		out[string(k)] = tbl.Uniques[i].Stage
 	}
 	return out, nil
 }
 
-// logicalUniqueKeys returns one key per non-StageDeleteOnly UNIQUE constraint
-// whose constrained columns are all non-NULL, omitting the row primary key so
+// logicalUniqueKeys returns one key per StagePublic UNIQUE constraint whose
+// constrained columns are all non-NULL, omitting the row primary key so
 // distinct rows carrying the same tuple collide.
 func logicalUniqueKeys(tbl *catalog.Table, kt keyspace.Tenant, typed []types.Value) ([]string, error) {
 	if typed == nil || len(tbl.Uniques) == 0 {
@@ -415,7 +412,7 @@ func logicalUniqueKeys(tbl *catalog.Table, kt keyspace.Tenant, typed []types.Val
 	}
 	var out []string
 	for _, u := range tbl.Uniques {
-		if u.Stage == catalog.StageDeleteOnly {
+		if u.Stage != catalog.StagePublic {
 			continue
 		}
 		vals := make([]tablekey.EntryValue, len(u.Columns))

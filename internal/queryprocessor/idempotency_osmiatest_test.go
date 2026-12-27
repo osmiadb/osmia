@@ -41,7 +41,8 @@ func TestTheRemovalRunsEveryInterval(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
+		batch(t, l, step(createIDs))
+		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step(deleteNoMatch))
 		ex, task := removalTask(t, l, c)
 		task.Wake()
 		if ran := ex.RunUntilQuiet(); ran["idempotency removal"] == 0 {

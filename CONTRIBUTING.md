@@ -6,6 +6,28 @@ This file gives the rules for GitHub milestones and issues. The rules for the sp
 
 In this file, "milestone" means a milestone of the [roadmap](docs/roadmap.ja.md). "GitHub milestone" means the GitHub feature.
 
+## Building and checking a local copy
+
+This section does not change the code-contribution policy in [README.md](README.md#contributing).
+
+Prerequisites:
+
+* A Go version matching the `toolchain` line in [`go.mod`](go.mod).
+* [`mise`](https://mise.jdx.dev/) to install the pinned linter version and run repository tasks.
+* A C compiler when running tests with `-race`.
+
+```sh
+git clone https://github.com/osmiadb/osmia.git
+cd osmia
+mise trust
+mise install
+go build ./cmd/osmia
+mise run gate
+mise run test -- -tags osmiatest ./internal/cli
+```
+
+To run the conformance test suite, run `mise run test -- -tags osmiatest -count=1 -timeout 20m ./test/conformance`. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the full pull-request check suite.
+
 ## GitHub milestones
 
 ### Role

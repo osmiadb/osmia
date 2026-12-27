@@ -11,7 +11,7 @@ type Kind uint8
 const (
 	// Pooled users share the pools of a limited Budget and shrink together
 	// under Reserved pressure.
-	Pooled Kind = iota
+	Pooled Kind = iota + 1
 	// Reserved users shrink the Pooled limits proportionally while counted
 	// against the Budget.
 	Reserved
@@ -59,9 +59,11 @@ const (
 	StreamMeta
 	// BackupBuffers inventories backup staging buffers.
 	BackupBuffers
-	// CommitLogBuffers inventories commit log buffers. Keep last for Users
-	// and Budget array sizing.
+	// CommitLogBuffers inventories commit log buffers.
 	CommitLogBuffers
+
+	// userCount is the number of the Users.
+	userCount = iota
 )
 
 // Rule describes the metric name, Budget Kind, and counting status of a User.
@@ -113,7 +115,7 @@ func (u User) Rule() Rule {
 // Users returns an iterator over every defined User in canonical order.
 func Users() iter.Seq[User] {
 	return func(yield func(User) bool) {
-		for u := Memtables; u <= CommitLogBuffers; u++ {
+		for u := range User(userCount) {
 			if !yield(u) {
 				return
 			}

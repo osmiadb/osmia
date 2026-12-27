@@ -387,7 +387,8 @@ type Node struct {
 	pool    *kv.Pool
 	// memory is the budget of the memory of the node, which the memtables
 	// of the KV Pool, colCache, and the history and the caches of the
-	// Adjudicators share, or nil for no budget.
+	// Adjudicators share. It is never nil: HasLimit reports whether it has a
+	// limit.
 	memory *memlimit.Budget
 	// colCache is the chunk cache that the Columnar Stores of the shards
 	// share, and columnar runs their background maintenance tasks.
@@ -484,9 +485,9 @@ func open(o Options) (*Node, error) {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
 	memory := memlimit.NewBudget(o.MemoryBudget)
-	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget, Memtables: memory.Memtables(), MemtableAccount: memory.Account(memlimit.Memtables)})
+	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget, Budget: memory})
 	stop := func(err error) { _ = o.Stop(context.Background(), err) }
-	colCache := columnar.NewPooledChunkCache(memory.Chunks(), memory.Account(memlimit.ColumnarChunkCache))
+	colCache := columnar.NewPooledChunkCache(memory)
 	opts := statemachine.Options{
 		Tables: kv.Options{
 			OnBroken:     stop,

@@ -176,7 +176,7 @@ func TestConcurrentPutsKeepTheBound(t *testing.T) {
 func TestAPooledCacheFollowsTheLimitOfItsPool(t *testing.T) {
 	b := memlimit.NewBudget(256 << 20)
 	pool := b.Chunks()
-	c := NewPooledChunkCache(pool, b.Account(memlimit.ColumnarChunkCache))
+	c := NewPooledChunkCache(b)
 	if c.limit() != 8<<20 {
 		t.Fatalf("the capacity is %d, want the limit of the pool %d", c.limit(), 8<<20)
 	}
@@ -219,7 +219,7 @@ func TestPooledChunkCacheAccountMatchesBytes(t *testing.T) {
 			if b.HasLimit() != tc.wantHas {
 				t.Fatalf("HasLimit() = %t, want %t", b.HasLimit(), tc.wantHas)
 			}
-			c := NewPooledChunkCache(b.Chunks(), b.Account(memlimit.ColumnarChunkCache))
+			c := NewPooledChunkCache(b)
 			if got := c.limit(); got != tc.wantLimit {
 				t.Fatalf("limit() = %d, want %d", got, tc.wantLimit)
 			}
@@ -247,10 +247,32 @@ func TestPooledChunkCacheAccountMatchesBytes(t *testing.T) {
 	}
 }
 
+// TestADuplicatePutGivesBackItsBytes puts a key while another put of the same
+// key is between the lookup of the key and the reservation of its bytes, so
+// that the second put finds the key in its shard after it reserved.
+func TestADuplicatePutGivesBackItsBytes(t *testing.T) {
+	b := memlimit.NewBudget(256 << 20)
+	c := NewPooledChunkCache(b)
+	defer c.Close()
+	blk := sizedBlock(256 << 10)
+	c.beforeReserve = func() {
+		c.beforeReserve = nil
+		c.put(keyOf(1, 0, 0), blk)
+	}
+	c.put(keyOf(1, 0, 0), blk)
+	total, n := held(c)
+	if n != 1 || total != blk.memSize() {
+		t.Fatalf("the cache holds %d bytes in %d chunks, want one chunk of %d bytes", total, n, blk.memSize())
+	}
+	if used := b.Used(memlimit.ColumnarChunkCache); c.Bytes() != total || used != total {
+		t.Fatalf("Bytes() = %d and Used(ColumnarChunkCache) = %d, want the %d bytes that the cache holds", c.Bytes(), used, total)
+	}
+}
+
 // TestACacheWithNoPoolHasTheDefaultCapacity checks the capacity of a pooled
 // cache of a node with no budget.
 func TestACacheWithNoPoolHasTheDefaultCapacity(t *testing.T) {
-	if got := NewPooledChunkCache(nil, nil).limit(); got != DefaultCacheBytes {
+	if got := NewPooledChunkCache(nil).limit(); got != DefaultCacheBytes {
 		t.Fatalf("the capacity is %d, want %d", got, DefaultCacheBytes)
 	}
 }

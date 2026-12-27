@@ -31,14 +31,19 @@ const cacheShards = 16
 type ChunkCache struct {
 	capacity int64
 	pool     *memlimit.Class
-	// mem, when non-nil, tracks bytes. Account.mu is a leaf lock acquired
-	// under cacheShard.mu on duplicate rollback and eviction.
+	// mem, when non-nil, tracks bytes: only reserve and release change the two.
+	// Account.mu is a leaf lock acquired under cacheShard.mu on duplicate
+	// rollback and eviction.
 	mem   *memlimit.Account
 	bytes atomic.Int64
 	// clock counts the uses of the chunks, so that an eviction finds the
 	// least recently used chunk of all the shards.
 	clock  atomic.Uint64
 	shards [cacheShards]cacheShard
+	// beforeReserve, when it is not nil, runs in a put between the lookup of
+	// the key and the reservation of the bytes. A test sets it to put the same
+	// key in between.
+	beforeReserve func()
 	// afterPut, when it is not nil, runs at the end of each put of a chunk
 	// that the cache may keep. A test sets it to stop puts in turn.
 	afterPut func()
@@ -77,16 +82,19 @@ func NewChunkCache(capacityBytes int64) *ChunkCache {
 }
 
 // NewPooledChunkCache returns an empty ChunkCache whose capacity is the limit
-// of pool, or DefaultCacheBytes when pool is nil or unlimited. When mem is
-// non-nil, it tracks the live bytes held in the cache.
-func NewPooledChunkCache(pool *memlimit.Class, mem *memlimit.Account) *ChunkCache {
+// of the pool of the column chunks of budget, or DefaultCacheBytes when budget
+// is nil or unlimited. The cache tracks its live bytes in the
+// ColumnarChunkCache account of budget.
+func NewPooledChunkCache(budget *memlimit.Budget) *ChunkCache {
 	c := NewChunkCache(DefaultCacheBytes)
-	c.pool = pool
-	c.mem = mem
+	c.pool = budget.Chunks()
+	c.mem = budget.Account(memlimit.ColumnarChunkCache)
 	return c
 }
 
-// Close releases the memory account of c.
+// Close releases the memory account of c: the budget counts no bytes of c
+// from then on, while c still holds its chunks. The caller closes the stores
+// that use c before it closes c.
 func (c *ChunkCache) Close() {
 	if c == nil {
 		return
@@ -141,14 +149,19 @@ func (c *ChunkCache) put(k cacheKey, b *block) {
 		defer c.afterPut()
 	}
 	s := c.shard(k)
-	if s.touch(k, c.clock.Add(1)) || !c.reserve(size) {
+	if s.touch(k, c.clock.Add(1)) {
+		return
+	}
+	if c.beforeReserve != nil {
+		c.beforeReserve()
+	}
+	if !c.reserve(size) {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.items[k]; ok {
-		c.bytes.Add(-size)
-		c.mem.Add(-size)
+		c.release(size)
 		return
 	}
 	s.items[k] = s.order.PushFront(&cacheItem{key: k, blk: b, size: size, stamp: c.clock.Add(1)})
@@ -164,6 +177,12 @@ func (s *cacheShard) touch(k cacheKey, stamp uint64) bool {
 		e.Value.(*cacheItem).stamp = stamp
 	}
 	return ok
+}
+
+// release gives back size bytes that reserve took.
+func (c *ChunkCache) release(size int64) {
+	c.bytes.Add(-size)
+	c.mem.Add(-size)
 }
 
 // reserve takes size bytes from the capacity. It drops the least recently
@@ -211,8 +230,7 @@ func (c *ChunkCache) evictOne() bool {
 			it := e.Value.(*cacheItem)
 			s.order.Remove(e)
 			delete(s.items, it.key)
-			c.bytes.Add(-it.size)
-			c.mem.Add(-it.size)
+			c.release(it.size)
 		}
 		s.mu.Unlock()
 		if e != nil {

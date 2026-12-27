@@ -237,6 +237,37 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 	}
 }
 
+// TestPoolCloseGivesBackTheMemtableBytes closes a Pool while it still counts
+// memtable bytes: the budget counts none of them from then on, also after an
+// engine sets its bytes or leaves the Pool.
+func TestPoolCloseGivesBackTheMemtableBytes(t *testing.T) {
+	budget := memlimit.NewBudget(0)
+	pool := NewPool(testFixed(), nil, budget.Account(memlimit.Memtables), nil)
+	o := options(vfs.NewMem(), testFixed(), nil)
+	o.Dir, o.Pool = "m1", pool
+	e := mustOpen(t, o)
+	pool.mem.set(e, 50, 0, false)
+	if got := budget.Used(memlimit.Memtables); got != 50 {
+		t.Fatalf("Used(Memtables) = %d, want 50", got)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := budget.Used(memlimit.Memtables); got != 0 {
+		t.Fatalf("Used(Memtables) after Pool.Close = %d, want 0", got)
+	}
+	pool.mem.set(e, 70, 0, false)
+	if got := budget.Used(memlimit.Memtables); got != 0 {
+		t.Fatalf("Used(Memtables) after a set on a closed Pool = %d, want 0", got)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := budget.Used(memlimit.Memtables); got != 0 {
+		t.Fatalf("Used(Memtables) after the engine left a closed Pool = %d, want 0", got)
+	}
+}
+
 func TestStepGateValueScanBlocksCloseAndWaiter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))

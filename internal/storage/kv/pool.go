@@ -22,14 +22,12 @@ type PoolOptions struct {
 	// block cache. 0 means no budget, and the cache takes the size of the
 	// build for no memory limit.
 	MemoryBudget int64
-	// Memtables, when it is not nil and has a finite limit, is the pool of the
-	// node budget that bounds the memory of the active and frozen memtables of
-	// all the stores on the Pool. When it is nil or unlimited, the Pool
-	// enforces a fixed 256 MiB internal bound.
-	Memtables *memlimit.Class
-	// MemtableAccount, when it is not nil, tracks the combined active and
-	// frozen memtable bytes across all stores on the Pool.
-	MemtableAccount *memlimit.Account
+	// Budget, when it is not nil, is the budget of the memory of the node. Its
+	// memtables pool bounds the memory of the active and frozen memtables of
+	// all the stores on the Pool, and the Pool tracks those bytes in its
+	// Memtables account. When it is nil or unlimited, the Pool enforces a
+	// fixed 256 MiB internal bound.
+	Budget *memlimit.Budget
 	// Files, when it is not nil, is the pool of the open files that the
 	// stores of the Pool share with the other stores of the node, such as
 	// the Columnar Stores and the Stream layers. When it is nil, NewPool
@@ -81,18 +79,14 @@ func NewPool(o PoolOptions) *Pool {
 	if o.fixed != nil {
 		f = *o.fixed
 	}
-	var limit func() int64
-	if o.Memtables != nil {
-		limit = func() int64 {
-			if l := o.Memtables.Limit(); l != math.MaxInt64 {
-				return testport.Threshold(l, smallMemtablesMax)
-			}
-			return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax)
+	memtables := o.Budget.Memtables()
+	limit := func() int64 {
+		if l := memtables.Limit(); l != math.MaxInt64 {
+			return testport.Threshold(l, smallMemtablesMax)
 		}
-	} else {
-		limit = func() int64 { return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax) }
+		return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax)
 	}
-	return newPool(f, limit, o.MemtableAccount, o.Files)
+	return newPool(f, limit, o.Budget.Account(memlimit.Memtables), o.Files)
 }
 
 // memtablesWithoutMemoryLimit bounds the combined active and frozen memtables

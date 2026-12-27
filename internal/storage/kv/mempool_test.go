@@ -138,9 +138,8 @@ func TestMemtableAccountMatchesPoolStats(t *testing.T) {
 					t.Fatalf("HasLimit() = %t, want %t", b.HasLimit(), tc.wantHas)
 				}
 				pool := kv.NewPool(kv.PoolOptions{
-					MemoryBudget:    tc.budget,
-					Memtables:       b.Memtables(),
-					MemtableAccount: b.Account(memlimit.Memtables),
+					MemoryBudget: tc.budget,
+					Budget:       b,
 				})
 				t.Cleanup(func() {
 					if err := pool.Close(); err != nil {

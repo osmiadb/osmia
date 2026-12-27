@@ -71,7 +71,7 @@ type Budget struct {
 	// memtables, chunks, and caches are the pools.
 	memtables, chunks, caches *Class
 	// users tracks the open Account count and live bytes of each User.
-	users [CommitLogBuffers + 1]tally
+	users [userCount]tally
 }
 
 // Class is a pool of a Budget.

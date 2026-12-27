@@ -3,6 +3,7 @@ package memlimit
 import (
 	"math"
 	"regexp"
+	"slices"
 	"testing"
 )
 
@@ -39,6 +40,27 @@ func TestUserRules(t *testing.T) {
 	}
 	if counted != 10 || uncounted != 6 {
 		t.Fatalf("Users() counted=%d uncounted=%d, want 10 and 6", counted, uncounted)
+	}
+}
+
+// TestTheKindsOfTheUsers checks the relations between the Users and the Kinds
+// that a Budget relies on: the Pooled Users are those of its three pools,
+// CommitHistory alone is Reserved, and a User is not counted exactly when it
+// is Unbounded.
+func TestTheKindsOfTheUsers(t *testing.T) {
+	byKind := map[Kind][]User{}
+	for u := range Users() {
+		r := u.Rule()
+		byKind[r.Kind] = append(byKind[r.Kind], u)
+		if r.Counted == (r.Kind == Unbounded) {
+			t.Errorf("User %q of Kind %d has Counted %t, want Counted false exactly for Unbounded", r.Name, r.Kind, r.Counted)
+		}
+	}
+	if want := []User{Memtables, ColumnarChunkCache, AdjudicatorCaches}; !slices.Equal(byKind[Pooled], want) {
+		t.Errorf("the Pooled Users are %v, want %v", byKind[Pooled], want)
+	}
+	if want := []User{CommitHistory}; !slices.Equal(byKind[Reserved], want) {
+		t.Errorf("the Reserved Users are %v, want %v", byKind[Reserved], want)
 	}
 }
 
@@ -83,6 +105,7 @@ func TestNoBudgetHasNoLimit(t *testing.T) {
 			}
 			a.Close()
 			a.Add(5)
+			a.Set(5)
 			if got := b.Used(u); got != 0 {
 				t.Fatalf("NewBudget(%d).Used(%s) after Close = %d, want 0", n, u.Rule().Name, got)
 			}

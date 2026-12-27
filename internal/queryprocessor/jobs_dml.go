@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const (
@@ -39,6 +40,8 @@ const (
 	MaxDataShardUnfinishedJobs = 1000
 	// DMLChunkMaxRows is the maximum number of rows scanned in one DML job chunk.
 	DMLChunkMaxRows = 4096
+	// smallDMLChunkMaxRows bounds DML job chunk size when small test thresholds are enabled.
+	smallDMLChunkMaxRows = 2
 	// DMLChunkTargetReadBytes bounds row bytes scanned in one DML job chunk once
 	// at least one row has been visited.
 	DMLChunkTargetReadBytes = 4 << 20
@@ -404,6 +407,9 @@ func startDMLJobOnce(
 			return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("table job lease registration returned zero epoch"))
 		}
 		commitCtx = reg.Context()
+		if testport.Enabled {
+			testport.Stall(testport.Disk, testport.DMLJobRegisterHold)
+		}
 	} else if p.sharedRefs.IsMultiShard() {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("data shard is missing table job lease tracker"))
 	}

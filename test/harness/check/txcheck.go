@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -426,15 +427,55 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		c.findings.RecordScene(name, cellScenes[name])
 	}
 	var (
-		jobCommit  txmodel.JobCommit
-		isJobEntry bool
-		isJobChunk bool
+		jobCommit       txmodel.JobCommit
+		isJobEntry      bool
+		isJobChunk      bool
+		isDMLJobEntry   bool
+		isDMLClientCtrl bool
 	)
 	if len(markers) == 0 {
 		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardAt(cm.LSN), e.LeaderTime, ch); ok {
 			jobCommit = jc
 			isJobEntry = true
 			_, isJobChunk = jc.(txmodel.JobBackfillChunkCommit)
+		} else if sid, ok := c.shardAt(cm.LSN).Get(); ok && sid == shardmap.MetaID {
+			if isMetaDMLJobCommit(ch) {
+				isDMLJobEntry = true
+				isDMLClientCtrl = !hasTerminalOrFailedJobPut(ch.Jobs) && !isMetaDMLProgressOnly(c.model, ch)
+			}
+		} else {
+			sid, ok := c.shardAt(cm.LSN).Get()
+			if !ok {
+				sid = shardmap.GlobalID
+			}
+			if sid != shardmap.MetaID {
+				cls, derr := txmodel.DispatchDataShardCommit(txmodel.DataShardCommitInput{
+					Model:              c.model,
+					Shard:              sid,
+					PrevCatalogVersion: e.CatalogVersion,
+					IsPreStartFixup:    false,
+					Entry:              e,
+					Changes:            ch,
+				})
+				if derr != nil {
+					return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, derr)
+				}
+				type dmlDispatch struct{ handled, client bool }
+				dd := txmodel.MatchDataShardCommitClass(cls, txmodel.DataShardCommitCases[dmlDispatch]{
+					CatalogSync:        func() dmlDispatch { return dmlDispatch{} },
+					PreStartFixup:      func() dmlDispatch { return dmlDispatch{} },
+					FenceOrPurge:       func() dmlDispatch { return dmlDispatch{} },
+					TableTTLChunk:      func() dmlDispatch { return dmlDispatch{} },
+					BackgroundJobChunk: func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLChunk(c.model, sid, ch)} },
+					DMLJobControlOrRegister: func() dmlDispatch {
+						return dmlDispatch{handled: true, client: !hasFailedActiveDMLPut(ch.ActiveDMLJobs)}
+					},
+					ProgressCleanup: func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLProgressCleanup(c.model, ch)} },
+					RetentionGC:     func() dmlDispatch { return dmlDispatch{handled: isDataShardDMLRetentionGC(ch)} },
+					ForegroundSQL:   func() dmlDispatch { return dmlDispatch{} },
+				})
+				isDMLJobEntry, isDMLClientCtrl = dd.handled, dd.client
+			}
 		}
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
@@ -549,6 +590,11 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 			txmodel.CheckJobCommit(c.model, c.shardAt(cm.LSN), jobCommit, ch, c.findings.AddViolation)
 			break
 		}
+		if isDMLJobEntry {
+			// Single-partition and cross-tenant DML job commits are validated
+			// by jobcheck over raw per-shard commit streams.
+			break
+		}
 		if names := ch.TableEffects(); len(names) > 0 {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and changes the tables %v, which only a batch changes", cm.LSN, names)
 		}
@@ -580,6 +626,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		Queues:         ch.Queues,
 		ScheduleNames:  ch.ScheduleNames,
 		DroppedObjects: ch.DroppedObjects,
+		IsDMLJobChunk:  isDMLJobEntry,
 	}); err != nil {
 		return err
 	}
@@ -610,7 +657,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
 	qOrigin := quiescecheck.OriginAutonomous
-	if batch >= 0 || (isJobEntry && jobCommit.IsClientOp()) {
+	if batch >= 0 || (isJobEntry && jobCommit.IsClientOp()) || isDMLClientCtrl {
 		qOrigin = quiescecheck.OriginClient
 	}
 	if err := c.applyQuiesce(cm.LSN, e, qOrigin); err != nil {
@@ -659,6 +706,160 @@ func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, origin quie
 		shard = shardmap.GlobalID
 	}
 	return c.quiesce.Apply(&c.findings, shard, lsn, e, origin)
+}
+
+func hasFailedActiveDMLPut(muts []logentry.Mutation) bool {
+	for _, m := range muts {
+		put, ok := m.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err == nil && rec.State() == jobfmt.JobStateFailed {
+			return true
+		}
+	}
+	return false
+}
+
+func isMetaDMLJobCommit(ch *txmodel.EntryChanges) bool {
+	if len(ch.Jobs) == 0 || len(ch.Puts) > 0 || len(ch.Orphans) > 0 ||
+		len(ch.Deletes) > 0 || len(ch.Entries) > 0 || len(ch.Ranges) > 0 || len(ch.Events) > 0 {
+		return false
+	}
+	hasPut := false
+	for _, m := range ch.Jobs {
+		put, ok := m.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err != nil || rec.Spec == nil || rec.Spec.Kind() != jobfmt.JobKindDML {
+			return false
+		}
+		hasPut = true
+	}
+	return hasPut
+}
+
+func isDataShardDMLChunk(m *txmodel.Model, sid ids.ShardID, ch *txmodel.EntryChanges) bool {
+	if len(ch.JobProgress) == 0 {
+		for _, mut := range ch.JobData {
+			if put, ok := mut.(logentry.TablePut); ok {
+				if _, _, err := keyspace.DecodeJobRowCursorKey(put.Key); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	for _, mut := range ch.JobProgress {
+		put, ok := mut.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		_, _, jid, err := keyspace.DecodeJobProgressKey(put.Key)
+		if err != nil {
+			continue
+		}
+		if rec, ok := m.JobRecord(jid); ok && rec.Spec != nil && rec.Spec.Kind() == jobfmt.JobKindDML {
+			return true
+		}
+	}
+	for _, mut := range ch.TenantJobs {
+		put, ok := mut.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err == nil && rec.Spec != nil && rec.Spec.Kind() == jobfmt.JobKindDML && rec.State() == jobfmt.JobStateSucceeded {
+			return true
+		}
+	}
+	if sid == shardmap.GlobalID {
+		for _, mut := range ch.Jobs {
+			put, ok := mut.(logentry.TablePut)
+			if !ok {
+				continue
+			}
+			rec, err := jobfmt.DecodeJobRecord(put.Value)
+			if err == nil && rec.Spec != nil && rec.Spec.Kind() == jobfmt.JobKindDML && rec.State() == jobfmt.JobStateSucceeded {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDataShardDMLProgressCleanup(m *txmodel.Model, ch *txmodel.EntryChanges) bool {
+	if len(ch.JobProgress) == 0 {
+		return false
+	}
+	for _, mut := range ch.JobProgress {
+		del, ok := mut.(logentry.TableDelete)
+		if !ok {
+			return false
+		}
+		_, _, jid, err := keyspace.DecodeJobProgressKey(del.Key)
+		if err != nil {
+			return false
+		}
+		rec, ok := m.JobRecord(jid)
+		if !ok || rec.Spec == nil || rec.Spec.Kind() != jobfmt.JobKindDML {
+			return false
+		}
+	}
+	return true
+}
+
+func isDataShardDMLRetentionGC(ch *txmodel.EntryChanges) bool {
+	if len(ch.TenantJobs) == 0 {
+		return false
+	}
+	for _, mut := range ch.TenantJobs {
+		if _, ok := mut.(logentry.TableDelete); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isMetaDMLProgressOnly(m *txmodel.Model, ch *txmodel.EntryChanges) bool {
+	if len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.Ranges) > 0 ||
+		len(ch.JobData) > 0 || len(ch.JobLeases) > 0 || len(ch.Jobs) == 0 {
+		return false
+	}
+	for _, mut := range ch.Jobs {
+		put, ok := mut.(logentry.TablePut)
+		if !ok {
+			return false
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err != nil || rec.Spec == nil || rec.Spec.Kind() != jobfmt.JobKindDML || rec.State() != jobfmt.JobStateRunning {
+			return false
+		}
+		prev, existed := m.JobRecord(rec.ID)
+		if !existed || prev.State() != jobfmt.JobStateRunning || prev.StopSeq != rec.StopSeq {
+			return false
+		}
+	}
+	return true
+}
+
+func hasTerminalOrFailedJobPut(muts []logentry.Mutation) bool {
+	for _, m := range muts {
+		put, ok := m.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		if err != nil {
+			continue
+		}
+		if st := rec.State(); st == jobfmt.JobStateFailed || st == jobfmt.JobStateSucceeded {
+			return true
+		}
+	}
+	return false
 }
 
 func entryControlState(e logentry.Entry) (opt.Val[catalog.ControlState], error) {

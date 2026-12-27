@@ -488,9 +488,10 @@ func sendM33TxRequest(ctx context.Context, cl *serverClient, worker int, req his
 	}
 	tenant := valOrZero(req.Tenant)
 	resp, terr := cl.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
-		Tenant: check.RequestTenant(tenant),
-		Tag:    tag,
-		Steps:  protoSteps,
+		Tenant:     check.RequestTenant(tenant),
+		FenceToken: valOrZero(req.FenceToken),
+		Tag:        tag,
+		Steps:      protoSteps,
 	})
 	if terr != nil {
 		rec.answer(opID, worker, endOfM33Err(terr))

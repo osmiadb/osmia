@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
+	"github.com/osmiadb/osmia/test/harness/check/jobcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -232,6 +233,21 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	res.Violations = append(res.Violations, tc.CheckAnalytics()...)
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
 	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops, res.SpaceWindows)...)
+	rawJobFrames, err := check.ExtractJobFrames(mr.frames)
+	if err != nil {
+		return fmt.Errorf("extract job frames: %w", err)
+	}
+	jf := checkcore.NewFindings(nil, nil)
+	if err := jobcheck.Check(jobcheck.Input{
+		ShardMap:  shardmap.Default(),
+		Layout:    layout,
+		RawFrames: rawJobFrames,
+		Findings:  jf,
+	}); err != nil {
+		return fmt.Errorf("check jobs: %w", err)
+	}
+	res.Violations = append(res.Violations, jf.Violations()...)
+	res.Scenes.Add(jf.Scenes())
 
 	globalRB := mr.byShard[shardmap.GlobalID]
 	replay := check.Replay{Path: check.PathEmpty, State: globalRB.state}

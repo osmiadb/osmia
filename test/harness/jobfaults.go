@@ -30,7 +30,7 @@ import (
 )
 
 func jobKillScenes() []string {
-	return slices.Concat(check.JobServerSceneNames(), check.JobCompletionSceneNames())
+	return slices.Concat(check.JobServerSceneNames(), check.JobCompletionSceneNames(), check.DMLJobSceneNames())
 }
 
 func jobClockScenes() []string {
@@ -263,6 +263,7 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			_ = sock0.close()
 		}()
 		if err := env.execCatalog(ctx,
+			workload.CreateTenantType,
 			"CREATE TABLE jb_ok (id INT64, v INT64, PRIMARY KEY (id))",
 			"CREATE TABLE jb_bad (id INT64, v INT64, PRIMARY KEY (id))",
 			"CREATE TABLE jb_p (id INT64, v INT64, PRIMARY KEY (id))",
@@ -563,6 +564,9 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 		}
 		if id, err := env.querySingleInt64(ctx, "SELECT id FROM jb_p WHERE v = 10300"); err != nil || id != 1030 {
 			return fmt.Errorf("jb_p index lookup after resume = (%d, %w), want 1030", id, err)
+		}
+		if err := env.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
+			return fmt.Errorf("DML job plan: %w", err)
 		}
 		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: check.JobServerSceneNames()}); scErr != nil {
 			return scErr

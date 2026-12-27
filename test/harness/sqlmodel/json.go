@@ -22,6 +22,15 @@ import (
 // builds JSON values only from JSON, STRING, INT64, BOOL, and NULL, which
 // the load sends.
 
+// ParseJSONValue parses s as a typed JSON value.
+func ParseJSONValue(s string) (types.Value, error) {
+	j, err := jsonvalue.Parse(s)
+	if err != nil {
+		return types.Value{}, err
+	}
+	return types.JSONValue(j), nil
+}
+
 // jnode is a JSON value: an object, with its keys and values in order, an
 // array, with its elements, or a scalar, with its text.
 type jnode struct {

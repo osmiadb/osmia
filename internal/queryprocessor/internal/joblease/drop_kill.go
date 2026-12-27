@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // KilledJob identifies one active_dml_job (0x2a) killed during catalog drop
@@ -80,6 +81,9 @@ func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKill
 		}
 		if rec.ID != jid {
 			return fmt.Errorf("active_dml_job key %s holds record ID %s", jid, rec.ID)
+		}
+		if rec.State() == jobfmt.JobStatePaused && testport.Enabled && testport.Defect(testport.DefectDropCascadeSkipPausedDMLKill) {
+			return nil
 		}
 		spec, _, derr := dmlSpecAndEpoch(rec.Spec, tn, isGlobal)
 		if derr != nil {

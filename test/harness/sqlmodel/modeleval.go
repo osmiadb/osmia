@@ -354,10 +354,13 @@ func (tx *Tx) run(b *Bound) (*Result, error) {
 	case *syntax.Insert:
 		if s.OnConflict != nil || s.OnRowErrorSkip {
 			n, indexed := RowInputs(s, b.params)
-			if !indexed {
+			if !indexed && s.OnRowErrorSkip {
 				return nil, NotRunForm("an INSERT with ON CONFLICT or ON ROW ERROR SKIP whose input rows have no positions")
 			}
-			return tx.insertRowwise(qr, s, n)
+			if !indexed {
+				return tx.insertRowwise(qr, s, opt.None[int]())
+			}
+			return tx.insertRowwise(qr, s, opt.Some(n))
 		}
 		return tx.insert(qr, s)
 	case *syntax.Update:
@@ -368,9 +371,7 @@ func (tx *Tx) run(b *Bound) (*Result, error) {
 	return nil, NotRunForm("the statement %T", b.stmt)
 }
 
-// EmitRow is a row of an EMIT: the values of the columns of the table of
-// its events, or the reasons of the error of the row when Failed, with the
-// column whose NOT NULL the row breaks, or "".
+// EmitRow holds an EMIT row's column values or failure reasons and NOT NULL column.
 type EmitRow struct {
 	Values []Value
 	Fails  Failures
@@ -627,9 +628,7 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	return res, nil
 }
 
-// insertTuples returns the values of each input row of the INSERT s: the
-// expressions of VALUES, or the values of the rows of its query, which it
-// runs on the state. It returns a FailError when the query fails.
+// insertTuples returns the input row tuples of VALUES or SELECT on the state.
 func (tx *Tx) insertTuples(qr *queryRun, s *syntax.Insert) ([][]tupleValue, error) {
 	var out [][]tupleValue
 	if s.Query == nil {
@@ -838,7 +837,8 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 		return in, nil
 	}
 	var out []inputTuple
-	if s.Query == nil {
+	_, indexed := RowInputs(s, qr.b.params)
+	if s.Query == nil || (!indexed && !s.OnRowErrorSkip) {
 		tuples, err := tx.insertTuples(qr, s)
 		if err != nil {
 			return nil, err
@@ -1107,15 +1107,15 @@ func linkVals(row []Value, pos []int) []Value {
 // links at its end. A row that took a number of an AUTO_INCREMENT column and
 // then failed leaves the number unused: the rows after it take the numbers
 // after it.
-func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, error) {
+func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n opt.Val[int]) (*Result, error) {
 	w := qr.b.write
 	t := w.def
 	tuples, err := tx.inputTuples(qr, s)
 	if err != nil {
 		return nil, err
 	}
-	if len(tuples) != n {
-		return nil, fmt.Errorf("the INSERT has %d input rows, and its tuples are %d", n, len(tuples))
+	if want, ok := n.Get(); ok && len(tuples) != want {
+		return nil, fmt.Errorf("the INSERT has %d input rows, and its tuples are %d", want, len(tuples))
 	}
 	out := NewRowOutcomes(len(tuples), s.Returning != nil)
 	var matched, changed uint64

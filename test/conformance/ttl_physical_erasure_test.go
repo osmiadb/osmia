@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,21 +38,24 @@ const (
 	ttlUptimeLimit     = 168 * time.Hour
 	ttlMarkRewriteAge  = 72 * time.Hour
 	ttlTinyAvailBytes  = 128
+
+	// rootOther holds files outside the five named storage roots (such as
+	// uptime, termclock, top-level files, and files directly under shards/<id>/).
+	rootOther storageRoot = "other"
 )
 
 type ttlCanarySet struct {
-	rowPKs         []string
 	rowInline      []string
-	rowSplitNotes  []string
 	rowSplitPads   []string
 	rowBlobTags    []string
 	colInline      []string
-	colSplitNotes  []string
 	colSplitPads   []string
 	colBlobTags    []string
 	keptInline     []string
 	keptSplitPads  []string
 	keptBlobTags   []string
+	shBlobGone     []string
+	shBlobKept     []string
 	replacedTokens []string
 	// Per-scope slices for positive pre-erasure and post-erasure checks.
 	tnGone     []string
@@ -87,6 +92,118 @@ func scanAllDataDirFiles(t *testing.T, dir string, allowVanished bool, markers [
 	return res
 }
 
+// allScannedHitFiles returns every file with a canary hit across all keys of
+// r.filesByRoot, including rootOther and any future root.
+func allScannedHitFiles(r canaryScanResult) []string {
+	var out []string
+	for files := range maps.Values(r.filesByRoot) {
+		out = append(out, files...)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// assertValueFileCoLocation verifies that every marker in expiredTags appears
+// in at least one .value file under root, and that each such .value file also
+// holds at least twice as many liveTags markers so dead bytes stay well below
+// the 50% space-based rewrite threshold.
+func assertValueFileCoLocation(t *testing.T, dir string, root storageRoot, expiredTags, liveTags []string) {
+	t.Helper()
+	markers := slices.Concat(toByteSlices(expiredTags), toByteSlices(liveTags))
+	matcher, err := newByteMatcher(markers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlap := max(matcher.maxLen-1, 0)
+	readBuf := make([]byte, scanChunkBytes+overlap)
+	expSeen := make([]bool, len(expiredTags))
+	expFiles := 0
+	for _, sf := range storageLayerFiles(t, dir, false) {
+		if sf.root != root || !strings.HasSuffix(sf.path, ".value") {
+			continue
+		}
+		var expHits, liveHits int
+		seen := make(map[int]struct{})
+		_, _, ok, serr := scanStorageFileErr(sf.path, false, false, overlap, readBuf, nil, nil, nil, matcher, func(idx int) {
+			if _, dup := seen[idx]; dup {
+				return
+			}
+			seen[idx] = struct{}{}
+			if idx < len(expiredTags) {
+				expHits++
+				expSeen[idx] = true
+			} else {
+				liveHits++
+			}
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if !ok || expHits == 0 {
+			continue
+		}
+		expFiles++
+		if liveHits < 2*expHits {
+			t.Fatalf(".value file %s in root %s has %d expired markers and only %d live markers (want live >= 2*expired)",
+				sf.path, root, expHits, liveHits)
+		}
+	}
+	var missing int
+	for _, ok := range expSeen {
+		if !ok {
+			missing++
+		}
+	}
+	if missing > 0 || expFiles == 0 {
+		t.Fatalf("value-file co-location in root %s: %d/%d expired markers missing across %d .value files",
+			root, missing, len(expiredTags), expFiles)
+	}
+}
+
+func TestScanAllDataDirFilesDetectsOtherRoots(t *testing.T) {
+	parallel(t)
+	canary := []byte("CANARY-OTHER-ROOT-2308")
+	payload := []byte("xxCANARY-OTHER-ROOT-2308xx")
+	cases := []struct {
+		rel  string
+		root storageRoot
+	}{
+		{rel: "uptime", root: rootOther},
+		{rel: "top.debug", root: rootOther},
+		{rel: filepath.Join(shardsDir, "global", "leftover.tmp"), root: rootOther},
+		{rel: filepath.Join(walDir, "x.wal"), root: rootWAL},
+		{rel: filepath.Join(shardsDir, "global", "kv", "x.data"), root: rootKV},
+	}
+	for _, tc := range cases {
+		t.Run(tc.rel, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, tc.rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res := scanAllDataDirFiles(t, dir, false, [][]byte{canary})
+			if got := res.foundMarkerCount(tc.root); got != 1 {
+				t.Fatalf("foundMarkerCount(%q) = %d, want 1", tc.root, got)
+			}
+			if got, want := allScannedHitFiles(res), []string{p}; !slices.Equal(got, want) {
+				t.Fatalf("allScannedHitFiles() = %v, want %v", got, want)
+			}
+		})
+	}
+	t.Run("future_root_key", func(t *testing.T) {
+		res := canaryScanResult{filesByRoot: map[storageRoot][]string{
+			"future_root": {"/tmp/future/a"},
+			rootOther:     {"/tmp/other/b"},
+		}}
+		if got, want := allScannedHitFiles(res), []string{"/tmp/future/a", "/tmp/other/b"}; !slices.Equal(got, want) {
+			t.Fatalf("allScannedHitFiles() = %v, want %v", got, want)
+		}
+	})
+}
+
 func scanAllDataDirFilesErr(dir string, allowVanished bool, markers [][]byte) (canaryScanResult, error) {
 	res := canaryScanResult{
 		filesByRoot:   make(map[storageRoot][]string),
@@ -115,7 +232,7 @@ func scanAllDataDirFilesErr(dir string, allowVanished bool, markers [][]byte) (c
 	classify := func(path string) storageRoot {
 		rel, rerr := filepath.Rel(dir, path)
 		if rerr != nil {
-			return storageRoot("other")
+			return rootOther
 		}
 		parts := strings.Split(rel, string(filepath.Separator))
 		switch {
@@ -130,7 +247,7 @@ func scanAllDataDirFilesErr(dir string, allowVanished bool, markers [][]byte) (c
 		case len(parts) >= 3 && parts[0] == shardsDir && parts[2] == "columnar":
 			return rootColumnar
 		default:
-			return storageRoot("other")
+			return rootOther
 		}
 	}
 
@@ -216,12 +333,19 @@ func seedTTLTableRows(
 	scopeGone *[]string,
 	scopeKept *[]string,
 	inColumnar bool,
+	isShared bool,
 ) {
 	t.Helper()
-	// Rows 0..1: small inline row (stays in KV .data and verbatim in .cpart).
-	// Rows 2..3: split TableRow (note <= 256 B verbatim in .cpart, note+pad > 256 B in KV .value).
-	// Rows 4..5: external row_cell (20 KiB blob in KV .value, 64-byte prefix in .cpart ZoneMap).
-	// Rows 6..totalRows-1: kept rows (with pad on 6..17 so ValueSplitMin = 2 KiB is reached).
+	// Batch 0 (rows 0..19) puts all expiring and live .value entries in one
+	// flush, interleaving PK sort keys so each 64 KiB-target .value file
+	// holding an expired entry also holds 3 live 20 KiB rows (~25% dead, ~75% live):
+	//   - Rows 0..1 (sort 0..1): expiring inline row.
+	//   - Row 2 (sort 2) & row 3 (sort 8): expiring split TableRow (note+pad > 256 B).
+	//   - Row 4 (sort 7) & row 5 (sort 11): expiring 20 KiB blob row.
+	//   - Rows 6..8 (sort 4..6), 9..10 (sort 9..10), 11 (sort 12), 12..17 (sort 13..18):
+	//     12 kept split TableRows + 12 kept 20 KiB blobs.
+	//   - Rows 18..19 (sort 19..20): 2 kept inline rows + 2 kept 20 KiB blobs.
+	//   - Rows 20..totalRows-1 (sort 21..totalRows): kept inline rows.
 	const batchSize = 20
 	for start := 0; start < totalRows; start += batchSize {
 		end := min(start+batchSize, totalRows)
@@ -231,7 +355,22 @@ func seedTTLTableRows(
 			if i < ttlExpiringPerTbl {
 				exp = expireAt
 			}
-			pk := fmt.Sprintf("%s-pk-%03d-%s", prefix, i, randomLetters(rnd, 12))
+			sortKey := i
+			switch {
+			case i == 3:
+				sortKey = 8
+			case i == 4:
+				sortKey = 7
+			case i == 5:
+				sortKey = 11
+			case i >= 6 && i <= 8:
+				sortKey = i - 2
+			case i == 9 || i == 10:
+				sortKey = i
+			case i >= 11:
+				sortKey = i + 1
+			}
+			pk := fmt.Sprintf("%s-pk-%03d-%s", prefix, sortKey, randomLetters(rnd, 12))
 			var (
 				noteTag, noteVal string
 				padParam         *osmiav1.Value
@@ -261,7 +400,15 @@ func seedTTLTableRows(
 				var padVal string
 				padTag, padVal = makeTTLTag(rnd, prefix+"kp", ttlSplitPadBytes)
 				padParam = stringValue(padVal)
-				blobParam = nullValue()
+				var blobVal string
+				blobTag, blobVal = makeTTLTag(rnd, prefix+"kb", ttlCellBlobBytes)
+				blobParam = stringValue(blobVal)
+			case i == 18 || i == 19:
+				noteTag, noteVal = makeTTLTag(rnd, prefix+"ki", ttlInlineBytes)
+				padParam = nullValue()
+				var blobVal string
+				blobTag, blobVal = makeTTLTag(rnd, prefix+"kb", ttlCellBlobBytes)
+				blobParam = stringValue(blobVal)
 			default:
 				noteTag, noteVal = makeTTLTag(rnd, prefix+"ki", ttlInlineBytes)
 				padParam = nullValue()
@@ -269,7 +416,6 @@ func seedTTLTableRows(
 			}
 			if i < ttlExpiringPerTbl {
 				if isRowTTL {
-					cs.rowPKs = append(cs.rowPKs, pk)
 					*scopeGone = append(*scopeGone, pk, noteTag)
 					cs.rowAllGone = append(cs.rowAllGone, pk, noteTag)
 					if inColumnar {
@@ -281,7 +427,6 @@ func seedTTLTableRows(
 					case 0, 1:
 						cs.rowInline = append(cs.rowInline, noteTag)
 					case 2, 3:
-						cs.rowSplitNotes = append(cs.rowSplitNotes, noteTag)
 						cs.rowSplitPads = append(cs.rowSplitPads, padTag)
 						*scopeGone = append(*scopeGone, padTag)
 						cs.rowAllGone = append(cs.rowAllGone, padTag)
@@ -292,6 +437,9 @@ func seedTTLTableRows(
 						}
 					case 4, 5:
 						cs.rowBlobTags = append(cs.rowBlobTags, blobTag)
+						if isShared {
+							cs.shBlobGone = append(cs.shBlobGone, blobTag)
+						}
 						*scopeGone = append(*scopeGone, blobTag)
 						cs.rowAllGone = append(cs.rowAllGone, blobTag)
 						if inColumnar {
@@ -311,7 +459,6 @@ func seedTTLTableRows(
 					case 0, 1:
 						cs.colInline = append(cs.colInline, noteTag)
 					case 2, 3:
-						cs.colSplitNotes = append(cs.colSplitNotes, noteTag)
 						cs.colSplitPads = append(cs.colSplitPads, padTag)
 						*scopeGone = append(*scopeGone, padTag)
 						cs.colAllGone = append(cs.colAllGone, padTag)
@@ -322,6 +469,9 @@ func seedTTLTableRows(
 						}
 					case 4, 5:
 						cs.colBlobTags = append(cs.colBlobTags, blobTag)
+						if isShared {
+							cs.shBlobGone = append(cs.shBlobGone, blobTag)
+						}
 						*scopeGone = append(*scopeGone, blobTag)
 						cs.colAllGone = append(cs.colAllGone, blobTag)
 						if inColumnar {
@@ -330,21 +480,22 @@ func seedTTLTableRows(
 						}
 					}
 				}
-			} else if i == 6 || i == 7 {
-				cs.keptInline = append(cs.keptInline, noteTag)
-				cs.keptSplitPads = append(cs.keptSplitPads, padTag)
-				*scopeKept = append(*scopeKept, noteTag, padTag)
-				if inColumnar {
-					cs.colKept = append(cs.colKept, noteTag, padTag)
+			} else if i >= 6 && i < 20 {
+				if i < 18 {
+					cs.keptSplitPads = append(cs.keptSplitPads, padTag)
 				}
-			}
-			// Keep one large kept blob on row 18 so live value-file entries
-			// coexist with expired ones where applicable.
-			if i == 18 {
-				kbt, kbv := makeTTLTag(rnd, prefix+"kb", ttlCellBlobBytes)
-				blobParam = stringValue(kbv)
-				cs.keptBlobTags = append(cs.keptBlobTags, kbt)
-				*scopeKept = append(*scopeKept, kbt)
+				cs.keptBlobTags = append(cs.keptBlobTags, blobTag)
+				if isShared {
+					cs.shBlobKept = append(cs.shBlobKept, blobTag)
+				}
+				*scopeKept = append(*scopeKept, blobTag)
+				if i == 6 || i == 7 {
+					cs.keptInline = append(cs.keptInline, noteTag)
+					*scopeKept = append(*scopeKept, noteTag, padTag)
+					if inColumnar {
+						cs.colKept = append(cs.colKept, noteTag, padTag)
+					}
+				}
 			}
 			sql := fmt.Sprintf(
 				"INSERT INTO %s (id, expires_at, note, pad, blob) VALUES ($p1, TIMESTAMP '%s', $p2, $p3, $p4)",
@@ -443,12 +594,12 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 	)
 
 	const tenant = "tn_ttl_2308"
-	seedTTLTableRows(t, s1.cl, rnd, "ttl_tn_row", tenant, "tnr", ttlColTableRows, expireAt, keepAt, true, cs, &cs.tnGone, &cs.tnKept, true)
-	seedTTLTableRows(t, s1.cl, rnd, "ttl_tn_col", tenant, "tnc", ttlColTableRows, expireAt, keepAt, false, cs, &cs.tnGone, &cs.tnKept, true)
-	seedTTLTableRows(t, s1.cl, rnd, "ttl_gl_row", "", "glr", ttlColTableRows, expireAt, keepAt, true, cs, &cs.glGone, &cs.glKept, true)
-	seedTTLTableRows(t, s1.cl, rnd, "ttl_gl_col", "", "glc", ttlColTableRows, expireAt, keepAt, false, cs, &cs.glGone, &cs.glKept, true)
-	seedTTLTableRows(t, s1.cl, rnd, "ttl_sh_row", "", "shr", ttlSharedTableRows, expireAt, keepAt, true, cs, &cs.shGone, &cs.shKept, false)
-	seedTTLTableRows(t, s1.cl, rnd, "ttl_sh_col", "", "shc", ttlSharedTableRows, expireAt, keepAt, false, cs, &cs.shGone, &cs.shKept, false)
+	seedTTLTableRows(t, s1.cl, rnd, "ttl_tn_row", tenant, "tnr", ttlColTableRows, expireAt, keepAt, true, cs, &cs.tnGone, &cs.tnKept, true, false)
+	seedTTLTableRows(t, s1.cl, rnd, "ttl_tn_col", tenant, "tnc", ttlColTableRows, expireAt, keepAt, false, cs, &cs.tnGone, &cs.tnKept, true, false)
+	seedTTLTableRows(t, s1.cl, rnd, "ttl_gl_row", "", "glr", ttlColTableRows, expireAt, keepAt, true, cs, &cs.glGone, &cs.glKept, true, false)
+	seedTTLTableRows(t, s1.cl, rnd, "ttl_gl_col", "", "glc", ttlColTableRows, expireAt, keepAt, false, cs, &cs.glGone, &cs.glKept, true, false)
+	seedTTLTableRows(t, s1.cl, rnd, "ttl_sh_row", "", "shr", ttlSharedTableRows, expireAt, keepAt, true, cs, &cs.shGone, &cs.shKept, false, true)
+	seedTTLTableRows(t, s1.cl, rnd, "ttl_sh_col", "", "shc", ttlSharedTableRows, expireAt, keepAt, false, cs, &cs.shGone, &cs.shKept, false, true)
 
 	cs.allGone = slices.Concat(cs.tnGone, cs.glGone, cs.shGone)
 	cs.allKept = slices.Concat(cs.tnKept, cs.glKept, cs.shKept)
@@ -480,6 +631,10 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 	assertPrePresent("row_blob_kv_value", rootKV, cs.rowBlobTags, ".value")
 	assertPrePresent("col_blob_kv_value", rootKV, cs.colBlobTags, ".value")
 	assertPrePresent("shared_gone_ref_kv", rootRefKV, cs.shGone)
+	assertPrePresent("shared_blob_ref_kv_value", rootRefKV, cs.shBlobGone, ".value")
+	assertValueFileCoLocation(t, dir, rootKV, slices.Concat(cs.rowBlobTags, cs.colBlobTags), cs.keptBlobTags)
+	assertValueFileCoLocation(t, dir, rootRefKV, cs.shBlobGone, cs.shBlobKept)
+	assertValueFileCoLocation(t, dir, rootKV, slices.Concat(cs.rowSplitPads, cs.colSplitPads), cs.keptSplitPads)
 	assertPrePresent("col_exact_cpart", rootColumnar, cs.colExact, ".cpart")
 	if got := scanStorageRoots(t, dir, false, toByteSlices(cs.colBlobs), ".cpart").foundMarkerCount(rootColumnar); got == 0 {
 		t.Fatal("pre-expiration control col_blob_prefix_cpart found 0 markers in .cpart ZoneMaps")
@@ -598,8 +753,11 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 	if got := scanStorageRoots(t, dir, false, allGoneBytes, ".data", ".value").foundMarkerCount(rootKV); got == 0 {
 		t.Fatal("expected pre-expiration canaries to still exist in shards/*/kv/ at ~2h uptime")
 	}
+	if got := scanStorageRoots(t, dir, false, toByteSlices(cs.shBlobGone), ".value").foundMarkerCount(rootRefKV); got != len(cs.shBlobGone) {
+		t.Fatalf("expected all %d SHARED expired blob canaries in ref_kv/*.value at ~2h uptime, got %d", len(cs.shBlobGone), got)
+	}
 	if got := scanStorageRoots(t, dir, false, toByteSlices(cs.shGone)).foundMarkerCount(rootRefKV); got == 0 {
-		t.Logf("note: ref_kv merged away SHARED pre-expiration canaries early at ~2h uptime (checked pre-expiration presence before TTL)")
+		t.Fatal("expected pre-expiration canaries to still exist in ref_kv/ at ~2h uptime")
 	}
 
 	// Phase 3: Restart with a +200h wall-clock jump while stopped (> 168h wall
@@ -733,7 +891,7 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 			if gauge(t, s4.s, "osmia_storage_unverified_oldest_age_seconds") >= oldVersionUrgentAge.Seconds() {
 				return false
 			}
-			return len(scanAllDataDirFiles(t, dir, true, allGoneBytes).allHitFiles()) == 0
+			return len(allScannedHitFiles(scanAllDataDirFiles(t, dir, true, allGoneBytes))) == 0
 		},
 		func() string {
 			scan := scanAllDataDirFiles(t, dir, true, allGoneBytes)
@@ -741,7 +899,7 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 				uptime+s4.clk.offset(),
 				gauge(t, s4.s, "osmia_disk_space_low"),
 				gauge(t, s4.s, "osmia_storage_unverified_oldest_age_seconds"),
-				scan.allHitFiles(),
+				allScannedHitFiles(scan),
 			)
 		},
 	)
@@ -771,7 +929,7 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 
 	// Stopped recursive scan over EVERY file in dir (zero errors allowed).
 	postGone := scanAllDataDirFiles(t, dir, false, allGoneBytes)
-	if hits := postGone.allHitFiles(); len(hits) > 0 {
+	if hits := allScannedHitFiles(postGone); len(hits) > 0 {
 		t.Fatalf("Row-TTL or Column-TTL pre-expiration canary bytes survived after cumulative uptime %s in %v", finalUptime, hits)
 	}
 
@@ -786,7 +944,11 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 	}
 	assertPostPresent("kept_cpart", rootColumnar, cs.colKept)
 	assertPostPresent("kept_kv", rootKV, cs.allKept)
+	assertPostPresent("kept_inline_kv", rootKV, cs.keptInline)
+	assertPostPresent("kept_split_pads_kv", rootKV, cs.keptSplitPads)
+	assertPostPresent("kept_blobs_kv", rootKV, cs.keptBlobTags)
 	assertPostPresent("kept_ref_kv", rootRefKV, cs.shKept)
+	assertPostPresent("kept_ref_kv_blobs", rootRefKV, cs.shBlobKept)
 	assertPostPresent("replaced_cpart", rootColumnar, []string{cs.tnReplace, cs.glReplace})
 	assertPostPresent("replaced_kv", rootKV, cs.replacedTokens)
 	assertPostPresent("replaced_ref_kv", rootRefKV, []string{cs.shReplace})

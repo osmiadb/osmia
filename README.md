@@ -288,7 +288,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
 * **No race-condition surprises or row locks.** Every transaction is Serializable and durable across crashes. You do not choose isolation levels or write `SELECT ... FOR UPDATE`.
 * **Safe client retries.** Retrying a transaction with an idempotency key after a network error never executes it twice.
 * **Clear boundary for side effects.** Workflows inside OsmiaDB run effectively once. External calls (such as third-party APIs) are At-Least-Once, and the application owns external idempotency.
-* **Late `receipt` operations are rejected.** Transactions that include a late settlement (such as `ACK`) after timeout or a late `receipt`-based `CANCEL` after a timer fires are guaranteed to be rejected. Writes in separate transactions without a settlement or a `receipt`-based `CANCEL` are not rejected by a `receipt`. A late named `CANCEL` returns 0 without error.
+* **Late `receipt` operations are rejected.** Transactions that include a late settlement (such as `ACK`) after timeout or a late `receipt`-based `CANCEL` after a timer fires are guaranteed to be rejected. Writes in separate transactions without a settlement or a `receipt`-based `CANCEL` are not rejected by a `receipt`. A named `CANCEL` (`CANCEL ... NAMED`) is not checked by a `receipt`: it cancels whichever not-yet-visible event currently holds that name (including a newer event that reused the name), and returns 0 without error only when none exists.
 * **Per-tenant ordering.** Events within one tenant are ordered cleanly, and events with the same `ORDERING KEY` run one at a time per consumer.
 
 Read the full contract in [Guarantees](docs/guarantees.ja.md).

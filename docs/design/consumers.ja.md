@@ -113,7 +113,7 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
   * イベントが削除された。
   * 対象の Consumer または Queue が削除された。
 * 無効な `receipt` を使った決着とリース延長（`Extend` RPC）は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) や `ExtendRequest.scheduled` に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM`、または `ExtendRequest.delivery` に渡した場合も、`RECEIPT_INVALID` とする。
-* `receipt` を検査するのは、決着の文（`ACK`・`NAK`・`DEFER`・`TERM`）と配信リースの延長（`ExtendRequest.delivery`）だけである。決着を含まない別トランザクションの書き込みは、`receipt` が無効になったあとでも `receipt` では拒否されず、コミットしうる（[長時間処理の途中書き込みを守る](#長時間処理の途中書き込みを守る)）。
+* `receipt` を検査するのは、決着の文（`ACK`・`NAK`・`DEFER`・`TERM`）、`receipt` を指定した [`CANCEL`](streams.ja.md#cancel)、およびリース延長（`ExtendRequest.delivery`・`ExtendRequest.scheduled`）である。決着も `receipt` を指定した `CANCEL` も含まないトランザクションの書き込みは、`receipt` が無効になったあとでも `receipt` では拒否されず、コミットしうる（[長時間処理の途中書き込みを守る](#長時間処理の途中書き込みを守る)）。
 * 配信の `EXTEND` は単一リースの `Extend` RPC（`ExtendRequest.delivery` に対象の `<consumer|queue|schedule>`、`TENANT KEY` 付き対象では `tenant` を指定）で送り、期限を受け付けた時点から `ack_wait` 後に延ばす。`receipt` の照合より先にカタログ上で対象の存在（Consumer、Queue、Schedule のどれでもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `CONSUME` 権限と、`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH`、別対象または無効な `receipt` では `RECEIPT_INVALID` を返す（空の `receipt` や `target` 未設定はそれぞれ `INVALID_VALUE`・`INVALID_REQUEST`）。延長の回数に上限はなく、`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`unsettled_events(<consumer|queue>)`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
 * 1 回の配信の `ack_wait` は、配信した時点の設定値で決まる。配信のメッセージは、この値を運ぶ（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` で延ばす長さも、この値である。
 * `ALTER CONSUMER` または `ALTER QUEUE` で `ack_wait` を変えても、すでに配信したイベントの期限は変わらない。変えた値は、変更の後の配信から使う。
@@ -121,7 +121,7 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
 
 ### 長時間処理の途中書き込みを守る
 
-決着を含まないトランザクションは `receipt` を持たないため、処理期限が切れて別のワーカーへ再配信されたあとでも、古いワーカーが送った通常の `UPDATE` などは `receipt` では拒否されない。途中の進捗などを別トランザクションで書く場合は、次のいずれかの方法で守る。
+決着も `receipt` を指定した `CANCEL` も含まないトランザクションは `receipt` を持たないため、処理期限が切れて別のワーカーへ再配信されたあとでも、古いワーカーが送った通常の `UPDATE` などは `receipt` では拒否されない。途中の進捗などを別トランザクションで書く場合は、次のいずれかの方法で守る。
 
 ```sql
 CREATE TABLE jobs (

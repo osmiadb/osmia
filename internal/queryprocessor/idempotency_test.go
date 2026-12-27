@@ -250,27 +250,37 @@ func TestAKeyedBatchThatOnlyReadsFailsBeforeRunning(t *testing.T) {
 	(&keyedRun{key: "existing", hash: 9, response: "seed"}).ran(t, l, step(deleteNoMatch))
 
 	for _, tc := range []struct {
-		name  string
-		key   string
-		steps []Step
+		name        string
+		key         string
+		steps       []Step
+		wantGuide   string
+		forbidGuide string
 	}{
-		{"single SELECT", "ro-select", []Step{step("SELECT 1")}},
-		{"SELECT from table", "ro-table", []Step{step("SELECT id FROM t")}},
-		{"EXPLAIN SELECT", "ro-explain-select", []Step{step("EXPLAIN SELECT id FROM t")}},
-		{"EXPLAIN INSERT", "ro-explain-insert", []Step{step("EXPLAIN INSERT INTO t (id) VALUES (1)")}},
-		{"multiple read steps", "ro-multi", []Step{step("SELECT id FROM t"), step("EXPLAIN SELECT 1")}},
-		{"recorded key with SELECT", "existing", []Step{step("SELECT 1")}},
+		{"single SELECT", "ro-select", []Step{step("SELECT 1")}, "read_only", "Query"},
+		{"SELECT from table", "ro-table", []Step{step("SELECT id FROM t")}, "read_only", "Query"},
+		{"EXPLAIN SELECT", "ro-explain-select", []Step{step("EXPLAIN SELECT id FROM t")}, "read_only", "Query"},
+		{"EXPLAIN INSERT", "ro-explain-insert", []Step{step("EXPLAIN INSERT INTO t (id) VALUES (1)")}, "Query", "read_only"},
+		{"SELECT plus EXPLAIN DELETE", "ro-sel-explain-del", []Step{step("SELECT id FROM t"), step("EXPLAIN DELETE FROM t WHERE id = 1")}, "Query", "read_only"},
+		{"multiple read steps", "ro-multi", []Step{step("SELECT id FROM t"), step("EXPLAIN SELECT 1")}, "read_only", "Query"},
+		{"recorded key with SELECT", "existing", []Step{step("SELECT 1")}, "read_only", "Query"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := &keyedRun{key: tc.key, hash: 1, response: "read"}
 			_, err := k.send(t, l, tc.steps...)
 			wantReason(t, tc.name, err, reasons.InvalidRequest)
 			if err != nil {
-				if !strings.Contains(err.Error(), "read_only") {
-					t.Errorf("%s: error %q does not guide caller to set read_only", tc.name, err.Error())
+				msg := err.Error()
+				if !strings.Contains(msg, tc.wantGuide) {
+					t.Errorf("%s: error %q does not guide caller to %s", tc.name, msg, tc.wantGuide)
 				}
-				if strings.HasSuffix(err.Error(), ".") {
-					t.Errorf("%s: error %q ends with a period", tc.name, err.Error())
+				if strings.Contains(msg, tc.forbidGuide) {
+					t.Errorf("%s: error %q should not mention %s", tc.name, msg, tc.forbidGuide)
+				}
+				if strings.Contains(msg, "TTL") || strings.Contains(msg, "idempotency_ttl") {
+					t.Errorf("%s: error %q should not mention TTL or idempotency_ttl", tc.name, msg)
+				}
+				if strings.HasSuffix(msg, ".") {
+					t.Errorf("%s: error %q ends with a period", tc.name, msg)
 				}
 			}
 			if k.responses != 0 {
@@ -310,6 +320,38 @@ func TestAKeyedBatchThatOnlyReadsFailsBeforeRunning(t *testing.T) {
 				t.Errorf("%s: missing idempotency record for key %q", tc.name, tc.key)
 			}
 		})
+	}
+}
+
+// A keyed batch that writes no table rows (a SELECT paired with a zero-row
+// DELETE) records only its key. A commit of another transaction into what it
+// read, after its snapshot, does not make it conflict: it conflicts on the
+// key of its record alone.
+func TestAKeyedBatchWithNoTableWritesConflictsOnItsKeyAlone(t *testing.T) {
+	metrics := newRecordedMetrics()
+	e := newEnv(t, true)
+	l, err := startOn(t.Context(), e.log, e.machine.Views(), &fixedClock{t0}, metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step(createIDs))
+	k := &keyedRun{key: "k", hash: 1, response: "read"}
+	k.fit = func() {
+		if k.responses == 0 {
+			batch(t, l, step(insert1))
+		}
+	}
+	k.ran(t, l, step("SELECT id FROM t"), step(deleteNoMatch))
+	if k.responses != 1 {
+		t.Errorf("the batch ran %d times, want 1", k.responses)
+	}
+	if _, ok := readRecord(t, e, "k"); !ok {
+		t.Error("the batch with no table writes did not record its key")
+	}
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if n := metrics.conflicts[kindBatch]; n != 0 {
+		t.Errorf("the leader counted %d conflicts, want 0", n)
 	}
 }
 

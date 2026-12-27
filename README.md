@@ -242,7 +242,7 @@ CREATE TABLE attachments (
 ### Reliable background jobs built in
 
 * **Serial when order matters, parallel otherwise.** Attach an `ORDERING KEY` (such as an order ID) to process events for the same entity one at a time while keeping other entities running in parallel. You do not need external distributed locks.
-* **Built-in lease protection against duplicate runs.** Each delivery carries a lease that the official SDK extends automatically while your handler is running. If a worker stalls and its lease expires, its late `ACK` is rejected so it cannot overwrite or duplicate work redelivered to another worker.
+* **Built-in lease protection against duplicate runs.** Each delivery carries a lease that the official SDK extends automatically while your handler is running. If a worker stalls and its lease expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
 * **Retries, DLQ management, and replay out of the box.** Failed events retry automatically with backoff and move to a dead letter queue after the retry limit. Inspect failures with standard SQL (`dead_letters()`), re-queue them with `REDRIVE` or `osmia dlq`, or replay a tenant's events from an earlier point with `SEEK`.
 
 ### Multi-tenancy built in from day one
@@ -288,7 +288,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
 * **No race-condition surprises or row locks.** Every transaction is Serializable and durable across crashes. You do not choose isolation levels or write `SELECT ... FOR UPDATE`.
 * **Safe client retries.** Retrying a transaction with an idempotency key after a network error never executes it twice.
 * **Clear boundary for side effects.** Workflows inside OsmiaDB run effectively once. External calls (such as third-party APIs) are At-Least-Once, and the application owns external idempotency.
-* **Stale workers cannot corrupt state.** Late `ACK`s after timeout and late `CANCEL`s after a timer fires are guaranteed to be rejected.
+* **Late `receipt` operations are rejected.** Transactions that include a late settlement (such as `ACK`) after timeout or a late `receipt`-based `CANCEL` after a timer fires are guaranteed to be rejected. Writes in separate transactions without a settlement or a `receipt`-based `CANCEL` are not rejected by a `receipt`. A named `CANCEL` (`CANCEL ... NAMED`) is not checked by a `receipt`: it cancels whichever not-yet-visible event currently holds that name (including a newer event that reused the name), and returns 0 without error only when none exists.
 * **Per-tenant ordering.** Events within one tenant are ordered cleanly, and events with the same `ORDERING KEY` run one at a time per consumer.
 
 Read the full contract in [Guarantees](docs/guarantees.ja.md).

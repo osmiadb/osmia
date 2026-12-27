@@ -801,12 +801,13 @@ func TestTTLChunkSkipNotCountedTwice(t *testing.T) {
 }
 
 func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
-	t.Run("est_delta_untouched_external_cell", func(t *testing.T) {
+	estDelta := func(t *testing.T, set string, growth int64) {
+		t.Helper()
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
 		due := base.Add(-time.Hour)
-		batch(t, l, step("CREATE TABLE ttl_est (id INT64, exp TIMESTAMP, big BYTES, note STRING TTL (exp) SET 'after-much-longer', PRIMARY KEY (id))"))
+		batch(t, l, step("CREATE TABLE ttl_est (id INT64, exp TIMESTAMP, big BYTES, note STRING TTL (exp) SET '"+set+"', PRIMARY KEY (id))"))
 		big := types.BytesValue(string(bytes.Repeat([]byte("e"), 20<<10)))
 		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 			step("INSERT INTO ttl_est (id, exp, big, note) VALUES (1, "+ttlTS(due)+", $p1, 'a')", big),
@@ -814,7 +815,7 @@ func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		tid := tableIDOf(t, l, "ttl_est")
-		countedRowSize := func() (size int64, prefixLen int64) {
+		countedRowSize := func() (size int64) {
 			t.Helper()
 			s, err := l.confirmedSnapshot(t.Context(), 0)
 			if err != nil {
@@ -827,12 +828,7 @@ func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
 			}
 			var count int
 			if err := s.Scan(span.Start, span.End, func(k, v []byte) error {
-				_, rest, derr := rowvalue.DecodeRowIDPrefix(v)
-				if derr != nil {
-					return derr
-				}
 				size = rowvalue.CountedSize(k, v)
-				prefixLen = int64(len(v) - len(rest))
 				count++
 				return nil
 			}); err != nil {
@@ -841,9 +837,9 @@ func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
 			if count != 1 {
 				t.Fatalf("row count = %d, want 1", count)
 			}
-			return size, prefixLen
+			return size
 		}
-		before, beforePrefix := countedRowSize()
+		before := countedRowSize()
 		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
@@ -852,21 +848,22 @@ func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
 		if !ok {
 			t.Fatalf("outcome = %#v, want TTLChunkCommitted", out)
 		}
-		after, afterPrefix := countedRowSize()
-		if after-before != 16 {
-			t.Fatalf("stored counted row growth = %d (before=%d after=%d), want 16", after-before, before, after)
-		}
-		// nextRow.Size() excludes the stored row ID prefix while cand.size includes it.
-		wantDelta := (after - afterPrefix) - before
-		if wantDelta <= 0 {
-			t.Fatalf("wantDelta = %d (before=%d prefix=%d after=%d prefix=%d), want > 0", wantDelta, before, beforePrefix, after, afterPrefix)
+		after := countedRowSize()
+		if after-before != growth {
+			t.Fatalf("stored counted row growth = %d (before=%d after=%d), want %d", after-before, before, after, growth)
 		}
 		if len(c.Applied) != 1 || c.Applied[0].Deleted {
 			t.Fatalf("applied = %+v, want 1 non-delete update", c.Applied)
 		}
-		if got := c.Applied[0].EstDelta; got != wantDelta {
-			t.Fatalf("EstDelta = %d, want %d (before=%d after=%d afterPrefix=%d)", got, wantDelta, before, after, afterPrefix)
+		if got := c.Applied[0].EstDelta; got != growth {
+			t.Fatalf("EstDelta got %d want %d (before=%d after=%d)", got, growth, before, after)
 		}
+	}
+	t.Run("est_delta_untouched_external_cell", func(t *testing.T) {
+		estDelta(t, "after-much-longer", 16)
+	})
+	t.Run("est_delta_one_byte_growth", func(t *testing.T) {
+		estDelta(t, "ab", 1)
 	})
 
 	t.Run("read_budget_external_cells", func(t *testing.T) {

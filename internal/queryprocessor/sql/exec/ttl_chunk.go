@@ -867,7 +867,13 @@ func ExecuteTTLChunk(
 			}
 			continue
 		}
-		rowWrite := int64(cand.size+nextRow.Size()) * writeFactor
+		// cand.size counts the stored row ID prefix, which nextRow does not have
+		// until the write adds it.
+		nextSize := nextRow.Size()
+		if id := cand.old.RowID(); id != 0 {
+			nextSize += 1 + rowvalue.UvarintLen(uint64(id))
+		}
+		rowWrite := int64(cand.size+nextSize) * writeFactor
 		if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
 			rowAcct.Release()
 			sp.Rollback()
@@ -905,7 +911,7 @@ func ExecuteTTLChunk(
 		sp.Commit()
 		wroteTable = true
 		phase2WriteBytes += rowWrite
-		delta := int64(nextRow.Size()) - int64(cand.size)
+		delta := int64(nextSize) - int64(cand.size)
 		applied = append(applied, TTLAppliedRow{
 			PK:          cand.pk,
 			EstDelta:    delta,

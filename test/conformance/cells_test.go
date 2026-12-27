@@ -424,7 +424,7 @@ func TestCellLimitParity64MiB(t *testing.T) {
 				t.Fatalf("lim table size mismatch: inline=%d external=%d", inlSz, extSz)
 			}
 
-			measureLimits := func(phase, table string) (maxSortK int, pageIDs []int64) {
+			measureLimits := func(phase, table string) (maxSortK int, bitmapIDs, scanIDs []int64) {
 				t.Helper()
 				sortSQL := fmt.Sprintf("SELECT id FROM %s WHERE tag <= $p1 ORDER BY tag", table)
 				maxSortK = probeMaxSize(t, phase+" "+table+" statement_memory", 2500, heavyRows, func(k int) bool {
@@ -435,21 +435,30 @@ func TestCellLimitParity64MiB(t *testing.T) {
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sortSQL, Params: paramsOf(int64Value(int64(maxSortK + 1)))})
 				checkFailure(t, fmt.Sprintf("%s %s sort k=%d", phase, table, maxSortK+1), got, wantMem)
 
-				scanSQL := fmt.Sprintf("SELECT id FROM %s WHERE note = 1 ORDER BY note, ord, id", table)
-				outP, respP := queryPage(t, cl, &osmiav1.QueryRequest{Sql: scanSQL, PageSize: 10000})
-				if outP.code != 0 || respP.GetNextPageToken() == "" {
-					t.Fatalf("%s %s page scan cutoff failed: out=%+v next=%q", phase, table, outP, respP.GetNextPageToken())
+				pageCutoff := func(sql string) []int64 {
+					t.Helper()
+					out, resp := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10000})
+					if out.code != 0 || resp.GetNextPageToken() == "" {
+						t.Fatalf("%s %q page scan cutoff failed: out=%+v next=%q", phase, sql, out, resp.GetNextPageToken())
+					}
+					return rowInt64s(resp.GetRows(), 0)
 				}
-				return maxSortK, rowInt64s(respP.GetRows(), 0)
+				// The first query pages over a bitmap, the second in primary key order.
+				bitmapIDs = pageCutoff(fmt.Sprintf("SELECT id FROM %s WHERE note = 1 ORDER BY note, ord, id", table))
+				scanIDs = pageCutoff(fmt.Sprintf("SELECT id FROM %s ORDER BY id", table))
+				return maxSortK, bitmapIDs, scanIDs
 			}
 
-			unsealedInlK, unsealedInlIDs := measureLimits("unsealed", "lim_inl")
-			unsealedExtK, unsealedExtIDs := measureLimits("unsealed", "lim_ext")
+			unsealedInlK, unsealedInlIDs, unsealedInlScanIDs := measureLimits("unsealed", "lim_inl")
+			unsealedExtK, unsealedExtIDs, unsealedExtScanIDs := measureLimits("unsealed", "lim_ext")
 			if unsealedInlK != unsealedExtK {
 				t.Fatalf("unsealed statement_memory cutoff mismatch: inline=%d external=%d", unsealedInlK, unsealedExtK)
 			}
 			if !slices.Equal(unsealedInlIDs, unsealedExtIDs) {
 				t.Fatalf("unsealed page scan cutoff mismatch: inline=%d rows external=%d rows", len(unsealedInlIDs), len(unsealedExtIDs))
+			}
+			if !slices.Equal(unsealedInlScanIDs, unsealedExtScanIDs) {
+				t.Fatalf("unsealed primary key order page cutoff mismatch: inline=%d rows external=%d rows", len(unsealedInlScanIDs), len(unsealedExtScanIDs))
 			}
 
 			// Seal both tables into .cpart (8,192 live rows each).
@@ -463,13 +472,16 @@ func TestCellLimitParity64MiB(t *testing.T) {
 			}
 			cpAwaitParts(t, s, parts)
 
-			sealedInlK, sealedInlIDs := measureLimits("sealed", "lim_inl")
-			sealedExtK, sealedExtIDs := measureLimits("sealed", "lim_ext")
+			sealedInlK, sealedInlIDs, sealedInlScanIDs := measureLimits("sealed", "lim_inl")
+			sealedExtK, sealedExtIDs, sealedExtScanIDs := measureLimits("sealed", "lim_ext")
 			if sealedInlK != unsealedInlK || sealedExtK != unsealedExtK {
 				t.Fatalf("sealed vs unsealed statement_memory mismatch: unsealed=(%d,%d) sealed=(%d,%d)", unsealedInlK, unsealedExtK, sealedInlK, sealedExtK)
 			}
 			if !slices.Equal(sealedInlIDs, unsealedInlIDs) || !slices.Equal(sealedExtIDs, unsealedExtIDs) {
 				t.Fatalf("sealed vs unsealed page scan mismatch: unsealed=(%d,%d) sealed=(%d,%d)", len(unsealedInlIDs), len(unsealedExtIDs), len(sealedInlIDs), len(sealedExtIDs))
+			}
+			if !slices.Equal(sealedInlScanIDs, unsealedInlScanIDs) || !slices.Equal(sealedExtScanIDs, unsealedExtScanIDs) {
+				t.Fatalf("sealed vs unsealed primary key order page mismatch: unsealed=(%d,%d) sealed=(%d,%d)", len(unsealedInlScanIDs), len(unsealedExtScanIDs), len(sealedInlScanIDs), len(sealedExtScanIDs))
 			}
 		},
 	})

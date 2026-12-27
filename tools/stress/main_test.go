@@ -334,6 +334,33 @@ func TestGoThatFailsWithNoFailureStopsStress(t *testing.T) {
 	})
 }
 
+// A caller whose deadline has passed gives a budget and a deadline of 0s.
+// stress starts no pass, and writes the files itself.
+func TestAPassedDeadlineStartsNoPass(t *testing.T) {
+	f := &fakeEnv{}
+	dir := t.TempDir()
+	failures := filepath.Join(dir, "failures.tsv")
+	times := filepath.Join(dir, "times.tsv")
+	code, stdout, stderr := runStress(f, "-budget=0s", "-deadline=0s", "-failures", failures, "-times", times, "--", "./p")
+	checkFailures(t, code, stderr, failures, "-\t-\tdeadline\t1\n")
+	if len(f.calls) != 0 {
+		t.Errorf("go ran %d times, want 0", len(f.calls))
+	}
+	if want := "stress: the deadline has passed, so no pass starts\n"; stdout != "" || stderr != want {
+		t.Errorf("stdout %q, stderr %q; want no stdout and stderr %q", stdout, stderr, want)
+	}
+	if got := readFile(t, times); got != "" {
+		t.Errorf("times %q, want none", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("files %v, want only the two result files", entries)
+	}
+}
+
 func TestUsage(t *testing.T) {
 	const usage = "stress: usage: stress -budget <duration> -deadline <duration> [-stall <duration>] [-failures <file>] [-times <file>] -- <arguments of go test>: "
 	for _, tc := range []struct {
@@ -342,6 +369,12 @@ func TestUsage(t *testing.T) {
 		want string
 	}{
 		{"no budget", []string{"-deadline=1m", "--", "./..."}, "the budget is 0s, and it must be more than 0"},
+		{"no deadline", []string{"-budget=1m", "--", "./..."}, "no deadline"},
+		{"no deadline with a budget of 0", []string{"-budget=0s", "--", "./..."}, "the budget is 0s, and it must be more than 0"},
+		{"no budget with a deadline of 0", []string{"-deadline=0s", "--", "./..."}, "the budget is 0s, and it must be more than 0"},
+		{"a budget of 0 before the deadline", []string{"-budget=0s", "-deadline=1m", "--", "./..."}, "the budget is 0s, and it must be more than 0"},
+		{"a negative budget", []string{"-budget=-1s", "-deadline=0s", "--", "./..."}, "the budget is -1s, and it must be more than 0"},
+		{"a negative deadline", []string{"-budget=0s", "-deadline=-1s", "--", "./..."}, "the budget is 0s, and it must be more than 0"},
 		{"deadline before the budget", []string{"-budget=2m", "-deadline=1m", "--", "./..."}, "the deadline 1m0s is before the end of the budget 2m0s"},
 		{"deadline under a second", []string{"-budget=500ms", "-deadline=900ms", "--", "./..."}, "the deadline is 900ms, and the timeout of a pass must be at least 1s"},
 		{"no stall", []string{"-budget=1m", "-deadline=1m", "-stall=0s", "--", "./..."}, "the stall is 0s, and it must be more than 0"},

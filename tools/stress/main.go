@@ -23,6 +23,11 @@
 // A pass in which no test starts is the last pass: each pass runs the same
 // tests, so a later pass would start none either.
 //
+// A caller whose own deadline has passed gives -budget 0s and -deadline 0s,
+// both set on the command line. stress then starts no pass, records the
+// deadline with "-" for both the package name and the test name, and exits
+// with 1. So only stress writes the lines of the result files.
+//
 // # A stop on no progress
 //
 // stress reads the events of "go test -json". A package is running from the
@@ -139,6 +144,14 @@ func run(args []string, stdout, stderr io.Writer, e env) int {
 	res := newResults()
 	start := c.Now()
 	deadline := start.Add(cfg.deadline)
+	// parse accepts a deadline of 0 only when the deadline of the caller
+	// has passed. The loop then starts no pass.
+	if cfg.deadline == 0 {
+		res.fail(noTest, noTest, kindDeadline)
+		if _, err := fmt.Fprintln(stderr, "stress: the deadline has passed, so no pass starts"); err != nil {
+			return fail(stderr, err)
+		}
+	}
 	begin := start
 	var longest time.Duration
 	for n := 1; ; n++ {
@@ -202,12 +215,19 @@ func parse(args []string) (config, error) {
 		return config{}, fmt.Errorf("%w: %w", usage, err)
 	}
 	cfg.testArgs = fs.Args()
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	// Both flags are 0 when they are not set, so only flags that are set
+	// say that the deadline of the caller has passed.
+	passed := set["budget"] && set["deadline"] && cfg.budget == 0 && cfg.deadline == 0
 	switch {
-	case cfg.budget <= 0:
+	case cfg.budget <= 0 && !passed:
 		return config{}, fmt.Errorf("%w: the budget is %s, and it must be more than 0", usage, cfg.budget)
+	case !set["deadline"]:
+		return config{}, fmt.Errorf("%w: no deadline", usage)
 	case cfg.deadline < cfg.budget:
 		return config{}, fmt.Errorf("%w: the deadline %s is before the end of the budget %s", usage, cfg.deadline, cfg.budget)
-	case cfg.deadline < time.Second:
+	case cfg.deadline < time.Second && !passed:
 		return config{}, fmt.Errorf("%w: the deadline is %s, and the timeout of a pass must be at least 1s", usage, cfg.deadline)
 	case cfg.stall <= 0:
 		return config{}, fmt.Errorf("%w: the stall is %s, and it must be more than 0", usage, cfg.stall)

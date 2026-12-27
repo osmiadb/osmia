@@ -160,10 +160,10 @@ runs:
           elapsed_ms=$((now - deadline_start_ms))
           remaining_ms=$((deadline_seconds * 1000 - elapsed_ms))
           remaining=$((remaining_ms / 1000))
-          if [ "$remaining_ms" -le 0 ] || [ "$remaining" -lt 1 ]; then
-            printf 'stress: runner deadline %s expired before unit %s; not starting pass\n' "$DEADLINE" "$id" | tee -a "$output"
-            printf -- '-\t-\tdeadline\t1\n' > "$out/$id.failures"
-            return
+          # With less than a second left, stress gets a budget and a
+          # deadline of 0s: it starts no pass and records the deadline.
+          if [ "$remaining" -lt 0 ]; then
+            remaining=0
           fi
           b_sec=$(to_seconds "$b") || {
             printf 'stress: invalid budget %s for unit %s\n' "$b" "$id" | tee -a "$output"

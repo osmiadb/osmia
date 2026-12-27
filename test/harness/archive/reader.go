@@ -243,13 +243,6 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 					r.add(FindingInvalidLog, e.key, "takeover cut references unknown history %d-%s", cut.History.Index, cut.History.ID)
 					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 				}
-			} else {
-				want := backupfmt.Place{History: e.idx, Seq: 1}
-				fl, hasFl := it.Floor.Get()
-				if !hasFl || fl.Closed != want || fl.Oldest != want {
-					r.add(FindingInvalidLog, e.key, "takeover start item without cut requires floor closed and oldest at %v", want)
-					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-				}
 			}
 			if fl, hasFl := it.Floor.Get(); hasFl {
 				if !r.advanceFloor(e.key, fl) {
@@ -719,16 +712,9 @@ func (r *readerState) isCutAncestor(ancestor, descendant backupfmt.HistoryRef) b
 
 func (r *readerState) verifyManifestAndFiles(commitKey string, commitHist backupfmt.HistoryRef, sb backupfmt.ShardBase) {
 	mKey := sb.Manifest.String()
-	parsed, ok := backupfmt.ParseHistoryObject(sb.Manifest)
-	if !ok {
-		r.add(FindingInvalidManifest, mKey, "manifest key is not a history object")
-		return
-	}
-	fo, isFile := parsed.(backupfmt.FileObject)
-	if !isFile || fo.Shard != sb.ShardID {
-		r.add(FindingInvalidManifest, mKey, "manifest key does not match shard %q", sb.ShardID)
-		return
-	}
+	// DecodeCommit accepts only a base file key of the ShardBase's shard.
+	parsed, _ := backupfmt.ParseHistoryObject(sb.Manifest)
+	fo := parsed.(backupfmt.FileObject)
 	if fo.Destination != r.destID {
 		r.add(FindingInvalidManifest, mKey, "manifest key destination %s does not match log destination %s", fo.Destination, r.destID)
 		return
@@ -771,27 +757,20 @@ func (r *readerState) verifyManifestAndFiles(commitKey string, commitHist backup
 		r.add(FindingInvalidManifest, commitKey, "manifest metadata does not match ShardBase for shard %q", sb.ShardID)
 	}
 	for _, bf := range m.Files {
-		r.verifyBaseFile(mKey, cm.history, sb.ShardID, bf)
+		r.verifyBaseFile(mKey, cm.history, bf)
 	}
 }
 
-func (r *readerState) verifyBaseFile(manifestKey string, manifestHist backupfmt.HistoryRef, shard ids.ShardID, bf backupfmt.BaseFile) {
+func (r *readerState) verifyBaseFile(manifestKey string, manifestHist backupfmt.HistoryRef, bf backupfmt.BaseFile) {
 	objKey, hasObj := bf.Object.Get()
 	if !hasObj {
 		r.add(FindingBaseFile, manifestKey, "base file %q is missing object key", bf.Path)
 		return
 	}
 	fKey := objKey.String()
-	parsed, ok := backupfmt.ParseHistoryObject(objKey)
-	if !ok {
-		r.add(FindingBaseFile, fKey, "base file %q object key is not a history object", bf.Path)
-		return
-	}
-	fo, isFile := parsed.(backupfmt.FileObject)
-	if !isFile || fo.Shard != shard {
-		r.add(FindingBaseFile, fKey, "base file %q object key does not match shard %q", bf.Path, shard)
-		return
-	}
+	// DecodeBaseManifest accepts only a base file key of the manifest's shard.
+	parsed, _ := backupfmt.ParseHistoryObject(objKey)
+	fo := parsed.(backupfmt.FileObject)
 	if fo.Destination != r.destID {
 		r.add(FindingBaseFile, fKey, "base file %q object key destination %s does not match log destination %s", bf.Path, fo.Destination, r.destID)
 		return

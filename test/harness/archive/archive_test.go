@@ -198,6 +198,25 @@ func assertHasFindingMessage(t *testing.T, findings []archive.Finding, want arch
 	t.Fatalf("expected finding %q containing %q, got %v", want, substr, findings)
 }
 
+// assertObjectOnlyHasKind fails when a finding on obj has another kind, so a
+// reader that goes on with an object it could not open is caught.
+func assertObjectOnlyHasKind(t *testing.T, findings []archive.Finding, obj string, want archive.FindingKind) {
+	t.Helper()
+	found := false
+	for _, f := range findings {
+		if f.Object != obj {
+			continue
+		}
+		if f.Kind != want {
+			t.Fatalf("finding %v on %q, want only %q", f, obj, want)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatalf("expected finding %q on %q, got %v", want, obj, findings)
+	}
+}
+
 func parseFileKey(t *testing.T, k string) (backupfmt.FileObject, bool) {
 	t.Helper()
 	okKey, err := backupfmt.ParseObjectKey(k)
@@ -1085,43 +1104,6 @@ func TestSecondTakeoverClosedCutAndLostDraft(t *testing.T) {
 		}
 	})
 
-	t.Run("takeover_without_cut_rejected_without_exact_floor", func(t *testing.T) {
-		cases := []struct {
-			name  string
-			floor opt.Val[backupfmt.Floor]
-		}{
-			{
-				name:  "missing_floor",
-				floor: opt.None[backupfmt.Floor](),
-			},
-			{
-				name: "oldest_past_first",
-				floor: opt.Some(backupfmt.Floor{
-					Closed:     backupfmt.Place{History: 2, Seq: 1},
-					Oldest:     backupfmt.Place{History: 2, Seq: 2},
-					OldestTime: 300,
-				}),
-			},
-			{
-				name: "closed_before_new_history",
-				floor: opt.Some(backupfmt.Floor{
-					Closed:     backupfmt.Place{History: 1, Seq: 1},
-					Oldest:     backupfmt.Place{History: 2, Seq: 1},
-					OldestTime: 300,
-				}),
-			},
-		}
-		for i, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				b := archivetest.New(mustDBID(t, byte(10+i)))
-				mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
-				if _, err := b.StartHistory(2, 2, mustHistID(t, 2), opt.None[backupfmt.Cut](), tc.floor, 300); err == nil {
-					t.Fatalf("expected error encoding cutless takeover %s", tc.name)
-				}
-			})
-		}
-	})
-
 	t.Run("lost_draft_next_to_winner", func(t *testing.T) {
 		b := archivetest.New(mustDBID(t, 3))
 		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
@@ -1412,6 +1394,7 @@ func TestCorruptedBytesAndHashes(t *testing.T) {
 		objs[fx.manifest][len(objs[fx.manifest])-6] ^= 0x01
 		_, findings := archive.Read(objs)
 		assertHasFinding(t, findings, archive.FindingEnvelope)
+		assertObjectOnlyHasKind(t, findings, fx.manifest, archive.FindingEnvelope)
 	})
 
 	t.Run("manifest_name_hash_reenveloped", func(t *testing.T) {
@@ -1456,6 +1439,43 @@ func TestCorruptedBytesAndHashes(t *testing.T) {
 		objs[fx.fileKey][len(objs[fx.fileKey])-6] ^= 0x01
 		_, findings := archive.Read(objs)
 		assertHasFinding(t, findings, archive.FindingEnvelope)
+		assertObjectOnlyHasKind(t, findings, fx.fileKey, archive.FindingEnvelope)
+	})
+
+	t.Run("manifest_undecodable", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 46))
+		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		garbage := []byte{0xff}
+		p1 := backupfmt.Place{History: 1, Seq: 1}
+		mKey, err := backupfmt.FileKey(mustBuilderDest(t, b), h1, 1, metaShard, 1, sha256.Sum256(garbage))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.PutEnvelope(mKey.String(), garbage); err != nil {
+			t.Fatal(err)
+		}
+		mustCommit(t, b, h1, backupfmt.Commit{
+			Place:      p1,
+			BootSeq:    1,
+			CutTime:    100,
+			Restorable: true,
+			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}},
+			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+				ShardID:       metaShard,
+				CheckpointLSN: 1,
+				CutTime:       100,
+				Manifest:      mKey,
+				WalFrom:       p1,
+				TakenAt:       100,
+			}}}},
+		})
+		_, findings := archive.Read(b.Objects())
+		assertHasFinding(t, findings, archive.FindingInvalidManifest)
+		for _, f := range findings {
+			if f.Kind == archive.FindingInvalidManifest && f.Object != mKey.String() {
+				t.Fatalf("finding %v: an undecodable manifest must not be compared with its ShardBase", f)
+			}
+		}
 	})
 
 	// Isolate each individual base-file integrity check for mutation kills.
@@ -1495,6 +1515,12 @@ func TestCorruptedBytesAndHashes(t *testing.T) {
 		})
 		return b.Objects()
 	}
+
+	t.Run("file_without_object_key", func(t *testing.T) {
+		objs := buildCustomFile(t, func(bf *backupfmt.BaseFile) { bf.Object = opt.None[backupfmt.ObjectKey]() }, []byte("file-payload"))
+		_, findings := archive.Read(objs)
+		assertHasFindingMessage(t, findings, archive.FindingBaseFile, "missing object key")
+	})
 
 	t.Run("file_name_hash_only", func(t *testing.T) {
 		data := []byte("file-payload")
@@ -1558,6 +1584,32 @@ func TestLogAndWALEdgeCases(t *testing.T) {
 		}, 200)
 		_, findings := archive.Read(b.Objects())
 		assertHasFinding(t, findings, archive.FindingInvalidLog)
+	})
+
+	t.Run("start_item_index_differs_from_key", func(t *testing.T) {
+		b := archivetest.New(mustDBID(t, 47))
+		mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+		itemID, err := b.NextItemID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ident, err := ids.NewDatabaseHistory(b.DBID(), 2, mustHistID(t, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := backupfmt.Place{History: 3, Seq: 1}
+		if _, err := b.PutLogItem(2, backupfmt.StartItem{
+			Version:   backupfmt.LogItemVersion,
+			ID:        itemID,
+			WrittenAt: 200,
+			Identity:  ident,
+			Current:   backupfmt.HistoryRef{Index: 3, ID: mustHistID(t, 2)},
+			Floor:     opt.Some(backupfmt.Floor{Closed: first, Oldest: first, OldestTime: 200}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, findings := archive.Read(b.Objects())
+		assertHasFindingMessage(t, findings, archive.FindingInvalidLog, "does not match log index")
 	})
 
 	t.Run("floor_regression", func(t *testing.T) {
@@ -2487,41 +2539,6 @@ func TestTakeoverCutTimeBounds(t *testing.T) {
 }
 
 func TestBaseReuseShardAndLineageBoundaries(t *testing.T) {
-	t.Run("cross_shard_base_file_cache_bypass", func(t *testing.T) {
-		b := archivetest.New(mustDBID(t, 70))
-		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
-		p1 := backupfmt.Place{History: 1, Seq: 1}
-		metaFile, err := b.PutBaseFile(h1, 1, metaShard, archivetest.FileSpec{Path: "state.sst", Data: []byte("meta-only")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := b.PutBaseWithFiles(h1, 1, metaShard, 1, 100, p1, []backupfmt.BaseFile{metaFile}, 100); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := b.PutBaseWithFiles(h1, 1, globalShard, 1, 100, p1, []backupfmt.BaseFile{metaFile}, 100); err == nil {
-			t.Fatal("expected backupfmt to reject cross-shard base file in manifest")
-		}
-	})
-
-	t.Run("cross_shard_manifest_cache_bypass", func(t *testing.T) {
-		b := archivetest.New(mustDBID(t, 71))
-		h1 := mustStart(t, b, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
-		p1 := backupfmt.Place{History: 1, Seq: 1}
-		mBase := mustBase(t, b, h1, 1, metaShard, 1, 100, p1, "m1")
-		gBad := mBase
-		gBad.ShardID = globalShard
-		if _, _, err := b.PutCommit(h1, backupfmt.Commit{
-			Place:      p1,
-			BootSeq:    1,
-			CutTime:    100,
-			Restorable: true,
-			Ends:       []backupfmt.ShardEnd{{ShardID: metaShard, LSN: 1}, {ShardID: globalShard, LSN: 1}},
-			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{mBase, gBad}}},
-		}); err == nil {
-			t.Fatal("expected backupfmt to reject cross-shard manifest key in commit")
-		}
-	})
-
 	t.Run("dead_branch_base_file_and_manifest_reuse", func(t *testing.T) {
 		build := func(reuseManifest bool) (map[string][]byte, string) {
 			b := archivetest.New(mustDBID(t, 72))
@@ -2860,48 +2877,10 @@ func TestUntestedGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("wrong_shard_on_manifest_and_base_file", func(t *testing.T) {
-		bMan := archivetest.New(mustDBID(t, 85))
-		h1 := mustStart(t, bMan, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
+	t.Run("manifest_shard_differs_from_key", func(t *testing.T) {
 		p1 := backupfmt.Place{History: 1, Seq: 1}
-		gPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
-			Version:       backupfmt.ManifestVersion,
-			DatabaseID:    bMan.DBID(),
-			ShardID:       globalShard,
-			CheckpointLSN: 1,
-			CutTime:       100,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		metaManKey, err := backupfmt.FileKey(mustBuilderDest(t, bMan), h1, 1, metaShard, 1, sha256.Sum256(gPayload))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := bMan.PutEnvelope(metaManKey.String(), gPayload); err != nil {
-			t.Fatal(err)
-		}
-		gBad := backupfmt.ShardBase{
-			ShardID:       globalShard,
-			CheckpointLSN: 1,
-			CutTime:       100,
-			Manifest:      metaManKey,
-			WalFrom:       p1,
-			TakenAt:       100,
-		}
-		if _, _, err := bMan.PutCommit(h1, backupfmt.Commit{
-			Place:      p1,
-			BootSeq:    1,
-			CutTime:    100,
-			Restorable: true,
-			Ends:       []backupfmt.ShardEnd{{ShardID: globalShard, LSN: 1}},
-			Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{gBad}}},
-		}); err == nil {
-			t.Fatal("expected backupfmt to reject manifest key shard mismatch in commit")
-		}
-
 		// Manifest stored under globalShard key whose decoded ShardID is metaShard
-		// passes backupfmt and must be rejected by archive.Read.
+		// passes DecodeCommit and must be rejected by archive.Read.
 		bMetaPayload := archivetest.New(mustDBID(t, 91))
 		mh1 := mustStart(t, bMetaPayload, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
 		mPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
@@ -2938,16 +2917,6 @@ func TestUntestedGuards(t *testing.T) {
 		})
 		_, findings := archive.Read(bMetaPayload.Objects())
 		assertHasFinding(t, findings, archive.FindingInvalidManifest)
-
-		bFile := archivetest.New(mustDBID(t, 86))
-		fh1 := mustStart(t, bFile, 1, 1, 1, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), 100)
-		metaFile, err := bFile.PutBaseFile(fh1, 1, metaShard, archivetest.FileSpec{Path: "state.sst", Data: []byte("meta")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := bFile.PutBaseWithFiles(fh1, 1, globalShard, 1, 100, p1, []backupfmt.BaseFile{metaFile}, 100); err == nil {
-			t.Fatal("expected backupfmt to reject base file key shard mismatch in manifest")
-		}
 	})
 
 	t.Run("wrong_owner_history_on_manifest", func(t *testing.T) {

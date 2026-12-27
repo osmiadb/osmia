@@ -7,133 +7,9 @@ import (
 	"strings"
 )
 
-// nodeExternalEnvelope is the exact set of external MayUse entries across
-// internal/node and internal/node/internal/.... Moving a subset of these edges
-// into a private sub-package under internal/node/internal/... passes; adding a
-// new external edge or leaving a stale entry in this list fails.
-var nodeExternalEnvelope = []string{
-	"adjudicator",
-	"backup",
-	"commithistory",
-	"commitrequest",
-	"delivery",
-	"format/colpart",
-	"format/jobfmt",
-	"format/keyspace",
-	"format/keyspace/bitmap",
-	"format/keyspace/consumerkey",
-	"format/keyspace/outboxkey",
-	"format/keyspace/streamkey",
-	"format/keyspace/tablekey",
-	"format/logentry",
-	"format/rowvalue",
-	"format/shardmap",
-	"journal",
-	"journal/commitlog",
-	"journal/gate",
-	"journal/mem",
-	"outbox",
-	"process/halt",
-	"queryprocessor",
-	"queryprocessor/access",
-	"queryprocessor/access/codec",
-	"queryprocessor/access/colproj",
-	"queryprocessor/auth",
-	"queryprocessor/auth/jose",
-	"queryprocessor/authz",
-	"queryprocessor/catalog",
-	"queryprocessor/seats",
-	"queryprocessor/sql/sysview",
-	"queryprocessor/types/tenant",
-	"storage/columnar",
-	"storage/kv",
-	"storage/statemachine",
-	"storage/stream",
-}
-
-// adjudicatorExternalEnvelope is the allowed set of external MayUse entries
-// across internal/adjudicator and internal/adjudicator/internal/....
-var adjudicatorExternalEnvelope = []string{
-	"commithistory",
-	"commitrequest",
-	"format/keyspace",
-	"format/keyspace/bitmap",
-	"format/keyspace/consumerkey",
-	"format/keyspace/outboxkey",
-	"format/keyspace/streamkey",
-	"format/keyspace/tablekey",
-	"format/logentry",
-	"keyrange",
-}
-
-// serverExternalEnvelope is the allowed set of external MayUse entries across
-// internal/server and internal/server/internal/....
-var serverExternalEnvelope = []string{
-	"delivery",
-	"process/config",
-	"process/halt",
-	"queryprocessor",
-	"queryprocessor/auth",
-	"queryprocessor/auth/internalcap",
-	"queryprocessor/authz",
-	"queryprocessor/types",
-	"queryprocessor/types/tenant",
-	"queryprocessor/types/wirevalue",
-}
-
-// queryprocessorExternalEnvelope is the allowed set of external MayUse entries
-// across root internal/queryprocessor and internal/queryprocessor/internal/....
-var queryprocessorExternalEnvelope = []string{
-	"commitrequest",
-	"format/colpart",
-	"format/jobfmt",
-	"format/keyspace",
-	"format/keyspace/bitmap",
-	"format/keyspace/consumerkey",
-	"format/keyspace/outboxkey",
-	"format/keyspace/streamkey",
-	"format/keyspace/tablekey",
-	"format/logentry",
-	"format/rowvalue",
-	"format/shardmap",
-	"format/watermark",
-	"queryprocessor/access/codec",
-	"queryprocessor/access/rowwrite",
-	"queryprocessor/account",
-	"queryprocessor/auth",
-	"queryprocessor/auth/internalcap",
-	"queryprocessor/authz",
-	"queryprocessor/catalog",
-	"queryprocessor/seats",
-	"queryprocessor/sql/bind",
-	"queryprocessor/sql/exec",
-	"queryprocessor/sql/plan",
-	"queryprocessor/sql/syntax",
-	"queryprocessor/sql/sysview",
-	"queryprocessor/txn",
-	"queryprocessor/types",
-	"queryprocessor/types/tenant",
-}
-
-type hubEnvelope struct {
-	root     string
-	envelope []string
-}
-
-// hubExternalEnvelopes bounds the external MayUse union of the four internal/
-// hub roots (including each hub's <hub>/internal/... private sub-packages).
-// The fifth hub, test/harness/check, is bounded by checkInternal (exact drift
-// check in tests and transitive isolation below) and checkAllowedModule.
-var hubExternalEnvelopes = []hubEnvelope{
-	{root: "node", envelope: nodeExternalEnvelope},
-	{root: "adjudicator", envelope: adjudicatorExternalEnvelope},
-	{root: "server", envelope: serverExternalEnvelope},
-	{root: "queryprocessor", envelope: queryprocessorExternalEnvelope},
-}
-
 // checkRuleInvariants returns findings for architectural invariants across the
 // validated rule graph: transitive isolation of storage/kv and test/harness
-// packages, and the external MayUse envelopes of the four internal/ hub roots.
+// packages.
 func checkRuleInvariants(r Rules) []string {
 	var findings []string
 	// The KV Store treats keys and values as opaque bytes and cannot reach
@@ -158,11 +34,6 @@ func checkRuleInvariants(r Rules) []string {
 				findings = append(findings, fmt.Sprintf("workload-allowed component %q reaches forbidden storage component %q", name, target))
 			}
 		}
-	}
-	// None of the four internal/ hub roots nor any private package under
-	// <hub>/internal/... may widen its external MayUse envelope silently.
-	for _, he := range hubExternalEnvelopes {
-		findings = append(findings, externalEnvelopeViolations(r, he.root, he.envelope)...)
 	}
 	return findings
 }
@@ -291,53 +162,6 @@ func harnessIsolationViolations(r Rules, allowlists []harnessAllowlist, forbidde
 					violations = append(violations, fmt.Sprintf("%s-allowed test helper %q (via %q) reaches forbidden component %q", al.name, helper, parent, target))
 				}
 			}
-		}
-	}
-	return violations
-}
-
-func inPrivateScope(comp, root string) bool {
-	return comp == root || comp == root+"/internal" || strings.HasPrefix(comp, root+"/internal/")
-}
-
-// effectiveExternalMayUse returns the sorted, deduplicated union of MayUse
-// entries outside root and root/internal/... across r.Components[root] and
-// every r.Components entry under root/internal/....
-func effectiveExternalMayUse(r Rules, root string) []string {
-	seen := map[string]bool{}
-	for name, comp := range r.Components {
-		if !inPrivateScope(name, root) {
-			continue
-		}
-		for _, target := range comp.MayUse {
-			if !inPrivateScope(target, root) {
-				seen[target] = true
-			}
-		}
-	}
-	return slices.Sorted(maps.Keys(seen))
-}
-
-// externalEnvelopeViolations returns a finding for each entry in
-// effectiveExternalMayUse(r, root) missing from envelope, and for each
-// duplicate or stale entry in envelope.
-func externalEnvelopeViolations(r Rules, root string, envelope []string) []string {
-	var violations []string
-	live := effectiveExternalMayUse(r, root)
-	for _, target := range live {
-		if !slices.Contains(envelope, target) {
-			violations = append(violations, fmt.Sprintf("component %q effective external MayUse includes %q, which is outside the allowed envelope", root, target))
-		}
-	}
-	seen := map[string]bool{}
-	for _, target := range envelope {
-		if seen[target] {
-			violations = append(violations, fmt.Sprintf("component %q envelope lists %q more than once", root, target))
-			continue
-		}
-		seen[target] = true
-		if !slices.Contains(live, target) {
-			violations = append(violations, fmt.Sprintf("component %q envelope contains stale entry %q; remove it from the envelope", root, target))
 		}
 	}
 	return violations

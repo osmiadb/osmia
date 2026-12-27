@@ -162,6 +162,10 @@ func loadModulePackages(rootDir, tag string) ([]*packages.Package, error) {
 	return pkgs, nil
 }
 
+func isGeneratorOwnedFile(relFile string) bool {
+	return strings.HasPrefix(relFile, "internal/gen/")
+}
+
 func isDefsOrKeyspaceGeneratedFile(relFile string) bool {
 	if isGeneratorOwnedFile(relFile) {
 		return true

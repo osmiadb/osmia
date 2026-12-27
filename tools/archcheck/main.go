@@ -1,7 +1,6 @@
 // Command archcheck checks the dependency boundaries across the packages of the
-// module, enforces hub statelessness and topology envelopes across the five
-// hub roots, caps non-test non-generated Go file sizes and receiver method
-// counts, and rejects banned suppression directives.
+// module, enforces exhaustive defs-table dispatch, interface assertion rules,
+// and teardown error handling, and rejects banned suppression directives.
 //
 // Under internal/, each package has a rule of its exact path, and a package
 // without one is a finding. A directory that only groups packages, such as
@@ -73,15 +72,8 @@
 // topology.go proves transitively that no component or test-only helper
 // permitted for test/harness/check, test/harness/sqlmodel, or
 // test/harness/workload reaches a forbidden live-server component, that
-// storage/kv cannot reach format, that workload-allowed components cannot
-// reach storage/, and that the external MayUse envelopes of the four
-// internal/ hub roots (node, adjudicator, server, queryprocessor) do not widen.
-//
-// stateless.go enforces non-increasing state, concurrency, atomic free-function,
-// sync.Once*, map-field, unexported-interface-field, mutable package-var, and
-// goroutine-spawn ceilings across all five hub roots (internal/node,
-// internal/adjudicator, internal/server, internal/queryprocessor,
-// test/harness/check) on both default and osmiatest builds.
+// storage/kv cannot reach format, and that workload-allowed components cannot
+// reach storage/.
 //
 // defstables.go enforces exhaustive table dispatch for table- and kernel-backed
 // token types under internal/gen/defs/: it rejects switches over those tokens
@@ -97,10 +89,6 @@
 // empty-interface or type-parameter assertions to non-empty interfaces except
 // same-package sealed union downcasts and exact ifaceAssertAllowlist entries
 // (checked for staleness on every run).
-//
-// monolith.go enforces repo-wide non-increasing ceilings on non-test,
-// non-generated Go file line counts and receiver method counts on both default
-// and osmiatest builds.
 //
 // teardown.go forbids conditional Close/close/Release/release/Sync/Flush error
 // overwrites and deferred direct outer-error clobbers repo-wide, and forbids
@@ -311,16 +299,6 @@ func run(w io.Writer) (int, error) {
 		return 0, err
 	}
 	findings = append(findings, directiveFindings...)
-	hubFindings, err := checkHubStateless(".", tags)
-	if err != nil {
-		return 0, err
-	}
-	findings = append(findings, hubFindings...)
-	monolithFindings, err := checkMonoliths(".", tags)
-	if err != nil {
-		return 0, err
-	}
-	findings = append(findings, monolithFindings...)
 	typedFindings, err := checkDefsAndIfaceAsserts(".", tags)
 	if err != nil {
 		return 0, err

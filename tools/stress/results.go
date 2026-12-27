@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 )
 
@@ -64,28 +65,45 @@ func (r *results) write(failures, times string) error {
 	return errors.Join(writeLines(failures, failed), writeLines(times, timed))
 }
 
-// writeLines writes lines, sorted, to a new file at path, or does nothing
-// when path is "". A tab sorts before every other character of a line, so
-// the lines sort by their first field, and then by the next.
+// writeLines writes lines, sorted, to path through a sibling temporary file
+// and rename, or does nothing when path is "". A tab sorts before every other
+// character of a line, so the lines sort by their first field, and then by
+// the next.
 func writeLines(path string, lines []string) (err error) {
 	if path == "" {
 		return nil
 	}
 	slices.Sort(lines)
-	f, err := os.Create(path)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".stress-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
+	closed := false
 	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
+		if !closed {
+			if cerr := tmp.Close(); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
+		}
+		if err != nil {
+			if rerr := os.Remove(tmpName); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				err = errors.Join(err, rerr)
+			}
 		}
 	}()
-	w := bufio.NewWriter(f)
+	w := bufio.NewWriter(tmp)
 	for _, line := range lines {
-		if _, err := w.WriteString(line); err != nil {
+		if _, err = w.WriteString(line); err != nil {
 			return err
 		}
 	}
-	return w.Flush()
+	if err = w.Flush(); err != nil {
+		return err
+	}
+	closed = true
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }

@@ -115,11 +115,11 @@ env:
   #     (harness-no-race, harness-defects, harness-short-fixed,
   #     harness-release: 17 runners of about 8 to 12 minutes)
   #   the package tests and the conformance tests         26%
-  #     (units*, recovery, conformance*, early-connection: 42 runners of 7
+  #     (units*, recovery, conformance*, early-connection: 43 runners of 7
   #     to 26 minutes)
   #   fuzz                                                11%
   #     (fuzz: 4 runners of about 30 minutes)
-  # A round has 99 part runners (plus record-crash and up to two merge jobs).
+  # A round has 100 part runners (plus record-crash and up to two merge jobs).
   # Before sharding conformance* and harness-short-fixed (76 runners), a round
   # took about 1,120 runner-minutes (about three hours on 6 runners); the 22
   # added shards keep the same test work while adding per-runner setup.
@@ -127,6 +127,7 @@ env:
     # part                          width  kind            budget  deadline  cache
       units                         1      race-rest       13m     25m       save
       units-storage                 1      race-rest       13m     25m
+      units-node                    1      race-rest       12m     35m
       units-adjudicator             1      race-rest       12m     35m
       units-tools                   1      race-rest       13m     25m
       units-query                   1      race-rest       13m     25m
@@ -343,7 +344,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Keep the output of the tests
-        if: ${{ failure() && !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
+        if: ${{ (failure() || cancelled()) && !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: output-${{ matrix.name }}

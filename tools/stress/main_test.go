@@ -23,6 +23,7 @@ type step struct {
 	wait time.Duration
 	line string
 	hang bool
+	err  error
 }
 
 // fakeGo is a run of the fake go. It writes the lines of its steps. After
@@ -63,6 +64,8 @@ func (g *fakeGo) Read(b []byte) (int, error) {
 				<-g.killC
 			case s.hang:
 				<-g.quitC
+			case s.err != nil:
+				return 0, s.err
 			default:
 				<-clock.NewTimer(clock.Real{}, s.wait).C()
 				g.pending = []byte(s.line + "\n")
@@ -462,4 +465,189 @@ func TestSystemKillEndsGoThatIgnoresQuit(t *testing.T) {
 	if code, err := endFakeGo(t, stdout, p); code != -1 || err != nil {
 		t.Errorf("code %d, error %v; want -1, the code of a process that a signal ended, and no error", code, err)
 	}
+}
+
+func TestPassLevelDeadlineStopsMultiPackagePass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := clock.Real{}.Now()
+		g := &fakeGo{code: 1, steps: []step{
+			{line: ev("start", "p", "")},
+			{line: ev("run", "p", "TestP")},
+			{wait: 6 * time.Second, line: ended("pass", "p", "TestP", 6)},
+			{line: frame("p", "", "ok  \tp\t6.000s\n")},
+			{line: ended("pass", "p", "", 6)},
+			{line: ev("start", "q", "")},
+			{line: ev("run", "q", "TestQ")},
+			{line: frame("q", "TestQ", "=== RUN   TestQ\n")},
+			{hang: true},
+		}, quitLines: []string{
+			out("q", "TestQ", "SIGQUIT: quit\n"),
+			frame("q", "", "FAIL\tq\t4.000s\n"),
+			ended("fail", "q", "", 4),
+		}}
+		dir := t.TempDir()
+		failures, times := filepath.Join(dir, "failures.tsv"), filepath.Join(dir, "times.tsv")
+		code, stdout, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=10s", "-deadline=10s", "-stall=1m", "-failures", failures, "-times", times, "--", "./p", "./q")
+		if got := g.quitAt.Sub(start); got != 10*time.Second {
+			t.Errorf("SIGQUIT %s after the start, want 10s", got)
+		}
+		if !g.killAt.IsZero() {
+			t.Errorf("SIGKILL at %s, want none when go exits on SIGQUIT", g.killAt)
+		}
+		wantOut := "ok  \tp\t6.000s\n=== RUN   TestQ\nSIGQUIT: quit\nFAIL\tq\t4.000s\n"
+		if stdout != wantOut {
+			t.Errorf("stdout\n%s\nwant\n%s", stdout, wantOut)
+		}
+		wantErr := "stress: pass 1: reached pass deadline; stopping the pass\n" +
+			"stress: pass 1: q hit its deadline while TestQ (4s) ran\n" +
+			"stress: pass 1 stopped in 10s\n"
+		if stderr != wantErr {
+			t.Errorf("stderr\n%s\nwant\n%s", stderr, wantErr)
+		}
+		checkFailures(t, code, stderr, failures, "q\tTestQ\tdeadline\t1\n")
+		if got, want := readFile(t, times), "p\tTestP\t1\t6.000\t6.000\n"; got != want {
+			t.Errorf("times\n%s\nwant\n%s", got, want)
+		}
+		checkDirEntries(t, dir, "failures.tsv", "times.tsv")
+	})
+}
+
+func TestPassLevelDeadlineWithNoRunningPackage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := clock.Real{}.Now()
+		g := &fakeGo{code: 1, steps: []step{{hang: true}}}
+		dir := t.TempDir()
+		failures := filepath.Join(dir, "failures.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=2s", "-deadline=2s", "-stall=1m", "-failures", failures, "--", "./p")
+		if got := g.quitAt.Sub(start); got != 2*time.Second {
+			t.Errorf("SIGQUIT %s after the start, want 2s", got)
+		}
+		wantErr := "stress: pass 1: reached pass deadline with no running package; stopping the pass\n" +
+			"stress: pass 1 stopped in 2s\n" +
+			"stress: pass 1 started no test, so no later pass starts\n"
+		if stderr != wantErr {
+			t.Errorf("stderr\n%s\nwant\n%s", stderr, wantErr)
+		}
+		checkFailures(t, code, stderr, failures, "-\t-\tdeadline\t1\n")
+		checkDirEntries(t, dir, "failures.tsv")
+	})
+}
+
+func TestPassLevelDeadlineKillsGoThatIgnoresQuit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: -1, ignoreQuit: true, steps: []step{
+			{line: ev("start", "p", "")},
+			{line: ev("run", "p", "TestQ")},
+			{hang: true},
+		}}
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=2s", "-deadline=2s", "-stall=1m", "-failures", failures, "--", "./p")
+		if got := g.killAt.Sub(g.quitAt); got != time.Minute {
+			t.Errorf("SIGKILL %s after SIGQUIT, want 1m0s", got)
+		}
+		checkFailures(t, code, stderr, failures, "p\tTestQ\tdeadline\t1\n")
+	})
+}
+
+func TestPassLevelDeadlinePreservesFailingSubtest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, steps: []step{
+			{line: ev("start", "p", "")},
+			{line: ev("run", "p", "TestP")},
+			{line: ev("run", "p", "TestP/sub_fail")},
+			{line: ended("fail", "p", "TestP/sub_fail", 1)},
+			{line: ev("run", "p", "TestOther")},
+			{hang: true},
+		}, quitLines: []string{
+			frame("p", "", "FAIL\tp\t3.000s\n"),
+			ended("fail", "p", "", 3),
+		}}
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=3s", "-deadline=3s", "-stall=1m", "-failures", failures, "--", "./p")
+		checkFailures(t, code, stderr, failures, "p\tTestOther\tdeadline\t1\np\tTestP\tfailed\t1\n")
+	})
+}
+
+func TestPassLevelDeadlineAlreadyExpired(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"zero left", 0},
+		{"negative left", -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := clock.Real{}.Now()
+				g := &fakeGo{code: 1, steps: []step{{hang: true}}}
+				dir := t.TempDir()
+				failures := filepath.Join(dir, "failures.tsv")
+				res := newResults()
+				var stdout, stderr bytes.Buffer
+				p := &pass{
+					n:        1,
+					out:      &stdout,
+					log:      &stderr,
+					stall:    time.Minute,
+					deadline: start.Add(tc.offset),
+					res:      res,
+					flush:    func() error { return res.write(failures, "") },
+					pkgs:     map[string]*pkgRun{},
+				}
+				result, err := p.run(&fakeEnv{runs: []*fakeGo{g}}, []string{"test", "-json", "-timeout=1s", "./p"})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if result != "stopped" {
+					t.Errorf("result %q, want stopped", result)
+				}
+				if got := g.quitAt.Sub(start); got != 0 {
+					t.Errorf("SIGQUIT %s after start, want 0s", got)
+				}
+				if got, want := readFile(t, failures), "-\t-\tdeadline\t1\n"; got != want {
+					t.Errorf("failures %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestStallStopCancelsPassDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, ignoreQuit: true, steps: []step{
+			{line: ev("start", "p", "")},
+			{line: ev("run", "p", "TestStall")},
+			{hang: true},
+		}}
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		// Stall fires at 2m; deadline is 2m30s, during the 1m SIGQUIT grace period.
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=2m", "-deadline=2m30s", "-stall=2m", "-failures", failures, "--", "./p")
+		if strings.Contains(stderr, "reached pass deadline") {
+			t.Errorf("stderr unexpectedly logged pass deadline:\n%s", stderr)
+		}
+		if got := g.killAt.Sub(g.quitAt); got != time.Minute {
+			t.Errorf("SIGKILL %s after SIGQUIT, want 1m0s", got)
+		}
+		checkFailures(t, code, stderr, failures, "p\tTestStall\tstopped\t1\n")
+	})
+}
+
+func TestPassDeadlineCancelsStallTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, ignoreQuit: true, steps: []step{
+			{line: ev("start", "p", "")},
+			{line: ev("run", "p", "TestSlow")},
+			{hang: true},
+		}}
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		// Deadline fires at 2m; stall is 2m30s, during the 1m SIGQUIT grace period.
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=2m", "-deadline=2m", "-stall=2m30s", "-failures", failures, "--", "./p")
+		if strings.Contains(stderr, "no event from") {
+			t.Errorf("stderr unexpectedly logged stall stop:\n%s", stderr)
+		}
+		if got := g.killAt.Sub(g.quitAt); got != time.Minute {
+			t.Errorf("SIGKILL %s after SIGQUIT, want 1m0s", got)
+		}
+		checkFailures(t, code, stderr, failures, "p\tTestSlow\tdeadline\t1\n")
+	})
 }

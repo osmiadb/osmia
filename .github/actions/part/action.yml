@@ -194,36 +194,45 @@ runs:
         # 1,4), in a random order: a pass with -count=5 runs each test 10
         # times in one process.
         case "$PART" in
-          # The package tests with the race detector run in six parts:
-          # internal/storage, internal/adjudicator, tools,
+          # The package tests with the race detector run in seven parts:
+          # internal/storage, internal/node with
+          # internal/node/internal/streamupkeep, internal/adjudicator, tools,
           # internal/queryprocessor with internal/queryprocessor/sql/exec
           # and test/querygen, and test/sdkcontract each have a part, and
           # units runs the other packages. Each of these parts has a test
           # binary that takes long with the race detector: with -count=5,
-          # internal/storage/kv/internal/engine took 1,197 seconds of a pass
-          # and tools/defgen 807 seconds, one run of internal/adjudicator
-          # took 830 seconds, with four CPUs,
-          # internal/queryprocessor/sql/exec took 891 seconds beside
-          # internal/node, and with -count=5 and -cpu 1,4,
+          # internal/storage/kv/internal/engine took 1,197 seconds of a pass,
+          # internal/node and internal/node/internal/streamupkeep each hit
+          # 25 minutes, tools/defgen took 807 seconds, tools/archcheck hit
+          # 25 minutes, one run of internal/adjudicator took 830 seconds,
+          # with four CPUs internal/queryprocessor/sql/exec took 891 seconds
+          # beside internal/node, and with -count=5 and -cpu 1,4
           # test/sdkcontract took 366 to 410 seconds locally on 24 cores
           # (about 6.5 minutes on 4 pinned CPUs) as it spawns osmia
           # --in-memory and osmia-sdk-testserver child processes across all
           # suites. So a pass runs the tests of internal/storage 3 times
-          # with each -cpu, those of internal/adjudicator,
-          # internal/queryprocessor, internal/queryprocessor/sql/exec, and
-          # test/querygen once (three tests of internal/queryprocessor hold
-          # 64 MiB or more to check the limit statement_memory), and
-          # test/sdkcontract 5 times with each -cpu in its own part.
+          # with each -cpu, those of internal/node,
+          # internal/node/internal/streamupkeep, internal/adjudicator,
+          # tools/archcheck, internal/queryprocessor,
+          # internal/queryprocessor/sql/exec, and test/querygen once (three
+          # tests of internal/queryprocessor hold 64 MiB or more to check
+          # the limit statement_memory), the other packages of tools twice,
+          # and test/sdkcontract 5 times with each -cpu in its own part.
           units)
-            list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/internal/queryprocessor/sql/exec$' -e '/test/querygen$' -e '/test/sdkcontract$')
+            list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/node$' -e '/internal/node/internal/streamupkeep$' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/internal/queryprocessor/sql/exec$' -e '/test/querygen$' -e '/test/sdkcontract$')
             mapfile -t packages <<< "$list"
             unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- "${packages[@]}" ;;
           units-storage)
             unit -cpu 1,4 -shuffle=on -race -count=3 -tags osmiatest -- ./internal/storage/... ;;
+          units-node)
+            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/node ./internal/node/internal/streamupkeep ;;
           units-adjudicator)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/adjudicator ;;
           units-tools)
-            unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./tools/... ;;
+            list=$(go list -tags osmiatest ./tools/... | grep -v -e '/tools/archcheck$')
+            mapfile -t packages <<< "$list"
+            unit -cpu 1,4 -shuffle=on -race -count=2 -tags osmiatest -- "${packages[@]}"
+            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./tools/archcheck ;;
           units-query)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./internal/queryprocessor/sql/exec ./test/querygen ;;
           units-sdkcontract)

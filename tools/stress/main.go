@@ -14,8 +14,12 @@
 // pass at once. It starts each later pass only when the time since its own
 // start, with the longest pass so far, is within the budget. Each pass gets
 // the time left until the deadline as its -timeout, so the arguments set no
-// -timeout. The -timeout ends a test binary that still runs at the
-// deadline. It is a limit for a broken stress, and not the way a hang ends.
+// -timeout. stress also enforces a pass-level wall-clock timer for the time
+// left until the deadline, covering all packages of the pass together. When
+// that timer expires, stress stops the pass with SIGQUIT and SIGKILL one
+// minute later, records each running package as deadline (or "-" if no
+// package runs) while keeping any test with a failing subtest in its current
+// run as failed, flushes the result files, and reports the pass as stopped.
 // A pass in which no test starts is the last pass: each pass runs the same
 // tests, so a later pass would start none either.
 //
@@ -69,7 +73,9 @@
 // that ended, and their total time and their longest time, in seconds.
 //
 // The lines of both files are sorted, and the files have no header. stress
-// writes them after the last pass, when its exit code is 0 or 1.
+// writes each file atomically through a sibling temporary file and rename. It
+// flushes both files when each package ends, immediately when a failure, stall
+// stop, or deadline is recorded, and again after the last pass.
 //
 // # Exit code
 //
@@ -129,15 +135,25 @@ func run(args []string, stdout, stderr io.Writer, e env) int {
 	c := clock.Real{}
 	res := newResults()
 	start := c.Now()
+	deadline := start.Add(cfg.deadline)
 	begin := start
 	var longest time.Duration
 	for n := 1; ; n++ {
-		left := (cfg.deadline - begin.Sub(start)).Truncate(time.Second)
+		left := deadline.Sub(begin).Truncate(time.Second)
 		// A -timeout of 0 has no limit, so a pass needs at least a second.
 		if left < time.Second {
 			break
 		}
-		p := &pass{n: n, out: stdout, log: stderr, stall: cfg.stall, res: res, pkgs: map[string]*pkgRun{}}
+		p := &pass{
+			n:        n,
+			out:      stdout,
+			log:      stderr,
+			stall:    cfg.stall,
+			deadline: deadline,
+			res:      res,
+			flush:    func() error { return res.write(cfg.failures, cfg.times) },
+			pkgs:     map[string]*pkgRun{},
+		}
 		result, err := p.run(e, append([]string{"test", "-json", "-timeout=" + left.String()}, cfg.testArgs...))
 		if err != nil {
 			return fail(stderr, err)

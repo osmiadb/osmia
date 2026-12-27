@@ -1682,7 +1682,9 @@ func TestValidateClonedShardSetAndBounds(t *testing.T) {
 	}
 }
 
-func captureValidCloneStream(t *testing.T, clk clock.Clock) []*osmiav1.CloneResponse {
+// captureValidCloneStream returns the clone stream of a small source. The
+// mutations metaTail, if any, are in the WAL tail of the Meta shard.
+func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry.Mutation) []*osmiav1.CloneResponse {
 	t.Helper()
 	mem := vfs.NewMem()
 	srcDB, err := ids.DatabaseIDFromBytes([]byte{5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
@@ -1741,6 +1743,11 @@ func captureValidCloneStream(t *testing.T, clk clock.Clock) []*osmiav1.CloneResp
 	})
 	host.wal["shard_1"] = []fakeWALEntry{{lsn: 2, data: walEntry}}
 	host.committed["shard_1"] = 2
+	if len(metaTail) > 0 {
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: clk.Now().Add(time.Second), Mutations: metaTail})
+		host.wal[shardmap.MetaID] = []fakeWALEntry{{lsn: 2, data: enc}}
+		host.committed[shardmap.MetaID] = 2
+	}
 	host.cutTime = clk.Now().Add(2 * time.Second)
 	var out []*osmiav1.CloneResponse
 	if err := NewCloner(host).StreamClone(t.Context(), func(resp *osmiav1.CloneResponse) error {
@@ -1762,48 +1769,74 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		return out
 	}
 
-	// Legacy 16-byte database_id in source Meta is rejected as corrupted.
-	legacyMem := vfs.NewMem()
+	// A source Meta without a 40-byte database_id is rejected as corrupted by
+	// both clones.
 	legacySrcDB, err := ids.DatabaseIDFromBytes([]byte{7, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
 	if err != nil {
 		t.Fatal(err)
 	}
-	makeOfflineSourceDir(t, legacyMem, "/legacy-src", legacySrcDB, clk)
-	lex := background.New(background.Options{Clock: clk, Stepped: true})
-	lm, err := statemachine.Open(legacyMem, "/legacy-src/shards/meta", statemachine.Options{
-		CatalogOnly: true,
-		Tables:      kv.Options{Clock: clk, Executor: lex},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	raw16 := legacySrcDB.Bytes()
-	enc16 := encodeTestEntry(t, logentry.Entry{
-		LSN:        2,
-		LeaderTime: clk.Now().Add(time.Second),
-		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw16[:]}},
-	})
-	if err := lm.Apply(2, enc16); err != nil {
-		t.Fatal(err)
-	}
-	if err := lm.Checkpoint(); err != nil {
-		t.Fatal(err)
-	}
-	if err := errors.Join(lm.Close(), lex.Close()); err != nil {
-		t.Fatal(err)
-	}
-	if err := removeAllFS(legacyMem, "/legacy-src/wal"); err != nil {
-		t.Fatal(err)
-	}
-	if err := commitlog.Seed(legacyMem, "/legacy-src/wal", []commitlog.SeedShard{
-		{ShardID: shardmap.MetaID, AppliedLSN: 2},
-		{ShardID: shardmap.GlobalID, AppliedLSN: 1},
-		{ShardID: "shard_1", AppliedLSN: 1},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := CloneLocal(t.Context(), CloneLocalOptions{FS: legacyMem, FromDir: "/legacy-src", DataDir: "/legacy-dst", Clock: clk}); !errors.Is(err, diskerr.ErrDataCorrupted) {
-		t.Fatalf("CloneLocal with 16-byte database_id = %v, want ErrDataCorrupted", err)
+	for _, tc := range []struct {
+		name string
+		mut  logentry.Mutation
+	}{
+		{name: "legacy_16_byte", mut: logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw16[:]}},
+		{name: "missing", mut: logentry.TableDelete{Key: keyspace.DatabaseIdKey()}},
+	} {
+		t.Run("local_"+tc.name+"_database_id", func(t *testing.T) {
+			mem := vfs.NewMem()
+			makeOfflineSourceDir(t, mem, "/src", legacySrcDB, clk)
+			ex := background.New(background.Options{Clock: clk, Stepped: true})
+			m, err := statemachine.Open(mem, "/src/shards/meta", statemachine.Options{
+				CatalogOnly: true,
+				Tables:      kv.Options{Clock: clk, Executor: ex},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: clk.Now().Add(time.Second), Mutations: []logentry.Mutation{tc.mut}})
+			if err := m.Apply(2, enc); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(m.Close(), ex.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if err := removeAllFS(mem, "/src/wal"); err != nil {
+				t.Fatal(err)
+			}
+			if err := commitlog.Seed(mem, "/src/wal", []commitlog.SeedShard{
+				{ShardID: shardmap.MetaID, AppliedLSN: 2},
+				{ShardID: shardmap.GlobalID, AppliedLSN: 1},
+				{ShardID: "shard_1", AppliedLSN: 1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := CloneLocal(t.Context(), CloneLocalOptions{FS: mem, FromDir: "/src", DataDir: "/dst", Clock: clk}); !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("CloneLocal = %v, want ErrDataCorrupted", err)
+			}
+		})
+		t.Run("remote_"+tc.name+"_database_id", func(t *testing.T) {
+			stream := captureValidCloneStream(t, clk, tc.mut)
+			_, err := CloneRemote(t.Context(), CloneRemoteOptions{
+				FS:      vfs.NewMem(),
+				DataDir: "/dst",
+				Clock:   clk,
+				Stream: func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
+					for _, r := range stream {
+						if err := onResp(r); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("CloneRemote = %v, want ErrDataCorrupted", err)
+			}
+		})
 	}
 
 	// Sanity check: unmodified stream succeeds and mints a fresh 40-byte DatabaseHistory.

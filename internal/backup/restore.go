@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -258,16 +259,19 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	finalShards = append(finalShards, shardmap.MetaID, shardmap.GlobalID)
 	finalShards = append(finalShards, finalTenants...)
 
-	sourceHistory, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
+	src, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
+	if errors.Is(err, diskerr.ErrDataCorrupted) {
+		return RestoreResult{}, &ArchiveError{Msg: fmt.Sprintf("restore backup: %v", err), Err: err}
+	}
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if src, ok := sourceHistory.Get(); ok && src.DatabaseID() != reader.DatabaseID() {
+	if src.DatabaseID() != reader.DatabaseID() {
 		return RestoreResult{}, &ArchiveError{
 			Msg: fmt.Sprintf("restore backup: meta database ID %s does not match archive database ID %s", src.DatabaseID(), reader.DatabaseID()),
 		}
 	}
-	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, sourceHistory, opt.Some(reader.DatabaseID()))
+	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, src)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore backup: %w", err)
 	}
@@ -450,59 +454,53 @@ func metaEpochOf(m *statemachine.Machine) (opt.Val[shardmap.Map], error) {
 	return opt.Some(sm), nil
 }
 
-func pickNewDatabaseHistory(
-	override opt.Val[ids.DatabaseID],
-	source opt.Val[ids.DatabaseHistory],
-	fallbackSrcDBID opt.Val[ids.DatabaseID],
-) (ids.DatabaseHistory, error) {
-	var srcDBID opt.Val[ids.DatabaseID]
-	var srcHistID opt.Val[ids.HistoryID]
-	if src, ok := source.Get(); ok {
-		srcDBID = opt.Some(src.DatabaseID())
-		srcHistID = opt.Some(src.HistoryID())
-	} else if fb, ok := fallbackSrcDBID.Get(); ok {
-		srcDBID = opt.Some(fb)
-	}
+// pickNewDatabaseHistory returns the identity of a database that Restore or a
+// clone makes from the database src. Its database ID and history ID both
+// differ from the ones of src.
+func pickNewDatabaseHistory(override opt.Val[ids.DatabaseID], src ids.DatabaseHistory) (ids.DatabaseHistory, error) {
 	var dbID ids.DatabaseID
 	if id, ok := override.Get(); ok {
 		if id == (ids.DatabaseID{}) {
 			return ids.DatabaseHistory{}, errors.New("override database ID is zero")
 		}
+		if id == src.DatabaseID() {
+			return ids.DatabaseHistory{}, fmt.Errorf("override database ID %s is the source database ID", id)
+		}
 		dbID = id
 	} else {
 		var err error
-		dbID, err = pickFreshDatabaseID(srcDBID)
+		dbID, err = pickFreshDatabaseID(src.DatabaseID())
 		if err != nil {
 			return ids.DatabaseHistory{}, err
 		}
 	}
-	histID, err := pickFreshHistoryID(srcHistID)
+	histID, err := pickFreshHistoryID(src.HistoryID())
 	if err != nil {
 		return ids.DatabaseHistory{}, err
 	}
 	return ids.NewDatabaseHistory(dbID, 1, histID)
 }
 
-func pickFreshDatabaseID(source opt.Val[ids.DatabaseID]) (ids.DatabaseID, error) {
+func pickFreshDatabaseID(source ids.DatabaseID) (ids.DatabaseID, error) {
 	for range 4 {
 		id, err := ids.NewDatabaseID(rand.Reader)
 		if err != nil {
 			return ids.DatabaseID{}, fmt.Errorf("generate database ID: %w", err)
 		}
-		if src, hasSrc := source.Get(); !hasSrc || id != src {
+		if id != source {
 			return id, nil
 		}
 	}
 	return ids.DatabaseID{}, errors.New("generated database ID matched source database ID")
 }
 
-func pickFreshHistoryID(source opt.Val[ids.HistoryID]) (ids.HistoryID, error) {
+func pickFreshHistoryID(source ids.HistoryID) (ids.HistoryID, error) {
 	for range 4 {
 		id, err := ids.NewHistoryID(rand.Reader)
 		if err != nil {
 			return ids.HistoryID{}, fmt.Errorf("generate history ID: %w", err)
 		}
-		if src, hasSrc := source.Get(); !hasSrc || id != src {
+		if id != source {
 			return id, nil
 		}
 	}

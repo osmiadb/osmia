@@ -2078,6 +2078,21 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 	tBase := backupfmt.UnixNanos(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC).UnixNano())
 	tSafe := tBase + backupfmt.UnixNanos(10*time.Second)
 	objs := buildSynthArchiveWith(t, oldID, sm, nil, nil, nil, tBase, tSafe)
+	// archiveWith returns an archive whose Meta WAL changes database_id.
+	archiveWith := func(mut logentry.Mutation) map[string][]byte {
+		at := tBase + backupfmt.UnixNanos(time.Second)
+		return buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.MetaID: {{
+				meta:  backupfmt.WalEntryMeta{LSN: 2, Time: at},
+				entry: logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(at)).UTC(), Mutations: []logentry.Mutation{mut}},
+			}},
+		}, tBase, tSafe)
+	}
+	otherDBHist := testHistoryFromDBID(t, testDBID(t, "019512ef-0000-7000-8000-000000000803"), 1).Bytes()
+	legacyID := oldID.Bytes()
 
 	putMetaDBID := func(val []byte) func(vfs.FS, string, ids.ShardID, *statemachine.Machine) {
 		return func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
@@ -2148,22 +2163,28 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 			wantSubstr: "value mismatch",
 		},
 		{
-			name: "archive_meta_legacy_16_bytes",
-			archObjs: buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
-				meta  backupfmt.WalEntryMeta
-				entry logentry.Entry
-			}{
-				shardmap.MetaID: {{
-					meta: backupfmt.WalEntryMeta{LSN: 2, Time: tBase + backupfmt.UnixNanos(time.Second)},
-					entry: logentry.Entry{
-						LSN:        2,
-						LeaderTime: time.Unix(0, int64(tBase+backupfmt.UnixNanos(time.Second))).UTC(),
-						Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: func() []byte { b := oldID.Bytes(); return b[:] }()}},
-					},
-				}},
-			}, tBase, tSafe),
+			name:       "archive_meta_legacy_16_bytes",
+			archObjs:   archiveWith(logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: legacyID[:]}),
 			inHist:     newHist,
 			wantSubstr: "decode source database_id from archive meta",
+		},
+		{
+			name:       "archive_meta_missing_database_id",
+			archObjs:   archiveWith(logentry.TableDelete{Key: keyspace.DatabaseIdKey()}),
+			inHist:     newHist,
+			wantSubstr: "archive meta missing database_id",
+		},
+		{
+			name:       "archive_meta_database_id_differs_from_envelope",
+			archObjs:   archiveWith(logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: otherDBHist[:]}),
+			inHist:     newHist,
+			wantSubstr: "does not match envelope database ID",
+		},
+		{
+			name:       "invalid_new_history",
+			archObjs:   objs,
+			inHist:     ids.DatabaseHistory{},
+			wantSubstr: "invalid restored database history",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

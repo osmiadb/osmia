@@ -1333,6 +1333,30 @@ func TestRestoreCrossShardFloorGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("missing_meta_database_id_rejected", func(t *testing.T) {
+		metaWAL := []synthWALEntry{{
+			meta:  backupfmt.WalEntryMeta{LSN: 2, Time: t1},
+			entry: logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.DatabaseIdKey()}}},
+		}}
+		store := objstore.NewMem()
+		populateArchive(t, store, oldID, sm, nil, map[ids.ShardID][]synthWALEntry{shardmap.MetaID: metaWAL}, tBase, tSafe)
+		mem := vfs.NewMem()
+		_, err := Restore(ctx, RestoreOptions{FS: mem, Store: store, DataDir: "/missing/out"})
+		if _, ok := errors.AsType[*ArchiveError](err); !ok || !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Fatalf("Restore without meta database_id = %v, want a corrupted *ArchiveError", err)
+		}
+	})
+
+	t.Run("override_equal_to_source_database_id_rejected", func(t *testing.T) {
+		store := objstore.NewMem()
+		populateArchive(t, store, oldID, sm, nil, nil, tBase, tSafe)
+		mem := vfs.NewMem()
+		_, err := Restore(ctx, RestoreOptions{FS: mem, Store: store, DataDir: "/same/out", NewDBID: opt.Some(oldID)})
+		if err == nil || !strings.Contains(err.Error(), "is the source database ID") {
+			t.Fatalf("Restore with NewDBID equal to the source = %v, want a rejection", err)
+		}
+	})
+
 	t.Run("mismatched_meta_database_id_rejected", func(t *testing.T) {
 		otherHist := testHistoryFromDBID(t, newID, 1).Bytes()
 		metaWAL := []synthWALEntry{{

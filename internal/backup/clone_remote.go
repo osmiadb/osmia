@@ -37,7 +37,6 @@ type CloneRemoteOptions struct {
 	DataDir string
 	Stream  func(ctx context.Context, onResp func(*osmiav1.CloneResponse) error) error
 	Clock   clock.Clock
-	NewDBID opt.Val[ids.DatabaseID]
 }
 
 // CloneResult summarizes a completed, atomically published clone.
@@ -178,11 +177,11 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult,
 		return CloneResult{}, fmt.Errorf("clone remote: sync staging dir: %w", err)
 	}
 
-	sourceHistory, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
+	src, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
 	if err != nil {
-		return CloneResult{}, err
+		return CloneResult{}, fmt.Errorf("clone remote: %w", err)
 	}
-	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, sourceHistory, opt.None[ids.DatabaseID]())
+	newHistory, err := pickNewDatabaseHistory(opt.None[ids.DatabaseID](), src)
 	if err != nil {
 		return CloneResult{}, fmt.Errorf("clone remote: %w", err)
 	}
@@ -725,30 +724,30 @@ func replayTailFile(fsys vfs.FS, tailPath string, sid ids.ShardID, m *statemachi
 	}
 }
 
-func readMetaDatabaseHistory(fsys vfs.FS, stagingDir string, clk clock.Clock) (opt.Val[ids.DatabaseHistory], error) {
+func readMetaDatabaseHistory(fsys vfs.FS, stagingDir string, clk clock.Clock) (ids.DatabaseHistory, error) {
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	m, err := statemachine.Open(fsys, filepath.Join(stagingDir, shardsDirName, string(shardmap.MetaID)), statemachine.Options{
 		CatalogOnly: true,
 		Tables:      kv.Options{Clock: clk, Executor: ex},
 	})
 	if err != nil {
-		return opt.None[ids.DatabaseHistory](), errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
+		return ids.DatabaseHistory{}, errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
 	}
 	v, err := m.Views().View()
 	if err != nil {
-		return opt.None[ids.DatabaseHistory](), errors.Join(err, m.Close(), ex.Close())
+		return ids.DatabaseHistory{}, errors.Join(err, m.Close(), ex.Close())
 	}
 	raw, found, gerr := v.Get(keyspace.DatabaseIdKey())
 	cerr := errors.Join(gerr, v.Close(), m.Close(), ex.Close())
 	if cerr != nil {
-		return opt.None[ids.DatabaseHistory](), cerr
+		return ids.DatabaseHistory{}, cerr
 	}
 	if !found {
-		return opt.None[ids.DatabaseHistory](), nil
+		return ids.DatabaseHistory{}, diskerr.Corrupted(errors.New("meta has no database_id"))
 	}
 	dh, err := ids.DatabaseHistoryFromBytes(raw)
 	if err != nil {
-		return opt.None[ids.DatabaseHistory](), diskerr.Corrupted(fmt.Errorf("decode meta database_id: %w", err))
+		return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode meta database_id: %w", err))
 	}
-	return opt.Some(dh), nil
+	return dh, nil
 }

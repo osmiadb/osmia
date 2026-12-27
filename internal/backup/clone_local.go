@@ -36,7 +36,6 @@ type CloneLocalOptions struct {
 	FromDir string
 	DataDir string
 	Clock   clock.Clock
-	NewDBID opt.Val[ids.DatabaseID]
 }
 
 // CloneLocal creates a fresh, background-paused, credential-scrubbed clone
@@ -146,11 +145,11 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 	if err != nil {
 		return CloneResult{}, err
 	}
-	sourceHistory, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
+	src, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
 	if err != nil {
-		return CloneResult{}, err
+		return CloneResult{}, fmt.Errorf("clone local: %w", err)
 	}
-	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, sourceHistory, opt.None[ids.DatabaseID]())
+	newHistory, err := pickNewDatabaseHistory(opt.None[ids.DatabaseID](), src)
 	if err != nil {
 		return CloneResult{}, fmt.Errorf("clone local: %w", err)
 	}

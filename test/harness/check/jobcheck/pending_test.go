@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 func TestPassedRowsAreNotWaived(t *testing.T) {
@@ -228,5 +229,50 @@ func TestExtractShardProgressPreservesAllBucketsAndRowCursors(t *testing.T) {
 	}
 	if p.MayLackIndex(1, "shard_1", row1) {
 		t.Fatal("row 1 before 0x2b cursor was waived after ExtractShardProgress")
+	}
+}
+
+func TestPendingExceptionsDeleteHook(t *testing.T) {
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000322")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &catalog.Table{
+		ID:              10,
+		KeyVersion:      catalog.KeyVersion1,
+		MaxColumnID:     1,
+		MaxConstraintID: 1,
+		Columns:         []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}},
+		PrimaryKey:      catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+	}
+	if _, err := catalog.AddOnDeleteEmit(base, catalog.OnDeleteEmit{
+		Name:   "h_wo",
+		Target: catalog.QueueTarget{ID: 20},
+		Stage:  catalog.StageWriteOnly,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Orphan StageWriteOnly delete hook with no PendingDDL must report TX-5.
+	pe, vs := PendingExceptionsWithProgress(base, nil, nil, false)
+	if pe.HasDeleteHook(1) {
+		t.Fatal("orphan delete hook reported HasDeleteHook(1) = true")
+	}
+	if len(vs) != 1 || vs[0].Invariant != "TX-5" {
+		t.Fatalf("orphan delete hook violations = %+v, want 1 TX-5 violation", vs)
+	}
+
+	// Matching unfinished PendingAddOnDelete must pass with 0 violations.
+	withPending := base.Clone()
+	withPending.PendingDDL = []catalog.PendingDDL{catalog.PendingAddOnDelete{
+		Header: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly},
+		HookID: 1,
+	}}
+	pe, vs = PendingExceptionsWithProgress(withPending, nil, nil, false)
+	if !pe.HasDeleteHook(1) {
+		t.Fatal("pending delete hook reported HasDeleteHook(1) = false")
+	}
+	if len(vs) != 0 {
+		t.Fatalf("pending delete hook violations = %+v, want none", vs)
 	}
 }

@@ -780,6 +780,82 @@ func TestBuilderRowsFailClosedOnNilCallbacks(t *testing.T) {
 	}
 }
 
+func TestBuilderRowsChecksNewDeleteHooks(t *testing.T) {
+	base := catalog.NewTable(64)
+	_, _ = base.AddColumn("id", int64Type)
+	_, _ = base.AddColumn("body", stringType)
+	_ = base.SetPrimaryKey("pk", []catalog.ColumnID{1})
+	tbl := codec.Prepare(catalog.TableRef{Def: base, Name: "public.t", NameIdent: identOf("public", "t")})
+	row := encoded(t, tbl, []types.Value{types.Int64Value(1), types.StringValue("bad")})
+	storedRow := codec.PrependRowID(row.Value(), ids.RowID(1))
+	nilBefore := func([]byte) ([]byte, bool, error) { return nil, false, nil }
+	stepIdx := opt.Some(3)
+
+	withHook := base.Clone()
+	if _, err := catalog.AddOnDeleteEmit(withHook, catalog.OnDeleteEmit{
+		Name:   "h",
+		Target: catalog.QueueTarget{ID: 90},
+		Stage:  catalog.StageWriteOnly,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nil DeleteHookReads fails closed with ErrNewRule.
+	noReads := Builder{
+		Default:          func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil },
+		CheckDeleteHooks: func(codec.Table, codec.Row) error { return nil },
+	}
+	if err := noReads.Rows(&rows{t: &tbl}, withHook, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: stepIdx}}, nilBefore, newRecordingSink()); !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("new delete hook with nil DeleteHookReads = %v, want ErrNewRule", err)
+	}
+
+	// Nil CheckDeleteHooks fails closed with ErrNewRule.
+	noCheck := Builder{
+		Default:         noReads.Default,
+		DeleteHookReads: func(*catalog.Table, string, dberr.Ident) ([]int, error) { return []int{1}, nil },
+	}
+	if err := noCheck.Rows(&rows{t: &tbl}, withHook, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: stepIdx}}, nilBefore, newRecordingSink()); !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("new delete hook with nil CheckDeleteHooks = %v, want ErrNewRule", err)
+	}
+
+	// Wired hooks request read columns and wrap violations with stepIndex.
+	var sawReads, sawCheck bool
+	var sawBody string
+	wantErr := dberr.New(reasons.CheckViolation, "hook check failed")
+	wired := Builder{
+		Default: noReads.Default,
+		DeleteHookReads: func(*catalog.Table, string, dberr.Ident) ([]int, error) {
+			sawReads = true
+			return []int{1}, nil
+		},
+		CheckDeleteHooks: func(_ codec.Table, r codec.Row) error {
+			sawCheck = true
+			sawBody = r.Values[1].AsString()
+			return wantErr
+		},
+	}
+	err := wired.Rows(&rows{t: &tbl}, withHook, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: stepIdx}}, nilBefore, newRecordingSink())
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.CheckViolation {
+		t.Fatalf("new delete hook check err = %v, want CHECK_VIOLATION", err)
+	}
+	if got, has := de.Value(reasons.MetadataStepIndex); !has || got != "3" {
+		t.Fatalf("CHECK_VIOLATION stepIndex = (%q, %v), want (\"3\", true)", got, has)
+	}
+	if !sawReads || !sawCheck || sawBody != "bad" {
+		t.Fatalf("hook callbacks = (reads=%v check=%v body=%q), want (true true \"bad\")", sawReads, sawCheck, sawBody)
+	}
+
+	// Promoting an already-active StageWriteOnly hook to StagePublic skips re-validation.
+	oldActive := withHook.Clone()
+	promoted := withHook.Clone()
+	promoted.OnDeleteEmits[0].Stage = catalog.StagePublic
+	oldTbl := codec.Prepare(catalog.TableRef{Def: oldActive, Name: "public.t", NameIdent: identOf("public", "t")})
+	if err := noReads.Rows(&rows{t: &oldTbl}, promoted, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: stepIdx}}, nilBefore, newRecordingSink()); err != nil {
+		t.Fatalf("promote StageWriteOnly->StagePublic = %v, want nil", err)
+	}
+}
+
 func TestBuilderRowsStepIndexAndDefaultAndProbeStep(t *testing.T) {
 	base := catalog.NewTable(65)
 	_, _ = base.AddColumn("id", int64Type)

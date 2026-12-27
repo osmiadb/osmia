@@ -204,6 +204,27 @@ func addedChecks(old, def *catalog.Table) []catalog.Check {
 	return added
 }
 
+func hasAddedDeleteHooks(old, def *catalog.Table) bool {
+	return slices.ContainsFunc(def.OnDeleteEmits, func(hk catalog.OnDeleteEmit) bool {
+		return activeStage(hk.Stage) && !slices.ContainsFunc(old.OnDeleteEmits, func(o catalog.OnDeleteEmit) bool {
+			return o.ID == hk.ID && activeStage(o.Stage)
+		})
+	})
+}
+
+func (b Builder) checkRowNewDeleteHooks(ct codec.Table, hasNew bool, row codec.Row, step opt.Val[int]) error {
+	if !hasNew {
+		return nil
+	}
+	if b.CheckDeleteHooks == nil {
+		return txn.ErrNewRule
+	}
+	if err := b.CheckDeleteHooks(ct, row); err != nil {
+		return withStepIndex(err, step)
+	}
+	return nil
+}
+
 func (b Builder) checkRowNewChecks(def *catalog.Table, name string, nameIdent dberr.Ident, added []catalog.Check, row []types.Value, step opt.Val[int]) error {
 	if len(added) == 0 {
 		return nil
@@ -251,10 +272,10 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	var prevNeed, chNeed codec.Need
 	var err error
 	if hasUpdates {
-		if prevNeed, err = rebuildNeed(old, def, rw.t.Name, b, true); err != nil {
+		if prevNeed, err = rebuildNeed(old, def, rw.t.Name, rw.t.NameIdent, b, true); err != nil {
 			return err
 		}
-		if chNeed, err = rebuildNeed(old, def, rw.t.Name, b, false); err != nil {
+		if chNeed, err = rebuildNeed(old, def, rw.t.Name, rw.t.NameIdent, b, false); err != nil {
 			return err
 		}
 	}
@@ -302,6 +323,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	}
 	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return wasHiddenInOld(old, c.ID) })
 	newChecks := addedChecks(old, def)
+	hasNewDeleteHooks := hasAddedDeleteHooks(old, def)
 	written := make([][]writtenEntry, len(sets))
 	// Pass 2: stream one updated/inserted row at a time, releasing loaded cell
 	// payloads before advancing to the next row.
@@ -309,7 +331,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		if ch.Deleted {
 			continue
 		}
-		c, err := b.rebuildOneRow(&t, old, def, rw.t.Name, rw.t.NameIdent, ch, claims[i], hasHidden, prevNeed, chNeed, newChecks, before, cw, cellAcct, written, probeMask)
+		c, err := b.rebuildOneRow(&t, old, def, rw.t.Name, rw.t.NameIdent, ch, claims[i], hasHidden, prevNeed, chNeed, newChecks, hasNewDeleteHooks, before, cw, cellAcct, written, probeMask)
 		if err != nil {
 			return err
 		}
@@ -467,6 +489,7 @@ func (b Builder) rebuildOneRow(
 	hasHidden bool,
 	prevNeed, chNeed codec.Need,
 	newChecks []catalog.Check,
+	hasNewDeleteHooks bool,
 	before func([]byte) ([]byte, bool, error),
 	cw *changeWriter,
 	cellAcct *account.Statement,
@@ -503,6 +526,9 @@ func (b Builder) rebuildOneRow(
 		return Change{}, withStepIndex(err, ch.Step)
 	}
 	if err := b.checkRowNewChecks(def, name, nameIdent, newChecks, next.Values, ch.Step); err != nil {
+		return Change{}, err
+	}
+	if err := b.checkRowNewDeleteHooks(*t, hasNewDeleteHooks, *next, ch.Step); err != nil {
 		return Change{}, err
 	}
 	c := Change{New: next, N: -1}

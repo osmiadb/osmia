@@ -1329,3 +1329,218 @@ func TestPurgeDropsModelRowCursor(t *testing.T) {
 		t.Fatalf("after purge TableDeleteRange: got %d row cursors, want 0", len(m.jobRowCursors))
 	}
 }
+
+func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
+	const (
+		tableID  ids.ObjectID = 10
+		queueID  ids.ObjectID = 20
+		streamID ids.ObjectID = 21
+	)
+	for _, tc := range []struct {
+		name     string
+		isStream bool
+		targetID ids.ObjectID
+	}{
+		{"queue", false, queueID},
+		{"stream", true, streamID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := &catalog.Table{
+				ID:              tableID,
+				KeyVersion:      catalog.KeyVersion1,
+				MaxColumnID:     2,
+				MaxConstraintID: 1,
+				Columns: []catalog.Column{
+					{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+					{ID: 2, Name: "body", Type: types.Of(types.String)},
+				},
+				PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+			}
+			var tgtDesc catalog.Descriptor
+			var tgtName string
+			var tgtKind catalog.ObjectKind
+			var hookTarget catalog.EmitTarget
+			if tc.isStream {
+				tgtDesc = &catalog.Stream{
+					ID:     tc.targetID,
+					OnFull: catalog.OnFullReject,
+					Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{MaxColumnID: 1, Columns: []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}}}},
+				}
+				tgtName = "s"
+				tgtKind = catalog.KindStream
+				hookTarget = catalog.StreamTarget{ID: tc.targetID}
+			} else {
+				tgtDesc = &catalog.Queue{
+					ID: tc.targetID,
+					DeliveryPolicy: catalog.DeliveryPolicy{
+						MaxInflight:   opt.Some[uint64](1),
+						AckWait:       catalog.ConsumerAckWaitMinMicros,
+						MaxDeliver:    1,
+						MaxDefer:      1,
+						RetryDelayMin: catalog.ConsumerRetryDelayMinMicros,
+						RetryDelayMax: catalog.ConsumerRetryDelayMinMicros,
+					},
+					Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{MaxColumnID: 1, Columns: []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}}}},
+				}
+				tgtName = "q"
+				tgtKind = catalog.KindQueue
+				hookTarget = catalog.QueueTarget{ID: tc.targetID}
+			}
+			seed := func(t *testing.T) (*Model, []byte) {
+				t.Helper()
+				m := NewModel(sqlmodel.DefaultTenantLayout())
+				ct := codec.Table{Def: tbl}
+				rk, rv, err := ct.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue("ok")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e := logentry.Entry{
+					LSN: 1, CatalogVersion: 1, LeaderTime: time.Unix(1, 0).UTC(),
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, tbl)},
+						logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: mustEncodeName(t, catalog.KindTable, tableID)},
+						logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, tgtDesc)},
+						logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, tgtName), Value: mustEncodeName(t, tgtKind, tc.targetID)},
+						logentry.TablePut{Key: rk, Value: rv},
+					},
+				}
+				ch, err := m.Decode(e)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.ApplyOnShard(opt.Some(shardmap.GlobalID), 1, ch, nil); err != nil {
+					t.Fatal(err)
+				}
+				return m, rk
+			}
+
+			jid, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000401")
+			if err != nil {
+				t.Fatal(err)
+			}
+			woTbl, err := catalog.BeginOnlineDDL(tbl, jid, catalog.StartAddOnDelete{
+				Hook: catalog.OnDeleteEmit{
+					Name:                "h",
+					Target:              hookTarget,
+					TargetColumnIDs:     []catalog.ColumnID{1},
+					Values:              []catalog.Expression{{SQL: "id"}},
+					ReferencedColumnIDs: []catalog.ColumnID{1},
+					Stage:               catalog.StageWriteOnly,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			woPeer, _, err := catalog.AddIncomingDeleteHook(tgtDesc, catalog.IncomingDeleteHook{Table: tableID, Hook: 1, Stage: catalog.StageWriteOnly})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recRun := makeJobRec(jid, tableID, jobfmt.StatusRunning{}, 0, 0)
+			regEntry := logentry.Entry{
+				LSN: 2, CatalogVersion: 2, LeaderTime: time.Unix(2, 0).UTC(),
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, woTbl)},
+					logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, woPeer)},
+					logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+				},
+			}
+
+			// 1. Register passes with 0 violations.
+			m, row1Key := seed(t)
+			jc, vs := runJobCheck(t, m, shardmap.MetaID, 2, regEntry)
+			if _, ok := jc.(JobRegisterCommit); !ok || len(vs) != 0 {
+				t.Fatalf("Register PendingAddOnDelete = (%T, %v), want clean JobRegisterCommit", jc, vs)
+			}
+
+			// 2. Register rejects MaxDeleteHookID delta != 1.
+			badMaxTbl := woTbl.Clone()
+			badMaxTbl.MaxDeleteHookID = 2
+			badMaxEntry := regEntry
+			badMaxEntry.Mutations = []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, badMaxTbl)},
+				logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, woPeer)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+			}
+			_, badMaxVs := runJobCheck(t, m, shardmap.MetaID, 2, badMaxEntry)
+			requireTX2(t, "Register with MaxDeleteHookID=2", badMaxVs)
+
+			// 3. Register rejects missing target peer descriptor.
+			missingPeerEntry := regEntry
+			missingPeerEntry.Mutations = []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, woTbl)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+			}
+			_, missVs := runJobCheck(t, m, shardmap.MetaID, 2, missingPeerEntry)
+			requireTX2(t, "Register missing target peer", missVs)
+
+			// Apply Register commit before testing BackfillChunk, Finalize, and Abort.
+			regCh, err := m.Decode(regEntry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 2, regCh, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			// 4. BackfillChunk (validation-only progress commit) passes cleanly.
+			_, _, pk1, err := tablekey.DecodeTableRowPrefix(row1Key, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prog := mustEncodeProg(t, jobfmt.JobProgress{
+				JobID:         jid,
+				StopSeq:       0,
+				ProcessedRows: 1,
+				Cursor:        jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1},
+			})
+			chunkEntry := logentry.Entry{
+				LSN: 3, CatalogVersion: 2, LeaderTime: time.Unix(3, 0).UTC(),
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: keyspace.JobProgressKey(0, 0, jid), Value: prog},
+				},
+			}
+			jc, vs = runJobCheck(t, m, shardmap.GlobalID, 3, chunkEntry)
+			if _, ok := jc.(JobBackfillChunkCommit); !ok || len(vs) != 0 {
+				t.Fatalf("BackfillChunk PendingAddOnDelete = (%T, %v), want clean JobBackfillChunkCommit", jc, vs)
+			}
+
+			// 5. Finalize passes cleanly.
+			finTbl, finPeers, err := catalog.FinalizeOnlineDDL(woTbl, jid, []catalog.Descriptor{woPeer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recSucc := makeJobRec(jid, tableID, jobfmt.StatusSucceeded{FinishedAt: 4}, 0, 1)
+			finEntry := logentry.Entry{
+				LSN: 4, CatalogVersion: 3, LeaderTime: time.Unix(4, 0).UTC(),
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, finTbl)},
+					logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, finPeers[0])},
+					logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recSucc)},
+				},
+			}
+			jc, vs = runJobCheck(t, m, shardmap.MetaID, 4, finEntry)
+			if _, ok := jc.(JobFinalizeCommit); !ok || len(vs) != 0 {
+				t.Fatalf("Finalize PendingAddOnDelete = (%T, %v), want clean JobFinalizeCommit", jc, vs)
+			}
+
+			// 6. Abort (KILL JOB) passes cleanly on a model holding Register state.
+			abortTbl, abortPeers, err := catalog.AbortOnlineDDL(woTbl, jid, []catalog.Descriptor{woPeer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recKill := makeJobRec(jid, tableID, jobfmt.StatusKilled{FinishedAt: 4}, 1, 0)
+			abortEntry := logentry.Entry{
+				LSN: 4, CatalogVersion: 3, LeaderTime: time.Unix(4, 0).UTC(),
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, abortTbl)},
+					logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, abortPeers[0])},
+					logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recKill)},
+				},
+			}
+			jc, vs = runJobCheck(t, m, shardmap.MetaID, 4, abortEntry)
+			if _, ok := jc.(JobControlCommit); !ok || len(vs) != 0 {
+				t.Fatalf("Abort PendingAddOnDelete = (%T, %v), want clean JobControlCommit", jc, vs)
+			}
+		})
+	}
+}

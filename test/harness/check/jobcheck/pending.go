@@ -111,6 +111,7 @@ type PendingExceptions struct {
 	checks          map[catalog.ConstraintID]pendingElem
 	links           map[catalog.LinkID]pendingElem
 	columns         map[catalog.ColumnID]pendingElem
+	hooks           map[ids.DeleteHookID]pendingElem
 	allowZeroRowIDs bool
 	zeroRowIDJob    opt.Val[pendingElem]
 }
@@ -142,6 +143,12 @@ func (p PendingExceptions) HasLink(id catalog.LinkID) bool {
 // HasColumn reports whether id belongs to an active PendingDDL operation.
 func (p PendingExceptions) HasColumn(id catalog.ColumnID) bool {
 	_, ok := p.columns[id]
+	return ok
+}
+
+// HasDeleteHook reports whether id belongs to an active PendingDDL operation.
+func (p PendingExceptions) HasDeleteHook(id ids.DeleteHookID) bool {
+	_, ok := p.hooks[id]
 	return ok
 }
 
@@ -368,6 +375,7 @@ func PendingExceptionsWithProgress(
 		checks:       map[catalog.ConstraintID]pendingElem{},
 		links:        map[catalog.LinkID]pendingElem{},
 		columns:      map[catalog.ColumnID]pendingElem{},
+		hooks:        map[ids.DeleteHookID]pendingElem{},
 	}
 	progressFor := func(jid ids.JobID) map[ids.ShardID]ShardJobProgress {
 		if len(progressByShard) == 0 {
@@ -412,7 +420,7 @@ func PendingExceptionsWithProgress(
 			AddUnique:           func(op catalog.PendingAddUnique) struct{} { pe.uniques[op.ConstraintID] = el; return struct{}{} },
 			AddCheck:            func(op catalog.PendingAddCheck) struct{} { pe.checks[op.ConstraintID] = el; return struct{}{} },
 			AddLink:             func(op catalog.PendingAddLink) struct{} { pe.links[op.LinkID] = el; return struct{}{} },
-			AddOnDelete:         func(catalog.PendingAddOnDelete) struct{} { return struct{}{} },
+			AddOnDelete:         func(op catalog.PendingAddOnDelete) struct{} { pe.hooks[op.HookID] = el; return struct{}{} },
 			SetNotNull:          func(catalog.PendingSetNotNull) struct{} { return struct{}{} },
 			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) struct{} { return struct{}{} },
 			BackfillColumn:      func(op catalog.PendingBackfillColumn) struct{} { pe.columns[op.ColumnID] = el; return struct{}{} },
@@ -451,6 +459,11 @@ func PendingExceptionsWithProgress(
 	for _, col := range t.Columns {
 		if col.Stage != catalog.StagePublic && !pe.HasColumn(col.ID) {
 			vs = append(vs, stateTX5("the table %d has non-public column %s with no unfinished PendingDDL", t.ID, col.Name))
+		}
+	}
+	for _, hk := range t.OnDeleteEmits {
+		if hk.Stage != catalog.StagePublic && !pe.HasDeleteHook(hk.ID) {
+			vs = append(vs, stateTX5("the table %d has non-public delete hook %s with no unfinished PendingDDL", t.ID, hk.Name))
 		}
 	}
 	if t.Shared && len(t.Indexes) > 0 {

@@ -20,8 +20,13 @@
 //   - On shared_data_size rejection, non-growing rows (EstDelta <= 0) are
 //     retried first, then growing rows in halved groups down to one row, and
 //     a single row that still fails is skipped as shared_data_size.
-//   - On BUFFER_FULL / TENANT_QUOTA_EXCEEDED, the blocked (target, tenant)
-//     pair is recorded in a pass-local set and the chunk is rebuilt.
+//   - On BUFFER_FULL / TENANT_QUOTA_EXCEEDED, multi-row chunks split in half
+//     via OnlyPKs down to one row before the blocked (target, tenant) pair is
+//     recorded in a pass-local set and the chunk is rebuilt; every distinct
+//     blocked target is retried without an arbitrary cap. A completed table
+//     pass that observed buffer_full skips still updates oldestOverdue and
+//     skip-episode state, and schedules a retry wake after retryInterval
+//     (bounded by any nearer deadline) so rows drain once space returns.
 //   - On conflict, a partition retries up to maxChunkConflicts times and then
 //     records a table conflict while continuing to the remaining partitions
 //     so one conflicting tenant cannot starve others; the table then backs off
@@ -72,7 +77,6 @@ const (
 	conflictBackoffInterval  = 10 * time.Millisecond
 	dataWakeCoalesceInterval = 100 * time.Millisecond
 	retryInterval            = 100 * time.Millisecond
-	maxBufferFullRetries     = 16
 	maxChunkConflicts        = 2
 )
 
@@ -669,7 +673,8 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 	if passConflict {
 		return background.Next{After: conflictBackoffInterval}, false, true, true, nextFuture
 	}
-	return background.Next{}, false, false, passIncomplete, nextFuture
+	_, hasBufferFull := passSkips[metrics.TableTTLSkipBufferFull]
+	return background.Next{}, false, false, passIncomplete || hasBufferFull, nextFuture
 }
 
 type partStatus uint8
@@ -721,7 +726,6 @@ func (r *Runner) runPartitionPass(
 		resumeAfterPK  opt.Val[[]byte]
 		partIncomplete bool
 		conflicts      int
-		bufferRetries  int
 	)
 	finishRetryOrResume := func() bool {
 		if len(retryQueue) > 0 {
@@ -783,7 +787,6 @@ func (r *Runner) runPartitionPass(
 		switch out := outcome.(type) {
 		case queryprocessor.TTLChunkCommitted:
 			conflicts = 0
-			bufferRetries = 0
 			r.recordCommitted(ctx, cfg, w, tbl, out, passSkips)
 			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
 			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
@@ -823,7 +826,6 @@ func (r *Runner) runPartitionPass(
 
 		case queryprocessor.TTLChunkSharedDataSize:
 			conflicts = 0
-			bufferRetries = 0
 			for _, sk := range out.Skipped {
 				r.recordSkip(ctx, cfg, w, tbl, sk.Reason, passSkips)
 			}
@@ -897,7 +899,6 @@ func (r *Runner) runPartitionPass(
 
 		case queryprocessor.TTLChunkTooLarge:
 			conflicts = 0
-			bufferRetries = 0
 			if inRetry {
 				curOnly := retryQueue[0].pks
 				retryQueue = retryQueue[1:]
@@ -942,12 +943,35 @@ func (r *Runner) runPartitionPass(
 			return res
 
 		case queryprocessor.TTLChunkBufferFull:
+			conflicts = 0
+			if len(out.AppliedPKs) >= 2 {
+				var tail [][]byte
+				if inRetry {
+					curOnly := retryQueue[0].pks
+					retryQueue = retryQueue[1:]
+					if !out.ReachedEnd {
+						if last, hasLast := out.LastPK.Get(); hasLast {
+							tail = remainingPKsAfter(curOnly, last)
+						}
+					}
+				} else if !out.ReachedEnd && out.LastPK.IsSome() {
+					resumeAfterPK = out.LastPK
+					scanRowCap = opt.None[int]()
+				}
+				mid := len(out.AppliedPKs) / 2
+				next := []retryGroup{
+					{pks: slices.Clone(out.AppliedPKs[:mid])},
+					{pks: slices.Clone(out.AppliedPKs[mid:])},
+				}
+				if len(tail) > 0 {
+					next = append(next, retryGroup{pks: tail})
+				}
+				retryQueue = append(next, retryQueue...)
+				continue
+			}
 			if _, seen := blockedTargets[out.Blocked]; !seen {
 				blockedTargets[out.Blocked] = struct{}{}
-				bufferRetries++
-				if bufferRetries <= maxBufferFullRetries {
-					continue
-				}
+				continue
 			}
 			r.recordSkip(ctx, cfg, w, tbl, metrics.TableTTLSkipBufferFull, passSkips)
 			res.status = partError

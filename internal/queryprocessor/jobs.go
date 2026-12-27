@@ -118,8 +118,7 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 // checkJob executes START JOB on targetShard (whose processor p is): it
 // registers the call in inflight.Registry, dispatches Meta ALTER TABLE jobs to
 // startDDLJob, CROSS TENANT DML jobs to startCrossTenantDMLJob, and
-// single-partition UPDATE / DELETE / INSERT ... SELECT jobs to startDMLJob,
-// and CROSS TENANT DML jobs to startCrossTenantDMLJob.
+// single-partition UPDATE / DELETE / INSERT ... SELECT jobs to startDMLJob.
 func (p *Processor) checkJob(ctx context.Context, req StartJobRequest, params ParamMap, parsed *syntax.Parsed, targetShard ids.ShardID) (res StartJobResult, meta TxMeta, retErr error) {
 	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, req.Cap.Principal(), req.Tenant, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
 	if err != nil {

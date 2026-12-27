@@ -1,10 +1,12 @@
 package queryprocessor
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -347,5 +349,273 @@ func TestTTLBlockedTargetsAndDMLChunkHookEmitBudget(t *testing.T) {
 	}
 	if rows := queryAllRows(t, l, tenant.Key{}, "SELECT id FROM q_wo"); len(rows) != 0 {
 		t.Fatalf("q_wo events = %v, want empty", rows)
+	}
+
+	// Row TTL deletes an expired row under a valid StageWriteOnly hook without emitting events.
+	batch(t, l,
+		step("CREATE STREAM q_wo_row (id INT64, note STRING)"),
+		step("CREATE TABLE t_wo_row (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id), TTL (at))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO t_wo_row (id, at, note) VALUES (1, TIMESTAMP '2020-01-01T00:00:00Z', 'ok')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE t_wo_row ADD ON DELETE h_wo_row EMIT INTO q_wo_row (id, note) VALUES (id, note)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatalf("StartJob ADD ON DELETE t_wo_row: %v", err)
+	}
+	v3, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	woRowTgt, _, err := catalog.Get(v3.Get).Name(catalog.PublicID, "t_wo_row")
+	_ = v3.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	woRowOut, err := coord.ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: woRowTgt.ID})
+	if err != nil {
+		t.Fatalf("ExecuteTTLChunk StageWriteOnly row TTL: %v", err)
+	}
+	if wrComm, ok := woRowOut.(TTLChunkCommitted); !ok || wrComm.DeletedRows != 1 {
+		t.Fatalf("ExecuteTTLChunk StageWriteOnly row TTL = %#v, want DeletedRows=1", woRowOut)
+	}
+	if rows := queryAllRows(t, l, tenant.Key{}, "SELECT id FROM q_wo_row"); len(rows) != 0 {
+		t.Fatalf("q_wo_row events after StageWriteOnly row TTL delete = %v, want empty", rows)
+	}
+
+	// Row TTL splits chunks based on emit write bytes (not just row size).
+	batch(t, l,
+		step("CREATE STREAM qw_ttl1 (id INT64, pad STRING)"),
+		step("CREATE STREAM qw_ttl2 (id INT64, pad STRING)"),
+		step("CREATE STREAM qw_ttl3 (id INT64, pad STRING)"),
+		step(`CREATE TABLE tw_ttl (
+			id INT64,
+			at TIMESTAMP,
+			pad STRING,
+			PRIMARY KEY (id),
+			TTL (at),
+			ON DELETE h1 EMIT INTO qw_ttl1 (id, pad) VALUES (id, pad),
+			ON DELETE h2 EMIT INTO qw_ttl2 (id, pad) VALUES (id, pad),
+			ON DELETE h3 EMIT INTO qw_ttl3 (id, pad) VALUES (id, pad)
+		)`),
+	)
+	ttlPad := strings.Repeat("p", 400<<10)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		{SQL: "INSERT INTO tw_ttl (id, at, pad) VALUES (1, TIMESTAMP '2020-01-01T00:00:00Z', $p), (2, TIMESTAMP '2020-01-01T00:00:00Z', $p), (3, TIMESTAMP '2020-01-01T00:00:00Z', $p)", Params: ParamMap{"p": {State: bind.ParamValue, Value: types.StringValue(ttlPad)}}},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	sTTL, err := l.snapshot(t.Context(), 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sTTL.Close() }()
+	txTTL := l.newTxWithShared(sTTL, nil, newRequest(t.Context(), tenant.Key{}))
+	defer func() { _ = txTTL.Close() }()
+	v4, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	twTarget, _, err := catalog.Get(v4.Get).Name(catalog.PublicID, "tw_ttl")
+	if err != nil {
+		_ = v4.Close()
+		t.Fatal(err)
+	}
+	twDesc, _, err := catalog.Get(v4.Get).Descriptor(twTarget.ID)
+	_ = v4.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	twDef := twDesc.(*catalog.Table)
+	selPlan, updPlan, ttlOpts, err := buildTTLPlans(txTTL, sTTL.Scan, twDef, "public", "tw_ttl", tenant.Key{}, txTTL.Time(), TTLChunkRequest{TableID: twDef.ID})
+	if err != nil {
+		t.Fatalf("buildTTLPlans: %v", err)
+	}
+	// With 400 KiB row + 3x400 KiB events (~1.6 MiB per row) and a 2.25 MiB cap,
+	// row 2 fits on rowWrite alone (1.6+0.4=2.0 MiB) but overflows with emitWrite (3.2 MiB).
+	ttlOpts.MaxWriteBytes = (2 << 20) + (256 << 10)
+	ttlRes, err := exec.ExecuteTTLChunk(txTTL, txTTL.Account().Statement(), selPlan, nil, updPlan, l.lead, ttlOpts)
+	if err != nil {
+		t.Fatalf("exec.ExecuteTTLChunk: %v", err)
+	}
+	if ttlRes.ReachedEnd || len(ttlRes.Applied) != 1 {
+		t.Fatalf("wide Row TTL chunk = %+v, want len(Applied)=1 ReachedEnd=false", ttlRes)
+	}
+
+	// START JOB UPDATE chunk validates delete hooks and rejects violating rows.
+	batch(t, l,
+		step("CREATE QUEUE qu_chk (id INT64, note STRING, CONSTRAINT note_ok CHECK (note <> 'bad'))"),
+		step("CREATE TABLE tu_chk (id INT64, note STRING, PRIMARY KEY (id), ON DELETE EMIT INTO qu_chk (id, note) VALUES (id, note))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO tu_chk (id, note) VALUES (1, 'ok')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	sUpd, err := l.snapshot(t.Context(), 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sUpd.Close() }()
+	txUpd := l.newTxWithShared(sUpd, nil, newRequest(t.Context(), tenant.Key{}))
+	defer func() { _ = txUpd.Close() }()
+	parsedUpd, perr := syntax.Parse("UPDATE tu_chk SET note = 'bad' WHERE id = 1")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	cpUpd, err := l.plans.LookupPlan(txUpd, parsedUpd, bind.Request{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, uerr := exec.ExecuteDMLChunk(txUpd, txUpd.Account().Statement(), cpUpd.Bound.Plan.(*plan.Update), nil, l.lead, exec.DMLChunkOptions{
+		AfterPK:       opt.None[[]byte](),
+		MaxRows:       10,
+		MaxReadBytes:  64 << 20,
+		MaxWriteBytes: 64 << 20,
+		FrozenNow:     txUpd.Time(),
+	})
+	if de, ok := errors.AsType[*dberr.Error](uerr); !ok || de.Reason() != reasons.CheckViolation {
+		t.Fatalf("ExecuteDMLChunk UPDATE violating delete hook = %v, want CHECK_VIOLATION", uerr)
+	}
+
+	// ExecuteTTLChunk records the overflowing tenant on TENANT_QUOTA_EXCEEDED.
+	batch(t, l,
+		step("CREATE TENANT TYPE tk_q AS STRING"),
+		step("CREATE STREAM q_tq (tn tk_q, id INT64, pad STRING) TENANT KEY (tn) WITH (max_size_per_tenant = '1 MiB')"),
+		step("CREATE TABLE t_tq (tn tk_q, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO q_tq (id, pad) VALUES (id, pad)) TENANT KEY (tn)"),
+	)
+	v5, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tqTbl, _, err := catalog.Get(v5.Get).Name(catalog.PublicID, "t_tq")
+	if err != nil {
+		_ = v5.Close()
+		t.Fatal(err)
+	}
+	tqDesc, _, err := catalog.Get(v5.Get).Descriptor(tqTbl.ID)
+	_ = v5.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttID := tqDesc.(*catalog.Table).TenantTypeID()
+	tnA, err := tenant.Parse(ttID, "a", "tenant a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qPad := strings.Repeat("q", 700<<10)
+	if _, err := l.ExecuteTx(t.Context(), tnA, []Step{
+		{SQL: "EMIT INTO q_tq (id, pad) VALUES (99, $p)", Params: ParamMap{"p": {State: bind.ParamValue, Value: types.StringValue(qPad)}}},
+		{SQL: "INSERT INTO t_tq (id, at, pad) VALUES (1, TIMESTAMP '2020-01-01T00:00:00Z', $p)", Params: ParamMap{"p": {State: bind.ParamValue, Value: types.StringValue(qPad)}}},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	tqOut, err := coord.ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{
+		TableID: tqTbl.ID,
+		Tenant:  opt.Some(keyspace.ForTenant(ttID, "a")),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteTTLChunk tenant quota: %v", err)
+	}
+	bf, ok := tqOut.(TTLChunkBufferFull)
+	if !ok {
+		t.Fatalf("ExecuteTTLChunk tenant quota outcome = %#v, want TTLChunkBufferFull", tqOut)
+	}
+	wantKT := keyspace.ForTenant(ttID, "a")
+	if gotKT, has := bf.Blocked.Tenant.Get(); !has || gotKT != wantKT {
+		t.Fatalf("TTLChunkBufferFull.Blocked = %+v, want tenant %v", bf.Blocked, wantKT)
+	}
+}
+
+func TestExecuteTxBatchAcrossAddOnDeleteBuildAgain(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TENANT TYPE tk_ba AS STRING"),
+		step("CREATE QUEUE ba_gq (id INT64, body STRING, CONSTRAINT body_ok CHECK (body <> 'bad'))"),
+		step("CREATE QUEUE ba_tq (tn tk_ba, id INT64, body STRING, CONSTRAINT body_ok CHECK (body <> 'bad')) TENANT KEY (tn)"),
+		step("CREATE TABLE ba_seed_tt (tn tk_ba, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+	)
+	v, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baTgt, _, err := catalog.Get(v.Get).Name(catalog.PublicID, "ba_seed_tt")
+	if err != nil {
+		_ = v.Close()
+		t.Fatal(err)
+	}
+	baDesc, _, err := catalog.Get(v.Get).Descriptor(baTgt.ID)
+	_ = v.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttID := baDesc.(*catalog.Table).TenantTypeID()
+	tnA, err := tenant.Parse(ttID, "t1", "tenant t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name  string
+		tn    tenant.Key
+		ddl   string
+		seed  string
+		write string
+		hook  string
+	}{
+		{"global_insert", tenant.Key{}, "CREATE TABLE ba_gi (id INT64, body STRING, PRIMARY KEY (id))", "INSERT INTO ba_gi (id, body) VALUES (1, 'ok')", "INSERT INTO ba_gi (id, body) VALUES (2, 'bad')", "START JOB ALTER TABLE ba_gi ADD ON DELETE h EMIT INTO ba_gq (id, body) VALUES (id, body)"},
+		{"global_update", tenant.Key{}, "CREATE TABLE ba_gu (id INT64, body STRING, PRIMARY KEY (id))", "INSERT INTO ba_gu (id, body) VALUES (1, 'ok')", "UPDATE ba_gu SET body = 'bad' WHERE id = 1", "START JOB ALTER TABLE ba_gu ADD ON DELETE h EMIT INTO ba_gq (id, body) VALUES (id, body)"},
+		{"global_upsert", tenant.Key{}, "CREATE TABLE ba_gp (id INT64, body STRING, PRIMARY KEY (id))", "INSERT INTO ba_gp (id, body) VALUES (1, 'ok')", "INSERT INTO ba_gp (id, body) VALUES (1, 'bad') ON CONFLICT (id) DO UPDATE SET body = 'bad'", "START JOB ALTER TABLE ba_gp ADD ON DELETE h EMIT INTO ba_gq (id, body) VALUES (id, body)"},
+		{"tenant_insert", tnA, "CREATE TABLE ba_ti (tn tk_ba, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)", "INSERT INTO ba_ti (id, body) VALUES (1, 'ok')", "INSERT INTO ba_ti (id, body) VALUES (2, 'bad')", "START JOB ALTER TABLE ba_ti ADD ON DELETE h EMIT INTO ba_tq (id, body) VALUES (id, body)"},
+		{"tenant_update", tnA, "CREATE TABLE ba_tu (tn tk_ba, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)", "INSERT INTO ba_tu (id, body) VALUES (1, 'ok')", "UPDATE ba_tu SET body = 'bad' WHERE id = 1", "START JOB ALTER TABLE ba_tu ADD ON DELETE h EMIT INTO ba_tq (id, body) VALUES (id, body)"},
+		{"tenant_upsert", tnA, "CREATE TABLE ba_tp (tn tk_ba, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)", "INSERT INTO ba_tp (id, body) VALUES (1, 'ok')", "INSERT INTO ba_tp (id, body) VALUES (1, 'bad') ON CONFLICT (id) DO UPDATE SET body = 'bad'", "START JOB ALTER TABLE ba_tp ADD ON DELETE h EMIT INTO ba_tq (id, body) VALUES (id, body)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			batch(t, l, step(tc.ddl))
+			if _, err := l.ExecuteTx(t.Context(), tc.tn, []Step{step(tc.seed)}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			origAdj := l.adj
+			triggered := false
+			commitCalls := 0
+			var hook *jobHookAdj
+			hook = &jobHookAdj{
+				Adjudicator: origAdj,
+				commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+					commitCalls++
+					if !triggered {
+						triggered = true
+						l.adj = origAdj
+						_, _, jerr := l.StartJob(ctx, StartJobRequest{SQL: tc.hook, Cap: internalcap.MintLoopbackJob()}, nil)
+						l.adj = hook
+						if jerr != nil {
+							return commitrequest.Answer{}, jerr
+						}
+						return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: lastStateOf(t, l).LSN()}, nil
+					}
+					return origAdj.Commit(ctx, req)
+				},
+			}
+			l.adj = hook
+			_, err := l.ExecuteTx(t.Context(), tc.tn, []Step{step(tc.write)}, nil, nil)
+			l.adj = origAdj
+			if !triggered {
+				t.Fatal("expected BuildAgain hook to fire")
+			}
+			de, ok := errors.AsType[*dberr.Error](err)
+			if !ok || de.Reason() != reasons.CheckViolation {
+				t.Fatalf("ExecuteTx across ADD ON DELETE = %v, want CHECK_VIOLATION", err)
+			}
+			if got, has := de.Value(reasons.MetadataStepIndex); !has || got != "0" {
+				t.Fatalf("CHECK_VIOLATION stepIndex = (%q, %v), want (\"0\", true)", got, has)
+			}
+			if commitCalls != 1 {
+				t.Fatalf("commitCalls = %d, want 1 (BuildAgain must reject directly without retrying)", commitCalls)
+			}
+		})
 	}
 }

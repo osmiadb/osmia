@@ -139,9 +139,13 @@ type TTLChunkTooLarge struct {
 }
 
 // TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
-// TENANT_QUOTA_EXCEEDED.
+// TENANT_QUOTA_EXCEEDED. AppliedPKs, LastPK, and ReachedEnd let the runner
+// split multi-row chunks down to one row before marking Blocked full.
 type TTLChunkBufferFull struct {
-	Blocked TTLBlockedTarget
+	Blocked    TTLBlockedTarget
+	AppliedPKs [][]byte
+	LastPK     opt.Val[[]byte]
+	ReachedEnd bool
 }
 
 func (TTLChunkCommitted) ttlChunkOutcome()      {}
@@ -546,14 +550,24 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 				}
 			case ttlCommitErrBufferFull:
 				target, _ := de.Value(reasons.MetadataObjectName)
-				return TTLChunkBufferFull{Blocked: TTLBlockedTarget{Target: target}}, nil
+				return TTLChunkBufferFull{
+					Blocked:    TTLBlockedTarget{Target: target},
+					AppliedPKs: appliedPKsOf(chunkRes.Applied),
+					LastPK:     chunkRes.LastPK,
+					ReachedEnd: chunkRes.ReachedEnd,
+				}, nil
 			case ttlCommitErrTenantQuota:
 				target, _ := de.Value(reasons.MetadataObjectName)
 				tnOpt := opt.None[keyspace.Tenant]()
 				if ktn.HasTenant() {
 					tnOpt = opt.Some(ktn)
 				}
-				return TTLChunkBufferFull{Blocked: TTLBlockedTarget{Target: target, Tenant: tnOpt}}, nil
+				return TTLChunkBufferFull{
+					Blocked:    TTLBlockedTarget{Target: target, Tenant: tnOpt},
+					AppliedPKs: appliedPKsOf(chunkRes.Applied),
+					LastPK:     chunkRes.LastPK,
+					ReachedEnd: chunkRes.ReachedEnd,
+				}, nil
 			case ttlCommitErrOther:
 			}
 		}
@@ -582,6 +596,17 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	default:
 		return TTLChunkConflict{}, nil
 	}
+}
+
+func appliedPKsOf(applied []exec.TTLAppliedRow) [][]byte {
+	if len(applied) == 0 {
+		return nil
+	}
+	pks := make([][]byte, len(applied))
+	for i, row := range applied {
+		pks[i] = row.PK
+	}
+	return pks
 }
 
 func formatTTLTimestampLiteral(t time.Time) string {

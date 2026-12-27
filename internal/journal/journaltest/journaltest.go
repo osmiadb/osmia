@@ -19,6 +19,15 @@
 // NoSnapshots gives the snapshot methods to a State Machine of a test that
 // runs on a Journal of one node, which never passes or asks for a snapshot.
 //
+// ApplyGate holds the State Machine of one shard at an LSN, while the Journal
+// goes on to commit. LSNs are per shard, so each shard needs its own gate.
+// The gate waits before it calls Apply or InstallSnapshot of the State
+// Machine, and so outside the apply locks of the code under test. When the
+// context of Run ends during a hold, the call returns the error of the context
+// and does not reach the State Machine. A caller that gives a gated Log to a
+// durable node.Node must call Release before Node.Close, because Close drains
+// the committed entries with a context that does not end.
+//
 // # A simulated group of nodes
 //
 // Cluster simulates several nodes in one process, on the parts of

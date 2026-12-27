@@ -44,16 +44,12 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   NoTransactions("creates table t via ExecuteCatalogTx and calls Control and StartJob"),
+		send:   NoTransactions("calls Control"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE QUEUE uq (id INT64)"))
-			startJob, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE t ADD ON DELETE EMIT INTO uq (id) VALUES (id)"})
-			jobStarted := record(t, "StartJob", startJob, err)
 			for _, got := range []outcome{
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
-				jobStarted,
 			} {
 				if got.code != connect.CodeUnimplemented || got.reason != "" || len(got.metadata) != 0 {
 					t.Errorf("%s = %+v, want UNIMPLEMENTED without google.rpc.ErrorInfo", got.method, got)
@@ -66,14 +62,14 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	})
 }
 
-// A request that sets a field or job form whose feature the server does not
-// build fails with UNIMPLEMENTED, and commits nothing: the field is not ignored.
+// A request that sets a field or form whose feature the server does not build
+// fails with UNIMPLEMENTED, and commits nothing: the field is not ignored.
 func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE QUEUE uq (id INT64)"))
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 		check := func(what string, got outcome) {
 			t.Helper()
 			if got.code != connect.CodeUnimplemented || got.reason != "" {
@@ -81,8 +77,8 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			}
 		}
 
-		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE t ADD ON DELETE EMIT INTO uq (id) VALUES (id)", DryRun: true})
-		check("StartJobRequest (START JOB ALTER TABLE ADD ON DELETE)", record(t, "StartJob", job, err))
+		qOut, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM t ORDER BY 1"})
+		check("QueryRequest (SELECT ... ORDER BY 1)", qOut)
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

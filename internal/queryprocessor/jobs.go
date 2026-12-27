@@ -50,9 +50,7 @@ type StartJobResult struct {
 // idempotency record (0x05) atomically on the Meta Shard; single-partition
 // START JOB { UPDATE | DELETE | INSERT ... SELECT } registers an
 // active_dml_job (0x2a) and its job_data (0x2b) keys on the owning Data Shard;
-// CROSS TENANT DML registers on the Meta Shard. Destination tables with ON
-// DELETE EMIT INTO hooks fail with UNIMPLEMENTED after binding and privilege
-// checks.
+// CROSS TENANT DML registers on the Meta Shard.
 func (p *Processor) StartJob(ctx context.Context, req StartJobRequest, params ParamMap) (StartJobResult, TxMeta, error) {
 	if err := req.Cap.CheckTenant(req.Tenant); err != nil {
 		return StartJobResult{}, TxMeta{}, err
@@ -120,8 +118,7 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 // checkJob executes START JOB on targetShard (whose processor p is): it
 // registers the call in inflight.Registry, dispatches Meta ALTER TABLE jobs to
 // startDDLJob, CROSS TENANT DML jobs to startCrossTenantDMLJob, and
-// single-partition UPDATE / DELETE / INSERT ... SELECT jobs to startDMLJob,
-// binding any other unsupported forms before returning UNIMPLEMENTED.
+// single-partition UPDATE / DELETE / INSERT ... SELECT jobs to startDMLJob.
 func (p *Processor) checkJob(ctx context.Context, req StartJobRequest, params ParamMap, parsed *syntax.Parsed, targetShard ids.ShardID) (res StartJobResult, meta TxMeta, retErr error) {
 	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, req.Cap.Principal(), req.Tenant, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
 	if err != nil {

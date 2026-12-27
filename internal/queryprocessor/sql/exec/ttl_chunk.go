@@ -56,6 +56,8 @@ type TTLChunkOptions struct {
 	MaxScanRows          opt.Val[int]
 	AfterPK              opt.Val[[]byte]
 	OnlyPKs              map[string]bool
+	DeleteHooks          []bind.DeleteHook
+	BlockedTargets       []TTLBlockedTarget
 	ExpireBeforeDeadline bool
 }
 
@@ -228,6 +230,7 @@ func ttlNeed(scanNode *plan.Scan, upd *plan.Update, opts TTLChunkOptions, t code
 	}
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(scanNode.ReadColumnsIn(env))
 	rowwrite.AddWriteOldColumns(nb, t)
+	addDeleteHookReads(nb, t.Def, opts.DeleteHooks)
 	if upd != nil {
 		nb.Values(upd.Scan.ReadColumnsIn(env))
 		for _, ct := range opts.ColTTLs {
@@ -310,8 +313,17 @@ func ExecuteTTLChunk(
 		writeRef = upd.Scan.Table.TableRef
 	}
 	t := r.tables.table(writeRef)
-	if len(t.Def.OnDeleteEmits) > 0 {
-		return TTLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run table TTL on tables with ON DELETE EMIT INTO delete hooks")
+	writeTable := scanNode.Table
+	if upd != nil {
+		writeTable = upd.Scan.Table
+	}
+	writeTable.DeleteHooks = opts.DeleteHooks
+	var blockedMap map[TTLBlockedTarget]struct{}
+	if len(opts.BlockedTargets) > 0 {
+		blockedMap = make(map[TTLBlockedTarget]struct{}, len(opts.BlockedTargets))
+		for _, bt := range opts.BlockedTargets {
+			blockedMap[bt] = struct{}{}
+		}
 	}
 	need := ttlNeed(scanNode, upd, opts, t, env)
 	src := Transactional(tx).scanSource()
@@ -670,6 +682,7 @@ func ExecuteTTLChunk(
 		applied          []TTLAppliedRow
 		skipped          []TTLSkippedRow
 		wroteTable       bool
+		emittedHooks     bool
 		phase2WriteBytes int64
 		lastHandledPK    []byte
 	)
@@ -724,13 +737,35 @@ func ExecuteTTLChunk(
 		rowAcct := acct.Scope()
 		if cand.rowExpired {
 			rowWrite := int64(cand.size) * writeFactor
-			if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
+			emits, emitWrite, hitBlocked, herr := buildRowDeleteHookEvents(rowAcct, lead, writeTable, t, cand.old.Row(), tx.Tenant(), env, blockedMap)
+			if herr != nil {
+				rowAcct.Release()
+				sp.Rollback()
+				stop, errRes, retErr := handlePhase2Err(cand, herr)
+				if retErr != nil {
+					return errRes, retErr
+				}
+				if stop {
+					break
+				}
+				continue
+			}
+			if hitBlocked {
+				rowAcct.Release()
+				sp.Rollback()
+				recordSkip(cand, metrics.TableTTLSkipBufferFull)
+				continue
+			}
+			if len(applied) > 0 && phase2WriteBytes+rowWrite+emitWrite > opts.MaxWriteBytes {
 				rowAcct.Release()
 				sp.Rollback()
 				stopPhase2()
 				break
 			}
 			aerr := rowwrite.Apply(tx, rowAcct, &t, "the row that table TTL deletes", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), N: 0})
+			if aerr == nil && len(emits) > 0 {
+				aerr = stageDeleteHookEmits(tx, tx, lead, emits, map[catalog.ObjectID]bool{})
+			}
 			rowAcct.Release()
 			if aerr != nil {
 				sp.Rollback()
@@ -745,7 +780,10 @@ func ExecuteTTLChunk(
 			}
 			sp.Commit()
 			wroteTable = true
-			phase2WriteBytes += rowWrite
+			if len(emits) > 0 {
+				emittedHooks = true
+			}
+			phase2WriteBytes += rowWrite + emitWrite
 			applied = append(applied, TTLAppliedRow{
 				PK:       cand.pk,
 				EstDelta: -int64(cand.size),
@@ -816,6 +854,18 @@ func ExecuteTTLChunk(
 			}
 			continue
 		}
+		if herr := ValidateRowDeleteHooks(rowAcct, writeTable, t, nextRow, tx.Tenant(), env); herr != nil {
+			rowAcct.Release()
+			sp.Rollback()
+			stop, errRes, retErr := handlePhase2Err(cand, herr)
+			if retErr != nil {
+				return errRes, retErr
+			}
+			if stop {
+				break
+			}
+			continue
+		}
 		rowWrite := int64(cand.size+len(nextRow.Key())+len(nextRow.Value())) * writeFactor
 		if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
 			rowAcct.Release()
@@ -862,6 +912,9 @@ func ExecuteTTLChunk(
 			Deadline:    cand.oldestExpired,
 		})
 		recordHandled(cand)
+	}
+	if emittedHooks {
+		recordDeleteHookUses(tx, writeTable)
 	}
 	if wroteTable {
 		rowwrite.Wrote(tx, t)

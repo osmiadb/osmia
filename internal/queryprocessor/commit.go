@@ -34,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -599,6 +600,30 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	cat := v.Reader(view.Get)
 	var newMarks []commitrequest.Mark
 	var newRaises []commitrequest.CounterRaise
+	compiledDeleteHooks := map[catalog.ObjectID]bind.Table{}
+	compileDeleteHooks := func(def *catalog.Table, name string, nameIdent dberr.Ident) (bind.Table, error) {
+		if bt, ok := compiledDeleteHooks[def.ID]; ok {
+			return bt, nil
+		}
+		bc := bind.Catalog{Uses: cat, Reads: cat, Snapshot: cat, Scan: view.Scan}
+		hooks, herr := bind.CompileDeleteHooks(bc, def, name, false)
+		if herr != nil {
+			return bind.Table{}, herr
+		}
+		schema, object := catalog.SplitName(name)
+		bt := bind.Table{
+			TableRef: catalog.TableRef{
+				Def:       def,
+				Name:      name,
+				NameIdent: nameIdent,
+			},
+			Schema:      schema,
+			Object:      object,
+			DeleteHooks: hooks,
+		}
+		compiledDeleteHooks[def.ID] = bt
+		return bt, nil
+	}
 	b := rowwrite.Builder{
 		Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
 			return bind.ColumnDefault(cat, def, c, tx.Time(), p.lead)
@@ -639,6 +664,34 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		},
 		CheckReads: func(def *catalog.Table, name string, ck catalog.Check) ([]int, error) {
 			return bind.CheckReads(cat, def, name, ck)
+		},
+		DeleteHookReads: func(def *catalog.Table, name string, nameIdent dberr.Ident) ([]int, error) {
+			bt, herr := compileDeleteHooks(def, name, nameIdent)
+			if herr != nil {
+				return nil, herr
+			}
+			var cols []int
+			for _, h := range bt.DeleteHooks {
+				if tf, ok := h.TenantFill.Get(); ok {
+					cols = append(cols, int(tf.Src))
+				}
+				for _, cid := range h.SourceReads {
+					if pos, ok := def.ColumnIndex(cid); ok {
+						cols = append(cols, int(pos))
+					}
+				}
+			}
+			return cols, nil
+		},
+		CheckDeleteHooks: func(ct codec.Table, row codec.Row) error {
+			bt, herr := compileDeleteHooks(ct.Def, ct.Name, ct.NameIdent)
+			if herr != nil {
+				return herr
+			}
+			hookAcct := tx.Account().Statement().Scope()
+			defer hookAcct.Release()
+			env := &bind.Env{Now: tx.Time(), IDs: p.lead, Work: hookAcct}
+			return exec.ValidateRowDeleteHooks(hookAcct, bt, ct, row, ct.Tenant, env)
 		},
 		Catalog: cat,
 		Scan:    view.Scan,

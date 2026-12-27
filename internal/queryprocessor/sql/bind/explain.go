@@ -51,7 +51,6 @@ func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 // bindStartJob binds START JOB <statement>. START JOB ALTER TABLE binds to a
 // *DDLJobPlan, and single-partition and CROSS TENANT UPDATE, DELETE, and
 // INSERT ... SELECT bind to *Update, *Delete, or *Insert for execution.
-// Destination tables with ON DELETE EMIT INTO hooks fail with UNIMPLEMENTED.
 // A DML job takes no ORDER BY, LIMIT, or RETURNING: the job applies the
 // statement a chunk at a time, so it has no order of all the rows to cut, and
 // no result to return.

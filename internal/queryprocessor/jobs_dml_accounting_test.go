@@ -20,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -284,17 +283,6 @@ func TestDMLChunkPreExecFailuresAndStops(t *testing.T) {
 		}
 		assertSingleAbort(t, take())
 	})
-	t.Run("single_on_delete_emit", func(t *testing.T) {
-		l, tn, take := newDMLAccountingEnv(t)
-		startSingleUpdate(t, l, tn, "START JOB UPDATE ft SET v = v + 1")
-		addOnDeleteEmitHook(t, l, "ft")
-		take()
-		out := listAndRunOneDMLChunk(t, l, 10)
-		if out != (DMLChunkFailed{Reason: reasons.Unimplemented}) {
-			t.Fatalf("out = %#v, want UNIMPLEMENTED", out)
-		}
-		assertSingleAbort(t, take())
-	})
 	t.Run("single_source_identity_mismatch", func(t *testing.T) {
 		l, tn, take := newDMLAccountingEnv(t)
 		batch(t, l, step("CREATE TABLE dst (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
@@ -504,22 +492,6 @@ func TestDMLChunkPreExecFailuresAndStops(t *testing.T) {
 		out, err := executeCrossTenantRowChunk(coord, t.Context(), l, tasks[0], missingSpec, payload, nil, 10, CrossTenantChunkHooks{}, keyspaceTenantOf(tn), progKey, 0, opt.None[[]byte](), false, nil, nil, discLSN)
 		if err != nil || out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
 			t.Fatalf("cross missing slot table = (%#v, %v), want OBJECT_NOT_FOUND", out, err)
-		}
-		assertSingleAbort(t, take())
-	})
-	t.Run("cross_on_delete_emit", func(t *testing.T) {
-		l, _, take := newDMLAccountingEnv(t)
-		startCrossUpdate(t, l, "ft")
-		take()
-		out, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{
-			AttachTenant: func(keyspace.Tenant) {
-				addOnDeleteEmitHook(t, l, "ft")
-				// Discard the samples of the statements that add the hook.
-				take()
-			},
-		})
-		if err != nil || out != (DMLChunkFailed{Reason: reasons.Unimplemented}) {
-			t.Fatalf("cross hooked target = (%#v, %v), want UNIMPLEMENTED", out, err)
 		}
 		assertSingleAbort(t, take())
 	})
@@ -737,25 +709,6 @@ func (c *steppingClock) Now() time.Time {
 	defer c.mu.Unlock()
 	c.now = c.now.Add(time.Millisecond)
 	return c.now
-}
-
-// addOnDeleteEmitHook writes a descriptor of the table that has an ON DELETE
-// EMIT INTO hook, past the checks of ALTER TABLE.
-func addOnDeleteEmitHook(t *testing.T, l *Processor, table string) {
-	t.Helper()
-	batch(t, l,
-		step("CREATE QUEUE q_hook (tn tk_string, id INT64) TENANT KEY (tn)"),
-		step("CREATE TABLE h_src (tn tk_string, id INT64, v INT64, PRIMARY KEY (id), ON DELETE EMIT INTO q_hook (id) VALUES (id)) TENANT KEY (tn)"),
-	)
-	src := mustTable(t, l, "h_src")
-	hooked := mustTable(t, l, table).Clone()
-	hooked.OnDeleteEmits = slices.Clone(src.OnDeleteEmits)
-	hooked.MaxDeleteHookID = src.MaxDeleteHookID
-	enc, err := catalog.EncodeDescriptor(hooked)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(hooked.ID), Value: enc})
 }
 
 func TestDMLChunkCommitOutcomesAndUnclassifiedRetries(t *testing.T) {

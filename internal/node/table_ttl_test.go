@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -19,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/tablettl"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -30,6 +34,8 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	t.Helper()
 	listCalls = &atomic.Int32{}
 	chunkCalls = &atomic.Int32{}
+	// Applies read n.tableTTL from their own goroutines.
+	synctest.Wait()
 	if err := n.tableTTL.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -388,6 +394,437 @@ func TestTermStartWakesTableTTL(t *testing.T) {
 		wg.Wait()
 		if got := listCalls.Load() - before; got != 1 {
 			t.Fatalf("term start woke global TTL catalog scan %d times, want 1", got)
+		}
+	})
+}
+
+func tableTTLCounts(n *Node, tbl string) (deleted, full uint64, overdue time.Duration) {
+	for _, m := range n.tableTTL.Metrics() {
+		if m.TableName == tbl {
+			deleted += m.DeletedRows
+			full += m.SkippedRows[metrics.TableTTLSkipBufferFull]
+			if m.OldestOverdue > overdue {
+				overdue = m.OldestOverdue
+			}
+		}
+	}
+	return deleted, full, overdue
+}
+
+func TestTableTTLBufferFullRecoversAfterQueueACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(t.Context(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pad := strings.Repeat("p", 700<<10)
+		mustRun(t, p, tenant.Key{},
+			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"EMIT INTO jobs (id, pad) VALUES (99, '"+pad+"')",
+			"INSERT INTO a (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+		)
+		n.o.Executor.RunUntilQuiet()
+		d, f, ov := tableTTLCounts(n, "a")
+		if d != 0 || f < 1 || ov == 0 {
+			t.Fatalf("queue full: deleted=%d buffer_full=%d overdue=%v, want deleted=0 buffer_full>=1 overdue>0", d, f, ov)
+		}
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		dl, err := w.Next(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := settleSQL(t, n, "ACK ON jobs $p1", dl.Receipt, tenant.Key{}); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		if _, err := clk.Advance(250 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		d, _, ov = tableTTLCounts(n, "a")
+		if d != 1 || ov != 0 {
+			t.Fatalf("after Queue ACK retry: deleted=%d overdue=%v, want deleted=1 overdue=0", d, ov)
+		}
+	})
+}
+
+func TestTableTTLDrainsChunkLargerThanEmptyQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(t.Context(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume := pauseBackgroundTasks(n.o.Executor)
+		pad := strings.Repeat("p", 400<<10)
+		mustRun(t, p, tenant.Key{},
+			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"INSERT INTO a (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+			"INSERT INTO a (id, at, pad) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+			"INSERT INTO a (id, at, pad) VALUES (3, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+		)
+		resume()
+		n.tableTTL.WakeAll()
+		n.o.Executor.RunUntilQuiet()
+		d, f, ov := tableTTLCounts(n, "a")
+		if d != 2 || f < 1 || ov == 0 {
+			t.Fatalf("empty 1 MiB queue with 3x400 KiB rows: deleted=%d buffer_full=%d overdue=%v, want deleted=2 buffer_full>=1 overdue>0", d, f, ov)
+		}
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		for range 2 {
+			dl, err := w.Next(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := settleSQL(t, n, "ACK ON jobs $p1", dl.Receipt, tenant.Key{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.Close()
+		if _, err := clk.Advance(250 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		d, _, ov = tableTTLCounts(n, "a")
+		if d != 3 || ov != 0 {
+			t.Fatalf("after Queue ACK drained 2 events: deleted=%d overdue=%v, want deleted=3 overdue=0", d, ov)
+		}
+	})
+}
+
+func TestTableTTLTenantQuotaSkipsOnlyFullTenant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(t.Context(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerTestTenantType(t, n)
+		mustRun(t, p, tenant.Key{},
+			"CREATE QUEUE qt (tn tk, id INT64, pad STRING) TENANT KEY (tn) WITH (max_size_per_tenant = '1 MiB')",
+			"CREATE TABLE tt (tn tk, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO qt (id, pad) VALUES (id, pad)) TENANT KEY (tn)",
+		)
+		sm := n.router.currentMap()
+		t1ID := "t1"
+		t1Shard := sm.ShardForTenant(testTenantType, t1ID)
+		t2ID := ""
+		for i := range 1000 {
+			cand := fmt.Sprintf("u%d", i)
+			if sm.ShardForTenant(testTenantType, cand) == t1Shard {
+				t2ID = cand
+				break
+			}
+		}
+		if t2ID == "" {
+			t.Fatal("could not find second tenant on the same shard as t1")
+		}
+		t1, err := tenant.Parse(testTenantType, t1ID, "tenant t1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t2, err := tenant.Parse(testTenantType, t2ID, "tenant t2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume := pauseBackgroundTasks(n.o.Executor)
+		pad := strings.Repeat("q", 700<<10)
+		mustRun(t, p, t1,
+			"EMIT INTO qt (id, pad) VALUES (99, '"+pad+"')",
+			"INSERT INTO tt (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+		)
+		mustRun(t, p, t2,
+			"INSERT INTO tt (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', 'ok')",
+		)
+		resume()
+		n.tableTTL.WakeAll()
+		n.o.Executor.RunUntilQuiet()
+		d, f, _ := tableTTLCounts(n, "tt")
+		if d != 1 || f < 1 {
+			t.Fatalf("tenant quota pass: deleted=%d buffer_full=%d, want deleted=1 (t2) buffer_full>=1 (t1)", d, f)
+		}
+	})
+}
+
+func TestTableTTLDrainsChunkLargerThanEmptyTenantQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(t.Context(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerTestTenantType(t, n)
+		t1, err := tenant.Parse(testTenantType, "t1", "tenant t1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume := pauseBackgroundTasks(n.o.Executor)
+		pad := strings.Repeat("p", 400<<10)
+		mustRun(t, p, tenant.Key{},
+			"CREATE QUEUE qt (tn tk, id INT64, pad STRING) TENANT KEY (tn) WITH (max_size_per_tenant = '1 MiB')",
+			"CREATE TABLE tt (tn tk, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO qt (id, pad) VALUES (id, pad)) TENANT KEY (tn)",
+		)
+		mustRun(t, p, t1,
+			"INSERT INTO tt (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+			"INSERT INTO tt (id, at, pad) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+			"INSERT INTO tt (id, at, pad) VALUES (3, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
+		)
+		resume()
+		n.tableTTL.WakeAll()
+		n.o.Executor.RunUntilQuiet()
+		d, f, ov := tableTTLCounts(n, "tt")
+		if d != 2 || f < 1 || ov == 0 {
+			t.Fatalf("empty 1 MiB tenant queue with 3x400 KiB rows: deleted=%d buffer_full=%d overdue=%v, want deleted=2 buffer_full>=1 overdue>0", d, f, ov)
+		}
+		w, err := n.Delivery().Subscribe(t.Context(), "qt", t1, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		for range 2 {
+			dl, err := w.Next(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := settleSQL(t, n, "ACK ON qt $p1", dl.Receipt, t1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.Close()
+		if _, err := clk.Advance(250 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		d, _, ov = tableTTLCounts(n, "tt")
+		if d != 3 || ov != 0 {
+			t.Fatalf("after tenant Queue ACK drained 2 events: deleted=%d overdue=%v, want deleted=3 overdue=0", d, ov)
+		}
+	})
+}
+
+func TestTableTTLBufferFullSplitPreservesSkipAndOverdue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		var logBuf bytes.Buffer
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop, Logger: logging.New(&logBuf, slog.LevelWarn)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(t.Context(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume := pauseBackgroundTasks(n.o.Executor)
+		pad700 := strings.Repeat("q", 700<<10)
+		pad400 := strings.Repeat("p", 400<<10)
+		older := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
+		mustRun(t, p, tenant.Key{},
+			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, colexp TIMESTAMP, keep BOOL, pad STRING, note STRING TTL (colexp) SET 'expanded', PRIMARY KEY (id), CHECK (keep OR note <> 'expanded'), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"EMIT INTO jobs (id, pad) VALUES (99, '"+pad700+"')",
+			"INSERT INTO a (id, at, colexp, keep, pad, note) VALUES (1, TIMESTAMP '2999-01-01T00:00:00Z', TIMESTAMP '1990-01-01T00:00:00Z', false, 'x', 'init')",
+			"INSERT INTO a (id, at, colexp, keep, pad, note) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', TIMESTAMP '2999-01-01T00:00:00Z', true, '"+pad400+"', 'ok')",
+			"INSERT INTO a (id, at, colexp, keep, pad, note) VALUES (3, TIMESTAMP '1999-01-01T00:00:00Z', TIMESTAMP '2999-01-01T00:00:00Z', true, '"+pad400+"', 'ok')",
+		)
+		resume()
+		n.tableTTL.WakeAll()
+		n.o.Executor.RunUntilQuiet()
+
+		var gotCheckSkip, gotFullSkip uint64
+		var gotOverdue time.Duration
+		for _, m := range n.tableTTL.Metrics() {
+			if m.TableName == "a" {
+				gotCheckSkip += m.SkippedRows[metrics.TableTTLSkipCheckViolation]
+				gotFullSkip += m.SkippedRows[metrics.TableTTLSkipBufferFull]
+				if m.OldestOverdue > gotOverdue {
+					gotOverdue = m.OldestOverdue
+				}
+			}
+		}
+		wantOverdue := clk.Now().UTC().Truncate(time.Microsecond).Sub(older)
+		if gotCheckSkip != 1 || gotFullSkip < 1 {
+			t.Fatalf("skips: check_violation=%d buffer_full=%d (metrics=%+v logs=%q), want check_violation=1 buffer_full>=1", gotCheckSkip, gotFullSkip, n.tableTTL.Metrics(), logBuf.String())
+		}
+		if gotOverdue != wantOverdue {
+			t.Fatalf("oldest_overdue = %v, want %v", gotOverdue, wantOverdue)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "table_ttl_row_skipped") || !strings.Contains(logs, "check_violation") {
+			t.Fatalf("warn logs = %q, want table_ttl_row_skipped for check_violation", logs)
+		}
+	})
+}
+
+func TestTableTTLBufferFullSplitPreservesFutureDeadlineOnACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(t.Context(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pad700 := strings.Repeat("q", 700<<10)
+		pad400 := strings.Repeat("p", 400<<10)
+		due := clk.Now().UTC().Truncate(time.Microsecond).Add(10 * time.Second)
+		mustRun(t, p, tenant.Key{},
+			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"EMIT INTO jobs (id, pad) VALUES (99, '"+pad700+"')",
+		)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddCredits(1); err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		dl, err := w.Next(t.Context())
+		if err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		resume := pauseBackgroundTasks(n.o.Executor)
+		mustRun(t, p, tenant.Key{},
+			"INSERT INTO a (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad400+"')",
+			"INSERT INTO a (id, at, pad) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad400+"')",
+			fmt.Sprintf("INSERT INTO a (id, at, pad) VALUES (3, TIMESTAMP '%s', 'ok')", due.Format(time.RFC3339Nano)),
+		)
+		// Applies read n.tableTTL from their own goroutines.
+		synctest.Wait()
+		if err := n.tableTTL.Close(); err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		cfg := tableTTLConfig(n, p)
+		origExec := cfg.ExecuteTTLChunk
+		var acked atomic.Bool
+		cfg.ExecuteTTLChunk = func(ctx context.Context, shardID ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+			out, oerr := origExec(ctx, shardID, req)
+			if oerr != nil {
+				return out, oerr
+			}
+			if bf, ok := out.(queryprocessor.TTLChunkBufferFull); ok && len(bf.AppliedPKs) >= 2 && acked.CompareAndSwap(false, true) {
+				if aerr := settleSQL(t, n, "ACK ON jobs $p1", dl.Receipt, tenant.Key{}); aerr != nil {
+					return nil, aerr
+				}
+			}
+			return out, nil
+		}
+		r := newTableTTLShell(n)
+		n.tableTTL = r
+		r.Start(cfg)
+		resume()
+		n.o.Executor.RunUntilQuiet()
+		w.Close()
+
+		if !acked.Load() {
+			t.Fatal("expected multi-row TTLChunkBufferFull to trigger concurrent queue ACK")
+		}
+		d, f, ov := tableTTLCounts(n, "a")
+		if d != 2 || f != 0 || ov != 0 {
+			t.Fatalf("after concurrent ACK split commit: deleted=%d buffer_full=%d overdue=%v, want deleted=2 buffer_full=0 overdue=0", d, f, ov)
+		}
+		if _, err := clk.Advance(15 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		d, _, ov = tableTTLCounts(n, "a")
+		if d != 3 || ov != 0 {
+			t.Fatalf("after future deadline elapsed: deleted=%d overdue=%v, want deleted=3 overdue=0", d, ov)
 		}
 	})
 }

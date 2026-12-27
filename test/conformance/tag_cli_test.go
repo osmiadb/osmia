@@ -61,8 +61,8 @@ func TestTagCLIAndRPCValidationAndReplay(t *testing.T) {
 		t.Fatalf("Query with valid tag receive failed: %v", err)
 	}
 	job, err = cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE tag_t ADD ON DELETE EMIT INTO tag_q (id) VALUES (id)", Tag: "app.job"})
-	if got := record(t, "StartJob", job, err); got.code != connect.CodeUnimplemented || got.reason != "" {
-		t.Fatalf("StartJob with valid tag = %+v, want UNIMPLEMENTED", got)
+	if got := record(t, "StartJob", job, err); got.code != 0 || got.reason != "" {
+		t.Fatalf("StartJob with valid tag = %+v, want OK", got)
 	}
 
 	// Identical idempotency_key with different tags replays cleanly on

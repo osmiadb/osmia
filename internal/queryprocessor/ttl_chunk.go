@@ -71,10 +71,7 @@ type TTLChunkRequest struct {
 
 // TTLBlockedTarget identifies a hook target (and optional tenant) that returned
 // BUFFER_FULL or TENANT_QUOTA_EXCEEDED earlier in the current TTL pass.
-type TTLBlockedTarget struct {
-	Target string
-	Tenant opt.Val[keyspace.Tenant]
-}
+type TTLBlockedTarget = exec.TTLBlockedTarget
 
 // TTLChunkOutcome is the sealed outcome of running one table TTL chunk.
 type TTLChunkOutcome interface {
@@ -142,9 +139,18 @@ type TTLChunkTooLarge struct {
 }
 
 // TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
-// TENANT_QUOTA_EXCEEDED.
+// TENANT_QUOTA_EXCEEDED. AppliedPKs, LastPK, and ReachedEnd let the runner
+// split multi-row chunks down to one row before marking Blocked full; Skipped,
+// OldestOverdue, and NextFutureDeadline preserve observations from the
+// rejected scan when the runner splits instead of rebuilding the same range.
 type TTLChunkBufferFull struct {
-	Blocked TTLBlockedTarget
+	Blocked            TTLBlockedTarget
+	AppliedPKs         [][]byte
+	Skipped            []exec.TTLSkippedRow
+	OldestOverdue      opt.Val[time.Time]
+	NextFutureDeadline opt.Val[time.Time]
+	LastPK             opt.Val[[]byte]
+	ReachedEnd         bool
 }
 
 func (TTLChunkCommitted) ttlChunkOutcome()      {}
@@ -218,9 +224,8 @@ func shardOwnsTable(p *Processor, shardID ids.ShardID, t *catalog.Table) bool {
 }
 
 // ListShardTTLTables returns every live table owned by shardID that declares a
-// row TTL or at least one public column TTL (excluding tables with delete hooks
-// until delete-hook execution is wired). It reads locally applied state without
-// opening a foreground snapshot.
+// row TTL or at least one public column TTL. It reads locally applied state
+// without opening a foreground snapshot.
 func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.ShardID) ([]TTLTableTarget, error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -242,7 +247,7 @@ func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.Shard
 			return derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 || !shardOwnsTable(p, shardID, tbl) {
+		if !isTbl || !tableHasTTL(tbl) || !shardOwnsTable(p, shardID, tbl) {
 			return nil
 		}
 		sn, on, found, nerr := catScan.ObjectValidNamesByID(catalog.KindTable, id)
@@ -357,7 +362,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+		if !isTbl || !tableHasTTL(tbl) {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -394,7 +399,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+	if !isTbl || !tableHasTTL(tbl) {
 		return TTLChunkTableGone{}, nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, req.TableID)
@@ -420,7 +425,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	selPlan, updPlan, opts, err := buildTTLPlans(tx, tbl, schemaName, tableName, tn, leaderNow, req)
+	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, leaderNow, req)
 	if err != nil {
 		return classifyTTLChunkErr(err)
 	}
@@ -522,22 +527,24 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return TTLChunkFenced{}, nil
 		}
 		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-			switch ttlCommitErrClasses.Get(de.Reason()) {
+			errClass := ttlCommitErrClasses.Get(de.Reason())
+			peekAfterReject := func() (opt.Val[time.Time], TTLChunkOutcome, error) {
+				if !chunkRes.UsedIndex || !chunkRes.ReachedEnd {
+					return nextFuture, nil, nil
+				}
+				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nextFuture)
+			}
+			switch errClass {
 			case ttlCommitErrDiskFull:
 				return TTLChunkHeld{DiskFull: true}, nil
 			case ttlCommitErrSizeLimit:
 				if lim, _ := de.Value(reasons.MetadataLimit); lim == "shared_data_size" {
-					nf := nextFuture
-					if chunkRes.UsedIndex && chunkRes.ReachedEnd {
-						var failOut TTLChunkOutcome
-						var perr error
-						nf, failOut, perr = c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nf)
-						if perr != nil {
-							return nil, perr
-						}
-						if failOut != nil {
-							return failOut, nil
-						}
+					nf, failOut, perr := peekAfterReject()
+					if perr != nil {
+						return nil, perr
+					}
+					if failOut != nil {
+						return failOut, nil
 					}
 					return TTLChunkSharedDataSize{
 						Applied:            chunkRes.Applied,
@@ -548,16 +555,28 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 						ReachedEnd:         chunkRes.ReachedEnd,
 					}, nil
 				}
-			case ttlCommitErrBufferFull:
-				target, _ := de.Value(reasons.MetadataObjectName)
-				return TTLChunkBufferFull{Blocked: TTLBlockedTarget{Target: target}}, nil
-			case ttlCommitErrTenantQuota:
+			case ttlCommitErrBufferFull, ttlCommitErrTenantQuota:
 				target, _ := de.Value(reasons.MetadataObjectName)
 				tnOpt := opt.None[keyspace.Tenant]()
-				if ktn.HasTenant() {
+				if errClass == ttlCommitErrTenantQuota && ktn.HasTenant() {
 					tnOpt = opt.Some(ktn)
 				}
-				return TTLChunkBufferFull{Blocked: TTLBlockedTarget{Target: target, Tenant: tnOpt}}, nil
+				nf, failOut, perr := peekAfterReject()
+				if perr != nil {
+					return nil, perr
+				}
+				if failOut != nil {
+					return failOut, nil
+				}
+				return TTLChunkBufferFull{
+					Blocked:            TTLBlockedTarget{Target: target, Tenant: tnOpt},
+					AppliedPKs:         appliedPKsOf(chunkRes.Applied),
+					Skipped:            chunkRes.Skipped,
+					OldestOverdue:      chunkRes.OldestOverdue,
+					NextFutureDeadline: nf,
+					LastPK:             chunkRes.LastPK,
+					ReachedEnd:         chunkRes.ReachedEnd,
+				}, nil
 			case ttlCommitErrOther:
 			}
 		}
@@ -588,12 +607,24 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	}
 }
 
+func appliedPKsOf(applied []exec.TTLAppliedRow) [][]byte {
+	if len(applied) == 0 {
+		return nil
+	}
+	pks := make([][]byte, len(applied))
+	for i, row := range applied {
+		pks[i] = row.PK
+	}
+	return pks
+}
+
 func formatTTLTimestampLiteral(t time.Time) string {
 	return "TIMESTAMP '" + t.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.000000Z") + "'"
 }
 
 func buildTTLPlans(
 	tx exec.Txn,
+	scan catalog.Scan,
 	tbl *catalog.Table,
 	schemaName, tableName string,
 	tn tenant.Key,
@@ -653,8 +684,12 @@ func buildTTLPlans(
 	if perr != nil {
 		return nil, nil, exec.TTLChunkOptions{}, perr
 	}
-	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog()}
+	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog(), Scan: scan}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
+	deleteHooks, err := bind.CompileDeleteHooks(cat, tbl, schemaName+"."+tableName, false)
+	if err != nil {
+		return nil, nil, exec.TTLChunkOptions{}, err
+	}
 	boundSel, err := bind.Bind(parsedSel, cat, bReq)
 	if err != nil {
 		return nil, nil, exec.TTLChunkOptions{}, err
@@ -699,6 +734,8 @@ func buildTTLPlans(
 		MaxScanRows:          req.MaxScanRows,
 		AfterPK:              req.AfterPK,
 		OnlyPKs:              onlyPKs,
+		DeleteHooks:          deleteHooks,
+		BlockedTargets:       req.BlockedTargets,
 		ExpireBeforeDeadline: testport.Enabled && testport.Defect(testport.DefectTableTTLExpireBeforeDeadline),
 	}
 	return selPlan, updPlan, opts, nil
@@ -740,7 +777,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+		if !isTbl || !tableHasTTL(tbl) {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -755,7 +792,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 		return opt.None[time.Time](), err
 	}
 	tbl, isTbl := d.(*catalog.Table)
-	if !isTbl || !tableHasTTL(tbl) || len(tbl.OnDeleteEmits) > 0 {
+	if !isTbl || !tableHasTTL(tbl) {
 		return opt.None[time.Time](), nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, tableID)

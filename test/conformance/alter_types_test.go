@@ -35,9 +35,6 @@ func wantDependent(objectType, name string) failure {
 	return failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": objectType, "objectName": name}}
 }
 
-// unimplemented is the failure of a request that this server does not run.
-var unimplemented = failure{code: connect.CodeUnimplemented}
-
 // SET DATA TYPE ends at once for the changes that keep the stored values:
 // a column allows NULL, and a DECIMAL gets more digits. The rows keep their
 // values, and the index keeps finding them. A link that the statement drops

@@ -50,8 +50,7 @@ func queryRowsMapReq(t *testing.T, cl *client, req *osmiav1.QueryRequest) (outco
 // global START JOB { UPDATE | DELETE } end-to-end: $name redaction in
 // system.jobs, OPTIONAL bindings, dry_run, idempotency replay, 1 MiB params
 // cap, (tenant, table_id) slot conflict, ControlJob transitions and scoping,
-// FENCE/RESUME/KILL, DROP CASCADE, PURGE TENANT, and fail-closed
-// UNIMPLEMENTED gates.
+// FENCE/RESUME/KILL, DROP CASCADE, and PURGE TENANT.
 func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -79,16 +78,6 @@ func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 				sqlStep("INSERT INTO dj_g (id, note) VALUES (1, 'g1'), (2, 'g2'), (3, 'g3')"),
 				sqlStep("INSERT INTO dj_ref (id) VALUES (1), (3)"),
 			)
-
-			// Fail-closed gate: ON DELETE EMIT INTO hooks remain UNIMPLEMENTED.
-			for _, unimpl := range []string{
-				"START JOB DELETE FROM dj_hook",
-			} {
-				out, _, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{Sql: unimpl})
-				if out.code != connect.CodeUnimplemented {
-					t.Fatalf("%s = %+v, want UNIMPLEMENTED", unimpl, out)
-				}
-			}
 
 			// dry_run rejects idempotency_key; dry_run without key registers nothing.
 			out, _, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{

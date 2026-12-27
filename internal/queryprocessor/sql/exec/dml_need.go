@@ -24,6 +24,9 @@ func readNeed(s *plan.Scan, env *bind.Env) codec.Need {
 
 func addDeleteHookReads(nb *codec.NeedBuilder, def *catalog.Table, hooks []bind.DeleteHook) {
 	for _, h := range hooks {
+		if tf, ok := h.TenantFill.Get(); ok {
+			nb.Value(int(tf.Src))
+		}
 		for _, cid := range h.SourceReads {
 			if pos, ok := def.ColumnIndex(cid); ok {
 				nb.Value(int(pos))

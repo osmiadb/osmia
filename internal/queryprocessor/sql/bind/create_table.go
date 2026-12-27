@@ -111,9 +111,6 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 	if err := checkTenantKeyColumnDef(s.Columns, s.TenantKey, full); err != nil {
 		return nil, err
 	}
-	if len(s.OnDeleteEmits) > 0 && hasDeclaredTTL(s) {
-		return nil, notBuilt(dberr.Sprintf("this server does not build a table with both TTL and ON DELETE EMIT INTO delete hooks"))
-	}
 	t.Shared = s.Scope == syntax.ScopeShared
 	if err := b.declaredColumns(&t.ColumnSchema, s.Columns, full); err != nil {
 		return nil, err
@@ -225,10 +222,6 @@ func checkTenantKeyColumnDef(cols []*syntax.ColumnDef, key *syntax.Ident, full s
 		}
 	}
 	return nil
-}
-
-func hasDeclaredTTL(s *syntax.CreateTable) bool {
-	return len(s.InTupleTTLs) > 0 || slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil })
 }
 
 // tableStep binds a part of the definition of the table that the statement

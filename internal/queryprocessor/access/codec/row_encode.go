@@ -50,6 +50,7 @@ func hasWriteTypePending(def *catalog.Table) bool {
 			AddUnique:           func(catalog.PendingAddUnique) bool { return false },
 			AddCheck:            func(catalog.PendingAddCheck) bool { return false },
 			AddLink:             func(catalog.PendingAddLink) bool { return false },
+			AddOnDelete:         func(catalog.PendingAddOnDelete) bool { return false },
 			SetNotNull:          func(catalog.PendingSetNotNull) bool { return true },
 			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) bool { return true },
 			BackfillColumn:      func(catalog.PendingBackfillColumn) bool { return false },

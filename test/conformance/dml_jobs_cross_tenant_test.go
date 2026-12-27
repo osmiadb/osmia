@@ -34,8 +34,7 @@ func waitCrossTenantJobState(t *testing.T, cl *client, jobID, want string) map[s
 }
 
 // TestCrossTenantDMLJobLifecycleAndRules verifies START JOB CROSS TENANT
-// { UPDATE | DELETE } end-to-end: fail-closed UNIMPLEMENTED gates, $name
-// redaction, subquery/SHARED reads, DDL/DML slot separation, single-tenant vs
+// { UPDATE | DELETE } end-to-end: $name redaction, subquery/SHARED reads, DDL/DML slot separation, single-tenant vs
 // cross-tenant mutual exclusion, FENCE failure with failed_tenant* cleared on
 // RESUME, PAUSE/RESUME/KILL, and DROP TABLE CASCADE processed_rows folding.
 func TestCrossTenantDMLJobLifecycleAndRules(t *testing.T) {
@@ -61,16 +60,6 @@ func TestCrossTenantDMLJobLifecycleAndRules(t *testing.T) {
 					sqlStep("INSERT INTO ct_t (id, note, flag) VALUES (1, 'old1', 0), (2, 'old2', 0), (3, 'keep', 1)"),
 					sqlStep("INSERT INTO ct_ref (id) VALUES (1)"),
 				)
-			}
-
-			// Fail-closed gate: ON DELETE EMIT INTO hooks remain UNIMPLEMENTED.
-			for _, unimpl := range []string{
-				"START JOB CROSS TENANT DELETE FROM ct_hook",
-			} {
-				out, _, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{Sql: unimpl})
-				if out.code != connect.CodeUnimplemented {
-					t.Fatalf("%s = %+v, want UNIMPLEMENTED", unimpl, out)
-				}
 			}
 
 			// CROSS TENANT UPDATE with secret $n, OPTIONAL, same-tenant subquery, and SHARED table.

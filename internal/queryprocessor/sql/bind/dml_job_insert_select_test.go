@@ -229,8 +229,8 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 		{"cross tenant wrong col tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT tn2, id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 		{"cross tenant missing tenant scope rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 
-		// Fail-closed hook gate on destination table.
-		{"hooked destination unimplemented", "START JOB INSERT INTO public.g_hook (id, val) SELECT id, val FROM public.g_src", globalReq, reasons.Unimplemented},
+		// Hooked destination tables are allowed.
+		{"hooked destination allowed", "START JOB INSERT INTO public.g_hook (id, val) SELECT id, val FROM public.g_src", globalReq, reasons.Error{}},
 	}
 
 	for _, tc := range cases {
@@ -239,7 +239,7 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %q: %v", tc.sql, err)
 			}
-			_, berr := Bind(p, Catalog{Uses: pc, Reads: pc}, tc.req)
+			_, berr := Bind(p, Catalog{Uses: pc, Reads: pc, Scan: pc.scan}, tc.req)
 			if got := reasonOf(berr); got != tc.want {
 				t.Fatalf("Bind(%q) = %v (%v), want %v", tc.sql, berr, got.Reason(), tc.want.Reason())
 			}

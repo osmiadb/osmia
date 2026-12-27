@@ -977,11 +977,19 @@ func TestOnDeleteEmitsViewDynamicRenameAndVisibility(t *testing.T) {
 		ReferencedColumnIDs: []catalog.ColumnID{idCol},
 		Stage:               catalog.StagePublic,
 	})
-	_, _ = catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
+	stagedID, _ := catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
 		Name:   "h_staged",
 		Target: catalog.QueueTarget{ID: q.ID},
 		Stage:  catalog.StageWriteOnly,
 	})
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000bb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.PendingDDL = []catalog.PendingDDL{catalog.PendingAddOnDelete{
+		Header: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly},
+		HookID: stagedID,
+	}}
 	_, _ = catalog.AddOnDeleteEmit(tbl, catalog.OnDeleteEmit{
 		Name:        "_orig_queue_emit",
 		SystemNamed: true,

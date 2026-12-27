@@ -101,26 +101,6 @@ func TestOnDeleteEmitForegroundCreateAlterAndGates(t *testing.T) {
 	// START JOB DROP ON DELETE fails with INVALID_REQUEST.
 	cl.startJobFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"},
 		"START JOB ALTER TABLE new_tbl DROP ON DELETE h_new")
-	// START JOB ADD ON DELETE stays UNIMPLEMENTED.
-	cl.startJobFails(t, failure{code: connect.CodeUnimplemented},
-		"START JOB ALTER TABLE new_tbl ADD ON DELETE h_late EMIT INTO g_q (id) VALUES (id)")
-	// TTL + ON DELETE combinations stay UNIMPLEMENTED.
-	for _, sql := range []string{
-		"CREATE TABLE ttl_hook (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO g_q (id) VALUES (id))",
-		"CREATE TABLE cttl_hook (id INT64, at TIMESTAMP, note Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), ON DELETE EMIT INTO g_q (id) VALUES (id))",
-		"ALTER TABLE new_tbl SET TTL (NOW())",
-	} {
-		cl.execDDLFails(t, failure{code: connect.CodeUnimplemented}, sqlStep(sql))
-	}
-	// DML jobs on hooked tables stay UNIMPLEMENTED.
-	cl.execDDL(t, sqlStep("CREATE TABLE g_src (id INT64, note STRING, active BOOL, PRIMARY KEY (id))"))
-	for _, sql := range []string{
-		"START JOB DELETE FROM g_items WHERE id > 0",
-		"START JOB UPDATE g_items SET active = FALSE WHERE id > 0",
-		"START JOB INSERT INTO g_items (id, note, active) SELECT id, note, active FROM g_src",
-	} {
-		cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, sql)
-	}
 
 	// Privilege rules: CREATE TABLE / ADD ON DELETE require EMIT on target, while
 	// DELETE requires only DELETE on the table (not EMIT on the target).

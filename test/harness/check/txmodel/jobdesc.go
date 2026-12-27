@@ -331,6 +331,7 @@ func initialStageOfPending(p catalog.PendingDDL) catalog.SchemaStage {
 		AddUnique:           func(catalog.PendingAddUnique) catalog.SchemaStage { return catalog.StageDeleteOnly },
 		AddCheck:            func(catalog.PendingAddCheck) catalog.SchemaStage { return catalog.StageWriteOnly },
 		AddLink:             func(catalog.PendingAddLink) catalog.SchemaStage { return catalog.StageWriteOnly },
+		AddOnDelete:         func(catalog.PendingAddOnDelete) catalog.SchemaStage { return catalog.StageWriteOnly },
 		SetNotNull:          func(catalog.PendingSetNotNull) catalog.SchemaStage { return catalog.StageWriteOnly },
 		SetColumnTenantType: func(catalog.PendingSetColumnTenantType) catalog.SchemaStage { return catalog.StageWriteOnly },
 		BackfillColumn:      func(catalog.PendingBackfillColumn) catalog.SchemaStage { return catalog.StageDeleteOnly },
@@ -343,12 +344,14 @@ func checkRegisterMaxIDs(oldTbl, undone *catalog.Table, p catalog.PendingDDL, wh
 	dIdx := int64(undone.MaxIndexID) - int64(oldTbl.MaxIndexID)
 	dCon := int64(undone.MaxConstraintID) - int64(oldTbl.MaxConstraintID)
 	dLnk := int64(undone.MaxLinkID) - int64(oldTbl.MaxLinkID)
-	wantCol, wantIdx, wantCon, wantLnk := int64(0), int64(0), int64(0), int64(0)
+	dHook := int64(undone.MaxDeleteHookID) - int64(oldTbl.MaxDeleteHookID)
+	wantCol, wantIdx, wantCon, wantLnk, wantHook := int64(0), int64(0), int64(0), int64(0), int64(0)
 	catalog.MatchPendingDDL(p, catalog.PendingDDLCases[struct{}]{
 		AddIndex:            func(catalog.PendingAddIndex) struct{} { wantIdx = 1; return struct{}{} },
 		AddUnique:           func(catalog.PendingAddUnique) struct{} { wantCon = 1; return struct{}{} },
 		AddCheck:            func(catalog.PendingAddCheck) struct{} { wantCon = 1; return struct{}{} },
 		AddLink:             func(catalog.PendingAddLink) struct{} { wantLnk = 1; return struct{}{} },
+		AddOnDelete:         func(catalog.PendingAddOnDelete) struct{} { wantHook = 1; return struct{}{} },
 		SetNotNull:          func(catalog.PendingSetNotNull) struct{} { return struct{}{} },
 		SetColumnTenantType: func(catalog.PendingSetColumnTenantType) struct{} { return struct{}{} },
 		BackfillColumn:      func(catalog.PendingBackfillColumn) struct{} { wantCol = 1; return struct{}{} },
@@ -363,7 +366,7 @@ func checkRegisterMaxIDs(oldTbl, undone *catalog.Table, p catalog.PendingDDL, wh
 			return struct{}{}
 		},
 	})
-	if dCol != wantCol || dIdx != wantIdx || dCon != wantCon || dLnk != wantLnk {
-		add("TX-2", "%s changed Max*ID deltas to (col=%d idx=%d con=%d lnk=%d), want (col=%d idx=%d con=%d lnk=%d)", what, dCol, dIdx, dCon, dLnk, wantCol, wantIdx, wantCon, wantLnk)
+	if dCol != wantCol || dIdx != wantIdx || dCon != wantCon || dLnk != wantLnk || dHook != wantHook {
+		add("TX-2", "%s changed Max*ID deltas to (col=%d idx=%d con=%d lnk=%d hook=%d), want (col=%d idx=%d con=%d lnk=%d hook=%d)", what, dCol, dIdx, dCon, dLnk, dHook, wantCol, wantIdx, wantCon, wantLnk, wantHook)
 	}
 }

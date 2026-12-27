@@ -194,14 +194,6 @@ func TestDMLJobRegistrationLimitsSlotsAndStatementLeakProtection(t *testing.T) {
 	}
 	ktn := keyspaceTenantOf(tn)
 
-	// Fail-closed gates: ON DELETE EMIT INTO hooks remain UNIMPLEMENTED.
-	for name, sql := range map[string]string{
-		"on delete emits": "START JOB DELETE FROM src_hook",
-	} {
-		_, _, ferr := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Cap: internalcap.MintLoopbackJob()}, nil)
-		wantReason(t, "fail-closed "+name, ferr, reasons.Unimplemented)
-	}
-
 	// Statement validation rejections.
 	for name, sql := range map[string]string{
 		"subquery reads target": "START JOB UPDATE gitems SET note = 'x' WHERE EXISTS (SELECT 1 FROM gitems AS g2 WHERE g2.id = gitems.id)",

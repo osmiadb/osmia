@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -165,8 +166,16 @@ func TestCascadeSourceOnlyAndAlterAddAndPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := tbl.Clone()
-	_, _ = catalog.AddOnDeleteEmit(next, catalog.OnDeleteEmit{Name: "h", Target: catalog.StreamTarget{ID: st.ID}, Stage: catalog.StageWriteOnly})
+	stagedID, _ := catalog.AddOnDeleteEmit(next, catalog.OnDeleteEmit{Name: "h", Target: catalog.StreamTarget{ID: st.ID}, Stage: catalog.StageWriteOnly})
 	_, _ = catalog.AddOnDeleteEmit(next, catalog.OnDeleteEmit{Name: "k", Target: catalog.QueueTarget{ID: q.ID}, Stage: catalog.StagePublic})
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000cc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.PendingDDL = []catalog.PendingDDL{catalog.PendingAddOnDelete{
+		Header: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly},
+		HookID: stagedID,
+	}}
 	if err := AlterTable(tx, tbl, next, "b.items", nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +185,7 @@ func TestCascadeSourceOnlyAndAlterAddAndPublish(t *testing.T) {
 	}
 	pub := next.Clone()
 	pub.OnDeleteEmits[0].Stage = catalog.StagePublic
+	pub.PendingDDL = nil
 	if err := AlterTable(tx, next, pub, "b.items", nil, nil); err != nil {
 		t.Fatal(err)
 	}

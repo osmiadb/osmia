@@ -56,6 +56,10 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 			Stage:               StagePublic,
 		},
 	}
+	tbl.PendingDDL = []PendingDDL{PendingAddOnDelete{
+		Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+		HookID: 1,
+	}}
 	tbl.DMLReservation = opt.Some(DMLSlotReservation{JobID: jid, StopSeq: 5, Paused: true})
 
 	enc, err := EncodeDescriptor(tbl)
@@ -237,24 +241,49 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		})
 	}
 
-	// DecodeDescriptor refuses PendingDdl op=13 (add_on_delete).
-	rawPending, err := marshal(&internalv1.Descriptor{
-		Kind: &internalv1.Descriptor_Table{
-			Table: &internalv1.TableDescriptor{
-				KeyVersion: uint32(KeyVersion1),
-				PendingDdl: []*internalv1.PendingDdl{{
-					JobId: func() []byte { b := jid.Bytes(); return b[:] }(),
-					Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
-					Op:    &internalv1.PendingDdl_AddOnDelete{AddOnDelete: &internalv1.PendingAddOnDelete{HookId: 1}},
-				}},
-			},
-		},
+	// PendingAddOnDelete round-trips when paired with a matching StageWriteOnly
+	// hook and is rejected when missing or mismatched.
+	woHookTbl := tbl.Clone()
+	woHookTbl.OnDeleteEmits = nil
+	woHookTbl.PendingDDL = nil
+	woHookID, err := AddOnDeleteEmit(woHookTbl, OnDeleteEmit{
+		Name:            "h_wo",
+		Target:          StreamTarget{ID: 70},
+		TargetColumnIDs: []ColumnID{1},
+		Values:          []Expression{{SQL: "id"}},
+		Stage:           StageWriteOnly,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeDescriptor(tbl.ID, rawPending); err == nil {
-		t.Error("DecodeDescriptor unexpectedly accepted PendingAddOnDelete op=13")
+	woHookTbl.PendingDDL = []PendingDDL{PendingAddOnDelete{
+		Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+		HookID: woHookID,
+	}}
+	rawPending, err := EncodeDescriptor(woHookTbl)
+	if err != nil {
+		t.Fatalf("EncodeDescriptor PendingAddOnDelete: %v", err)
+	}
+	decPending, err := DecodeDescriptor(woHookTbl.ID, rawPending)
+	if err != nil {
+		t.Fatalf("DecodeDescriptor PendingAddOnDelete: %v", err)
+	}
+	if !reflect.DeepEqual(decPending.(*Table).PendingDDL, woHookTbl.PendingDDL) {
+		t.Fatalf("PendingAddOnDelete round-trip mismatch: got %#v want %#v", decPending.(*Table).PendingDDL, woHookTbl.PendingDDL)
+	}
+	badPending := woHookTbl.Clone()
+	badPending.OnDeleteEmits[0].Stage = StagePublic
+	if _, err := EncodeDescriptor(badPending); err == nil {
+		t.Error("EncodeDescriptor accepted PendingAddOnDelete referencing StagePublic hook")
+	}
+	missingPending := tbl.Clone()
+	missingPending.OnDeleteEmits = nil
+	missingPending.PendingDDL = []PendingDDL{PendingAddOnDelete{
+		Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+		HookID: 1,
+	}}
+	if _, err := EncodeDescriptor(missingPending); err == nil {
+		t.Error("EncodeDescriptor accepted PendingAddOnDelete referencing missing hook")
 	}
 }
 

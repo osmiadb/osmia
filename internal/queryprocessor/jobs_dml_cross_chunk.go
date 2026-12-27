@@ -130,12 +130,6 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
 			return DMLChunkStopped{}, nil
 		}
-		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
-			if cerr := closeS(); cerr != nil {
-				return nil, cerr
-			}
-			return failCrossTenantDMLJobWithBarrier(c, ctx, task.JobID, task.StopSeq, reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks", opt.None[jobfmt.JobTenantRef](), hooks.BeforeBarrier)
-		}
 	}
 	chunkParams, err := decodeDMLJobParams(payload.Params)
 	if err != nil {
@@ -589,9 +583,6 @@ func executeCrossTenantRowChunk(
 		if !hasRes || res.JobID != task.JobID || res.Paused || res.StopSeq != task.StopSeq {
 			return DMLChunkStopped{}, nil
 		}
-		if tid == dmlSpec.TargetTableID && len(tbl.OnDeleteEmits) > 0 {
-			return failAbort(opt.None[jobfmt.JobTenantRef](), reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-		}
 	}
 
 	rawProg, hasProg, err := tx.Get(nil, progKey)
@@ -786,9 +777,13 @@ func executeCrossTenantRowChunk(
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:
+		emitted, settled, purged := streamOpStats(req.StreamOps)
 		accum.setCommitted(commitResult{
 			commitTime: ans.CommitTime,
 			writeBytes: uint64(max(0, txAcct.Writes())),
+			emitted:    emitted,
+			settled:    settled,
+			purged:     purged,
 		})
 		accum.finishOutcome(p.stats, tn, TenantTxCommitted)
 		p.snapshots.Expire()

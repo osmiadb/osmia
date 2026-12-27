@@ -298,11 +298,6 @@ func startCrossTenantDMLJobOnce(
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	if len(targetTbl.Def.OnDeleteEmits) > 0 {
-		err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
 	if err := checkMetaUnfinishedJobLimit(tx); err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -368,11 +363,6 @@ func startCrossTenantDMLJobOnce(
 		liveTbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {
 			return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tid, desc))
-		}
-		if tid == targetTableID && len(liveTbl.OnDeleteEmits) > 0 {
-			err := dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-			recordOutcome(err, nil)
-			return StartJobResult{}, TxMeta{}, err
 		}
 		liveTables[tid] = liveTbl
 	}

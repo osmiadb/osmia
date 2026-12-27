@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
@@ -94,7 +95,9 @@ func (d *tableDML) chunkSpan(t codec.Table, afterPK opt.Val[[]byte]) (startKey, 
 }
 
 // scanChunkRows calls onMatch with each row of the next chunk for which where
-// holds, decoded for the columns that need requests.
+// holds, decoded for the columns that need requests. onMatch returns the
+// row write estimate (scaled by writeFactor), the unscaled event emit write
+// estimate, and the memory held for that row.
 func (d *tableDML) scanChunkRows(
 	src source.ScanSource,
 	lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error,
@@ -104,7 +107,7 @@ func (d *tableDML) scanChunkRows(
 	env *bind.Env,
 	opts DMLChunkOptions,
 	writeFactor int64,
-	onMatch func(old codec.KVRow, size int) (estWrite int64, heldBytes int64, err error),
+	onMatch func(old codec.KVRow, size int) (estWrite int64, emitWrite int64, heldBytes int64, err error),
 ) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
 	startKey, endKey, err := d.chunkSpan(t, opts.AfterPK)
 	if err != nil {
@@ -206,11 +209,11 @@ func (d *tableDML) scanChunkRows(
 					continue
 				}
 			}
-			est, held, merr := onMatch(old, int(cand.size))
+			est, emitEst, held, merr := onMatch(old, int(cand.size))
 			if merr != nil {
 				return opt.None[[]byte](), false, merr
 			}
-			writeBytes += est * writeFactor
+			writeBytes += est*writeFactor + emitEst
 			heldBytes += held
 		}
 		if hitWriteLimit {
@@ -233,9 +236,6 @@ func (d *tableDML) scanChunkRows(
 
 func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Update, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
-	if len(t.Def.OnDeleteEmits) > 0 {
-		return DMLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-	}
 	set := usedAssignments(p.Optional, env)
 	if len(set) == 0 {
 		return DMLChunkResult{}, dberr.New(reasons.InvalidRequest, "START JOB UPDATE cannot omit every OPTIONAL assignment of SET; send at least one assignment parameter")
@@ -249,24 +249,27 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 	)
 	need := updateNeed(p, set, t, env)
 	look := access.CellLookup(src, d.acct)
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
 		rw, err := rewriteRow(p, set, t, old, env, look)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
+		}
+		if err := d.validateDeleteHooks(p.Scan.Table, t, rw.next, env); err != nil {
+			return 0, 0, 0, err
 		}
 		if !rw.write {
-			return 0, 0, nil
+			return 0, 0, 0, nil
 		}
 		next, publicChanged := rw.next, rw.publicChanged
 		var rowRaises pendingRaises
 		if publicChanged {
 			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 		held := account.RowMemorySize(size, old.Values()) + account.RowMemorySize(next.Size(), next.Values)
 		if err := d.acct.Hold(held); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		pending.merge(rowRaises)
 		// The encode of next was the last reader of the raw fields, so
@@ -275,7 +278,7 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		if publicChanged {
 			changed++
 		}
-		return int64(size + next.Size()), int64(held), nil
+		return int64(size + next.Size()), 0, int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err
@@ -299,20 +302,34 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 
 func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Delete, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {
 	t := d.tables.table(p.Scan.Table.TableRef)
-	if len(t.Def.OnDeleteEmits) > 0 {
-		return DMLChunkResult{}, dberr.New(reasons.Unimplemented, "this server does not run DML jobs on tables with ON DELETE EMIT INTO hooks")
-	}
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
-	var removed []rowwrite.Change
+	var (
+		removed     []rowwrite.Change
+		stagedEmits []stagedDeleteHookEmit
+	)
 	need := deleteNeed(p, t, env)
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
 		held := account.RowMemorySize(size, old.Values())
 		if err := d.acct.Hold(held); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
+		}
+		var emitBytes int64
+		if len(p.Scan.Table.DeleteHooks) > 0 {
+			emits, eb, _, eerr := buildRowDeleteHookEvents(d.acct, d.lead, p.Scan.Table, t, old.Row(), d.tenant, env, nil)
+			if eerr != nil {
+				return 0, 0, 0, eerr
+			}
+			emitBytes = eb
+			if len(emits) > 0 {
+				if err := d.acct.Hold(int(emitBytes)); err != nil {
+					return 0, 0, 0, err
+				}
+				stagedEmits = append(stagedEmits, emits...)
+			}
 		}
 		// A removal encodes no row, so the chunk does not hold the raw fields.
 		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), N: len(removed)})
-		return int64(size), int64(held), nil
+		return int64(size), emitBytes, int64(held) + emitBytes, nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err
@@ -320,6 +337,12 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 	if len(removed) > 0 {
 		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the job removes", removed...); err != nil {
 			return DMLChunkResult{}, err
+		}
+		if len(p.Scan.Table.DeleteHooks) > 0 {
+			recordDeleteHookUses(d.uses, p.Scan.Table)
+			if err := stageDeleteHookEmits(d.events, d.precond, d.lead, stagedEmits, map[catalog.ObjectID]bool{}); err != nil {
+				return DMLChunkResult{}, err
+			}
 		}
 		d.paths.forget()
 		rowwrite.Wrote(d.tx, t)

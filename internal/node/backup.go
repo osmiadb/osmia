@@ -24,7 +24,11 @@ type nodeBackupHost struct {
 }
 
 func (h nodeBackupHost) DatabaseID() opt.Val[ids.DatabaseID] {
-	return h.n.DatabaseID()
+	dh, ok := h.n.DatabaseHistory().Get()
+	if !ok {
+		return opt.None[ids.DatabaseID]()
+	}
+	return opt.Some(dh.DatabaseID())
 }
 
 func (h nodeBackupHost) ShardIDs() []ids.ShardID {

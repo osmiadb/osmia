@@ -72,7 +72,7 @@ func compileCompletedPage(t *testing.T, c eventsCatalog, tn tenant.Key, sql stri
 	if got := sel.Page.KeyOrder != plan.NoKeyOrder; got != wantKeyOrder {
 		t.Fatalf("plan of %q key_ordered = %v, want %v", sql, got, wantKeyOrder)
 	}
-	return p, QueryFingerprint(parsed, nil, tn)
+	return p, QueryFingerprint(testDatabaseHistory(), parsed, nil, tn)
 }
 
 func TestCompletedPagesForwardBackwardCutoffAndHeap(t *testing.T) {

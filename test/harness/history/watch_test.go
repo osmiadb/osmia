@@ -14,13 +14,17 @@ import (
 )
 
 func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
-	dbID, err := ids.DatabaseIDFromBytes([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	dbHist, err := ids.NewDatabaseHistory(
+		mustTestDatabaseID(t, "019512ef-0000-7000-8000-000000000001"),
+		2,
+		mustTestHistoryID(t, "0123456789abcdef0123456789abcdef"),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rawWM1, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  keyspace.ForTenant(1, "t0"),
+		DatabaseHistory: dbHist,
+		Partition:       keyspace.ForTenant(1, "t0"),
 		Pos: watermark.Pos{
 			LSN:            12,
 			RefLSN:         opt.Some[logentry.LSN](7),
@@ -36,8 +40,8 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawWM2, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  keyspace.ForTenant(1, "t0"),
+		DatabaseHistory: dbHist,
+		Partition:       keyspace.ForTenant(1, "t0"),
 		Pos: watermark.Pos{
 			LSN:            14,
 			RefLSN:         opt.Some[logentry.LSN](7),
@@ -170,7 +174,7 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 	if inv.Protocol != WatchProtocolGRPC || inv.AfterWatermarkRaw != opt.Some(rawWM1) {
 		t.Fatalf("invoke mismatch: %+v", inv)
 	}
-	if aw, has := inv.AfterWatermark.Get(); !has || aw.LSN != 12 || aw.RefLSN != opt.Some[logentry.LSN](7) || aw.TenantID != "t0" {
+	if aw, has := inv.AfterWatermark.Get(); !has || aw.DatabaseID != dbHist.DatabaseID() || aw.HistoryNumber != 2 || aw.HistoryID != "0123456789abcdef0123456789abcdef" || aw.LSN != 12 || aw.RefLSN != opt.Some[logentry.LSN](7) || aw.TenantID != "t0" {
 		t.Fatalf("decoded after_watermark mismatch: (%+v, %t)", aw, has)
 	}
 	if gotRead, ok := got[4].Kind.(WatermarkReadRecord); !ok || gotRead.Method != MethodQuery || gotRead.Protocol != WatchProtocolHTTPJSON {
@@ -214,4 +218,22 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"seq":0,"prefix_mark":1,"kind":"watch_invoke","protocol":"udp","sql":"SELECT 1"}`), &bad); err == nil {
 		t.Fatal("expected error for invalid protocol in WatchRecord")
 	}
+}
+
+func mustTestDatabaseID(t *testing.T, s string) ids.DatabaseID {
+	t.Helper()
+	id, err := ids.ParseDatabaseID(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func mustTestHistoryID(t *testing.T, s string) ids.HistoryID {
+	t.Helper()
+	id, err := ids.ParseHistoryID(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

@@ -357,7 +357,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		ss := stmtStatsOf(p)
 		var firstTenant tenantTxAccum
 		firstTenant.beginAdmitted(0, time.Time{})
-		res, _, firstSample, err := executeWithBound(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound, ss, &firstTenant)
+		res, _, firstSample, err := executeWithBound(p.router, tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound, ss, &firstTenant)
 		if err != nil {
 			ss.emit(firstSample)
 			return nil, firstStepAuth{}, false, AtStep(0, err)

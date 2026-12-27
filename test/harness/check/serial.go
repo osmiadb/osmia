@@ -38,7 +38,10 @@ import (
 //
 // The server decides some values when it runs a statement: the object ID of
 // a new table, the id_counter, the LSN of an entry, and the leader time. The
-// serial run gets other such values than the run. So the checks compare the
+// serial run gets other such values than the run. A page_token is bound to
+// the database history of the server that issued it, so when a request passes
+// a page_token issued by an earlier step of the same request, the serial run
+// substitutes the token issued by its own server. So the checks compare the
 // tables by their names and the rows by their values, and leave out those
 // values, and the state digests, which hold them.
 //
@@ -216,11 +219,11 @@ func describeSerialError(s SerialStep) string {
 	return fmt.Sprintf("an error with the code %q: %s", s.Code, s.Error)
 }
 
-// serialLeftOut reports whether the serial run leaves out the statement sql:
+// SerialLeftOut reports whether the serial run leaves out the statement sql:
 // a CANCEL, an ACK, a NAK, or a TERM, whose receipt names an event of the
 // run, a REDRIVE, a delete from a DLQ, or a SEEK, whose results depend on
 // the deliveries of the run, or a read of a Stream or of the Consumers.
-func serialLeftOut(sql string) bool {
+func SerialLeftOut(sql string) bool {
 	p, err := syntax.Parse(sql)
 	if err != nil {
 		return false
@@ -294,13 +297,13 @@ func diffSerial(want, got *history.Response, req *history.Request) string {
 		if _, ok := req.Transaction(); ok {
 			keep = make([]bool, len(steps))
 			for j, st := range steps {
-				if !serialLeftOut(st.SQL) {
+				if !SerialLeftOut(st.SQL) {
 					keep[j] = true
 					kept = append(kept, st)
 				}
 			}
 		} else {
-			kept, keep = checkcore.ProjectSerialSteps(steps, serialLeftOut)
+			kept, keep = checkcore.ProjectSerialSteps(steps, SerialLeftOut)
 		}
 	}
 	w := &history.Response{}

@@ -68,7 +68,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	page, err := buildPageRequest(parsed, params, tn, pageSize, pageToken)
+	page, err := buildPageRequest(p.router, parsed, params, tn, pageSize, pageToken)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}

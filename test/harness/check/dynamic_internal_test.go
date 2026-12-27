@@ -513,7 +513,7 @@ func TestSerialStepProjectionRemapsAfterRemovedStepAndCommitPrelude(t *testing.T
 		{SQL: "SELECT k FROM t WHERE k = 1"},
 		{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("x"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(1, "k")}},
 	}
-	kept, keep := checkcore.ProjectSerialSteps(steps, serialLeftOut)
+	kept, keep := checkcore.ProjectSerialSteps(steps, SerialLeftOut)
 	if !slices.Equal(keep, []bool{false, true, true}) || len(kept) != 2 {
 		t.Fatalf("ProjectSerialSteps = (%v, %v), want 2 kept steps [false true true]", len(kept), keep)
 	}

@@ -261,19 +261,20 @@ func TestWatermarkRestoreAndCloneReplayReencoding(t *testing.T) {
 	// verbatim idempotency replay DB-ID re-encoding on both entry points.
 	verifyDiverged := func(t *testing.T, s *osmiaServer, batchReq *osmiav1.ExecuteTxRequest, wBatchOld string, txKey, wTxOld string, hasTx bool) {
 		t.Helper()
+		wantCause := map[string]string{"watermarkCause": "different_database"}
 		for _, ep := range entryPoints {
 			t.Run(string(ep), func(t *testing.T) {
 				cl := newClient(t, s, ep)
 
 				// Fresh reads and misses carrying W_old fail with WATERMARK_INVALID.
 				qGot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT v FROM items WHERE id = 1", MinWatermark: wBatchOld})
-				wantError(t, "Query with pre-history watermark", qGot, connect.CodeFailedPrecondition, "WATERMARK_INVALID", nil)
+				wantError(t, "Query with pre-history watermark", qGot, connect.CodeFailedPrecondition, "WATERMARK_INVALID", wantCause)
 
 				missReq := &osmiav1.ExecuteTxRequest{
 					Steps:        sqlSteps("SELECT v FROM items WHERE id = 1"),
 					MinWatermark: wBatchOld,
 				}
-				wantError(t, "ExecuteTx miss with pre-history watermark", cl.executeTx(t, missReq), connect.CodeFailedPrecondition, "WATERMARK_INVALID", nil)
+				wantError(t, "ExecuteTx miss with pre-history watermark", cl.executeTx(t, missReq), connect.CodeFailedPrecondition, "WATERMARK_INVALID", wantCause)
 
 				// Verbatim retry of the recorded ExecuteTx carrying W_old replays with a live DB-ID watermark.
 				rGot, rRes := cl.executeTxResponse(t, batchReq)
@@ -291,7 +292,7 @@ func TestWatermarkRestoreAndCloneReplayReencoding(t *testing.T) {
 
 				if ep == entryGRPC && hasTx {
 					bMissGot, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: wTxOld}))
-					checkFailure(t, "BeginTx miss with pre-history watermark", bMissGot, failure{connect.CodeFailedPrecondition, "WATERMARK_INVALID", map[string]string{}})
+					checkFailure(t, "BeginTx miss with pre-history watermark", bMissGot, failure{connect.CodeFailedPrecondition, "WATERMARK_INVALID", wantCause})
 
 					// Verbatim retry of BeginTx carrying W_old replays with a new live DB-ID watermark.
 					bReplay := cl.transaction(t)
@@ -423,4 +424,77 @@ func TestMode2SysviewMinWatermarkPermissionDeniedWins(t *testing.T) {
 	}
 	admGot, _ := adminCL.query(t, &osmiav1.QueryRequest{Sql: "SELECT name FROM system.tokens", MinWatermark: "not-a-watermark"})
 	wantError(t, "authorized Mode 2 system.tokens with min_watermark", admGot, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
+}
+
+func TestRestoreBeforeDDLRejectsOldCatalogVersionUntilReached(t *testing.T) {
+	parallel(t)
+	bdir := t.TempDir()
+	srcDir := t.TempDir()
+	t0, err := time.Parse(time.RFC3339, clockStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, ask := startBackupServer(t, srcDir, "file://"+bdir, nil, nil, true)
+	clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
+	cl := newClient(t, s, entryGRPC)
+
+	cl.execDDL(t, sqlStep("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+	cl.batch(t, sqlStep("INSERT INTO items (id) VALUES (1)"))
+	waitAllBasesPresent(t, bdir, 10)
+	clk.step(2 * time.Second)
+	tBeforeDDL := waitShippedPast(t, bdir, t0)
+
+	// Run a DDL after the restore cut so its catalog version exceeds the
+	// restored history's version.
+	clk.step(10 * time.Second)
+	oldVerGot, _, oldVerHeaders := cl.execTxWithHeaders(t, sqlBatch("CREATE TABLE later_t (id INT64, PRIMARY KEY (id))"))
+	if oldVerGot.code != 0 {
+		t.Fatalf("post-cut DDL = %v, want ok", oldVerGot)
+	}
+	oldCatVerNum := parseCatalogVersionHeader(t, "post-cut DDL", oldVerHeaders)
+	oldCatVer := oldVerHeaders[0]
+	clk.step(2 * time.Second)
+	waitShippedPast(t, bdir, tBeforeDDL.Add(5*time.Second))
+	if code := s.stop(t); code != 0 {
+		t.Fatalf("source server exit = %d, want 0", code)
+	}
+
+	rdir := filepath.Join(t.TempDir(), "restored")
+	r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", tBeforeDDL.Format(time.RFC3339Nano), "--data-dir", rdir}, nil, "")
+	if r.code != 0 {
+		t.Fatalf("restore exit = %d, stderr = %q", r.code, r.stderr)
+	}
+	rs, _ := startBackupServer(t, rdir, "file://"+t.TempDir(), nil, nil, false)
+	defer func() {
+		if code := rs.stop(t); code != 0 {
+			t.Fatalf("restored server exit = %d, want 0", code)
+		}
+	}()
+	rcl := newClient(t, rs, entryGRPC)
+
+	// Before the new history reaches oldCatVer, requests carrying it fail with INVALID_VALUE.
+	qBefore, _ := rcl.queryWithHeaders(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM items"}, oldCatVer)
+	if qBefore.code != connect.CodeInvalidArgument || qBefore.reason != "INVALID_VALUE" {
+		t.Fatalf("Query with lost catalog version %s = %v, want INVALID_VALUE", oldCatVer, qBefore)
+	}
+
+	// Once the new history reaches or passes oldCatVer, the call succeeds.
+	var reached uint64
+	for i := range 20 {
+		newVerGot, _, newVerHeaders := rcl.execTxWithHeaders(t, sqlBatch("CREATE TABLE new_t_"+string(rune('a'+i))+" (id INT64, PRIMARY KEY (id))"))
+		if newVerGot.code != 0 {
+			t.Fatalf("new history DDL %d = %v, want ok", i, newVerGot)
+		}
+		reached = parseCatalogVersionHeader(t, "new history DDL", newVerHeaders)
+		if reached >= oldCatVerNum {
+			break
+		}
+	}
+	if reached < oldCatVerNum {
+		t.Fatalf("new history catalog version %d did not reach %d", reached, oldCatVerNum)
+	}
+	qAfter, qRows := rcl.queryWithHeaders(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM items"}, oldCatVer)
+	if qAfter.code != 0 || len(qRows.GetRows()) != 1 {
+		t.Fatalf("Query with catalog version %s after new DDL = (%v, rows=%d), want ok with 1 row", oldCatVer, qAfter, len(qRows.GetRows()))
+	}
 }

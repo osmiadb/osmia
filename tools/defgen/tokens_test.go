@@ -95,7 +95,7 @@ func TestRejectsAnItemThatGivesAnIdentifierOfTheTableOfTokens(t *testing.T) {
 		},
 		{
 			name: "a reason that gives Table",
-			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "TABLE"`),
+			edit: edit(reasonsPath, `name: "RECEIPT_INVALID"`, `name: "TABLE"`),
 			want: "defs/reasons.txtpb: the reason TABLE gives the Go identifier Table, which the Go code of the list also gives",
 		},
 		{

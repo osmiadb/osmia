@@ -4,7 +4,7 @@
 // unpadded URL-safe base64 (base64.RawURLEncoding.Strict()):
 //
 //	[1B version = 1]
-//	[16B non-zero DatabaseID]
+//	[40B DatabaseHistory: 16B DatabaseID, 8B big-endian HistoryNumber, 16B HistoryID]
 //	[1B partitionFlag: 0x00 (NoTenant) | 0x01 (Tenant)]
 //	  when 0x01: [8B TenantTypeID][1B tenantIDLen (1..128)][ASCII tenant ID]
 //	[8B LSN]
@@ -13,14 +13,15 @@
 //	[8B ShardMapEpoch]
 //	[4B Castagnoli CRC-32C over all preceding bytes]
 //
-// The binary length ranges from 55 bytes (NoTenant) to 192 bytes (Tenant with
+// The binary length ranges from 79 bytes (NoTenant) to 216 bytes (Tenant with
 // a 128-byte ID), so the encoded string length never exceeds MaxEncodedBytes
-// (256 bytes).
+// (288 bytes).
 //
 // # Invariants
 //
-//   - Encode and Decode validate every field symmetrically: non-zero
-//     DatabaseID, partitionFlag in {0x00, 0x01}, TenantTypeID in
+//   - Encode and Decode validate every field symmetrically: valid
+//     DatabaseHistory (non-zero DatabaseID, HistoryNumber >= 1, and non-zero
+//     HistoryID), partitionFlag in {0x00, 0x01}, TenantTypeID in
 //     1..keyspace.MaxTenantTypeID-1 when Tenant is set, tenant ID length in
 //     1..128 with ASCII bytes in [a-zA-Z0-9._:-], hasRef in {0x00, 0x01} with
 //     RefLSN == 0 when hasRef == 0x00, exact payload length with no trailing
@@ -51,16 +52,16 @@ const (
 	MaxTenantIDBytes = 128
 
 	// MinBinaryBytes is the decoded length of a NoTenant watermark token.
-	MinBinaryBytes = 55
+	MinBinaryBytes = 79
 
 	// MaxBinaryBytes is the decoded length of a Tenant watermark token with a
 	// MaxTenantIDBytes tenant ID.
-	MaxBinaryBytes = 192
+	MaxBinaryBytes = 216
 
 	// MaxEncodedBytes is the maximum base64 length of a watermark token.
-	MaxEncodedBytes = 256
+	MaxEncodedBytes = 288
 
-	partitionOffset = 1 + ids.DatabaseIDSize
+	partitionOffset = 1 + ids.DatabaseHistorySize
 	tenantHeaderLen = 8 + 1 // TenantTypeID + tenantIDLen
 	fixedTailBytes  = 8 + 1 + 8 + 8 + 8 + 4
 
@@ -83,18 +84,18 @@ type decodeError string
 func (e decodeError) Error() string { return string(e) }
 
 const (
-	errZeroDatabaseID       decodeError = "watermark has zero database ID"
-	errInvalidPartitionFlag decodeError = "watermark has invalid partition flag"
-	errInvalidTenantTypeID  decodeError = "watermark has invalid tenant type ID"
-	errInvalidTenantIDLen   decodeError = "watermark has invalid tenant ID length"
-	errInvalidTenantIDByte  decodeError = "watermark has invalid tenant ID byte"
-	errInvalidLength        decodeError = "watermark has invalid encoded length"
-	errInvalidBase64        decodeError = "watermark has invalid base64 encoding"
-	errInvalidChecksum      decodeError = "watermark checksum mismatch"
-	errInvalidVersion       decodeError = "watermark has unsupported version"
-	errInvalidTrailingBytes decodeError = "watermark has unexpected binary length"
-	errInvalidRefFlag       decodeError = "watermark has invalid reference LSN flag"
-	errNonZeroAbsentRefLSN  decodeError = "watermark has non-zero reference LSN with absent flag"
+	errInvalidDatabaseHistory decodeError = "watermark has invalid database history"
+	errInvalidPartitionFlag   decodeError = "watermark has invalid partition flag"
+	errInvalidTenantTypeID    decodeError = "watermark has invalid tenant type ID"
+	errInvalidTenantIDLen     decodeError = "watermark has invalid tenant ID length"
+	errInvalidTenantIDByte    decodeError = "watermark has invalid tenant ID byte"
+	errInvalidLength          decodeError = "watermark has invalid encoded length"
+	errInvalidBase64          decodeError = "watermark has invalid base64 encoding"
+	errInvalidChecksum        decodeError = "watermark checksum mismatch"
+	errInvalidVersion         decodeError = "watermark has unsupported version"
+	errInvalidTrailingBytes   decodeError = "watermark has unexpected binary length"
+	errInvalidRefFlag         decodeError = "watermark has invalid reference LSN flag"
+	errNonZeroAbsentRefLSN    decodeError = "watermark has non-zero reference LSN with absent flag"
 )
 
 // Pos is the shard, optional RefKV, catalog, and ShardMap position carried by
@@ -108,27 +109,27 @@ type Pos struct {
 	ShardMapEpoch  ids.ShardMapEpoch
 }
 
-// Token holds the database identity, partition, and causal position encoded in
-// an opaque watermark string.
+// Token holds the database history identity, partition, and causal position
+// encoded in an opaque watermark string.
 //
 //exhaustruct:enforce
 type Token struct {
-	DatabaseID ids.DatabaseID
-	Partition  keyspace.Tenant
-	Pos        Pos
+	DatabaseHistory ids.DatabaseHistory
+	Partition       keyspace.Tenant
+	Pos             Pos
 }
 
 // Encode serializes tok into a canonical strict base64.RawURLEncoding string
 // of at most MaxEncodedBytes bytes.
 func Encode(tok Token) (string, error) {
-	dbBytes := tok.DatabaseID.Bytes()
-	if dbBytes == ([ids.DatabaseIDSize]byte{}) {
-		return "", errZeroDatabaseID
+	if err := tok.DatabaseHistory.Validate(); err != nil {
+		return "", errInvalidDatabaseHistory
 	}
+	histBytes := tok.DatabaseHistory.Bytes()
 
 	var raw [MaxBinaryBytes]byte
 	raw[0] = Version
-	copy(raw[1:partitionOffset], dbBytes[:])
+	copy(raw[1:partitionOffset], histBytes[:])
 	off := partitionOffset
 
 	if tok.Partition.HasTenant() {
@@ -219,9 +220,9 @@ func Decode(s string) (Token, error) {
 	if raw[0] != Version {
 		return Token{}, errInvalidVersion
 	}
-	dbID, err := ids.DatabaseIDFromBytes(raw[1:partitionOffset])
+	dbHistory, err := ids.DatabaseHistoryFromBytes(raw[1:partitionOffset])
 	if err != nil {
-		return Token{}, errZeroDatabaseID
+		return Token{}, errInvalidDatabaseHistory
 	}
 
 	off := partitionOffset
@@ -288,8 +289,8 @@ func Decode(s string) (Token, error) {
 	epoch := ids.ShardMapEpoch(binary.BigEndian.Uint64(raw[off : off+8]))
 
 	return Token{
-		DatabaseID: dbID,
-		Partition:  part,
+		DatabaseHistory: dbHistory,
+		Partition:       part,
 		Pos: Pos{
 			LSN:            lsn,
 			RefLSN:         refLSN,

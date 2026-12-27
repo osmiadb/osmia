@@ -152,7 +152,7 @@ func TestCrossLinkPageUsesColumnarPKs(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(parsed, nil, tenant.Key{})
+	fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 	runOne := func(pr *accesstest.Projection, token string) (res orderRun, mapLookups int) {
 		base := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: pr}, reverse: map[string]*bitmap.RoaringBitmap{}}
@@ -562,7 +562,7 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(parsed, nil, tnAlpha)
+	fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tnAlpha)
 
 	runOne := func(pr *accesstest.Projection, token string) (res orderRun, mapLookups int, looked []uint64) {
 		kv.tenant = tnAlpha
@@ -723,7 +723,7 @@ func TestCrossLinkOrderResidualWhere(t *testing.T) {
 		if sel.Page == nil || sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.CrossLinkOrder == nil || sel.Page.Scan.Bitmap.Exact {
 			t.Fatalf("expected non-exact CrossLinkOrder page plan, got %+v", sel.Page)
 		}
-		fp := QueryFingerprint(parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 		var fwd []int64
 		var lastPrev string
 		tok := ""

@@ -303,7 +303,7 @@ func runTenantPage(t *testing.T, kv *pageTestTxn, ten tenant.Key, sql string, re
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	p := plan.Build(bound.Statement)
-	req.Fingerprint = QueryFingerprint(parsed, nil, ten)
+	req.Fingerprint = QueryFingerprint(testDatabaseHistory(), parsed, nil, ten)
 	sink := &pageStreamSink{}
 	acct := account.NewRequest(t.Context(), ten, account.User).Transaction(func() error { return nil }).Statement()
 	tokens, err := StreamPage(Transactional(kv), acct, p, bind.Values(), &pageTestLeader{}, req, sink)

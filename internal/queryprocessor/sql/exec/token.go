@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -79,14 +80,15 @@ type decodedPageToken struct {
 
 // QueryFingerprint computes the 32-byte SHA-256 fingerprint of a SELECT (or
 // EXPLAIN <SELECT>, stripping the leading EXPLAIN) that
-// syntax.ParseCanonical parsed, from its canonical token stream, the named
-// parameters params of the request, and its tenant scope tn. It takes each
-// parameter of the statement with its state and value in params, in the
-// UTF-8 byte order of the names, so the order of the map does not count. A
-// parameter that params does not have is omitted, as a parameter with the
-// state ParamOmitted is, so the two give the same bytes. An omitted
-// parameter, NULL, and the empty STRING each give other bytes.
-func QueryFingerprint(parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.Key) [sha256.Size]byte {
+// syntax.ParseCanonical parsed, from the database history identity, its
+// canonical token stream, the named parameters params of the request, and its
+// tenant scope tn. It takes each parameter of the statement with its state
+// and value in params, in the UTF-8 byte order of the names, so the order of
+// the map does not count. A parameter that params does not have is omitted,
+// as a parameter with the state ParamOmitted is, so the two give the same
+// bytes. An omitted parameter, NULL, and the empty STRING each give other
+// bytes.
+func QueryFingerprint(history ids.DatabaseHistory, parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.Key) [sha256.Size]byte {
 	names := slices.Sorted(slices.Values(parsed.ParamNames))
 	buf := []byte{0xfe}
 	buf = binary.AppendUvarint(buf, uint64(len(names)))
@@ -102,14 +104,17 @@ func QueryFingerprint(parsed *syntax.Parsed, params map[string]bind.ParamSlot, t
 			buf = appendTypedValue(buf, slot.Value)
 		}
 	}
-	return fingerprint(parsed, buf, tn)
+	return fingerprint(history, parsed, buf, tn)
 }
 
-// fingerprint returns the SHA-256 of the canonical token stream of the
-// query of parsed, the encoded parameters params, and the tenant scope tn.
-func fingerprint(parsed *syntax.Parsed, params []byte, tn tenant.Key) [sha256.Size]byte {
+// fingerprint returns the SHA-256 of the database history identity, the
+// canonical token stream of the query of parsed, the encoded parameters
+// params, and the tenant scope tn.
+func fingerprint(history ids.DatabaseHistory, parsed *syntax.Parsed, params []byte, tn tenant.Key) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = io.WriteString(h, "osmia.page.v1\x00")
+	histBytes := history.Bytes()
+	_, _ = h.Write(histBytes[:])
 	_, _ = h.Write(parsed.Canonical)
 	buf := params
 	if id, ok := tn.Get(); ok {

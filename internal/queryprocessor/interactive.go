@@ -295,7 +295,7 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		return nil
 	}
 	ss := stmtStatsOf(p)
-	res, _, sample, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound, ss, ta)
+	res, _, sample, err := executeWithBound(p.router, tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound, ss, ta)
 	if err == nil {
 		err = hooks.After(changes)
 		if err == nil {

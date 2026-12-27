@@ -37,6 +37,8 @@ const (
 // without storing any server internal state.
 type DecodedWatermark struct {
 	DatabaseID         ids.DatabaseID        `json:"database_id"`
+	HistoryNumber      ids.HistoryNumber     `json:"history_number,omitzero"`
+	HistoryID          string                `json:"history_id,omitempty"`
 	PartitionHasTenant bool                  `json:"partition_has_tenant,omitzero"`
 	TenantTypeID       ids.TenantTypeID      `json:"tenant_type_id,omitzero"`
 	TenantID           string                `json:"tenant_id,omitempty"`
@@ -54,7 +56,9 @@ func DecodeWatchWatermark(raw string) (DecodedWatermark, error) {
 		return DecodedWatermark{}, err
 	}
 	dw := DecodedWatermark{
-		DatabaseID:     tok.DatabaseID,
+		DatabaseID:     tok.DatabaseHistory.DatabaseID(),
+		HistoryNumber:  tok.DatabaseHistory.Number(),
+		HistoryID:      tok.DatabaseHistory.HistoryID().String(),
 		LSN:            tok.Pos.LSN,
 		RefLSN:         tok.Pos.RefLSN,
 		CatalogVersion: tok.Pos.CatalogVersion,

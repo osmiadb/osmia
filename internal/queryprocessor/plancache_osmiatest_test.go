@@ -309,11 +309,11 @@ func runCached(t *testing.T, l *Processor, plans *plancache.Cache, tn tenant.Key
 	if err != nil {
 		t.Fatalf("parse %q: %v", c.step.SQL, err)
 	}
-	page, err := buildPageRequest(parsed, c.step.Params, tn, c.pageSize, "")
+	page, err := buildPageRequest(l.router, parsed, c.step.Params, tn, c.pageSize, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil)
+	res, err := execute(l.router, tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil)
 	out := cacheRun{err: errorText(err), reads: fmt.Sprintf("%+v", tx.Reads())}
 	if err == nil {
 		res.Complete = nil

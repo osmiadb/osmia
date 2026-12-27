@@ -18,13 +18,21 @@ import (
 
 var testCRC32C = crc32.MakeTable(crc32.Castagnoli)
 
-func mustDBID(t *testing.T, s string) ids.DatabaseID {
+func mustHistory(t testing.TB, dbText string, num ids.HistoryNumber, histText string) ids.DatabaseHistory {
 	t.Helper()
-	id, err := ids.ParseDatabaseID(s)
+	dbID, err := ids.ParseDatabaseID(dbText)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return id
+	hid, err := ids.ParseHistoryID(histText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, num, hid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dh
 }
 
 func sealRaw(raw []byte) string {
@@ -34,15 +42,15 @@ func sealRaw(raw []byte) string {
 	return base64.RawURLEncoding.Strict().EncodeToString(buf)
 }
 
-func mustMaxToken(t testing.TB, dbID ids.DatabaseID) (tenantID, encoded string) {
+func mustMaxToken(t testing.TB, dbHist ids.DatabaseHistory) (tenantID, encoded string) {
 	t.Helper()
 	tenantID = strings.Repeat("aZ0._:-", 18) + "ab"
 	if len(tenantID) != watermark.MaxTenantIDBytes {
 		t.Fatalf("len(tenantID) = %d, want %d", len(tenantID), watermark.MaxTenantIDBytes)
 	}
 	encoded, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  keyspace.ForTenant(keyspace.MaxTenantTypeID-1, tenantID),
+		DatabaseHistory: dbHist,
+		Partition:       keyspace.ForTenant(keyspace.MaxTenantTypeID-1, tenantID),
 		Pos: watermark.Pos{
 			LSN:            123456,
 			RefLSN:         opt.Some(logentry.LSN(789)),
@@ -60,7 +68,7 @@ func mustMaxToken(t testing.TB, dbID ids.DatabaseID) (tenantID, encoded string) 
 }
 
 func TestEncodeDecodeRoundTrip(t *testing.T) {
-	dbID := mustDBID(t, "019512ef-0000-7000-8000-000000000001")
+	dbHist := mustHistory(t, "019512ef-0000-7000-8000-000000000001", 7, "0123456789abcdef0123456789abcdef")
 	maxTenantID := strings.Repeat("aZ0._:-", 18) + "ab"
 	if len(maxTenantID) != watermark.MaxTenantIDBytes {
 		t.Fatalf("len(maxTenantID) = %d, want %d", len(maxTenantID), watermark.MaxTenantIDBytes)
@@ -73,8 +81,8 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		{
 			name: "no tenant no ref",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.NoTenant(),
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.NoTenant(),
 				Pos: watermark.Pos{
 					LSN:            0,
 					RefLSN:         opt.None[logentry.LSN](),
@@ -82,13 +90,13 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 					ShardMapEpoch:  0,
 				},
 			},
-			want: 74,
+			want: 106,
 		},
 		{
 			name: "no tenant with zero ref",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.NoTenant(),
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.NoTenant(),
 				Pos: watermark.Pos{
 					LSN:            42,
 					RefLSN:         opt.Some(logentry.LSN(0)),
@@ -96,13 +104,13 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 					ShardMapEpoch:  3,
 				},
 			},
-			want: 74,
+			want: 106,
 		},
 		{
 			name: "tenant short with max counters",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(1, "t"),
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(1, "t"),
 				Pos: watermark.Pos{
 					LSN:            math.MaxUint64,
 					RefLSN:         opt.Some(logentry.LSN(math.MaxUint64)),
@@ -112,10 +120,10 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 			},
 		},
 		{
-			name: "tenant max length hits exact 256 byte cap",
+			name: "tenant max length hits exact 288 byte cap",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(keyspace.MaxTenantTypeID-1, maxTenantID),
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(keyspace.MaxTenantTypeID-1, maxTenantID),
 				Pos: watermark.Pos{
 					LSN:            123456,
 					RefLSN:         opt.Some(logentry.LSN(789)),
@@ -150,7 +158,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 }
 
 func TestEncodeValidation(t *testing.T) {
-	dbID := mustDBID(t, "019512ef-0000-7000-8000-000000000001")
+	dbHist := mustHistory(t, "019512ef-0000-7000-8000-000000000001", 1, "0123456789abcdef0123456789abcdef")
 	basePos := watermark.Pos{
 		LSN:            1,
 		RefLSN:         opt.None[logentry.LSN](),
@@ -163,54 +171,54 @@ func TestEncodeValidation(t *testing.T) {
 		forbidden string
 	}{
 		{
-			name: "zero database ID",
+			name: "zero database history",
 			tok: watermark.Token{
-				DatabaseID: ids.DatabaseID{},
-				Partition:  keyspace.NoTenant(),
-				Pos:        basePos,
+				DatabaseHistory: ids.DatabaseHistory{},
+				Partition:       keyspace.NoTenant(),
+				Pos:             basePos,
 			},
 		},
 		{
 			name: "zero tenant type ID",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(0, "t1"),
-				Pos:        basePos,
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(0, "t1"),
+				Pos:             basePos,
 			},
 			forbidden: "t1",
 		},
 		{
 			name: "tenant type ID at MaxTenantTypeID",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(keyspace.MaxTenantTypeID, "t1"),
-				Pos:        basePos,
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(keyspace.MaxTenantTypeID, "t1"),
+				Pos:             basePos,
 			},
 			forbidden: "t1",
 		},
 		{
 			name: "empty tenant ID",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(1, ""),
-				Pos:        basePos,
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(1, ""),
+				Pos:             basePos,
 			},
 		},
 		{
 			name: "tenant ID too long",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(1, strings.Repeat("a", watermark.MaxTenantIDBytes+1)),
-				Pos:        basePos,
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(1, strings.Repeat("a", watermark.MaxTenantIDBytes+1)),
+				Pos:             basePos,
 			},
 			forbidden: strings.Repeat("a", 16),
 		},
 		{
 			name: "tenant ID invalid byte",
 			tok: watermark.Token{
-				DatabaseID: dbID,
-				Partition:  keyspace.ForTenant(1, "secret/tenant"),
-				Pos:        basePos,
+				DatabaseHistory: dbHist,
+				Partition:       keyspace.ForTenant(1, "secret/tenant"),
+				Pos:             basePos,
 			},
 			forbidden: "secret/tenant",
 		},
@@ -227,10 +235,10 @@ func TestEncodeValidation(t *testing.T) {
 }
 
 func TestDecodeRejectsMalformedInputs(t *testing.T) {
-	dbID := mustDBID(t, "019512ef-0000-7000-8000-000000000001")
+	dbHist := mustHistory(t, "019512ef-0000-7000-8000-000000000001", 7, "0123456789abcdef0123456789abcdef")
 	validNoTenant, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  keyspace.NoTenant(),
+		DatabaseHistory: dbHist,
+		Partition:       keyspace.NoTenant(),
 		Pos: watermark.Pos{
 			LSN:            10,
 			RefLSN:         opt.None[logentry.LSN](),
@@ -250,8 +258,8 @@ func TestDecodeRejectsMalformedInputs(t *testing.T) {
 	makeTenantPayload := func(typeID uint64, id string, hasRef byte, ref uint64) []byte {
 		var buf []byte
 		buf = append(buf, watermark.Version)
-		db := dbID.Bytes()
-		buf = append(buf, db[:]...)
+		hb := dbHist.Bytes()
+		buf = append(buf, hb[:]...)
 		buf = append(buf, 0x01)
 		buf = binary.BigEndian.AppendUint64(buf, typeID)
 		buf = append(buf, byte(len(id)))
@@ -270,6 +278,12 @@ func TestDecodeRejectsMalformedInputs(t *testing.T) {
 		return cp
 	}
 
+	zeroRange := func(src []byte, start, end int) []byte {
+		cp := append([]byte(nil), src...)
+		clear(cp[start:end])
+		return cp
+	}
+
 	// Build a token with non-zero unused base64 padding bits in its last char.
 	chars := []byte(validNoTenant)
 	lastIdx := strings.IndexByte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", chars[len(chars)-1])
@@ -283,21 +297,22 @@ func TestDecodeRejectsMalformedInputs(t *testing.T) {
 	// Build standard-base64 / padded variants.
 	padded := validNoTenant + "=="
 
-	maxTenantID, maxToken := mustMaxToken(t, dbID)
+	maxTenantID, maxToken := mustMaxToken(t, dbHist)
 
 	const (
-		errInvalidLength        = "watermark has invalid encoded length"
-		errInvalidBase64        = "watermark has invalid base64 encoding"
-		errInvalidChecksum      = "watermark checksum mismatch"
-		errInvalidVersion       = "watermark has unsupported version"
-		errZeroDatabaseID       = "watermark has zero database ID"
-		errInvalidPartitionFlag = "watermark has invalid partition flag"
-		errInvalidTenantTypeID  = "watermark has invalid tenant type ID"
-		errInvalidTenantIDLen   = "watermark has invalid tenant ID length"
-		errInvalidTenantIDByte  = "watermark has invalid tenant ID byte"
-		errNonZeroAbsentRefLSN  = "watermark has non-zero reference LSN with absent flag"
-		errInvalidRefFlag       = "watermark has invalid reference LSN flag"
-		errInvalidTrailingBytes = "watermark has unexpected binary length"
+		errInvalidLength          = "watermark has invalid encoded length"
+		errInvalidBase64          = "watermark has invalid base64 encoding"
+		errInvalidChecksum        = "watermark checksum mismatch"
+		errInvalidVersion         = "watermark has unsupported version"
+		errInvalidDatabaseHistory = "watermark has invalid database history"
+		errInvalidPartitionFlag   = "watermark has invalid partition flag"
+		errInvalidTenantTypeID    = "watermark has invalid tenant type ID"
+		errInvalidTenantIDLen     = "watermark has invalid tenant ID length"
+		errInvalidTenantIDByte    = "watermark has invalid tenant ID byte"
+		errNonZeroAbsentRefLSN    = "watermark has non-zero reference LSN with absent flag"
+		errInvalidRefFlag         = "watermark has invalid reference LSN flag"
+		errInvalidTrailingBytes   = "watermark has unexpected binary length"
+		partOff                   = 1 + ids.DatabaseHistorySize
 	)
 
 	cases := []struct {
@@ -319,21 +334,23 @@ func TestDecodeRejectsMalformedInputs(t *testing.T) {
 		{name: "checksum mismatch", input: base64.RawURLEncoding.Strict().EncodeToString(badCRC), wantErr: errInvalidChecksum},
 		{name: "version 0", input: sealRaw(flipByte(payloadValid, 0, 0)), wantErr: errInvalidVersion},
 		{name: "version 2", input: sealRaw(flipByte(payloadValid, 0, 2)), wantErr: errInvalidVersion},
-		{name: "zero database ID", input: sealRaw(append([]byte{watermark.Version}, append(make([]byte, 16), payloadValid[17:]...)...)), wantErr: errZeroDatabaseID},
-		{name: "invalid partition flag", input: sealRaw(flipByte(payloadValid, 17, 0x02)), wantErr: errInvalidPartitionFlag},
+		{name: "zero database ID", input: sealRaw(zeroRange(payloadValid, 1, 1+ids.DatabaseIDSize)), wantErr: errInvalidDatabaseHistory},
+		{name: "zero history number", input: sealRaw(zeroRange(payloadValid, 1+ids.DatabaseIDSize, 1+ids.DatabaseIDSize+8)), wantErr: errInvalidDatabaseHistory},
+		{name: "zero history ID", input: sealRaw(zeroRange(payloadValid, 1+ids.DatabaseIDSize+8, partOff)), wantErr: errInvalidDatabaseHistory},
+		{name: "invalid partition flag", input: sealRaw(flipByte(payloadValid, partOff, 0x02)), wantErr: errInvalidPartitionFlag},
 		{name: "zero tenant type ID", input: sealRaw(makeTenantPayload(0, "t1", 0, 0)), wantErr: errInvalidTenantTypeID},
 		{name: "tenant type ID at bound", input: sealRaw(makeTenantPayload(uint64(keyspace.MaxTenantTypeID), "t1", 0, 0)), wantErr: errInvalidTenantTypeID},
 		{name: "tenant ID length 0", input: sealRaw(makeTenantPayload(1, "", 0, 0)), wantErr: errInvalidTenantIDLen},
 		{name: "tenant ID length 129 over max encoded bytes", input: sealRaw(makeTenantPayload(1, strings.Repeat("x", 129), 0, 0)), wantErr: errInvalidLength, forbidden: strings.Repeat("x", 16)},
-		{name: "tenant ID length 129 in payload", input: sealRaw(flipByte(makeTenantPayload(1, "t1", 0, 0), 26, watermark.MaxTenantIDBytes+1)), wantErr: errInvalidTenantIDLen},
+		{name: "tenant ID length 129 in payload", input: sealRaw(flipByte(makeTenantPayload(1, "t1", 0, 0), partOff+9, watermark.MaxTenantIDBytes+1)), wantErr: errInvalidTenantIDLen},
 		{name: "tenant ID invalid byte", input: sealRaw(makeTenantPayload(1, "secret!id", 0, 0)), wantErr: errInvalidTenantIDByte, forbidden: "secret!id"},
 		{name: "tenant ID NUL byte", input: sealRaw(makeTenantPayload(1, "bad\x00id", 0, 0)), wantErr: errInvalidTenantIDByte},
 		{name: "tenant ID non-ASCII byte", input: sealRaw(makeTenantPayload(1, "bad\xffid", 0, 0)), wantErr: errInvalidTenantIDByte},
 		{name: "absent ref flag with non-zero ref LSN", input: sealRaw(makeTenantPayload(1, "t1", 0, 1)), wantErr: errNonZeroAbsentRefLSN},
 		{name: "invalid ref flag", input: sealRaw(makeTenantPayload(1, "t1", 2, 0)), wantErr: errInvalidRefFlag},
-		{name: "no tenant absent ref non-zero", input: sealRaw(flipByte(payloadValid, 1+16+1+8+1, 1)), wantErr: errNonZeroAbsentRefLSN},
-		{name: "no tenant invalid ref flag", input: sealRaw(flipByte(payloadValid, 1+16+1+8, 2)), wantErr: errInvalidRefFlag},
-		{name: "truncated tenant header", input: sealRaw(flipByte(payloadValid, 17, 0x01)), wantErr: errInvalidTrailingBytes},
+		{name: "no tenant absent ref non-zero", input: sealRaw(flipByte(payloadValid, partOff+1+8+1, 1)), wantErr: errNonZeroAbsentRefLSN},
+		{name: "no tenant invalid ref flag", input: sealRaw(flipByte(payloadValid, partOff+1+8, 2)), wantErr: errInvalidRefFlag},
+		{name: "truncated tenant header", input: sealRaw(flipByte(payloadValid, partOff, 0x01)), wantErr: errInvalidTrailingBytes},
 		{name: "trailing byte", input: sealRaw(append(append([]byte(nil), payloadValid...), 0x00)), wantErr: errInvalidTrailingBytes},
 		{name: "tenant trailing byte", input: sealRaw(append(makeTenantPayload(1, "t1", 0, 0), 0x00)), wantErr: errInvalidTrailingBytes},
 	}
@@ -358,8 +375,8 @@ func TestDecodeLengthGuardZeroAlloc(t *testing.T) {
 	tooLong := strings.Repeat("A", watermark.MaxEncodedBytes+1)
 	muchTooLong := strings.Repeat("A", 16384)
 	validNoTenant, err := watermark.Encode(watermark.Token{
-		DatabaseID: mustDBID(t, "019512ef-0000-7000-8000-000000000001"),
-		Partition:  keyspace.NoTenant(),
+		DatabaseHistory: mustHistory(t, "019512ef-0000-7000-8000-000000000001", 1, "0123456789abcdef0123456789abcdef"),
+		Partition:       keyspace.NoTenant(),
 		Pos: watermark.Pos{
 			LSN:            5,
 			RefLSN:         opt.Some(logentry.LSN(3)),
@@ -378,7 +395,7 @@ func TestDecodeLengthGuardZeroAlloc(t *testing.T) {
 		{name: "just over limit", input: tooLong},
 		{name: "far over limit", input: muchTooLong},
 		{name: "valid no tenant", input: validNoTenant},
-		{name: "invalid base64", input: strings.Repeat("!", 80)},
+		{name: "invalid base64", input: strings.Repeat("!", 120)},
 	} {
 		allocs := testing.AllocsPerRun(100, func() {
 			_, _ = watermark.Decode(tc.input)

@@ -125,7 +125,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		return fuzzPagePlan{
 			plan:  p,
 			order: sel.Page.Order,
-			fp:    QueryFingerprint(parsed, nil, tenant.Key{}),
+			fp:    QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{}),
 			tx:    tx,
 		}
 	}
@@ -464,25 +464,26 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 			{State: bind.ParamValue, Value: types.StringValue(s + "x")},
 			{State: bind.ParamValue, Value: types.BytesValue(s)},
 		}
+		dh := testDatabaseHistory()
 		seen := map[[sha256.Size]byte]string{
-			QueryFingerprint(joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.Key{}): "one parameter of the joined names",
-			QueryFingerprint(parsed, nil, tenant.Key{}):                                          "no parameter",
+			QueryFingerprint(dh, joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.Key{}): "one parameter of the joined names",
+			QueryFingerprint(dh, parsed, nil, tenant.Key{}):                                          "no parameter",
 		}
 		if len(seen) != 2 {
 			t.Fatalf("names %q and %q: the fingerprints of one parameter and of none are the same", n1, n2)
 		}
 		for i, a := range slots {
 			for j, b := range slots {
-				fp := QueryFingerprint(two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{})
+				fp := QueryFingerprint(dh, two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{})
 				what := fmt.Sprintf("slots %d and %d", i, j)
 				if prev, ok := seen[fp]; ok {
 					t.Fatalf("names %q and %q: %s give the fingerprint of %s", n1, n2, what, prev)
 				}
 				seen[fp] = what
-				if again := QueryFingerprint(two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.Key{}); again != fp {
+				if again := QueryFingerprint(dh, two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the map", n1, n2, what)
 				}
-				if again := QueryFingerprint(swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{}); again != fp {
+				if again := QueryFingerprint(dh, swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the parameters", n1, n2, what)
 				}
 				sent := map[string]bind.ParamSlot{}
@@ -492,7 +493,7 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 				if b.State != bind.ParamOmitted {
 					sent[n2] = b
 				}
-				if again := QueryFingerprint(two, sent, tenant.Key{}); again != fp {
+				if again := QueryFingerprint(dh, two, sent, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint when the request leaves out the omitted parameters", n1, n2, what)
 				}
 			}
@@ -515,11 +516,53 @@ func TestQueryFingerprintSeparatesTheTenantTypes(t *testing.T) {
 		}
 		return k
 	}
-	one, two := QueryFingerprint(parsed, nil, key(1)), QueryFingerprint(parsed, nil, key(2))
+	dh := testDatabaseHistory()
+	one, two := QueryFingerprint(dh, parsed, nil, key(1)), QueryFingerprint(dh, parsed, nil, key(2))
 	if one == two {
 		t.Fatal("the tenant acme of the tenant types 1 and 2 give one fingerprint")
 	}
-	if again := QueryFingerprint(parsed, nil, key(1)); again != one {
+	if again := QueryFingerprint(dh, parsed, nil, key(1)); again != one {
 		t.Fatal("the tenant acme of the tenant type 1 gives two fingerprints")
+	}
+}
+
+func TestQueryFingerprintSeparatesDatabaseHistory(t *testing.T) {
+	parsed, err := syntax.ParseCanonical("SELECT 1 AS v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeHist := func(dbText string, num ids.HistoryNumber, histText string) ids.DatabaseHistory {
+		t.Helper()
+		dbID, err := ids.ParseDatabaseID(dbText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hid, err := ids.ParseHistoryID(histText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dh, err := ids.NewDatabaseHistory(dbID, num, hid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dh
+	}
+	base := makeHist("019512ef-0000-7000-8000-000000000001", 1, "0123456789abcdef0123456789abcdef")
+	diffDB := makeHist("019512ef-0000-7000-8000-000000000002", 1, "0123456789abcdef0123456789abcdef")
+	diffNum := makeHist("019512ef-0000-7000-8000-000000000001", 2, "0123456789abcdef0123456789abcdef")
+	diffHID := makeHist("019512ef-0000-7000-8000-000000000001", 1, "fedcba9876543210fedcba9876543210")
+
+	baseFP := QueryFingerprint(base, parsed, nil, tenant.Key{})
+	if again := QueryFingerprint(base, parsed, nil, tenant.Key{}); again != baseFP {
+		t.Fatal("same DatabaseHistory gave two fingerprints")
+	}
+	for name, h := range map[string]ids.DatabaseHistory{
+		"different_database_id": diffDB,
+		"different_history_num": diffNum,
+		"different_history_id":  diffHID,
+	} {
+		if fp := QueryFingerprint(h, parsed, nil, tenant.Key{}); fp == baseFP {
+			t.Errorf("%s gave the same fingerprint as base", name)
+		}
 	}
 }

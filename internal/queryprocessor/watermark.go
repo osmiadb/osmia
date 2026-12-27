@@ -54,23 +54,23 @@ func reportWatermark(ctx context.Context, wm string) {
 	}
 }
 
-func requireDatabaseID(r ShardRouter) (ids.DatabaseID, error) {
-	id, ok := r.DatabaseID().Get()
+func requireDatabaseID(r ShardRouter) (ids.DatabaseHistory, error) {
+	h, ok := r.DatabaseHistory().Get()
 	if !ok {
-		return ids.DatabaseID{}, dberr.New(reasons.LeaderUnavailable, "the database identity is not initialized yet; send the request again once the leader finishes starting")
+		return ids.DatabaseHistory{}, dberr.New(reasons.LeaderUnavailable, "the database identity is not initialized yet; send the request again once the leader finishes starting")
 	}
-	return id, nil
+	return h, nil
 }
 
 func encodeWatermark(r ShardRouter, tn tenant.Key, pos watermark.Pos) (string, error) {
-	dbID, err := requireDatabaseID(r)
+	dh, err := requireDatabaseID(r)
 	if err != nil {
 		return "", err
 	}
 	tok, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  sharedrefs.RefTenant(tn),
-		Pos:        pos,
+		DatabaseHistory: dh,
+		Partition:       sharedrefs.RefTenant(tn),
+		Pos:             pos,
 	})
 	if err != nil {
 		return "", dberr.Internal(err)
@@ -167,8 +167,41 @@ func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID
 	return wb, err
 }
 
+// historyRelation is the sealed outcome of comparing a token's
+// DatabaseHistory against the current server's DatabaseHistory.
+type historyRelation interface{ historyRelation() }
+
+type historySame struct{}
+type historyDifferentDatabase struct{}
+type historyServerNewer struct{}
+type historyServerOlder struct{}
+
+func (historySame) historyRelation()              {}
+func (historyDifferentDatabase) historyRelation() {}
+func (historyServerNewer) historyRelation()       {}
+func (historyServerOlder) historyRelation()       {}
+
+// compareHistory compares token against server. A different database ID, or
+// the same database ID and history number with a different history ID, yields
+// historyDifferentDatabase.
+func compareHistory(token, server ids.DatabaseHistory) historyRelation {
+	if token.DatabaseID() != server.DatabaseID() {
+		return historyDifferentDatabase{}
+	}
+	switch {
+	case server.Number() > token.Number():
+		return historyServerNewer{}
+	case server.Number() < token.Number():
+		return historyServerOlder{}
+	case token.HistoryID() != server.HistoryID():
+		return historyDifferentDatabase{}
+	default:
+		return historySame{}
+	}
+}
+
 func decodeWatermarkForRequest(p *Processor, tn tenant.Key, raw string, subject dberr.ConstMsg) (watermark.Token, error) {
-	currentDBID, err := requireDatabaseID(p.router)
+	currentHistory, err := requireDatabaseID(p.router)
 	if err != nil {
 		return watermark.Token{}, err
 	}
@@ -176,11 +209,34 @@ func decodeWatermarkForRequest(p *Processor, tn tenant.Key, raw string, subject 
 	if err != nil {
 		return watermark.Token{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s is not a valid watermark token", dberr.Const(subject)))
 	}
+	// Compare identity before partition: a tenant type's internal ID only has
+	// meaning inside its own history, so a cross-history token for the same
+	// tenant must fail with WATERMARK_INVALID rather than INVALID_VALUE.
+	switch compareHistory(tok.DatabaseHistory, currentHistory).(type) {
+	case historySame:
+	case historyDifferentDatabase:
+		return watermark.Token{}, dberr.NewMsg(
+			reasons.WatermarkInvalid,
+			dberr.Sprintf("the field %s belongs to a different database or history", dberr.Const(subject)),
+			dberr.Field(reasons.MetadataWatermarkCause, "different_database"),
+		)
+	case historyServerNewer:
+		return watermark.Token{}, dberr.NewMsg(
+			reasons.WatermarkInvalid,
+			dberr.Sprintf("the field %s belongs to an older history of this database; read again without the watermark", dberr.Const(subject)),
+			dberr.Field(reasons.MetadataWatermarkCause, "server_newer"),
+		)
+	case historyServerOlder:
+		return watermark.Token{}, dberr.NewMsg(
+			reasons.WatermarkInvalid,
+			dberr.Sprintf("the field %s belongs to a newer history of this database", dberr.Const(subject)),
+			dberr.Field(reasons.MetadataWatermarkCause, "server_older"),
+		)
+	default:
+		return watermark.Token{}, dberr.Internal(errors.New("unknown database history comparison outcome"))
+	}
 	if tok.Partition != sharedrefs.RefTenant(tn) {
 		return watermark.Token{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s does not match the partition of the request", dberr.Const(subject)))
-	}
-	if tok.DatabaseID != currentDBID {
-		return watermark.Token{}, dberr.NewMsg(reasons.WatermarkInvalid, dberr.Sprintf("the field %s belongs to a different database instance", dberr.Const(subject)))
 	}
 	return tok, nil
 }

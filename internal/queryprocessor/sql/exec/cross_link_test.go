@@ -369,7 +369,7 @@ func TestFinalizedBatchAscendingMultiSeekAndDedup(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 		tx.seeks = nil
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
@@ -433,7 +433,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := plan.Build(bound.Statement)
-			fp := QueryFingerprint(parsed, nil, tenant.Key{})
+			fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 			// Verify plan selected CrossLinkOrder.
 			scans := plan.Scans(p)
@@ -655,7 +655,7 @@ func TestCompositeOrderByPKWithBitmapPKInListPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(parsed, nil, tenant.Key{})
+	fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 	var got []int64
 	tok := ""
@@ -753,7 +753,7 @@ func TestNullableCompositePKShortcutWhereOnLeadingCol(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(parsed, nil, tenant.Key{})
+	fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 	var paged []int64
 	tok := ""
@@ -1082,7 +1082,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 		// With Size=2, PageLookahead must not see CLOSED projects as matching rows.
 		acctLook := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
@@ -1165,7 +1165,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 		acctFull := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		prFull, err := ExecutePage(tx, acctFull, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp, ScanLimit: pageScanLimit(t, 64<<20)})
@@ -1553,7 +1553,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 				t.Fatal(err)
 			}
 			p := plan.Build(bound.Statement)
-			fp := QueryFingerprint(parsed, nil, tenant.Key{})
+			fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 
 			tx.reads = nil
 			var fwd []int64
@@ -1708,7 +1708,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 			if len(sel.Page.Order) != 2 {
 				t.Fatalf("%q: len(Page.Order) = %d, want 2 (no duplicate project_id)", tc.sql, len(sel.Page.Order))
 			}
-			fp := QueryFingerprint(parsed, nil, tenant.Key{})
+			fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 			var got []int64
 			tok := ""
 			for step := 0; step < 10; step++ {
@@ -1784,7 +1784,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere != nil {
 			t.Fatalf("expected direct local col shortcut with ExtraNullWhere==nil, got %+v", sel.Page.Scan.Bitmap)
 		}
-		fp := QueryFingerprint(parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 		var got []int64
 		tok := ""
 		for step := 0; step < 10; step++ {
@@ -2020,7 +2020,7 @@ func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
 		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere == nil {
 			t.Fatalf("expected Bitmap plan with ExtraNullWhere != nil, got %+v", sel.Page.Scan.Bitmap)
 		}
-		fp := QueryFingerprint(parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 		var got []int64
 		tok := ""
 		for step := 0; step < 10; step++ {

@@ -126,7 +126,7 @@ func compileUnsettledPage(t *testing.T, c eventsCatalog, tn tenant.Key, sql stri
 	if s, ok := p.(*plan.Select); !ok || s.Page == nil || s.Page.Unsettled == nil || s.Page.KeyOrder == plan.NoKeyOrder {
 		t.Fatalf("the plan of %q reads no page of the unsettled events in the order of the keys", sql)
 	}
-	return p, QueryFingerprint(parsed, nil, tn)
+	return p, QueryFingerprint(testDatabaseHistory(), parsed, nil, tn)
 }
 
 // A page of unsettled_events() in the order of the keys ends at its scan

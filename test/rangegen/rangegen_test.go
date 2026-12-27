@@ -376,10 +376,15 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 		}
 		var pr exec.PageRequest
 		if paginated {
+			dh, ok := e.n.DatabaseHistory().Get()
+			if !ok {
+				_ = tx.Close()
+				return nil, exec.Result{}, fmt.Errorf("direct database history is not initialized")
+			}
 			pr = exec.PageRequest{
 				Size:        pageReq.PageSize,
 				Token:       pageToken,
-				Fingerprint: exec.QueryFingerprint(parsed, params, tx.Tenant()),
+				Fingerprint: exec.QueryFingerprint(dh, parsed, params, tx.Tenant()),
 			}
 			if pageReq.CutoffAfter > 0 {
 				limit, err := access.BytesPageScanLimit(1)

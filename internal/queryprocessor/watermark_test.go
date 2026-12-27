@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,19 +71,19 @@ func (a *noCommitPosAdjudicator) Commit(ctx context.Context, req commitrequest.R
 
 type mutableDBRouter struct {
 	ShardRouter
-	dbID  atomic.Pointer[opt.Val[ids.DatabaseID]]
-	epoch atomic.Uint64
+	dbHistory atomic.Pointer[opt.Val[ids.DatabaseHistory]]
+	epoch     atomic.Uint64
 }
 
-func newMutableDBRouter(base ShardRouter, dbID opt.Val[ids.DatabaseID], epoch ids.ShardMapEpoch) *mutableDBRouter {
+func newMutableDBRouter(base ShardRouter, dbHistory opt.Val[ids.DatabaseHistory], epoch ids.ShardMapEpoch) *mutableDBRouter {
 	r := &mutableDBRouter{ShardRouter: base}
-	r.dbID.Store(&dbID)
+	r.dbHistory.Store(&dbHistory)
 	r.epoch.Store(uint64(epoch))
 	return r
 }
 
-func (r *mutableDBRouter) DatabaseID() opt.Val[ids.DatabaseID] {
-	return *r.dbID.Load()
+func (r *mutableDBRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return *r.dbHistory.Load()
 }
 
 func (r *mutableDBRouter) ShardMapEpoch() ids.ShardMapEpoch {
@@ -173,7 +174,7 @@ func TestWatermarkFutureAndStaleEpochBarriers(t *testing.T) {
 	wantReason(t, "future RefLSN", err, reasons.InvalidValue)
 
 	// Stale epoch (tok.Epoch < currentEpoch) skips raw LSN comparison and succeeds.
-	mr := newMutableDBRouter(l.router, l.router.DatabaseID(), 2)
+	mr := newMutableDBRouter(l.router, l.router.DatabaseHistory(), 2)
 	prevRouter := l.router
 	l.router = mr
 	defer func() { l.router = prevRouter }()
@@ -211,7 +212,7 @@ func TestDatabaseIDNoneReturnsLeaderUnavailableExceptCatalogTx(t *testing.T) {
 	batch(t, l, step(createIDs))
 
 	orig := l.router
-	noneRouter := newMutableDBRouter(orig, opt.None[ids.DatabaseID](), orig.ShardMapEpoch())
+	noneRouter := newMutableDBRouter(orig, opt.None[ids.DatabaseHistory](), orig.ShardMapEpoch())
 	l.router = noneRouter
 	defer func() { l.router = orig }()
 
@@ -307,11 +308,19 @@ func TestReplaySkipsMinWatermarkValidationAndReencodesDBID(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step(createIDs))
 
-	origDBID, ok := l.router.DatabaseID().Get()
+	origHist, ok := l.router.DatabaseHistory().Get()
 	if !ok {
-		t.Fatal("missing DatabaseID")
+		t.Fatal("missing DatabaseHistory")
 	}
 	newDBID, err := ids.DatabaseIDFromBytes([]byte{9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHistID, err := ids.HistoryIDFromBytes([]byte{8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHist, err := ids.NewDatabaseHistory(newDBID, 1, newHistID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,8 +346,8 @@ func TestReplaySkipsMinWatermarkValidationAndReencodesDBID(t *testing.T) {
 	}
 	origBatchTok := decodeWM(t, bMeta.Watermark)
 
-	// Switch router DatabaseID to simulate restore/clone.
-	mr := newMutableDBRouter(l.router, opt.Some(newDBID), l.router.ShardMapEpoch())
+	// Switch router DatabaseHistory to simulate restore/clone.
+	mr := newMutableDBRouter(l.router, opt.Some(newHist), l.router.ShardMapEpoch())
 	prevRouter := l.router
 	l.router = mr
 	defer func() { l.router = prevRouter }()
@@ -352,7 +361,7 @@ func TestReplaySkipsMinWatermarkValidationAndReencodesDBID(t *testing.T) {
 	})
 	wantReason(t, "miss with pre-restore watermark", err, reasons.WatermarkInvalid)
 
-	// Replay carrying W_old succeeds and re-encodes original CommitPos under newDBID.
+	// Replay carrying W_old succeeds and re-encodes original CommitPos under newHist.
 	_, rMeta, err := l.ExecuteBatch(t.Context(), Batch{
 		Steps:        []Step{step(insert1)},
 		Key:          bKey,
@@ -363,8 +372,8 @@ func TestReplaySkipsMinWatermarkValidationAndReencodesDBID(t *testing.T) {
 		t.Fatalf("replay with pre-restore watermark failed: %v", err)
 	}
 	reTok := decodeWM(t, rMeta.Watermark)
-	if reTok.DatabaseID != newDBID || reTok.DatabaseID == origDBID || reTok.Pos != origBatchTok.Pos {
-		t.Fatalf("replayed watermark = %+v, want DBID=%v Pos=%+v", reTok, newDBID, origBatchTok.Pos)
+	if reTok.DatabaseHistory != newHist || reTok.DatabaseHistory == origHist || reTok.Pos != origBatchTok.Pos {
+		t.Fatalf("replayed watermark = %+v, want History=%v Pos=%+v", reTok, newHist, origBatchTok.Pos)
 	}
 
 	// Same for interactive BeginTx replay carrying W_old.
@@ -399,8 +408,8 @@ func TestReplaySkipsMinWatermarkValidationAndReencodesDBID(t *testing.T) {
 		t.Fatalf("interactive replay with pre-restore watermark = (%+v, err=%v)", got, err)
 	}
 	reTxTok := decodeWM(t, reTxWM)
-	if reTxTok.DatabaseID != newDBID || reTxTok.Pos != origTxTok.Pos {
-		t.Fatalf("replayed tx watermark = %+v, want DBID=%v Pos=%+v", reTxTok, newDBID, origTxTok.Pos)
+	if reTxTok.DatabaseHistory != newHist || reTxTok.Pos != origTxTok.Pos {
+		t.Fatalf("replayed tx watermark = %+v, want History=%v Pos=%+v", reTxTok, newHist, origTxTok.Pos)
 	}
 }
 
@@ -701,7 +710,7 @@ func TestQueryMode1AuthPrecedesFenceAndWatermarkAndAlignUsesMinLSN(t *testing.T)
 
 		// Mode 1 Query fails with LEADER_UNAVAILABLE before streaming rows when DatabaseID is None.
 		origRouter := f.l.router
-		f.l.router = newMutableDBRouter(origRouter, opt.None[ids.DatabaseID](), origRouter.ShardMapEpoch())
+		f.l.router = newMutableDBRouter(origRouter, opt.None[ids.DatabaseHistory](), origRouter.ShardMapEpoch())
 		defer func() { f.l.router = origRouter }()
 		out = queryRows{}
 		_, err = f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT id FROM t_new", nil, 0, "", &out, internalcap.MintLoopbackQuery())
@@ -1028,7 +1037,7 @@ func TestWatermarkEpochBehindMetaAndNonTenantRefLSNFloor(t *testing.T) {
 	}
 
 	orig := l.router
-	mr := newMutableDBRouter(orig, orig.DatabaseID(), 2)
+	mr := newMutableDBRouter(orig, orig.DatabaseHistory(), 2)
 	l.router = mr
 	defer func() { l.router = orig }()
 
@@ -1438,5 +1447,517 @@ func TestRealNoOpFenceReturnsCommitPosNoneWithUsableWatermark(t *testing.T) {
 		if _, err := f.l.FencedQueryPage(ctx, f.tn, ta, "SELECT k FROM r", nil, 0, "", &out, internalcap.MintLoopbackQuery()); err != nil {
 			t.Fatalf("follow-up Query with unchanged %s watermark failed: %v", sql, err)
 		}
+	}
+}
+
+func makeTestHistory(t *testing.T, dbText string, num ids.HistoryNumber, histText string) ids.DatabaseHistory {
+	t.Helper()
+	dbID, err := ids.ParseDatabaseID(dbText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hid, err := ids.ParseHistoryID(histText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, num, hid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dh
+}
+
+func wantWatermarkInvalidCause(t *testing.T, what string, err error, wantCause string, forbidden ...string) {
+	t.Helper()
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		t.Fatalf("%s: err = %v (%T), want *dberr.Error with WATERMARK_INVALID", what, err, err)
+	}
+	if de.Reason() != reasons.WatermarkInvalid {
+		t.Fatalf("%s: reason = %s (err=%v), want WATERMARK_INVALID", what, de.Reason().IdentName(), err)
+	}
+	gotCause, has := de.Value(reasons.MetadataWatermarkCause)
+	if !has || gotCause != wantCause {
+		t.Fatalf("%s: watermarkCause = (%q, %v), want (%q, true)", what, gotCause, has, wantCause)
+	}
+	wire := de.Wire("trace-check")
+	msg := de.Error()
+	wireMsg := wire.Message()
+	for _, f := range forbidden {
+		if strings.Contains(msg, f) || strings.Contains(wireMsg, f) {
+			t.Errorf("%s: message leaked %q: %q", what, f, msg)
+		}
+		if strings.Contains(gotCause, f) {
+			t.Errorf("%s: watermarkCause leaked %q: %q", what, f, gotCause)
+		}
+	}
+}
+
+func TestDatabaseHistoryComparisonAllRPCsAndNoLeaks(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step(createIDs))
+	batch(t, l, step(insert1))
+
+	const (
+		dbA   = "019512ef-0000-7000-8000-00000000a001"
+		dbB   = "019512ef-0000-7000-8000-00000000b002"
+		histA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		histB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		num1  = ids.HistoryNumber(42719)
+		num2  = ids.HistoryNumber(91823)
+	)
+	serverBase := makeTestHistory(t, dbA, num1, histA)
+	serverNewer := makeTestHistory(t, dbA, num2, histB)
+	origRouter := l.router
+	wreg := newFakeWatchRegistry(l)
+	defer func() { l.router = origRouter }()
+
+	setRouter := func(h ids.DatabaseHistory) {
+		l.router = newWatchRouterWrapper(newMutableDBRouter(origRouter, opt.Some(h), origRouter.ShardMapEpoch()), wreg)
+	}
+	setRouter(serverBase)
+
+	var wc WMCollector
+	_, meta, err := l.ExecuteBatch(t.Context(), Batch{
+		Steps:        []Step{step("SELECT 1")},
+		ReadOnly:     true,
+		SetWatermark: wc.set,
+		Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil || meta.Watermark == "" {
+		t.Fatalf("seed watermark = (%+v, %v)", meta, err)
+	}
+	baseTok := decodeWM(t, meta.Watermark)
+
+	cases := []struct {
+		name      string
+		tokHist   ids.DatabaseHistory
+		srvHist   ids.DatabaseHistory
+		wantCause string // empty means accepted
+	}{
+		{"same", serverBase, serverBase, ""},
+		{"different_database_id", makeTestHistory(t, dbB, num1, histA), serverBase, "different_database"},
+		{"same_db_same_num_different_history_id", makeTestHistory(t, dbA, num1, histB), serverBase, "different_database"},
+		{"server_newer", serverBase, serverNewer, "server_newer"},
+		{"server_older", serverNewer, serverBase, "server_older"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setRouter(tc.srvHist)
+			tok := baseTok
+			tok.DatabaseHistory = tc.tokHist
+			rawWM := encodeWM(t, tok)
+			forbidden := []string{
+				tc.tokHist.DatabaseID().String(),
+				tc.srvHist.DatabaseID().String(),
+				tc.tokHist.HistoryID().String(),
+				tc.srvHist.HistoryID().String(),
+				strconv.FormatUint(uint64(tc.tokHist.Number()), 10),
+				strconv.FormatUint(uint64(tc.srvHist.Number()), 10),
+			}
+
+			// Query
+			var rows queryRows
+			_, qErr := l.FencedQueryPage(WithMinWatermark(t.Context(), rawWM), tenant.Key{}, fencetoken.Digest{}, "SELECT id FROM t ORDER BY id", nil, 0, "", &rows, internalcap.MintLoopbackQuery())
+			if tc.wantCause == "" {
+				if qErr != nil {
+					t.Fatalf("Query same history failed: %v", qErr)
+				}
+			} else {
+				wantWatermarkInvalidCause(t, "Query", qErr, tc.wantCause, forbidden...)
+			}
+
+			// Watch
+			wCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wErr := RunWatch(wCtx, l, nil, WatchRequest{
+				SQL:            "SELECT id FROM t ORDER BY id",
+				AfterWatermark: rawWM,
+				Cap:            internalcap.MintLoopbackQuery(),
+				CheckLiveAuth:  noopLiveAuth,
+				Send: func(f WatchFrame) error {
+					if f.State == WatchStateWatching {
+						cancel()
+					}
+					return nil
+				},
+			})
+			if tc.wantCause == "" {
+				if !errors.Is(wErr, context.Canceled) {
+					t.Fatalf("Watch same history err = %v, want context.Canceled after WATCHING", wErr)
+				}
+			} else {
+				wantWatermarkInvalidCause(t, "Watch", wErr, tc.wantCause, forbidden...)
+			}
+
+			// ExecuteTx (read_only and write)
+			for _, ro := range []bool{true, false} {
+				_, _, bErr := l.ExecuteBatch(t.Context(), Batch{
+					Steps:        []Step{step("SELECT id FROM t WHERE id = 1")},
+					ReadOnly:     ro,
+					MinWatermark: rawWM,
+					Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+				})
+				label := "ExecuteTx write"
+				if ro {
+					label = "ExecuteTx read_only"
+				}
+				if tc.wantCause == "" {
+					if bErr != nil {
+						t.Fatalf("%s same history failed: %v", label, bErr)
+					}
+				} else {
+					wantWatermarkInvalidCause(t, label, bErr, tc.wantCause, forbidden...)
+				}
+			}
+
+			// BeginTx
+			txErr := l.Transaction(t.Context(), Begin{
+				ReadOnly:     true,
+				MinWatermark: rawWM,
+				Cap:          internalcap.MintLoopbackDataTx(),
+			}, func(*Interactive) (End, error) {
+				if tc.wantCause != "" {
+					t.Fatal("BeginTx body ran on mismatched history")
+				}
+				return Rollback, nil
+			})
+			if tc.wantCause == "" {
+				if txErr != nil {
+					t.Fatalf("BeginTx same history failed: %v", txErr)
+				}
+			} else {
+				wantWatermarkInvalidCause(t, "BeginTx", txErr, tc.wantCause, forbidden...)
+			}
+		})
+	}
+}
+
+func TestCrossHistoryWatermarkCheckedBeforePartition(t *testing.T) {
+	f := newFenceTest(t)
+	origRouter := f.l.router
+	wreg := newFakeWatchRegistry(f.l)
+	defer func() { f.l.router = origRouter }()
+
+	const (
+		dbA   = "019512ef-0000-7000-8000-00000000c001"
+		dbB   = "019512ef-0000-7000-8000-00000000d002"
+		histA = "11111111111111111111111111111111"
+		histB = "22222222222222222222222222222222"
+	)
+	serverHist := makeTestHistory(t, dbA, 20001, histA)
+	f.l.router = newWatchRouterWrapper(newMutableDBRouter(origRouter, opt.Some(serverHist), origRouter.ShardMapEpoch()), wreg)
+
+	tid, _ := f.tn.Get()
+	// Use a different TenantTypeID for the same tenant ID to simulate a tenant
+	// type recreated with a different internal ID in another history.
+	otherTypeID := f.tn.TypeID() + 1
+	if otherTypeID >= keyspace.MaxTenantTypeID {
+		otherTypeID = 1
+	}
+	otherPart := keyspace.ForTenant(otherTypeID, tid)
+
+	// Same history with mismatched partition still fails with INVALID_VALUE.
+	sameHistOtherPart := encodeWM(t, watermark.Token{
+		DatabaseHistory: serverHist,
+		Partition:       otherPart,
+		Pos: watermark.Pos{
+			LSN:            0,
+			RefLSN:         opt.None[logentry.LSN](),
+			CatalogVersion: 0,
+			ShardMapEpoch:  origRouter.ShardMapEpoch(),
+		},
+	})
+	var out queryRows
+	_, sameErr := f.l.FencedQueryPage(WithMinWatermark(t.Context(), sameHistOtherPart), f.tn, fencetoken.Digest{}, "SELECT k FROM r", nil, 0, "", &out, internalcap.MintLoopbackQuery())
+	wantReason(t, "same history wrong partition", sameErr, reasons.InvalidValue)
+
+	// Every mismatched history beats partition mismatch and returns WATERMARK_INVALID.
+	for _, tc := range []struct {
+		name      string
+		tokHist   ids.DatabaseHistory
+		wantCause string
+	}{
+		{"different_database_id", makeTestHistory(t, dbB, 20001, histA), "different_database"},
+		{"different_history_id", makeTestHistory(t, dbA, 20001, histB), "different_database"},
+		{"server_newer", makeTestHistory(t, dbA, 10001, histB), "server_newer"},
+		{"server_older", makeTestHistory(t, dbA, 30001, histB), "server_older"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawWM := encodeWM(t, watermark.Token{
+				DatabaseHistory: tc.tokHist,
+				Partition:       otherPart,
+				Pos: watermark.Pos{
+					LSN:            0,
+					RefLSN:         opt.None[logentry.LSN](),
+					CatalogVersion: 0,
+					ShardMapEpoch:  origRouter.ShardMapEpoch(),
+				},
+			})
+			_, qErr := f.l.FencedQueryPage(WithMinWatermark(t.Context(), rawWM), f.tn, fencetoken.Digest{}, "SELECT k FROM r", nil, 0, "", &out, internalcap.MintLoopbackQuery())
+			wantWatermarkInvalidCause(t, "Query", qErr, tc.wantCause)
+
+			wErr := RunWatch(t.Context(), f.l, nil, WatchRequest{
+				Tenant:         f.tn,
+				SQL:            "SELECT k FROM r",
+				AfterWatermark: rawWM,
+				Cap:            internalcap.MintLoopbackQuery(),
+				CheckLiveAuth:  noopLiveAuth,
+				Send:           func(WatchFrame) error { return nil },
+			})
+			wantWatermarkInvalidCause(t, "Watch", wErr, tc.wantCause)
+
+			_, _, bErr := f.l.ExecuteBatch(t.Context(), Batch{
+				Tenant:       f.tn,
+				Steps:        []Step{step("SELECT k FROM r")},
+				ReadOnly:     true,
+				MinWatermark: rawWM,
+				Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			wantWatermarkInvalidCause(t, "ExecuteTx", bErr, tc.wantCause)
+
+			txErr := f.l.Transaction(t.Context(), Begin{
+				Tenant:       f.tn,
+				ReadOnly:     true,
+				MinWatermark: rawWM,
+				Cap:          internalcap.MintLoopbackDataTx(),
+			}, func(*Interactive) (End, error) {
+				t.Fatal("BeginTx body ran on cross-history watermark")
+				return Rollback, nil
+			})
+			wantWatermarkInvalidCause(t, "BeginTx", txErr, tc.wantCause)
+		})
+	}
+}
+
+func TestPageTokenRefusedAcrossDatabaseHistory(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step(createIDs))
+	batch(t, l, step("INSERT INTO t (id) VALUES (1), (2), (3)"))
+
+	const (
+		dbA   = "019512ef-0000-7000-8000-00000000e001"
+		dbB   = "019512ef-0000-7000-8000-00000000f002"
+		histA = "33333333333333333333333333333333"
+		histB = "44444444444444444444444444444444"
+	)
+	baseHist := makeTestHistory(t, dbA, 1, histA)
+	origRouter := l.router
+	defer func() { l.router = origRouter }()
+	l.router = newMutableDBRouter(origRouter, opt.Some(baseHist), origRouter.ShardMapEpoch())
+
+	var page1 queryRows
+	toks, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t ORDER BY id", nil, 1, "", &page1)
+	if err != nil || toks.Next == "" {
+		t.Fatalf("page 1 = (toks=%+v, err=%v), want non-empty Next", toks, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		hist ids.DatabaseHistory
+	}{
+		{"different_database_id", makeTestHistory(t, dbB, 1, histA)},
+		{"different_history_number", makeTestHistory(t, dbA, 2, histA)},
+		{"same_number_different_history_id", makeTestHistory(t, dbA, 1, histB)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l.router = newMutableDBRouter(origRouter, opt.Some(tc.hist), origRouter.ShardMapEpoch())
+
+			var qOut queryRows
+			_, qErr := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t ORDER BY id", nil, 1, toks.Next, &qOut)
+			wantReason(t, "Query page_token", qErr, reasons.InvalidValue)
+
+			_, _, bErr := l.ExecuteBatch(t.Context(), Batch{
+				Steps:    []Step{{SQL: "SELECT id FROM t ORDER BY id", PageSize: 1, PageToken: toks.Next}},
+				ReadOnly: true,
+				Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			wantReason(t, "ExecuteTx step page_token", bErr, reasons.InvalidValue)
+
+			txErr := l.Transaction(t.Context(), Begin{
+				ReadOnly: true,
+				Cap:      internalcap.MintLoopbackDataTx(),
+			}, func(tx *Interactive) (End, error) {
+				_, serr := tx.Execute(Step{SQL: "SELECT id FROM t ORDER BY id", PageSize: 1, PageToken: toks.Next})
+				return Rollback, serr
+			})
+			wantReason(t, "Transaction step page_token", txErr, reasons.InvalidValue)
+		})
+	}
+
+	// Same history still accepts the page token on all three RPC paths.
+	l.router = newMutableDBRouter(origRouter, opt.Some(baseHist), origRouter.ShardMapEpoch())
+	var qOut queryRows
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t ORDER BY id", nil, 1, toks.Next, &qOut); err != nil {
+		t.Fatalf("same-history Query page_token failed: %v", err)
+	}
+	if _, _, err := l.ExecuteBatch(t.Context(), Batch{
+		Steps:    []Step{{SQL: "SELECT id FROM t ORDER BY id", PageSize: 1, PageToken: toks.Next}},
+		ReadOnly: true,
+		Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("same-history ExecuteTx step page_token failed: %v", err)
+	}
+	if err := l.Transaction(t.Context(), Begin{
+		ReadOnly: true,
+		Cap:      internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		_, serr := tx.Execute(Step{SQL: "SELECT id FROM t ORDER BY id", PageSize: 1, PageToken: toks.Next})
+		return Rollback, serr
+	}); err != nil {
+		t.Fatalf("same-history Transaction step page_token failed: %v", err)
+	}
+}
+
+func TestReplayPreservesPageTokenAndUnrecordedKeyFails(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step(createIDs))
+	batch(t, l, step("INSERT INTO t (id) VALUES (10), (20)"))
+
+	const (
+		dbA   = "019512ef-0000-7000-8000-000000001111"
+		histA = "55555555555555555555555555555555"
+		histB = "66666666666666666666666666666666"
+	)
+	oldHist := makeTestHistory(t, dbA, 1, histA)
+	newHist := makeTestHistory(t, dbA, 2, histB)
+	origRouter := l.router
+	defer func() { l.router = origRouter }()
+	l.router = newMutableDBRouter(origRouter, opt.Some(oldHist), origRouter.ShardMapEpoch())
+
+	var recordedPageToken string
+	var replayedPageToken string
+	batchKey := &Idempotency{
+		Key:      "page-replay-batch",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{0x42},
+		Response: func() ([]byte, error) { return []byte(recordedPageToken), nil },
+		Replay:   func(b []byte) error { replayedPageToken = string(b); return nil },
+	}
+	res, meta, err := l.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{
+			step("INSERT INTO t (id) VALUES (30)"),
+			{SQL: "SELECT id FROM t ORDER BY id", PageSize: 1},
+		},
+		Fit: func(rs []exec.Result) error {
+			recordedPageToken = rs[1].NextPageToken
+			return nil
+		},
+		Key:  batchKey,
+		Auth: DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil || len(res) != 2 || recordedPageToken == "" || meta.Watermark == "" {
+		t.Fatalf("seed batch = (len=%d, tok=%q, wm=%q, err=%v)", len(res), recordedPageToken, meta.Watermark, err)
+	}
+	oldBatchWM := meta.Watermark
+
+	// Seed interactive transaction too.
+	ik, _ := interactiveKey("page-replay-tx", "tx")
+	var oldTxWM string
+	if err := l.Transaction(t.Context(), Begin{
+		Key:          ik,
+		SetWatermark: func(w string) { oldTxWM = w },
+		Cap:          internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		_, serr := tx.Execute(step("INSERT INTO t (id) VALUES (40)"))
+		return Commit, serr
+	}); err != nil || oldTxWM == "" {
+		t.Fatalf("seed interactive tx = (wm=%q, err=%v)", oldTxWM, err)
+	}
+
+	// Move router to newer history.
+	l.router = newMutableDBRouter(origRouter, opt.Some(newHist), origRouter.ShardMapEpoch())
+
+	// ExecuteTx replay succeeds without and with old min_watermark, preserves
+	// the recorded page token, and re-encodes the watermark under newHist.
+	for _, wm := range []string{"", oldBatchWM} {
+		replayedPageToken = ""
+		_, rMeta, rErr := l.ExecuteBatch(t.Context(), Batch{
+			Steps: []Step{
+				step("INSERT INTO ids (k) VALUES (30)"),
+				{SQL: "SELECT k FROM ids ORDER BY k", PageSize: 1},
+			},
+			Key:          batchKey,
+			MinWatermark: wm,
+			Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		if rErr != nil {
+			t.Fatalf("ExecuteTx replay (minWM=%q) failed: %v", wm, rErr)
+		}
+		if replayedPageToken != recordedPageToken {
+			t.Fatalf("ExecuteTx replay (minWM=%q) page_token = %q, want preserved %q", wm, replayedPageToken, recordedPageToken)
+		}
+		if got := decodeWM(t, rMeta.Watermark).DatabaseHistory; got != newHist {
+			t.Fatalf("ExecuteTx replay watermark history = %v, want %v", got, newHist)
+		}
+		var followOut queryRows
+		if _, ferr := l.FencedQueryPage(WithMinWatermark(t.Context(), rMeta.Watermark), tenant.Key{}, fencetoken.Digest{}, "SELECT id FROM t ORDER BY id", nil, 0, "", &followOut, internalcap.MintLoopbackQuery()); ferr != nil {
+			t.Fatalf("Query with replayed watermark failed: %v", ferr)
+		}
+		var pageOut queryRows
+		_, perr := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t ORDER BY id", nil, 1, replayedPageToken, &pageOut)
+		wantReason(t, "Query with replayed pre-history page_token", perr, reasons.InvalidValue)
+	}
+
+	// Interactive BeginTx replay succeeds without and with old min_watermark.
+	for _, wm := range []string{"", oldTxWM} {
+		var reTxWM string
+		ikAgain, got := interactiveKey("page-replay-tx", "ignored")
+		ikAgain.Hash = [sha256.Size]byte{1}
+		txErr := l.Transaction(t.Context(), Begin{
+			Key:          ikAgain,
+			MinWatermark: wm,
+			SetWatermark: func(w string) { reTxWM = w },
+			Cap:          internalcap.MintLoopbackDataTx(),
+		}, func(*Interactive) (End, error) {
+			t.Fatal("replayed BeginTx ran body")
+			return Rollback, nil
+		})
+		if txErr != nil || !got.got {
+			t.Fatalf("BeginTx replay (minWM=%q) = (%+v, err=%v)", wm, got, txErr)
+		}
+		if gotHist := decodeWM(t, reTxWM).DatabaseHistory; gotHist != newHist {
+			t.Fatalf("BeginTx replay watermark history = %v, want %v", gotHist, newHist)
+		}
+	}
+
+	// Unrecorded ExecuteTx key and BeginTx key with old min_watermark fail with
+	// WATERMARK_INVALID (server_newer) and write nothing.
+	missBatchKey := &Idempotency{
+		Key:      "page-replay-batch-miss",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{0x43},
+		Response: func() ([]byte, error) { return []byte("miss"), nil },
+		Replay:   func([]byte) error { return nil },
+	}
+	_, _, missBatchErr := l.ExecuteBatch(t.Context(), Batch{
+		Steps:        []Step{step("INSERT INTO t (id) VALUES (999)")},
+		Key:          missBatchKey,
+		MinWatermark: oldBatchWM,
+		Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	wantWatermarkInvalidCause(t, "unrecorded ExecuteTx key", missBatchErr, "server_newer")
+
+	missTxKey, _ := interactiveKey("page-replay-tx-miss", "tx")
+	missTxErr := l.Transaction(t.Context(), Begin{
+		Key:          missTxKey,
+		MinWatermark: oldTxWM,
+		Cap:          internalcap.MintLoopbackDataTx(),
+	}, func(*Interactive) (End, error) {
+		t.Fatal("unrecorded BeginTx with old min_watermark ran body")
+		return Rollback, nil
+	})
+	wantWatermarkInvalidCause(t, "unrecorded BeginTx key", missTxErr, "server_newer")
+
+	var checkOut queryRows
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t WHERE id = 999", nil, 0, "", &checkOut); err != nil {
+		t.Fatalf("verify no write: %v", err)
+	}
+	if len(checkOut.Rows) != 0 {
+		t.Fatalf("unrecorded ExecuteTx wrote %d rows despite WATERMARK_INVALID", len(checkOut.Rows))
 	}
 }

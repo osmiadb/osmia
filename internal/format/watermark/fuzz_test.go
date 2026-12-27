@@ -3,7 +3,6 @@ package watermark_test
 import (
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/watermark"
@@ -12,13 +11,10 @@ import (
 )
 
 func FuzzDecode(f *testing.F) {
-	dbID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000001")
-	if err != nil {
-		f.Fatal(err)
-	}
+	dbHist := mustHistory(f, "019512ef-0000-7000-8000-000000000001", 3, "0123456789abcdef0123456789abcdef")
 	noTenant, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  keyspace.NoTenant(),
+		DatabaseHistory: dbHist,
+		Partition:       keyspace.NoTenant(),
 		Pos: watermark.Pos{
 			LSN:            1,
 			RefLSN:         opt.None[logentry.LSN](),
@@ -30,8 +26,8 @@ func FuzzDecode(f *testing.F) {
 		f.Fatal(err)
 	}
 	withTenant, err := watermark.Encode(watermark.Token{
-		DatabaseID: dbID,
-		Partition:  keyspace.ForTenant(42, "tenant_a.1:b-2"),
+		DatabaseHistory: dbHist,
+		Partition:       keyspace.ForTenant(42, "tenant_a.1:b-2"),
 		Pos: watermark.Pos{
 			LSN:            99,
 			RefLSN:         opt.Some(logentry.LSN(12)),
@@ -42,7 +38,7 @@ func FuzzDecode(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	_, maxToken := mustMaxToken(f, dbID)
+	_, maxToken := mustMaxToken(f, dbHist)
 	f.Add("")
 	f.Add("bad")
 	f.Add(noTenant)

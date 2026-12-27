@@ -102,7 +102,7 @@ func compileSwitch(t *testing.T, tbl *catalog.Table, run switchRun, paginated bo
 	if run.state != bind.ParamOmitted {
 		slots["s"] = bind.ParamSlot{State: run.state, Value: v}
 	}
-	return plan.Build(bound.Statement), &bind.ParamValues{Values: []types.Value{v}, Omitted: mask}, QueryFingerprint(parsed, slots, tenant.Key{})
+	return plan.Build(bound.Statement), &bind.ParamValues{Values: []types.Value{v}, Omitted: mask}, QueryFingerprint(testDatabaseHistory(), parsed, slots, tenant.Key{})
 }
 
 // idsOf returns the first column of rows.

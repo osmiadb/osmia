@@ -206,13 +206,13 @@ func (r *fakeWatchRegistry) Kill(id ids.WatchID) bool {
 
 type watchRouterWrapper struct {
 	ShardRouter
-	reg   WatchRegistry
-	epoch atomic.Uint64
-	dbID  opt.Val[ids.DatabaseID]
+	reg       WatchRegistry
+	epoch     atomic.Uint64
+	dbHistory opt.Val[ids.DatabaseHistory]
 }
 
 func newWatchRouterWrapper(base ShardRouter, reg WatchRegistry) *watchRouterWrapper {
-	w := &watchRouterWrapper{ShardRouter: base, reg: reg, dbID: base.DatabaseID()}
+	w := &watchRouterWrapper{ShardRouter: base, reg: reg, dbHistory: base.DatabaseHistory()}
 	w.epoch.Store(uint64(base.ShardMapEpoch()))
 	return w
 }
@@ -221,7 +221,7 @@ func (w *watchRouterWrapper) Watches() (WatchRegistry, bool) { return w.reg, w.r
 func (w *watchRouterWrapper) ShardMapEpoch() ids.ShardMapEpoch {
 	return ids.ShardMapEpoch(w.epoch.Load())
 }
-func (w *watchRouterWrapper) DatabaseID() opt.Val[ids.DatabaseID] { return w.dbID }
+func (w *watchRouterWrapper) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return w.dbHistory }
 
 func readAuthSnapshot(t *testing.T, p *Processor) authz.Snapshot {
 	t.Helper()
@@ -1012,10 +1012,18 @@ func TestRunWatchAuthAndFencePrecedeAfterWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherHistID, err := ids.HistoryIDFromBytes(bytes.Repeat([]byte{0xCD}, ids.HistoryIDSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHist, err := ids.NewDatabaseHistory(otherDBID, 1, otherHistID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tid, _ := f.tn.Get()
 	wrongWM, err := watermark.Encode(watermark.Token{
-		DatabaseID: otherDBID,
-		Partition:  keyspace.ForTenant(f.tn.TypeID(), tid),
+		DatabaseHistory: otherHist,
+		Partition:       keyspace.ForTenant(f.tn.TypeID(), tid),
 		Pos: watermark.Pos{
 			LSN:            0,
 			RefLSN:         opt.None[logentry.LSN](),

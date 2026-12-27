@@ -610,10 +610,10 @@ func TestCounterWaitHookYieldReseatAndFastPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			dirtyTx := p.newTxWithShared(tx1, nil, newRequest(t.Context(), tenant.Key{}))
-			if _, err := execute(dirtyTx, p.plans, 0, mustParse(t, "INSERT INTO c1 (v) VALUES (1)"), step("INSERT INTO c1 (v) VALUES (1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
+			if _, err := execute(p.router, dirtyTx, p.plans, 0, mustParse(t, "INSERT INTO c1 (v) VALUES (1)"), step("INSERT INTO c1 (v) VALUES (1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := execute(dirtyTx, p.plans, 1, mustParse(t, "INSERT INTO c2 (v) VALUES (1)"), step("INSERT INTO c2 (v) VALUES (1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
+			if _, err := execute(p.router, dirtyTx, p.plans, 1, mustParse(t, "INSERT INTO c2 (v) VALUES (1)"), step("INSERT INTO c2 (v) VALUES (1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = dirtyTx.Close() }()
@@ -972,10 +972,10 @@ func TestCounterWaitHookYieldReseatAndFastPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			dirtyTx := p.newTxWithShared(tx1, nil, newRequest(t.Context(), tenant.Key{}))
-			if _, err := execute(dirtyTx, p.plans, 0, mustParse(t, "INSERT INTO r1 (id, v) VALUES (1, 1)"), step("INSERT INTO r1 (id, v) VALUES (1, 1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
+			if _, err := execute(p.router, dirtyTx, p.plans, 0, mustParse(t, "INSERT INTO r1 (id, v) VALUES (1, 1)"), step("INSERT INTO r1 (id, v) VALUES (1, 1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := execute(dirtyTx, p.plans, 1, mustParse(t, "INSERT INTO r2 (id, v) VALUES (1, 1)"), step("INSERT INTO r2 (id, v) VALUES (1, 1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
+			if _, err := execute(p.router, dirtyTx, p.plans, 1, mustParse(t, "INSERT INTO r2 (id, v) VALUES (1, 1)"), step("INSERT INTO r2 (id, v) VALUES (1, 1)"), exec.PageRequest{}, p.lead, false, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = dirtyTx.Close() }()

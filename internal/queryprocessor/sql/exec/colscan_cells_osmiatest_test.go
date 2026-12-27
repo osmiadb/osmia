@@ -305,7 +305,7 @@ func TestScanBitmapPageUniqueAndRowOriginTieCountedParity(t *testing.T) {
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		res, err := ExecutePage(tx, acct, plan.Build(bound.Statement), nil, &pageTestLeader{}, PageRequest{
 			Size:        10,
-			Fingerprint: QueryFingerprint(parsed, nil, tenant.Key{}),
+			Fingerprint: QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{}),
 			ScanLimit:   pageScanLimit(t, 1024),
 		})
 		if err != nil {
@@ -381,7 +381,7 @@ func TestScanBitmapPageUniqueAndRowOriginTieCountedParity(t *testing.T) {
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		res, err := ExecutePage(tx, acct, plan.Build(bound.Statement), nil, &pageTestLeader{}, PageRequest{
 			Size:        10,
-			Fingerprint: QueryFingerprint(parsed, nil, tenant.Key{}),
+			Fingerprint: QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{}),
 			ScanLimit:   pageScanLimit(t, 1<<20+4096),
 		})
 		if err != nil {

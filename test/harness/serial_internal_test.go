@@ -318,3 +318,71 @@ func TestCheckSerialTakesAPageThatStoppedAtTheLimitOfItsScanAtOtherRowIDs(t *tes
 		t.Errorf("the checks of the serial run reported %v, want none", vs)
 	}
 }
+
+func TestSerialPageTokenRefs(t *testing.T) {
+	q := "SELECT k FROM t0 ORDER BY k"
+	t.Run("exact_response_with_left_out_step", func(t *testing.T) {
+		origSteps := []history.Step{
+			{SQL: "CANCEL ON s RECEIPT $p1"},
+			{SQL: q, PageSize: 2, PageDir: history.PageForward},
+			{SQL: q, PageSize: 2, PageToken: "tok1", PageDir: history.PageForward},
+			{SQL: q, PageSize: 2, PageToken: "tok2", PageDir: history.PageBackward},
+			{SQL: q, PageSize: 2, PageToken: "foreign", PageDir: history.PageForward},
+		}
+		keptSteps := origSteps[1:]
+		op := history.Op{
+			Request: &history.Request{Body: history.TransactionRequest{Steps: origSteps}},
+			Response: &history.Response{Results: []history.StepResult{
+				{},
+				{NextPageToken: "tok1"},
+				{PrevPageToken: "tok2"},
+				{},
+				{},
+			}},
+		}
+		refs, lastSrc := serialPageTokenRefs(op, keptSteps)
+		if lastSrc != 1 {
+			t.Fatalf("lastSrc = %d, want 1", lastSrc)
+		}
+		if refs[0].IsSome() || refs[3].IsSome() {
+			t.Fatalf("unexpected refs at 0 or 3: %+v", refs)
+		}
+		if r, ok := refs[1].Get(); !ok || r != (serialPageTokenRef{src: 0, prev: false}) {
+			t.Fatalf("refs[1] = (%+v, %v), want ({0 false}, true)", r, ok)
+		}
+		if r, ok := refs[2].Get(); !ok || r != (serialPageTokenRef{src: 1, prev: true}) {
+			t.Fatalf("refs[2] = (%+v, %v), want ({1 true}, true)", r, ok)
+		}
+	})
+
+	t.Run("unknown_outcome_fallback_skips_marker_and_step_refusal", func(t *testing.T) {
+		steps := []history.Step{
+			{SQL: q, PageSize: 2, PageDir: history.PageForward},
+			{SQL: q, PageSize: 2, PageToken: "tok1", PageDir: history.PageForward},
+			{SQL: q, PageSize: 2, PageToken: "tok2", PageDir: history.PageBackward},
+			{SQL: q, PageSize: 2, PageToken: workload.PageTokenMarker, PageDir: history.PageForward},
+		}
+		op := history.Op{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: steps}}}
+		refs, lastSrc := serialPageTokenRefs(op, steps)
+		if lastSrc != 1 {
+			t.Fatalf("lastSrc = %d, want 1", lastSrc)
+		}
+		if r, ok := refs[1].Get(); !ok || r != (serialPageTokenRef{src: 0, prev: false}) {
+			t.Fatalf("refs[1] = (%+v, %v), want ({0 false}, true)", r, ok)
+		}
+		if r, ok := refs[2].Get(); !ok || r != (serialPageTokenRef{src: 1, prev: true}) {
+			t.Fatalf("refs[2] = (%+v, %v), want ({1 true}, true)", r, ok)
+		}
+		if refs[3].IsSome() {
+			t.Fatalf("marker token must not be remapped: %+v", refs[3])
+		}
+
+		refusalOp := history.Op{Request: &history.Request{Body: history.ExecuteTxRequest{
+			Steps: steps[:2],
+			Probe: opt.Some(history.StepRefusalExecuteTxProbe()),
+		}}}
+		if _, last := serialPageTokenRefs(refusalOp, steps[:2]); last != -1 {
+			t.Fatalf("step refusal probe lastSrc = %d, want -1", last)
+		}
+	})
+}

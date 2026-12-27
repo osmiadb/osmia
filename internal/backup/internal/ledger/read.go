@@ -1,0 +1,522 @@
+package ledger
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+// ReadItem returns the log item at index, or None when that index is free.
+func ReadItem(ctx context.Context, store objstore.Reader, index backupfmt.LogIndex) (opt.Val[backupfmt.KnownItem], error) {
+	key, err := backupfmt.ItemKey(index)
+	if err != nil {
+		return opt.None[backupfmt.KnownItem](), err
+	}
+	payload, exists, err := readPayload(ctx, store, key)
+	if !exists || err != nil {
+		return opt.None[backupfmt.KnownItem](), err
+	}
+	it, err := backupfmt.DecodeLogItem(payload)
+	if err != nil {
+		return opt.None[backupfmt.KnownItem](), fmt.Errorf("read log item %d: %w", index, err)
+	}
+	return opt.Some(backupfmt.KnownItem{Index: index, Item: it}), nil
+}
+
+// ReadCommit returns commit seq of hist, or None when that number is free.
+func ReadCommit(ctx context.Context, store objstore.Reader, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) (opt.Val[Commit], error) {
+	key, err := backupfmt.CommitKey(hist, seq)
+	if err != nil {
+		return opt.None[Commit](), err
+	}
+	payload, exists, err := readPayload(ctx, store, key)
+	if !exists || err != nil {
+		return opt.None[Commit](), err
+	}
+	c, id, err := backupfmt.DecodeCommit(payload)
+	if err != nil {
+		return opt.None[Commit](), fmt.Errorf("read %s: %w", key.IdentName(), err)
+	}
+	if c.Place.Seq != seq || c.Place.History != hist.Index {
+		return opt.None[Commit](), fmt.Errorf("object %s holds commit for %v", key.IdentName(), c.Place)
+	}
+	if err := checkCommitWALHistory(hist, c); err != nil {
+		return opt.None[Commit](), fmt.Errorf("object %s: %w", key.IdentName(), err)
+	}
+	return opt.Some(Commit{Commit: c, ID: id}), nil
+}
+
+func checkCommitWALHistory(hist backupfmt.HistoryRef, c backupfmt.Commit) error {
+	for i, w := range c.WAL {
+		obj, ok := w.Payload.(backupfmt.ObjectWAL)
+		if !ok {
+			continue
+		}
+		parsed, ok := backupfmt.ParseHistoryObject(obj.Key)
+		if !ok {
+			return fmt.Errorf("wal %d: object key %s is not a WAL key", i, obj.Key.IdentName())
+		}
+		walObj, isWAL := parsed.(backupfmt.WALObject)
+		if !isWAL || walObj.History != hist || walObj.Seq != c.Place.Seq {
+			return fmt.Errorf("wal %d: object key %s does not belong to history %d commit %d", i, obj.Key.IdentName(), hist.Index, c.Place.Seq)
+		}
+	}
+	return nil
+}
+
+func readPayload(ctx context.Context, store objstore.Reader, key backupfmt.ObjectKey) ([]byte, bool, error) {
+	data, err := store.Get(ctx, key)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	_, payload, err := backupfmt.DecodeEnvelope(data)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s: %w", key.IdentName(), err)
+	}
+	return payload, true, nil
+}
+
+// lastOf returns the largest contiguous number after from that exists, or
+// from. It doubles step size until missing, then binary-searches the interval.
+func lastOf(ctx context.Context, store objstore.Reader, from uint64, key func(uint64) (backupfmt.ObjectKey, error)) (uint64, error) {
+	there := func(n uint64) (bool, error) {
+		k, err := key(n)
+		if err != nil {
+			return false, err
+		}
+		_, err = store.GetRange(ctx, k, 0, 1)
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	lo, step := from, uint64(1)
+	var hi uint64
+	for {
+		if step > math.MaxUint64-lo {
+			ok, err := there(math.MaxUint64)
+			if err != nil {
+				return 0, err
+			}
+			if ok {
+				return math.MaxUint64, nil
+			}
+			hi = math.MaxUint64
+			break
+		}
+		probe := lo + step
+		ok, err := there(probe)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			hi = probe
+			break
+		}
+		lo = probe
+		if step > math.MaxUint64/2 {
+			step = math.MaxUint64 - lo
+		} else {
+			step *= 2
+		}
+	}
+	for lo+1 < hi {
+		mid := lo + (hi-lo)/2
+		ok, err := there(mid)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
+}
+
+// LastItem returns the last log item and its index, or None when the log is
+// empty.
+func LastItem(ctx context.Context, store objstore.Reader) (opt.Val[backupfmt.KnownItem], error) {
+	i, err := lastOf(ctx, store, 0, func(n uint64) (backupfmt.ObjectKey, error) {
+		return backupfmt.ItemKey(backupfmt.LogIndex(n))
+	})
+	if err != nil || i == 0 {
+		return opt.None[backupfmt.KnownItem](), err
+	}
+	return ReadItem(ctx, store, backupfmt.LogIndex(i))
+}
+
+// StateOf returns the newest base state after commit c of hist.
+func StateOf(ctx context.Context, store objstore.Reader, hist backupfmt.HistoryRef, c Commit) (backupfmt.BaseState, error) {
+	switch b := c.Commit.Bases.(type) {
+	case backupfmt.NewBases:
+		return b.State, nil
+	case backupfmt.NoBases:
+		return backupfmt.BaseState{}, nil
+	case backupfmt.BasesAt:
+		sOpt, err := ReadCommit(ctx, store, hist, b.Seq)
+		if err != nil {
+			return backupfmt.BaseState{}, err
+		}
+		s, ok := sOpt.Get()
+		if !ok {
+			return backupfmt.BaseState{}, missingCommit(hist, b.Seq)
+		}
+		nb, ok := s.Commit.Bases.(backupfmt.NewBases)
+		if !ok {
+			return backupfmt.BaseState{}, fmt.Errorf("commit %s has no new base state", commitKeyName(hist, b.Seq))
+		}
+		return nb.State, nil
+	default:
+		return backupfmt.BaseState{}, fmt.Errorf("unknown bases type %T", c.Commit.Bases)
+	}
+}
+
+func commitKeyName(hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) string {
+	k, err := backupfmt.CommitKey(hist, seq)
+	if err != nil {
+		return fmt.Sprintf("h/%d-%s/main/c/%d", hist.Index, hist.ID, seq)
+	}
+	return k.IdentName()
+}
+
+func missingCommit(hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) error {
+	return fmt.Errorf("%s: %w", commitKeyName(hist, seq), objstore.ErrNotFound)
+}
+
+// Segment is the open range of commits in one history column.
+type Segment struct {
+	History backupfmt.HistoryRef
+	First   backupfmt.CommitSeq
+	End     backupfmt.CommitSeq
+	// ToTime is set on segments superseded by a takeover cut and clamps search
+	// timestamps entering this segment.
+	ToTime opt.Val[backupfmt.UnixNanos]
+}
+
+// firstOpen returns the first commit sequence in history index that is not
+// closed by it.
+func firstOpen(it backupfmt.Item, index backupfmt.LogIndex) backupfmt.CommitSeq {
+	if fl, ok := it.ItemFloor().Get(); ok && fl.Closed.History == index {
+		return max(1, fl.Closed.Seq)
+	}
+	return 1
+}
+
+// History represents the current history at a destination and lazily loads
+// unclosed parent segments across takeovers.
+type History struct {
+	store objstore.Reader
+	Index backupfmt.LogIndex
+	Item  backupfmt.Item
+	// Segments holds the newest segment first.
+	Segments []Segment
+	whole    bool
+}
+
+// At identifies a commit returned by a History lookup together with the search
+// timestamp clamped by any takeover cuts traversed to reach it.
+type At struct {
+	Segment int
+	Commit  Commit
+	Time    backupfmt.UnixNanos
+}
+
+// ReadHistory reads the latest log item and last commit, retrying if the log
+// advances while reading.
+func ReadHistory(ctx context.Context, store objstore.Reader) (*History, error) {
+	for {
+		knownOpt, err := LastItem(ctx, store)
+		if err != nil {
+			return nil, err
+		}
+		known, ok := knownOpt.Get()
+		if !ok {
+			return nil, errors.New("backup destination has no log")
+		}
+		idx, it := known.Index, known.Item
+		hist := it.ItemCurrent()
+		first := firstOpen(it, hist.Index)
+		end, err := lastOf(ctx, store, uint64(first-1), func(n uint64) (backupfmt.ObjectKey, error) {
+			return backupfmt.CommitKey(hist, backupfmt.CommitSeq(n))
+		})
+		if err != nil {
+			return nil, err
+		}
+		h := &History{
+			store:    store,
+			Index:    idx,
+			Item:     it,
+			Segments: []Segment{{History: hist, First: first, End: backupfmt.CommitSeq(end)}},
+		}
+		moved, err := h.Moved(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !moved {
+			return h, nil
+		}
+	}
+}
+
+// Moved reports whether an item exists after h.Index.
+func (h *History) Moved(ctx context.Context) (bool, error) {
+	next, err := ReadItem(ctx, h.store, h.Index+1)
+	return next.IsSome(), err
+}
+
+func (h *History) older(ctx context.Context) (bool, error) {
+	if h.whole {
+		return false, nil
+	}
+	s := h.Segments[len(h.Segments)-1]
+	fl, hasFloor := h.Item.ItemFloor().Get()
+	if hasFloor && s.History.Index <= fl.Closed.History {
+		h.whole = true
+		return false, nil
+	}
+	startOpt, err := ReadItem(ctx, h.store, s.History.Index)
+	if err != nil {
+		return false, err
+	}
+	startItem, ok := startOpt.Get()
+	if !ok {
+		return false, fmt.Errorf("log item %d: %w", s.History.Index, objstore.ErrNotFound)
+	}
+	st, ok := startItem.Item.(backupfmt.StartItem)
+	if !ok {
+		return false, fmt.Errorf("log item %d is not a start item", s.History.Index)
+	}
+	cut, hasCut := st.Cut.Get()
+	if !hasCut || (hasFloor && cut.History.Index < fl.Closed.History) {
+		h.whole = true
+		return false, nil
+	}
+	h.Segments = append(h.Segments, Segment{
+		History: cut.History,
+		First:   firstOpen(h.Item, cut.History.Index),
+		End:     cut.Seq,
+		ToTime:  opt.Some(cut.ToTime),
+	})
+	return true, nil
+}
+
+// LoadAll loads every unclosed parent segment of h.
+func (h *History) LoadAll(ctx context.Context) error {
+	for {
+		ok, err := h.older(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+	}
+}
+
+func (h *History) read(ctx context.Context, s Segment, seq backupfmt.CommitSeq) (Commit, error) {
+	cOpt, err := ReadCommit(ctx, h.store, s.History, seq)
+	if err != nil {
+		return Commit{}, err
+	}
+	c, ok := cOpt.Get()
+	if !ok {
+		return Commit{}, missingCommit(s.History, seq)
+	}
+	return c, nil
+}
+
+// Head returns the last commit in the newest segment.
+func (h *History) Head(ctx context.Context) (At, error) {
+	s := h.Segments[0]
+	if s.End < s.First {
+		return At{}, errors.New("backup destination has no commit yet")
+	}
+	c, err := h.read(ctx, s, s.End)
+	return At{Commit: c, Time: c.Commit.CutTime}, err
+}
+
+// Next returns the commit after at, or false at the head.
+func (h *History) Next(ctx context.Context, at At) (At, bool, error) {
+	s, seq := at.Segment, at.Commit.Commit.Place.Seq+1
+	for seq > h.Segments[s].End {
+		if s == 0 {
+			return At{}, false, nil
+		}
+		s--
+		seq = h.Segments[s].First
+	}
+	c, err := h.read(ctx, h.Segments[s], seq)
+	if err != nil {
+		return At{}, false, err
+	}
+	return At{Segment: s, Commit: c, Time: c.Commit.CutTime}, true, nil
+}
+
+// Find returns the commit at place.
+func (h *History) Find(ctx context.Context, place backupfmt.Place) (At, error) {
+	for i := 0; ; i++ {
+		if i == len(h.Segments) {
+			ok, err := h.older(ctx)
+			if err != nil {
+				return At{}, err
+			}
+			if !ok {
+				return At{}, fmt.Errorf("history has no column %d: %w", place.History, objstore.ErrNotFound)
+			}
+		}
+		if s := h.Segments[i]; s.History.Index == place.History {
+			if place.Seq < s.First || place.Seq > s.End {
+				return At{}, fmt.Errorf("commit %s is outside open range %d..%d: %w", commitKeyName(s.History, place.Seq), s.First, s.End, objstore.ErrNotFound)
+			}
+			c, err := h.read(ctx, s, place.Seq)
+			if err != nil {
+				return At{}, err
+			}
+			return At{Segment: i, Commit: c, Time: c.Commit.CutTime}, nil
+		}
+	}
+}
+
+// Search returns the first commit with a cut time at or after t, or false when
+// t is after the last cut. When t precedes a history's first commit, Search
+// walks to the parent segment and clamps t to that segment's cut time.
+func (h *History) Search(ctx context.Context, t backupfmt.UnixNanos) (At, bool, error) {
+	for i := 0; ; i++ {
+		s := h.Segments[i]
+		if to, ok := s.ToTime.Get(); ok {
+			t = min(t, to)
+		}
+		if s.End < s.First {
+			if i+1 == len(h.Segments) {
+				ok, err := h.older(ctx)
+				if err != nil {
+					return At{}, false, err
+				}
+				if !ok {
+					return At{}, false, nil
+				}
+			}
+			continue
+		}
+		best, err := h.read(ctx, s, s.First)
+		if err != nil {
+			return At{}, false, err
+		}
+		if best.Commit.CutTime > t {
+			if i+1 == len(h.Segments) {
+				ok, err := h.older(ctx)
+				if err != nil {
+					return At{}, false, err
+				}
+				if !ok {
+					return At{Segment: i, Commit: best, Time: t}, true, nil
+				}
+			}
+			continue
+		}
+		if best.Commit.CutTime < t {
+			lo, hi := s.First, s.End+1
+			for lo+1 < hi {
+				mid := lo + (hi-lo)/2
+				c, err := h.read(ctx, s, mid)
+				if err != nil {
+					return At{}, false, err
+				}
+				if c.Commit.CutTime < t {
+					lo = mid
+				} else {
+					hi, best = mid, c
+				}
+			}
+			if hi > s.End {
+				return At{}, false, nil
+			}
+		}
+		return At{Segment: i, Commit: best, Time: t}, true, nil
+	}
+}
+
+// Restorable returns at, or the first restorable commit after it.
+func (h *History) Restorable(ctx context.Context, at At) (At, bool, error) {
+	for !at.Commit.Commit.Restorable {
+		var ok bool
+		var err error
+		if at, ok, err = h.Next(ctx, at); !ok || err != nil {
+			return At{}, false, err
+		}
+	}
+	return at, true, nil
+}
+
+// Oldest returns the first commit that a restore can choose.
+func (h *History) Oldest(ctx context.Context) (At, bool, error) {
+	if fl, ok := h.Item.ItemFloor().Get(); ok {
+		at, err := h.Find(ctx, fl.Oldest)
+		return at, err == nil, err
+	}
+	if err := h.LoadAll(ctx); err != nil {
+		return At{}, false, err
+	}
+	i := len(h.Segments) - 1
+	s := h.Segments[i]
+	if s.End < s.First {
+		return At{}, false, nil
+	}
+	c, err := h.read(ctx, s, s.First)
+	if err != nil {
+		return At{}, false, err
+	}
+	return h.Restorable(ctx, At{Segment: i, Commit: c, Time: c.Commit.CutTime})
+}
+
+// State returns the newest base state after at.
+func (h *History) State(ctx context.Context, at At) (backupfmt.BaseState, error) {
+	return StateOf(ctx, h.store, h.Segments[at.Segment].History, at.Commit)
+}
+
+// EndState returns the newest base state at the end of segment i.
+func (h *History) EndState(ctx context.Context, i int) (backupfmt.BaseState, error) {
+	s := h.Segments[i]
+	c, err := h.read(ctx, s, s.End)
+	if err != nil {
+		return backupfmt.BaseState{}, err
+	}
+	return h.State(ctx, At{Segment: i, Commit: c})
+}
+
+// Range calls fn with each commit from from up to to.Commit.Commit.Place.Seq,
+// oldest first, and verifies the PreviousCommitID chain and final commit ID.
+func (h *History) Range(ctx context.Context, from backupfmt.CommitSeq, to At, fn func(backupfmt.HistoryRef, Commit) error) error {
+	s := h.Segments[to.Segment]
+	var before opt.Val[Commit]
+	for seq := from; seq <= to.Commit.Commit.Place.Seq; seq++ {
+		c, err := h.read(ctx, s, seq)
+		if err != nil {
+			return err
+		}
+		if prev, hasPrev := before.Get(); hasPrev {
+			prevID, ok := c.Commit.PreviousCommitID.Get()
+			if !ok || prevID != prev.ID {
+				return fmt.Errorf("commit %s does not follow the commit before it", commitKeyName(s.History, seq))
+			}
+		}
+		before = opt.Some(c)
+		if err := fn(s.History, c); err != nil {
+			return err
+		}
+	}
+	if last, hasLast := before.Get(); hasLast && last.ID != to.Commit.ID {
+		return fmt.Errorf("commit %s changed", commitKeyName(s.History, to.Commit.Commit.Place.Seq))
+	}
+	return nil
+}

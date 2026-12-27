@@ -270,7 +270,7 @@ func (r *fileReader) ListPage(ctx context.Context, prefix string, cursor opt.Val
 	out := make([]ObjectInfo, 0, min(len(all), limit))
 	var nextCursor opt.Val[PageCursor]
 	for _, obj := range all {
-		if hasCursor && obj.Key.String() <= string(cur) {
+		if hasCursor && obj.Key.String() <= cur.after() {
 			continue
 		}
 		if len(out) == limit {

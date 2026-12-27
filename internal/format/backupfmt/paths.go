@@ -116,6 +116,9 @@ func ParseObjectKey(s string) (ObjectKey, error) {
 	if s == "marker" {
 		return MarkerKey(), nil
 	}
+	if key, ok := parseLedgerKey(s); ok {
+		return key, nil
+	}
 	if rest, ok := strings.CutPrefix(s, "watermarks/"); ok {
 		writerStr, hasSuffix := strings.CutSuffix(rest, ".pb")
 		if !hasSuffix {

@@ -31,6 +31,7 @@ type BaseFile struct {
 	SHA256 [32]byte
 	Size   uint64
 	CRC32C uint32
+	Object opt.Val[ObjectKey]
 }
 
 // BaseManifest describes one base checkpoint of one shard.
@@ -113,12 +114,16 @@ func EncodeBaseManifest(m BaseManifest) ([]byte, error) {
 	files := make([]*internalv1.BaseFile, len(m.Files))
 	for i, f := range m.Files {
 		sha := f.SHA256
-		files[i] = &internalv1.BaseFile{
+		bf := &internalv1.BaseFile{
 			Path:   f.Path,
 			Sha256: sha[:],
 			Size:   f.Size,
 			Crc32C: f.CRC32C,
 		}
+		if obj, ok := f.Object.Get(); ok {
+			bf.Object = obj.String()
+		}
+		files[i] = bf
 	}
 	out, err := proto.MarshalOptions{Deterministic: true}.Marshal(&internalv1.BaseManifest{
 		ManifestVersion: m.Version,
@@ -159,11 +164,20 @@ func DecodeBaseManifest(data []byte) (BaseManifest, error) {
 			}
 			var sha [32]byte
 			copy(sha[:], f.Sha256)
+			var obj opt.Val[ObjectKey]
+			if f.Object != "" {
+				parsed, err := ParseObjectKey(f.Object)
+				if err != nil {
+					return BaseManifest{}, fmt.Errorf("decode backup base manifest: file %d: %w", i, err)
+				}
+				obj = opt.Some(parsed)
+			}
 			files = append(files, BaseFile{
 				Path:   f.Path,
 				SHA256: sha,
 				Size:   f.Size,
 				CRC32C: f.Crc32C,
+				Object: obj,
 			})
 		}
 	}
@@ -200,6 +214,15 @@ func validateBaseManifest(m BaseManifest) error {
 	for i, f := range m.Files {
 		if err := validateBaseFilePath(f.Path); err != nil {
 			return fmt.Errorf("file %d: %w", i, err)
+		}
+		if obj, ok := f.Object.Get(); ok {
+			parsed, isHist := ParseHistoryObject(obj)
+			if !isHist {
+				return fmt.Errorf("file %d: object key %q is not a base file key", i, obj.String())
+			}
+			if _, isFile := parsed.(FileObject); !isFile {
+				return fmt.Errorf("file %d: object key %q is not a base file key", i, obj.String())
+			}
 		}
 	}
 	return checkNoDuplicate(len(m.Files), func(i, j int) int {

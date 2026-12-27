@@ -1,0 +1,201 @@
+package backupfmt_test
+
+import (
+	"crypto/sha256"
+	"reflect"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
+)
+
+func FuzzParseHistoryObject(f *testing.F) {
+	h := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 0x11)}
+	sum := sha256.Sum256([]byte("obj"))
+	seed := func(k backupfmt.ObjectKey, err error) {
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(k.String())
+	}
+	seed(backupfmt.ItemKey(1))
+	seed(backupfmt.CommitKey(h, 42))
+	seed(backupfmt.WALKey(h, 9, 3, 11, sum))
+	seed(backupfmt.FileKey(h, 3, "meta", 12, sum))
+	f.Add("")
+	f.Add("h/00000000000000000000-01000000000000000000000000000000/main/c/00000000000000000001")
+	f.Fuzz(func(t *testing.T, s string) {
+		var key backupfmt.ObjectKey
+		var err error
+		fuzzcheck.AllocPerByte(t, len(s), 128, func() {
+			key, err = backupfmt.ParseObjectKey(s)
+		})
+		if err != nil {
+			return
+		}
+		fuzzcheck.SameBytes(t, "object key", []byte(s), []byte(key.String()))
+		obj, ok := backupfmt.ParseHistoryObject(key)
+		if !ok {
+			return
+		}
+		var rebuilt backupfmt.ObjectKey
+		switch o := obj.(type) {
+		case backupfmt.CommitObject:
+			rebuilt, err = backupfmt.CommitKey(o.History, o.Seq)
+		case backupfmt.WALObject:
+			var full [32]byte
+			copy(full[:16], o.Hash[:])
+			rebuilt, err = backupfmt.WALKey(o.History, o.Seq, o.Boot, o.N, full)
+		case backupfmt.FileObject:
+			var full [32]byte
+			copy(full[:16], o.Hash[:])
+			rebuilt, err = backupfmt.FileKey(o.History, o.Boot, o.Shard, o.N, full)
+		}
+		if err != nil {
+			t.Fatalf("rebuild key: %v", err)
+		}
+		fuzzcheck.SameBytes(t, "history object key", []byte(s), []byte(rebuilt.String()))
+	})
+}
+
+func FuzzDecodeLogItem(f *testing.F) {
+	dbID := seedDBID(f)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 1)}
+	h2 := backupfmt.HistoryRef{Index: 2, ID: testHistoryID(f, 2)}
+	id1 := testIdentity(f, dbID, 1, 1)
+	id2 := testIdentity(f, dbID, 2, 2)
+	fl := backupfmt.Floor{Closed: backupfmt.Place{History: 1, Seq: 1}, Oldest: backupfmt.Place{History: 1, Seq: 2}, OldestTime: 5}
+	for _, it := range []backupfmt.Item{
+		backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: id1, Current: h1},
+		backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: testItemID(f, 2), WrittenAt: 2, Identity: id2, Current: h2,
+			Cut: opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 3}), Floor: opt.Some(fl),
+		},
+		backupfmt.CloseItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 3), WrittenAt: 3, Identity: id2, Current: h2, Floor: fl, Retention: 100},
+	} {
+		b, err := backupfmt.EncodeLogItem(it)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Add([]byte(nil))
+	f.Add([]byte{0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var it backupfmt.Item
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			it, err = backupfmt.DecodeLogItem(data)
+		})
+		if err != nil {
+			return
+		}
+		enc, err := backupfmt.EncodeLogItem(it)
+		if err != nil {
+			t.Fatalf("EncodeLogItem: %v", err)
+		}
+		rt, err := backupfmt.DecodeLogItem(enc)
+		if err != nil || !reflect.DeepEqual(rt, it) {
+			t.Fatalf("LogItem round-trip = %#v, %v; want %#v", rt, err, it)
+		}
+	})
+}
+
+func FuzzDecodeCommit(f *testing.F) {
+	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 1)}
+	sum := sha256.Sum256([]byte("obj"))
+	fileKey, err := backupfmt.FileKey(h1, 1, "meta", 1, sum)
+	if err != nil {
+		f.Fatal(err)
+	}
+	walKey, err := backupfmt.WALKey(h1, 2, 1, 2, sum)
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, c := range []backupfmt.Commit{
+		{Place: backupfmt.Place{History: 1, Seq: 1}, BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 1, Bases: backupfmt.NoBases{}, Nonce: testNonce(f, 1)},
+		{
+			Place: backupfmt.Place{History: 1, Seq: 2}, PreviousCommitID: opt.Some(testCommitID(f, "c1")),
+			BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 2, Restorable: true,
+			WAL:   []backupfmt.CommitWAL{{ShardID: "meta", FirstLSN: 1, LastLSN: 2, Payload: backupfmt.ObjectWAL{Key: walKey}}},
+			Bases: backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{ShardID: "meta", Manifest: fileKey, WalFrom: backupfmt.Place{History: 1, Seq: 1}}}}},
+			Nonce: testNonce(f, 2),
+		},
+	} {
+		b, err := backupfmt.EncodeCommit(c)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Add([]byte(nil))
+	f.Add([]byte{0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var c backupfmt.Commit
+		var id backupfmt.CommitID
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			c, id, err = backupfmt.DecodeCommit(data)
+		})
+		if err != nil {
+			return
+		}
+		if id != backupfmt.CommitIDOf(data) {
+			t.Fatalf("DecodeCommit ID mismatch")
+		}
+		enc, err := backupfmt.EncodeCommit(c)
+		if err != nil {
+			t.Fatalf("EncodeCommit: %v", err)
+		}
+		rt, _, err := backupfmt.DecodeCommit(enc)
+		if err != nil || !reflect.DeepEqual(rt, c) {
+			t.Fatalf("Commit round-trip = %#v, %v; want %#v", rt, err, c)
+		}
+	})
+}
+
+func FuzzDecodeBackupRecord(f *testing.F) {
+	dbID := seedDBID(f)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(f, 1)}
+	dh, err := ids.NewDatabaseHistory(dbID, 1, h1.ID)
+	if err != nil {
+		f.Fatal(err)
+	}
+	st := backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: dh, Current: h1}
+	b, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Histories: []backupfmt.LocalHistory{{
+			URL:         "file:///b",
+			LastItem:    opt.Some(backupfmt.KnownItem{Index: 1, Item: st}),
+			PendingItem: opt.Some(st),
+			LastCommit:  opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
+		}},
+		Source:   opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
+		Takeover: true,
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(b)
+	f.Add([]byte(nil))
+	f.Add([]byte{0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var rec backupfmt.BackupRecord
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			rec, err = backupfmt.DecodeBackupRecord(data)
+		})
+		if err != nil {
+			return
+		}
+		enc, err := backupfmt.EncodeBackupRecord(rec)
+		if err != nil {
+			t.Fatalf("EncodeBackupRecord: %v", err)
+		}
+		rt, err := backupfmt.DecodeBackupRecord(enc)
+		if err != nil || !reflect.DeepEqual(rt, rec) {
+			t.Fatalf("BackupRecord round-trip = %#v, %v; want %#v", rt, err, rec)
+		}
+	})
+}

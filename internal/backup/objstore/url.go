@@ -1,6 +1,7 @@
 package objstore
 
 import (
+	"cmp"
 	"net/netip"
 	"net/url"
 	"path/filepath"
@@ -69,6 +70,41 @@ func parseDestination(rawURL string) (destSpec, error) {
 		return s3Dest{bucket: u.Host, prefix: prefix}, nil
 	default:
 		return nil, &ConfigError{msg: "backup url: scheme must be file or s3"}
+	}
+}
+
+// Name returns a canonical string identifying the destination of rawURL
+// without credentials. A file:// destination uses its cleaned absolute path
+// with no trailing slash (except "/"). An s3:// destination includes its
+// bucket, prefix without trailing slash, endpoint, and region.
+func Name(rawURL string, lookup func(string) (string, bool)) (string, error) {
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
+	dest, err := parseDestination(rawURL)
+	if err != nil {
+		return "", err
+	}
+	switch d := dest.(type) {
+	case s3Dest:
+		endpoint, err := resolveS3Endpoint(lookup)
+		if err != nil {
+			return "", err
+		}
+		base := "s3://" + d.bucket
+		if p := strings.TrimSuffix(d.prefix, "/"); p != "" {
+			base += "/" + p
+		}
+		endpoint = strings.TrimRight(endpoint, "/")
+		region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
+		if endpoint == "" && region == "" {
+			return base, nil
+		}
+		return base + " endpoint=" + endpoint + " region=" + region, nil
+	case fileDest:
+		return "file://" + d.dir, nil
+	default:
+		return "", &ConfigError{msg: "backup url: unsupported destination scheme"}
 	}
 }
 

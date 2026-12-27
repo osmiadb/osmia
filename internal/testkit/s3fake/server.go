@@ -539,6 +539,10 @@ func (s *Server) handleListObjectsV2(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	prefix := q.Get("prefix")
 	token := q.Get("continuation-token")
+	after := token
+	if after == "" {
+		after = q.Get("start-after")
+	}
 	maxKeys := s.maxListKeys
 	if raw := q.Get("max-keys"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -573,7 +577,7 @@ func (s *Server) handleListObjectsV2(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(k, prefix) {
 			continue
 		}
-		if token != "" && k <= token {
+		if after != "" && k <= after {
 			continue
 		}
 		b := s.objects[k]

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 )
@@ -107,6 +108,9 @@ func EncodeEnvelope(dbID ids.DatabaseID, payload []byte) ([]byte, error) {
 	hdr, err := EncodeEnvelopeHeader(dbID)
 	if err != nil {
 		return nil, err
+	}
+	if len(payload) > math.MaxInt-EnvelopeHeaderSize-EnvelopeTrailerSize {
+		return nil, fmt.Errorf("encode backup envelope: payload of %d bytes overflows the object size", len(payload))
 	}
 	out := make([]byte, EnvelopeHeaderSize+len(payload)+EnvelopeTrailerSize)
 	copy(out[:EnvelopeHeaderSize], hdr[:])

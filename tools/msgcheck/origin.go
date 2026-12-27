@@ -24,6 +24,8 @@ import (
 //     canonical lowercase UUID string.
 //   - ids.DatabaseID: unexported [16]byte whose IdentName formats only a
 //     canonical lowercase UUID string.
+//   - ids.HistoryID: unexported [16]byte whose IdentName formats only 32
+//     lowercase hexadecimal characters.
 //   - ids.JobID: unexported [16]byte whose IdentName formats only a
 //     canonical lowercase UUID string.
 //   - ids.QueryID: unexported [16]byte whose IdentName formats only a
@@ -34,10 +36,11 @@ import (
 //     ParseOptionalTag enforcing 1..16 dot-separated segments of [a-z0-9_-]
 //     totaling at most 255 bytes.
 //   - backupfmt.ObjectKey: unexported string field constructed only by
-//     MarkerKey, WatermarksKey, ObjectBlobKey, BaseManifestKey, and
-//     WalSegmentKey (and ParseObjectKey, which strictly validates and
-//     delegates to those five constructors) from validated shard IDs, writer
-//     IDs, digests, LSNs, and generations.
+//     MarkerKey, WatermarksKey, ObjectBlobKey, BaseManifestKey,
+//     WalSegmentKey, ItemKey, CommitKey, WALKey, and FileKey (and
+//     ParseObjectKey, which strictly validates and delegates to those
+//     constructors) from validated shard IDs, writer IDs, history IDs,
+//     digests, LSNs, indices, sequences, and generations.
 //   - backupfmt.WriterID: unexported string field constructed only by
 //     ParseWriterID after enforcing 1..128 bytes of [a-zA-Z0-9_.-] with no
 //     ".", "..", or ".." substring.
@@ -99,6 +102,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "commitrequest", "PendingCategory"}:           "",
 	{moduleInternal + "fencetoken", "FenceID"}:                      "b",
 	{moduleInternal + "format/ids", "DatabaseID"}:                   "b",
+	{moduleInternal + "format/ids", "HistoryID"}:                    "b",
 	{moduleInternal + "format/ids", "JobID"}:                        "b",
 	{moduleInternal + "format/ids", "QueryID"}:                      "b",
 	{moduleInternal + "format/ids", "WatchID"}:                      "b",

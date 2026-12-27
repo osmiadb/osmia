@@ -26,6 +26,10 @@ message BaseFile {
   uint64 size = 3;
   // The Castagnoli CRC-32C checksum of the payload bytes.
   uint32 crc32c = 4;
+  // The key of the object with the payload.
+  // Skip: an old binary reads content-addressed blobs by sha256 and never reads
+  // the new backup destination format that sets object.
+  string object = 5;
 }
 
 // BaseManifest describes one base checkpoint of one shard.
@@ -88,4 +92,193 @@ message NodeWatermarks {
   string writer_id = 2;
   // The watermarks of the shards led by this writer.
   repeated ShardWatermark watermarks = 3;
+}
+
+// LogKind is the kind of a decision in the log of a destination.
+enum LogKind {
+  LOG_KIND_UNSPECIFIED = 0;
+  // A history begins: of a new database, at a new destination, or by a takeover.
+  LOG_KIND_START = 1;
+  // Nothing uses the places before closed any more.
+  LOG_KIND_CLOSE = 2;
+}
+
+// LogItem is one decision in the log of a destination. It is never deleted.
+// Its size does not grow with the database or with time.
+message LogItem {
+  // The version of the format. The current version is 1.
+  uint32 version = 1;
+  LogKind kind = 2;
+  // 16 random bytes that name this item.
+  bytes item_id = 3;
+  // When the item was written, in nanoseconds since the Unix epoch.
+  optional int64 written_at_unix_nano = 4;
+  // The 16-byte database ID.
+  bytes database_id = 5;
+  // The number of the history. A takeover adds 1.
+  uint64 number = 6;
+  // The history that is current after this item.
+  LogHistory current = 7;
+  // Where the history before ends, for the start of a takeover.
+  LogCut cut = 8;
+  // The closed prefix and oldest restorable point, when any prefix is closed.
+  LogFloor floor = 9;
+  // The retention setting of the writer that wrote a close item, in nanoseconds.
+  optional int64 retention_nanos = 10;
+}
+
+// LogHistory names the commits of one history.
+message LogHistory {
+  // The number of the start item in the log.
+  uint64 index = 1;
+  // The ID of the history: 16 random bytes that change when the database is
+  // made and at a takeover.
+  bytes id = 2;
+}
+
+// LogPlace is the place of a commit. Places are in one order.
+message LogPlace {
+  // The number of the start item of the history.
+  uint64 history = 1;
+  // The number of the commit in the history.
+  uint64 seq = 2;
+}
+
+// LogFloor records the closed prefix and the oldest restorable point of a log.
+message LogFloor {
+  // Places before this one are closed.
+  LogPlace closed = 1;
+  // The first commit that a restore can choose.
+  LogPlace oldest = 2;
+  // The oldest time that a restore takes, in nanoseconds since the Unix epoch.
+  optional int64 oldest_time_unix_nano = 3;
+}
+
+// LogCut is the point up to which a history belongs to the one after it.
+message LogCut {
+  LogHistory history = 1;
+  // The last commit that counts, up to to_time_unix_nano.
+  uint64 seq = 2;
+  bytes commit_id = 3;
+  optional int64 to_time_unix_nano = 4;
+}
+
+// LedgerCommit decides what a destination holds after it. A file that no
+// commit names does not exist for a reader. Its ID is the SHA-256 of its bytes.
+message LedgerCommit {
+  LogPlace place = 1;
+  // Empty only for the first commit of a history.
+  bytes previous_commit_id = 2;
+  // The number of the first commit of the process that made this one, and 16
+  // random bytes that name the process.
+  uint64 boot_seq = 3;
+  bytes boot_id = 4;
+  // Every entry of every shard up to this time is at or before ends. It never
+  // goes back.
+  optional int64 cut_time_unix_nano = 5;
+  // True when a restore is possible to each time after the cut of the commit
+  // before, up to the cut of this one.
+  optional bool restorable = 6;
+  // The last commit before this one that is restorable, when one exists.
+  LogPlace last_restorable = 7;
+  repeated ShardEnd ends = 8;
+  repeated CommitWal wal = 9;
+  // Either new base state stored in this commit or the commit number holding it.
+  oneof bases {
+    BaseState new_state = 10;
+    uint64 state_seq = 11;
+  }
+  // 16 random bytes of this commit. Two copies of a running machine have the
+  // same process, and without these bytes they could make the same commit, and
+  // both take it for their own.
+  bytes nonce = 12;
+}
+
+// ShardEnd records the shipped tail of one shard at a commit.
+message ShardEnd {
+  string shard_id = 1;
+  optional uint64 lsn = 2;
+  // The bytes of WAL after the last base, for the cadence of bases.
+  optional uint64 wal_bytes_since_base = 3;
+  // The last LSN of a part of the WAL that never comes, until a base is after
+  // it.
+  optional uint64 hole_lsn = 4;
+}
+
+// CommitWal carries the archived WAL of one shard for a commit.
+message CommitWal {
+  string shard_id = 1;
+  uint64 first_lsn = 2;
+  uint64 last_lsn = 3;
+  // The frames themselves, or the key of the object with them.
+  oneof payload {
+    bytes frames = 4;
+    string object = 5;
+  }
+}
+
+// BaseState holds the newest base checkpoint of each shard.
+message BaseState {
+  repeated ShardBase bases = 1;
+}
+
+// ShardBase describes the newest base checkpoint of one shard.
+message ShardBase {
+  string shard_id = 1;
+  optional uint64 checkpoint_lsn = 2;
+  // The leader time of the entry at checkpoint_lsn.
+  optional int64 cut_time_unix_nano = 3;
+  // The key of the manifest.
+  string manifest = 4;
+  optional uint64 live_bytes = 5;
+  // The first commit that can have an entry after checkpoint_lsn.
+  LogPlace wal_from = 6;
+  // When the checkpoint was taken, in nanoseconds since the Unix epoch.
+  optional int64 taken_at_unix_nano = 7;
+}
+
+// BackupRecord is what a data directory knows about the destinations that it
+// wrote to, the last one first.
+message BackupRecord {
+  repeated LocalHistory histories = 1;
+  // The history that a restored data directory comes from.
+  BackupSource source = 2;
+  // Set while a takeover of this data directory is not finished. The first
+  // history is then the one that the takeover makes.
+  bool takeover = 3;
+}
+
+// BackupSource names a history and the point of it that a data directory has.
+message BackupSource {
+  bytes database_id = 1;
+  // The history that was current. The point can be in one before it.
+  LogHistory current = 2;
+  LogCut cut = 3;
+}
+
+// KnownItem pairs a log item with its 1-based log index.
+message KnownItem {
+  uint64 index = 1;
+  LogItem item = 2;
+}
+
+// CommitRef pairs a commit sequence number with its 32-byte SHA-256 ID.
+message CommitRef {
+  uint64 seq = 1;
+  bytes id = 2;
+}
+
+// LocalHistory is what a data directory knows about its history at one
+// destination. It is durable before a commit or a start is sent.
+message LocalHistory {
+  // The canonical destination name without credentials.
+  string url = 1;
+  // The last item of the log that this data directory knows, and its number.
+  KnownItem last_item = 2;
+  // The start at last_item.index + 1 (or 1 when empty) whose answer is not known.
+  LogItem pending_item = 3;
+  // The last commit that is known to be at the destination.
+  CommitRef last_commit = 4;
+  // The IDs of every commit that was sent with the number after last_commit.seq.
+  repeated bytes sent_commit_ids = 5;
 }

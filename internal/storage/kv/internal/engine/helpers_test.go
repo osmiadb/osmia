@@ -133,7 +133,7 @@ func mustWrite(t testing.TB, e *Engine, rec string, ops ...memtable.Op) {
 	if rec != "" {
 		applied = []byte(rec)
 	}
-	if err := e.Write(ops, applied); err != nil {
+	if err := e.Write(ops, applied, nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -292,7 +292,7 @@ func TestAWriteDoesNotWaitAndDefersFreeze(t *testing.T) {
 			mustWrite(t, e, "", set(fmt.Sprintf("key %05d", i), value))
 			i++
 		}
-		if err := e.Write([]memtable.Op{set("last", "1")}, nil); err != nil {
+		if err := e.Write([]memtable.Op{set("last", "1")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		e.versions.mu.Lock()

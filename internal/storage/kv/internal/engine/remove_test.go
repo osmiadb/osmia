@@ -244,7 +244,7 @@ func TestViewAndFreezeDoNotWaitOnRemoveWhileCloseWaits(t *testing.T) {
 		if err != nil {
 			t.Fatalf("View while Remove blocked: %v", err)
 		}
-		if err := e.Write([]memtable.Op{set("new", "value")}, nil); err != nil {
+		if err := e.Write([]memtable.Op{set("new", "value")}, nil, nil); err != nil {
 			t.Fatalf("Write while Remove blocked: %v", err)
 		}
 		if err := e.Freeze(); err != nil {

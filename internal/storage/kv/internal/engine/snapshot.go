@@ -85,7 +85,7 @@ func (FlushBusy) isHoldAttempt() {}
 // engine closes or breaks, or ctx is canceled. While Wait is blocked, and
 // after a nil error until the caller invokes the returned release function
 // (after retrying ArmHoldAtFlush under its lock or giving up),
-// freezeIfWantedLocked and ReserveWrite defer freezing so the waiting hold can
+// freezeIfWantedLocked and Write defer freezing so the waiting hold can
 // claim the next freeze slot first. When err is non-nil, the slot is already
 // released and release is nil.
 func (b FlushBusy) Wait(ctx context.Context) (release func(), err error) {
@@ -256,7 +256,7 @@ func (fh *flushHolds) arm(v *versionState, dir *manifest.Dir) (attempt HoldAttem
 		return nil, false, err
 	}
 	if v.writing {
-		return nil, false, errors.New("freeze a hold while a write reservation is open")
+		return nil, false, errors.New("freeze a hold while a write is in progress")
 	}
 	seq := v.seq
 	if v.active.m.Last() == 0 {

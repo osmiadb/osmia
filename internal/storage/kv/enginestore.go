@@ -559,17 +559,23 @@ func rangeOf(lower, upper []byte) base.Range {
 // waiting for a flush. When a memtable already awaits flush, Write appends
 // directly to the active memtable and defers freezing until the flush ends.
 // The storage engine keeps the large values of b and its applied record, and
-// b never changes them. Write is ReserveWrite, and then Insert of the
-// Reservation with no function for the durability.
+// b never changes them. When b carries an onDurable function and Write returns
+// nil, the flush that makes the batch durable calls it after the durable state
+// holds the batch and before AfterFlush, from the goroutine of the flush with
+// no lock of the Store held: a Flush, a WaitFlushed, or a Close that waits for
+// the batch returns after the call. onDurable may call Batches, Unflushed, and
+// DurableApplied, and no other method of the Store. When Write fails, or the
+// Store breaks before that flush, no one calls onDurable, and the caller keeps
+// what it releases.
 func (s *EngineStore) Write(b *Batch) error {
-	if len(b.ops) == 0 && b.applied == nil {
+	if len(b.ops) == 0 && b.applied == nil && b.onDurable == nil {
 		return storeErr(s.e.Err())
 	}
 	ops, err := s.engineOps(b)
 	if err != nil {
 		return err
 	}
-	return storeErr(s.e.Write(ops, b.applied))
+	return storeErr(s.e.Write(ops, b.applied, b.onDurable))
 }
 
 // engineOps returns the operations of b for the storage engine.
@@ -589,51 +595,6 @@ func (s *EngineStore) engineOps(b *Batch) ([]memtable.Op, error) {
 		}
 	}
 	return ops, nil
-}
-
-// Reservation is the room of the next batch of a Store, which ReserveWrite
-// returns. While it is open, no other write of the Store runs. The caller
-// ends it with Insert or with Release.
-type Reservation struct {
-	s *EngineStore
-	r *engine.Reservation
-}
-
-// ReserveWrite acquires the write lock and prepares the active memtable for
-// the next batch without waiting for a flush, returning a Reservation.
-// Insert never waits for a flush either.
-func (s *EngineStore) ReserveWrite() (Reservation, error) {
-	r, err := s.e.ReserveWrite()
-	if err != nil {
-		return Reservation{}, storeErr(err)
-	}
-	return Reservation{s: s, r: r}, nil
-}
-
-// Insert gives the writes of b to the storage engine as one batch, in the
-// room of r, and ends r. It never waits. When it returns nil, the flush that
-// makes the batch durable calls onDurable after the durable state holds the
-// batch, and before AfterFlush, from the goroutine of the flush with no lock
-// of the Store held: a Flush, a WaitFlushed, or a Close that waits for the
-// batch returns after the call. onDurable may call Batches, Unflushed, and
-// DurableApplied, and no other method of the Store. When Insert fails, or
-// the Store breaks before that flush, no one calls onDurable, and the caller
-// keeps what it releases. onDurable can be nil.
-func (r Reservation) Insert(b *Batch, onDurable func()) error {
-	ops, err := r.s.engineOps(b)
-	if err != nil {
-		r.r.Release()
-		return err
-	}
-	return storeErr(r.r.Insert(ops, b.applied, onDurable))
-}
-
-// Release ends r with no batch. It does nothing after Insert or Release, or
-// on the zero Reservation, so a caller may defer it.
-func (r Reservation) Release() {
-	if r.r != nil {
-		r.r.Release()
-	}
 }
 
 func (s *EngineStore) Applied() ([]byte, error) {

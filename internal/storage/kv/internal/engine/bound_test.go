@@ -61,7 +61,7 @@ func writeKeys(t *testing.T, e *Engine, keys [][]byte, size int) uint64 {
 			ops = append(ops, memtable.Set(k, bytes.Repeat([]byte{'v'}, size)))
 			raw += e.fixed.RawBytes(len(k), base.KindValue, size)
 		}
-		if err := e.Write(ops, nil); err != nil {
+		if err := e.Write(ops, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		keys = keys[n:]
@@ -195,7 +195,7 @@ func TestWriteRefusesAKeyLongerThanTheLargestKey(t *testing.T) {
 		memtable.DeleteRange(base.Range{Lower: []byte(long), Upper: base.NoUpper()}),
 		memtable.DeleteRange(base.Range{Lower: []byte("a"), Upper: base.UpperAt([]byte(long))}),
 	} {
-		err := e.Write([]memtable.Op{good, op}, []byte("record"))
+		err := e.Write([]memtable.Op{good, op}, []byte("record"), nil)
 		if err == nil || errors.Is(err, diskerr.ErrWriteFailed) || errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("Write of a batch with a key of %d bytes = %v, want an error with no mark of the disk", len(long), err)
 		}

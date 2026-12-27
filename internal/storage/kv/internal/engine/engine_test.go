@@ -350,7 +350,7 @@ func TestAfterCloseEachCallReturnsErrClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := map[string]error{
-		"Write":          e.Write([]memtable.Op{set("b", "2")}, nil),
+		"Write":          e.Write([]memtable.Op{set("b", "2")}, nil, nil),
 		"Freeze":         e.Freeze(),
 		"Flush":          e.Flush(),
 		"Close":          e.Close(),

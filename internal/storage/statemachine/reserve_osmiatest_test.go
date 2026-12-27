@@ -108,11 +108,11 @@ func TestAViewDoesNotWaitWhileFlushIsBlocked(t *testing.T) {
 }
 
 // TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing breaks the
-// Table / State layer after the write of an install reserved its room, and
-// before it takes the store lock of the Views: the write of the batch fails
-// with the error of the break, the install retires no file, and its hold of
-// the files of the Store ends at once, so the file leaves the disk as soon
-// as the Store retires it.
+// Table / State layer before the write of an install takes the store lock of
+// the Views and calls Write: the write of the batch fails with the error of
+// the break, the install retires no file, and its hold of the files of the
+// Store ends at once, so the file leaves the disk as soon as the Store
+// retires it.
 func TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var armed atomic.Bool
@@ -168,7 +168,7 @@ func TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing(t *testing.T
 		t.Cleanup(func() { SetCommitHook(nil) })
 		retired, err := in.commit()
 		if !reserved.Load() {
-			t.Fatal("the commit of the install reserved no room")
+			t.Fatal("the commit of the install did not reach the write stage")
 		}
 		if !errors.Is(err, diskErr) || retired {
 			t.Fatalf("the commit of the install after the break = %t, %v, want the error of the break", retired, err)

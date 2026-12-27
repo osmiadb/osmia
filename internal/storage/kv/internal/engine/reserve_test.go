@@ -10,31 +10,27 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
 )
 
-// TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest inserts batches
-// with a function for their durability: each function runs once, at the
-// flush of the memtable of its batch, after the manifest holds the batch, and
-// not again. A batch that Insert refused gives its function to no one.
+// TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest writes batches with
+// a function for their durability: each function runs once, at the flush of
+// the memtable of its batch, after the manifest holds the batch, and not
+// again. A batch that Write refused gives its function to no one.
 func TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
 	calls := map[string]int{}
 	durableAt := map[string]uint64{}
-	insert := func(name string, ops ...memtable.Op) error {
-		r, err := e.ReserveWrite()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r.Insert(ops, nil, func() {
+	write := func(name string, ops ...memtable.Op) error {
+		return e.Write(ops, nil, func() {
 			calls[name]++
 			_, durableAt[name] = e.Batches()
 		})
 	}
-	if err := insert("a", set("a", "1")); err != nil {
+	if err := write("a", set("a", "1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := insert("long", set(strings.Repeat("k", base.MaxKeySize+1), "1")); err == nil {
-		t.Fatal("Insert took a batch with a key past the largest key")
+	if err := write("long", set(strings.Repeat("k", base.MaxKeySize+1), "1")); err == nil {
+		t.Fatal("Write took a batch with a key past the largest key")
 	}
-	if err := insert("b", set("b", "1")); err != nil {
+	if err := write("b", set("b", "1")); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 0 {
@@ -43,7 +39,7 @@ func TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest(t *testing.T) {
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	if err := insert("c", set("c", "1")); err != nil {
+	if err := write("c", set("c", "1")); err != nil {
 		t.Fatal(err)
 	}
 	mustSteps(t, e)
@@ -59,97 +55,27 @@ func TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest(t *testing.T) {
 	}
 }
 
-// TestAReservationKeepsItsRoom holds a Reservation while a Freeze asks for a
-// freeze: the active memtable stays, Insert takes the batch, and the freeze
-// runs at the end of the Reservation. Release ends a Reservation with no
-// batch, so that the next write goes on, and does nothing after Insert.
-func TestAReservationKeepsItsRoom(t *testing.T) {
-	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
-	mustWrite(t, e, "", set("a", "1"))
-	r, err := e.ReserveWrite()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	if p, err := e.Plan(); err != nil || p.Frozen {
-		t.Fatalf("Plan while a Reservation is open = %+v, %v, want no frozen memtable", p, err)
-	}
-	if err := r.Insert([]memtable.Op{set("b", "1")}, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	r.Release()
-	if p, err := e.Plan(); err != nil || !p.Frozen {
-		t.Fatalf("Plan after the Reservation = %+v, %v, want the frozen memtable", p, err)
-	}
-	r, err = e.ReserveWrite()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Release()
-	r.Release()
-	if err := r.Insert([]memtable.Op{set("c", "1")}, nil, nil); err == nil {
-		t.Error("Insert of a Reservation that Release ended took the batch")
-	}
-	mustWrite(t, e, "", set("d", "1"))
-	mustSteps(t, e)
-	mustContain(t, e, map[string]string{"a": "1", "b": "1", "d": "1"}, "c")
-}
-
-// TestInsertIntoAFullMemtableBreaksTheEngineWithNoWait fills the active
-// memtable behind an open Reservation, as only a defect could: Insert does
-// not wait for a flush, and breaks the engine with the defect.
-func TestInsertIntoAFullMemtableBreaksTheEngineWithNoWait(t *testing.T) {
-	f := testFixed()
-	f.MemtableSize = 1
-	b := &breaks{}
-	e := mustOpen(t, options(vfs.NewMem(), f, b))
-	r, err := e.ReserveWrite()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.m.m.Insert(e.versions.seq+1, []memtable.Op{set("x", "1")}); err != nil {
-		t.Fatal(err)
-	}
-	e.versions.seq++
-	if err := r.Insert([]memtable.Op{set("a", "1")}, nil, nil); err == nil || e.fs.Err() == nil {
-		t.Fatalf("Insert into a full memtable = %v with the engine error %v, want a defect that breaks the engine", err, e.fs.Err())
-	}
-	if b.count() != 1 {
-		t.Errorf("OnBroken ran %d times, want once", b.count())
-	}
-}
-
-// TestInsertAfterABreakTakesNoBatch breaks the engine while a Reservation is
-// open: Insert returns the error of the break, takes no part of the batch,
-// keeps no function for its durability, and ends the Reservation, so that
-// the next write returns the error too, with no wait.
-func TestInsertAfterABreakTakesNoBatch(t *testing.T) {
+// TestWriteAfterABreakTakesNoBatch breaks the engine and calls Write: Write
+// returns the error of the break, takes no part of the batch, and keeps no
+// function for its durability.
+func TestWriteAfterABreakTakesNoBatch(t *testing.T) {
 	b := &breaks{}
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), b))
 	mustWrite(t, e, "", set("a", "1"))
-	r, err := e.ReserveWrite()
-	if err != nil {
-		t.Fatal(err)
-	}
 	disk := errors.New("the disk failed")
 	if err := e.fs.Fail(disk); !errors.Is(err, disk) {
 		t.Fatalf("the break = %v, want the error of the disk", err)
 	}
 	called := false
-	if err := r.Insert([]memtable.Op{set("b", "1")}, []byte("rec"), func() { called = true }); !errors.Is(err, disk) {
-		t.Fatalf("Insert after the break = %v, want the error of the break", err)
+	if err := e.Write([]memtable.Op{set("b", "1")}, []byte("rec"), func() { called = true }); !errors.Is(err, disk) {
+		t.Fatalf("Write after the break = %v, want the error of the break", err)
 	}
-	if e.versions.seq != 1 || r.m.m.Last() != 1 || len(r.m.onDurable) != 0 || e.versions.writing || string(e.versions.applied) != "" {
-		t.Errorf("after the refused Insert the engine has the batch %d, the memtable the batch %d, %d functions, writing %t, and the record %q, want the batch 1, no function, no write, and no record",
-			e.versions.seq, r.m.m.Last(), len(r.m.onDurable), e.versions.writing, e.versions.applied)
+	if e.versions.seq != 1 || e.versions.active.m.Last() != 1 || len(e.versions.active.onDurable) != 0 || e.versions.writing || string(e.versions.applied) != "" {
+		t.Errorf("after the refused Write the engine has the batch %d, the memtable the batch %d, %d functions, writing %t, and the record %q, want the batch 1, no function, no write, and no record",
+			e.versions.seq, e.versions.active.m.Last(), len(e.versions.active.onDurable), e.versions.writing, e.versions.applied)
 	}
 	if !e.Unflushed() {
 		t.Error("Unflushed is false while the batch 1 is not durable")
-	}
-	if _, err := e.ReserveWrite(); !errors.Is(err, disk) {
-		t.Errorf("ReserveWrite after the refused Insert = %v, want the error of the break", err)
 	}
 	if called {
 		t.Error("the engine called the function of the refused batch")
@@ -168,13 +94,9 @@ func TestUnflushedHoldsUntilTheFlushEndsItsCalls(t *testing.T) {
 		inAfterFlush = e.versions.seq > e.versions.reported
 	}
 	e = mustOpen(t, o)
-	r, err := e.ReserveWrite()
-	if err != nil {
-		t.Fatal(err)
-	}
 	var durable uint64
 	var inDurable, ran bool
-	if err := r.Insert([]memtable.Op{set("a", "1")}, nil, func() {
+	if err := e.Write([]memtable.Op{set("a", "1")}, nil, func() {
 		ran = true
 		_, durable = e.Batches()
 		inDurable = e.Unflushed()

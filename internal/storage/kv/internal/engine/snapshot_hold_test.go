@@ -82,7 +82,7 @@ func TestArmHoldAtFlushReturnsFlushBusyWhenFrozenOccupied(t *testing.T) {
 		e := openHoldTestEngine(t, fsys, nil)
 		defer func() { _ = e.Close() }()
 
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 			t.Fatal(err)
 		}
 		hold.Store(true)
@@ -97,7 +97,7 @@ func TestArmHoldAtFlushReturnsFlushBusyWhenFrozenOccupied(t *testing.T) {
 		<-entered
 
 		// Active memtable now holds batch 2 while frozen holds batch 1.
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2"), nil); err != nil {
 			t.Fatal(err)
 		}
 		attempt, err := ArmHoldAtFlush(e)
@@ -109,7 +109,7 @@ func TestArmHoldAtFlushReturnsFlushBusyWhenFrozenOccupied(t *testing.T) {
 			t.Fatalf("ArmHoldAtFlush returned %T, want FlushBusy", attempt)
 		}
 		// Batch 3 must still write cleanly into active with only one frozen memtable.
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k3"), []byte("v3"))}, []byte("a3")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k3"), []byte("v3"))}, []byte("a3"), nil); err != nil {
 			t.Fatal(err)
 		}
 		e.versions.mu.Lock()
@@ -203,7 +203,7 @@ func TestArmHoldAtFlushWithEmptyActiveAndOccupiedFrozen(t *testing.T) {
 		e := openHoldTestEngine(t, fsys, nil)
 		defer func() { _ = e.Close() }()
 
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 			t.Fatal(err)
 		}
 		hold.Store(true)
@@ -266,7 +266,7 @@ func TestFlushHoldWaitVsClose(t *testing.T) {
 			afterEnterOnce()
 			<-afterRelease
 		})
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 			t.Fatal(err)
 		}
 		attempt, err := ArmHoldAtFlush(e)
@@ -306,7 +306,7 @@ func TestFlushHoldWaitOnFlushError(t *testing.T) {
 		e := openHoldTestEngine(t, fsys, nil)
 		defer func() { _ = e.Close() }()
 
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 			t.Fatal(err)
 		}
 		wantErr := errors.New("sync boom")
@@ -364,7 +364,7 @@ func TestFlushHoldWaitCancelRacesWithCompletion(t *testing.T) {
 				e := openHoldTestEngine(t, fsys, afterFn)
 				defer func() { _ = e.Close() }()
 
-				if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+				if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 					t.Fatal(err)
 				}
 				if !tc.after {
@@ -424,7 +424,7 @@ func TestFlushHoldWaitCancelRacesWithCompletion(t *testing.T) {
 				if err := stepW.Wait(); err != nil {
 					t.Fatal(err)
 				}
-				if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2")); err != nil {
+				if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2"), nil); err != nil {
 					t.Fatal(err)
 				}
 				if err := e.Freeze(); err != nil {
@@ -454,7 +454,7 @@ func TestFlushHoldCancelPreFulfilledDuringAfterFlush(t *testing.T) {
 		defer func() { _ = e.Close() }()
 		defer afterRelOnce()
 
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := e.Freeze(); err != nil {
@@ -537,7 +537,7 @@ func TestHoldSlotFreeDoesNotWait(t *testing.T) {
 		if canArm, err := HoldSlotFree(e); err != nil || !canArm {
 			t.Fatalf("HoldSlotFree when idle = (%t, %v), want (true, nil)", canArm, err)
 		}
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0"), nil); err != nil {
 			t.Fatal(err)
 		}
 		hold.Store(true)
@@ -552,7 +552,7 @@ func TestHoldSlotFreeDoesNotWait(t *testing.T) {
 		}
 		val := make([]byte, 1000)
 		for i := 0; !e.versions.active.m.Full(); i++ {
-			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i+1), val)}, fmt.Appendf(nil, "a%d", i+1)); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i+1), val)}, fmt.Appendf(nil, "a%d", i+1), nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -605,7 +605,7 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			}
 			defer func() { _ = e.Close() }()
 
-			if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 				t.Fatal(err)
 			}
 			hold.Store(true)
@@ -621,7 +621,7 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			}()
 			<-entered
 
-			if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2")); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2"), nil); err != nil {
 				t.Fatal(err)
 			}
 			attempt, err := ArmHoldAtFlush(e)
@@ -741,7 +741,7 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			})
 			defer func() { _ = e.Close() }()
 
-			if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1"), nil); err != nil {
 				t.Fatal(err)
 			}
 			hold.Store(true)
@@ -760,7 +760,7 @@ func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
 			}()
 			<-entered
 
-			if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2")); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2"), nil); err != nil {
 				t.Fatal(err)
 			}
 			attempt, err := ArmHoldAtFlush(e)
@@ -830,7 +830,7 @@ func TestFlushBusyWaitHoldsSlotUntilRelease(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0")); err != nil {
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0"), nil); err != nil {
 			t.Fatal(err)
 		}
 		hold.Store(true)
@@ -844,7 +844,7 @@ func TestFlushBusyWaitHoldsSlotUntilRelease(t *testing.T) {
 		var lastApplied string
 		for i := 1; !e.versions.active.m.Full(); i++ {
 			lastApplied = fmt.Sprintf("a%d", i)
-			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i), val)}, []byte(lastApplied)); err != nil {
+			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i), val)}, []byte(lastApplied), nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -898,23 +898,18 @@ func TestFlushBusyWaitHoldsSlotUntilRelease(t *testing.T) {
 				_ = e.Close()
 			}()
 
-			// ReserveWrite and Freeze must keep deferred freeze off while retryRel is held.
-			r, err := e.ReserveWrite()
-			if err != nil {
-				t.Fatalf("ReserveWrite while hold slot reserved: %v", err)
-			}
-			if !r.allowFull {
-				r.Release()
-				t.Fatal("ReserveWrite did not set allowFull while FlushBusy hold slot was reserved")
+			// Write and Freeze must keep deferred freeze off while retryRel is held.
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k_busy"), []byte("v_busy"))}, []byte(lastApplied), nil); err != nil {
+				t.Fatalf("Write while hold slot reserved: %v", err)
 			}
 			e.versions.mu.Lock()
-			frozenAfterReserve := e.versions.frozen
+			frozenAfterWrite := e.versions.frozen
+			wantedAfterWrite := e.versions.freezeWanted
+			fullAfterWrite := e.versions.active.full
 			e.versions.mu.Unlock()
-			if frozenAfterReserve != nil {
-				r.Release()
-				t.Fatal("ReserveWrite froze active memtable while FlushBusy hold slot was reserved")
+			if frozenAfterWrite != nil || !wantedAfterWrite || !fullAfterWrite {
+				t.Fatalf("Write while FlushBusy hold slot was reserved: frozen=%v freezeWanted=%t active.full=%t, want (nil, true, true)", frozenAfterWrite, wantedAfterWrite, fullAfterWrite)
 			}
-			r.Release()
 			if err := e.Freeze(); err != nil {
 				t.Fatal(err)
 			}

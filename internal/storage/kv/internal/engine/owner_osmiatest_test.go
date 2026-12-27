@@ -33,7 +33,7 @@ func TestAWaitingFlushAndWriteAfterBreakReturnTheFirstError(t *testing.T) {
 		fill(t, e, "a")
 		mustWrite(t, e, "", set("b", "1"))
 		fill(t, e, "c")
-		if err := e.Write(nil, []byte("last")); err != nil {
+		if err := e.Write(nil, []byte("last"), nil); err != nil {
 			t.Fatalf("Write while frozen memtable waited = %v, want nil", err)
 		}
 		var flushErr error
@@ -57,7 +57,7 @@ func TestAWaitingFlushAndWriteAfterBreakReturnTheFirstError(t *testing.T) {
 		if !returned(flushed) || !errors.Is(flushErr, first) {
 			t.Fatalf("after the break, Flush returned %t with %v, want the first error", returned(flushed), flushErr)
 		}
-		if werr := e.Write(nil, []byte("after")); !errors.Is(werr, first) {
+		if werr := e.Write(nil, []byte("after"), nil); !errors.Is(werr, first) {
 			t.Fatalf("Write after break = %v, want the first error %v", werr, first)
 		}
 		if b.count() != 1 {

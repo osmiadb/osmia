@@ -306,3 +306,120 @@ func TestReplayBoundsAndCutoff(t *testing.T) {
 		}
 	})
 }
+
+func TestGateClosings(t *testing.T) {
+	check := func(name string, got, want uint64) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("%s: Closings() = %d, want %d", name, got, want)
+		}
+	}
+
+	// Close without any waiter does not increment Closings, nor does a second Close.
+	idle := gate.New(gate.Config{WALLimit: opt.Some[int64](100)})
+	check("initial idle", idle.Closings(), 0)
+	idle.Close()
+	check("close without waiter", idle.Closings(), 0)
+	idle.Close()
+	check("second close without waiter", idle.Closings(), 0)
+
+	mem := newFakeMemory(100, 0)
+	g := gate.New(gate.Config{WALLimit: opt.Some[int64](50), Memory: mem})
+	check("initial", g.Closings(), 0)
+
+	// Applied closes Opened when WAL has room and unapplied hits 0.
+	if g.Take(50).IsSome() {
+		t.Fatal("initial Take rejected")
+	}
+	mem.setUsed(60)
+	full, ok := g.Take(1).Get()
+	if !ok || isClosed(full.Opened) {
+		t.Fatalf("Take while full got (%+v, %t), want open Full", full, ok)
+	}
+	check("after rejection", g.Closings(), 0)
+	g.Free(50)
+	if isClosed(full.Opened) {
+		t.Fatal("Free closed Opened while mem full and unapplied > 0")
+	}
+	check("free while still blocked", g.Closings(), 0)
+	g.Applied(50)
+	if !isClosed(full.Opened) {
+		t.Fatal("Applied did not close Opened")
+	}
+	check("after Applied close", g.Closings(), 1)
+	g.Applied(0)
+	check("Applied with no waiter", g.Closings(), 1)
+
+	// Free closes Opened when WAL drops below limit and memory has room.
+	if g.Take(50).IsSome() {
+		t.Fatal("Take after Applied rejected")
+	}
+	mem.setUsed(10)
+	full2, ok := g.Take(1).Get()
+	if !ok || isClosed(full2.Opened) {
+		t.Fatalf("Take with WAL full got (%+v, %t), want open Full", full2, ok)
+	}
+	g.Free(1)
+	if !isClosed(full2.Opened) {
+		t.Fatal("Free did not close Opened")
+	}
+	check("after Free close", g.Closings(), 2)
+	g.Free(0)
+	check("Free with no waiter", g.Closings(), 2)
+
+	// memoryFreed closes Opened when memory opens and WAL has room.
+	mem.setUsed(100)
+	full3, ok := g.Take(1).Get()
+	if !ok || isClosed(full3.Opened) {
+		t.Fatalf("Take with mem full got (%+v, %t), want open Full", full3, ok)
+	}
+	mem.fireFreed()
+	if isClosed(full3.Opened) {
+		t.Fatal("memoryFreed closed Opened while mem full and unapplied > 0")
+	}
+	check("memoryFreed while still blocked", g.Closings(), 2)
+	mem.setUsed(40)
+	mem.fireFreed()
+	if !isClosed(full3.Opened) {
+		t.Fatal("memoryFreed did not close Opened")
+	}
+	check("after memoryFreed close", g.Closings(), 3)
+	mem.fireFreed()
+	check("memoryFreed with no waiter", g.Closings(), 3)
+
+	// Press closes Opened only when MakeRoom reports room and HasRoom is true.
+	g.Applied(50)
+	mem.setUsed(100)
+	full4, ok := g.Take(1).Get()
+	if !ok || isClosed(full4.Opened) {
+		t.Fatalf("Take before Press got (%+v, %t), want open Full", full4, ok)
+	}
+	g.Press()
+	check("Press without room", g.Closings(), 3)
+	mem.makeFn = func(int64) bool { return true }
+	g.Press()
+	check("Press while HasRoom still false", g.Closings(), 3)
+	mem.makeFn = nil
+	mem.setLimit(200)
+	g.Press()
+	if !isClosed(full4.Opened) {
+		t.Fatal("Press did not close Opened after limit rose")
+	}
+	check("after Press close", g.Closings(), 4)
+	g.Press()
+	check("Press with no waiter", g.Closings(), 4)
+
+	// Close with an active waiter increments Closings once; a second Close does not.
+	mem.setUsed(200)
+	full5, ok := g.Take(1).Get()
+	if !ok || isClosed(full5.Opened) {
+		t.Fatalf("Take before Close got (%+v, %t), want open Full", full5, ok)
+	}
+	g.Close()
+	if !isClosed(full5.Opened) {
+		t.Fatal("Close did not close Opened")
+	}
+	check("after Close with waiter", g.Closings(), 5)
+	g.Close()
+	check("after second Close", g.Closings(), 5)
+}

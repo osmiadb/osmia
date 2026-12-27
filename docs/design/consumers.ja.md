@@ -113,10 +113,71 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
   * イベントが削除された。
   * 対象の Consumer または Queue が削除された。
 * 無効な `receipt` を使った決着とリース延長（`Extend` RPC）は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) や `ExtendRequest.scheduled` に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM`、または `ExtendRequest.delivery` に渡した場合も、`RECEIPT_INVALID` とする。
+* `receipt` を検査するのは、決着の文（`ACK`・`NAK`・`DEFER`・`TERM`）と配信リースの延長（`ExtendRequest.delivery`）だけである。決着を含まない別トランザクションの書き込みは、`receipt` が無効になったあとでも `receipt` では拒否されず、コミットしうる（[長時間処理の途中書き込みを守る](#長時間処理の途中書き込みを守る)）。
 * 配信の `EXTEND` は単一リースの `Extend` RPC（`ExtendRequest.delivery` に対象の `<consumer|queue|schedule>`、`TENANT KEY` 付き対象では `tenant` を指定）で送り、期限を受け付けた時点から `ack_wait` 後に延ばす。`receipt` の照合より先にカタログ上で対象の存在（Consumer、Queue、Schedule のどれでもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `CONSUME` 権限と、`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH`、別対象または無効な `receipt` では `RECEIPT_INVALID` を返す（空の `receipt` や `target` 未設定はそれぞれ `INVALID_VALUE`・`INVALID_REQUEST`）。延長の回数に上限はなく、`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`unsettled_events(<consumer|queue>)`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
 * 1 回の配信の `ack_wait` は、配信した時点の設定値で決まる。配信のメッセージは、この値を運ぶ（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` で延ばす長さも、この値である。
 * `ALTER CONSUMER` または `ALTER QUEUE` で `ack_wait` を変えても、すでに配信したイベントの期限は変わらない。変えた値は、変更の後の配信から使う。
 * 配信のメッセージは、その配信を決定した時点の設定値 `max_deliver` も運ぶ（[API](api.ja.md#grpc-サービス定義)）。`ALTER CONSUMER`、`ALTER QUEUE`、または `ALTER SCHEDULE` で `max_deliver` を変えると、変更の後に決定する配信から新しい値が載る。`NAK` や期限切れで DLQ へ移すかの判定には、その判定時の対象の設定値を使う。
+
+### 長時間処理の途中書き込みを守る
+
+決着を含まないトランザクションは `receipt` を持たないため、処理期限が切れて別のワーカーへ再配信されたあとでも、古いワーカーが送った通常の `UPDATE` などは `receipt` では拒否されない。途中の進捗などを別トランザクションで書く場合は、次のいずれかの方法で守る。
+
+```sql
+CREATE TABLE jobs (
+  id         UUID,
+  generation UINT64 DEFAULT 0,
+  progress   INT64 DEFAULT 0,
+  status     STRING DEFAULT 'PENDING',
+  PRIMARY KEY (id)
+);
+
+CREATE QUEUE job_queue (
+  job_id UUID,
+  step   STRING
+) WITH (
+  ack_wait = '30 seconds'
+);
+```
+
+* **世代番号（`generation`）で途中書き込みを拒否する：** ジョブの行に世代番号の列を持たせ、処理の開始時に 1 増やして受け取る。その後の途中書き込みと完了時の書き込みには `AND generation = $generation` を条件に付け、その `SqlStep` に `assert`（`matched` を `BOUND_OP_EQ`、`count = 1`。[文の結果の `assert`](sql.ja.md#assert)）を添える。`changed` ではなく `matched` を使うのは、同じ `progress` 値を再び書いた場合でも、自分の `generation` が有効なら成功させるためである。別のワーカーが再配信を受けて `generation` を進めると、古い `generation` を持つ途中書き込みは一致件数が `0` になり、`ASSERTION_FAILED` でトランザクション全体がアボートする。
+
+```sql
+-- 1. 処理の開始時に generation を 1 増やして受け取る（SqlStep.assert: matched = BOUND_OP_EQ 1）
+UPDATE jobs
+SET generation = generation + 1, status = 'RUNNING'
+WHERE id = $job_id AND status != 'DONE'
+RETURNING generation;
+```
+
+```sql
+-- 2. 途中の書き込みに generation の条件を付ける（SqlStep.assert: matched = BOUND_OP_EQ 1）
+UPDATE jobs
+SET progress = $progress
+WHERE id = $job_id AND generation = $generation;
+```
+
+```sql
+-- 3. 完了時は generation の条件（SqlStep.assert: matched = BOUND_OP_EQ 1）と ACK を同じトランザクションで確定する
+UPDATE jobs
+SET progress = 100, status = 'DONE'
+WHERE id = $job_id AND generation = $generation;
+ACK ON job_queue $receipt;
+```
+
+  * 古い処理が手順 1 より前に止まり、新しい処理の実行中に遅れて動き出した場合は、手順 1 に `receipt` がないため `generation` を進めてしまい、古い処理の手順 2 は通りうる（完了後のジョブは `status != 'DONE'` で弾く。また新しい処理の次の手順 2・手順 3 は `ASSERTION_FAILED` で止まり、古い処理の手順 3 は `RECEIPT_INVALID` で拒否される）。手順の開始も含めてすべての書き込みを `receipt` で守りたい場合は、次の方法を使う。
+
+* **段階ごとに `ACK` と次段階の `EMIT INTO` で確定する：** 処理を複数の段階に分けられる場合は、各段階のテーブル更新、次の段階のイベントの `EMIT INTO`、および現在の配信の `ACK` を同じトランザクションで確定する。すべての書き込みが決着を伴うため、期限切れ確定後に届いた古い処理のトランザクションは `RECEIPT_INVALID` で全体がアボートし、更新も次段階の発行も行われない。
+
+```sql
+-- 各段階の更新・次段階のイベント発行・現在の配信の ACK を同じトランザクションで確定する
+UPDATE jobs
+SET progress = $progress
+WHERE id = $job_id;
+EMIT INTO job_queue (job_id, step)
+  VALUES ($job_id, $next_step);
+ACK ON job_queue $receipt;
+```
 
 ## 配信と順序
 

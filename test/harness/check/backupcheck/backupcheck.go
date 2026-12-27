@@ -81,7 +81,8 @@ type FixupMode interface {
 	backupCheckFixup()
 }
 
-// ModeRestore expects Meta's database_id (0x24) rewritten and the two-pass
+// ModeRestore expects Meta's database_id (0x24) rewritten to the 40-byte
+// ids.DatabaseHistory and the two-pass
 // job and lease reconciliation applied across Data Shards and Meta: active 0x2a
 // DML jobs referencing missing tables or surviving Meta DMLReservations are
 // killed (deleting
@@ -158,7 +159,7 @@ type Input struct {
 	RestoredFS     vfs.FS
 	RestoredDir    string
 	Target         opt.Val[backupfmt.UnixNanos]
-	NewDBID        ids.DatabaseID
+	NewHistory     ids.DatabaseHistory
 	Mode           FixupMode
 	Prefix         opt.Val[history.BackupPrefix]
 	Layout         sqlmodel.TenantLayout
@@ -384,7 +385,38 @@ func CheckRestore(in Input) (retErr error) {
 		refMachines[sid] = m
 	}
 
-	if err := applyModelFixup(refMachines, finalShards, in.NewDBID, in.Mode); err != nil {
+	srcRaw, srcFound, srcErr := readKey(refMachines[shardmap.MetaID], keyspace.DatabaseIdKey())
+	if srcErr != nil {
+		in.Findings.AddViolation("OP-2", "read source database_id from archive meta: %v", srcErr)
+		return nil
+	}
+	if !srcFound {
+		in.Findings.AddViolation("OP-2", "archive meta missing database_id")
+	} else {
+		srcHistory, derr := ids.DatabaseHistoryFromBytes(srcRaw)
+		if derr != nil {
+			in.Findings.AddViolation("OP-2", "decode source database_id from archive meta: %v", derr)
+		} else {
+			if srcHistory.DatabaseID() != arch.dbID {
+				in.Findings.AddViolation("OP-2", "archive meta database ID %s does not match envelope database ID %s", srcHistory.DatabaseID(), arch.dbID)
+			}
+			if in.NewHistory.DatabaseID() == srcHistory.DatabaseID() {
+				in.Findings.AddViolation("OP-2", "restored database ID %s matches source database ID", in.NewHistory.DatabaseID())
+			}
+			if in.NewHistory.HistoryID() == srcHistory.HistoryID() {
+				in.Findings.AddViolation("OP-2", "restored history ID %s matches source history ID", in.NewHistory.HistoryID())
+			}
+		}
+	}
+	if err := in.NewHistory.Validate(); err != nil {
+		in.Findings.AddViolation("OP-2", "invalid restored database history: %v", err)
+		return nil
+	}
+	if in.NewHistory.Number() != 1 {
+		in.Findings.AddViolation("OP-2", "restored history number = %d, want 1", in.NewHistory.Number())
+	}
+
+	if err := applyModelFixup(refMachines, finalShards, in.NewHistory, in.Mode); err != nil {
 		in.Findings.AddViolation("OP-2", "apply independent fixup model: %v", err)
 		return nil
 	}

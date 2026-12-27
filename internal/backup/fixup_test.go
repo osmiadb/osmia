@@ -148,6 +148,26 @@ func mustKey(t *testing.T, fn func() ([]byte, error)) []byte {
 	return k
 }
 
+func testHistoryFromDBID(t testing.TB, dbID ids.DatabaseID, num ids.HistoryNumber) ids.DatabaseHistory {
+	t.Helper()
+	b := dbID.Bytes()
+	for i := range b {
+		b[i] ^= 0xa5
+	}
+	if b == ([ids.HistoryIDSize]byte{}) {
+		b[0] = 1
+	}
+	hid, err := ids.HistoryIDFromBytes(b[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, num, hid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dh
+}
+
 func stageFourShardDB(t *testing.T, oldID ids.DatabaseID, tBase time.Time, byShard map[ids.ShardID][]logentry.Mutation) (*vfs.Mem, []ids.ShardID) {
 	t.Helper()
 	mem := vfs.NewMem()
@@ -163,7 +183,7 @@ func stageFourShardDB(t *testing.T, oldID ids.DatabaseID, tBase time.Time, bySha
 			t.Fatal(err)
 		}
 	}()
-	rawOld := oldID.Bytes()
+	rawOld := testHistoryFromDBID(t, oldID, 1).Bytes()
 	for _, sid := range allShards {
 		isMeta := sid == shardmap.MetaID
 		m, err := statemachine.Open(mem, filepath.Join("/stage/shards", string(sid)), statemachine.Options{
@@ -406,7 +426,8 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			mem, allShards := stageFourShardDB(t, oldID, tBase, baseByShard)
 			// Pass shards out of order to confirm seedLSNs preserves canonical order.
 			unsorted := []ids.ShardID{s2, s1, shardmap.GlobalID, shardmap.MetaID}
-			seeds, err := ApplyPreStartFixup(mem, "/stage", unsorted, newID, tc.mode, farFuture)
+			newHistory := testHistoryFromDBID(t, newID, 1)
+			seeds, err := ApplyPreStartFixup(mem, "/stage", unsorted, newHistory, tc.mode, farFuture)
 			if err != nil {
 				t.Fatalf("ApplyPreStartFixup: %v", err)
 			}
@@ -467,6 +488,15 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 					t.Fatal(err)
 				}
 				return m, v
+			}
+			metaCheckM, metaCheckV := openView(shardmap.MetaID)
+			rawMetaDB, foundDB, dbErr := metaCheckV.Get(keyspace.DatabaseIdKey())
+			wantMetaDB := newHistory.Bytes()
+			if dbErr != nil || !foundDB || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
+				t.Fatalf("meta database_id = (%x, %v, %v), want %x", rawMetaDB, foundDB, dbErr, wantMetaDB)
+			}
+			if err := errorsJoinClose(metaCheckV, metaCheckM); err != nil {
+				t.Fatal(err)
 			}
 
 			assertKeyBytes := func(v *statemachine.View, label string, key, want []byte) {
@@ -792,7 +822,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, allShards := stageFourShardDB(t, oldID, tBase, tc.byShard)
-			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
 			}
 		})
@@ -884,7 +914,7 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 		t.Fatalf("reconciled epoch = %d, want %d", gotEp, numJobs)
 	}
 
-	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err != nil {
+	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err != nil {
 		t.Fatalf("ApplyPreStartFixup: %v", err)
 	}
 
@@ -944,5 +974,13 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 	}
 	if len(slices.Compact(seen)) != numJobs {
 		t.Fatalf("paused jobs = %d, want %d", len(seen), numJobs)
+	}
+}
+
+func TestApplyPreStartFixupRejectsZeroDatabaseHistory(t *testing.T) {
+	mem := vfs.NewMem()
+	allShards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID}
+	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, ids.DatabaseHistory{}, FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "invalid database history") {
+		t.Fatalf("err = %v, want invalid database history", err)
 	}
 }

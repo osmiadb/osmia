@@ -72,6 +72,7 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 		srcDir := filepath.Join(t.TempDir(), "src")
 		dstDir := filepath.Join(t.TempDir(), "restored")
 
+		var srcDBID ids.DatabaseID
 		synctest.Test(t, func(t *testing.T) {
 			ctx := t.Context()
 			store, err := objstore.Open(ctx, "file://"+bdir, objstore.Options{FS: vfs.OS{}})
@@ -95,6 +96,12 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 				_ = n.Close(ctx, false)
 				t.Fatal(err)
 			}
+			var ok bool
+			srcDBID, ok = n.DatabaseID().Get()
+			if !ok {
+				_ = n.Close(ctx, false)
+				t.Fatal("source DatabaseID missing after Lead")
+			}
 			synctest.Wait()
 			_ = ex.RunUntilQuiet()
 			synctest.Wait()
@@ -114,9 +121,40 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Restore: %v", err)
 		}
-		if res.DatabaseID == (ids.DatabaseID{}) {
-			t.Fatal("Restore returned zero DatabaseID")
+		if err := res.DatabaseHistory.Validate(); err != nil || res.DatabaseHistory.Number() != 1 {
+			t.Fatalf("Restore DatabaseHistory = %v (validate=%v), want valid with number 1", res.DatabaseHistory, err)
 		}
+		if res.DatabaseHistory.DatabaseID() == srcDBID {
+			t.Fatalf("Restore DatabaseID %s matches source", srcDBID)
+		}
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			clk := clock.NewVirtual(clock.Real{})
+			logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
+			h := halt.New(logger, func(int) {})
+			ex := backgroundtest.New(t, clk)
+			n, err := openNode(ctx, server.Deps{
+				Config: config.Config{DataDir: dstDir},
+				Logger: logger,
+				Clock:  clk,
+				Halt:   h,
+			}, vfs.OS{}, nil, ex, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.Lead(ctx); err != nil {
+				_ = n.Close(ctx, false)
+				t.Fatal(err)
+			}
+			dstDBID, ok := n.DatabaseID().Get()
+			if !ok || dstDBID != res.DatabaseHistory.DatabaseID() {
+				_ = n.Close(ctx, false)
+				t.Fatalf("booted restored DatabaseID = (%v, %v), want %v", dstDBID, ok, res.DatabaseHistory.DatabaseID())
+			}
+			if err := n.Close(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+		})
 		if res.CutTime.IsZero() {
 			t.Fatal("Restore returned zero CutTime")
 		}

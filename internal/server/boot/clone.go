@@ -29,9 +29,9 @@ type CloneRemoteOptions struct {
 
 // CloneResult summarizes a completed clone run.
 type CloneResult struct {
-	DatabaseID ids.DatabaseID
-	CutTime    time.Time
-	ShardCount int
+	DatabaseHistory ids.DatabaseHistory
+	CutTime         time.Time
+	ShardCount      int
 }
 
 // CloneLocal clones a stopped local data directory into a new directory using
@@ -55,9 +55,9 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (CloneResult, error
 		return CloneResult{}, err
 	}
 	return CloneResult{
-		DatabaseID: res.DatabaseID,
-		CutTime:    res.CutTime,
-		ShardCount: len(res.Shards),
+		DatabaseHistory: res.DatabaseHistory,
+		CutTime:         res.CutTime,
+		ShardCount:      len(res.Shards),
 	}, nil
 }
 
@@ -100,8 +100,8 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (CloneResult, err
 		return CloneResult{}, err
 	}
 	return CloneResult{
-		DatabaseID: res.DatabaseID,
-		CutTime:    res.CutTime,
-		ShardCount: len(res.Shards),
+		DatabaseHistory: res.DatabaseHistory,
+		CutTime:         res.CutTime,
+		ShardCount:      len(res.Shards),
 	}, nil
 }

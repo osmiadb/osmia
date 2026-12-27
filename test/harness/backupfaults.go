@@ -599,7 +599,7 @@ func verifyBackupPITRRestore(
 			Target: targetNanos,
 			Mode:   history.RestoreMode{Kind: history.RestoreModePlain{}},
 			Outcome: history.RestoreOutcome{Kind: history.RestorePublished{
-				NewDBID: restoreRes.DatabaseID, RestoredDir: restoredDir,
+				NewDBID: restoreRes.DatabaseHistory.DatabaseID(), RestoredDir: restoredDir,
 			}},
 		},
 	})
@@ -620,7 +620,7 @@ func verifyBackupPITRRestore(
 		RestoredFS:     vfs.OS{},
 		RestoredDir:    restoredDir,
 		Target:         targetNanos,
-		NewDBID:        restoreRes.DatabaseID,
+		NewHistory:     restoreRes.DatabaseHistory,
 		Mode:           backupcheck.ModeRestore{},
 		Prefix:         opt.Some(prefix),
 		Layout:         layout,

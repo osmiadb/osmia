@@ -375,7 +375,7 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 		return 0, errors.Join(err, serr)
 	}
 	wantShards := len(node.AllShardIDs())
-	if !baseHit.Load() || cloneRes.DatabaseID == (ids.DatabaseID{}) || cloneRes.ShardCount != wantShards {
+	if !baseHit.Load() || cloneRes.DatabaseHistory.Validate() != nil || cloneRes.DatabaseHistory.Number() != 1 || cloneRes.ShardCount != wantShards {
 		_, _, serr := endServer(pSrc, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(fmt.Errorf("unexpected clone result (baseHit=%t): %+v (want %d shards)", baseHit.Load(), cloneRes, wantShards), serr)
 	}
@@ -400,7 +400,7 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 
 	// Inspect the untouched clone against the stopped source up to CutTime
 	// (including Outbox/EV-11 causal pairing and all live concurrent payloads).
-	if vs, ierr := verifyCloneAgainstSourceAtCut(clonedDir, srcData, plan, cloneRes.CutTime, live); ierr != nil {
+	if vs, ierr := verifyCloneAgainstSourceAtCut(clonedDir, srcData, plan, cloneRes.CutTime, cloneRes.DatabaseHistory, live); ierr != nil {
 		return 0, ierr
 	} else {
 		res.Violations = append(res.Violations, vs...)
@@ -764,7 +764,7 @@ func snapshotTableRowsByName(m *statemachine.Machine, tablesByID map[ids.ObjectI
 	return out, err
 }
 
-func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.BackupWorkloadPlan, cutTime time.Time, live liveCloneBatch) (vs []history.Violation, retErr error) {
+func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.BackupWorkloadPlan, cutTime time.Time, cloneHistory ids.DatabaseHistory, live liveCloneBatch) (vs []history.Violation, retErr error) {
 	mem := vfs.NewMem()
 	cloneM := map[ids.ShardID]*statemachine.Machine{}
 	srcM := map[ids.ShardID]*statemachine.Machine{}
@@ -813,10 +813,12 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 	names := map[string]catalog.NameTarget{}
 	tablesByID := map[ids.ObjectID]*catalog.Table{}
 	streamsByID := map[ids.ObjectID]*catalog.Stream{}
-	var rawSM []byte
+	var rawSM, cloneRawDBID, srcRawDBID []byte
 	metaTables, _ := cloneM[shardmap.MetaID].Layers()
 	if err := metaTables.Scan(nil, nil, func(k, v []byte) error {
 		switch {
+		case bytes.Equal(k, keyspace.DatabaseIdKey()):
+			cloneRawDBID = bytes.Clone(v)
 		case bytes.Equal(k, keyspace.ShardMapKey()):
 			rawSM = bytes.Clone(v)
 		case bytes.HasPrefix(k, keys.Name.Tag()):
@@ -849,6 +851,53 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 	}); err != nil {
 		return nil, fmt.Errorf("scan cloned meta catalog: %w", err)
 	}
+	srcMetaTables, _ := srcM[shardmap.MetaID].Layers()
+	if err := srcMetaTables.Scan(keyspace.DatabaseIdKey(), keys.DatabaseId.End(), func(k, v []byte) error {
+		if bytes.Equal(k, keyspace.DatabaseIdKey()) {
+			srcRawDBID = bytes.Clone(v)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("read source meta database_id: %w", err)
+	}
+	gotCloneHist, cerr := ids.DatabaseHistoryFromBytes(cloneRawDBID)
+	gotSrcHist, serr := ids.DatabaseHistoryFromBytes(srcRawDBID)
+	if cerr != nil {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("cloned meta database_id invalid: %v", cerr),
+		})
+	} else if gotCloneHist != cloneHistory {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("cloned meta database_id = %s, want %s", gotCloneHist, cloneHistory),
+		})
+	} else if gotCloneHist.Number() != 1 {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("cloned history number = %d, want 1", gotCloneHist.Number()),
+		})
+	}
+	if serr != nil {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("source meta database_id invalid: %v", serr),
+		})
+	} else if cerr == nil {
+		if gotCloneHist.DatabaseID() == gotSrcHist.DatabaseID() {
+			vs = append(vs, history.Violation{
+				Check: history.CheckNameBackup, Invariant: "OP-2",
+				Message: fmt.Sprintf("cloned database ID %s matches source", gotCloneHist.DatabaseID()),
+			})
+		}
+		if gotCloneHist.HistoryID() == gotSrcHist.HistoryID() {
+			vs = append(vs, history.Violation{
+				Check: history.CheckNameBackup, Invariant: "OP-2",
+				Message: fmt.Sprintf("cloned history ID %s matches source", gotCloneHist.HistoryID()),
+			})
+		}
+	}
+
 	sm, err := shardmap.Unmarshal(rawSM)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal cloned shard_map: %w", err)

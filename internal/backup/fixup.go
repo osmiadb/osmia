@@ -39,7 +39,8 @@ type FixupMode interface {
 	fixupMode()
 }
 
-// FixupRestore updates Meta's database_id (0x24) and reconciles background job
+// FixupRestore updates Meta's database_id (0x24) to the 40-byte
+// ids.DatabaseHistory and reconciles background job
 // state across Data Shards and Meta in two passes. On Global and every Tenant
 // Shard it scans active_dml_job (0x2a), kills any job referencing a table that
 // is missing from Meta's descriptors or holds a Meta DMLReservation not
@@ -98,7 +99,7 @@ func ApplyPreStartFixup(
 	fsys vfs.FS,
 	stagingDir string,
 	shardIDs []ids.ShardID,
-	newDBID ids.DatabaseID,
+	newHistory ids.DatabaseHistory,
 	mode FixupMode,
 	clk clock.Clock,
 ) (seedLSNs []commitlog.SeedShard, retErr error) {
@@ -108,8 +109,8 @@ func ApplyPreStartFixup(
 	if stagingDir == "" {
 		return nil, errors.New("apply pre-start fixup: staging directory is empty")
 	}
-	if newDBID == (ids.DatabaseID{}) {
-		return nil, errors.New("apply pre-start fixup: new database ID is zero")
+	if err := newHistory.Validate(); err != nil {
+		return nil, fmt.Errorf("apply pre-start fixup: invalid database history: %w", err)
 	}
 	if mode == nil {
 		return nil, errors.New("apply pre-start fixup: mode is nil")
@@ -195,7 +196,7 @@ func ApplyPreStartFixup(
 	if err != nil {
 		return nil, err
 	}
-	rawID := newDBID.Bytes()
+	rawID := newHistory.Bytes()
 	metaMuts := []logentry.Mutation{
 		logentry.TablePut{
 			Key:   keyspace.DatabaseIdKey(),

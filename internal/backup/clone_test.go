@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -955,7 +956,7 @@ func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.Databa
 		t.Fatal(err)
 	}
 	var seed []commitlog.SeedShard
-	rawDB := dbID.Bytes()
+	rawDB := testHistoryFromDBID(t, dbID, 1).Bytes()
 	for _, sid := range shards {
 		sdir := filepath.Join(dir, shardsDirName, string(sid))
 		if err := fsys.Mkdir(sdir); err != nil {
@@ -1073,7 +1074,7 @@ func makeOfflineSourceDirWithShards(t *testing.T, fsys vfs.FS, dir string, dbID 
 			t.Fatal(err)
 		}
 	}()
-	rawDB := dbID.Bytes()
+	rawDB := testHistoryFromDBID(t, dbID, 1).Bytes()
 	seed := make([]commitlog.SeedShard, 0, len(shards))
 	for _, sid := range shards {
 		sdir := filepath.Join(dir, shardsDirName, string(sid))
@@ -1164,20 +1165,25 @@ func TestCloneLocalOfflineSafetyAndFixup(t *testing.T) {
 	}
 	_ = kvLock.Close()
 
+	srcHist := testHistoryFromDBID(t, srcDB, 1)
 	// Valid offline clone.
 	res, err := CloneLocal(t.Context(), CloneLocalOptions{FS: mem, FromDir: "/src", DataDir: "/dst", Clock: clk})
 	if err != nil {
 		t.Fatalf("CloneLocal: %v", err)
 	}
-	if res.DatabaseID == srcDB || res.DatabaseID == (ids.DatabaseID{}) {
-		t.Fatalf("cloned DatabaseID = %s, want fresh non-zero != %s", res.DatabaseID, srcDB)
+	if err := res.DatabaseHistory.Validate(); err != nil {
+		t.Fatalf("cloned DatabaseHistory invalid: %v", err)
+	}
+	if res.DatabaseHistory.Number() != 1 || res.DatabaseHistory.DatabaseID() == srcDB || res.DatabaseHistory.HistoryID() == srcHist.HistoryID() {
+		t.Fatalf("cloned DatabaseHistory = %s, want number 1 and fresh DB/history IDs != %s", res.DatabaseHistory, srcHist)
 	}
 	// Source .tmp file must remain untouched.
 	if _, err := mem.Stat(tmpWAL); err != nil {
 		t.Fatalf("source tmp WAL vanished: %v", err)
 	}
 
-	// Verify Meta fixup: background_paused=true, tokens/issuers/hashes wiped, role kept.
+	// Verify Meta fixup: 40-byte database_id matches result, background_paused=true,
+	// tokens/issuers/hashes wiped, role kept.
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	defer func() { _ = ex.Close() }()
 	m, err := statemachine.Open(mem, "/dst/shards/meta", statemachine.Options{
@@ -1193,6 +1199,11 @@ func TestCloneLocalOfflineSafetyAndFixup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = v.Close() }()
+	rawMetaDB, ok, gerr := v.Get(keyspace.DatabaseIdKey())
+	wantMetaDB := res.DatabaseHistory.Bytes()
+	if gerr != nil || !ok || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
+		t.Fatalf("cloned meta database_id = (%x, %v, %v), want %x", rawMetaDB, ok, gerr, wantMetaDB)
+	}
 	ctrl, err := catalog.Get(v.Get).ControlState()
 	if err != nil || !ctrl.BackgroundPaused {
 		t.Fatalf("cloned control_state = (%+v, %v), want BackgroundPaused=true", ctrl, err)
@@ -1751,10 +1762,59 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		return out
 	}
 
-	// Sanity check: unmodified stream succeeds.
+	// Legacy 16-byte database_id in source Meta is rejected as corrupted.
+	legacyMem := vfs.NewMem()
+	legacySrcDB, err := ids.DatabaseIDFromBytes([]byte{7, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeOfflineSourceDir(t, legacyMem, "/legacy-src", legacySrcDB, clk)
+	lex := background.New(background.Options{Clock: clk, Stepped: true})
+	lm, err := statemachine.Open(legacyMem, "/legacy-src/shards/meta", statemachine.Options{
+		CatalogOnly: true,
+		Tables:      kv.Options{Clock: clk, Executor: lex},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw16 := legacySrcDB.Bytes()
+	enc16 := encodeTestEntry(t, logentry.Entry{
+		LSN:        2,
+		LeaderTime: clk.Now().Add(time.Second),
+		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw16[:]}},
+	})
+	if err := lm.Apply(2, enc16); err != nil {
+		t.Fatal(err)
+	}
+	if err := lm.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(lm.Close(), lex.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeAllFS(legacyMem, "/legacy-src/wal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitlog.Seed(legacyMem, "/legacy-src/wal", []commitlog.SeedShard{
+		{ShardID: shardmap.MetaID, AppliedLSN: 2},
+		{ShardID: shardmap.GlobalID, AppliedLSN: 1},
+		{ShardID: "shard_1", AppliedLSN: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CloneLocal(t.Context(), CloneLocalOptions{FS: legacyMem, FromDir: "/legacy-src", DataDir: "/legacy-dst", Clock: clk}); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("CloneLocal with 16-byte database_id = %v, want ErrDataCorrupted", err)
+	}
+
+	// Sanity check: unmodified stream succeeds and mints a fresh 40-byte DatabaseHistory.
+	srcDB, err := ids.DatabaseIDFromBytes([]byte{5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcHist := testHistoryFromDBID(t, srcDB, 1)
 	{
 		mem := vfs.NewMem()
-		if _, err := CloneRemote(t.Context(), CloneRemoteOptions{
+		res, err := CloneRemote(t.Context(), CloneRemoteOptions{
 			FS:      mem,
 			DataDir: "/valid",
 			Clock:   clk,
@@ -1766,8 +1826,35 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 				}
 				return nil
 			},
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("unmodified valid stream failed: %v", err)
+		}
+		if err := res.DatabaseHistory.Validate(); err != nil {
+			t.Fatalf("cloned remote DatabaseHistory invalid: %v", err)
+		}
+		if res.DatabaseHistory.Number() != 1 || res.DatabaseHistory.DatabaseID() == srcDB || res.DatabaseHistory.HistoryID() == srcHist.HistoryID() {
+			t.Fatalf("cloned remote DatabaseHistory = %s, want number 1 and fresh DB/history IDs != %s", res.DatabaseHistory, srcHist)
+		}
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		defer func() { _ = ex.Close() }()
+		m, err := statemachine.Open(mem, "/valid/shards/meta", statemachine.Options{
+			CatalogOnly: true,
+			Tables:      kv.Options{Clock: clk, Executor: ex},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		rawMetaDB, ok, gerr := v.Get(keyspace.DatabaseIdKey())
+		wantMetaDB := res.DatabaseHistory.Bytes()
+		if gerr != nil || !ok || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
+			t.Fatalf("cloned remote meta database_id = (%x, %v, %v), want %x", rawMetaDB, ok, gerr, wantMetaDB)
 		}
 	}
 

@@ -64,7 +64,15 @@ func TestLeadSyncsThePausedPendingDDLOfTheFixupToDataShards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backup.ApplyPreStartFixup(vfs.OS{}, dir, shardIDs, newID, backup.FixupRestore{}, clock.Real{}); err != nil {
+	newHistID, err := ids.ParseHistoryID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHistory, err := ids.NewDatabaseHistory(newID, 1, newHistID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backup.ApplyPreStartFixup(vfs.OS{}, dir, shardIDs, newHistory, backup.FixupRestore{}, clock.Real{}); err != nil {
 		t.Fatalf("ApplyPreStartFixup: %v", err)
 	}
 

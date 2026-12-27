@@ -146,15 +146,15 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 	if err != nil {
 		return CloneResult{}, err
 	}
-	sourceDBID, err := readMetaDatabaseID(opts.FS, stagingDir, clk)
+	sourceHistory, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
 	if err != nil {
 		return CloneResult{}, err
 	}
-	newDBID, err := pickNewDBID(opts.NewDBID, sourceDBID)
+	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, sourceHistory, opt.None[ids.DatabaseID]())
 	if err != nil {
-		return CloneResult{}, err
+		return CloneResult{}, fmt.Errorf("clone local: %w", err)
 	}
-	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, shardIDs, newDBID, FixupClone{
+	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, shardIDs, newHistory, FixupClone{
 		PausedAt: ids.EpochMicrosOf(maxEntryTime.UTC()),
 	}, clk)
 	if err != nil {
@@ -165,10 +165,10 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 	}
 	committed = true
 	return CloneResult{
-		DatabaseID: newDBID,
-		CutTime:    maxEntryTime.UTC(),
-		Shards:     shardIDs,
-		SeedLSNs:   seedLSNs,
+		DatabaseHistory: newHistory,
+		CutTime:         maxEntryTime.UTC(),
+		Shards:          shardIDs,
+		SeedLSNs:        seedLSNs,
 	}, nil
 }
 

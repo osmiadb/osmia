@@ -27,9 +27,9 @@ type RestoreOptions struct {
 
 // RestoreResult summarizes a completed offline Restore run.
 type RestoreResult struct {
-	DatabaseID ids.DatabaseID
-	CutTime    time.Time
-	ShardCount int
+	DatabaseHistory ids.DatabaseHistory
+	CutTime         time.Time
+	ShardCount      int
 }
 
 // Restore opens the destination object store and restores a consistent cut
@@ -67,8 +67,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, err
 	}
 	return RestoreResult{
-		DatabaseID: r.DatabaseID,
-		CutTime:    time.Unix(0, int64(r.CutTime)).UTC(),
-		ShardCount: len(r.Shards),
+		DatabaseHistory: r.DatabaseHistory,
+		CutTime:         time.Unix(0, int64(r.CutTime)).UTC(),
+		ShardCount:      len(r.Shards),
 	}, nil
 }

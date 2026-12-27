@@ -271,6 +271,10 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if !ok {
 		t.Fatal("DatabaseID missing after Lead")
 	}
+	dh1, ok := n1.dbID.Get().Get()
+	if !ok || dh1.DatabaseID() != id1 || dh1.Number() != 1 || dh1.HistoryID() == (ids.HistoryID{}) {
+		t.Fatalf("DatabaseHistory after Lead = (%v, %v), want valid with DBID %s and number 1", dh1, ok, id1)
+	}
 	if err := n1.Close(t.Context(), true); err != nil {
 		t.Fatalf("close node 1: %v", err)
 	}
@@ -286,6 +290,10 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	id2, ok := n2.DatabaseID().Get()
 	if !ok || id2 != id1 {
 		t.Fatalf("DatabaseID after restart = (%v, %v), want %v", id2, ok, id1)
+	}
+	dh2, ok := n2.dbID.Get().Get()
+	if !ok || dh2 != dh1 {
+		t.Fatalf("DatabaseHistory after restart = (%v, %v), want %v", dh2, ok, dh1)
 	}
 	// Verify database_id is NOT replicated to Data Shards by catalog sync.
 	if _, _, err := lead2.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
@@ -306,33 +314,57 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("global shard database_id = (found=%v, err=%v), want (false, nil)", found, gerr)
 	}
 
-	// Corrupt 0x24 database_id with all zeros and verify Lead rejects it.
-	var zeroID [ids.DatabaseIDSize]byte
-	data, err := logentry.EncodeEntry(logentry.Entry{
+	// Corrupt 0x24 database_id with legacy 16 bytes, then with 40 zero bytes,
+	// and verify Lead rejects both with ErrDataCorrupted.
+	legacyBytes := id1.Bytes()
+	data16, err := logentry.EncodeEntry(logentry.Entry{
 		LeaderTime: n2.meta.machine.Views().LeaderTime().Add(time.Second),
+		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: legacyBytes[:]}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket16 := journaltest.MustAppend(t, t.Context(), n2.meta.log, data16)
+	if err := n2.meta.log.WaitCommitted(t.Context(), ticket16); err != nil {
+		t.Fatal(err)
+	}
+	if err := n2.Close(t.Context(), true); err != nil {
+		t.Fatalf("close before 16-byte corruption check: %v", err)
+	}
+
+	n3, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+	if err != nil {
+		t.Fatalf("open 16-byte corrupted node: %v", err)
+	}
+	if _, err := n3.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Lead with 16-byte database_id = %v, want ErrDataCorrupted", err)
+	}
+	var zeroID [ids.DatabaseHistorySize]byte
+	data, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: n3.meta.machine.Views().LeaderTime().Add(2 * time.Second),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: zeroID[:]}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket := journaltest.MustAppend(t, t.Context(), n2.meta.log, data)
-	if err := n2.meta.log.WaitCommitted(t.Context(), ticket); err != nil {
+	ticket := journaltest.MustAppend(t, t.Context(), n3.meta.log, data)
+	if err := n3.meta.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatal(err)
 	}
-	if err := n2.Close(t.Context(), true); err != nil {
-		t.Fatalf("close before corruption check: %v", err)
+	if err := n3.Close(context.Background(), false); err != nil {
+		t.Fatalf("close before zero corruption check: %v", err)
 	}
 
-	n3, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+	n4, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
-		t.Fatalf("open corrupted node: %v", err)
+		t.Fatalf("open zero-corrupted node: %v", err)
 	}
 	defer func() {
-		if err := n3.Close(context.Background(), false); err != nil {
+		if err := n4.Close(context.Background(), false); err != nil {
 			t.Errorf("close corrupted node: %v", err)
 		}
 	}()
-	if _, err := n3.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+	if _, err := n4.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("Lead with zero database_id = %v, want ErrDataCorrupted", err)
 	}
 	if len(*codes) != 0 {

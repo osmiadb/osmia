@@ -3,6 +3,7 @@ package ids_test
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -82,6 +83,70 @@ func TestDatabaseHistoryConstructorsAndValidation(t *testing.T) {
 	if err := (ids.DatabaseHistory{}).Validate(); err == nil {
 		t.Error("zero DatabaseHistory passed Validate")
 	}
+
+	if ids.DatabaseHistorySize != 40 {
+		t.Fatalf("DatabaseHistorySize = %d, want 40", ids.DatabaseHistorySize)
+	}
+	dhNum7, err := ids.NewDatabaseHistory(dbID, 7, hid)
+	if err != nil {
+		t.Fatalf("NewDatabaseHistory(7): %v", err)
+	}
+	encoded := dhNum7.Bytes()
+	if gotNum := binary.BigEndian.Uint64(encoded[ids.DatabaseIDSize : ids.DatabaseIDSize+8]); gotNum != 7 {
+		t.Fatalf("encoded history number = %d, want big-endian 7", gotNum)
+	}
+	decoded, err := ids.DatabaseHistoryFromBytes(encoded[:])
+	if err != nil || decoded != dhNum7 {
+		t.Fatalf("DatabaseHistoryFromBytes = (%v, %v), want (%v, nil)", decoded, err, dhNum7)
+	}
+	for _, length := range []int{0, 16, 39, 41} {
+		if _, err := ids.DatabaseHistoryFromBytes(make([]byte, length)); err == nil {
+			t.Errorf("DatabaseHistoryFromBytes accepted %d bytes", length)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*[ids.DatabaseHistorySize]byte)
+	}{
+		{"zero_db_id", func(b *[ids.DatabaseHistorySize]byte) { clear(b[:ids.DatabaseIDSize]) }},
+		{"zero_number", func(b *[ids.DatabaseHistorySize]byte) { clear(b[ids.DatabaseIDSize : ids.DatabaseIDSize+8]) }},
+		{"zero_history_id", func(b *[ids.DatabaseHistorySize]byte) { clear(b[ids.DatabaseIDSize+8:]) }},
+		{"all_zeros", func(b *[ids.DatabaseHistorySize]byte) { clear(b[:]) }},
+	} {
+		b := encoded
+		tc.edit(&b)
+		if _, err := ids.DatabaseHistoryFromBytes(b[:]); err == nil {
+			t.Errorf("DatabaseHistoryFromBytes(%s) succeeded, want error", tc.name)
+		}
+	}
+}
+
+func FuzzDatabaseHistoryFromBytes(f *testing.F) {
+	var valid [ids.DatabaseHistorySize]byte
+	valid[0] = 1
+	valid[ids.DatabaseIDSize+7] = 1
+	valid[ids.DatabaseIDSize+8] = 2
+	f.Add(valid[:])
+	f.Add(make([]byte, ids.DatabaseIDSize))
+	f.Add(make([]byte, ids.DatabaseHistorySize))
+	f.Add([]byte(nil))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var dh ids.DatabaseHistory
+		var err error
+		fuzzcheck.Alloc(t, len(data), func() {
+			dh, err = ids.DatabaseHistoryFromBytes(data)
+		})
+		if err != nil {
+			return
+		}
+		if err := dh.Validate(); err != nil {
+			t.Fatalf("DatabaseHistoryFromBytes accepted invalid value: %v", err)
+		}
+		raw := dh.Bytes()
+		if !bytes.Equal(raw[:], data) {
+			t.Fatalf("round-trip bytes = %x, want %x", raw[:], data)
+		}
+	})
 }
 
 func FuzzDecodeHistoryID(f *testing.F) {

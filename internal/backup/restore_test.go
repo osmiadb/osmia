@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -83,7 +84,7 @@ func populateArchive(
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawID := dbID.Bytes()
+	rawID := testHistoryFromDBID(t, dbID, 1).Bytes()
 	shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
 	var wms []backupfmt.ShardWatermark
 
@@ -742,7 +743,7 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rawID := db1.Bytes()
+		rawID := testHistoryFromDBID(t, db1, 1).Bytes()
 		mMem := vfs.NewMem()
 		m, err := statemachine.Open(mMem, "meta", statemachine.Options{
 			CatalogOnly: true,
@@ -1143,12 +1144,19 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 	populateArchive(t, store, oldID, sm, restoreBaseMut, wal, tBase, tSafe)
 
 	mem := vfs.NewMem()
+	oldHist := testHistoryFromDBID(t, oldID, 1)
 	res, err := Restore(ctx, RestoreOptions{
 		FS: mem, Store: store, DataDir: "/parent/restored",
 		ToTime: opt.Some(time.Unix(0, int64(t1)).UTC()), Quiesce: true, NewDBID: opt.Some(newID),
 	})
 	if err != nil {
 		t.Fatalf("Restore: %v", err)
+	}
+	if err := res.DatabaseHistory.Validate(); err != nil {
+		t.Fatalf("Restore DatabaseHistory invalid: %v", err)
+	}
+	if res.DatabaseHistory.Number() != 1 || res.DatabaseHistory.DatabaseID() != newID || res.DatabaseHistory.HistoryID() == oldHist.HistoryID() {
+		t.Fatalf("Restore DatabaseHistory = %s, want DBID %s, number 1, history ID != %s", res.DatabaseHistory, newID, oldHist.HistoryID())
 	}
 	if len(res.Shards) != 67 {
 		t.Fatalf("restored shard count = %d, want 67", len(res.Shards))
@@ -1220,19 +1228,27 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 
 	// Verify FixupClone clears 0x0f/0x10/0x11 across Meta, Global, and shard_65 while keeping 0x0d/0x0e.
 	cloneID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000023")
+	cloneHist := testHistoryFromDBID(t, cloneID, 1)
 	if err := mem.Mkdir("/clone"); err != nil {
 		t.Fatal(err)
 	}
 	cloneStore := objstore.NewMem()
 	populateArchive(t, cloneStore, oldID, sm, cloneBaseMut, nil, tBase, tSafe)
-	if _, err := Restore(ctx, RestoreOptions{FS: mem, Store: cloneStore, DataDir: "/clone/db", NewDBID: opt.Some(newID)}); err != nil {
+	resNoOverride, err := Restore(ctx, RestoreOptions{FS: mem, Store: cloneStore, DataDir: "/clone/db"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := resNoOverride.DatabaseHistory.Validate(); err != nil {
+		t.Fatalf("Restore without NewDBID invalid history: %v", err)
+	}
+	if resNoOverride.DatabaseHistory.Number() != 1 || resNoOverride.DatabaseHistory.DatabaseID() == oldID || resNoOverride.DatabaseHistory.HistoryID() == oldHist.HistoryID() {
+		t.Fatalf("Restore without NewDBID = %s, want number 1 and fresh DB/history IDs != %s", resNoOverride.DatabaseHistory, oldHist)
 	}
 	if err := mem.Remove(filepath.Join("/clone/db/wal/00000000000000000001.wal")); err != nil {
 		t.Fatal(err)
 	}
 	allShards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
-	if _, err := ApplyPreStartFixup(mem, "/clone/db", allShards, cloneID, FixupClone{PausedAt: ids.EpochMicros(t1 / 1000)}, clock.Real{}); err != nil {
+	if _, err := ApplyPreStartFixup(mem, "/clone/db", allShards, cloneHist, FixupClone{PausedAt: ids.EpochMicros(t1 / 1000)}, clock.Real{}); err != nil {
 		t.Fatalf("ApplyPreStartFixup(FixupClone): %v", err)
 	}
 	ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
@@ -1265,7 +1281,7 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 		}
 		if sid == shardmap.MetaID {
 			rawDB, ok, gerr := v.Get(keyspace.DatabaseIdKey())
-			want := cloneID.Bytes()
+			want := cloneHist.Bytes()
 			if gerr != nil || !ok || !bytes.Equal(rawDB, want[:]) {
 				t.Errorf("meta database_id = (%x, %v, %v), want %x", rawDB, ok, gerr, want)
 			}
@@ -1301,6 +1317,37 @@ func TestRestoreCrossShardFloorGuards(t *testing.T) {
 	t1 := tBase + backupfmt.UnixNanos(5*time.Second)
 	t2 := tBase + backupfmt.UnixNanos(8*time.Second)
 	tSafe := tBase + backupfmt.UnixNanos(20*time.Second)
+
+	t.Run("legacy_16_byte_meta_database_id_rejected", func(t *testing.T) {
+		// Overwrite Meta's 40-byte database_id with legacy 16 bytes via a WAL entry.
+		raw16 := oldID.Bytes()
+		metaWAL := []synthWALEntry{{
+			meta:  backupfmt.WalEntryMeta{LSN: 2, Time: t1},
+			entry: logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw16[:]}}},
+		}}
+		legacyStore := objstore.NewMem()
+		populateArchive(t, legacyStore, oldID, sm, nil, map[ids.ShardID][]synthWALEntry{shardmap.MetaID: metaWAL}, tBase, tSafe)
+		mem := vfs.NewMem()
+		if _, err := Restore(ctx, RestoreOptions{FS: mem, Store: legacyStore, DataDir: "/legacy/out"}); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Fatalf("Restore with 16-byte meta database_id = %v, want ErrDataCorrupted", err)
+		}
+	})
+
+	t.Run("mismatched_meta_database_id_rejected", func(t *testing.T) {
+		otherHist := testHistoryFromDBID(t, newID, 1).Bytes()
+		metaWAL := []synthWALEntry{{
+			meta:  backupfmt.WalEntryMeta{LSN: 2, Time: t1},
+			entry: logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: otherHist[:]}}},
+		}}
+		mmStore := objstore.NewMem()
+		populateArchive(t, mmStore, oldID, sm, nil, map[ids.ShardID][]synthWALEntry{shardmap.MetaID: metaWAL}, tBase, tSafe)
+		mem := vfs.NewMem()
+		if _, err := Restore(ctx, RestoreOptions{FS: mem, Store: mmStore, DataDir: "/mismatch/out"}); err == nil {
+			t.Fatal("Restore with mismatched meta database_id succeeded, want ArchiveError")
+		} else if _, ok := errors.AsType[*ArchiveError](err); !ok {
+			t.Fatalf("err = %v, want *ArchiveError", err)
+		}
+	})
 
 	t.Run("skewed_meta_replay_floor", func(t *testing.T) {
 		roleKey := append(append([]byte(nil), catalog.RoleSpan().Start...), 'r')
@@ -1583,7 +1630,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 				t.Fatal(err)
 			}
 		}()
-		rawOld := oldID.Bytes()
+		rawOld := testHistoryFromDBID(t, oldID, 1).Bytes()
 		for _, sid := range allShards {
 			isMeta := sid == shardmap.MetaID
 			m, err := statemachine.Open(mem, filepath.Join("/stage/shards", string(sid)), statemachine.Options{
@@ -1651,7 +1698,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, allShards := stageDB(t, baseMetaMuts)
-			seeds, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, tc.mode, farFuture)
+			seeds, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), tc.mode, farFuture)
 			if err != nil {
 				t.Fatalf("ApplyPreStartFixup: %v", err)
 			}
@@ -1774,7 +1821,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		mem, allShards := stageDB(t, []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.JobKey(exh.ID), Value: rawExh},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
 			t.Fatalf("err = %v, want stop_seq exhausted", err)
 		}
 	})
@@ -1788,7 +1835,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descMis},
 			logentry.TablePut{Key: keyspace.JobKey(mis.ID), Value: rawMis},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "disagrees") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "disagrees") {
 			t.Fatalf("err = %v, want stop_seq mismatch error", err)
 		}
 	})
@@ -1803,7 +1850,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: nsBytes},
 			logentry.TablePut{Key: keyspace.JobKey(bad.ID), Value: rawBad},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "want *catalog.Table") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "want *catalog.Table") {
 			t.Fatalf("err = %v, want non-table descriptor error", err)
 		}
 	})
@@ -1816,7 +1863,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		mem, allShards := stageDB(t, []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.JobKey(jid), Value: []byte{0xff}},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "decode job "+jid.String()) {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "decode job "+jid.String()) {
 			t.Fatalf("err = %v, want job decode error", err)
 		}
 	})
@@ -1827,7 +1874,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		mem, allShards := stageDB(t, []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.JobKey(otherID), Value: raw},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "does not match record ID") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "does not match record ID") {
 			t.Fatalf("err = %v, want key/record ID mismatch", err)
 		}
 	})

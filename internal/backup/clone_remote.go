@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -41,10 +42,10 @@ type CloneRemoteOptions struct {
 
 // CloneResult summarizes a completed, atomically published clone.
 type CloneResult struct {
-	DatabaseID ids.DatabaseID
-	CutTime    time.Time
-	Shards     []ids.ShardID
-	SeedLSNs   []commitlog.SeedShard
+	DatabaseHistory ids.DatabaseHistory
+	CutTime         time.Time
+	Shards          []ids.ShardID
+	SeedLSNs        []commitlog.SeedShard
 }
 
 type cloneFileRecv struct {
@@ -177,15 +178,15 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult,
 		return CloneResult{}, fmt.Errorf("clone remote: sync staging dir: %w", err)
 	}
 
-	sourceDBID, err := readMetaDatabaseID(opts.FS, stagingDir, clk)
+	sourceHistory, err := readMetaDatabaseHistory(opts.FS, stagingDir, clk)
 	if err != nil {
 		return CloneResult{}, err
 	}
-	newDBID, err := pickNewDBID(opts.NewDBID, sourceDBID)
+	newHistory, err := pickNewDatabaseHistory(opts.NewDBID, sourceHistory, opt.None[ids.DatabaseID]())
 	if err != nil {
-		return CloneResult{}, err
+		return CloneResult{}, fmt.Errorf("clone remote: %w", err)
 	}
-	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newDBID, FixupClone{
+	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newHistory, FixupClone{
 		PausedAt: ids.EpochMicrosOf(recv.cutTime.UTC()),
 	}, clk)
 	if err != nil {
@@ -196,10 +197,10 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult,
 	}
 	committed = true
 	return CloneResult{
-		DatabaseID: newDBID,
-		CutTime:    recv.cutTime.UTC(),
-		Shards:     finalShards,
-		SeedLSNs:   seedLSNs,
+		DatabaseHistory: newHistory,
+		CutTime:         recv.cutTime.UTC(),
+		Shards:          finalShards,
+		SeedLSNs:        seedLSNs,
 	}, nil
 }
 
@@ -724,30 +725,30 @@ func replayTailFile(fsys vfs.FS, tailPath string, sid ids.ShardID, m *statemachi
 	}
 }
 
-func readMetaDatabaseID(fsys vfs.FS, stagingDir string, clk clock.Clock) (opt.Val[ids.DatabaseID], error) {
+func readMetaDatabaseHistory(fsys vfs.FS, stagingDir string, clk clock.Clock) (opt.Val[ids.DatabaseHistory], error) {
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	m, err := statemachine.Open(fsys, filepath.Join(stagingDir, shardsDirName, string(shardmap.MetaID)), statemachine.Options{
 		CatalogOnly: true,
 		Tables:      kv.Options{Clock: clk, Executor: ex},
 	})
 	if err != nil {
-		return opt.None[ids.DatabaseID](), errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
+		return opt.None[ids.DatabaseHistory](), errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
 	}
 	v, err := m.Views().View()
 	if err != nil {
-		return opt.None[ids.DatabaseID](), errors.Join(err, m.Close(), ex.Close())
+		return opt.None[ids.DatabaseHistory](), errors.Join(err, m.Close(), ex.Close())
 	}
 	raw, found, gerr := v.Get(keyspace.DatabaseIdKey())
 	cerr := errors.Join(gerr, v.Close(), m.Close(), ex.Close())
 	if cerr != nil {
-		return opt.None[ids.DatabaseID](), cerr
+		return opt.None[ids.DatabaseHistory](), cerr
 	}
 	if !found {
-		return opt.None[ids.DatabaseID](), nil
+		return opt.None[ids.DatabaseHistory](), nil
 	}
-	id, err := ids.DatabaseIDFromBytes(raw)
+	dh, err := ids.DatabaseHistoryFromBytes(raw)
 	if err != nil {
-		return opt.None[ids.DatabaseID](), fmt.Errorf("decode meta database_id: %w", err)
+		return opt.None[ids.DatabaseHistory](), diskerr.Corrupted(fmt.Errorf("decode meta database_id: %w", err))
 	}
-	return opt.Some(id), nil
+	return opt.Some(dh), nil
 }

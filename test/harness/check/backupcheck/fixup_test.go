@@ -346,7 +346,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 			var catVer logentry.LSN
 			switch sid {
 			case shardmap.MetaID:
-				raw := newID.Bytes()
+				raw := testHistoryFromDBID(t, newID, 1).Bytes()
 				muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
 				switch md := mode.(type) {
 				case backupcheck.ModeRestoreQuiesced:
@@ -438,7 +438,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 			fsys, dir := buildRestored(t, tc.mode, validMetaMuts(), validGlobalMuts(), validS1Muts())
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: tc.mode, Findings: f,
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: tc.mode, Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -533,7 +533,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 			fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, tc.metaExtra, tc.globalExtra, tc.s1Extra)
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -554,7 +554,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 		fsys, dir := buildRestoredFrom(t, exhaustedObjs, backupcheck.ModeRestore{}, nil, nil, nil)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: exhaustedObjs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: exhaustedObjs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}

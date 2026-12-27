@@ -21,10 +21,10 @@
 
 **データベース、ジョブキュー、スケジューラをひとつに。マルチテナントなアプリのために。**
 
-データの保存、イベントの発行、将来の処理の予約を、ひとつの原子的なトランザクションで行えます。テーブル、索引、Stream、Queue、Consumer、Schedule、権限のすべてを、ひとつの SQL スキーマで宣言的に定義できます。公式のマイグレーション、バックアップ、SDK までそろえた設定不要の単一バイナリから始められ、サーバーを足すだけでスケールできます。
+データの保存、イベントの発行、将来の処理の予約を、ひとつの原子的なトランザクションで行えます。テーブル、索引、Stream、Queue、Consumer、Schedule、権限のすべてを、ひとつの SQL スキーマで宣言的に定義できます。組み込みのバックアップを備えた設定不要の単一バイナリから始められ、マイグレーション・公式 SDK・スケールアウトの状況は[開発状況](#開発状況)にまとめています。
 
 > [!WARNING]
-> OsmiaDB は現在も活発に開発中であり、まだ安定版をリリースしていません。最初の安定版までは、設計、SQL、API が変わる可能性があります。[開発状況](#開発状況)と[ロードマップ](docs/roadmap.ja.md)を参照してください。
+> OsmiaDB は活発に開発中であり、安定版のリリースはありません。最初の安定版までは、設計、SQL、API が変わる可能性があります。このページに書かれた機能のうち未実装のものは[開発状況](#開発状況)を、全体の計画は[ロードマップ](docs/roadmap.ja.md)を参照してください。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-ja-dark.svg">
@@ -34,17 +34,17 @@
 
 ## もう保守しなくてよい配管
 
-OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデータベースで通常のテーブルにキューや履歴を相乗りさせる構成の両方を置き換えます。状態・履歴・非同期処理を 1 つのエンジンで扱いながら、内側では専用の KV・列指向・Stream ストアとテナント単位の自動シャーディングで支えます。
+OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデータベースで通常のテーブルにキューや履歴を相乗りさせる構成の両方を置き換えます。状態・履歴・非同期処理を 1 つのエンジンで扱いながら、内側では専用の KV・列指向・Stream ストアで支えます（テナント単位の自動シャーディングは未実装です）。
 
 | ふだん保守している配管 | OsmiaDB に最初から入っているもの |
 | --- | --- |
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、テナント横断の `EMIT ASYNC INTO`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL`、DB の外の後始末のための `ON DELETE EMIT INTO` |
-| 全クエリへの `WHERE tenant_id = $tenant_id`、イベントの公平スケジューリング、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信と Stream・Queue の上限、自動シャーディング |
+| 全クエリへの `WHERE tenant_id = $tenant_id`、イベントの公平スケジューリング、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信と Stream・Queue の上限、自動シャーディング（未実装） |
 | アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 範囲集計を速くする列指向の投影を DB が自動で保つ、ふつうのテーブル |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
 | 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
-| 別立てのマイグレーション道具、バックアップ常駐、`sleep` テスト | `osmia migrate`・S3 バックアップ・仮想時計入りの単一バイナリ `osmia` |
+| 別立てのマイグレーション道具、バックアップ常駐、`sleep` テスト | `osmia migrate`（未実装）・S3 バックアップ・仮想時計入りの単一バイナリ `osmia` |
 
 ## 基本となる 5 つのオブジェクト
 
@@ -87,7 +87,6 @@ CREATE TABLE tasks (
   title      STRING,
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
-  ...
   PRIMARY KEY (id),
   LINK project (project_id) TO projects, -- . でたどる宣言的リンク（ENFORCED で参照整合性を強制）
   UNIQUE (number),
@@ -143,18 +142,18 @@ CREATE SCHEDULE daily_digest WITH (
 
 ### 2. データ保存・イベント発行・ジョブ処理を 1 トランザクションで
 
-アプリがタスクを作るとき、行の保存、イベントの発行、7 日後のリマインダー予約をひとつのトランザクションでまとめられます。この 3 つはすべて一緒に確定するか、どれも確定しないかのどちらかです。トランザクションは `tenant_42` に限定されているため、ほかのテナントのデータに触れることはできません。
+アプリがタスクを作るとき、行の保存、イベントの発行、7 日後のリマインダー予約をひとつのトランザクションでまとめられます。この 3 つはすべて一緒に確定するか、どれも確定しないかのどちらかです。トランザクションは `tenant_42` に限定されているため、ほかのテナントのデータに触れることはできません。`osmia sql` では名前付きパラメータを `-p` で渡します（例：`-p "project_id=UUID '...'" -p "task_id=UUID '...'" -p "title='Write docs'"`）。
 
 ```sql
 BEGIN FOR TENANT workspace_id 'tenant_42';
-  INSERT INTO tasks (project_id, title) VALUES ($project_id, $title);
+  INSERT INTO tasks (id, project_id, title) VALUES ($task_id, $project_id, $title);
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
     VISIBLE AFTER INTERVAL '7 days';
 COMMIT;
 ```
 
-イベントを受け取るバックグラウンドワーカーでも、同じ保証が働きます。ワーカーはテナントのデータを更新し、活動履歴の行を記録し、受け取ったイベントの完了（`ACK`）まで同じコミットで確定します。途中で失敗すれば何も書き込まれず、イベントは自動でリトライされます。
+イベントを受け取るバックグラウンドワーカーでも、同じ保証が働きます。ワーカーはテナントのデータを更新し、活動履歴の行を記録し、受け取ったイベントの完了（`ACK`）まで同じコミットで確定します。途中で失敗すれば何も書き込まれず、イベントは自動でリトライされます。`osmia sql` で実行するときは、`$task_id` と配信の `$receipt` を `-p` で渡します。
 
 ```sql
 BEGIN FOR TENANT workspace_id 'tenant_42';
@@ -204,13 +203,31 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 保持期間はリンクをたどって決められるため、料金プランの 1 行を更新するだけで、そのプランの全テナントの行の保持期間が変わります。DB の外の後始末は、手動の `DELETE` でも期限切れでも同じように働きます。
 
 ```sql
+CREATE TABLE plans (
+  id        STRING,
+  files_for INTERVAL,
+  PRIMARY KEY (id)
+) SHARED;
+
+CREATE TABLE workspaces (
+  tenant_id workspace_id,
+  id        workspace_id,
+  plan_id   STRING,
+  PRIMARY KEY (id),
+  LINK plan (plan_id) TO plans
+) TENANT KEY (tenant_id);
+
+CREATE QUEUE delete_blob (
+  tenant_id  workspace_id,
+  object_key STRING
+) TENANT KEY (tenant_id);
+
 CREATE TABLE attachments (
   tenant_id    workspace_id,
   id           UUID DEFAULT uuidv7(),
   object_key   STRING,
   created_at   TIMESTAMP DEFAULT NOW(),
   confirmed_at Nullable(TIMESTAMP),
-  ...
   PRIMARY KEY (id),
   LINK workspace (tenant_id) TO workspaces,
   TTL (
@@ -219,7 +236,7 @@ CREATE TABLE attachments (
       ELSE confirmed_at + workspace.plan.files_for  -- 保持期間はテナントのプランに従う
     END
   ),
-  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- グローバル Queue へ転送し、--backup-retention 後に削除
+  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- テナント Queue。グローバル Queue へ転送し、--backup-retention 後に削除
 ) TENANT KEY (tenant_id);
 ```
 
@@ -229,16 +246,16 @@ CREATE TABLE attachments (
 
 ### 単一バイナリ、設定不要
 
-* **すべてが `osmia` ひとつに。** サーバー、対話 SQL シェル、マイグレーションエンジン、データのエクスポート・インポート、バックアップ復元、DLQ 操作、クラスタ管理コマンドがひとつのバイナリに入っています。
+* **すべてが `osmia` ひとつに。** サーバー、対話 SQL シェル、バックアップ復元、インスタンス複製、DLQ 操作がひとつのバイナリに入っています。マイグレーション、データのエクスポート・インポート、クラスタ管理コマンドは未実装です。
 * **無設定でも安全な既定値。** 設定ファイルなしで起動できます。Linux ではコンテナのメモリ上限の 75% を自動で上限に設定し、TLS 証明書を自動で再読み込みし、gRPC・HTTP/JSON・`/metrics`・`/healthz`・`/readyz` を 1 ポートで受けます。
-* **組み込みのバックアップと安全なアップグレード。** S3 互換ストレージへ継続バックアップでき、`osmia restore` で復元できます。アップグレードは互換モードで始まるため、`osmia finalize` を実行するまで安全に巻き戻せます。
-* **観測性を最初から内蔵。** テーブル、Stream、Queue、Consumer の遅れ、Schedule、実行中クエリ、クラスタの状態を `system.*` ビューと Prometheus 指標で確認できます。
+* **組み込みのバックアップと安全なアップグレード。** S3 互換ストレージへ継続バックアップでき、`osmia restore` で復元できます。巻き戻し可能なアップグレードと `osmia finalize` は未実装です。
+* **観測性を最初から内蔵。** テーブル、Stream、Queue、Consumer の遅れ、Schedule、実行中クエリを `system.*` ビューと Prometheus 指標で確認できます。`system.cluster` ビューと `system.shards` ビューは未実装です。
 
-### 公式マイグレーション、公式 SDK、速いテスト
+### 公式マイグレーション（未実装）、公式 SDK（非公開）、速いテスト
 
-* **宣言的なスキーママイグレーション。** `schema.sql` を編集し、`osmia migrate diff` で差分ファイルを生成し、CI で `osmia migrate validate` を通し、`osmia migrate up` で適用します。差分生成と検証は本物のエンジンをメモリ内で動かすため、サーバーを起動せずに完結します。
-* **静的クエリ検証と型付き SDK コード生成（`osmia query check`）。** 名前付きパラメータ `$param`、オプショナルな絞り込みや PATCH 部分更新を表す `OPTIONAL`、閉じたソート分岐 `ORDER BY SWITCH` を 1 本の SQL で書けば、`osmia query check` が `schema.sql` と突き合わせて型・OCC 競合範囲・キー順ページング・Stream 購読・`ROLE` / `TENANT` 権限をメモリ内で静的検証し、型安全な SDK コードを生成します。
-* **公式 SDK（`osmiadb/osmia-go` ほか言語別パッケージ）。** 各言語の公式 SDK は、冪等キーの自動付与、ゆらぎ付きリトライ、Consumer のフロー制御、長時間ジョブのリース自動延長、Graceful Shutdown を標準で備えます。
+* **宣言的なスキーママイグレーション（未実装）。** `schema.sql` を編集し、`osmia migrate diff` で差分ファイルを生成し、CI で `osmia migrate validate` を通し、`osmia migrate up` で適用します。差分生成と検証は、サーバーを起動せず本物のエンジンをメモリ内で動かす設計です。
+* **静的クエリ検証と型付き SDK コード生成（`osmia query check`、未実装）。** 名前付きパラメータ `$param`、オプショナルな絞り込みや PATCH 部分更新を表す `OPTIONAL`、閉じたソート分岐 `ORDER BY SWITCH` を 1 本の SQL で書けば、`osmia query check` が `schema.sql` と突き合わせて型・OCC 競合範囲・キー順ページング・Stream 購読・`ROLE` / `TENANT` 権限をメモリ内で静的検証し、型安全な SDK コードを生成する設計です。
+* **公式 SDK（`osmiadb/osmia-go` ほか言語別パッケージ、非公開）。** 各言語の公式 SDK は、冪等キーの自動付与、ゆらぎ付きリトライ、Consumer のフロー制御、長時間ジョブのリース自動延長、Graceful Shutdown を標準で備える設計です。
 * **時間依存のテストが一瞬で終わる。** 結合テストで `osmia --in-memory` を起動して仮想時計（`AdvanceClock`）を進めれば、30 日後のリマインダー、Schedule、TTL、リトライ期限切れを数ミリ秒で検証できます。
 
 ### シンプルで予測可能なクエリとインデックス
@@ -250,7 +267,7 @@ CREATE TABLE attachments (
 ### 安心して任せられるバックグラウンド処理
 
 * **順番を守りたいときだけ直列に、それ以外は並列に。** 注文 ID などの `ORDERING KEY` を付けるだけで、同じ対象のイベントは 1 件ずつ直列に処理しつつ、別の対象は並列に処理できます。外部の分散ロックは不要です。
-* **リース管理で重複処理を防ぐ。** 各配信には期限付きのリースが付き、処理が続いている間は公式 SDK が自動で期限を延長します。ワーカーが止まってリースが切れた場合は、遅れた `ACK` を含むトランザクションが拒否されるため、その書き込みが別ワーカーへ再配信された処理を上書きしたり二重に反映したりすることはありません。
+* **リース管理で重複処理を防ぐ。** 各配信には期限付きのリースが付き、処理が続いている間はクライアントが `EXTEND ON` で期限を延長できます（公式 SDK は非公開です）。ワーカーが止まってリースが切れた場合は、遅れた `ACK` を含むトランザクションが拒否されるため、その書き込みが別ワーカーへ再配信された処理を上書きしたり二重に反映したりすることはありません。
 * **リトライ、DLQ 管理、リプレイを標準で備える。** 失敗したイベントはバックオフ付きで自動リトライされ、上限に達すると DLQ へ移ります。通常の SQL（`dead_letters()`）で原因を調べ、`REDRIVE` や `osmia dlq` で再投入したり、`SEEK` で特定テナントのイベントを巻き戻して再処理したりできます。
 
 ### 初日から組み込まれたマルチテナント
@@ -266,28 +283,32 @@ CREATE TABLE attachments (
 AI コーディングエージェントが本領を発揮するには、バックエンド全体がコンテキストに収まり、独立した検証環境が一瞬で立ち上がり、うっかり書いたミスをデータベース自身が構造で食い止めることが欠かせません。OsmiaDB はこの 3 つが最初から揃っています。
 
 ```sh
-# main の開発 DB は動かしたまま、作業用のインメモリ環境へ丸ごと複製
-osmia --in-memory --listen 127.0.0.1:17600 &
-osmia export | osmia import --addr 127.0.0.1:17600
+# バイナリを build し、使い捨てのインメモリサーバーを起動
+go build ./cmd/osmia
+./osmia --in-memory --listen 127.0.0.1:17600 &
+OSMIA_PID=$!
 
-# ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で再現
-osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace_id:tenant_42 \
-  | osmia import --addr 127.0.0.1:17600
+# サーバーの準備完了を待ってから schema.sql を適用
+until ./osmia ready --addr 127.0.0.1:17600 >/dev/null 2>&1; do sleep 0.1; done
+./osmia sql --addr 127.0.0.1:17600 -f schema.sql
+
+# 使い捨てのサーバーを停止（メモリ上のデータはすべて消える）
+kill "$OSMIA_PID"
 ```
 
-* **フロントエンド感覚で、バックエンド丸ごと複製して使い捨て。** フロントエンドならワークツリーを切って別ポートで試すのは簡単ですが、バックエンドでは Docker 上の DB・Redis・キュー・cron を別ポートで複製するのが面倒になりがちです。OsmiaDB なら単一バイナリのインメモリ環境へ、テーブル・データ・Stream・Queue・Consumer・Schedule・適用済みマイグレーションまで `main` の開発 DB を止めずに丸ごと写せ、プロセスを止めれば跡形もなく消えます。
-* **ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で即再現。** `--tenant` を付けるだけで、他テナントのデータを引かずにスキーマ・非テナントテーブルとそのテナントの行だけをインメモリ環境へ写せるため、そのままデバッグや修正確認に入れます。
+* **使い捨てのインメモリサーバーをすぐ起動。** フロントエンドならワークツリーを切って別ポートで試すのは簡単ですが、バックエンドでは Docker 上の DB・Redis・キュー・cron を別ポートで複製するのが面倒になりがちです。OsmiaDB なら `osmia --in-memory` で、テーブル・Stream・Queue・Consumer・Schedule を備えた単一バイナリの環境を別ポートで起動でき、プロセスを止めればデータはすべて消えます。
+* **`AdvanceClock` で時間依存のテストが数ミリ秒で終わる。** `--in-memory` サーバーでは `TestService.AdvanceClock` で仮想時計を進められるため、結合テストで 30 日後のリマインダー、Schedule、TTL、リトライ期限切れを `sleep` なしで検証できます。
 * **AI が `WHERE tenant_id = $tenant_id` を書き忘れても、他テナントには漏れない。** AI が書いたコードで一番怖いのは、テストを通ったまま本番で起きる漏洩やデータ破損です。`TENANT KEY` がトランザクション境界で隔離を強制し、全トランザクション `Serializable` と同一トランザクションの `EMIT` / `ACK` がロック漏れや二重書きバグも塞ぎます。
-* **`schema.sql` 1 枚と公式 Skill で、バックエンド全体がコンテキストに収まる。** テーブル、Stream、Queue、Consumer、Schedule、権限が 1 つの宣言ファイルにまとまり、ORM・キュー・cron の設定ファイルを行き来せずに済みます。
+* **`schema.sql` 1 枚でバックエンド全体がコンテキストに収まる。** テーブル、Stream、Queue、Consumer、Schedule、権限が 1 つの宣言ファイルにまとまり、ORM・キュー・cron の設定ファイルを行き来せずに済みます。公式の Agent Skill は未実装です。
 * **複合インデックスの順序パズルも、本番だけの実行計画の劣化もゼロ。** 列の並び順を悩まずに単一列の `INDEX (<列>)` を宣言でき、手元の少ないデータでは速かったクエリが、本番の大規模テナントや偏った条件で別の実行計画に切り替わって急激に遅くなることもありません。
-* **ミリ秒の検証ループと、暴走しない単一 CLI。** `osmia migrate validate` はサーバーなしでマイグレーションを検証でき、`AdvanceClock` で 30 日後のリマインダーや TTL も `sleep` なしで数ミリ秒で試せます。すべての操作が `osmia` CLI で完結し、非 TTY 実行では既定で JSON を出力します。`migrate diff` はプロンプト待ちで固まったり推測で `DROP` を書いたりせず、エラーやログが実データの値や秘密を漏らすこともありません。
+* **構造化 JSON 出力と秘密を漏らさないエラーを備えた非対話 CLI。** `osmia sql` など、結果を出力し `--format` を持つコマンドは、非 TTY 環境では既定で JSON を出力するため、スクリプトやエージェントが表形式の文字列を解析する必要がありません。エラーやログが行データの値や秘密を漏らすことはありません。
 
-## 1 台から始めて、サーバーを足すだけでスケール
+## 1 台から始めて、サーバーを足すだけでスケール（未実装）
 
-* **テナント単位の自動シャーディング。** データやテナントが増えるにつれて、OsmiaDB がテナント単位でシャードの分割と再配置を自動で行います。アプリ側でシャードキーや配置表を意識したり、手動でリシャーディングしたりする必要はありません。
-* **ノードを足すだけで性能も容量も伸びる。** 最初は 1 台から始められます。3 台に増やすと 3 重レプリケーションと自動フェイルオーバーが有効になり、そこからさらに 4 台、5 台、6 台……と足すだけでスループットと容量がスケールします。3 台以上であれば奇数台にする必要はありません。
-* **ロードバランサーなしでもつながる。** アプリから任意のノードへそのまま接続できます（必要なら前にロードバランサーを置いても構いません）。どのノードも、リクエストを担当シャードへ自動で転送します。
-* **負荷の大きいテナントの隔離もコマンド 1 つで。** 大規模なチームやアカウントの負荷が大きくなったら、アプリコードを 1 行も変えずに `ALTER CLUSTER PIN TENANT workspace_id 'tenant_large'` で専用シャードへ切り出せます。
+* **テナント単位の自動シャーディング（未実装）。** データやテナントが増えるにつれて、OsmiaDB はテナント単位でシャードの分割と再配置を自動で行う設計です。アプリ側でシャードキーや配置表を意識したり、手動でリシャーディングしたりする必要はありません。
+* **ノードを足すだけで性能も容量も伸びる（未実装）。** 最初は 1 台から始められます。3 台に増やすと 3 重レプリケーションと自動フェイルオーバーが有効になり、そこからさらに 4 台、5 台、6 台……と足すだけでスループットと容量がスケールします。3 台以上であれば奇数台にする必要はありません。
+* **ロードバランサーなしでもつながる（未実装）。** 複数ノード間のリクエスト転送は未実装です。設計上はアプリから任意のノードへそのまま接続でき（必要なら前にロードバランサーを置いても構いません）、どのノードもリクエストを担当シャードへ自動で転送します。
+* **負荷の大きいテナントの隔離もコマンド 1 つで（未実装）。** `ALTER CLUSTER PIN TENANT` は未実装です。設計上は、大規模なチームやアカウントの負荷が大きくなったら、アプリコードを 1 行も変えずに `ALTER CLUSTER PIN TENANT workspace_id 'tenant_large'` で専用シャードへ切り出せます。
 
 ## 保証、意図的なトレードオフ、向く用途・向かない用途
 
@@ -319,7 +340,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
 OsmiaDB は、ユーザー・ワークスペース・ショップ・AI エージェント・組織など、独立したテナント単位の中で状態・履歴・非同期処理が回り続けるアプリ全般にフィットします。
 
 * **個人向け・toC アプリ（テナント = ユーザー / プレイヤー）。** 家計簿、学習・習慣トラッカー、ゲームのプレイヤーデータと時限イベント、会員向けマイページなど。数百万の休眠アカウントがあってもコストはかからず、退会時は `PURGE TENANT` 1 文で完全削除できます。
-* **ワークスペース・ショップ型（テナント = ワークスペース / プロジェクト / ショップ）。** コラボツール、予約サイト、EC ショップ基盤など。ワークスペースやショップごとに 1 から採番でき、活動履歴を内蔵し、大規模チームは `PIN TENANT` 1 つで専用シャードに隔離できます。
+* **ワークスペース・ショップ型（テナント = ワークスペース / プロジェクト / ショップ）。** コラボツール、予約サイト、EC ショップ基盤など。ワークスペースやショップごとに 1 から採番できて活動履歴を内蔵しており、専用シャードへの隔離（`PIN TENANT`）は未実装です。
 * **AI エージェント・自動化基盤（テナント = ユーザー / エージェント / プロジェクト）。** エージェントの状態・メモリ、リトライと DLQ 付きのツール実行キュー、自律タイマー（`VISIBLE AFTER` / `CANCEL`）、行の `TTL` 付きの実行トレース、さらにテナント間の公平配信と配信数・Stream・Queue 容量のテナントごとの上限まで揃います。
 * **業務・チーム向けアプリ（テナント = 企業 / 組織）。** 会計・請求、CRM、HR、業務ワークフローなど、初日から厳格なテナント隔離が求められる領域。
 
@@ -345,7 +366,7 @@ OsmiaDB は、**整合性と安全性**を最優先し、その次に単純さ�
 * **隔離された Environment 層の上で動く決定論的コア。** 確定エントリは絶対値を持ち、Storage はそれを決定論的に適用し、さらにディスク・時計・ネットワーク・オブジェクトストレージ・乱数は最下層の Environment 層に隔離されています。この境界があるからこそ、本番と同じエンジンへの強制終了や I/O 障害の注入が可能になり、アプリ側のテストでも仮想時計（`AdvanceClock`）が一瞬で動きます。
 * **読み取りが書き込み経路に邪魔されない。** Snapshot 読み出しは Adjudicator や Journal を通らず、Storage から直接一貫した状態を読み取れます。
 * **外側は 1 つのトランザクション、内側は 3 つの専用ストア。** キューや履歴をアプリの状態と同じ MVCC テーブルと B-tree 索引に載せると、高頻度の `INSERT`・`UPDATE`・`DELETE` によってデッドタプルの肥大化、`VACUUM` 負荷、OLTP キャッシュ汚染が起きます。さらに 1 接続あたりの重いプロセスとポーリングや通知待ちが重なるため、ワーカーが増えるほど接続コストが効いてきます。OsmiaDB は状態・履歴・イベントを原子的にコミットしつつ、行は KV Store、大きなテーブルの列指向の投影は Columnar Store、イベントは Stream Store に分けて保存しています。多数のワーカーがポーリングなしで 1 本の多重化 gRPC 接続を共有してプッシュ配信を受け取ります。消費済みのイベントはセグメント単位で破棄されてテーブルの索引肥大を起こさず、大きなテーブルの範囲集計は列指向の投影を読むため OLTP キャッシュ汚染を起こしません。
-* **アプリを壊さないアップグレード。** 安定版以降の `v1` API は追加のみを行い、既存のクライアントを壊しません。ディスク上のデータは過去のリリースから自動で移行され、`osmia finalize` を実行するまで安全に巻き戻せます（[互換性](docs/design/operations.ja.md#互換性)）。
+* **アプリを壊さないアップグレード。** 安定版以降の `v1` API は追加のみを行い、既存のクライアントを壊しません。過去のリリースからのディスク上のデータ自動移行、巻き戻し可能な互換モード、`osmia finalize` は未実装です（[互換性](docs/design/operations.ja.md#互換性)）。
 * **プログラムで分岐しやすいエラー。** すべてのエラーが安定した理由コードと構造化されたメタデータを持つため、アプリ側でエラーメッセージの文面をパースする必要がありません。
 
 ## どう検証しているか
@@ -375,7 +396,24 @@ OsmiaDB は、自動で確かめる手段がない保証を仕様に入れませ
 
 ## 開発状況
 
-OsmiaDB は現在も活発に開発中であり、まだ安定版をリリースしていません。全体の計画と最新の進捗は、[ロードマップ](docs/roadmap.ja.md)と [GitHub Milestones](https://github.com/osmiadb/osmia/milestones) で確認できます。
+OsmiaDB は活発に開発中であり、安定版のリリースはありません。全体の計画と最新の進捗は、[ロードマップ](docs/roadmap.ja.md)と [GitHub Milestones](https://github.com/osmiadb/osmia/milestones) で確認できます。
+
+現在の `osmia` バイナリは、サーバー（`--config`、`--data-dir`、`--listen`、`--tls-cert`、`--tls-key`、`--insecure`、`--auth`、`--admin-token`、`--log-level`、`--backup-url`、`--backup-retention`、`--in-memory`、`--quiesce`）および CLI コマンドの `sql`、`jobs`、`jobs wait`、`dlq redrive`、`dlq delete`、`restore`、`clone`、`create-admin-token`、`ready`、`auth keygen`、`auth sync`、`help` を実装しています。
+
+このページに書かれた機能のうち、現在のバイナリで未実装のものは次のとおりです。
+
+* `osmia migrate`（`up`、`status`、`diff`、`new`、`rebase`、`validate`）
+* `osmia schema inspect`
+* `osmia export` と `osmia import`
+* `osmia query check`
+* `osmia finalize`（および巻き戻し可能な互換モードのアップグレード）
+* `osmia status`
+* `osmia upgrade-check`
+* 高可用性と水平スケール：レプリケーション、自動フェイルオーバー、シャードの自動分割と再配置、複数ノード間のリクエスト転送、`ALTER CLUSTER`（`PIN TENANT` を含む）、`osmia cluster` サブコマンド、`--node-id`、`--raft-*` フラグ
+* `system.cluster` ビューと `system.shards` ビュー
+* 公式の Agent Skill
+
+公式 SDK（`osmiadb/osmia-go` ほか言語別パッケージ）は非公開です。
 
 ## ドキュメント
 

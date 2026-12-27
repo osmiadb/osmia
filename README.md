@@ -21,10 +21,10 @@
 
 **Your database, job queue, and scheduler — built for multi-tenant apps.**
 
-Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, queues, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary — with official migrations, backups, and SDKs built in — and scale out just by adding servers.
+Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, queues, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary with built-in backups; migrations, official SDKs, and scale-out are listed in [Status](#status).
 
 > [!WARNING]
-> OsmiaDB is under active development and has no stable release yet. Until the first stable release, the design, SQL, and APIs can change. See [Status](#status) and the [roadmap](docs/roadmap.ja.md).
+> OsmiaDB is under active development and has no stable release. Until the first stable release, the design, SQL, and APIs can change. See [Status](#status) for features described on this page that are not implemented, and the [roadmap](docs/roadmap.ja.md) for the plan.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-en-dark.svg">
@@ -34,17 +34,17 @@ Save data, publish events, and schedule future work in one atomic transaction. D
 
 ## What disappears from your stack
 
-OsmiaDB replaces both sprawling external middleware and queues or history bolted onto mutable tables in a single-primary database. It handles state, history, and async work in one engine, backed by dedicated KV, columnar, and stream stores that shard automatically by tenant.
+OsmiaDB replaces both sprawling external middleware and queues or history bolted onto mutable tables in a single-primary database. It handles state, history, and async work in one engine, backed by dedicated KV, columnar, and stream stores (automatic sharding by tenant is not implemented).
 
 | Plumbing you usually maintain | Built into OsmiaDB |
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, row/column `TTL`, and `ON DELETE EMIT INTO` for cleanup outside the database |
-| `WHERE tenant_id = $tenant_id`, fair event scheduling, and manual sharding | `TENANT KEY` isolation, fair delivery and Stream/Queue limits per tenant, and automatic sharding |
+| `WHERE tenant_id = $tenant_id`, fair event scheduling, and manual sharding | `TENANT KEY` isolation, fair delivery and Stream/Queue limits per tenant, and automatic sharding (not implemented) |
 | Separate analytics DB for in-app dashboards and audit logs | Plain tables with an automatic internal columnar projection for fast range aggregates |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
 | Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE`, combined automatically at read time |
-| Third-party migration tools, backup sidecars, and `sleep` tests | One `osmia` binary with `osmia migrate`, S3 backups, and a virtual clock |
+| Third-party migration tools, backup sidecars, and `sleep` tests | One `osmia` binary with `osmia migrate` (not implemented), S3 backups, and a virtual clock |
 
 ## Core building blocks
 
@@ -87,7 +87,6 @@ CREATE TABLE tasks (
   title      STRING,
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
-  ...
   PRIMARY KEY (id),
   LINK project (project_id) TO projects, -- declared link for . traversal (add ENFORCED for FK check)
   UNIQUE (number),
@@ -143,18 +142,18 @@ CREATE SCHEDULE daily_digest WITH (
 
 ### 2. Save data, emit events, and process jobs in one transaction
 
-When your app creates a task, it saves the row, emits an event, and schedules a 7-day reminder in one transaction. All three commit together, or none of them do. The transaction is scoped to `tenant_42`, so it cannot touch any other tenant's data.
+When your app creates a task, it saves the row, emits an event, and schedules a 7-day reminder in one transaction. All three commit together, or none of them do. The transaction is scoped to `tenant_42`, so it cannot touch any other tenant's data. Pass named parameters with `-p` in `osmia sql` (for example, `-p "project_id=UUID '...'" -p "task_id=UUID '...'" -p "title='Write docs'"`).
 
 ```sql
 BEGIN FOR TENANT workspace_id 'tenant_42';
-  INSERT INTO tasks (project_id, title) VALUES ($project_id, $title);
+  INSERT INTO tasks (id, project_id, title) VALUES ($task_id, $project_id, $title);
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
     VISIBLE AFTER INTERVAL '7 days';
 COMMIT;
 ```
 
-Background workers get the same guarantee when consuming events. A worker updates the tenant's data, records an activity row, and marks the received event done (`ACK`) in the same commit. If anything fails, nothing is written and the event retries automatically.
+Background workers get the same guarantee when consuming events. A worker updates the tenant's data, records an activity row, and marks the received event done (`ACK`) in the same commit. If anything fails, nothing is written and the event retries automatically. Pass `$task_id` and the delivery's `$receipt` with `-p` when running this block in `osmia sql`.
 
 ```sql
 BEGIN FOR TENANT workspace_id 'tenant_42';
@@ -204,13 +203,31 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 Retention can follow links, so updating one row of a pricing plan changes how long every tenant on that plan keeps its rows. Cleanup outside the database works the same for a manual `DELETE` and for an expired row:
 
 ```sql
+CREATE TABLE plans (
+  id        STRING,
+  files_for INTERVAL,
+  PRIMARY KEY (id)
+) SHARED;
+
+CREATE TABLE workspaces (
+  tenant_id workspace_id,
+  id        workspace_id,
+  plan_id   STRING,
+  PRIMARY KEY (id),
+  LINK plan (plan_id) TO plans
+) TENANT KEY (tenant_id);
+
+CREATE QUEUE delete_blob (
+  tenant_id  workspace_id,
+  object_key STRING
+) TENANT KEY (tenant_id);
+
 CREATE TABLE attachments (
   tenant_id    workspace_id,
   id           UUID DEFAULT uuidv7(),
   object_key   STRING,
   created_at   TIMESTAMP DEFAULT NOW(),
   confirmed_at Nullable(TIMESTAMP),
-  ...
   PRIMARY KEY (id),
   LINK workspace (tenant_id) TO workspaces,
   TTL (
@@ -219,7 +236,7 @@ CREATE TABLE attachments (
       ELSE confirmed_at + workspace.plan.files_for  -- retention follows the tenant's plan
     END
   ),
-  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- forwarded to a global Queue; deleted after --backup-retention
+  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- tenant Queue; forward to a global Queue and delete after --backup-retention
 ) TENANT KEY (tenant_id);
 ```
 
@@ -229,16 +246,16 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 
 ### One binary, zero configuration
 
-* **Everything in `osmia`.** The server, interactive SQL shell, migration engine, data export and import, backup restore, DLQ tools, and cluster admin commands live in one binary.
+* **Everything in `osmia`.** The server, interactive SQL shell, backup restore, instance clone, and DLQ tools live in one binary. Migration, data export and import, and cluster admin commands are not implemented.
 * **Safe defaults out of the box.** Start with no config file. OsmiaDB sizes its memory limit to 75% of the container limit on Linux, reloads TLS certificates automatically, and serves gRPC, HTTP/JSON, `/metrics`, `/healthz`, and `/readyz` on one port.
-* **Built-in backups and safe upgrades.** Stream continuous backups to S3-compatible storage and restore with `osmia restore`. Upgrades start in compatibility mode so you can roll back safely until you run `osmia finalize`.
-* **Built-in observability.** Inspect tables, streams, queues, consumer lag, schedules, running queries, and cluster state through `system.*` views and Prometheus metrics.
+* **Built-in backups and safe upgrades.** Stream continuous backups to S3-compatible storage and restore with `osmia restore`. Rollback-safe upgrades and `osmia finalize` are not implemented.
+* **Built-in observability.** Inspect tables, streams, queues, consumer lag, schedules, and running queries through `system.*` views and Prometheus metrics. The `system.cluster` and `system.shards` views are not implemented.
 
-### Official migrations, official SDK, and fast tests
+### Official migrations (not implemented), official SDK (not publicly available), and fast tests
 
-* **Declarative schema migrations.** Edit `schema.sql`, generate a migration with `osmia migrate diff`, verify it in CI with `osmia migrate validate`, and apply it with `osmia migrate up`. Diff and validation run the real engine in memory without starting a server.
-* **Static query verification and typed SDK codegen (`osmia query check`).** Write one declarative query with named `$param` parameters, `OPTIONAL` filters or `SET OPTIONAL` partial updates, and closed `ORDER BY SWITCH` branches; `osmia query check` statically proves types, OCC conflict bounds, key-ordered pagination, Stream subscriptions, and `ROLE` / `TENANT` privileges against `schema.sql` in memory and generates type-safe SDK wrappers.
-* **Official SDKs (`osmiadb/osmia-go`, `osmiadb` packages).** Per-language official SDKs include automatic idempotency keys, jittered retries, consumer flow control, automatic lease extension for long-running jobs, and graceful shutdown out of the box.
+* **Declarative schema migrations (not implemented).** Edit `schema.sql`, generate a migration with `osmia migrate diff`, verify it in CI with `osmia migrate validate`, and apply it with `osmia migrate up`. Diff and validation are designed to run the real engine in memory without starting a server.
+* **Static query verification and typed SDK codegen (`osmia query check`, not implemented).** Write one declarative query with named `$param` parameters, `OPTIONAL` filters or `SET OPTIONAL` partial updates, and closed `ORDER BY SWITCH` branches; `osmia query check` is designed to statically prove types, OCC conflict bounds, key-ordered pagination, Stream subscriptions, and `ROLE` / `TENANT` privileges against `schema.sql` in memory and generate type-safe SDK wrappers.
+* **Official SDKs (`osmiadb/osmia-go`, `osmiadb` packages, not publicly available).** Per-language official SDKs are designed to include automatic idempotency keys, jittered retries, consumer flow control, automatic lease extension for long-running jobs, and graceful shutdown out of the box.
 * **Instant tests for time-based workflows.** Start `osmia --in-memory` in integration tests and advance its virtual clock (`AdvanceClock`) to test 30-day reminders, schedules, TTLs, and retry timeouts in milliseconds.
 
 ### Simple, predictable queries and indexes
@@ -250,7 +267,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 ### Reliable background jobs built in
 
 * **Serial when order matters, parallel otherwise.** Attach an `ORDERING KEY` (such as an order ID) to process events for the same entity one at a time while keeping other entities running in parallel. You do not need external distributed locks.
-* **Built-in lease protection against duplicate runs.** Each delivery carries a lease that the official SDK extends automatically while your handler is running. If a worker stalls and its lease expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
+* **Built-in lease protection against duplicate runs.** Each delivery carries a lease that a client can extend with `EXTEND ON` while the handler is running (official SDKs are not publicly available). If a worker stalls and its lease expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
 * **Retries, DLQ management, and replay out of the box.** Failed events retry automatically with backoff and move to a dead letter queue after the retry limit. Inspect failures with standard SQL (`dead_letters()`), re-queue them with `REDRIVE` or `osmia dlq`, or replay a tenant's events from an earlier point with `SEEK`.
 
 ### Multi-tenancy built in from day one
@@ -266,28 +283,32 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 AI coding agents work best when the whole backend fits in context, isolated test environments spin up in moments, and the database itself blocks silent mistakes. OsmiaDB brings all three together out of the box.
 
 ```sh
-# Keep your main dev DB running, and clone it into a fresh in-memory server
-osmia --in-memory --listen 127.0.0.1:17600 &
-osmia export | osmia import --addr 127.0.0.1:17600
+# Build the binary and start a throwaway in-memory server
+go build ./cmd/osmia
+./osmia --in-memory --listen 127.0.0.1:17600 &
+OSMIA_PID=$!
 
-# Or pull just one buggy tenant from staging to reproduce and fix locally
-osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace_id:tenant_42 \
-  | osmia import --addr 127.0.0.1:17600
+# Wait until the server is ready, then apply schema.sql
+until ./osmia ready --addr 127.0.0.1:17600 >/dev/null 2>&1; do sleep 0.1; done
+./osmia sql --addr 127.0.0.1:17600 -f schema.sql
+
+# Stop the throwaway server (all in-memory data is discarded)
+kill "$OSMIA_PID"
 ```
 
-* **Clone your whole backend as easily as a frontend worktree.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, tables, rows, Streams, Queues, Consumers, Schedules, and applied migrations copy straight into a single-binary in-memory server without stopping your main dev DB, and vanish cleanly when you stop the process.
-* **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, non-tenant tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
+* **Spin up throwaway in-memory servers.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, `osmia --in-memory` starts a fresh single-binary server with tables, Streams, Queues, Consumers, and Schedules on its own port, and all data disappears when the process stops.
+* **Test time-based workflows in milliseconds with `AdvanceClock`.** On an `--in-memory` server, `TestService.AdvanceClock` advances the virtual clock so integration tests can verify 30-day reminders, schedules, TTLs, and retry timeouts without `sleep`.
 * **Even if an agent forgets `WHERE tenant_id = $tenant_id`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
-* **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, Streams, Queues, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
+* **One `schema.sql` fits your whole backend in context.** Tables, Streams, Queues, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs. An official Agent Skill is not implemented.
 * **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
-* **Millisecond feedback loops and a non-interactive CLI that never hangs.** `osmia migrate validate` checks migrations in memory without a server, and `AdvanceClock` tests 30-day reminders and TTLs in milliseconds without `sleep`. Every operation runs through the `osmia` CLI, which defaults to JSON output in non-TTY shells. `migrate diff` never hangs on prompts or guesses a `DROP`, and errors and logs never expose row values or secrets.
+* **Non-interactive CLI with structured JSON output and secret-free errors.** Commands that print results and take `--format`, such as `osmia sql`, default to JSON output in non-TTY shells, so scripts and agents do not need to scrape table formatting. Errors and logs never expose row values or secrets.
 
-## Start with one server, scale by adding nodes
+## Start with one server, scale by adding nodes (not implemented)
 
-* **Automatic sharding by tenant.** As your data and tenants grow, OsmiaDB automatically partitions, splits, and rebalances shards by tenant. Your application never thinks about shard keys, shard maps, or manual resharding.
-* **Scale just by adding nodes.** Start with 1 server. Grow to 3 servers for 3-way replication and automatic failover, then keep adding servers (4, 5, 6, ...) to scale throughput and storage. Once you have 3 or more nodes, you do not need an odd number of nodes.
-* **No load balancer required.** Connect your app directly to any node (or place a load balancer in front if you prefer). Every node routes each request to the right shard automatically.
-* **Isolate heavy tenants on demand.** If one large team or account outgrows shared shards, move them onto a dedicated shard with one command (`ALTER CLUSTER PIN TENANT workspace_id 'tenant_large'`) without changing a line of app code.
+* **Automatic sharding by tenant (not implemented).** As your data and tenants grow, OsmiaDB is designed to automatically partition, split, and rebalance shards by tenant. Your application never thinks about shard keys, shard maps, or manual resharding.
+* **Scale just by adding nodes (not implemented).** Start with 1 server. Grow to 3 servers for 3-way replication and automatic failover, then keep adding servers (4, 5, 6, ...) to scale throughput and storage. Once you have 3 or more nodes, you do not need an odd number of nodes.
+* **No load balancer required (not implemented).** Multi-node request routing is not implemented. In the design, you connect your app directly to any node (or place a load balancer in front if you prefer), and every node routes each request to the right shard automatically.
+* **Isolate heavy tenants on demand (not implemented).** `ALTER CLUSTER PIN TENANT` is not implemented. In the design, if one large team or account outgrows shared shards, you move it onto a dedicated shard with `ALTER CLUSTER PIN TENANT workspace_id 'tenant_large'` without changing a line of app code.
 
 ## Guarantees, trade-offs, and fit
 
@@ -319,7 +340,7 @@ Read the full rationale in [Design principles](docs/principles.ja.md) and [Non-g
 OsmiaDB fits any application where state, history, and background work belong to independent per-tenant boundaries — whether a tenant is a user, a workspace, a shop, an AI agent, or an organization:
 
 * **Consumer and personal apps (`tenant` = user or player).** Personal finance, habit or study trackers, game player state and timed events, and member portals. Millions of idle accounts cost nothing, and `PURGE TENANT` deletes an account cleanly in one statement.
-* **Workspaces and storefronts (`tenant` = workspace, project, or shop).** Collaborative tools, booking platforms, and creator storefronts. Each workspace or shop gets per-tenant numbering from 1, built-in activity history, and one-command shard isolation (`PIN TENANT`) as large teams grow.
+* **Workspaces and storefronts (`tenant` = workspace, project, or shop).** Collaborative tools, booking platforms, and creator storefronts. Each workspace or shop gets per-tenant numbering from 1 and built-in activity history; dedicated shard isolation (`PIN TENANT`) is not implemented.
 * **AI agent and automation backends (`tenant` = user, agent, or project).** Agent state and memory, tool-execution queues with retries and DLQs, self-scheduled timers (`VISIBLE AFTER` / `CANCEL`), trace history with row `TTL`, and fair event delivery with per-tenant delivery and Stream/Queue size limits.
 * **Business and team applications (`tenant` = company or organization).** Billing, CRM, HR, and operational workflows with strict tenant isolation from day one.
 
@@ -345,7 +366,7 @@ Here is what this structure means for you in production:
 * **Deterministic core above an isolated Environment.** Committed entries carry exact values, Storage applies them deterministically, and disk, clock, network, object storage, and randomness sit behind one isolated Environment layer at the bottom. That boundary makes real crash and I/O fault injection possible on the production engine and powers instant virtual-clock testing (`AdvanceClock`) in your own tests.
 * **Fast reads that stay out of the write path.** Snapshot reads go straight to Storage without passing through the Adjudicator or Journal.
 * **One transaction on the outside, three purpose-built stores on the inside.** When queues and history share mutable MVCC tables and B-tree indexes with app state, high-frequency `INSERT`, `UPDATE`, and `DELETE` cycles cause dead-tuple bloat, `VACUUM` pressure, and OLTP cache pollution. Heavy per-connection processes combined with polling or notification locks also make connection costs climb as workers scale. OsmiaDB commits state, history, and events atomically while storing rows in the KV Store, a columnar projection of large tables in the Columnar Store, and events in the Stream Store. Many workers share a single multiplexed gRPC connection with push delivery instead of polling. Consumed events drop by segment without bloating table indexes, and range aggregates over large tables read the columnar projection without polluting the OLTP cache.
-* **Upgrades without breaking your app.** Once stable, the `v1` API only adds new capabilities and never breaks existing clients. On-disk data migrates automatically from older releases, and upgrades stay rollback-safe until you run `osmia finalize` (see [Compatibility](docs/design/operations.ja.md#互換性)).
+* **Upgrades without breaking your app.** Once stable, the `v1` API only adds new capabilities and never breaks existing clients. Automatic on-disk migration from older releases, rollback-safe compatibility mode, and `osmia finalize` are not implemented (see [Compatibility](docs/design/operations.ja.md#互換性)).
 * **Errors your code can handle cleanly.** Every error carries a stable reason code and structured metadata, so your application never has to parse error message text.
 
 ## How OsmiaDB is verified
@@ -375,7 +396,24 @@ Relational databases are remarkably well-built, yet friction still remains betwe
 
 ## Status
 
-OsmiaDB is under active development and has no stable release yet. Check the [roadmap](docs/roadmap.ja.md) and [GitHub Milestones](https://github.com/osmiadb/osmia/milestones) for the full plan and live progress.
+OsmiaDB is under active development and has no stable release. Check the [roadmap](docs/roadmap.ja.md) and [GitHub Milestones](https://github.com/osmiadb/osmia/milestones) for the full plan and live progress.
+
+The current `osmia` binary implements the server (`--config`, `--data-dir`, `--listen`, `--tls-cert`, `--tls-key`, `--insecure`, `--auth`, `--admin-token`, `--log-level`, `--backup-url`, `--backup-retention`, `--in-memory`, `--quiesce`) and the CLI commands `sql`, `jobs`, `jobs wait`, `dlq redrive`, `dlq delete`, `restore`, `clone`, `create-admin-token`, `ready`, `auth keygen`, `auth sync`, and `help`.
+
+The following features described on this page are not implemented in the current binary:
+
+* `osmia migrate` (`up`, `status`, `diff`, `new`, `rebase`, `validate`)
+* `osmia schema inspect`
+* `osmia export` and `osmia import`
+* `osmia query check`
+* `osmia finalize` (and rollback-safe compatibility-mode upgrades)
+* `osmia status`
+* `osmia upgrade-check`
+* High availability and horizontal scaling: replication, automatic failover, automatic shard splitting and rebalancing, multi-node request routing, `ALTER CLUSTER` (including `PIN TENANT`), `osmia cluster` subcommands, `--node-id`, and `--raft-*` flags
+* `system.cluster` and `system.shards` views
+* Official Agent Skill
+
+Official SDKs (`osmiadb/osmia-go` and other language packages) are not publicly available.
 
 ## Documentation
 

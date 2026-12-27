@@ -6,6 +6,28 @@
 
 このファイルでは、「Milestone」は[ロードマップ](docs/roadmap.ja.md)の Milestone を指す。「GitHub Milestone」は、GitHub の機能を指す。
 
+## 手元での build と検査
+
+この節は、[README.ja.md](README.ja.md#コントリビュート) のコード貢献の方針を変えない。
+
+前提条件は次のとおりである。
+
+* [`go.mod`](go.mod) の `toolchain` 行に一致するバージョンの Go。
+* 固定されたリンターの導入とリポジトリのタスク実行に使う [`mise`](https://mise.jdx.dev/)。
+* `-race` 付きでテストを実行するときに使う C コンパイラ。
+
+```sh
+git clone https://github.com/osmiadb/osmia.git
+cd osmia
+mise trust
+mise install
+go build ./cmd/osmia
+mise run gate
+mise run test -- -tags osmiatest ./internal/cli
+```
+
+適合テストを実行するには、`mise run test -- -tags osmiatest -count=1 -timeout 20m ./test/conformance` を実行する。pull request で実行する検査の全体は、[`.github/workflows/ci.yml`](.github/workflows/ci.yml) を参照する。
+
 ## GitHub Milestone
 
 ### 役割

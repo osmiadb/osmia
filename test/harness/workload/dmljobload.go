@@ -56,7 +56,7 @@ type DMLJobStepSpec struct {
 	TargetJobID   opt.Val[string]
 }
 
-// DMLJobConfig configures PlanDMLJobOp and NewDMLJobLoad.
+// DMLJobConfig configures PlanDMLJobOp and DMLJobPlan.
 type DMLJobConfig struct {
 	GlobalTable  string
 	SourceTable  string
@@ -218,18 +218,19 @@ func DMLJobDropCascadeWitness(table, tenant string) (createSQL, seedSQL, startSQ
 	return createSQL, seedSQL, startSQL, dropSQL
 }
 
-// NewDMLJobLoad returns a deterministic sequence exercising single-tenant,
-// global, and cross-tenant DML jobs, ON DELETE hooks, INSERT ... SELECT,
-// PAUSE/RESUME/KILL, and > 512 B columns.
-func NewDMLJobLoad(cfg DMLJobConfig) []DMLJobStepSpec {
+// DMLJobPlan returns a compact deterministic sequence exercising
+// single-tenant, global, and cross-tenant DML jobs, ON DELETE hooks,
+// INSERT ... SELECT, PAUSE/RESUME/KILL, and > 512 B columns.
+func DMLJobPlan(cfg DMLJobConfig) []DMLJobStepSpec {
 	return []DMLJobStepSpec{
 		PlanDMLJobOp(DMLJobOpGlobalUpdate, cfg),
 		PlanDMLJobOp(DMLJobOpGlobalInsertSelect, cfg),
 		PlanDMLJobOp(DMLJobOpGlobalDeleteWithHook, cfg),
 		PlanDMLJobOp(DMLJobOpSingleTenantUpdate, cfg),
-		PlanDMLJobOp(DMLJobOpCrossTenantUpdate, cfg),
 		PlanDMLJobOp(DMLJobOpPause, cfg),
 		PlanDMLJobOp(DMLJobOpResume, cfg),
+		PlanDMLJobOp(DMLJobOpSingleTenantUpdate, cfg),
 		PlanDMLJobOp(DMLJobOpKill, cfg),
+		PlanDMLJobOp(DMLJobOpCrossTenantUpdate, cfg),
 	}
 }

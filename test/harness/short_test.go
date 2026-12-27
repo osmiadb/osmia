@@ -402,6 +402,9 @@ func TestShortRun(t *testing.T) {
 		if missing := all.Missing(check.JobCompletionSceneNames()); len(missing) > 0 {
 			t.Errorf("Job completion scenes %v did not happen in the short run", missing)
 		}
+		if missing := all.Missing(check.DMLJobSceneNames()); len(missing) > 0 {
+			t.Errorf("DML job scenes %v did not happen in the short run", missing)
+		}
 	}
 	if testport.Enabled && *seedFlag == "" {
 		checkShortRunScenes(t, servers, all)
@@ -440,6 +443,11 @@ func shortRunMergedProblems(size harness.Size, merged *shortMergedReport) []stri
 	all := check.Scenes{}
 	all.Add(merged.total)
 	all.Add(merged.faults.Scenes)
+	if testport.Enabled {
+		if missing := all.Missing(check.DMLJobSceneNames()); len(missing) > 0 {
+			problems = append(problems, fmt.Sprintf("DML job scenes %v did not happen in the short run", missing))
+		}
+	}
 	problems = append(problems, shortRunSceneProblems(merged.servers, all)...)
 	return problems
 }

@@ -3,7 +3,6 @@
 package harness
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"testing"
@@ -12,114 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
-
-func dmlTenantKeyProto(id string) *osmiav1.TenantKey {
-	return &osmiav1.TenantKey{
-		Type: "h_tenant",
-		Id:   id,
-	}
-}
-
-func (e *jobEnv) startDMLJob(ctx context.Context, tenantID, sql string, params map[string]*osmiav1.Value) (ids.JobID, error) {
-	req := &osmiav1.StartJobRequest{
-		Sql:    sql,
-		Params: params,
-		Tag:    "dml.job",
-	}
-	if tenantID != "" {
-		req.Tenant = dmlTenantKeyProto(tenantID)
-	}
-	resp, err := e.client.db.StartJob(ctx, req)
-	if err != nil {
-		return ids.JobID{}, err
-	}
-	return ids.ParseJobID(resp.GetJobId())
-}
-
-func (e *jobEnv) controlDMLJob(ctx context.Context, tenantID string, action history.JobControlAction, jid ids.JobID) error {
-	req := &osmiav1.ControlJobRequest{
-		Sql: fmt.Sprintf("%s JOB '%s'", action, jid),
-	}
-	if tenantID != "" {
-		req.Tenant = dmlTenantKeyProto(tenantID)
-	}
-	_, err := e.client.db.ControlJob(ctx, req)
-	return err
-}
-
-func (e *jobEnv) waitDMLJobState(ctx context.Context, tenantID string, jid ids.JobID, want string) error {
-	sqlText := fmt.Sprintf("SELECT state FROM system.jobs WHERE id = '%s'", jid)
-	req := &osmiav1.QueryRequest{Sql: sqlText}
-	if tenantID != "" {
-		req.Tenant = dmlTenantKeyProto(tenantID)
-	}
-	var last string
-	for range jobPollTries {
-		stream, err := e.client.db.Query(ctx, req)
-		if err != nil {
-			return err
-		}
-		var rows []*osmiav1.Row
-		for {
-			part, rerr := stream.Receive()
-			if rerr != nil {
-				break
-			}
-			rows = append(rows, part.GetRows()...)
-		}
-		_ = stream.Close()
-		if len(rows) == 1 && len(rows[0].GetValues()) == 1 {
-			last = rows[0].GetValues()[0].GetStringValue()
-			if last == want {
-				return nil
-			}
-		}
-		<-clock.NewTimer(clock.Real{}, jobPollInterval).C()
-	}
-	return fmt.Errorf("DML job %s stayed in state %q, want %q", jid, last, want)
-}
-
-func (e *jobEnv) execCatalogSteps(ctx context.Context, steps []history.Step) error {
-	sqls := make([]string, len(steps))
-	for i, s := range steps {
-		sqls[i] = s.SQL
-	}
-	return e.execCatalog(ctx, sqls...)
-}
-
-func (e *jobEnv) execTenantTxSQL(ctx context.Context, tenantID string, sqls ...string) error {
-	steps := make([]history.Step, 0, len(sqls)+1)
-	steps = append(steps, workload.MarkerStepIn(tenantID, e.nextMarker()))
-	for _, s := range sqls {
-		steps = append(steps, history.Step{SQL: s})
-	}
-	txReq := history.ExecuteTxRequest{Steps: steps}
-	return sendM33TxRequest(ctx, e.client, e.life, history.Request{
-		EntryPoint: history.EntryGRPC,
-		Tenant:     opt.Some(tenantID),
-		Tag:        opt.Some("dml.job.tenant"),
-		Body:       txReq,
-	}, txReq, e.opRec, true)
-}
-
-func (e *jobEnv) execTxSteps(ctx context.Context, steps []history.Step) error {
-	all := make([]history.Step, 0, len(steps)+1)
-	all = append(all, workload.MarkerStep(e.nextMarker()))
-	all = append(all, steps...)
-	txReq := history.ExecuteTxRequest{Steps: all}
-	return sendM33TxRequest(ctx, e.client, e.life, history.Request{
-		EntryPoint: history.EntryGRPC,
-		Tag:        opt.None[string](),
-		Body:       txReq,
-	}, txReq, e.opRec, true)
-}
 
 func (e *jobEnv) waitInt64AtLeast(ctx context.Context, sqlText string, want int64) error {
 	var last int64
@@ -178,10 +74,7 @@ func TestRunFaultsDMLJobDropLastRow(t *testing.T) {
 				return err
 			}
 			spec := workload.PlanDMLJobOp(workload.DMLJobOpGlobalUpdate, workload.DMLJobConfig{})
-			params := map[string]*osmiav1.Value{
-				"p1": {Kind: &osmiav1.Value_BytesValue{BytesValue: bytes.Repeat([]byte("u"), workload.DMLJobLargeColBytes)}},
-			}
-			jid, err := e.startDMLJob(ctx, "", spec.SQL, params)
+			jid, err := e.startDMLJob(ctx, "", spec.SQL, dmlParamsProto(spec.Params))
 			if err != nil {
 				return err
 			}
@@ -275,100 +168,90 @@ func TestRunFaultsDMLJobDropCascadeSkipPausedKill(t *testing.T) {
 	})
 }
 
-// Clean end-to-end run of dmljobload covering global UPDATE (> 512 B external
+// Clean end-to-end run of DMLJobPlan covering global UPDATE (> 512 B external
 // cell + 0-match row), INSERT ... SELECT ON CONFLICT DO NOTHING, DELETE with
-// ON DELETE EMIT INTO hook, single-tenant PAUSE/RESUME, and cross-tenant UPDATE.
+// ON DELETE EMIT INTO hook, single-tenant PAUSE/RESUME and KILL, and
+// cross-tenant UPDATE.
 func TestDMLJobWorkloadEndToEnd(t *testing.T) {
 	NeedProcesses(t)
 	res, _, err := runJobScenario(Context(t), t.TempDir(), Seed(1), nil, func(ctx context.Context, e *jobEnv) error {
-		createSteps := workload.DMLJobCreateSteps()
-		createSteps = append([]history.Step{createSteps[0], {SQL: workload.CreateTenantMarkerTable}}, createSteps[1:]...)
-		if err := e.execCatalogSteps(ctx, createSteps); err != nil {
-			return err
-		}
-		if err := e.execTxSteps(ctx, workload.DMLJobSetupSteps()); err != nil {
-			return err
-		}
-		if err := e.execTenantTxSQL(ctx, "tenant-0",
-			fmt.Sprintf("INSERT INTO %s (g, id, n, big) VALUES ('tenant-0', 1, 10, X'%x'), ('tenant-0', 2, 0, X'%x')",
-				workload.DMLJobTenantTable,
-				bytes.Repeat([]byte("a"), workload.DMLJobLargeColBytes),
-				bytes.Repeat([]byte("b"), workload.DMLJobLargeColBytes),
-			),
-		); err != nil {
-			return err
-		}
-		if err := e.execTenantTxSQL(ctx, "tenant-1",
-			fmt.Sprintf("INSERT INTO %s (g, id, n, big) VALUES ('tenant-1', 1, 5, X'%x')",
-				workload.DMLJobTenantTable,
-				bytes.Repeat([]byte("c"), workload.DMLJobLargeColBytes),
-			),
-		); err != nil {
-			return err
-		}
-		cfg := workload.DMLJobConfig{Tenant: "tenant-0"}
-		upd := workload.PlanDMLJobOp(workload.DMLJobOpGlobalUpdate, cfg)
-		updID, err := e.startDMLJob(ctx, "", upd.SQL, map[string]*osmiav1.Value{
-			"p1": {Kind: &osmiav1.Value_BytesValue{BytesValue: bytes.Repeat([]byte("u"), workload.DMLJobLargeColBytes)}},
-		})
-		if err != nil {
-			return err
-		}
-		if err := e.waitDMLJobState(ctx, "", updID, "SUCCEEDED"); err != nil {
-			return err
-		}
-		ins := workload.PlanDMLJobOp(workload.DMLJobOpGlobalInsertSelect, cfg)
-		insID, err := e.startDMLJob(ctx, "", ins.SQL, nil)
-		if err != nil {
-			return err
-		}
-		if err := e.waitDMLJobState(ctx, "", insID, "SUCCEEDED"); err != nil {
-			return err
-		}
-		del := workload.PlanDMLJobOp(workload.DMLJobOpGlobalDeleteWithHook, cfg)
-		delID, err := e.startDMLJob(ctx, "", del.SQL, nil)
-		if err != nil {
-			return err
-		}
-		if err := e.waitDMLJobState(ctx, "", delID, "SUCCEEDED"); err != nil {
-			return err
-		}
-		if err := e.controlBackground(ctx, "PAUSE"); err != nil {
-			return err
-		}
-		tnUpd := workload.PlanDMLJobOp(workload.DMLJobOpSingleTenantUpdate, cfg)
-		tnID, err := e.startDMLJob(ctx, "tenant-0", tnUpd.SQL, map[string]*osmiav1.Value{
-			"p1": {Kind: &osmiav1.Value_BytesValue{BytesValue: bytes.Repeat([]byte("t"), workload.DMLJobLargeColBytes)}},
-		})
-		if err != nil {
-			return err
-		}
-		if err := e.controlDMLJob(ctx, "tenant-0", history.JobControlPause, tnID); err != nil {
-			return err
-		}
-		if err := e.waitDMLJobState(ctx, "tenant-0", tnID, "PAUSED"); err != nil {
-			return err
-		}
-		if err := e.controlDMLJob(ctx, "tenant-0", history.JobControlResume, tnID); err != nil {
-			return err
-		}
-		if err := e.controlBackground(ctx, "RESUME"); err != nil {
-			return err
-		}
-		if err := e.waitDMLJobState(ctx, "tenant-0", tnID, "SUCCEEDED"); err != nil {
-			return err
-		}
-		cross := workload.PlanDMLJobOp(workload.DMLJobOpCrossTenantUpdate, cfg)
-		crossID, err := e.startDMLJob(ctx, "", cross.SQL, nil)
-		if err != nil {
-			return err
-		}
-		return e.waitDMLJobState(ctx, "", crossID, "SUCCEEDED")
+		return e.execDMLJobPlan(ctx, "tenant-0", "tenant-1")
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(res.Violations) > 0 {
 		t.Fatalf("clean DML job workload reported violations (kept=%s): %+v", res.Kept, res.Violations)
+	}
+}
+
+// Real-server regression: 60 tenant transactions before a cross-tenant DML job
+// push Tenant Shard LSN well above Meta LSN and must produce zero false JB-3
+// violations.
+func TestDMLJobCrossTenantHighShardLSN(t *testing.T) {
+	NeedProcesses(t)
+	res, _, err := runJobScenario(Context(t), t.TempDir(), Seed(2), nil, func(ctx context.Context, e *jobEnv) error {
+		if err := e.execCatalog(ctx,
+			workload.CreateTenantType,
+			workload.CreateTenantMarkerTable,
+			"CREATE TABLE dml_high_lsn (g h_tenant, id INT64, n INT64, PRIMARY KEY (id)) TENANT KEY (g)",
+		); err != nil {
+			return err
+		}
+		if err := e.execTenantTxSQL(ctx, "tenant-0", "INSERT INTO dml_high_lsn (g, id, n) VALUES ('tenant-0', 1, 0), ('tenant-0', 2, 0)"); err != nil {
+			return err
+		}
+		for range 60 {
+			if err := e.execTenantTxSQL(ctx, "tenant-0", "UPDATE dml_high_lsn SET n = n + 1 WHERE id = 1"); err != nil {
+				return err
+			}
+		}
+		jid, err := e.startDMLJob(ctx, "", "START JOB CROSS TENANT UPDATE dml_high_lsn SET n = n + 1", nil)
+		if err != nil {
+			return err
+		}
+		return e.waitDMLJobState(ctx, "", jid, "SUCCEEDED")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Violations) > 0 {
+		t.Fatalf("cross-tenant high shard LSN violations (kept=%s): %+v", res.Kept, res.Violations)
+	}
+}
+
+// Real-server regression: uuidv7() and AUTO_INCREMENT INSERT ... SELECT DML
+// jobs must replay cleanly with zero false JB-2 violations.
+func TestDMLJobUUIDv7AndAutoIncrement(t *testing.T) {
+	NeedProcesses(t)
+	res, _, err := runJobScenario(Context(t), t.TempDir(), Seed(3), nil, func(ctx context.Context, e *jobEnv) error {
+		if err := e.execCatalog(ctx,
+			"CREATE TABLE dml_v_src (id INT64, n INT64, PRIMARY KEY (id))",
+			"CREATE TABLE dml_v_uuid (id INT64, u UUID, PRIMARY KEY (id))",
+			"CREATE TABLE dml_v_auto (id INT64 AUTO_INCREMENT, n INT64, PRIMARY KEY (id))",
+		); err != nil {
+			return err
+		}
+		if err := e.execTxSQL(ctx, "INSERT INTO dml_v_src (id, n) VALUES (1, 10), (2, 20), (3, 30)"); err != nil {
+			return err
+		}
+		uid, err := e.startDMLJob(ctx, "", "START JOB INSERT INTO dml_v_uuid (id, u) SELECT id, uuidv7() FROM dml_v_src", nil)
+		if err != nil {
+			return err
+		}
+		if err := e.waitDMLJobState(ctx, "", uid, "SUCCEEDED"); err != nil {
+			return err
+		}
+		aid, err := e.startDMLJob(ctx, "", "START JOB INSERT INTO dml_v_auto (n) SELECT n FROM dml_v_src", nil)
+		if err != nil {
+			return err
+		}
+		return e.waitDMLJobState(ctx, "", aid, "SUCCEEDED")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Violations) > 0 {
+		t.Fatalf("uuidv7/AUTO_INCREMENT DML job violations (kept=%s): %+v", res.Kept, res.Violations)
 	}
 }

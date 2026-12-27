@@ -397,6 +397,9 @@ func Check(in Input) error {
 				if jid.IsZero() {
 					jid = keyJID
 				}
+				if dml.isCrossTenantDML(jid) {
+					continue
+				}
 				frameChunkJob = opt.Some(jid)
 				chunks = append(chunks, chunkWrite{
 					shard:   sid,

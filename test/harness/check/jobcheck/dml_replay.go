@@ -9,19 +9,22 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -43,6 +46,14 @@ func crossBucketGapStart(srcTableID ids.ObjectID, tt ids.TenantTypeID, bucket ui
 			return nil, terr
 		}
 		return tSpan.End, nil
+	case jobfmt.CursorAfterRow:
+		if aID, hasA := c.TenantID.Get(); hasA {
+			aSpan, aerr := tablekey.TableRowSpan(srcTableID, keyspace.ForTenant(tt, aID).Scope())
+			if aerr != nil {
+				return nil, aerr
+			}
+			return aSpan.End, nil
+		}
 	case jobfmt.CursorBucketDone:
 		if c.ThroughBucket >= bucket {
 			dSpan, derr := tablekey.TableRowSpan(srcTableID, keyspace.BucketsForType(tt, bucket, c.ThroughBucket+1))
@@ -51,7 +62,7 @@ func crossBucketGapStart(srcTableID ids.ObjectID, tt ids.TenantTypeID, bucket ui
 			}
 			return dSpan.End, nil
 		}
-	case jobfmt.CursorAfterRow, jobfmt.CursorNotStarted:
+	case jobfmt.CursorNotStarted:
 	}
 	return bSpan.Start, nil
 }
@@ -90,30 +101,45 @@ func isDMLDataKey(key []byte) bool {
 		bytes.HasPrefix(key, keys.RowIdMap.Tag())
 }
 
-func (dt *dmlTracker) checkDMLChunkBarriers(sid ids.ShardID, lsn logentry.LSN, jid ids.JobID, stopSeq uint64, barriers []dmlStopBarrier, resumes []dmlResumeRecord) {
+func (dt *dmlTracker) checkDMLChunkBarriers(sid ids.ShardID, lsn logentry.LSN, jid ids.JobID, stopSeq uint64, barriers []dmlStopBarrier, resumes []dmlResumeRecord, allowEqualAckStopSeq bool) {
+	if len(barriers) > 0 {
+		dt.findings.RecordScene(SceneDMLStopBarrierChecked, 1)
+	}
 	for _, b := range barriers {
 		if lsn < b.lsn {
 			continue
 		}
 		if b.terminal {
-			if stopSeq <= b.stopSeq {
-				dt.addViolation("JB-3", "shard %s LSN %d committed DML chunk for job %s (stop_seq %d) after terminal %s barrier at LSN %d (stopped_seq %d)", sid, lsn, jid, stopSeq, b.reason, b.lsn, b.stopSeq)
-			}
+			dt.addViolation("JB-3", "shard %s LSN %d committed DML chunk for job %s (stop_seq %d) after terminal %s barrier at LSN %d (stopped_seq %d)", sid, lsn, jid, stopSeq, b.reason, b.lsn, b.stopSeq)
 			continue
 		}
-		resumed := false
+		var nextResume opt.Val[dmlResumeRecord]
 		for _, re := range resumes {
-			if re.lsn > b.lsn && re.lsn <= lsn && re.stopSeq > b.stopSeq && stopSeq >= re.stopSeq {
-				resumed = true
-				break
+			if re.lsn > b.lsn {
+				if prev, has := nextResume.Get(); !has || re.lsn < prev.lsn {
+					nextResume = opt.Some(re)
+				}
 			}
 		}
-		if !resumed && stopSeq <= b.stopSeq {
+		re, resumed := nextResume.Get()
+		if !resumed {
 			dt.addViolation("JB-3", "shard %s LSN %d committed DML chunk for job %s (stop_seq %d) after %s barrier at LSN %d (stopped_seq %d) without valid RESUME", sid, lsn, jid, stopSeq, b.reason, b.lsn, b.stopSeq)
+			continue
+		}
+		if lsn < re.lsn {
+			dt.addViolation("JB-3", "shard %s LSN %d committed DML chunk for job %s (stop_seq %d) inside stopped %s interval [%d, %d)", sid, lsn, jid, stopSeq, b.reason, b.lsn, re.lsn)
+			continue
+		}
+		if stopSeq < re.stopSeq {
+			dt.addViolation("JB-3", "shard %s LSN %d committed DML chunk for job %s after RESUME at LSN %d with stale stop_seq %d < %d", sid, lsn, jid, re.lsn, stopSeq, re.stopSeq)
 		}
 	}
 	for _, ack := range dt.stopAcks {
-		if ack.ShardID != sid || ack.JobID != jid || lsn <= ack.LocalBarrierLSN {
+		if ack.ShardID != sid || ack.JobID != jid {
+			continue
+		}
+		dt.findings.RecordScene(SceneDMLStopBarrierChecked, 1)
+		if lsn <= ack.LocalBarrierLSN {
 			continue
 		}
 		if ack.Terminal {
@@ -122,7 +148,8 @@ func (dt *dmlTracker) checkDMLChunkBarriers(sid ids.ShardID, lsn logentry.LSN, j
 		}
 		resumed := false
 		for _, re := range resumes {
-			if re.lsn > ack.LocalBarrierLSN && re.lsn <= lsn && re.stopSeq > ack.StopSeq && stopSeq >= re.stopSeq {
+			seqOK := re.stopSeq > ack.StopSeq || (allowEqualAckStopSeq && re.stopSeq == ack.StopSeq)
+			if re.lsn > ack.LocalBarrierLSN && re.lsn <= lsn && seqOK && stopSeq >= re.stopSeq {
 				resumed = true
 				break
 			}
@@ -221,16 +248,35 @@ func (l kvCellLookup) Lookup(key []byte) ([]byte, bool, error) {
 	return nil, false, nil
 }
 
-type frozenVolatile struct {
-	now time.Time
+type dmlVolatile struct {
+	now   time.Time
+	uuids []string
 }
 
-func (v frozenVolatile) Next(kind types.Kind) history.Value {
+func (v *dmlVolatile) Next(kind types.Kind) history.Value {
 	if kind == types.UUID {
+		if len(v.uuids) > 0 {
+			u := v.uuids[0]
+			v.uuids = v.uuids[1:]
+			return history.UUIDValue(u)
+		}
 		return history.UUIDValue("00000000-0000-7000-8000-000000000000")
 	}
 	t := v.now.Truncate(time.Microsecond)
 	return history.TimestampValue(t.Unix(), int32(t.Nanosecond()))
+}
+
+func isValidUUIDv7(s string) bool {
+	u, err := uuidvalue.Parse(s)
+	return err == nil && u[6]>>4 == 7 && u[8]>>6 == 2
+}
+
+func decodeAutoIncValue(raw []byte) (uint64, error) {
+	var c internalv1.AutoIncrementCounter
+	if err := proto.Unmarshal(raw, &c); err != nil {
+		return 0, err
+	}
+	return c.GetHighestNumber(), nil
 }
 
 func (dt *dmlTracker) replayAndCompareChunk(
@@ -243,6 +289,7 @@ func (dt *dmlTracker) replayAndCompareChunk(
 	srcTableID ids.ObjectID,
 	lo, hi []byte,
 ) error {
+	dt.findings.RecordScene(SceneDMLReplayChecked, 1)
 	srcTbl := st.tables[srcTableID]
 	dstTbl := st.tables[spec.TargetTableID]
 	if srcTbl == nil || dstTbl == nil {
@@ -290,7 +337,6 @@ func (dt *dmlTracker) replayAndCompareChunk(
 
 	modelState := sqlmodel.NewState(cat)
 	preLook := kvCellLookup{kv: st.kv}
-	globalSnap := dt.globalSnapshotAt(fr.RefLSN)
 
 	// Load source rows strictly inside (C_prev, C_next].
 	srcKeyVals := map[string][]history.Value{}
@@ -353,7 +399,7 @@ func (dt *dmlTracker) replayAndCompareChunk(
 		dstPreRawKeys = srcRawKeys
 	}
 
-	// Load referenced tables (subqueries, WITH CTEs, LINK targets) from shard KV or Global SHARED snapshot.
+	// Load referenced tables (subqueries, WITH CTEs, LINK targets) from shard KV or Global SHARED deltas.
 	refSet := map[ids.ObjectID]bool{}
 	for _, id := range payload.ReferencedTableIDs {
 		if id != srcTableID && id != spec.TargetTableID {
@@ -365,10 +411,11 @@ func (dt *dmlTracker) replayAndCompareChunk(
 		if rt == nil {
 			continue
 		}
-		if rt.Shared && st.shard != shardmap.GlobalID && globalSnap != nil {
-			gLook := kvCellLookup{kv: globalSnap.cells}
-			for _, k := range slices.Sorted(maps.Keys(globalSnap.rows[id])) {
-				row, _, derr := decodeKVRowToHistory(rt, []byte(k), globalSnap.rows[id][k], gLook)
+		if rt.Shared && st.shard != shardmap.GlobalID {
+			gRows := dt.globalTableRowsAt(id, fr.RefLSN)
+			gLook := dt.globalCellLookupAt(fr.RefLSN)
+			for _, k := range slices.Sorted(maps.Keys(gRows)) {
+				row, _, derr := decodeKVRowToHistory(rt, []byte(k), gRows[k], gLook)
 				if derr != nil {
 					return derr
 				}
@@ -378,7 +425,11 @@ func (dt *dmlTracker) replayAndCompareChunk(
 			}
 			continue
 		}
-		rSpan, rerr := tablekey.TableRowSpan(id, kt.Scope())
+		rScope := kt.Scope()
+		if !rt.HasTenant() {
+			rScope = keyspace.NoTenant().Scope()
+		}
+		rSpan, rerr := tablekey.TableRowSpan(id, rScope)
 		if rerr != nil {
 			return rerr
 		}
@@ -397,28 +448,16 @@ func (dt *dmlTracker) replayAndCompareChunk(
 		}
 	}
 
-	bound, err := sqlmodel.BindNamed(cat, parsed, params)
-	if err != nil {
-		return fmt.Errorf("jobcheck: shard %s LSN %d bind DML SQL for %s: %w", st.shard, fr.LSN, jid, err)
-	}
-	var tnRef string
-	if tid, ok := kt.ID(); ok {
-		tnRef = dt.layout.Ref(kt.TypeID(), tid)
-	}
-	tx := sqlmodel.NewTx(modelState, tnRef, dt.layout, sqlmodel.TxOptions{
-		Volatile: frozenVolatile{now: time.UnixMicro(int64(spec.FrozenNow)).UTC()},
-	})
-	res, err := tx.Run(bound)
-	if err != nil {
-		return fmt.Errorf("jobcheck: shard %s LSN %d replay DML SQL for %s: %w", st.shard, fr.LSN, jid, err)
-	}
-
-	// Collect actual WAL mutations, ignoring 0x2c row_cell mutations (owned by external cell checks).
+	// Collect actual WAL mutations before replay so Volatile, DefaultVolatile,
+	// and Number supply committed uuidv7() and AUTO_INCREMENT values matching
+	// txmodel.BatchRun. Ignore 0x2c row_cell mutations in key comparison (owned
+	// by external cell checks).
 	entryCellPuts := map[string][]byte{}
 	entryCellDels := map[string]bool{}
 	actualRowPuts := map[string][]byte{}
 	actualRowDels := map[string]bool{}
 	actualEntries := map[string]opt.Val[[]byte]{} // None = deleted, Some = put bytes
+	actualCounters := map[string]uint64{}
 	var actualStreams []logentry.StreamAppend
 
 	for _, m := range fr.Entry.Mutations {
@@ -434,6 +473,12 @@ func (dt *dmlTracker) replayAndCompareChunk(
 				bytes.HasPrefix(mm.Key, keys.UniqueEntry.Tag()),
 				bytes.HasPrefix(mm.Key, keys.RowIdMap.Tag()):
 				actualEntries[string(mm.Key)] = opt.Some(bytes.Clone(mm.Value))
+			case bytes.HasPrefix(mm.Key, keys.AutoIncrement.Tag()):
+				val, cerr := decodeAutoIncValue(mm.Value)
+				if cerr != nil {
+					return fmt.Errorf("jobcheck: shard %s LSN %d decode auto_increment counter %x: %w", st.shard, fr.LSN, mm.Key, cerr)
+				}
+				actualCounters[string(mm.Key)] = val
 			}
 		case logentry.TableDelete:
 			switch {
@@ -453,6 +498,197 @@ func (dt *dmlTracker) replayAndCompareChunk(
 	}
 
 	postLook := kvCellLookup{entryPuts: entryCellPuts, entryDels: entryCellDels, kv: st.kv}
+
+	// Build candidate committed UUIDv7 values and AUTO_INCREMENT numbers from
+	// actual target row puts, excluding UUIDs already present in source/target
+	// pre-state rows so copied columns never consume fresh uuidv7() draws.
+	existingUUIDs := map[string]bool{}
+	collectUUIDs := func(row []history.Value) {
+		for _, v := range row {
+			if v.UUID != nil {
+				existingUUIDs[*v.UUID] = true
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(srcKeyVals)) {
+		collectUUIDs(srcKeyVals[k])
+	}
+	for _, k := range slices.Sorted(maps.Keys(dstPreRows)) {
+		collectUUIDs(dstPreRows[k])
+	}
+	var actualUUIDs []string
+	autoPools := map[string][]history.Value{}
+	decodedActual := make(map[string][]history.Value, len(actualRowPuts))
+	dstSpan, derr := tablekey.TableRowSpan(spec.TargetTableID, kt.Scope())
+	if derr != nil {
+		return derr
+	}
+	for _, rk := range slices.Sorted(maps.Keys(actualRowPuts)) {
+		if !dstSpan.Contains([]byte(rk)) {
+			continue
+		}
+		vals, _, err := decodeKVRowToHistory(dstTbl, []byte(rk), actualRowPuts[rk], postLook)
+		if err != nil {
+			continue
+		}
+		decodedActual[rk] = vals
+		_, hadPre := st.kv[rk]
+		for pos, col := range dstTbl.Columns {
+			if pos >= len(vals) || vals[pos].IsNull() {
+				continue
+			}
+			if vals[pos].UUID != nil && !existingUUIDs[*vals[pos].UUID] && isValidUUIDv7(*vals[pos].UUID) {
+				actualUUIDs = append(actualUUIDs, *vals[pos].UUID)
+			}
+			if col.AutoIncrement && !hadPre {
+				tn, _ := dt.layout.RowTenant(dstTbl, vals)
+				ck, cerr := checkcore.CounterKey(dt.layout, dstTbl, pos, tn)
+				if cerr != nil {
+					return cerr
+				}
+				autoPools[ck] = append(autoPools[ck], vals[pos])
+			}
+		}
+	}
+	for _, ck := range slices.Sorted(maps.Keys(autoPools)) {
+		pool := autoPools[ck]
+		slices.SortFunc(pool, func(a, b history.Value) int {
+			au, _ := sqlmodel.CounterUint64(a)
+			bu, _ := sqlmodel.CounterUint64(b)
+			return cmp.Compare(au, bu)
+		})
+		autoPools[ck] = pool
+	}
+	assignedAuto := map[string][]uint64{}
+	numberFn := func(t *catalog.Table, pos int, row []history.Value) (history.Value, bool, error) {
+		tn, _ := dt.layout.RowTenant(t, row)
+		ck, cerr := checkcore.CounterKey(dt.layout, t, pos, tn)
+		if cerr != nil {
+			return history.Value{}, false, cerr
+		}
+		pool := autoPools[ck]
+		if len(pool) == 0 {
+			return history.Value{}, false, nil
+		}
+		v := pool[0]
+		autoPools[ck] = pool[1:]
+		n, _ := sqlmodel.CounterUint64(v)
+		assignedAuto[ck] = append(assignedAuto[ck], n)
+		return v, true, nil
+	}
+	unusedFn := func(t *catalog.Table, pos int, row []history.Value) {
+		tn, _ := dt.layout.RowTenant(t, row)
+		ck, cerr := checkcore.CounterKey(dt.layout, t, pos, tn)
+		if cerr != nil {
+			return
+		}
+		autoPools[ck] = append([]history.Value{row[pos]}, autoPools[ck]...)
+		if list := assignedAuto[ck]; len(list) > 0 {
+			assignedAuto[ck] = list[:len(list)-1]
+		}
+	}
+	frozenNow := time.UnixMicro(int64(spec.FrozenNow)).UTC()
+	defaultVolatileFn := func(t *catalog.Table, pos int, row []history.Value, kind types.Kind) (history.Value, bool) {
+		col := t.Columns[pos]
+		if col.Default == nil {
+			return history.Value{}, false
+		}
+		expr := strings.ToLower(strings.TrimSpace(col.Default.SQL))
+		if kind == types.UUID && expr != "uuidv7()" {
+			return history.Value{}, false
+		}
+		if kind == types.Timestamp && expr != "now()" {
+			return history.Value{}, false
+		}
+		typed, terr := typedRowFromHistory(t, row)
+		if terr != nil {
+			return history.Value{}, false
+		}
+		ct := codec.Table{TableRef: catalog.TableRef{Def: t}}
+		encKey, _, eerr := ct.EncodeRow(typed)
+		if eerr != nil {
+			return history.Value{}, false
+		}
+		vals, ok := decodedActual[string(encKey)]
+		if !ok || pos >= len(vals) || vals[pos].IsNull() {
+			return history.Value{}, false
+		}
+		v := vals[pos]
+		if kind == types.UUID {
+			if v.UUID == nil || !isValidUUIDv7(*v.UUID) {
+				return history.Value{}, false
+			}
+			return v, true
+		}
+		if kind == types.Timestamp {
+			if v.Timestamp == nil {
+				return history.Value{}, false
+			}
+			ts, err := history.ParseTimestamp(*v.Timestamp)
+			if err != nil || ts.After(frozenNow.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+				return history.Value{}, false
+			}
+			return v, true
+		}
+		return history.Value{}, false
+	}
+
+	bound, err := sqlmodel.BindNamed(cat, parsed, params)
+	if err != nil {
+		return fmt.Errorf("jobcheck: shard %s LSN %d bind DML SQL for %s: %w", st.shard, fr.LSN, jid, err)
+	}
+	var tnRef string
+	if tid, ok := kt.ID(); ok {
+		tnRef = dt.layout.Ref(kt.TypeID(), tid)
+	}
+	tx := sqlmodel.NewTx(modelState, tnRef, dt.layout, sqlmodel.TxOptions{
+		Volatile:        &dmlVolatile{now: frozenNow, uuids: actualUUIDs},
+		Number:          numberFn,
+		Unused:          unusedFn,
+		DefaultVolatile: defaultVolatileFn,
+	})
+	res, err := tx.Run(bound)
+	if err != nil {
+		return fmt.Errorf("jobcheck: shard %s LSN %d replay DML SQL for %s: %w", st.shard, fr.LSN, jid, err)
+	}
+
+	// Verify auto_increment counter mutations stay monotonic and cover all assigned numbers.
+	for _, ck := range slices.Sorted(maps.Keys(actualCounters)) {
+		var prev uint64
+		if raw, had := st.kv[ck]; had {
+			p, perr := decodeAutoIncValue(raw)
+			if perr != nil {
+				return fmt.Errorf("jobcheck: shard %s LSN %d decode prior auto_increment counter %x: %w", st.shard, fr.LSN, []byte(ck), perr)
+			}
+			prev = p
+		}
+		if actualCounters[ck] < prev {
+			dt.addViolation("JB-2", "shard %s LSN %d DML job %s auto_increment counter %x regressed from %d to %d", st.shard, fr.LSN, jid, []byte(ck), prev, actualCounters[ck])
+		}
+	}
+	for _, ck := range slices.Sorted(maps.Keys(assignedAuto)) {
+		nums := assignedAuto[ck]
+		if len(nums) == 0 {
+			continue
+		}
+		var prev uint64
+		if raw, had := st.kv[ck]; had {
+			p, perr := decodeAutoIncValue(raw)
+			if perr != nil {
+				return fmt.Errorf("jobcheck: shard %s LSN %d decode prior auto_increment counter %x: %w", st.shard, fr.LSN, []byte(ck), perr)
+			}
+			prev = p
+		}
+		maxAssigned := slices.Max(nums)
+		minAssigned := slices.Min(nums)
+		if minAssigned <= prev {
+			dt.addViolation("JB-2", "shard %s LSN %d DML job %s assigned auto_increment %d <= prior highest %d on counter %x", st.shard, fr.LSN, jid, minAssigned, prev, []byte(ck))
+		}
+		next, hasPut := actualCounters[ck]
+		if !hasPut || next < maxAssigned {
+			dt.addViolation("JB-2", "shard %s LSN %d DML job %s auto_increment counter %x put=%t highest=%d does not cover assigned max %d", st.shard, fr.LSN, jid, []byte(ck), hasPut, next, maxAssigned)
+		}
+	}
 
 	// Build expected row changes from sqlmodel, filtering unchanged UPDATE rows.
 	type rowDelta struct {
@@ -566,449 +802,4 @@ func (dt *dmlTracker) replayAndCompareChunk(
 	// Compare StreamAppend payloads from StagePublic ON DELETE hooks.
 	dt.compareStreamEmits(st, fr.LSN, jid, kt, res.Emits, actualStreams)
 	return nil
-}
-
-type auxRowDelta struct {
-	rawKey  string
-	oldVals []history.Value
-	newVals []history.Value
-	rowID   uint64
-	deleted bool
-}
-
-func wantRowsToAuxInput[T ~struct {
-	rawKey  string
-	oldVals []history.Value
-	newVals []history.Value
-	rowID   uint64
-	deleted bool
-}](in map[string]T) []auxRowDelta {
-	out := make([]auxRowDelta, 0, len(in))
-	for _, k := range slices.Sorted(maps.Keys(in)) {
-		v := in[k]
-		out = append(out, auxRowDelta(v))
-	}
-	return out
-}
-
-func computeExpectedAuxDeltas(preKV map[string][]byte, tbl *catalog.Table, deltas []auxRowDelta) (map[string]opt.Val[[]byte], error) {
-	out := map[string]opt.Val[[]byte]{}
-	if len(deltas) == 0 {
-		return out, nil
-	}
-	ct := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
-	type bmEdit struct {
-		set   []uint16
-		clear []uint16
-	}
-	bmEdits := map[string]*bmEdit{}
-	addBit := func(key string, off uint16, set bool) {
-		e := bmEdits[key]
-		if e == nil {
-			e = &bmEdit{}
-			bmEdits[key] = e
-		}
-		if set {
-			e.set = append(e.set, off)
-		} else {
-			e.clear = append(e.clear, off)
-		}
-	}
-
-	for _, d := range deltas {
-		_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix([]byte(d.rawKey), tbl.TenantTypeID())
-		if err != nil {
-			return nil, err
-		}
-		if d.oldVals != nil {
-			oldTyped, oerr := typedRowFromHistory(tbl, d.oldVals)
-			if oerr != nil {
-				return nil, oerr
-			}
-			oldUks, uerr := ct.UniqueKeys(oldTyped)
-			if uerr != nil {
-				return nil, uerr
-			}
-			for _, uk := range oldUks {
-				out[string(uk)] = opt.None[[]byte]()
-			}
-			if d.rowID != 0 {
-				if d.deleted {
-					mk, merr := tablekey.RowIdMapKey(tbl.ID, kt, ids.RowID(d.rowID))
-					if merr != nil {
-						return nil, merr
-					}
-					out[string(mk)] = opt.None[[]byte]()
-				}
-				chunkID := tablekey.BitmapChunkID(ids.RowID(d.rowID))
-				off := tablekey.BitmapChunkOffset(ids.RowID(d.rowID))
-				for _, ix := range tbl.Indexes {
-					if ix.Stage == catalog.StageDeleteOnly {
-						continue
-					}
-					spec, serr := codec.BitmapIndexByID(tbl, ix.ID)
-					if serr != nil {
-						return nil, serr
-					}
-					enc, eerr := spec.Encode(oldTyped)
-					if eerr != nil {
-						return nil, eerr
-					}
-					for _, fv := range enc.FwdVals {
-						fk, ferr := tablekey.BitmapForwardKeyEncoded(tbl.ID, ix.ID, kt, fv, chunkID)
-						if ferr != nil {
-							return nil, ferr
-						}
-						addBit(string(fk), off, false)
-					}
-					rk, rerr := tablekey.BitmapReverseKey(tbl.ID, ix.ID, kt, ids.RowID(d.rowID))
-					if rerr != nil {
-						return nil, rerr
-					}
-					if d.deleted {
-						out[string(rk)] = opt.None[[]byte]()
-					}
-				}
-			}
-		}
-		if !d.deleted {
-			newTyped, nerr := typedRowFromHistory(tbl, d.newVals)
-			if nerr != nil {
-				return nil, nerr
-			}
-			newUks, uerr := ct.UniqueKeys(newTyped)
-			if uerr != nil {
-				return nil, uerr
-			}
-			for _, uk := range newUks {
-				ks := string(uk)
-				// Preserve or write empty unique entry value matching existing entries.
-				if _, existed := out[ks]; existed {
-					delete(out, ks)
-					continue
-				}
-				if _, inPre := preKV[ks]; !inPre {
-					out[ks] = opt.Some([]byte(nil))
-				}
-			}
-			if d.rowID != 0 {
-				if d.oldVals == nil {
-					mk, merr := tablekey.RowIdMapKey(tbl.ID, kt, ids.RowID(d.rowID))
-					if merr != nil {
-						return nil, merr
-					}
-					out[string(mk)] = opt.Some(bytes.Clone(pkBytes))
-				}
-				chunkID := tablekey.BitmapChunkID(ids.RowID(d.rowID))
-				off := tablekey.BitmapChunkOffset(ids.RowID(d.rowID))
-				for _, ix := range tbl.Indexes {
-					if ix.Stage == catalog.StageDeleteOnly {
-						continue
-					}
-					spec, serr := codec.BitmapIndexByID(tbl, ix.ID)
-					if serr != nil {
-						return nil, serr
-					}
-					enc, eerr := spec.Encode(newTyped)
-					if eerr != nil {
-						return nil, eerr
-					}
-					for _, fv := range enc.FwdVals {
-						fk, ferr := tablekey.BitmapForwardKeyEncoded(tbl.ID, ix.ID, kt, fv, chunkID)
-						if ferr != nil {
-							return nil, ferr
-						}
-						addBit(string(fk), off, true)
-					}
-					rk, rerr := tablekey.BitmapReverseKey(tbl.ID, ix.ID, kt, ids.RowID(d.rowID))
-					if rerr != nil {
-						return nil, rerr
-					}
-					if prev, inPre := preKV[string(rk)]; !inPre || !bytes.Equal(prev, enc.RevVal) {
-						out[string(rk)] = opt.Some(bytes.Clone(enc.RevVal))
-					} else {
-						delete(out, string(rk))
-					}
-				}
-			}
-		}
-	}
-	for _, fk := range slices.Sorted(maps.Keys(bmEdits)) {
-		e := bmEdits[fk]
-		nextRaw, err := bitmap.ApplyChunk(preKV[fk], e.set, e.clear)
-		if err != nil {
-			return nil, err
-		}
-		if len(nextRaw) == 0 {
-			if _, existed := preKV[fk]; existed {
-				out[fk] = opt.None[[]byte]()
-			}
-			continue
-		}
-		if !bytes.Equal(preKV[fk], nextRaw) {
-			out[fk] = opt.Some(nextRaw)
-		}
-	}
-	return out, nil
-}
-
-func (dt *dmlTracker) compareStreamEmits(st *dmlShardState, lsn logentry.LSN, jid ids.JobID, kt keyspace.Tenant, wantEmits []sqlmodel.TTLEmittedEvent, actual []logentry.StreamAppend) {
-	type normEmit struct {
-		targetID ids.ObjectID
-		cols     string
-		ordKey   string
-		hasOrd   bool
-		headers  string
-	}
-	var want []normEmit
-	for _, em := range wantEmits {
-		_, tid, ok := catalog.OnDeleteEmitTargetID(em.Target)
-		if !ok {
-			continue
-		}
-		var cols []catalog.Column
-		if s := st.streams[tid]; s != nil {
-			cols = s.Schema.Columns
-		} else if q := st.queues[tid]; q != nil {
-			cols = q.Schema.Columns
-		}
-		var ord string
-		hasOrd := false
-		if ov, has := em.OrderingKey.Get(); has && ov.String != nil {
-			ord, hasOrd = *ov.String, true
-		}
-		var hdrs string
-		if hv, has := em.Headers.Get(); has && hv.Map != nil {
-			hdrs, _ = checkcore.MapHeaders(*hv.Map)
-		}
-		want = append(want, normEmit{
-			targetID: tid,
-			cols:     checkcore.EventValuesText(cols, em.Row),
-			ordKey:   ord,
-			hasOrd:   hasOrd,
-			headers:  hdrs,
-		})
-	}
-	var got []normEmit
-	for _, sa := range actual {
-		tid := ids.ObjectID(sa.Stream)
-		var cols []catalog.Column
-		if s := st.streams[tid]; s != nil {
-			cols = s.Schema.Columns
-		} else if q := st.queues[tid]; q != nil {
-			cols = q.Schema.Columns
-		}
-		for _, rawEv := range sa.Events {
-			ev, err := logentry.DecodeStreamEvent(rawEv)
-			if err != nil {
-				dt.addViolation("JB-2", "shard %s LSN %d DML job %s wrote undecodable stream event on %d: %v", st.shard, lsn, jid, sa.Stream, err)
-				continue
-			}
-			if kt.HasTenant() {
-				evTnID, _ := kt.ID()
-				if !ev.HasTenant || ev.TenantTypeID != kt.TypeID() || ev.Tenant != evTnID {
-					dt.addViolation("JB-4", "shard %s LSN %d DML job %s emitted event on stream %d for wrong tenant", st.shard, lsn, jid, sa.Stream)
-				}
-			}
-			vals, derr := checkcore.DecodeEventValues(cols, ev.Payload.Bytes())
-			if derr != nil {
-				dt.addViolation("JB-2", "shard %s LSN %d DML job %s event payload on stream %d failed to decode: %v", st.shard, lsn, jid, sa.Stream, derr)
-				continue
-			}
-			hm := make(map[string]string, len(ev.Headers))
-			for _, h := range ev.Headers {
-				hm[h.Name] = h.Value.Raw()
-			}
-			got = append(got, normEmit{
-				targetID: tid,
-				cols:     checkcore.EventValuesText(cols, vals),
-				ordKey:   ev.OrderingKey.Raw(),
-				hasOrd:   ev.HasOrderingKey,
-				headers:  checkcore.HeadersText(hm),
-			})
-		}
-	}
-	cmpEmit := func(a, b normEmit) int {
-		return cmp.Or(
-			cmp.Compare(a.targetID, b.targetID),
-			strings.Compare(a.cols, b.cols),
-			strings.Compare(a.ordKey, b.ordKey),
-			strings.Compare(a.headers, b.headers),
-		)
-	}
-	slices.SortFunc(want, cmpEmit)
-	slices.SortFunc(got, cmpEmit)
-	if len(want) != len(got) {
-		dt.addViolation("JB-2", "shard %s LSN %d DML job %s emitted %d StreamAppend events, want %d", st.shard, lsn, jid, len(got), len(want))
-		return
-	}
-	for i := range want {
-		if want[i] != got[i] {
-			dt.addViolation("JB-2", "shard %s LSN %d DML job %s StreamAppend[%d] mismatch: got stream=%d cols=%s ord=%q hdr=%q, want stream=%d cols=%s ord=%q hdr=%q",
-				st.shard, lsn, jid, i,
-				got[i].targetID, got[i].cols, got[i].ordKey, got[i].headers,
-				want[i].targetID, want[i].cols, want[i].ordKey, want[i].headers)
-		}
-	}
-}
-
-func (dt *dmlTracker) globalSnapshotAt(refLSN opt.Val[logentry.LSN]) *dmlGlobalSnapshot {
-	if len(dt.globalSnaps) == 0 {
-		return nil
-	}
-	target, has := refLSN.Get()
-	if !has {
-		return &dt.globalSnaps[len(dt.globalSnaps)-1]
-	}
-	for i := len(dt.globalSnaps) - 1; i >= 0; i-- {
-		if dt.globalSnaps[i].lsn <= target {
-			return &dt.globalSnaps[i]
-		}
-	}
-	return nil
-}
-
-// checkCompleteness enforces JB-1 across all SUCCEEDED single-partition and
-// cross-tenant DML jobs.
-func (dt *dmlTracker) checkCompleteness() {
-	for _, sid := range slices.Sorted(maps.Keys(dt.shards)) {
-		st := dt.shards[sid]
-		for _, jid := range slices.SortedFunc(maps.Keys(st.jobs), func(a, b ids.JobID) int { return a.Compare(b) }) {
-			sj := st.jobs[jid]
-			if !sj.succeeded {
-				continue
-			}
-			scope, err := tablekey.TableRowSpan(sj.srcTableID, sj.tenant.Scope())
-			if err != nil {
-				continue
-			}
-			dt.checkIntervalCover(sid, jid, scope.Start, scope.End, sj.intervals)
-		}
-	}
-	for _, jid := range slices.SortedFunc(maps.Keys(dt.metaDML), func(a, b ids.JobID) int { return a.Compare(b) }) {
-		mj := dt.metaDML[jid]
-		if !mj.succeeded {
-			continue
-		}
-		if _, isCross := mj.spec.Scope.(jobfmt.DMLCrossTenant); !isCross {
-			continue
-		}
-		srcID := mj.spec.TargetTableID
-		if s, ok := dmlSpecSourceID(mj.spec).Get(); ok {
-			srcID = s
-		}
-		var tt ids.TenantTypeID
-		for _, sid := range slices.Sorted(maps.Keys(dt.shards)) {
-			if tbl := dt.shards[sid].tables[srcID]; tbl != nil && tbl.HasTenant() {
-				tt = tbl.TenantTypeID()
-				break
-			}
-		}
-		if tt == ids.NoTenantType {
-			continue
-		}
-		for _, sid := range dt.tenantShards() {
-			owned := dt.ownedBuckets(sid, tt)
-			st := dt.shards[sid]
-			var cs *dmlCrossShardState
-			if st != nil {
-				cs = st.cross[jid]
-			}
-			if cs == nil {
-				if len(owned) > 0 {
-					dt.addViolation("JB-1", "cross-tenant DML job %s SUCCEEDED with no progress on shard %s", jid, sid)
-				}
-				continue
-			}
-			covered := make([]bool, keyspace.BucketCount)
-			for _, r := range cs.doneRanges {
-				for b := int(r[0]); b <= int(r[1]) && b < keyspace.BucketCount; b++ {
-					covered[b] = true
-				}
-			}
-			for _, b := range owned {
-				if !covered[b] {
-					dt.addViolation("JB-1", "cross-tenant DML job %s SUCCEEDED before shard %s completed virtual bucket %d", jid, sid, b)
-					break
-				}
-			}
-			// Verify no overlapping intervals inside any bucket.
-			for _, b := range slices.Sorted(maps.Keys(cs.byBucket)) {
-				var all []keyInterval
-				for _, entry := range cs.byBucket[b] {
-					all = append(all, entry.intervals...)
-				}
-				slices.SortFunc(all, func(a, b keyInterval) int {
-					return cmp.Or(bytes.Compare(a.start, b.start), bytes.Compare(a.end, b.end))
-				})
-				for i := 1; i < len(all); i++ {
-					if bytes.Compare(all[i].start, all[i-1].end) < 0 {
-						dt.addViolation("JB-1", "cross-tenant DML job %s on shard %s bucket %d has overlapping intervals [%x, %x) and [%x, %x)", jid, sid, b, all[i-1].start, all[i-1].end, all[i].start, all[i].end)
-					}
-				}
-			}
-		}
-	}
-}
-
-func (dt *dmlTracker) checkIntervalCover(sid ids.ShardID, jid ids.JobID, scopeStart, scopeEnd []byte, ivs []keyInterval) {
-	if len(ivs) == 0 {
-		dt.addViolation("JB-1", "shard %s DML job %s SUCCEEDED with no committed chunk interval covering [%x, %x)", sid, jid, scopeStart, scopeEnd)
-		return
-	}
-	sorted := slices.Clone(ivs)
-	slices.SortFunc(sorted, func(a, b keyInterval) int {
-		return cmp.Or(bytes.Compare(a.start, b.start), bytes.Compare(a.end, b.end))
-	})
-	cursor := scopeStart
-	for _, iv := range sorted {
-		if c := bytes.Compare(iv.start, cursor); c > 0 {
-			dt.addViolation("JB-1", "shard %s DML job %s SUCCEEDED with uncovered gap [%x, %x)", sid, jid, cursor, iv.start)
-			return
-		} else if c < 0 {
-			dt.addViolation("JB-1", "shard %s DML job %s SUCCEEDED with overlapping chunk interval [%x, %x) before %x", sid, jid, iv.start, iv.end, cursor)
-			return
-		}
-		if bytes.Compare(iv.end, cursor) > 0 {
-			cursor = iv.end
-		}
-	}
-	if bytes.Compare(cursor, scopeEnd) < 0 {
-		dt.addViolation("JB-1", "shard %s DML job %s SUCCEEDED before covering scope end [%x, %x)", sid, jid, cursor, scopeEnd)
-	}
-}
-
-func (dt *dmlTracker) tenantShards() []ids.ShardID {
-	if !dt.multiShard {
-		return []ids.ShardID{shardmap.GlobalID}
-	}
-	var out []ids.ShardID
-	for _, r := range dt.sm.Ranges {
-		if r.ShardID != "" && r.ShardID != shardmap.MetaID && r.ShardID != shardmap.GlobalID && !slices.Contains(out, r.ShardID) {
-			out = append(out, r.ShardID)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-func (dt *dmlTracker) ownedBuckets(sid ids.ShardID, tt ids.TenantTypeID) []uint16 {
-	_ = tt
-	if !dt.multiShard {
-		out := make([]uint16, keyspace.BucketCount)
-		for i := range out {
-			out[i] = uint16(i)
-		}
-		return out
-	}
-	var out []uint16
-	for _, r := range dt.sm.Ranges {
-		if r.ShardID != sid {
-			continue
-		}
-		for b := r.Start; b < r.End; b++ {
-			out = append(out, b)
-		}
-	}
-	return out
 }

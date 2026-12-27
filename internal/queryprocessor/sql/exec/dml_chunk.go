@@ -320,9 +320,9 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 	}
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
 	var (
-		removed     []rowwrite.Change
-		stagedEmits []stagedDeleteHookEmit
-		emitMarks   []int
+		removed       []rowwrite.Change
+		stagedEmits   []stagedDeleteHookEmit
+		lastEmitStart int
 	)
 	need := deleteNeed(p, t, env)
 	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
@@ -345,8 +345,10 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 				stagedEmits = append(stagedEmits, emits...)
 			}
 		}
+		if testport.Enabled {
+			lastEmitStart = emitStart
+		}
 		// A removal encodes no row, so the chunk does not hold the raw fields.
-		emitMarks = append(emitMarks, emitStart)
 		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), N: len(removed)})
 		return int64(size), emitBytes, int64(held) + emitBytes, nil
 	})
@@ -354,7 +356,7 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 		return DMLChunkResult{}, err
 	}
 	if len(removed) > 0 && testport.Enabled && testport.Defect(testport.DefectDMLChunkDropLastRow) {
-		stagedEmits = stagedEmits[:emitMarks[len(emitMarks)-1]]
+		stagedEmits = stagedEmits[:lastEmitStart]
 		removed = removed[:len(removed)-1]
 	}
 	if len(removed) > 0 {

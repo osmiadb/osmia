@@ -358,9 +358,9 @@ func (tx *Tx) run(b *Bound) (*Result, error) {
 				return nil, NotRunForm("an INSERT with ON CONFLICT or ON ROW ERROR SKIP whose input rows have no positions")
 			}
 			if !indexed {
-				n = -1
+				return tx.insertRowwise(qr, s, opt.None[int]())
 			}
-			return tx.insertRowwise(qr, s, n)
+			return tx.insertRowwise(qr, s, opt.Some(n))
 		}
 		return tx.insert(qr, s)
 	case *syntax.Update:
@@ -1107,15 +1107,15 @@ func linkVals(row []Value, pos []int) []Value {
 // links at its end. A row that took a number of an AUTO_INCREMENT column and
 // then failed leaves the number unused: the rows after it take the numbers
 // after it.
-func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, error) {
+func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n opt.Val[int]) (*Result, error) {
 	w := qr.b.write
 	t := w.def
 	tuples, err := tx.inputTuples(qr, s)
 	if err != nil {
 		return nil, err
 	}
-	if n >= 0 && len(tuples) != n {
-		return nil, fmt.Errorf("the INSERT has %d input rows, and its tuples are %d", n, len(tuples))
+	if want, ok := n.Get(); ok && len(tuples) != want {
+		return nil, fmt.Errorf("the INSERT has %d input rows, and its tuples are %d", want, len(tuples))
 	}
 	out := NewRowOutcomes(len(tuples), s.Returning != nil)
 	var matched, changed uint64

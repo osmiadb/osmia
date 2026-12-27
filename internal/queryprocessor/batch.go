@@ -144,8 +144,9 @@ func DataBatch(c auth.DataTxCap) BatchAuth { return dataBatchAuth{cap: c} }
 func CatalogBatch(c auth.CatalogTxCap) BatchAuth { return catalogBatchAuth{cap: c} }
 
 // Batch is a batch transaction: its statements, which run in their order.
-// A batch with ReadOnly or DryRun has no Key: the server refuses a key on it,
-// as such a batch commits nothing that a record could replay.
+// A batch with ReadOnly or DryRun, or a data batch whose statements all only
+// read (SELECT or EXPLAIN), has no Key: the server refuses a key on it, as
+// such a batch commits nothing that a record could replay.
 type Batch struct {
 	// Tenant is the tenant ID of the batch, or the zero ID for none.
 	Tenant tenant.Key
@@ -212,6 +213,9 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 			pages[i] = exec.PageRequest{Size: s.PageSize, Token: s.PageToken}
 		}
 		parsed[i] = ps
+	}
+	if !hasDDL && !b.ReadOnly && !b.DryRun && key != nil && queryOnlyBatch(parsed) {
+		return nil, TxMeta{}, errKeyedQueryOnlyBatch
 	}
 	if err := checkFencePlace(parsed, b.Fence); err != nil {
 		return nil, TxMeta{}, err

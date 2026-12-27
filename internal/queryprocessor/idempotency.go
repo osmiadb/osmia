@@ -5,14 +5,36 @@ import (
 	"crypto/sha256"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+// errKeyedQueryOnlyBatch rejects a data batch with an idempotency key or TTL
+// when every statement belongs to the query class (SELECT or EXPLAIN).
+var errKeyedQueryOnlyBatch = dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the batch has an idempotency key or TTL, and every statement only reads (SELECT or EXPLAIN); a transaction that commits nothing has no record to replay, so set read_only or leave out idempotency_key and idempotency_ttl"))
+
+// queryOnlyBatch reports whether every parsed statement belongs to the query
+// class (SELECT or EXPLAIN).
+func queryOnlyBatch(parsed []*syntax.Parsed) bool {
+	if len(parsed) == 0 {
+		return false
+	}
+	for _, ps := range parsed {
+		if ps.Statement.Kind().Class() != statements.Select.Class() {
+			return false
+		}
+	}
+	return true
+}
 
 // Idempotency is the idempotency key of a batch, and what the record of the
 // key holds of the request and of its response.

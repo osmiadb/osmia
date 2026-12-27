@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"maps"
@@ -82,10 +83,20 @@ func MakeHistoryID(seed byte) (ids.HistoryID, error) {
 	return ids.HistoryIDFromBytes(raw[:])
 }
 
+// MakeDestinationID returns a deterministic non-zero DestinationID tagged with
+// seed.
+func MakeDestinationID(seed byte) (backupfmt.DestinationID, error) {
+	var raw [backupfmt.DestinationIDSize]byte
+	raw[0] = 0xb1
+	raw[backupfmt.DestinationIDSize-1] = seed
+	return backupfmt.DestinationIDFromBytes(raw[:])
+}
+
 // Builder assembles an in-memory map of backup destination objects using
 // deterministic identifiers and backupfmt codecs.
 type Builder struct {
 	dbID    ids.DatabaseID
+	destID  opt.Val[backupfmt.DestinationID]
 	objs    map[string][]byte
 	itemSeq uint64
 	procSeq uint64
@@ -94,6 +105,7 @@ type Builder struct {
 }
 
 type objCounterKey struct {
+	dest  backupfmt.DestinationID
 	hist  backupfmt.HistoryRef
 	boot  backupfmt.CommitSeq
 	shard ids.ShardID
@@ -111,6 +123,18 @@ func New(dbID ids.DatabaseID) *Builder {
 
 // DBID returns the Builder's database ID.
 func (b *Builder) DBID() ids.DatabaseID { return b.dbID }
+
+// DestinationID returns the DestinationID derived from log item 1, if item 1
+// has been written.
+func (b *Builder) DestinationID() (backupfmt.DestinationID, bool) { return b.destID.Get() }
+
+func (b *Builder) requireDestinationID() (backupfmt.DestinationID, error) {
+	destID, ok := b.destID.Get()
+	if !ok {
+		return backupfmt.DestinationID{}, errors.New("archivetest: destination ID is not set; write log item 1 first")
+	}
+	return destID, nil
+}
 
 // Objects returns a deep copy of all objects written so far.
 func (b *Builder) Objects() map[string][]byte {
@@ -172,9 +196,39 @@ func (b *Builder) nextObjSeq(k objCounterKey) backupfmt.ObjectSeq {
 	return n
 }
 
-// PutLogItem encodes and stores item at log/<index>.
+// PutLogItem encodes and stores item under log/. Item 1 uses
+// backupfmt.FirstItemKey and records the Builder's DestinationID from
+// item.ItemID; later items use the recorded DestinationID.
 func (b *Builder) PutLogItem(index backupfmt.LogIndex, item backupfmt.Item) (backupfmt.ObjectKey, error) {
-	key, err := backupfmt.ItemKey(index)
+	if index == 0 {
+		return backupfmt.ObjectKey{}, errors.New("archivetest: log item index is 0")
+	}
+	if index == 1 {
+		payload, err := backupfmt.EncodeLogItem(item)
+		if err != nil {
+			return backupfmt.ObjectKey{}, err
+		}
+		key := backupfmt.FirstItemKey()
+		if err := b.PutEnvelope(key.String(), payload); err != nil {
+			return backupfmt.ObjectKey{}, err
+		}
+		b.destID = opt.Some(backupfmt.DestinationIDOf(item.ItemID()))
+		return key, nil
+	}
+	destID, err := b.requireDestinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, err
+	}
+	return b.PutLogItemFor(destID, index, item)
+}
+
+// PutLogItemFor encodes and stores item at index under destID without changing
+// the Builder's recorded DestinationID. Index must be at least 2.
+func (b *Builder) PutLogItemFor(destID backupfmt.DestinationID, index backupfmt.LogIndex, item backupfmt.Item) (backupfmt.ObjectKey, error) {
+	if index < 2 {
+		return backupfmt.ObjectKey{}, fmt.Errorf("archivetest: log item index %d must be at least 2", index)
+	}
+	key, err := backupfmt.ItemKey(index, destID)
 	if err != nil {
 		return backupfmt.ObjectKey{}, err
 	}
@@ -251,17 +305,33 @@ func (b *Builder) CloseHistory(
 	return err
 }
 
-// PutBaseFile uploads one content-addressed base file blob and returns its
-// BaseFile descriptor.
+// PutBaseFile uploads one content-addressed base file blob under the Builder's
+// DestinationID and returns its BaseFile descriptor.
 func (b *Builder) PutBaseFile(
 	h backupfmt.HistoryRef,
 	boot backupfmt.CommitSeq,
 	shard ids.ShardID,
 	spec FileSpec,
 ) (backupfmt.BaseFile, error) {
+	destID, err := b.requireDestinationID()
+	if err != nil {
+		return backupfmt.BaseFile{}, err
+	}
+	return b.PutBaseFileFor(destID, h, boot, shard, spec)
+}
+
+// PutBaseFileFor uploads one content-addressed base file blob under destID and
+// returns its BaseFile descriptor.
+func (b *Builder) PutBaseFileFor(
+	destID backupfmt.DestinationID,
+	h backupfmt.HistoryRef,
+	boot backupfmt.CommitSeq,
+	shard ids.ShardID,
+	spec FileSpec,
+) (backupfmt.BaseFile, error) {
 	sum := sha256.Sum256(spec.Data)
-	seq := b.nextObjSeq(objCounterKey{hist: h, boot: boot, shard: shard})
-	key, err := backupfmt.FileKey(h, boot, shard, seq, sum)
+	seq := b.nextObjSeq(objCounterKey{dest: destID, hist: h, boot: boot, shard: shard})
+	key, err := backupfmt.FileKey(destID, h, boot, shard, seq, sum)
 	if err != nil {
 		return backupfmt.BaseFile{}, err
 	}
@@ -277,9 +347,29 @@ func (b *Builder) PutBaseFile(
 	}, nil
 }
 
-// PutBase uploads files and their BaseManifest and returns the resulting
-// ShardBase.
+// PutBase uploads files and their BaseManifest under the Builder's
+// DestinationID and returns the resulting ShardBase.
 func (b *Builder) PutBase(
+	h backupfmt.HistoryRef,
+	boot backupfmt.CommitSeq,
+	shard ids.ShardID,
+	checkpointLSN logentry.LSN,
+	cutTime backupfmt.UnixNanos,
+	walFrom backupfmt.Place,
+	files []FileSpec,
+	takenAt backupfmt.UnixNanos,
+) (backupfmt.ShardBase, error) {
+	destID, err := b.requireDestinationID()
+	if err != nil {
+		return backupfmt.ShardBase{}, err
+	}
+	return b.PutBaseFor(destID, h, boot, shard, checkpointLSN, cutTime, walFrom, files, takenAt)
+}
+
+// PutBaseFor uploads files and their BaseManifest under destID and returns the
+// resulting ShardBase.
+func (b *Builder) PutBaseFor(
+	destID backupfmt.DestinationID,
 	h backupfmt.HistoryRef,
 	boot backupfmt.CommitSeq,
 	shard ids.ShardID,
@@ -291,19 +381,39 @@ func (b *Builder) PutBase(
 ) (backupfmt.ShardBase, error) {
 	baseFiles := make([]backupfmt.BaseFile, 0, len(files))
 	for _, spec := range files {
-		bf, err := b.PutBaseFile(h, boot, shard, spec)
+		bf, err := b.PutBaseFileFor(destID, h, boot, shard, spec)
 		if err != nil {
 			return backupfmt.ShardBase{}, err
 		}
 		baseFiles = append(baseFiles, bf)
 	}
-	return b.PutBaseWithFiles(h, boot, shard, checkpointLSN, cutTime, walFrom, baseFiles, takenAt)
+	return b.PutBaseWithFilesFor(destID, h, boot, shard, checkpointLSN, cutTime, walFrom, baseFiles, takenAt)
 }
 
-// PutBaseWithFiles uploads a BaseManifest referencing baseFiles (which may
-// reuse blobs uploaded earlier or in an ancestor history) and returns the
-// resulting ShardBase.
+// PutBaseWithFiles uploads a BaseManifest under the Builder's DestinationID
+// referencing baseFiles (which may reuse blobs uploaded earlier or in an
+// ancestor history) and returns the resulting ShardBase.
 func (b *Builder) PutBaseWithFiles(
+	h backupfmt.HistoryRef,
+	boot backupfmt.CommitSeq,
+	shard ids.ShardID,
+	checkpointLSN logentry.LSN,
+	cutTime backupfmt.UnixNanos,
+	walFrom backupfmt.Place,
+	baseFiles []backupfmt.BaseFile,
+	takenAt backupfmt.UnixNanos,
+) (backupfmt.ShardBase, error) {
+	destID, err := b.requireDestinationID()
+	if err != nil {
+		return backupfmt.ShardBase{}, err
+	}
+	return b.PutBaseWithFilesFor(destID, h, boot, shard, checkpointLSN, cutTime, walFrom, baseFiles, takenAt)
+}
+
+// PutBaseWithFilesFor uploads a BaseManifest under destID referencing
+// baseFiles and returns the resulting ShardBase.
+func (b *Builder) PutBaseWithFilesFor(
+	destID backupfmt.DestinationID,
 	h backupfmt.HistoryRef,
 	boot backupfmt.CommitSeq,
 	shard ids.ShardID,
@@ -330,8 +440,8 @@ func (b *Builder) PutBaseWithFiles(
 		return backupfmt.ShardBase{}, err
 	}
 	sum := sha256.Sum256(payload)
-	seq := b.nextObjSeq(objCounterKey{hist: h, boot: boot, shard: shard})
-	mKey, err := backupfmt.FileKey(h, boot, shard, seq, sum)
+	seq := b.nextObjSeq(objCounterKey{dest: destID, hist: h, boot: boot, shard: shard})
+	mKey, err := backupfmt.FileKey(destID, h, boot, shard, seq, sum)
 	if err != nil {
 		return backupfmt.ShardBase{}, err
 	}
@@ -349,8 +459,24 @@ func (b *Builder) PutBaseWithFiles(
 	}, nil
 }
 
-// PutWALObject encodes frames and stores them as an external WAL object.
+// PutWALObject encodes frames and stores them as an external WAL object under
+// the Builder's DestinationID.
 func (b *Builder) PutWALObject(
+	h backupfmt.HistoryRef,
+	commitSeq, boot backupfmt.CommitSeq,
+	frames []WALFrameSpec,
+) (backupfmt.ObjectKey, error) {
+	destID, err := b.requireDestinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, err
+	}
+	return b.PutWALObjectFor(destID, h, commitSeq, boot, frames)
+}
+
+// PutWALObjectFor encodes frames and stores them as an external WAL object
+// under destID.
+func (b *Builder) PutWALObjectFor(
+	destID backupfmt.DestinationID,
 	h backupfmt.HistoryRef,
 	commitSeq, boot backupfmt.CommitSeq,
 	frames []WALFrameSpec,
@@ -360,8 +486,8 @@ func (b *Builder) PutWALObject(
 		return backupfmt.ObjectKey{}, err
 	}
 	sum := sha256.Sum256(payload)
-	seq := b.nextObjSeq(objCounterKey{hist: h, boot: boot, isWAL: true})
-	key, err := backupfmt.WALKey(h, commitSeq, boot, seq, sum)
+	seq := b.nextObjSeq(objCounterKey{dest: destID, hist: h, boot: boot, isWAL: true})
+	key, err := backupfmt.WALKey(destID, h, commitSeq, boot, seq, sum)
 	if err != nil {
 		return backupfmt.ObjectKey{}, err
 	}
@@ -371,9 +497,24 @@ func (b *Builder) PutWALObject(
 	return key, nil
 }
 
-// PutCommit fills missing BootID/Nonce deterministically, encodes c, stores it
-// at CommitKey(h, c.Place.Seq), and returns the key and computed CommitID.
+// PutCommit fills missing Version/BootID/Nonce deterministically, encodes c,
+// stores it at CommitKey(destID, h, c.Place.Seq) under the Builder's
+// DestinationID, and returns the key and computed CommitID.
 func (b *Builder) PutCommit(h backupfmt.HistoryRef, c backupfmt.Commit) (backupfmt.ObjectKey, backupfmt.CommitID, error) {
+	destID, err := b.requireDestinationID()
+	if err != nil {
+		return backupfmt.ObjectKey{}, backupfmt.CommitID{}, err
+	}
+	return b.PutCommitFor(destID, h, c)
+}
+
+// PutCommitFor fills missing Version/BootID/Nonce deterministically, encodes
+// c, stores it at CommitKey(destID, h, c.Place.Seq), and returns the key and
+// computed CommitID.
+func (b *Builder) PutCommitFor(destID backupfmt.DestinationID, h backupfmt.HistoryRef, c backupfmt.Commit) (backupfmt.ObjectKey, backupfmt.CommitID, error) {
+	if c.Version == 0 {
+		c.Version = backupfmt.CommitVersion
+	}
 	if c.BootID == (backupfmt.ProcessID{}) {
 		pid, err := b.NextProcessID()
 		if err != nil {
@@ -392,7 +533,7 @@ func (b *Builder) PutCommit(h backupfmt.HistoryRef, c backupfmt.Commit) (backupf
 	if err != nil {
 		return backupfmt.ObjectKey{}, backupfmt.CommitID{}, err
 	}
-	key, err := backupfmt.CommitKey(h, c.Place.Seq)
+	key, err := backupfmt.CommitKey(destID, h, c.Place.Seq)
 	if err != nil {
 		return backupfmt.ObjectKey{}, backupfmt.CommitID{}, err
 	}

@@ -20,6 +20,7 @@ type readerState struct {
 	objs      map[string][]byte
 	used      map[string]bool
 	dbID      ids.DatabaseID
+	destID    backupfmt.DestinationID
 	floor     opt.Val[backupfmt.Floor]
 	floorKey  string
 	histories map[backupfmt.LogIndex]HistoryInfo
@@ -68,6 +69,7 @@ func Read(objs map[string][]byte) (opt.Val[Destination], []Finding) {
 		}
 	}
 	d := Destination{
+		destID:    r.destID,
 		identity:  identity,
 		current:   current,
 		logLen:    logLen,
@@ -93,14 +95,89 @@ func Read(objs map[string][]byte) (opt.Val[Destination], []Finding) {
 	return opt.Some(d), r.findings
 }
 
+func (r *readerState) decodeLogItem(key string) (backupfmt.EnvelopeHeader, backupfmt.Item, bool) {
+	hdr, payload, err := backupfmt.DecodeEnvelope(r.objs[key])
+	if err != nil {
+		r.add(FindingEnvelope, key, "%v", err)
+		return backupfmt.EnvelopeHeader{}, nil, false
+	}
+	item, err := backupfmt.DecodeLogItem(payload)
+	if err != nil {
+		r.add(FindingInvalidLog, key, "%v", err)
+		return backupfmt.EnvelopeHeader{}, nil, false
+	}
+	return hdr, item, true
+}
+
 func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.HistoryRef, identity ids.DatabaseHistory, logLen backupfmt.LogIndex, ok bool) {
+	firstKey := backupfmt.FirstItemKey().String()
+	if _, hasFirst := r.objs[firstKey]; !hasFirst {
+		for _, k := range slices.Sorted(maps.Keys(r.objs)) {
+			if !strings.HasPrefix(k, "log/") {
+				continue
+			}
+			parsed, err := backupfmt.ParseObjectKey(k)
+			if err != nil {
+				r.add(FindingInvalidLog, k, "invalid log object key: %v", err)
+				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+			}
+			if _, isItem := backupfmt.ParseLogItemKey(parsed); !isItem {
+				r.add(FindingInvalidLog, k, "key under log/ is not a log item key")
+				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+			}
+		}
+		r.add(FindingInvalidLog, firstKey, "destination is missing log item 1")
+		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+	}
+
+	hdr1, item1, ok := r.decodeLogItem(firstKey)
+	if !ok {
+		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+	}
+	if item1.ItemIdentity().DatabaseID() != hdr1.DatabaseID {
+		r.add(FindingInvalidLog, firstKey, "item database ID %s does not match envelope database ID %s", item1.ItemIdentity().DatabaseID(), hdr1.DatabaseID)
+		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+	}
+	firstStart, isStart := item1.(backupfmt.StartItem)
+	if !isStart {
+		r.add(FindingInvalidLog, firstKey, "first log item must be a start item")
+		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+	}
+	if firstStart.Current.Index != 1 {
+		r.add(FindingInvalidLog, firstKey, "start item current index %d does not match log index 1", firstStart.Current.Index)
+		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+	}
+	if firstStart.Cut.IsSome() {
+		r.add(FindingInvalidLog, firstKey, "first log item must not carry a cut")
+		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+	}
+
+	r.dbID = hdr1.DatabaseID
+	r.destID = backupfmt.DestinationIDOf(firstStart.ID)
+	r.used[firstKey] = true
+	if fl, hasFl := firstStart.Floor.Get(); hasFl {
+		if !r.advanceFloor(firstKey, fl) {
+			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+		}
+	}
+	firstHist := HistoryInfo{
+		Ref:      firstStart.Current,
+		Identity: firstStart.Identity,
+		Cut:      firstStart.Cut,
+	}
+	r.histories[firstStart.Current.Index] = firstHist
+	histList = append(histList, firstHist)
+	current = firstStart.Current
+	identity = firstStart.Identity
+	logLen = 1
+
 	type rawLogEntry struct {
 		key string
 		idx backupfmt.LogIndex
 	}
 	var entries []rawLogEntry
 	for _, k := range slices.Sorted(maps.Keys(r.objs)) {
-		if !strings.HasPrefix(k, "log/") {
+		if !strings.HasPrefix(k, "log/") || k == firstKey {
 			continue
 		}
 		parsed, err := backupfmt.ParseObjectKey(k)
@@ -108,44 +185,39 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 			r.add(FindingInvalidLog, k, "invalid log object key: %v", err)
 			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 		}
-		idx, isItem := backupfmt.ItemIndex(parsed)
+		lk, isItem := backupfmt.ParseLogItemKey(parsed)
 		if !isItem {
 			r.add(FindingInvalidLog, k, "key under log/ is not a log item key")
 			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 		}
-		entries = append(entries, rawLogEntry{key: k, idx: idx})
-	}
-	if len(entries) == 0 {
-		r.add(FindingInvalidLog, "", "destination contains no log items")
-		return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+		dest, hasDest := lk.Destination.Get()
+		if !hasDest {
+			r.add(FindingInvalidLog, k, "log item at index %d is missing destination ID", lk.Index)
+			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+		}
+		if dest != r.destID {
+			// Late request from another destination log at this place: leave unused with no finding.
+			continue
+		}
+		entries = append(entries, rawLogEntry{key: k, idx: lk.Index})
 	}
 	slices.SortFunc(entries, func(a, b rawLogEntry) int {
 		return cmp.Compare(a.idx, b.idx)
 	})
 	for i, e := range entries {
-		want := backupfmt.LogIndex(i + 1)
+		want := backupfmt.LogIndex(i + 2)
 		if e.idx != want {
 			r.add(FindingInvalidLog, e.key, "log gap: expected index %d, got %d", want, e.idx)
 			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 		}
 	}
 
-	var hasDB bool
-	for i, e := range entries {
-		hdr, payload, err := backupfmt.DecodeEnvelope(r.objs[e.key])
-		if err != nil {
-			r.add(FindingEnvelope, e.key, "%v", err)
+	for _, e := range entries {
+		hdr, item, ok := r.decodeLogItem(e.key)
+		if !ok {
 			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 		}
-		item, err := backupfmt.DecodeLogItem(payload)
-		if err != nil {
-			r.add(FindingInvalidLog, e.key, "%v", err)
-			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-		}
-		if !hasDB {
-			r.dbID = hdr.DatabaseID
-			hasDB = true
-		} else if hdr.DatabaseID != r.dbID {
+		if hdr.DatabaseID != r.dbID {
 			r.add(FindingEnvelope, e.key, "envelope database ID %s does not match log database ID %s", hdr.DatabaseID, r.dbID)
 			return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 		}
@@ -161,29 +233,22 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 				r.add(FindingInvalidLog, e.key, "start item current index %d does not match log index %d", it.Current.Index, e.idx)
 				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 			}
-			if i == 0 {
-				if it.Cut.IsSome() {
-					r.add(FindingInvalidLog, e.key, "first log item must not carry a cut")
+			if it.Identity.Number() != identity.Number()+1 {
+				r.add(FindingInvalidLog, e.key, "takeover history number %d does not follow %d", it.Identity.Number(), identity.Number())
+				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
+			}
+			if cut, hasCut := it.Cut.Get(); hasCut {
+				parent, exists := r.histories[cut.History.Index]
+				if !exists || parent.Ref.ID != cut.History.ID {
+					r.add(FindingInvalidLog, e.key, "takeover cut references unknown history %d-%s", cut.History.Index, cut.History.ID)
 					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 				}
 			} else {
-				if it.Identity.Number() != identity.Number()+1 {
-					r.add(FindingInvalidLog, e.key, "takeover history number %d does not follow %d", it.Identity.Number(), identity.Number())
+				want := backupfmt.Place{History: e.idx, Seq: 1}
+				fl, hasFl := it.Floor.Get()
+				if !hasFl || fl.Closed != want || fl.Oldest != want {
+					r.add(FindingInvalidLog, e.key, "takeover start item without cut requires floor closed and oldest at %v", want)
 					return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-				}
-				if cut, hasCut := it.Cut.Get(); hasCut {
-					parent, exists := r.histories[cut.History.Index]
-					if !exists || parent.Ref.ID != cut.History.ID {
-						r.add(FindingInvalidLog, e.key, "takeover cut references unknown history %d-%s", cut.History.Index, cut.History.ID)
-						return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-					}
-				} else {
-					want := backupfmt.Place{History: e.idx, Seq: 1}
-					fl, hasFl := it.Floor.Get()
-					if !hasFl || fl.Closed != want || fl.Oldest != want {
-						r.add(FindingInvalidLog, e.key, "takeover start item without cut requires floor closed and oldest at %v", want)
-						return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-					}
 				}
 			}
 			if fl, hasFl := it.Floor.Get(); hasFl {
@@ -202,10 +267,6 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 			identity = it.Identity
 
 		case backupfmt.CloseItem:
-			if i == 0 {
-				r.add(FindingInvalidLog, e.key, "first log item must be a start item")
-				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
-			}
 			if it.Current != current || it.Identity != identity {
 				r.add(FindingInvalidLog, e.key, "close item identity or current history does not match active history")
 				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
@@ -214,6 +275,7 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 			}
 		}
+		logLen = e.idx
 	}
 
 	// Mark histories that belong to the active lineage rooted at current.
@@ -234,7 +296,7 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 	for i := range histList {
 		histList[i].InLineage = lineage[histList[i].Ref.Index]
 	}
-	return histList, current, identity, entries[len(entries)-1].idx, true
+	return histList, current, identity, logLen, true
 }
 
 func (r *readerState) advanceFloor(key string, next backupfmt.Floor) bool {
@@ -291,7 +353,7 @@ func (r *readerState) readSegment(seg *segment) {
 		maxSeq = opt.Some(cc.Seq)
 	}
 
-	commitPfx := backupfmt.CommitPrefix(seg.history)
+	commitPfx := backupfmt.CommitPrefix(r.destID, seg.history)
 	type commitEntry struct {
 		key string
 		seq backupfmt.CommitSeq
@@ -312,7 +374,7 @@ func (r *readerState) readSegment(seg *segment) {
 			continue
 		}
 		co, isCommit := parsed.(backupfmt.CommitObject)
-		if !isCommit || co.History != seg.history {
+		if !isCommit || co.Destination != r.destID || co.History != seg.history {
 			r.add(FindingInvalidCommit, k, "unexpected key under commit prefix")
 			continue
 		}
@@ -519,7 +581,15 @@ func (r *readerState) readCommitWAL(commitKey string, seg *segment, commit backu
 				continue
 			}
 			wo, isWAL := parsed.(backupfmt.WALObject)
-			if !isWAL || wo.History != seg.history || wo.Seq != commit.Place.Seq {
+			if !isWAL {
+				r.add(FindingInvalidWAL, walKeyStr, "commit %v WAL %d key is not a WAL object", commit.Place, i)
+				continue
+			}
+			if wo.Destination != r.destID {
+				r.add(FindingInvalidWAL, walKeyStr, "commit %v WAL %d key destination %s does not match log destination %s", commit.Place, i, wo.Destination, r.destID)
+				continue
+			}
+			if wo.History != seg.history || wo.Seq != commit.Place.Seq {
 				r.add(FindingInvalidWAL, walKeyStr, "commit %v WAL %d key does not belong to history %d-%s seq %d", commit.Place, i, seg.history.Index, seg.history.ID, commit.Place.Seq)
 				continue
 			}
@@ -659,6 +729,10 @@ func (r *readerState) verifyManifestAndFiles(commitKey string, commitHist backup
 		r.add(FindingInvalidManifest, mKey, "manifest key does not match shard %q", sb.ShardID)
 		return
 	}
+	if fo.Destination != r.destID {
+		r.add(FindingInvalidManifest, mKey, "manifest key destination %s does not match log destination %s", fo.Destination, r.destID)
+		return
+	}
 	if !r.isCutAncestor(fo.History, commitHist) {
 		r.add(FindingInvalidManifest, mKey, "manifest history %d-%s is not an ancestor of history %d-%s", fo.History.Index, fo.History.ID, commitHist.Index, commitHist.ID)
 		return
@@ -716,6 +790,10 @@ func (r *readerState) verifyBaseFile(manifestKey string, manifestHist backupfmt.
 	fo, isFile := parsed.(backupfmt.FileObject)
 	if !isFile || fo.Shard != shard {
 		r.add(FindingBaseFile, fKey, "base file %q object key does not match shard %q", bf.Path, shard)
+		return
+	}
+	if fo.Destination != r.destID {
+		r.add(FindingBaseFile, fKey, "base file %q object key destination %s does not match log destination %s", bf.Path, fo.Destination, r.destID)
 		return
 	}
 	if !r.isCutAncestor(fo.History, manifestHist) {

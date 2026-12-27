@@ -5,11 +5,17 @@
 //   - archive imports only internal/format/..., internal/opt, and (in tests)
 //     internal/testkit/leakcheck. It never imports internal/backup or any
 //     server package, and decodes WAL frames with its own decoder.
-//   - Only log items log/1..log/L and the active lineage from the latest
-//     StartItem are read. Commits before Floor.Closed are never read even when
-//     their objects exist. Non-lineage histories, losing drafts sharing a log
-//     index, truncated parent tails, and unreferenced objects are returned in
-//     Unused.
+//   - log/00000000000000000001 is read first and fixes DestinationID from item
+//     1's ID. Only later log items whose parsed LogItemKey carries that
+//     DestinationID and histories under h/<DestinationID>/ belonging to the
+//     active lineage from the latest StartItem are read. Foreign-DestinationID
+//     objects under log/ or h/ are placed in Unused with no finding. Commits
+//     before Floor.Closed are never read even when their objects exist.
+//     Non-lineage histories, losing drafts sharing a log index, truncated
+//     parent tails, and unreferenced objects are returned in Unused.
+//   - Any open commit WAL object key, open commit manifest key, or manifest
+//     base file key whose DestinationID differs from the log's DestinationID
+//     produces a finding and leaves the foreign object in Unused.
 //   - Time-to-commit lookup scans each open commit of the history segment in
 //     order (never binary search), clamping T to min(T, cut.ToTime) when
 //     crossing a takeover boundary into an open parent segment.
@@ -260,6 +266,7 @@ type cachedFile struct {
 // Destination holds the parsed, validated view of one backup destination
 // snapshot. All accessors return copies or immutable values.
 type Destination struct {
+	destID     backupfmt.DestinationID
 	identity   ids.DatabaseHistory
 	current    backupfmt.HistoryRef
 	logLen     backupfmt.LogIndex
@@ -273,6 +280,9 @@ type Destination struct {
 	manifests  map[string]cachedManifest
 	files      map[string]cachedFile
 }
+
+// DestinationID returns the destination log ID derived from log item 1.
+func (d Destination) DestinationID() backupfmt.DestinationID { return d.destID }
 
 // Identity returns the database ID, history number, and history ID of the
 // current history named by the log.

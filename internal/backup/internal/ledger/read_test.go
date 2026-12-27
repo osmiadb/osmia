@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
@@ -1217,5 +1219,71 @@ func TestSearchBelowOldestTimeWithoutOpenParent(t *testing.T) {
 	atBefore, ok, err := r.Search(t.Context(), ot-1)
 	if err != nil || !ok || atBefore.Commit.Commit.Place != first {
 		t.Fatalf("Search(%d) = (%v, %t, %v), want %v", ot-1, atBefore.Commit.Commit.Place, ok, err, first)
+	}
+}
+
+func TestReadBaseManifestRefusesAnotherDestination(t *testing.T) {
+	store := objstore.NewMem()
+	destination := func(digit string) backupfmt.DestinationID {
+		id, err := backupfmt.ParseDestinationID(strings.Repeat(digit, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	own, other := destination("a"), destination("b")
+	hist := backupfmt.HistoryRef{Index: 1, ID: historyID(t, 1)}
+	sum := sha256.Sum256([]byte("file"))
+	fileKey := func(dest backupfmt.DestinationID, shard ids.ShardID, n backupfmt.ObjectSeq) backupfmt.ObjectKey {
+		k, err := backupfmt.FileKey(dest, hist, 1, shard, n, sum)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	put := func(key backupfmt.ObjectKey, shard ids.ShardID, files ...backupfmt.ObjectKey) {
+		m := backupfmt.BaseManifest{Version: backupfmt.ManifestVersion, DatabaseID: dbID(t, 1), ShardID: shard}
+		for i, obj := range files {
+			m.Files = append(m.Files, backupfmt.BaseFile{Path: strconv.Itoa(i), SHA256: sum, Object: opt.Some(obj)})
+		}
+		payload, err := backupfmt.EncodeBaseManifest(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := backupfmt.EncodeEnvelope(m.DatabaseID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutExclusive(t.Context(), key, env); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	good := fileKey(own, "meta", 1)
+	put(good, "meta", fileKey(own, "meta", 2), fileKey(own, "meta", 3))
+	got, err := ReadBaseManifest(t.Context(), store, own, good)
+	if m, ok := got.Get(); err != nil || !ok || len(m.Files) != 2 {
+		t.Fatalf("ReadBaseManifest = %+v, %v; want 2 files", got, err)
+	}
+	free, err := ReadBaseManifest(t.Context(), store, own, fileKey(own, "meta", 4))
+	if err != nil || free.IsSome() {
+		t.Fatalf("ReadBaseManifest of a free name = %+v, %v; want None", free, err)
+	}
+
+	foreignFiles := fileKey(own, "meta", 5)
+	put(foreignFiles, "meta", fileKey(other, "meta", 6), fileKey(other, "meta", 7))
+	foreignName := fileKey(other, "meta", 8)
+	put(foreignName, "meta")
+	otherShard := fileKey(own, "meta", 9)
+	put(otherShard, "global", fileKey(own, "global", 10))
+	for desc, key := range map[string]backupfmt.ObjectKey{
+		"files all of another destination": foreignFiles,
+		"name of another destination":      foreignName,
+		"shard other than of the name":     otherShard,
+		"name of no base file":             backupfmt.FirstItemKey(),
+	} {
+		if got, err := ReadBaseManifest(t.Context(), store, own, key); err == nil {
+			t.Errorf("%s: ReadBaseManifest = %+v; want an error", desc, got)
+		}
 	}
 }

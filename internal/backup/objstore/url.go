@@ -1,7 +1,7 @@
 package objstore
 
 import (
-	"cmp"
+	"context"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -78,10 +78,12 @@ func parseDestination(rawURL string) (destSpec, error) {
 // Name returns a canonical string identifying the destination of rawURL
 // without credentials. Two valid destinations produce the same Name if and
 // only if they resolve to the same store root: the cleaned absolute path for
-// file://, or the bucket, prefix as prepended to object keys, endpoint (with
-// trailing slashes trimmed), and region for s3://. Every part is quoted with
-// strconv.Quote so delimiters inside a value cannot collide with another
-// destination.
+// file://, or the bucket, prefix as prepended to object keys, endpoint (less
+// one trailing slash, which is all that the request path drops), and region for
+// s3://. The region is the one the store uses, from lookup or the shared AWS
+// config files it names, and Name fails when those files cannot be loaded.
+// Every part is quoted with strconv.Quote so delimiters inside a value cannot
+// collide with another destination.
 func Name(rawURL string, lookup func(string) (string, bool)) (string, error) {
 	if lookup == nil {
 		lookup = func(string) (string, bool) { return "", false }
@@ -96,8 +98,11 @@ func Name(rawURL string, lookup func(string) (string, bool)) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		endpoint = strings.TrimRight(endpoint, "/")
-		region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
+		endpoint = strings.TrimSuffix(endpoint, "/")
+		region, _, err := resolveS3Region(context.Background(), false, lookup)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprintf("s3 bucket=%s prefix=%s endpoint=%s region=%s",
 			strconv.Quote(d.bucket),
 			strconv.Quote(d.prefix),

@@ -62,6 +62,48 @@ func ReadCommit(ctx context.Context, store objstore.Reader, destID backupfmt.Des
 	return opt.Some(Commit{Commit: c, ID: id}), nil
 }
 
+// ReadBaseManifest returns the base manifest at key under destID, or None when
+// that name is free. It refuses a manifest whose name or files are under
+// another DestinationID, or whose shard is not the shard of its name.
+func ReadBaseManifest(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, key backupfmt.ObjectKey) (opt.Val[backupfmt.BaseManifest], error) {
+	none := opt.None[backupfmt.BaseManifest]()
+	own, ok := fileObjectUnder(destID, key)
+	if !ok {
+		return none, fmt.Errorf("manifest key %s does not belong to destination %s", key.IdentName(), destID)
+	}
+	payload, exists, err := readPayload(ctx, store, key)
+	if !exists || err != nil {
+		return none, err
+	}
+	m, err := backupfmt.DecodeBaseManifest(payload)
+	if err != nil {
+		return none, fmt.Errorf("read %s: %w", key.IdentName(), err)
+	}
+	if m.ShardID != own.Shard {
+		return none, fmt.Errorf("object %s holds a manifest of shard %s", key.IdentName(), m.ShardID)
+	}
+	for i, f := range m.Files {
+		obj, ok := f.Object.Get()
+		if !ok {
+			continue
+		}
+		if _, ok := fileObjectUnder(destID, obj); !ok {
+			return none, fmt.Errorf("object %s: file %d: object key %s does not belong to destination %s", key.IdentName(), i, obj.IdentName(), destID)
+		}
+	}
+	return opt.Some(m), nil
+}
+
+// fileObjectUnder parses key as a base file or manifest key under destID.
+func fileObjectUnder(destID backupfmt.DestinationID, key backupfmt.ObjectKey) (backupfmt.FileObject, bool) {
+	parsed, ok := backupfmt.ParseHistoryObject(key)
+	if !ok {
+		return backupfmt.FileObject{}, false
+	}
+	obj, ok := parsed.(backupfmt.FileObject)
+	return obj, ok && obj.Destination == destID
+}
+
 func checkCommitObjects(destID backupfmt.DestinationID, hist backupfmt.HistoryRef, c backupfmt.Commit) error {
 	for i, w := range c.WAL {
 		obj, ok := w.Payload.(backupfmt.ObjectWAL)
@@ -85,12 +127,7 @@ func checkCommitObjects(destID backupfmt.DestinationID, hist backupfmt.HistoryRe
 
 func checkBaseStateDestination(destID backupfmt.DestinationID, st backupfmt.BaseState) error {
 	for i, b := range st.Bases {
-		parsed, ok := backupfmt.ParseHistoryObject(b.Manifest)
-		if !ok {
-			return fmt.Errorf("base %d: manifest key %s is not a base file key", i, b.Manifest.IdentName())
-		}
-		fileObj, isFile := parsed.(backupfmt.FileObject)
-		if !isFile || fileObj.Destination != destID {
+		if _, ok := fileObjectUnder(destID, b.Manifest); !ok {
 			return fmt.Errorf("base %d: manifest key %s does not belong to destination %s", i, b.Manifest.IdentName(), destID)
 		}
 	}

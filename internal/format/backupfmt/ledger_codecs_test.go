@@ -956,11 +956,24 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted short destination_id")
 	}
-	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+	later, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
 		Version:   1,
 		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: otherIDBytes[:], LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}}},
-	})); err != nil {
-		t.Errorf("DecodeBackupRecord rejected distinct destination_id for item 2: %v", err)
+	}))
+	if err != nil {
+		t.Fatalf("DecodeBackupRecord rejected distinct destination_id for item 2: %v", err)
+	}
+	// Item 1 also has the ID check, so only a later item shows that the record
+	// needs a destination_id at all.
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:   1,
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}}},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted item 2 without destination_id")
+	}
+	later.Histories[0].DestinationID = opt.None[backupfmt.DestinationID]()
+	if _, err := backupfmt.EncodeBackupRecord(later); err == nil {
+		t.Error("EncodeBackupRecord accepted item 2 without destination_id")
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
 		Version:   1,

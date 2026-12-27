@@ -34,6 +34,10 @@
 //   - The record holds at most 8 destinations and records only what the data
 //     directory saw at each destination. The caller supplies the own
 //     ids.DatabaseHistory.
+//   - Every name except log/1 carries the ID of log item 1, the DestinationID.
+//     A reader ignores names with another ID, and refuses an object that names
+//     one. The record keeps the DestinationID, and Boot, Close, and Check
+//     compare it with log/1. Nothing under another DestinationID is touched.
 //
 // # Limits
 //

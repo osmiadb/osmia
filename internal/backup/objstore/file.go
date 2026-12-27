@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -837,13 +836,18 @@ func mapFileErr(err error) error {
 	}
 }
 
+// uploadIDSlash stands for "/" in an upload ID, which is one file name. No
+// valid object key contains it. The ID keeps the length of the key, so it
+// stays within the 255 bytes of a file name for every key.
+const uploadIDSlash = ","
+
 func makeUploadID(prefix string, key backupfmt.ObjectKey) (UploadID, error) {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", errIOFailure
 	}
-	enc := base64.RawURLEncoding.EncodeToString([]byte(key.String()))
-	return UploadID(prefix + hex.EncodeToString(raw[:]) + "." + enc), nil
+	name := strings.ReplaceAll(key.String(), "/", uploadIDSlash)
+	return UploadID(prefix + hex.EncodeToString(raw[:]) + "." + name), nil
 }
 
 func decodeUploadIDKey(id UploadID) (backupfmt.ObjectKey, bool) {
@@ -865,11 +869,7 @@ func decodeUploadIDKey(id UploadID) (backupfmt.ObjectKey, bool) {
 			return backupfmt.ObjectKey{}, false
 		}
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(enc)
-	if err != nil {
-		return backupfmt.ObjectKey{}, false
-	}
-	key, err := backupfmt.ParseObjectKey(string(raw))
+	key, err := backupfmt.ParseObjectKey(strings.ReplaceAll(enc, uploadIDSlash, "/"))
 	if err != nil {
 		return backupfmt.ObjectKey{}, false
 	}

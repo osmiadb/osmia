@@ -13,7 +13,7 @@
 //     insertion and bind directly against the transaction's catalog reads.
 //   - Each shard independently keeps len(entries) <= Entries/shards and
 //     bytes <= bytesBound/shards via LRU eviction under its own mutex, starting
-//     no goroutine.
+//     no goroutine. memlimit.Account.mu is acquired only beneath planShard.mu.
 //   - Even when LookupPlan or LookupPlanWithScan returns a bind error, the
 //     returned Cached.Bound still carries every authorization requirement
 //     collected so far; callers must authorize those requirements before
@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -121,13 +122,50 @@ type Reused struct {
 }
 
 // Cache keeps Bound statements by cacheKey across shards independently locked
-// LRU shards. It starts no goroutine.
+// LRU shards. It starts no goroutine. Its zero value is an empty Cache with no
+// memory account; New attaches the PlanCache account of a Budget.
 type Cache struct {
+	acct   *memlimit.Account
 	shards [shards]planShard
 	hits   atomic.Uint64
 	misses atomic.Uint64
 	bypass atomic.Uint64
 	reuses atomic.Uint64
+}
+
+// New returns an empty Cache reporting estimated entry bytes to the PlanCache
+// account of budget.
+func New(budget *memlimit.Budget) *Cache {
+	return &Cache{acct: budget.Account(memlimit.PlanCache)}
+}
+
+// Clear drops every cached entry across all shards and releases their bytes
+// from the memory account.
+func (c *Cache) Clear() {
+	if c == nil {
+		return
+	}
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		if sh.bytes != 0 {
+			c.acct.Add(-int64(sh.bytes))
+			sh.bytes = 0
+		}
+		sh.entries = nil
+		sh.order.Init()
+		sh.mu.Unlock()
+	}
+}
+
+// Close clears c and releases its memory account. Calling Close on a nil Cache
+// or more than once is a no-op.
+func (c *Cache) Close() {
+	if c == nil {
+		return
+	}
+	c.Clear()
+	c.acct.Close()
 }
 
 type planShard struct {
@@ -227,7 +265,7 @@ func (c *Cache) lookup(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, 
 	if testport.Enabled && testport.Defect(defectCrossesTenants) {
 		e.filler = tx.Tenant()
 	}
-	sh.put(e)
+	sh.put(e, c.acct)
 	return Cached{Bound: b, Cached: true}, nil
 }
 
@@ -300,7 +338,7 @@ func (s *planShard) get(k cacheKey) (planEntry, bool) {
 	return *el.Value.(*planEntry), true
 }
 
-func (s *planShard) put(e planEntry) {
+func (s *planShard) put(e planEntry, acct *memlimit.Account) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
@@ -311,11 +349,13 @@ func (s *planShard) put(e planEntry) {
 	}
 	s.entries[e.key] = s.order.PushFront(&e)
 	s.bytes += e.size
+	acct.Add(int64(e.size))
 	for len(s.entries) > Entries/shards || s.bytes > bytesBound/shards {
 		last := s.order.Back()
 		old := s.order.Remove(last).(*planEntry)
 		delete(s.entries, old.key)
 		s.bytes -= old.size
+		acct.Add(-int64(old.size))
 	}
 }
 

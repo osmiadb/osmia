@@ -60,7 +60,7 @@
 * 上限を決めるのは、Linux だけである。他の OS では、`GOMEMLIMIT` がなければ、上限を設けない。
 * cgroup やホストのメモリを読めない場合は、起動しない（`startup_failed`）。終了コードは `3` である（[終了コード](errors-and-logs.ja.md#終了コード)）。
 * 運用者は、上限を `osmia_memory_limit_bytes`（[監視指標](#監視指標)）と `system.server` の `memory_limit_bytes`（[`system.server`](system-views.ja.md#systemserver)）で読める。
-* 作業用のメモリの予算は、この上限から決める。
+* 作業用のメモリの予算は、この上限から決める。メモリを使うものと最大値は、[メモリの最大値](limits.ja.md#メモリの最大値)にある。
 
 ## 証明書の入れ替え
 

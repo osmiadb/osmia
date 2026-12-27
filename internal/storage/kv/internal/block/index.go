@@ -87,6 +87,12 @@ func layoutIndex(body []byte) (Index, error) {
 // Len returns the number of handles.
 func (x *Index) Len() int { return x.keys.n }
 
+// ByteSize returns the sum of the slice lengths retained by x.
+func (x *Index) ByteSize() int64 {
+	return int64(len(x.keys.prefix) + len(x.keys.heads) + len(x.keys.ends) + len(x.keys.suffix) +
+		len(x.offsets) + len(x.sizes) + len(x.checksums) + len(x.ext))
+}
+
 // AppendSeparator appends the separator of the child i to dst.
 func (x *Index) AppendSeparator(dst []byte, i int) []byte { return x.keys.appendKey(dst, i) }
 

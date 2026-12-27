@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaHeavyStatementSeats, OsmiaHeavyStatementsRunning, OsmiaHeavyStatementsWaiting, OsmiaHeavyStatementWaitSeconds, OsmiaStatementStatsPeriodPairs, OsmiaStatementStatsBytes, OsmiaTenantStatsPeriodTenants, OsmiaTenantStatsBytes, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobs, OsmiaJobRecordsBytes, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaTableTtlDeletedRowsTotal, OsmiaTableTtlClearedColumnsTotal, OsmiaTableTtlSkippedRowsTotal, OsmiaTableTtlOldestOverdueSeconds, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaWatchesActive, OsmiaWatchReadRecordBytes, OsmiaWatchEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaCompletedEvents, OsmiaCompletedSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds, OsmiaTestBoundaryRules}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaHeavyStatementSeats, OsmiaHeavyStatementsRunning, OsmiaHeavyStatementsWaiting, OsmiaHeavyStatementWaitSeconds, OsmiaStatementStatsPeriodPairs, OsmiaStatementStatsBytes, OsmiaTenantStatsPeriodTenants, OsmiaTenantStatsBytes, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobs, OsmiaJobRecordsBytes, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaTableTtlDeletedRowsTotal, OsmiaTableTtlClearedColumnsTotal, OsmiaTableTtlSkippedRowsTotal, OsmiaTableTtlOldestOverdueSeconds, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaWatchesActive, OsmiaWatchReadRecordBytes, OsmiaWatchEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaCompletedEvents, OsmiaCompletedSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaMemoryBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds, OsmiaTestBoundaryRules}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -2524,6 +2524,35 @@ func (m *OsmiaMemoryLimitBytesMetric) Set(n float64) { m.v.WithLabelValues().Set
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaMemoryLimitBytesFunc(f func() (float64, error)) error {
 	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_memory_limit_bytes", "The memory limit of the Go runtime of the server", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaMemoryBytesMetric is the gauge osmia_memory_bytes in a Registry.
+type OsmiaMemoryBytesMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaMemoryBytes registers the gauge osmia_memory_bytes in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaMemoryBytes() (*OsmiaMemoryBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_memory_bytes", Help: "The bytes of memory that each use of the node holds, for the uses that are counted. `use` is `memtables`, `columnar_chunk_cache`, `adjudicator_caches`, `commit_history`, `block_cache`, `pinned_memtables`, `watch_read_records`, `plan_cache`, `table_readers`, or `columnar_part_meta`"}, []string{"use"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaMemoryBytesMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaMemoryBytesMetric) Set(use string, n float64) { m.v.WithLabelValues(use).Set(n) }
+
+// RegisterOsmiaMemoryBytesFunc registers the gauge osmia_memory_bytes in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaMemoryBytesFunc(f func(add func(use string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_memory_bytes", "The bytes of memory that each use of the node holds, for the uses that are counted. `use` is `memtables`, `columnar_chunk_cache`, `adjudicator_caches`, `commit_history`, `block_cache`, `pinned_memtables`, `watch_read_records`, `plan_cache`, `table_readers`, or `columnar_part_meta`", []string{"use"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(use string, n float64) { add(n, use) })
+	}})
 }
 
 // OsmiaCheckpointPendingWalBytesMetric is the gauge osmia_checkpoint_pending_wal_bytes in a Registry.

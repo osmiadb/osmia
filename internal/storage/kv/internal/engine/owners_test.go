@@ -17,7 +17,14 @@ import (
 
 func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), pinnedFixed(1<<30), nil))
-	p := newPinPool(150)
+	b := memlimit.NewBudget(0)
+	p := newPinPool(150, b)
+	checkAccount := func(step string) {
+		t.Helper()
+		if got := b.Used(memlimit.PinnedMemtables); got != p.memory {
+			t.Fatalf("%s: Used(PinnedMemtables) = %d, pool memory = %d, want equal", step, got, p.memory)
+		}
+	}
 
 	h1 := &heldMem{owner: e, state: inMemory, size: 100}
 	h2 := &heldMem{owner: e, state: inMemory, size: 100}
@@ -29,6 +36,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	n1 := p.add(e, h1, 100)
 	n2 := p.add(e, h2, 100)
 	n3 := p.add(e, h3, 100)
+	checkAccount("queued")
 
 	// Mutating owner-guarded heldMem.size must never affect pinPool accounting.
 	h1.size = 9999
@@ -47,6 +55,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	if p.movingBytes != 100 || p.memory != 300 {
 		t.Fatalf("after claim 1: memory=%d moving=%d, want 300, 100", p.memory, p.movingBytes)
 	}
+	checkAccount("n1 moving")
 
 	// FIFO claim 2: n2 moves next; remaining non-moving memory is 100 <= 150.
 	got2, m2 := p.claimOldest(150)
@@ -56,6 +65,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	if p.movingBytes != 200 || p.memory != 300 {
 		t.Fatalf("after claim 2: memory=%d moving=%d, want 300, 200", p.memory, p.movingBytes)
 	}
+	checkAccount("n2 moving")
 	if got3, _ := p.claimOldest(150); got3 != nil {
 		t.Fatalf("third claimOldest = %p, want nil when non-moving memory is within limit", got3)
 	}
@@ -66,6 +76,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	if p.movingBytes != 100 || p.memory != 300 {
 		t.Fatalf("after clearMoving(n1) twice: memory=%d moving=%d, want 300, 100", p.memory, p.movingBytes)
 	}
+	checkAccount("n1 parked")
 
 	// remove subtracts both memory and movingBytes for an in-flight node, once.
 	p.remove(n2)
@@ -73,6 +84,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	if p.movingBytes != 0 || p.memory != 200 {
 		t.Fatalf("after remove(n2) twice: memory=%d moving=%d, want 200, 0", p.memory, p.movingBytes)
 	}
+	checkAccount("moving n2 removed")
 
 	// remove of a parked node subtracts its memory without disturbing queued nodes.
 	p.remove(n1)
@@ -80,6 +92,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	if p.movingBytes != 0 || p.memory != 100 || p.head != n3 || p.tail != n3 {
 		t.Fatalf("after remove(n1) twice: memory=%d moving=%d head=%p tail=%p, want 100, 0, %p, %p", p.memory, p.movingBytes, p.head, p.tail, n3, n3)
 	}
+	checkAccount("parked n1 removed")
 	if got := p.Memory(); got != 100 {
 		t.Fatalf("Memory after remove(n1) = %d, want 100", got)
 	}
@@ -90,6 +103,7 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 	if p.movingBytes != 0 || p.memory != 0 || p.head != nil || p.tail != nil {
 		t.Fatalf("after remove(n3) twice: memory=%d moving=%d head=%p tail=%p, want empty", p.memory, p.movingBytes, p.head, p.tail)
 	}
+	checkAccount("queued n3 removed")
 }
 
 func TestPinPoolConcurrentClaimOldestVsUnpinAndClose(t *testing.T) {
@@ -171,7 +185,7 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 	var limit atomic.Int64
 	limit.Store(100)
 	budget := memlimit.NewBudget(0)
-	pool := NewPool(testFixed(), limit.Load, budget.Account(memlimit.Memtables), nil)
+	pool := NewPool(testFixed(), limit.Load, budget, nil)
 	t.Cleanup(func() {
 		if err := pool.Close(); err != nil {
 			t.Errorf("Pool.Close: %v", err)
@@ -242,7 +256,7 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 // engine sets its bytes or leaves the Pool.
 func TestPoolCloseGivesBackTheMemtableBytes(t *testing.T) {
 	budget := memlimit.NewBudget(0)
-	pool := NewPool(testFixed(), nil, budget.Account(memlimit.Memtables), nil)
+	pool := NewPool(testFixed(), nil, budget, nil)
 	o := options(vfs.NewMem(), testFixed(), nil)
 	o.Dir, o.Pool = "m1", pool
 	e := mustOpen(t, o)

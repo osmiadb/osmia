@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
@@ -148,11 +149,12 @@ func (g *spillGate) ensureTemp(fsys *disk.FS, enginePath, dir string) error {
 // Invariant: a node is linked in head..tail if and only if its state is
 // pinNodeQueued.
 //
-// Lock ordering: stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu.
-// pinPool never reads any Engine or heldMem field and never acquires an Engine
-// lock while holding mu.
+// Lock ordering: stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu
+// -> memlimit.Account.mu. pinPool never reads any Engine or heldMem field and
+// never acquires an Engine lock while holding mu.
 type pinPool struct {
 	limit int64
+	acct  *memlimit.Account
 
 	mu          sync.Mutex
 	head, tail  *pinNode
@@ -160,8 +162,17 @@ type pinPool struct {
 	movingBytes int64
 }
 
-func newPinPool(limit int64) *pinPool {
-	return &pinPool{limit: limit}
+func newPinPool(limit int64, budget *memlimit.Budget) *pinPool {
+	return &pinPool{
+		limit: limit,
+		acct:  budget.Account(memlimit.PinnedMemtables),
+	}
+}
+
+func (p *pinPool) closeAccount() {
+	p.mu.Lock()
+	p.acct.Close()
+	p.mu.Unlock()
 }
 
 // Memory returns the total in-memory pinned memtable bytes across the pool.
@@ -177,6 +188,7 @@ func (p *pinPool) add(owner *Engine, held *heldMem, size int64) *pinNode {
 	n := &pinNode{owner: owner, held: held, size: size}
 	p.mu.Lock()
 	p.memory += size
+	p.acct.Add(size)
 	p.pushTail(n)
 	n.state = pinNodeQueued
 	p.mu.Unlock()
@@ -190,13 +202,16 @@ func (p *pinPool) remove(n *pinNode) {
 	case pinNodeQueued:
 		p.unlink(n)
 		p.memory -= n.size
+		p.acct.Add(-n.size)
 		n.state = pinNodeRemoved
 	case pinNodeMoving:
 		p.memory -= n.size
 		p.movingBytes -= n.size
+		p.acct.Add(-n.size)
 		n.state = pinNodeRemoved
 	case pinNodeParked:
 		p.memory -= n.size
+		p.acct.Add(-n.size)
 		n.state = pinNodeRemoved
 	case pinNodeRemoved:
 	}

@@ -613,6 +613,13 @@ metrics {
   nodes: METRIC_NODES_ALL
 }
 metrics {
+  name: "osmia_memory_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "use"
+  description: "The bytes of memory that each use of the node holds, for the uses that are counted. `use` is `memtables`, `columnar_chunk_cache`, `adjudicator_caches`, `commit_history`, `block_cache`, `pinned_memtables`, `watch_read_records`, `plan_cache`, `table_readers`, or `columnar_part_meta`"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
   name: "osmia_checkpoint_pending_wal_bytes"
   type: METRIC_TYPE_GAUGE
   description: "The size of the entries that the log of the node holds and that are not in a checkpoint yet"

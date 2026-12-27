@@ -8,11 +8,12 @@
 //     to MaxWatches (10,000), returning SERVER_BUSY with limit =
 //     "watches_in_progress" once saturated. Each returned release function is
 //     idempotent.
-//   - Lock ordering: Registry.mu is a leaf mutex. It is never held while
-//     calling CommitHistory, storage Views, session registries, connection
-//     registries, eviction callbacks, or slot release callbacks. Wake channel
-//     sends (capacity 1, non-blocking) and eviction callbacks always run after
-//     releasing Registry.mu.
+//   - Lock ordering: Registry.mu is a leaf mutex with respect to all other
+//     node locks (memlimit.Account.mu is acquired only beneath Registry.mu).
+//     It is never held while calling CommitHistory, storage Views, session
+//     registries, connection registries, eviction callbacks, or slot release
+//     callbacks. Wake channel sends (capacity 1, non-blocking) and eviction
+//     callbacks always run after releasing Registry.mu.
 //   - Post-apply protocol: callers publish the storage View and append the
 //     entry to CommitHistory (or RefCommitHistory) before calling
 //     OnFenceApplied, OnShardApplied, OnRefApplied, or OnSnapshotRestored.
@@ -33,6 +34,9 @@
 //     claimed before Promote is never exposed or counted.
 //   - osmia_watch_events_total is incremented solely via RecordEvent at the
 //     authoritative emission site, never on dequeue.
+//   - readRecordAcct (when a Budget is provided) tracks the sum of
+//     ReadRecordBytes for every registered watch from RegisterProvisional
+//     through removal in removeEntryLocked. Close releases the account.
 package watchreg
 
 import (
@@ -55,6 +59,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -233,6 +238,7 @@ type Config struct {
 	ShardMapEpoch     ids.ShardMapEpoch
 	RefLSN            logentry.LSN
 	RefCatalogVersion ids.CatalogVersion
+	Budget            *memlimit.Budget
 }
 
 type shardState struct {
@@ -343,35 +349,37 @@ type Registry struct {
 	hooks faultHooks
 
 	// mu is a leaf mutex; see package doc for the lock ordering invariant.
-	mu            sync.Mutex
-	closed        bool
-	reserved      int
-	shardMapEpoch ids.ShardMapEpoch
-	shards        map[ids.ShardID]*shardState
-	shardOrder    []*shardState
-	refPublished  logentry.LSN
-	refCatalogVer ids.CatalogVersion
-	refPoints     intervalTree
-	refSpans      intervalTree
-	refReverse    reverseIndex
-	refWatches    map[*watchEntry]struct{}
-	byID          map[ids.WatchID]*watchEntry
-	byTenant      map[keyspace.Tenant]map[*watchEntry]struct{}
-	waiters       []*posWaiter
+	mu             sync.Mutex
+	readRecordAcct *memlimit.Account
+	closed         bool
+	reserved       int
+	shardMapEpoch  ids.ShardMapEpoch
+	shards         map[ids.ShardID]*shardState
+	shardOrder     []*shardState
+	refPublished   logentry.LSN
+	refCatalogVer  ids.CatalogVersion
+	refPoints      intervalTree
+	refSpans       intervalTree
+	refReverse     reverseIndex
+	refWatches     map[*watchEntry]struct{}
+	byID           map[ids.WatchID]*watchEntry
+	byTenant       map[keyspace.Tenant]map[*watchEntry]struct{}
+	waiters        []*posWaiter
 }
 
 // New constructs a Registry seeded with the initial shard positions, node-wide
 // ShardMap epoch, and RefKV position in cfg.
 func New(cfg Config) *Registry {
 	r := &Registry{
-		shardMapEpoch: cfg.ShardMapEpoch,
-		shards:        make(map[ids.ShardID]*shardState, len(cfg.Shards)),
-		shardOrder:    make([]*shardState, 0, len(cfg.Shards)),
-		refPublished:  cfg.RefLSN,
-		refCatalogVer: cfg.RefCatalogVersion,
-		refWatches:    make(map[*watchEntry]struct{}),
-		byID:          make(map[ids.WatchID]*watchEntry),
-		byTenant:      make(map[keyspace.Tenant]map[*watchEntry]struct{}),
+		readRecordAcct: cfg.Budget.Account(memlimit.WatchReadRecords),
+		shardMapEpoch:  cfg.ShardMapEpoch,
+		shards:         make(map[ids.ShardID]*shardState, len(cfg.Shards)),
+		shardOrder:     make([]*shardState, 0, len(cfg.Shards)),
+		refPublished:   cfg.RefLSN,
+		refCatalogVer:  cfg.RefCatalogVersion,
+		refWatches:     make(map[*watchEntry]struct{}),
+		byID:           make(map[ids.WatchID]*watchEntry),
+		byTenant:       make(map[keyspace.Tenant]map[*watchEntry]struct{}),
 	}
 	for _, s := range cfg.Shards {
 		if _, exists := r.shards[s.ID]; exists {
@@ -598,6 +606,7 @@ func (r *Registry) insertEntryLocked(entry *watchEntry, sh *shardState, local, s
 	for _, rng := range shared {
 		r.insertRangeLocked(entry, &r.refPoints, &r.refSpans, &r.refReverse, rng)
 	}
+	r.readRecordAcct.Add(entry.readRecordBytes)
 }
 
 func (r *Registry) insertRangeLocked(entry *watchEntry, points, spans *intervalTree, reverse *reverseIndex, rng commitrequest.Range) {
@@ -656,6 +665,7 @@ func (r *Registry) removeEntryLocked(entry *watchEntry) {
 		entry.shard.readRecordBytes -= entry.readRecordBytes
 		entry.promoted = false
 	}
+	r.readRecordAcct.Add(-entry.readRecordBytes)
 }
 
 func (r *Registry) claimWithOutcomeLocked(entry *watchEntry) bool {
@@ -1141,6 +1151,7 @@ func (r *Registry) Close() {
 			})
 		}
 	}
+	r.readRecordAcct.Close()
 	r.mu.Unlock()
 
 	closeAll(ready)

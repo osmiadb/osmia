@@ -86,7 +86,7 @@ func NewPool(o PoolOptions) *Pool {
 		}
 		return testport.Threshold(memtablesWithoutMemoryLimit, smallMemtablesMax)
 	}
-	return newPool(f, limit, o.Budget.Account(memlimit.Memtables), o.Files)
+	return newPool(f, limit, o.Budget, o.Files)
 }
 
 // memtablesWithoutMemoryLimit bounds the combined active and frozen memtables
@@ -99,10 +99,10 @@ const memtablesWithoutMemoryLimit = storagefixed.BlockCacheSizeWithoutMemoryLimi
 // memtable backpressure without excessive flushing.
 const smallMemtablesMax = 128 << 10
 
-func newPool(f base.Fixed, memtables func() int64, memAcct *memlimit.Account, files *filepool.Pool) *Pool {
+func newPool(f base.Fixed, memtables func() int64, budget *memlimit.Budget, files *filepool.Pool) *Pool {
 	return &Pool{
 		fixed: f,
-		ep:    engine.NewPool(f, memtables, memAcct, files),
+		ep:    engine.NewPool(f, memtables, budget, files),
 		pacer: newPacer(f.BackgroundSpeed),
 		steps: newPoolStepGate(),
 	}

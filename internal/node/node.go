@@ -499,7 +499,7 @@ func open(o Options) (*Node, error) {
 			Executor:     o.Executor,
 		},
 		Streams:  stream.Options{OnBroken: stop, Files: pool.Files()},
-		Columnar: columnar.Options{Cache: colCache, OnCorrupt: colbuild.OnCorrupt(stop), OnFatalIO: stop, Files: pool.Files()},
+		Columnar: columnar.Options{Cache: colCache, OnCorrupt: colbuild.OnCorrupt(stop), OnFatalIO: stop, Files: pool.Files(), Budget: memory},
 	}
 
 	initMap, err := o.initialShardMap()
@@ -899,6 +899,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		InFlight:      n.inFlight,
 		Seats:         n.seats,
 		Stats:         n.stats.Recorder(shardmap.MetaID),
+		Budget:        n.memory,
 	})
 	if err != nil {
 		return nil, err
@@ -971,6 +972,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			InFlight:      n.inFlight,
 			Seats:         n.seats,
 			Stats:         n.stats.Recorder(sh.id),
+			Budget:        n.memory,
 		})
 		if err != nil {
 			return nil, err
@@ -1129,6 +1131,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("close the journals of the shards: %w", cerr))
 		}
 	}
+	closePlanCaches(n.shards)
 	for _, sh := range n.shards {
 		if cerr := sh.machine.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", sh.id, cerr))

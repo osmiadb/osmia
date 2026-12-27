@@ -13,6 +13,7 @@ import (
 // instances: the block cache, the pool of open files, the pinned-memtable
 // memory tracker, and the memory of the active and frozen memtables.
 type Pool struct {
+	budget *memlimit.Budget
 	blocks *cache.Cache
 	files  *filepool.Pool
 	// ownsFiles is true when NewPool made files.
@@ -25,22 +26,23 @@ type Pool struct {
 // NewPool allocates a Pool bounded by the node-wide limits in f. memtables
 // returns the limit of the memory of the active and frozen memtables of all
 // the engines of the Pool, which can change over time. When it is nil, that
-// memory has no limit but the memtables of each engine. memAcct, when non-nil,
-// tracks the combined active and frozen memtable bytes across all engines of
-// the Pool. files is the pool of the open files that the engines share with
-// the other stores of the node. When it is nil, NewPool makes one of
-// f.OpenFilesMax files, and Close closes it.
-func NewPool(f base.Fixed, memtables func() int64, memAcct *memlimit.Account, files *filepool.Pool) *Pool {
+// memory has no limit but the memtables of each engine. budget, when non-nil,
+// supplies the Memtables, BlockCache, PinnedMemtables, and TableReaders
+// accounts of the Pool and its attached engines. files is the pool of the
+// open files that the engines share with the other stores of the node. When it
+// is nil, NewPool makes one of f.OpenFilesMax files, and Close closes it.
+func NewPool(f base.Fixed, memtables func() int64, budget *memlimit.Budget, files *filepool.Pool) *Pool {
 	owns := files == nil
 	if owns {
 		files = filepool.New(int(f.OpenFilesMax))
 	}
 	return &Pool{
-		blocks:    cache.New(f.BlockCacheSize),
+		budget:    budget,
+		blocks:    cache.NewPooled(f.BlockCacheSize, budget),
 		files:     files,
 		ownsFiles: owns,
-		pins:      newPinPool(f.PinnedMemtableMemoryMax),
-		mem:       newMemPool(memtables, memAcct),
+		pins:      newPinPool(f.PinnedMemtableMemoryMax, budget),
+		mem:       newMemPool(memtables, budget.Account(memlimit.Memtables)),
 	}
 }
 
@@ -76,11 +78,13 @@ func (p *Pool) NotifyBroken() {
 }
 
 // Close disables memory gating, wakes registered listeners, releases the
-// memtable memory account, and closes the pool of open files when NewPool made
+// Pool memory accounts, and closes the pool of open files when NewPool made
 // it.
 func (p *Pool) Close() error {
 	p.NotifyBroken()
 	p.mem.closeAccount()
+	p.pins.closeAccount()
+	p.blocks.Close()
 	if !p.ownsFiles {
 		return nil
 	}

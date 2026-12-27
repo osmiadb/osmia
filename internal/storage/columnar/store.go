@@ -94,6 +94,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
@@ -120,6 +121,9 @@ type Options struct {
 	// other stores of the node. A Store without one makes a pool of
 	// open_files_max files of its own.
 	Files *filepool.Pool
+	// Budget, when non-nil, receives the in-memory .cpart metadata footprint
+	// under its ColumnarPartMeta account.
+	Budget *memlimit.Budget
 }
 
 // LivePart names a .cpart file of a table that the owner of a Store holds.
@@ -161,10 +165,11 @@ type Store struct {
 	// mu; Snapshot reads it without mu. It is never nil after Open returns.
 	current atomic.Pointer[fileSet]
 
-	mu     sync.Mutex
-	parts  map[[sha256.Size]byte]*part
-	broken error
-	closed bool
+	mu       sync.Mutex
+	metaAcct *memlimit.Account
+	parts    map[[sha256.Size]byte]*part
+	broken   error
+	closed   bool
 	// sizeBytes, partCount, pinnedBytes, and largestLivePartBytes are the
 	// numbers of Stats. They change under mu, and Stats reads them without
 	// it, so that a removal of a file under mu does not hold up a reader of
@@ -242,7 +247,8 @@ var ErrClosed = errors.New("the columnar store is closed")
 func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error) {
 	s := &Store{
 		fs: fsys, dir: dir, cache: opts.Cache, onCorrupt: opts.OnCorrupt, onFatalIO: opts.OnFatalIO,
-		targetBytes: opts.TargetFileBytes, parts: map[[sha256.Size]byte]*part{},
+		targetBytes: opts.TargetFileBytes, metaAcct: opts.Budget.Account(memlimit.ColumnarPartMeta),
+		parts: map[[sha256.Size]byte]*part{},
 	}
 	if s.cache == nil {
 		s.cache = NewChunkCache(DefaultCacheBytes)
@@ -297,10 +303,12 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 				return nil, s.closeAll(s.corrupt(err))
 			}
 			p.live = true
+			p.metaBytes = partMetaBytes(p.h, p.rgs)
 			s.parts[h] = p
 			tables = addLivePart(tables, table, p)
 			s.partCount.Add(1)
 			s.sizeBytes.Add(p.size)
+			s.metaAcct.Add(p.metaBytes)
 			continue
 		default:
 			return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the name %q is no file of a columnar store", dir, name))))
@@ -339,8 +347,10 @@ func ParseName(name string) ([sha256.Size]byte, bool) {
 	return h, true
 }
 
-// closeAll closes the files of the Store after Open failed, and returns err.
+// closeAll closes the files and metadata account of the Store after Open
+// failed, and returns err.
 func (s *Store) closeAll(err error) error {
+	s.metaAcct.Close()
 	return errors.Join(err, s.files.Close())
 }
 
@@ -495,8 +505,10 @@ func (s *Store) commitFile(tmp string, table ids.ObjectID, info *PartInfo) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p.h, p.rgs, p.info = opened.h, opened.rgs, opened.info
+	p.metaBytes = partMetaBytes(p.h, p.rgs)
 	s.sizeBytes.Add(p.size)
 	s.pinnedBytes.Add(p.size)
+	s.metaAcct.Add(p.metaBytes)
 	return nil
 }
 
@@ -544,6 +556,10 @@ func (s *Store) unlinkPart(p *part) error {
 	delete(s.parts, p.hash)
 	s.sizeBytes.Add(-p.size)
 	s.pinnedBytes.Add(-p.size)
+	if p.metaBytes != 0 {
+		s.metaAcct.Add(-p.metaBytes)
+		p.metaBytes = 0
+	}
 	var errs []error
 	if err := s.files.Evict(p.name); err != nil {
 		errs = append(errs, err)
@@ -745,6 +761,7 @@ func (s *Store) Close() error {
 	if old.refs.Add(-1) == 0 {
 		_ = s.releaseFileSetLocked(old)
 	}
+	s.metaAcct.Close()
 	return s.files.Close()
 }
 

@@ -289,6 +289,30 @@ func rowGroupDirSize(rg *rowGroupMeta) int {
 	return n
 }
 
+// partMetaBytes estimates the in-memory metadata footprint of a decoded .cpart
+// header and directory retained by a part.
+func partMetaBytes(h *header, rgs []rowGroupMeta) int64 {
+	if h == nil {
+		return 0
+	}
+	const (
+		headerColBytes   = 16
+		rgStructBytes    = 80
+		spanStructBytes  = 48
+		chunkStructBytes = 16
+		zoneStructBytes  = 64
+	)
+	n := int64(headerSize(len(h.cols))) + 4 + int64(len(h.cols))*headerColBytes
+	for i := range rgs {
+		rg := &rgs[i]
+		n += int64(rowGroupDirSize(rg)) + rgStructBytes +
+			int64(len(rg.spans))*spanStructBytes +
+			int64(len(rg.chunks))*chunkStructBytes +
+			int64(len(rg.zones))*zoneStructBytes
+	}
+	return n
+}
+
 // dirReader reads the parts of a directory, and fails at its end.
 type dirReader struct {
 	b   []byte

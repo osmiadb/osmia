@@ -294,8 +294,11 @@ EMIT ASYNC INTO notes_move (workspace_id, kind, id, body)
 
 ```sql
 -- 更新（ExecuteTx、tenant 未指定。1 文目に assert matched_count = 1）
--- workspace_id が変わりうるため、先に旧テナントへ DELETE を出す
+-- workspace_id が変わりうるため、先に旧テナントを記録し、変わるときは旧テナントへ DELETE を出す
 SELECT id FROM notes_move_state WHERE id = 1 AND moved = FALSE;
+INSERT INTO notes_move_tenants (workspace_id)
+  SELECT DISTINCT CAST(workspace_id AS workspace_id) FROM notes WHERE id = $id
+  ON CONFLICT (workspace_id) DO NOTHING;
 EMIT ASYNC INTO notes_move (workspace_id, kind, id)
   VALUES (CAST(n.workspace_id AS workspace_id), 'DELETE', n.id)
   FROM notes AS n
@@ -312,8 +315,11 @@ EMIT ASYNC INTO notes_move (workspace_id, kind, id, body)
 
 ```sql
 -- 削除（ExecuteTx、tenant 未指定。1 文目に assert matched_count = 1）
--- 削除前に旧行からテナントを読んで DELETE を出す
+-- 削除前に旧行のテナントを記録し、旧テナントへ DELETE を出す
 SELECT id FROM notes_move_state WHERE id = 1 AND moved = FALSE;
+INSERT INTO notes_move_tenants (workspace_id)
+  SELECT DISTINCT CAST(workspace_id AS workspace_id) FROM notes WHERE id = $id
+  ON CONFLICT (workspace_id) DO NOTHING;
 EMIT ASYNC INTO notes_move (workspace_id, kind, id)
   VALUES (CAST(n.workspace_id AS workspace_id), 'DELETE', n.id)
   FROM notes AS n
@@ -336,7 +342,7 @@ EMIT ASYNC INTO notes_move (workspace_id, kind, id, body)
   ORDER BY n.id;
 ```
 
-4. ワーカーで `notes_move` を購読し、受け取ったイベントのテナントを指定したトランザクションで、新しいテーブルへの反映と `ACK` を同時に確定する。移行中のイベントを `TERM` で DLQ に落として飛ばさないようにする（切り替える前に DLQ が空であることを [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で確かめる）。
+4. ワーカーで `notes_move` を購読し、受け取ったイベントのテナントを指定したトランザクションで、新しいテーブルへの反映と `ACK` を同時に確定する。移行中のイベントを `TERM` で DLQ に落として飛ばさないようにし、`max_deliver` 到達による DLQ 移行にも備える（切り替える前に DLQ が空であることを [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で確かめる）。
 
 ```sql
 -- kind = 'UPSERT'（ExecuteTx、tenant = ('workspace_id', $workspace_id)）
@@ -353,12 +359,17 @@ ACK ON notes_move $receipt;
 ```
 
 ```sql
--- kind = 'CUTOVER'（ExecuteTx、tenant = ('workspace_id', $workspace_id)）
+-- kind = 'CUTOVER'（ExecuteTx、tenant = ('workspace_id', $workspace_id)。1 文目に assert matched_count = 0）
+SELECT _event_id FROM dead_letters(notes_move) LIMIT 1;
 INSERT INTO notes_ready (workspace_id, id)
   VALUES ($workspace_id, 1)
   ON CONFLICT (id) DO NOTHING;
 ACK ON notes_move $receipt;
 ```
+
+* 移行中のイベントが DLQ に入った場合（`TERM` だけでなく `max_deliver` 到達でも移る）は、`REDRIVE` を使ってはならない。`REDRIVE` はイベントを待ち行列の末尾に戻すため、後続の新しい値を古い値で上書きしたうえで DLQ が空になる。
+* 代わりに、`tenant` 未指定のトランザクションで古いテーブル `notes` から同じ `id` の現在行を読み、同じ `workspace_id` の行があれば `'UPSERT'` を、行がなくなっているか別の `workspace_id` へ移っていれば DLQ のイベントの `workspace_id` 宛てに `'DELETE'` を `EMIT ASYNC INTO notes_move` で出し直す。その後、対象テナントのトランザクションで `DELETE FROM dead_letters(notes_move) WHERE _event_id = $event_id` を実行して DLQ の項目を消す。
+* 上の `'CUTOVER'` トランザクションは、先頭の `dead_letters(notes_move)` の検査が `assert` `matched_count = 0` で失敗（`ASSERTION_FAILED`）すると、`notes_ready` を作らずにアボートする（アボートした `'CUTOVER'` は再試行され、DLQ が空にならないまま `max_deliver` に達すると自身も DLQ へ移る）。`moved = FALSE` の間は修復イベントを出し直して DLQ の項目を消してから手順 5 へ進む。すでに `moved = TRUE` で `'CUTOVER'` が送られている場合は、`max_inflight_per_tenant = 1` により再試行中の `'CUTOVER'` が後続の修復イベントを塞ぐため、`'CUTOVER'` が DLQ へ移り [`system.outbox`](system-views.ja.md#systemoutbox) に `notes_move` 宛ての未配送イベントがない（かつそのテナントの `notes_ready` が未作成である）ことを確かめてから、古いテーブルから修復イベントを出し直して反映と `ACK` を待ち、修復対象と `'CUTOVER'` を `dead_letters(notes_move)` から消してそのテナントへ `'CUTOVER'` を出し直す。
 
 5. 手順 3 のすべての塊が終わったら、1 つのトランザクションで古い側を移行済みに印を付けて、各対象テナントへ最後のイベント `'CUTOVER'` を送る。印が付いた後は古い側の書き込みが `assert` で拒否される。新しい側では、`notes_ready` に行 `id = 1` が入ってから（書き込みでは `SELECT id FROM notes_ready WHERE id = 1` に `assert` `matched_count = 1` を付けて）読み書きを始める。
 
@@ -371,7 +382,8 @@ EMIT ASYNC INTO notes_move (workspace_id, kind)
 ```
 
 * 対象テナント数が多くて手順 5 がトランザクションや Outbox の上限を超える場合は、先に `notes_move_state` を `moved = TRUE` にするトランザクションだけを確定し、変化しなくなった `notes_move_tenants` を範囲ごとに区切って `'CUTOVER'` を送る。切り替え後に新しく作るテナントは、新しい側で直接始める。
-* 古いテーブルがすでに別の `TENANT KEY` を持つ場合は送信元パーティションが複数になるため、`notes_move_state` を送信元テナントごとに持ち、すべての送信元テナントから `'CUTOVER'` を受け取った後に新しい側を始める（異なる送信元パーティションからのイベントの順序は保証されないため、同じ行を複数の送信元から更新しうる場合は行の版番号も比較する）。
+* 既存のテナントのうち `notes` に現在 0 行しかないテナントは手順 3 のバックフィルでは `notes_move_tenants` に入らないため、手順 5 の切り替え前に `notes_move_tenants` へ登録しておく（手順 1 のとおり、既存のテナント一覧テーブルを `notes_move_tenants` の代わりに使う場合は不要）。
+* 古いテーブルがすでに別の `TENANT KEY` を持つ場合は送信元パーティションが複数になるため、`notes_move_state` と `notes_move_tenants` の両方を古い `TENANT KEY` で作り、`notes_move` のイベントに送信元テナントの列を追加し、`notes_ready` の行を送信元テナントごとに持つ。各送信元テナントがそれぞれの対象テナントへ `'CUTOVER'` を送り、想定するすべての送信元テナントが `notes_ready` に記録された後に新しい側を始める（異なる送信元パーティションからのイベントの順序は保証されないため、同じ行を複数の送信元から更新しうる場合は行の版番号も比較する）。
 * すべての対象テナントで `notes_ready` の行ができ、[`system.outbox`](system-views.ja.md#systemoutbox) に `notes_move` 宛ての未配送イベントがなく、DLQ も空であることを確認したうえで、アプリが補助テーブルを使わなくなったら DDL トランザクションで古いテーブルと補助オブジェクトを削除し、`notes_new` の名前を `notes` に変える。
 
 この方法を使う場合でも、次の点はアプリが扱う。

@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 func TestDatabaseHistoryConstructorsAndValidation(t *testing.T) {
@@ -81,4 +82,61 @@ func TestDatabaseHistoryConstructorsAndValidation(t *testing.T) {
 	if err := (ids.DatabaseHistory{}).Validate(); err == nil {
 		t.Error("zero DatabaseHistory passed Validate")
 	}
+}
+
+func FuzzDecodeHistoryID(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	f.Add(make([]byte, ids.HistoryIDSize))
+	f.Add([]byte(nil))
+	f.Add([]byte{0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var id ids.HistoryID
+		var err error
+		fuzzcheck.Alloc(t, len(data), func() {
+			id, err = ids.HistoryIDFromBytes(data)
+		})
+		if err != nil {
+			return
+		}
+		raw := id.Bytes()
+		if !bytes.Equal(raw[:], data) {
+			t.Fatalf("round-trip bytes = %x, want %x", raw[:], data)
+		}
+		if raw == ([ids.HistoryIDSize]byte{}) {
+			t.Fatal("HistoryIDFromBytes accepted all zeros")
+		}
+		parsed, err := ids.ParseHistoryID(id.String())
+		if err != nil || parsed != id {
+			t.Fatalf("ParseHistoryID(%q) = %v, %v, want %v", id.String(), parsed, err, id)
+		}
+	})
+}
+
+func FuzzParseHistoryID(f *testing.F) {
+	f.Add("0123456789abcdef0123456789abcdef")
+	f.Add("0123456789ABCDEF0123456789ABCDEF")
+	f.Add("00000000000000000000000000000000")
+	f.Add("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+	f.Add("")
+	f.Fuzz(func(t *testing.T, s string) {
+		var id ids.HistoryID
+		var err error
+		fuzzcheck.Alloc(t, len(s), func() {
+			id, err = ids.ParseHistoryID(s)
+		})
+		if err != nil {
+			return
+		}
+		if id.Bytes() == ([ids.HistoryIDSize]byte{}) {
+			t.Fatalf("ParseHistoryID(%q) accepted all zeros", s)
+		}
+		if got := id.String(); got != s {
+			t.Fatalf("ParseHistoryID(%q).String() = %q, want %q", s, got, s)
+		}
+		raw := id.Bytes()
+		rt, err := ids.HistoryIDFromBytes(raw[:])
+		if err != nil || rt != id {
+			t.Fatalf("HistoryIDFromBytes round-trip = %v, %v, want %v", rt, err, id)
+		}
+	})
 }

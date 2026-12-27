@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -12,6 +13,18 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+// TableRowSpan returns the half-open key span covering every row of tableID
+// within scope.
+func TableRowSpan(tableID ids.ObjectID, scope keyspace.Scope) (keyspace.Span, error) {
+	return tablekey.TableRowSpan(tableID, scope)
+}
+
+// DecodeTableRowPrefix decodes the table ID, tenant key, and primary-key suffix
+// from a row key belonging to tenant type tt.
+func DecodeTableRowPrefix(rowKey []byte, tt ids.TenantTypeID) (ids.ObjectID, keyspace.Tenant, []byte, error) {
+	return tablekey.DecodeTableRowPrefix(rowKey, tt)
+}
 
 // RowKey returns the key of the row of t whose primary key has the values
 // pk, one for each column of the primary key, in the order of the key. In a

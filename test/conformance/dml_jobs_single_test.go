@@ -78,10 +78,11 @@ func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 				sqlStep("INSERT INTO dj_ref (id) VALUES (1), (3)"),
 			)
 
-			// Fail-closed gates: CROSS TENANT and INSERT INTO ... SELECT stay UNIMPLEMENTED.
+			// Fail-closed gates: INSERT INTO ... SELECT stays UNIMPLEMENTED, with
+			// and without CROSS TENANT.
 			for _, unimpl := range []string{
-				"START JOB CROSS TENANT DELETE FROM dj_t",
 				"START JOB INSERT INTO dj_g (id, note) SELECT id, 'x' FROM dj_ref",
+				"START JOB CROSS TENANT INSERT INTO dj_t (tn, id, note) SELECT tn, id, 'x' FROM dj_t",
 			} {
 				out, _, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{Sql: unimpl})
 				if out.code != connect.CodeUnimplemented {

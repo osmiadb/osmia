@@ -9,16 +9,94 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
+// BucketProgress pairs a virtual bucket number with its committed 0x27
+// JobProgress record.
+type BucketProgress struct {
+	Bucket   uint16
+	Progress jobfmt.JobProgress
+}
+
+// RowCursorEntry pairs a tenant key with its committed 0x2b subkey 0x02
+// JobRowCursor record.
+type RowCursorEntry struct {
+	TenantTypeID ids.TenantTypeID
+	TenantID     string
+	Cursor       jobfmt.JobRowCursor
+}
+
+// ShardJobProgress holds one shard's 0x27 JobProgress entries (keyed by
+// virtual bucket) and 0x2b row cursors for a single job.
+type ShardJobProgress struct {
+	Buckets    []BucketProgress
+	RowCursors []RowCursorEntry
+}
+
+// ExtractShardProgress extracts all 0x27 JobProgress entries and 0x2b subkey
+// 0x02 JobRowCursor entries for every job present in tables.
+func ExtractShardProgress(tables map[string]string) (map[ids.JobID]ShardJobProgress, error) {
+	var out map[ids.JobID]ShardJobProgress
+	for _, k := range slices.Sorted(maps.Keys(tables)) {
+		kb := []byte(k)
+		switch {
+		case bytes.HasPrefix(kb, keys.JobProgress.Tag()):
+			_, bucket, keyJID, err := keyspace.DecodeJobProgressKey(kb)
+			if err != nil {
+				return nil, fmt.Errorf("decode job_progress key: %w", err)
+			}
+			prog, err := jobfmt.DecodeJobProgress([]byte(tables[k]))
+			if err != nil {
+				return nil, fmt.Errorf("decode job_progress value: %w", err)
+			}
+			jid := prog.JobID
+			if jid.IsZero() {
+				jid = keyJID
+			}
+			if out == nil {
+				out = map[ids.JobID]ShardJobProgress{}
+			}
+			sp := out[jid]
+			sp.Buckets = append(sp.Buckets, BucketProgress{Bucket: bucket, Progress: prog})
+			out[jid] = sp
+		case bytes.HasPrefix(kb, keys.JobData.Tag()):
+			kt, jid, err := keyspace.DecodeJobRowCursorKey(kb)
+			if err != nil {
+				continue
+			}
+			tid, ok := kt.ID()
+			if !ok {
+				continue
+			}
+			cur, err := jobfmt.DecodeJobRowCursor([]byte(tables[k]))
+			if err != nil {
+				return nil, fmt.Errorf("decode job_data row cursor value: %w", err)
+			}
+			if out == nil {
+				out = map[ids.JobID]ShardJobProgress{}
+			}
+			sp := out[jid]
+			sp.RowCursors = append(sp.RowCursors, RowCursorEntry{
+				TenantTypeID: kt.TypeID(),
+				TenantID:     tid,
+				Cursor:       cur,
+			})
+			out[jid] = sp
+		}
+	}
+	return out, nil
+}
+
 type pendingElem struct {
-	stage   catalog.SchemaStage
-	cursors map[ids.ShardID]jobfmt.ProgressCursor
+	stage    catalog.SchemaStage
+	progress map[ids.ShardID]ShardJobProgress
 }
 
 // PendingExceptions records schema elements on one table backed by an active
@@ -150,30 +228,104 @@ func (p PendingExceptions) MayLackZeroRowID(shard ids.ShardID, rawKey []byte) bo
 }
 
 func (p PendingExceptions) afterCursor(el pendingElem, shard ids.ShardID, rawKey []byte) bool {
-	if len(el.cursors) == 0 {
+	if len(el.progress) == 0 {
 		return true
 	}
-	cur, ok := el.cursors[shard]
+	sp, ok := el.progress[shard]
 	if !ok {
-		cur, ok = el.cursors[shardmap.GlobalID]
+		sp, ok = el.progress[shardmap.GlobalID]
 	}
 	if !ok {
-		cur, ok = el.cursors[""]
+		sp, ok = el.progress[""]
 	}
 	if !ok {
 		return true
 	}
-	switch c := cur.(type) {
-	case jobfmt.CursorNotStarted, jobfmt.CursorAfterTenant:
+	if len(sp.Buckets) == 0 {
+		return true
+	}
+	if p.tenantTypeID == ids.NoTenantType {
+		var prog jobfmt.JobProgress
+		found := false
+		for _, bp := range sp.Buckets {
+			if bp.Bucket == 0 {
+				prog = bp.Progress
+				found = true
+				break
+			}
+		}
+		if !found {
+			return true
+		}
+		switch c := prog.Cursor.(type) {
+		case jobfmt.CursorNotStarted:
+			return true
+		case jobfmt.CursorBucketDone:
+			return c.ThroughBucket < keyspace.BucketCount-1
+		case jobfmt.CursorAfterRow:
+			lastKey, err := codec.TableRowKeyFromPK(p.tableID, keyspace.NoTenant(), c.PrimaryKey)
+			if err != nil {
+				return false
+			}
+			return bytes.Compare(rawKey, lastKey) > 0
+		case jobfmt.CursorAfterTenant:
+			return true
+		default:
+			return false
+		}
+	}
+	_, rowKT, _, err := tablekey.DecodeTableRowPrefix(rawKey, p.tenantTypeID)
+	if err != nil {
+		return false
+	}
+	rowBucket := rowKT.Bucket()
+	var bucketEntry opt.Val[jobfmt.JobProgress]
+	for _, bp := range sp.Buckets {
+		if cur, done := bp.Progress.Cursor.(jobfmt.CursorBucketDone); done {
+			if rowBucket >= bp.Bucket && rowBucket <= cur.ThroughBucket {
+				return false
+			}
+		}
+		if bp.Bucket == rowBucket {
+			bucketEntry = opt.Some(bp.Progress)
+		}
+	}
+	prog, hasBucket := bucketEntry.Get()
+	if !hasBucket {
+		return true
+	}
+	switch c := prog.Cursor.(type) {
+	case jobfmt.CursorNotStarted:
 		return true
 	case jobfmt.CursorBucketDone:
-		return c.ThroughBucket < keyspace.BucketCount-1
-	case jobfmt.CursorAfterRow:
-		kt := keyspace.NoTenant()
-		if tid, hasTID := c.TenantID.Get(); hasTID {
-			kt = keyspace.ForTenant(p.tenantTypeID, tid)
+		return false
+	case jobfmt.CursorAfterTenant:
+		prevSpan, serr := tablekey.TableRowSpan(p.tableID, keyspace.ForTenant(p.tenantTypeID, c.TenantID).Scope())
+		if serr != nil {
+			return false
 		}
-		lastKey, err := codec.TableRowKeyFromPK(p.tableID, kt, c.PrimaryKey)
+		return bytes.Compare(rawKey, prevSpan.End) >= 0
+	case jobfmt.CursorAfterRow:
+		tid, hasTID := c.TenantID.Get()
+		if !hasTID {
+			return false
+		}
+		pk := c.PrimaryKey
+		if len(pk) == 0 {
+			foundCur := false
+			for _, rc := range sp.RowCursors {
+				if rc.TenantTypeID == p.tenantTypeID && rc.TenantID == tid {
+					pk = rc.Cursor.PrimaryKey
+					foundCur = true
+					break
+				}
+			}
+			if !foundCur || len(pk) == 0 {
+				return false
+			}
+		}
+		kt := keyspace.ForTenant(p.tenantTypeID, tid)
+		lastKey, err := codec.TableRowKeyFromPK(p.tableID, kt, pk)
 		if err != nil {
 			return false
 		}
@@ -201,11 +353,11 @@ func PendingExceptionsOf(t *catalog.Table, jobs map[ids.JobID]jobfmt.JobRecord, 
 
 // PendingExceptionsWithProgress validates t.PendingDDL headers and builds the
 // eligible per-row partial-backfill exception set using progressByShard
-// (mapping shard ID -> job ID -> latest 0x27 JobProgress).
+// (mapping shard ID -> job ID -> ShardJobProgress).
 func PendingExceptionsWithProgress(
 	t *catalog.Table,
 	jobs map[ids.JobID]jobfmt.JobRecord,
-	progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress,
+	progressByShard map[ids.ShardID]map[ids.JobID]ShardJobProgress,
 	checkJobRecords bool,
 ) (PendingExceptions, []history.Violation) {
 	pe := PendingExceptions{
@@ -217,20 +369,20 @@ func PendingExceptionsWithProgress(
 		links:        map[catalog.LinkID]pendingElem{},
 		columns:      map[catalog.ColumnID]pendingElem{},
 	}
-	cursorsFor := func(jid ids.JobID) map[ids.ShardID]jobfmt.ProgressCursor {
+	progressFor := func(jid ids.JobID) map[ids.ShardID]ShardJobProgress {
 		if len(progressByShard) == 0 {
 			return nil
 		}
-		var out map[ids.ShardID]jobfmt.ProgressCursor
+		var out map[ids.ShardID]ShardJobProgress
 		for _, sid := range slices.Sorted(maps.Keys(progressByShard)) {
-			prog, ok := progressByShard[sid][jid]
+			sp, ok := progressByShard[sid][jid]
 			if !ok {
 				continue
 			}
 			if out == nil {
-				out = map[ids.ShardID]jobfmt.ProgressCursor{}
+				out = map[ids.ShardID]ShardJobProgress{}
 			}
-			out[sid] = prog.Cursor
+			out[sid] = sp
 		}
 		return out
 	}
@@ -254,7 +406,7 @@ func PendingExceptionsWithProgress(
 				vs = append(vs, stateTX5("the table %d pending DDL %s header disagrees with job record (state=%s stop_seq=%d)", t.ID, hdr.JobID, rec.State(), rec.StopSeq))
 			}
 		}
-		el := pendingElem{stage: hdr.Stage, cursors: cursorsFor(hdr.JobID)}
+		el := pendingElem{stage: hdr.Stage, progress: progressFor(hdr.JobID)}
 		catalog.MatchPendingDDL(p, catalog.PendingDDLCases[struct{}]{
 			AddIndex:            func(op catalog.PendingAddIndex) struct{} { pe.indexes[op.IndexID] = el; return struct{}{} },
 			AddUnique:           func(op catalog.PendingAddUnique) struct{} { pe.uniques[op.ConstraintID] = el; return struct{}{} },

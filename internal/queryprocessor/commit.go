@@ -216,6 +216,23 @@ func (e conflictError) Unwrap() error {
 	return errConflict
 }
 
+// metaCommitError wraps an error returned while acquiring Meta leadership for
+// or committing a catalog transaction so runBatch distinguishes Meta failures
+// from data shard errors without inferring origin from the reason alone.
+type metaCommitError struct {
+	err error
+}
+
+func (e *metaCommitError) Error() string { return e.err.Error() }
+func (e *metaCommitError) Unwrap() error { return e.err }
+
+func wrapMetaCommitErr(isCatalog bool, err error) error {
+	if isCatalog && err != nil {
+		return &metaCommitError{err: err}
+	}
+	return err
+}
+
 // send sends a commit request to the Adjudicator: at the same time as the
 // other runs, or in a run alone.
 type send func(context.Context, commitrequest.Request) (commitrequest.Answer, error)
@@ -322,7 +339,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 					return commitResult{}, kerr
 				}
 			}
-			return commitResult{}, p.fenceError(tx.Tenant(), err)
+			return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, p.fenceError(tx.Tenant(), err))
 		}
 		switch ans.Kind {
 		case commitrequest.Aborted:
@@ -343,7 +360,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 				}
 			}
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
-				return commitResult{}, err
+				return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, err)
 			}
 			emitted, settled, purged = streamOpStats(req.StreamOps)
 			continue
@@ -373,7 +390,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			if hasHandle {
 				_ = h.LeaveCommit(inflight.OutcomeUnknown)
 			}
-			return commitResult{}, commitUnknownErr(ans.Err)
+			return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, commitUnknownErr(ans.Err))
 		case commitrequest.Committed:
 			if hasHandle {
 				_ = h.LeaveCommit(inflight.OutcomeCommitted)

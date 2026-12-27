@@ -85,38 +85,19 @@ func CheckState(m history.Model, layout sqlmodel.TenantLayout) []history.Violati
 // CheckStateWithProgress checks TX-5 on m under layout using per-shard 0x27
 // job_progress cursors (or any 0x27 records inside m.Tables when
 // progressByShard is nil).
-func CheckStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress) []history.Violation {
+func CheckStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress) []history.Violation {
 	_, vs := decodeStateWithProgress(m, layout, progressByShard)
 	_, avs := decodeAuthState(m, stateViolation)
 	vs = append(vs, avs...)
 	return append(vs, RuleViolationsWithProgress(m, layout, progressByShard)...)
 }
 
-func extractJobProgressFromState(m history.Model) map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress {
-	var out map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress
-	for _, key := range slices.Sorted(maps.Keys(m.Tables)) {
-		kb := []byte(key)
-		if !bytes.HasPrefix(kb, keys.JobProgress.Tag()) {
-			continue
-		}
-		_, _, keyJID, err := keyspace.DecodeJobProgressKey(kb)
-		if err != nil {
-			continue
-		}
-		prog, err := jobfmt.DecodeJobProgress([]byte(m.Tables[key]))
-		if err != nil {
-			continue
-		}
-		jid := prog.JobID
-		if jid.IsZero() {
-			jid = keyJID
-		}
-		if out == nil {
-			out = map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress{shardmap.GlobalID: {}}
-		}
-		out[shardmap.GlobalID][jid] = prog
+func extractJobProgressFromState(m history.Model) map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress {
+	byJob, err := jobcheck.ExtractShardProgress(m.Tables)
+	if err != nil || len(byJob) == 0 {
+		return nil
 	}
-	return out
+	return map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress{shardmap.GlobalID: byJob}
 }
 
 func shardOfTableRow(layout sqlmodel.TenantLayout, t *catalog.Table, rawKey []byte) ids.ShardID {
@@ -155,7 +136,7 @@ func RuleViolations(m history.Model) []history.Violation {
 // RuleViolationsWithProgress returns TX-5 rule violations on m under layout,
 // deciding per-row PendingDDL waivers from progressByShard (or 0x27 records in
 // m.Tables when progressByShard is nil).
-func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress) []history.Violation {
+func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress) []history.Violation {
 	if progressByShard == nil {
 		progressByShard = extractJobProgressFromState(m)
 	}
@@ -900,7 +881,7 @@ func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, [
 	return decodeStateWithProgress(m, layout, nil)
 }
 
-func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress) (decodedState, []history.Violation) {
+func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress) (decodedState, []history.Violation) {
 	if progressByShard == nil {
 		progressByShard = extractJobProgressFromState(m)
 	}

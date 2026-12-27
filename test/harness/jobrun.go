@@ -588,30 +588,15 @@ func verifyJobScenarioRun(
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, nil)...)
 
 	layers := make(map[ids.ShardID]history.Model, len(mr.byShard))
-	progressByShard := make(map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress, len(mr.byShard))
+	progressByShard := make(map[ids.ShardID]map[ids.JobID]jobcheck.ShardJobProgress, len(mr.byShard))
 	for sid, sb := range mr.byShard {
 		layers[sid] = sb.layers
-		for k, v := range sb.layers.Tables {
-			kb := []byte(k)
-			if !bytes.HasPrefix(kb, keys.JobProgress.Tag()) {
-				continue
-			}
-			_, _, keyJID, kerr := keyspace.DecodeJobProgressKey(kb)
-			if kerr != nil {
-				return keepErr(fmt.Errorf("decode job_progress key on %q: %w", sid, kerr))
-			}
-			prog, derr := jobfmt.DecodeJobProgress([]byte(v))
-			if derr != nil {
-				return keepErr(fmt.Errorf("decode job_progress value on %q: %w", sid, derr))
-			}
-			jid := prog.JobID
-			if jid.IsZero() {
-				jid = keyJID
-			}
-			if progressByShard[sid] == nil {
-				progressByShard[sid] = map[ids.JobID]jobfmt.JobProgress{}
-			}
-			progressByShard[sid][jid] = prog
+		sp, perr := jobcheck.ExtractShardProgress(sb.layers.Tables)
+		if perr != nil {
+			return keepErr(fmt.Errorf("extract job progress on %q: %w", sid, perr))
+		}
+		if len(sp) > 0 {
+			progressByShard[sid] = sp
 		}
 	}
 	merged, mergeVs := check.MergeShardLayers(layers)

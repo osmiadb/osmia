@@ -544,10 +544,11 @@ func TestUpdateAndDeleteWriteTheRowsOfOrderByAndLimit(t *testing.T) {
 				"START JOB DELETE FROM items LIMIT 1",
 				"START JOB DELETE FROM items WHERE id > 1 RETURNING id",
 				"START JOB CROSS TENANT UPDATE items AS i SET qty = 1 ORDER BY i.id LIMIT 1",
+				"START JOB CROSS TENANT UPDATE items AS i SET qty = 1 WHERE i.id > 1",
 			} {
 				cl.startJobFails(t, invalidRequest, sql)
 			}
-			cl.startJobFails(t, unimplemented, "START JOB CROSS TENANT UPDATE items AS i SET qty = 1 WHERE i.id > 1")
+			cl.startJobFails(t, unimplemented, "START JOB CROSS TENANT INSERT INTO items (id, qty) SELECT id, qty FROM items")
 			sql := "UPDATE items SET qty = 1 ORDER BY id LIMIT 1 ON ROW ERROR SKIP"
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": strconv.Itoa(strings.Index(sql, " ON ") + 1)}}, sqlStep(sql))
 			reset()

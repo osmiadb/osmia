@@ -955,9 +955,20 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 				}
 				cur, ok := prog.Cursor.(jobfmt.CursorAfterRow)
 				if !ok {
+					if tc.wantTenID {
+						if _, ns := prog.Cursor.(jobfmt.CursorNotStarted); ns {
+							continue
+						}
+						if _, at := prog.Cursor.(jobfmt.CursorAfterTenant); at {
+							continue
+						}
+					}
 					t.Fatalf("%s cursor = %T, want CursorAfterRow", tc.tbl, prog.Cursor)
 				}
 				if tc.wantTenID && cur.TenantID.IsSome() {
+					if len(cur.PrimaryKey) != 0 {
+						t.Fatalf("%s CursorAfterRow stored %d PK bytes in 0x27, want 0 (PK must live in 0x2b)", tc.tbl, len(cur.PrimaryKey))
+					}
 					sawTenantCursor = true
 				}
 				continue

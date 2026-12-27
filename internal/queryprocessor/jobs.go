@@ -113,7 +113,7 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 	if _, ok := tn.Get(); ok && metaJob(j) {
 		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB ALTER TABLE or START JOB CROSS TENANT, whose job the Meta Shard registers; send it without a tenant ID")
 	}
-	return checkParamNamesWithStep(params, stepParams, paramsList, bind.CheckDMLJobSyntaxStmt(j))
+	return checkParamNamesWithStep(params, stepParams, paramsList, bind.CheckDMLJobSyntaxStmt(j) || bind.CheckCrossTenantDMLJobSyntaxStmt(j))
 }
 
 // checkJob executes START JOB on targetShard (whose processor p is): it
@@ -139,6 +139,9 @@ func (p *Processor) checkJob(ctx context.Context, req StartJobRequest, params Pa
 	}
 	if j := startJobOf(parsed.Statement); j != nil && metaJob(j) && !j.CrossTenant {
 		return startDDLJob(p, ctx, req, params, parsed)
+	}
+	if j := startJobOf(parsed.Statement); j != nil && bind.CheckCrossTenantDMLJobSyntaxStmt(j) {
+		return startCrossTenantDMLJob(p, ctx, req, params, parsed)
 	}
 	if j := startJobOf(parsed.Statement); j != nil && bind.CheckDMLJobSyntaxStmt(j) {
 		return startDMLJob(p, ctx, req, params, parsed)

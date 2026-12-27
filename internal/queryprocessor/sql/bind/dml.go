@@ -199,6 +199,11 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
 			return nil, err
 		}
+		if b.s.ec.cross && t.Def.HasTenant() {
+			if err := b.s.out.recordTenantTypePriv(authz.PrivAnyTenant, t.Def.TenantType); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
@@ -319,6 +324,11 @@ func (b dmlBinder) bindDelete(s *syntax.Delete) (Statement, error) {
 	if b.s.ec.job {
 		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
 			return nil, err
+		}
+		if b.s.ec.cross && t.Def.HasTenant() {
+			if err := b.s.out.recordTenantTypePriv(authz.PrivAnyTenant, t.Def.TenantType); err != nil {
+				return nil, err
+			}
 		}
 	} else if t.DeleteHooks, err = b.deleteHooks(t, true); err != nil {
 		return nil, err

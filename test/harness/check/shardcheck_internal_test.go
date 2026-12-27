@@ -623,12 +623,44 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 	tenantKey := keyspace.JobProgressKey(tt, pinnedBucket, jobID)
 
 	// Valid placement on Global Shard, bucket owner shard, and pinned tenant shard.
+	globalProg, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+		JobID:         jobID,
+		StopSeq:       0,
+		ProcessedRows: 0,
+		Cursor:        jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: []byte{1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantProg, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+		JobID:         jobID,
+		StopSeq:       0,
+		ProcessedRows: 0,
+		Cursor:        jobfmt.CursorAfterRow{TenantID: opt.Some(pinnedID), PrimaryKey: nil},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantPKProg, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+		JobID:         jobID,
+		StopSeq:       0,
+		ProcessedRows: 0,
+		Cursor:        jobfmt.CursorAfterRow{TenantID: opt.Some(pinnedID), PrimaryKey: []byte{1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	honest := layers()
-	honest[shardmap.GlobalID].Tables[string(globalKey)] = "g"
-	honest[bucketShard].Tables[string(tenantKey)] = "b"
-	honest[pinnedTo].Tables[string(tenantKey)] = "p"
+	honest[shardmap.GlobalID].Tables[string(globalKey)] = string(globalProg)
+	honest[bucketShard].Tables[string(tenantKey)] = string(tenantProg)
+	honest[pinnedTo].Tables[string(tenantKey)] = string(tenantProg)
 	if vs := CheckShardPlacement(honest, nil); len(vs) != 0 {
 		t.Fatalf("honest CheckShardPlacement reported %v, want none", vs)
+	}
+	leaked := layers()
+	leaked[bucketShard].Tables[string(tenantKey)] = string(tenantPKProg)
+	if vs := CheckShardPlacement(leaked, nil); len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "primary key bytes") {
+		t.Fatalf("CheckShardPlacement(tenant PK in 0x27) = %v, want 1 SH-1 primary key violation", vs)
 	}
 
 	// MergeShardLayers allows identical 0x27 key on bucket shard and pinned shard.

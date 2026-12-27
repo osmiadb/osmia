@@ -461,6 +461,15 @@ func controlJobOnce(
 	state := rec.State()
 	full := diskfull.IsFull(owner.diskFull)
 	_, hasTenant := tn.Get()
+	crossDMLSpec, isCrossDML := func() (jobfmt.DMLJobSpec, bool) {
+		if sp, ok := rec.Spec.(jobfmt.DMLJobSpec); ok {
+			if _, cross := sp.Scope.(jobfmt.DMLCrossTenant); cross {
+				return sp, true
+			}
+		}
+		var zero jobfmt.DMLJobSpec
+		return zero, false
+	}()
 	switch jc.Op {
 	case syntax.JobControlPause:
 		switch state {
@@ -474,12 +483,20 @@ func controlJobOnce(
 						stopSeq = hdr.StopSeq
 					}
 				}
+			} else if isCrossDML {
+				if tbl, ok, terr := exec.OnlineDDLTable(tx, crossDMLSpec.TargetTableID); terr != nil {
+					return ControlJobResult{}, true, terr
+				} else if ok {
+					if res, hasRes := tbl.DMLReservation.Get(); hasRes && res.JobID == jobID && res.StopSeq > stopSeq {
+						stopSeq = res.StopSeq
+					}
+				}
 			}
 			if err := closeTx(); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			var barrierLSN logentry.LSN
-			if kind == jobfmt.JobKindDDL {
+			if kind == jobfmt.JobKindDDL || isCrossDML {
 				barrierLSN = snapCatalog
 			}
 			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: stopSeq}, barrierLSN); err != nil {
@@ -494,6 +511,13 @@ func controlJobOnce(
 					return ControlJobResult{}, true, err
 				}
 				newStopSeq = stop
+			} else if isCrossDML {
+				if newStopSeq < math.MaxUint64 {
+					newStopSeq++
+				}
+				if _, err := setCrossTenantDMLReservation(tx, crossDMLSpec.TargetTableID, jobID, true, newStopSeq); err != nil {
+					return ControlJobResult{}, true, err
+				}
 			} else if newStopSeq < math.MaxUint64 {
 				newStopSeq++
 			}
@@ -513,7 +537,7 @@ func controlJobOnce(
 			ca := &commitAuth{
 				principal:  cap.Principal(),
 				tenant:     tn,
-				isCatalog:  kind == jobfmt.JobKindDDL,
+				isCatalog:  kind == jobfmt.JobKindDDL || isCrossDML,
 				privileges: privs,
 				audits:     audits,
 			}
@@ -536,7 +560,7 @@ func controlJobOnce(
 				return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 			}
 			var barrierLSN logentry.LSN
-			if kind == jobfmt.JobKindDDL {
+			if kind == jobfmt.JobKindDDL || isCrossDML {
 				barrierLSN = snapCatalog
 				if cr.committed {
 					barrierLSN = cr.catalogVersion
@@ -579,6 +603,13 @@ func controlJobOnce(
 				return ControlJobResult{}, true, err
 			}
 			newStopSeq = stop
+		} else if isCrossDML {
+			if newStopSeq < math.MaxUint64 {
+				newStopSeq++
+			}
+			if _, err := setCrossTenantDMLReservation(tx, crossDMLSpec.TargetTableID, jobID, false, newStopSeq); err != nil {
+				return ControlJobResult{}, true, err
+			}
 		} else if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
 			if sc, isSingle := dmlSpec.Scope.(jobfmt.DMLSingleTenant); isSingle {
 				if fence.Has() {
@@ -606,7 +637,7 @@ func controlJobOnce(
 		ca := &commitAuth{
 			principal:  cap.Principal(),
 			tenant:     tn,
-			isCatalog:  kind == jobfmt.JobKindDDL,
+			isCatalog:  kind == jobfmt.JobKindDDL || isCrossDML,
 			privileges: privs,
 			audits:     audits,
 		}
@@ -621,12 +652,17 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		_, err = owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateRunning})
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateRunning})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
 			}
 			return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
+		}
+		if isCrossDML && cr.committed && owner.sharedRefs.IsMultiShard() {
+			if err := owner.router.CatchUpCatalog(ctx, cr.catalogVersion, owner.allDataShards()...); err != nil {
+				return ControlJobResult{}, true, err
+			}
 		}
 		return ControlJobResult{State: jobfmt.JobStateRunning.String(), Changed: true}, true, nil
 
@@ -637,7 +673,7 @@ func controlJobOnce(
 				return ControlJobResult{}, true, err
 			}
 			var barrierLSN logentry.LSN
-			if kind == jobfmt.JobKindDDL {
+			if kind == jobfmt.JobKindDDL || isCrossDML {
 				barrierLSN = snapCatalog
 			}
 			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
@@ -675,6 +711,17 @@ func controlJobOnce(
 			if err := exec.AbortOnlineDDL(tx, ddlSpec.TableID, jobID); err != nil {
 				return ControlJobResult{}, true, err
 			}
+		} else if isCrossDML {
+			// Stop all shards via AwaitJobStopBarrier BEFORE folding 0x27
+			// ProcessedRows into Meta 0x06 KILLED and clearing 0x08/0x2b(0x01).
+			if err := closeTx(); err != nil {
+				return ControlJobResult{}, true, err
+			}
+			folded, ferr := pauseAndFoldCrossTenantDML(NewJobCoordinator(owner), ctx, jobID)
+			if ferr != nil {
+				return ControlJobResult{}, true, ferr
+			}
+			return finalizeKillCrossTenantDML(ctx, owner, parsed, tn, cap, jobID, privs, canSeeJobs, folded)
 		} else if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML && loc.active {
 			dmlTableToRelease = dmlSpec.TargetTableID
 			payloadKey, perr := keyspace.JobPayloadKey(loc.ktn, jobID)
@@ -1008,158 +1055,4 @@ func emitJobFailed(ctx context.Context, logger *logging.Logger, id ids.JobID, ki
 		return
 	}
 	logger.Log(context.WithoutCancel(ctx), events.JobFailed(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind)))
-}
-
-type killedJobEntry struct {
-	id   ids.JobID
-	kind jobfmt.JobKind
-	rec  jobfmt.JobRecord
-}
-
-func killJobsOnDrop(
-	ctx context.Context,
-	az authorizer,
-	tx *txn.Tx,
-	b *batchRun,
-	jobIDs []ids.JobID,
-	stmtKind statements.Kind,
-	stepPrivs *[]idempotency.PrivilegeEntry,
-) error {
-	principal := b.auth.principal()
-	checkedAdmin := principal.IsLoopback()
-	for _, jid := range jobIDs {
-		if slices.ContainsFunc(b.killedJobs, func(k killedJobEntry) bool { return k.id == jid }) {
-			continue
-		}
-		rec, found, err := readMetaJobInTx(tx, jid)
-		if err != nil {
-			return err
-		}
-		if !found || rec.State().IsTerminal(rec.Spec.Kind()) {
-			continue
-		}
-		if rec.Owner.Kind() == jobfmt.JobOwnerMigration {
-			if !checkedAdmin {
-				lp, _, verr := az.verify(principal, func() (catalog.AuthSnapshot, error) {
-					return az.liveSnapshot(ctx)
-				})
-				if verr != nil {
-					return verr
-				}
-				if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
-					return dberr.NewMsg(reasons.PermissionDenied, dberr.Sprintf("killing migration job %s via %s CASCADE requires the admin role", dberr.IdentOf(jid), dberr.IdentOf(stmtKind)))
-				}
-				checkedAdmin = true
-			}
-			*stepPrivs = append(*stepPrivs, idempotency.AdminPrivilege())
-		}
-		if rec.StopSeq < math.MaxUint64 {
-			rec.StopSeq++
-		}
-		rec.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicros(math.MaxInt64)}
-		encoded, err := jobfmt.EncodeJobRecord(rec)
-		if err != nil {
-			return dberr.Internal(err)
-		}
-		if err := tx.Put(keyspace.JobKey(jid), encoded); err != nil {
-			return err
-		}
-		if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
-			if _, cross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); cross {
-				payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
-				if perr != nil {
-					return dberr.Internal(perr)
-				}
-				if derr := tx.Delete(payloadKey); derr != nil {
-					return derr
-				}
-			}
-		}
-		b.killedJobs = append(b.killedJobs, killedJobEntry{id: jid, kind: rec.Spec.Kind(), rec: rec})
-	}
-	return nil
-}
-
-func stampKilledJobs(next send, killed []killedJobEntry) send {
-	for _, k := range killed {
-		rec := k.rec
-		next = stampJobSend(next, keyspace.JobKey(k.id), func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-			r := rec
-			r.Status = jobfmt.StatusKilled{FinishedAt: at}
-			return r, nil
-		})
-	}
-	return next
-}
-
-type jobEvent interface {
-	emit(ctx context.Context, logger *logging.Logger)
-}
-
-type jobStateChangedEvent struct {
-	id    ids.JobID
-	kind  jobfmt.JobKind
-	state jobfmt.JobState
-}
-
-func (e jobStateChangedEvent) emit(ctx context.Context, logger *logging.Logger) {
-	emitJobStateChanged(ctx, logger, e.id, e.kind, e.state)
-}
-
-type jobFailedEvent struct {
-	id   ids.JobID
-	kind jobfmt.JobKind
-}
-
-func (e jobFailedEvent) emit(ctx context.Context, logger *logging.Logger) {
-	emitJobFailed(ctx, logger, e.id, e.kind)
-}
-
-func emitJobEvents(ctx context.Context, logger *logging.Logger, evs []jobEvent) {
-	if logger == nil {
-		return
-	}
-	for _, ev := range evs {
-		ev.emit(ctx, logger)
-	}
-}
-
-func killedJobEvents(killed []killedJobEntry) []jobEvent {
-	if len(killed) == 0 {
-		return nil
-	}
-	evs := make([]jobEvent, len(killed))
-	for i, k := range killed {
-		evs[i] = jobStateChangedEvent{id: k.id, kind: k.kind, state: jobfmt.JobStateKilled}
-	}
-	return evs
-}
-
-func batchHasDropCascade(parsed []*syntax.Parsed) bool {
-	for _, ps := range parsed {
-		if ps == nil {
-			continue
-		}
-		switch s := ps.Statement.(type) {
-		case *syntax.DropTable:
-			if s.Cascade {
-				return true
-			}
-		case *syntax.DropSchema:
-			if s.Cascade {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func finishKilledJobs(ctx context.Context, p *Processor, killed []killedJobEntry, commitLSN logentry.LSN) error {
-	var errs []error
-	for _, k := range killed {
-		if err := p.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: k.id, StopSeq: math.MaxUint64}, commitLSN); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
 }

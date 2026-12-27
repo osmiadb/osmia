@@ -187,6 +187,13 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		case catalog.StagePublic:
 		}
 	}
+	dmlActive, dmlRetry := r.metaDMLStep(ctx, cfg)
+	if dmlActive {
+		anyActive = true
+	}
+	if dmlRetry {
+		anyRetry = true
+	}
 	switch {
 	case anyRetry:
 		return background.Next{After: retryInterval}, nil

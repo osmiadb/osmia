@@ -296,11 +296,19 @@ func TestOnlineAddColumnAllModesScopesAndPKOrder(t *testing.T) {
 		Target:       BackfillColumnTarget{ColumnID: tAIDef.MaxColumnID},
 		Expected:     hdrTAI,
 	}
-	outTAI, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, taskTAI, jobTAI.Record.Owner, 1024, false)
-	if err != nil {
-		t.Fatal(err)
+	var processedTAI uint64
+	for {
+		outTAI, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, taskTAI, jobTAI.Record.Owner, 1024, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		advTAI := outTAI.(ChunkAdvanced)
+		processedTAI = advTAI.ProcessedRows
+		if advTAI.Done {
+			break
+		}
 	}
-	if _, err := coord.FinalizeDDLJob(t.Context(), jidTAI, jobTAI.Spec.TableID, outTAI.(ChunkAdvanced).ProcessedRows); err != nil {
+	if _, err := coord.FinalizeDDLJob(t.Context(), jidTAI, jobTAI.Spec.TableID, processedTAI); err != nil {
 		t.Fatal(err)
 	}
 	if got := qpQueryInt64Pairs(t, l, alpha, "SELECT id, seq FROM t_ai ORDER BY id"); !slices.Equal(got, [][2]int64{{3, 1}, {20, 2}}) {
@@ -1180,9 +1188,17 @@ func TestOnlineAddLinkEnforcedTenantCompositeAndRevokeAbort(t *testing.T) {
 			Target:       ValidateLinkTarget{LinkID: def.MaxLinkID},
 			Expected:     hdr,
 		}
-		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, task, job.Record.Owner, 1024, false)
-		if err != nil {
-			t.Fatalf("ExecuteDDLChunk(%s): %v", jid, err)
+		var out ChunkOutcome
+		for {
+			var err error
+			out, err = coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, task, job.Record.Owner, 1024, false)
+			if err != nil {
+				t.Fatalf("ExecuteDDLChunk(%s): %v", jid, err)
+			}
+			if adv, ok := out.(ChunkAdvanced); ok && !adv.Done {
+				continue
+			}
+			break
 		}
 		return out, task, job
 	}

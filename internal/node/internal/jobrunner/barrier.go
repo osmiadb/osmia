@@ -31,6 +31,15 @@ type chunkTracker struct {
 }
 
 func (t *chunkTracker) begin(parent context.Context, jobID ids.JobID, tenant opt.Val[keyspace.Tenant], stopSeq uint64) (context.Context, func()) {
+	ctx, _, done := t.beginTracked(parent, jobID, tenant, stopSeq)
+	return ctx, done
+}
+
+func (t *chunkTracker) beginWithTenant(parent context.Context, jobID ids.JobID, stopSeq uint64) (context.Context, func(keyspace.Tenant), func()) {
+	return t.beginTracked(parent, jobID, opt.None[keyspace.Tenant](), stopSeq)
+}
+
+func (t *chunkTracker) beginTracked(parent context.Context, jobID ids.JobID, tenant opt.Val[keyspace.Tenant], stopSeq uint64) (context.Context, func(keyspace.Tenant), func()) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	t.mu.Lock()
@@ -47,8 +56,19 @@ func (t *chunkTracker) begin(parent context.Context, jobID ids.JobID, tenant opt
 		done:    done,
 	})
 	t.mu.Unlock()
+	attach := func(tn keyspace.Tenant) {
+		t.mu.Lock()
+		list := t.byJob[jobID]
+		for i := range list {
+			if list[i].id == id {
+				list[i].tenant = opt.Some(tn)
+				break
+			}
+		}
+		t.mu.Unlock()
+	}
 	var once sync.Once
-	return ctx, func() {
+	return ctx, attach, func() {
 		once.Do(func() {
 			cancel()
 			t.mu.Lock()

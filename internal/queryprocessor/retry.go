@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -87,8 +88,39 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 	reconciled := map[leaseTableShard]bool{}
 	for {
 		results, err := runBatchOnce(p, ctx, b, targetShard)
+		if stopErr, isStop := errors.AsType[*crossTenantDropStopError](err); isStop && ctx.Err() == nil {
+			coord := NewJobCoordinator(p)
+			for _, jid := range stopErr.jobIDs {
+				folded, ferr := pauseAndFoldCrossTenantDML(coord, ctx, jid)
+				if folded.found {
+					b.stoppedCrossJobs = setStoppedCrossJob(b.stoppedCrossJobs, jid, folded)
+				}
+				if ferr != nil {
+					var metaErr error
+					if !folded.found {
+						metaErr = ferr
+					}
+					rerr := resumePausedCrossJobsOnBatchFail(p, coord, ctx, b.stoppedCrossJobs, metaErr)
+					return nil, errors.Join(ferr, rerr)
+				}
+			}
+			b.runs = 0
+			b.seen = 0
+			b.conflicted = nil
+			b.limited = false
+			continue
+		}
 		retry, resolved := resolveTableJobLeaseErr(p, ctx, b, err, reconciled)
+		var metaErr error
+		if me, ok := errors.AsType[*metaCommitError](resolved); ok {
+			metaErr = me.err
+			resolved = me.err
+		}
 		if !retry {
+			if len(b.stoppedCrossJobs) > 0 && resolved != nil && !b.committed {
+				rerr := resumePausedCrossJobsOnBatchFail(p, NewJobCoordinator(p), ctx, b.stoppedCrossJobs, metaErr)
+				return nil, errors.Join(resolved, rerr)
+			}
 			return results, resolved
 		}
 		b.runs = 0
@@ -96,6 +128,33 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 		b.conflicted = nil
 		b.limited = false
 	}
+}
+
+// resumePausedCrossJobsOnBatchFail resumes cross-tenant DML jobs paused by a
+// batch that failed before committing. metaErr is the failure from Meta when
+// known, or nil when the failure did not originate from Meta commit or pause
+// handling so Meta may still lead.
+func resumePausedCrossJobsOnBatchFail(p *Processor, coord *JobCoordinator, ctx context.Context, stopped []stoppedCrossJob, metaErr error) error {
+	// Skip resume when Meta lost leadership or disk is full: a node without
+	// Meta leadership cannot commit, and a full disk rejects client writes.
+	if isLeaderLost(metaErr) || diskfull.IsFull(p.diskFull) {
+		return nil
+	}
+	// Skip resume when the batch commit outcome is unknown: the batch may have
+	// committed and killed the job, so leave its state untouched.
+	if de, ok := errors.AsType[*dberr.Error](metaErr); ok && de.Reason() == reasons.CommitResultUnknown {
+		return nil
+	}
+	var errs []error
+	for _, s := range stopped {
+		if !s.pausedByBatch {
+			continue
+		}
+		if rerr := resumeCrossTenantDMLIfAtStopSeq(coord, context.WithoutCancel(ctx), s.jobID, s.stopSeq); rerr != nil {
+			errs = append(errs, rerr)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type leaseTableShard struct {

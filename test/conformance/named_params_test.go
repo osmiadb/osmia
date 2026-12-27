@@ -173,7 +173,10 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			if got := startJobDryRun("", "START JOB ALTER TABLE t ADD CHECK (id > 0)"); got.code != 0 {
 				t.Errorf("StartJob dry_run of START JOB ALTER TABLE ADD CHECK = %v, want a response", got)
 			}
-			unbuilt("StartJob of START JOB CROSS TENANT", startJob("", "START JOB CROSS TENANT DELETE FROM t"))
+			if got := startJobDryRun("", "START JOB CROSS TENANT DELETE FROM t"); got.code != 0 {
+				t.Errorf("StartJob dry_run of START JOB CROSS TENANT DELETE = %v, want a response", got)
+			}
+			unbuilt("StartJob of START JOB INSERT ... SELECT", startJob("a", "START JOB INSERT INTO t (id) SELECT id FROM t"))
 			if got := queryIn("a", "EXPLAIN START JOB DELETE FROM t"); got.code != 0 {
 				t.Errorf("Query of EXPLAIN START JOB DELETE = %v, want a response", got)
 			}

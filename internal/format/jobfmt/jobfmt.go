@@ -36,6 +36,10 @@
 //     tag and length framing) is at most MaxParamsBytes so that any valid
 //     raw_sql and params fit within MaxExecPayloadBytes.
 //   - JobRowCursor.PrimaryKey is non-empty and at most MaxPrimaryKeyBytes.
+//   - CursorAfterRow.PrimaryKey must be non-empty when TenantID is absent
+//     (Global Shard); on a Tenant Shard (TenantID present), PrimaryKey is
+//     empty when the mid-tenant PK cursor lives in job_data (0x2b) subkey 0x02,
+//     and non-empty values are accepted to decode older-form progress records.
 //   - JobStatement.Statement is non-empty valid UTF-8 and at most
 //     MaxStatementBytes.
 //   - JobRole.ID is opt.None[ids.ObjectID]() for built-in or legacy roles

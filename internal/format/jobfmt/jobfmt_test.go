@@ -476,6 +476,15 @@ func TestJobProgressRoundTripAndValidation(t *testing.T) {
 			},
 		},
 		{
+			name: "after row tenant pk-free",
+			p: jobfmt.JobProgress{
+				JobID:         id,
+				StopSeq:       3,
+				ProcessedRows: 21,
+				Cursor:        jobfmt.CursorAfterRow{TenantID: opt.Some("acme_1.a:b-2"), PrimaryKey: nil},
+			},
+		},
+		{
 			name: "after tenant",
 			p: jobfmt.JobProgress{
 				JobID:         id,

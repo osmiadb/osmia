@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -506,7 +507,7 @@ func ExecuteTTLChunk(
 				return true, TTLChunkResult{}, kerr
 			}
 		}
-		stop, eerr := evalCandidate(old, pkBytes, len(rowKey)+len(val))
+		stop, eerr := evalCandidate(old, pkBytes, int(rowvalue.CountedSize(rowKey, val)))
 		if eerr != nil {
 			res, err = scanErrResult(eerr)
 			return true, res, err
@@ -628,7 +629,7 @@ func ExecuteTTLChunk(
 				batchBytes := int64(0)
 				batchFull := false
 				scanErr := tx.LookupRange(curStart, endKey, func(key, value []byte) error {
-					rowSize := len(key) + len(value)
+					rowSize := int(rowvalue.CountedSize(key, value))
 					if len(batch) > 0 && (batchBytes+int64(rowSize) > opts.MaxReadBytes || len(batch) >= 1024) {
 						batchFull = true
 						return errDMLChunkDone
@@ -866,7 +867,7 @@ func ExecuteTTLChunk(
 			}
 			continue
 		}
-		rowWrite := int64(cand.size+len(nextRow.Key())+len(nextRow.Value())) * writeFactor
+		rowWrite := int64(cand.size+nextRow.Size()) * writeFactor
 		if len(applied) > 0 && phase2WriteBytes+rowWrite > opts.MaxWriteBytes {
 			rowAcct.Release()
 			sp.Rollback()
@@ -904,7 +905,7 @@ func ExecuteTTLChunk(
 		sp.Commit()
 		wroteTable = true
 		phase2WriteBytes += rowWrite
-		delta := int64(len(nextRow.Key())+len(nextRow.Value())) - int64(cand.size)
+		delta := int64(nextRow.Size()) - int64(cand.size)
 		applied = append(applied, TTLAppliedRow{
 			PK:          cand.pk,
 			EstDelta:    delta,

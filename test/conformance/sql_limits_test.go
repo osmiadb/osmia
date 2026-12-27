@@ -42,11 +42,19 @@ func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client) int {
 		t.Fatalf("clean seed rows: %v", err)
 	}
 	const sampleLen = 2 << 20 // 2 MiB shares the 4-byte varint length prefix with 32 MiB.
+	// Measure the row key length with an inline value (< 16 KiB) so
+	// osmia_tx_history_bytes does not also count an external row_cell key.
 	hBefore, _ := historyCounts(t, s)
+	if _, err := cl.rawTx(t.Context(), sqlBatch("INSERT INTO blobs (id, body) VALUES (999999, '')")); err != nil {
+		t.Fatalf("insert key probe row: %v", err)
+	}
+	hAfter, _ := historyCounts(t, s)
+	if _, err := cl.rawTx(t.Context(), sqlBatch("DELETE FROM blobs WHERE id = 999999")); err != nil {
+		t.Fatalf("delete key probe row: %v", err)
+	}
 	if _, err := cl.rawTx(t.Context(), sqlBatch(sqlRepeatInsert("blobs", "id", "body", 999999, 'p', sampleLen))); err != nil {
 		t.Fatalf("insert probe row: %v", err)
 	}
-	hAfter, _ := historyCounts(t, s)
 	total := tableSizeBytes(t, cl, "blobs")
 	if _, err := cl.rawTx(t.Context(), sqlBatch("DELETE FROM blobs WHERE id = 999999")); err != nil {
 		t.Fatalf("delete probe row: %v", err)

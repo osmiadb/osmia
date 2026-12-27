@@ -227,9 +227,11 @@ func TestDMLChunkReadBoundWithExternalCells(t *testing.T) {
 
 func TestScanBitmapPageUniqueAndRowOriginTieCountedParity(t *testing.T) {
 	buildWorld := func(split bool) *pageTestTxn {
-		restore := codec.SetCellSplitForTest(0)
+		var restore func()
 		if split {
 			restore = codec.SetCellSplitForTest(int(codec.CellMinimum))
+		} else {
+			restore = codec.SetCellSplitForTest(0)
 		}
 		defer restore()
 
@@ -319,9 +321,11 @@ func TestScanBitmapPageUniqueAndRowOriginTieCountedParity(t *testing.T) {
 
 	// 4. Cross-link rowOriginTie counted size (kills M23).
 	buildCross := func(split bool) (*pageTestTxn, multiCatalog) {
-		restore := codec.SetCellSplitForTest(0)
+		var restore func()
 		if split {
 			restore = codec.SetCellSplitForTest(int(codec.CellMinimum))
+		} else {
+			restore = codec.SetCellSplitForTest(0)
 		}
 		defer restore()
 

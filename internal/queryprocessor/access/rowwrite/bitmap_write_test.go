@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -320,21 +321,22 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 	// Account for uvarint header growth when note grows from 0 to ~32 MiB (header grows from 1 byte to 4 bytes).
 	padLen := rowMaxBytes - emptyNoteLen - 3
 	maxRow := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("open"), types.Int64Value(10), strArray("a"), types.Null(), types.StringValue(strings.Repeat("x", padLen))))
-	if len(maxRow.Value()) != rowMaxBytes {
-		t.Fatalf("maxRow user value = %d bytes, want %d", len(maxRow.Value()), rowMaxBytes)
+	if got := rowvalue.CountedValueSize(maxRow.Value()); got != rowMaxBytes {
+		t.Fatalf("maxRow counted user value = %d bytes, want %d", got, rowMaxBytes)
 	}
 	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: maxRow}); err != nil {
 		t.Fatalf("Apply at exact 32 MiB user row: %v", err)
 	}
 	stored := m.keys[string(maxRow.Key())]
-	if len(stored) != rowMaxBytes+2 || stored[0] != 0x00 || stored[1] != 1 {
-		t.Fatalf("stored value len=%d prefix=%x, want len=%d prefix=0001", len(stored), stored[:min(4, len(stored))], rowMaxBytes+2)
+	wantStoredLen := len(maxRow.Value()) + 2
+	if len(stored) != wantStoredLen || stored[0] != 0x00 || stored[1] != 1 {
+		t.Fatalf("stored value len=%d prefix=%x, want len=%d prefix=0001", len(stored), stored[:min(4, len(stored))], wantStoredLen)
 	}
 	stMax, err := tbl.DecodeStored(maxRow.Key(), stored)
 	if err != nil {
 		t.Fatalf("DecodeStored = %v", err)
 	}
-	kvMax, err := stMax.Row(nil, codec.Every())
+	kvMax, err := stMax.Row(tableWriterLookup{w: m}, codec.Every())
 	if err != nil || kvMax.RowID() != 1 || len(kvMax.Values()[5].AsString()) != padLen {
 		t.Fatalf("Row = rid=%d noteLen=%d err=%v", kvMax.RowID(), len(kvMax.Values()[5].AsString()), err)
 	}

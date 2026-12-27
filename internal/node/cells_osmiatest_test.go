@@ -1206,9 +1206,11 @@ func TestBuildAgainStreamingIndexedArray(t *testing.T) {
 // ON vs OFF across SHARED insert, update, and delete.
 func TestComputeSharedDataDeltaAndTxWritesSplitParity(t *testing.T) {
 	measure := func(split bool) (deltas []int64) {
-		restore := codec.SetCellSplitForTest(0)
+		var restore func()
 		if split {
 			restore = codec.SetCellSplitForTest(int(codec.CellMinimum))
+		} else {
+			restore = codec.SetCellSplitForTest(0)
 		}
 		defer restore()
 

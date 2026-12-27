@@ -902,3 +902,43 @@ func TestQuiesceCheckJobOperationsAndPauseBackground(t *testing.T) {
 		t.Fatalf("GC/cleanup while paused violations = %+v, want 2 OP-4", fGC.Violations())
 	}
 }
+
+func TestQuiesceCheckTableTTLChunk(t *testing.T) {
+	ttlEntry := logentry.Entry{
+		TTLOrigin: true,
+		Mutations: []logentry.Mutation{
+			logentry.TableDelete{Key: []byte{0x02, 1, 2, 3}},
+		},
+	}
+
+	// Autonomous TableTTLChunk while background_paused is true -> OP-4.
+	var fPaused checkcore.Findings
+	c := NewChecker(nil)
+	if err := c.Apply(&fPaused, shardmap.GlobalID, 1, ttlEntry, OriginAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	if len(fPaused.Violations()) != 0 {
+		t.Fatalf("pre-pause TableTTLChunk violations = %+v, want none", fPaused.Violations())
+	}
+	if err := c.Apply(&fPaused, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&fPaused, shardmap.GlobalID, 3, ttlEntry, OriginAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	if len(fPaused.Violations()) != 1 || fPaused.Violations()[0].Invariant != "OP-4" || !strings.Contains(fPaused.Violations()[0].Message, "TableTTLChunk") {
+		t.Fatalf("paused TableTTLChunk violations = %+v, want 1 OP-4 naming TableTTLChunk", fPaused.Violations())
+	}
+
+	// After resume, TableTTLChunk reports no OP-4.
+	var fResumed checkcore.Findings
+	if err := c.Apply(&fResumed, shardmap.GlobalID, 4, pauseEntry(t, false), OriginCatalogSync); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&fResumed, shardmap.GlobalID, 5, ttlEntry, OriginAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	if len(fResumed.Violations()) != 0 {
+		t.Fatalf("resumed TableTTLChunk violations = %+v, want none", fResumed.Violations())
+	}
+}

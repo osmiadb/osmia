@@ -38,6 +38,19 @@ func (m *Model) buildCatalog() error {
 			}
 		}
 	}
+	for _, name := range slices.Sorted(maps.Keys(m.streams)) {
+		id := m.streams[name]
+		switch {
+		case m.streamDefs[id] != nil:
+			if err := cat.PutEvents(name, sqlmodel.EventTable(id, m.streamDefs[id].Schema)); err != nil {
+				return err
+			}
+		case m.queues[id] != nil:
+			if err := cat.PutEvents(name, sqlmodel.EventTable(id, m.queues[id].Schema)); err != nil {
+				return err
+			}
+		}
+	}
 	m.cat = cat
 	return nil
 }

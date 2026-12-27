@@ -166,7 +166,7 @@ func SameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
 		return err
 	}
 	want := spec.QDef
-	want.ID, want.Schema = d.ID, d.Schema
+	want.ID, want.Schema, want.IncomingDeleteHooks = d.ID, d.Schema, d.IncomingDeleteHooks
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
@@ -860,13 +860,14 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	sc.checkLimits(env, lsn, touched)
 	sc.checkNames(env, lsn, names)
 	if i < 0 {
+		if ch.TTLOrigin {
+			return nil
+		}
 		// The automatic firing of a Schedule appends its cron ticks in an
-		// entry of its own; the checks of the Schedules check them
-		// (schedulecheck.go). The delivery of EMIT ASYNC INTO stores the
-		// events of the outboxes in entries of their own; the checks of the
-		// outbox check them (outboxcheck.go), and the model of the objects
-		// of the changes keeps the values of those that it stores in such
-		// an object, for the reads.
+		// entry of its own (schedulecheck.go). The delivery of EMIT ASYNC
+		// INTO stores outbox events in entries of their own (outboxcheck.go),
+		// and the model of the objects of the changes keeps their values for
+		// the reads.
 		var altStored []*committedEvent
 		for _, ce := range appended {
 			if name := sc.names[ce.stream]; ce.delivered && checkcore.IsAlterEventsName(name) {

@@ -407,7 +407,7 @@ func CheckSerialState(state, serial history.Model, layout sqlmodel.TenantLayout)
 			vs = append(vs, SerialViolation("the state after the serial run has the table %s, and the state of the run does not", name))
 		case ta.descriptor != tb.descriptor:
 			vs = append(vs, SerialViolation("the table %s has another definition in the state of the run than in the state after the serial run", name))
-		case !slices.Equal(ta.rows, tb.rows):
+		case !ta.hasTTL && !tb.hasTTL && !slices.Equal(ta.rows, tb.rows):
 			vs = append(vs, SerialViolation("the table %s has other rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.rows, "the serial run", tb.rows)))
 		}
 	}

@@ -279,7 +279,7 @@ func StreamSpecOf(name string) (StreamSpec, bool) {
 	if name == DMLJobDeleteStream {
 		return DMLJobDeleteStreamSpec, true
 	}
-	all := slices.Concat(LoadStreams, ConsumerStreams, OtherStreams, LoadQueues, TypeProbeObjects, OutboxStreams)
+	all := slices.Concat(LoadStreams, ConsumerStreams, OtherStreams, LoadQueues, TypeProbeObjects, OutboxStreams, TTLStreams)
 	if i := slices.IndexFunc(all, func(s StreamSpec) bool { return s.Name == name }); i >= 0 {
 		return all[i], true
 	}

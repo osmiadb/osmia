@@ -286,6 +286,7 @@ func newBaseTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad
 	ddlSteps = append(ddlSteps, UnsettledCreateSteps()...)
 	ddlSteps = append(ddlSteps, DMLBlindspotCreateSteps()...)
 	ddlSteps = append(ddlSteps, CellCreateSteps()...)
+	ddlSteps = append(ddlSteps, TTLCreateSteps()...)
 
 	var sharedSteps []history.Step
 	for _, name := range p.Tables[:created] {
@@ -477,6 +478,7 @@ func newBaseTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad
 	// Append after AddKeys so idempotency-twin injection never reorders or
 	// deletes cells_t rows before DROP COLUMN completes.
 	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: CellPlan(p)})
+	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: TTLPlan(p)})
 	return l, p
 }
 

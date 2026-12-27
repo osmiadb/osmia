@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const (
@@ -406,6 +407,9 @@ func startDMLJobOnce(
 			return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("table job lease registration returned zero epoch"))
 		}
 		commitCtx = reg.Context()
+		if testport.Enabled {
+			testport.Stall(testport.Disk, testport.DMLJobRegisterHold)
+		}
 	} else if p.sharedRefs.IsMultiShard() {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("data shard is missing table job lease tracker"))
 	}

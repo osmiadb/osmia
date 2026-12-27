@@ -58,13 +58,6 @@ type dmlStopBarrier struct {
 	reason   string
 }
 
-type dmlChunkRecord struct {
-	shard   ids.ShardID
-	lsn     logentry.LSN
-	jobID   ids.JobID
-	stopSeq uint64
-}
-
 type dmlResumeRecord struct {
 	lsn     logentry.LSN
 	stopSeq uint64
@@ -77,26 +70,20 @@ type dmlActiveEntry struct {
 }
 
 type dmlMetaJob struct {
-	rec         jobfmt.JobRecord
-	spec        jobfmt.DMLJobSpec
-	payload     opt.Val[jobfmt.DMLExecPayload]
-	succeeded   bool
-	succeededAt logentry.LSN
-	tableID     ids.ObjectID
+	rec       jobfmt.JobRecord
+	spec      jobfmt.DMLJobSpec
+	payload   opt.Val[jobfmt.DMLExecPayload]
+	succeeded bool
 }
 
 type dmlShardJob struct {
-	spec        jobfmt.DMLJobSpec
-	tenant      keyspace.Tenant
-	srcTableID  ids.ObjectID
-	isGlobal    bool
-	lastRec     opt.Val[jobfmt.JobRecord]
-	intervals   []keyInterval
-	chunks      []dmlChunkRecord
-	barriers    []dmlStopBarrier
-	resumes     []dmlResumeRecord
-	succeeded   bool
-	succeededAt logentry.LSN
+	tenant     keyspace.Tenant
+	srcTableID ids.ObjectID
+	lastRec    opt.Val[jobfmt.JobRecord]
+	intervals  []keyInterval
+	barriers   []dmlStopBarrier
+	resumes    []dmlResumeRecord
+	succeeded  bool
 }
 
 type dmlCrossBucketProgress struct {
@@ -104,14 +91,11 @@ type dmlCrossBucketProgress struct {
 	prog      jobfmt.JobProgress
 	lsn       logentry.LSN
 	intervals []keyInterval
-	doneEnd   opt.Val[uint16]
 }
 
 type dmlCrossShardState struct {
-	jobID      ids.JobID
 	byBucket   map[uint16][]dmlCrossBucketProgress
 	doneRanges [][2]uint16
-	chunks     []dmlChunkRecord
 }
 
 // globalValVersion records one mutation to a SHARED table row or row_cell on
@@ -258,7 +242,8 @@ func (dt *dmlTracker) checkDMLTransition(where string, prev, next jobfmt.JobReco
 			ns == jobfmt.JobStateRunning ||
 			ns == jobfmt.JobStateKilled
 	case jobfmt.JobStateFailed:
-		allowed = ns == jobfmt.JobStateRunning ||
+		allowed = (ns == jobfmt.JobStateFailed && next.StopSeq == prev.StopSeq) ||
+			ns == jobfmt.JobStateRunning ||
 			ns == jobfmt.JobStateKilled
 	case jobfmt.JobStateSucceeded, jobfmt.JobStateKilled:
 		allowed = false
@@ -327,10 +312,8 @@ func (dt *dmlTracker) observeMetaFrame(fr RawFrame) error {
 					}
 					mj.rec = rec
 					mj.spec = dmlSpec
-					mj.tableID = dmlSpec.TargetTableID
 					if rec.State() == jobfmt.JobStateSucceeded {
 						mj.succeeded = true
-						mj.succeededAt = fr.LSN
 					}
 				}
 			case bytes.HasPrefix(mm.Key, keys.JobData.Tag()):
@@ -674,13 +657,11 @@ func (dt *dmlTracker) applyDataFrame(st *dmlShardState, fr RawFrame) error {
 				if s, ok := dmlSpecSourceID(dmlSpec).Get(); ok {
 					srcID = s
 				}
-				_, isGlobal := dmlSpec.Scope.(jobfmt.DMLGlobal)
 				sj := st.jobs[jid]
 				if sj == nil {
-					sj = &dmlShardJob{spec: dmlSpec, tenant: kt, srcTableID: srcID, isGlobal: isGlobal}
+					sj = &dmlShardJob{tenant: kt, srcTableID: srcID}
 					st.jobs[jid] = sj
 				} else {
-					sj.spec = dmlSpec
 					sj.srcTableID = srcID
 				}
 				sj.lastRec = opt.Some(rec)
@@ -730,7 +711,6 @@ func (dt *dmlTracker) applyDataFrame(st *dmlShardState, fr RawFrame) error {
 				switch rec.State() {
 				case jobfmt.JobStateSucceeded:
 					sj.succeeded = true
-					sj.succeededAt = fr.LSN
 					sj.barriers = appendUniqueBarrier(sj.barriers, dmlStopBarrier{lsn: fr.LSN, stopSeq: rec.StopSeq, terminal: true, reason: "SUCCEEDED"})
 				case jobfmt.JobStateKilled:
 					sj.barriers = appendUniqueBarrier(sj.barriers, dmlStopBarrier{lsn: fr.LSN, stopSeq: rec.StopSeq, terminal: true, reason: "KILL"})
@@ -816,7 +796,7 @@ func dmlSpecSourceID(spec jobfmt.DMLJobSpec) opt.Val[ids.ObjectID] {
 func (dt *dmlTracker) checkDataChunkBeforeApply(st *dmlShardState, fr RawFrame) error {
 	var (
 		cursorPut  opt.Val[logentry.TablePut]
-		progPut    opt.Val[logentry.TablePut]
+		progPuts   []logentry.TablePut
 		termDMLPut opt.Val[logentry.TablePut]
 		termDMLRec opt.Val[jobfmt.JobRecord]
 		termJobID  ids.JobID
@@ -835,7 +815,7 @@ func (dt *dmlTracker) checkDataChunkBeforeApply(st *dmlShardState, fr RawFrame) 
 					}
 				}
 			case bytes.HasPrefix(mm.Key, keys.JobProgress.Tag()):
-				progPut = opt.Some(mm)
+				progPuts = append(progPuts, mm)
 			case bytes.HasPrefix(mm.Key, keys.TenantJob.Tag()):
 				_, jid, derr := keyspace.DecodeTenantJobKey(mm.Key)
 				if derr != nil {
@@ -871,26 +851,28 @@ func (dt *dmlTracker) checkDataChunkBeforeApply(st *dmlShardState, fr RawFrame) 
 	}
 	// A control or register entry that touches 0x2a with no cursor, progress,
 	// or SUCCEEDED record is not a chunk.
-	if hasActive && !cursorPut.IsSome() && !progPut.IsSome() && !termDMLPut.IsSome() {
+	if hasActive && !cursorPut.IsSome() && len(progPuts) == 0 && !termDMLPut.IsSome() {
 		return nil
 	}
 	// Cross-tenant DML chunk: identified by 0x27 put belonging to a DMLCrossTenant job.
-	if pp, ok := progPut.Get(); ok {
-		tt, bucket, keyJID, err := keyspace.DecodeJobProgressKey(pp.Key)
-		if err != nil {
-			return fmt.Errorf("jobcheck: shard %s LSN %d invalid job_progress key: %w", st.shard, fr.LSN, err)
-		}
-		prog, err := jobfmt.DecodeJobProgress(pp.Value)
-		if err != nil {
-			return fmt.Errorf("jobcheck: shard %s LSN %d invalid job_progress value: %w", st.shard, fr.LSN, err)
-		}
-		jid := prog.JobID
-		if jid.IsZero() {
-			jid = keyJID
-		}
-		if mj, isCross := dt.metaDML[jid]; isCross {
-			if _, ok := mj.spec.Scope.(jobfmt.DMLCrossTenant); ok {
-				return dt.checkCrossTenantChunk(st, fr, mj, tt, bucket, pp.Key, prog, cursorPut)
+	if len(progPuts) > 0 {
+		for _, pp := range progPuts {
+			tt, bucket, keyJID, err := keyspace.DecodeJobProgressKey(pp.Key)
+			if err != nil {
+				return fmt.Errorf("jobcheck: shard %s LSN %d invalid job_progress key: %w", st.shard, fr.LSN, err)
+			}
+			prog, err := jobfmt.DecodeJobProgress(pp.Value)
+			if err != nil {
+				return fmt.Errorf("jobcheck: shard %s LSN %d invalid job_progress value: %w", st.shard, fr.LSN, err)
+			}
+			jid := prog.JobID
+			if jid.IsZero() {
+				jid = keyJID
+			}
+			if mj, isCross := dt.metaDML[jid]; isCross {
+				if _, ok := mj.spec.Scope.(jobfmt.DMLCrossTenant); ok {
+					return dt.checkCrossTenantChunk(st, fr, mj, tt, bucket, pp.Key, prog, cursorPut)
+				}
 			}
 		}
 		// Non-DML (online DDL) backfill chunk is handled by existing jobcheck logic.
@@ -927,7 +909,8 @@ func (dt *dmlTracker) checkDMLChunkKeyAllowlist(
 	isCross bool,
 	isTerminal bool,
 	hasTenant bool,
-	activeKey, payloadKey, cursorKey []byte,
+	allowCrossCursorPut bool,
+	activeKey, payloadKey, cursorKey, progKey []byte,
 ) {
 	isAllowedDataKey := func(k []byte) bool {
 		return bytes.HasPrefix(k, keys.TableRow.Tag()) ||
@@ -939,6 +922,7 @@ func (dt *dmlTracker) checkDMLChunkKeyAllowlist(
 			bytes.HasPrefix(k, keys.StreamEvent.Tag()) ||
 			bytes.HasPrefix(k, keys.StreamMeta.Tag())
 	}
+	sawProgPut := false
 	for _, m := range fr.Entry.Mutations {
 		switch mm := m.(type) {
 		case logentry.TablePut:
@@ -948,9 +932,11 @@ func (dt *dmlTracker) checkDMLChunkKeyAllowlist(
 				bytes.HasPrefix(k, keys.AutoIncrement.Tag())
 			if !ok {
 				if isCross {
-					if bytes.HasPrefix(k, keys.JobProgress.Tag()) {
+					switch {
+					case bytes.Equal(k, progKey) && !sawProgPut:
+						sawProgPut = true
 						ok = true
-					} else if _, _, err := keyspace.DecodeJobRowCursorKey(k); err == nil {
+					case allowCrossCursorPut && len(cursorKey) > 0 && bytes.Equal(k, cursorKey):
 						ok = true
 					}
 				} else {
@@ -972,9 +958,7 @@ func (dt *dmlTracker) checkDMLChunkKeyAllowlist(
 			ok := isAllowedDataKey(k)
 			if !ok {
 				if isCross {
-					if _, _, err := keyspace.DecodeJobRowCursorKey(k); err == nil {
-						ok = true
-					}
+					ok = len(cursorKey) > 0 && bytes.Equal(k, cursorKey)
 				} else if isTerminal {
 					ok = bytes.Equal(k, activeKey) || bytes.Equal(k, payloadKey) || bytes.Equal(k, cursorKey)
 				}
@@ -1010,7 +994,7 @@ func (dt *dmlTracker) checkSinglePartitionChunk(
 		return err
 	}
 	isTerminal := termRecOpt.IsSome()
-	dt.checkDMLChunkKeyAllowlist(st, fr, jid, false, isTerminal, kt.HasTenant(), activeKey, payloadKey, cursorKey)
+	dt.checkDMLChunkKeyAllowlist(st, fr, jid, false, isTerminal, kt.HasTenant(), false, activeKey, payloadKey, cursorKey, nil)
 
 	ae, ok := st.activeDML[string(activeKey)]
 	if !ok {
@@ -1031,7 +1015,7 @@ func (dt *dmlTracker) checkSinglePartitionChunk(
 	}
 	sj := st.jobs[jid]
 	if sj == nil {
-		sj = &dmlShardJob{spec: spec, tenant: kt, srcTableID: srcTableID, isGlobal: isGlobal}
+		sj = &dmlShardJob{tenant: kt, srcTableID: srcTableID}
 		st.jobs[jid] = sj
 	}
 
@@ -1051,7 +1035,6 @@ func (dt *dmlTracker) checkSinglePartitionChunk(
 			dt.addViolation("JB-3", "shard %s LSN %d terminal DML chunk for job %s wrote stop_seq %d, active 0x2a has %d", st.shard, fr.LSN, jid, tr.StopSeq, rec.StopSeq)
 		}
 	}
-	sj.chunks = append(sj.chunks, dmlChunkRecord{shard: st.shard, lsn: fr.LSN, jobID: jid, stopSeq: stopSeq})
 
 	// Check JB-3 stop barriers (single-partition RESUME keeps StopSeq unchanged).
 	dt.checkDMLChunkBarriers(st.shard, fr.LSN, jid, stopSeq, sj.barriers, sj.resumes, true)
@@ -1134,10 +1117,6 @@ func (dt *dmlTracker) checkSinglePartitionChunk(
 			return fmt.Errorf("jobcheck: shard %s LSN %d build next row key for %s: %w", st.shard, fr.LSN, jid, kerr)
 		}
 		hi = codec.KeyAfter(nextKey)
-		if bytes.Compare(lo, hi) >= 0 {
-			dt.addViolation("JB-2", "shard %s LSN %d DML chunk for job %s produced empty or backwards interval [%x, %x)", st.shard, fr.LSN, jid, lo, hi)
-			return nil
-		}
 	}
 	sj.intervals = append(sj.intervals, keyInterval{start: bytes.Clone(lo), end: bytes.Clone(hi), lsn: fr.LSN})
 

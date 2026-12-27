@@ -249,18 +249,33 @@ func (l kvCellLookup) Lookup(key []byte) ([]byte, bool, error) {
 }
 
 type dmlVolatile struct {
-	now   time.Time
-	uuids []string
+	now       time.Time
+	seq       uint64
+	reserved  map[string]bool
+	sentinels map[string]bool
+}
+
+func newDMLVolatile(now time.Time, existing, actual map[string]bool) *dmlVolatile {
+	reserved := make(map[string]bool, len(existing)+len(actual))
+	maps.Copy(reserved, existing)
+	maps.Copy(reserved, actual)
+	return &dmlVolatile{
+		now:       now,
+		reserved:  reserved,
+		sentinels: map[string]bool{},
+	}
 }
 
 func (v *dmlVolatile) Next(kind types.Kind) history.Value {
 	if kind == types.UUID {
-		if len(v.uuids) > 0 {
-			u := v.uuids[0]
-			v.uuids = v.uuids[1:]
-			return history.UUIDValue(u)
+		for {
+			v.seq++
+			cand := fmt.Sprintf("00000000-0000-7fff-8000-%012x", v.seq)
+			if !v.reserved[cand] {
+				v.sentinels[cand] = true
+				return history.UUIDValue(cand)
+			}
 		}
-		return history.UUIDValue("00000000-0000-7000-8000-000000000000")
 	}
 	t := v.now.Truncate(time.Microsecond)
 	return history.TimestampValue(t.Unix(), int32(t.Nanosecond()))
@@ -269,6 +284,67 @@ func (v *dmlVolatile) Next(kind types.Kind) history.Value {
 func isValidUUIDv7(s string) bool {
 	u, err := uuidvalue.Parse(s)
 	return err == nil && u[6]>>4 == 7 && u[8]>>6 == 2
+}
+
+func isSentinelUUID(v history.Value, sentinels map[string]bool) (string, bool) {
+	if v.UUID == nil || !sentinels[*v.UUID] {
+		return "", false
+	}
+	return *v.UUID, true
+}
+
+func canBindUUIDv7(sent string, got history.Value, existing map[string]bool, sentToAct, actToSent map[string]string) bool {
+	if got.IsNull() || got.UUID == nil {
+		return false
+	}
+	gv := *got.UUID
+	if !isValidUUIDv7(gv) || existing[gv] {
+		return false
+	}
+	if bound, ok := sentToAct[sent]; ok {
+		return bound == gv
+	}
+	_, used := actToSent[gv]
+	return !used
+}
+
+func cloneRowWithSentinelBindings(want, got []history.Value, sentinels, existing map[string]bool, sentToAct, actToSent map[string]string) []history.Value {
+	out := slices.Clone(want)
+	for pos := range min(len(out), len(got)) {
+		sent, ok := isSentinelUUID(out[pos], sentinels)
+		if !ok || !canBindUUIDv7(sent, got[pos], existing, sentToAct, actToSent) {
+			continue
+		}
+		gv := *got[pos].UUID
+		sentToAct[sent] = gv
+		actToSent[gv] = sent
+		out[pos] = got[pos]
+	}
+	return out
+}
+
+func matchSentinelPKRow(want, got []history.Value, sentinels, existing map[string]bool, sentToAct, actToSent map[string]string) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	localSent := maps.Clone(sentToAct)
+	localAct := maps.Clone(actToSent)
+	for pos := range want {
+		sent, ok := isSentinelUUID(want[pos], sentinels)
+		if !ok {
+			if history.RowText(want[pos:pos+1]) != history.RowText(got[pos:pos+1]) {
+				return false
+			}
+			continue
+		}
+		if !canBindUUIDv7(sent, got[pos], existing, localSent, localAct) {
+			return false
+		}
+		gv := *got[pos].UUID
+		localSent[sent] = gv
+		localAct[gv] = sent
+	}
+	return true
 }
 
 func decodeAutoIncValue(raw []byte) (uint64, error) {
@@ -499,9 +575,10 @@ func (dt *dmlTracker) replayAndCompareChunk(
 
 	postLook := kvCellLookup{entryPuts: entryCellPuts, entryDels: entryCellDels, kv: st.kv}
 
-	// Build candidate committed UUIDv7 values and AUTO_INCREMENT numbers from
-	// actual target row puts, excluding UUIDs already present in source/target
-	// pre-state rows so copied columns never consume fresh uuidv7() draws.
+	// Track pre-existing UUIDs (from source/target rows) and actual target
+	// UUIDs so fresh uuidv7() placeholders never collide with real values and
+	// committed UUIDv7 outputs are validated independently of scan/column order
+	// or ON CONFLICT skips.
 	existingUUIDs := map[string]bool{}
 	collectUUIDs := func(row []history.Value) {
 		for _, v := range row {
@@ -516,7 +593,7 @@ func (dt *dmlTracker) replayAndCompareChunk(
 	for _, k := range slices.Sorted(maps.Keys(dstPreRows)) {
 		collectUUIDs(dstPreRows[k])
 	}
-	var actualUUIDs []string
+	actualUUIDSet := map[string]bool{}
 	autoPools := map[string][]history.Value{}
 	decodedActual := make(map[string][]history.Value, len(actualRowPuts))
 	dstSpan, derr := tablekey.TableRowSpan(spec.TargetTableID, kt.Scope())
@@ -537,8 +614,8 @@ func (dt *dmlTracker) replayAndCompareChunk(
 			if pos >= len(vals) || vals[pos].IsNull() {
 				continue
 			}
-			if vals[pos].UUID != nil && !existingUUIDs[*vals[pos].UUID] && isValidUUIDv7(*vals[pos].UUID) {
-				actualUUIDs = append(actualUUIDs, *vals[pos].UUID)
+			if vals[pos].UUID != nil {
+				actualUUIDSet[*vals[pos].UUID] = true
 			}
 			if col.AutoIncrement && !hadPre {
 				tn, _ := dt.layout.RowTenant(dstTbl, vals)
@@ -550,6 +627,8 @@ func (dt *dmlTracker) replayAndCompareChunk(
 			}
 		}
 	}
+	frozenNow := time.UnixMicro(int64(spec.FrozenNow)).UTC()
+	vol := newDMLVolatile(frozenNow, existingUUIDs, actualUUIDSet)
 	for _, ck := range slices.Sorted(maps.Keys(autoPools)) {
 		pool := autoPools[ck]
 		slices.SortFunc(pool, func(a, b history.Value) int {
@@ -587,50 +666,37 @@ func (dt *dmlTracker) replayAndCompareChunk(
 			assignedAuto[ck] = list[:len(list)-1]
 		}
 	}
-	frozenNow := time.UnixMicro(int64(spec.FrozenNow)).UTC()
 	defaultVolatileFn := func(t *catalog.Table, pos int, row []history.Value, kind types.Kind) (history.Value, bool) {
 		col := t.Columns[pos]
 		if col.Default == nil {
 			return history.Value{}, false
 		}
 		expr := strings.ToLower(strings.TrimSpace(col.Default.SQL))
-		if kind == types.UUID && expr != "uuidv7()" {
-			return history.Value{}, false
+		if kind == types.UUID && expr == "uuidv7()" {
+			return vol.Next(types.UUID), true
 		}
-		if kind == types.Timestamp && expr != "now()" {
+		if kind != types.Timestamp || expr != "now()" {
 			return history.Value{}, false
 		}
 		typed, terr := typedRowFromHistory(t, row)
 		if terr != nil {
 			return history.Value{}, false
 		}
-		ct := codec.Table{TableRef: catalog.TableRef{Def: t}}
+		ct := codec.Table{TableRef: catalog.TableRef{Def: checkcore.Nullable(t)}}
 		encKey, _, eerr := ct.EncodeRow(typed)
 		if eerr != nil {
 			return history.Value{}, false
 		}
 		vals, ok := decodedActual[string(encKey)]
-		if !ok || pos >= len(vals) || vals[pos].IsNull() {
+		if !ok || pos >= len(vals) || vals[pos].IsNull() || vals[pos].Timestamp == nil {
 			return history.Value{}, false
 		}
 		v := vals[pos]
-		if kind == types.UUID {
-			if v.UUID == nil || !isValidUUIDv7(*v.UUID) {
-				return history.Value{}, false
-			}
-			return v, true
+		ts, err := history.ParseTimestamp(*v.Timestamp)
+		if err != nil || ts.After(frozenNow.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+			return history.Value{}, false
 		}
-		if kind == types.Timestamp {
-			if v.Timestamp == nil {
-				return history.Value{}, false
-			}
-			ts, err := history.ParseTimestamp(*v.Timestamp)
-			if err != nil || ts.After(frozenNow.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
-				return history.Value{}, false
-			}
-			return v, true
-		}
-		return history.Value{}, false
+		return v, true
 	}
 
 	bound, err := sqlmodel.BindNamed(cat, parsed, params)
@@ -642,7 +708,7 @@ func (dt *dmlTracker) replayAndCompareChunk(
 		tnRef = dt.layout.Ref(kt.TypeID(), tid)
 	}
 	tx := sqlmodel.NewTx(modelState, tnRef, dt.layout, sqlmodel.TxOptions{
-		Volatile:        &dmlVolatile{now: frozenNow, uuids: actualUUIDs},
+		Volatile:        vol,
 		Number:          numberFn,
 		Unused:          unusedFn,
 		DefaultVolatile: defaultVolatileFn,
@@ -735,6 +801,72 @@ func (dt *dmlTracker) replayAndCompareChunk(
 			}
 		}
 		wantRows[rk] = rowDelta{rawKey: rk, oldVals: oldVals, newVals: ch.Values, rowID: rid}
+	}
+
+	// Resolve synthetic uuidv7() placeholders against committed row values
+	// regardless of scan order, SELECT column order, or ON CONFLICT skips.
+	if len(vol.sentinels) > 0 {
+		sentToAct := map[string]string{}
+		actToSent := map[string]string{}
+		matchedActual := map[string]bool{}
+		var unmatchedSentPK []string
+		pkPositions := make([]bool, len(dstTbl.Columns))
+		for pos, col := range dstTbl.Columns {
+			if slices.Contains(dstTbl.PrimaryKey.Columns, col.ID) {
+				pkPositions[pos] = true
+			}
+		}
+		for _, rk := range slices.Sorted(maps.Keys(wantRows)) {
+			w := wantRows[rk]
+			if w.deleted {
+				continue
+			}
+			if gotVals, ok := decodedActual[rk]; ok {
+				matchedActual[rk] = true
+				w.newVals = cloneRowWithSentinelBindings(w.newVals, gotVals, vol.sentinels, existingUUIDs, sentToAct, actToSent)
+				wantRows[rk] = w
+				continue
+			}
+			for pos, isPK := range pkPositions {
+				if isPK && pos < len(w.newVals) {
+					if _, isSent := isSentinelUUID(w.newVals[pos], vol.sentinels); isSent {
+						unmatchedSentPK = append(unmatchedSentPK, rk)
+						break
+					}
+				}
+			}
+		}
+		if len(unmatchedSentPK) > 0 {
+			var candidateActual []string
+			for _, ark := range slices.Sorted(maps.Keys(decodedActual)) {
+				if !matchedActual[ark] {
+					candidateActual = append(candidateActual, ark)
+				}
+			}
+			for _, oldRK := range unmatchedSentPK {
+				w := wantRows[oldRK]
+				for _, ark := range candidateActual {
+					if matchedActual[ark] {
+						continue
+					}
+					gotVals := decodedActual[ark]
+					if !matchSentinelPKRow(w.newVals, gotVals, vol.sentinels, existingUUIDs, sentToAct, actToSent) {
+						continue
+					}
+					w.newVals = cloneRowWithSentinelBindings(w.newVals, gotVals, vol.sentinels, existingUUIDs, sentToAct, actToSent)
+					w.rawKey = ark
+					if gotRaw, exists := actualRowPuts[ark]; exists {
+						if decodedID, _, rerr := codec.DecodeRowIDPrefix(dstTbl.ID, gotRaw); rerr == nil {
+							w.rowID = uint64(decodedID)
+						}
+					}
+					delete(wantRows, oldRK)
+					wantRows[ark] = w
+					matchedActual[ark] = true
+					break
+				}
+			}
+		}
 	}
 
 	// Compare row puts & deletes (decoded via postLook so > 512 B external 0x2c

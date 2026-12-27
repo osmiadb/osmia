@@ -16,14 +16,18 @@
 //     Paused=true, catsync DMLReservation Paused=true or cleared, active 0x2a
 //     transition, or StopBarrierAck), no chunk commits inside
 //     [stopBarrierLSN, nextResumeLSN) or while active 0x2a is not RUNNING.
+//     Every cross-tenant chunk also requires a live unpaused DMLReservation
+//     for the job with matching StopSeq on every slot table, and
+//     CursorAfterTenant deletes any prior 0x2b(0x02) cursor for that tenant.
 //     Meta LSNs are never compared against Data Shard LSNs. KILLED, SUCCEEDED,
 //     DDL FAILED, and DROP CASCADE are permanently terminal; DML FAILED is
 //     resumable via RESUME JOB (and single-partition RESUME keeps StopSeq
-//     unchanged). DML control transitions stay valid with non-decreasing
-//     StopSeq, and terminal SUCCEEDED chunks delete 0x2a, 0x2b(0x01), and any
-//     prior 0x2b(0x02). After a DROP TABLE catalog sync entry, zero
-//     active_dml_job (0x2a) records for that table remain on the Data Shard,
-//     and zero table_job_lease (0x29) keys remain on Meta.
+//     unchanged). DML control transitions stay valid (including FAILED ->
+//     FAILED with unchanged StopSeq when unbinding a fence) with
+//     non-decreasing StopSeq, and terminal SUCCEEDED chunks delete 0x2a,
+//     0x2b(0x01), and any prior 0x2b(0x02). After a DROP TABLE catalog sync
+//     entry, zero active_dml_job (0x2a) records for that table remain on the
+//     Data Shard, and zero table_job_lease (0x29) keys remain on Meta.
 //   - JB-4: Each DML chunk mutates rows of at most one tenant (matching the
 //     single-tenant scope when scoped) and respects tenant_fence (0x1e) unless
 //     bound to the active fence token digest.

@@ -98,14 +98,47 @@ func (dt *dmlTracker) checkCrossTenantChunk(
 ) error {
 	jid := mj.rec.ID
 	dt.findings.RecordScene(SceneDMLCrossTenantChecked, 1)
-	dt.checkDMLChunkKeyAllowlist(st, fr, jid, true, false, false, nil, nil, nil)
+
+	var wantCursorKey []byte
+	allowCrossCursorPut := false
+	switch cur := prog.Cursor.(type) {
+	case jobfmt.CursorAfterTenant:
+		var kerr error
+		wantCursorKey, kerr = keyspace.JobRowCursorKey(keyspace.ForTenant(tt, cur.TenantID), jid)
+		if kerr != nil {
+			return kerr
+		}
+	case jobfmt.CursorAfterRow:
+		if tid, hasTID := cur.TenantID.Get(); hasTID {
+			var kerr error
+			wantCursorKey, kerr = keyspace.JobRowCursorKey(keyspace.ForTenant(tt, tid), jid)
+			if kerr != nil {
+				return kerr
+			}
+			allowCrossCursorPut = true
+		}
+	}
+	dt.checkDMLChunkKeyAllowlist(st, fr, jid, true, false, false, allowCrossCursorPut, nil, nil, wantCursorKey, progKey)
 
 	cs := st.cross[jid]
 	if cs == nil {
-		cs = &dmlCrossShardState{jobID: jid, byBucket: map[uint16][]dmlCrossBucketProgress{}}
+		cs = &dmlCrossShardState{byBucket: map[uint16][]dmlCrossBucketProgress{}}
 		st.cross[jid] = cs
 	}
-	cs.chunks = append(cs.chunks, dmlChunkRecord{shard: st.shard, lsn: fr.LSN, jobID: jid, stopSeq: prog.StopSeq})
+	// Require every slot table on this shard to carry an unpaused reservation
+	// for jobID with matching StopSeq before committing a cross-tenant chunk.
+	slotTables, err := mj.spec.SlotTableIDs()
+	if err != nil {
+		return err
+	}
+	for _, tid := range slotTables {
+		res, hasRes := st.reservations[tid]
+		if !hasRes || res.JobID != jid || res.Paused || res.StopSeq != prog.StopSeq {
+			dt.addViolation("JB-3", "shard %s LSN %d committed cross-tenant DML chunk for job %s (stop_seq %d) without matching active reservation on table %d (has=%t job=%s paused=%t stop_seq=%d)",
+				st.shard, fr.LSN, jid, prog.StopSeq, tid, hasRes, res.JobID, res.Paused, res.StopSeq)
+			break
+		}
+	}
 	// Compare strictly against Data-Shard-local DMLReservation sync barriers and
 	// resumes; never compare Meta LSNs against Data Shard LSNs.
 	dt.checkDMLChunkBarriers(st.shard, fr.LSN, jid, prog.StopSeq, st.crossBarriers[jid], st.crossResumes[jid], false)
@@ -163,7 +196,6 @@ func (dt *dmlTracker) checkCrossTenantChunk(
 			dt.addViolation("JB-2", "shard %s LSN %d cross-tenant DML job %s marked buckets [%d..%d] done while source rows exist in [%x, %x)", st.shard, fr.LSN, jid, bucket, cur.ThroughBucket, gapStart, endSpan.End)
 		}
 		dt.assertNoDataOrStreamMutations(st.shard, fr, jid, "empty cross-tenant bucket span")
-		bp.doneEnd = opt.Some(cur.ThroughBucket)
 		cs.doneRanges = append(cs.doneRanges, [2]uint16{bucket, cur.ThroughBucket})
 		cs.byBucket[bucket] = append(cs.byBucket[bucket], bp)
 		return nil
@@ -212,6 +244,16 @@ func (dt *dmlTracker) checkCrossTenantChunk(
 		dt.checkChunkFence(st, fr.LSN, jid, kt, jobfmt.DMLRegistrationUnbound{})
 		lo := tSpan.Start
 		if hadPrevCur {
+			deletedPrev := false
+			for _, m := range fr.Entry.Mutations {
+				if d, ok := m.(logentry.TableDelete); ok && bytes.Equal(d.Key, cursorKey) {
+					deletedPrev = true
+					break
+				}
+			}
+			if !deletedPrev {
+				dt.addViolation("JB-3", "shard %s LSN %d cross-tenant DML job %s finished tenant %q without deleting prior job_data cursor (0x2b/0x02)", st.shard, fr.LSN, jid, cur.TenantID)
+			}
 			pc, perr := jobfmt.DecodeJobRowCursor(rawPrevCur)
 			if perr != nil {
 				return fmt.Errorf("jobcheck: shard %s LSN %d decode prior cross cursor: %w", st.shard, fr.LSN, perr)

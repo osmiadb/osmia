@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -118,7 +119,7 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
 		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
@@ -173,7 +174,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
 		c1, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 		if err != nil {
 			return err
@@ -299,7 +300,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
 		c1, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 		if err != nil {
 			return err

@@ -5,6 +5,9 @@ package testport
 import (
 	"context"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Enabled reports whether this build has the ports. It is false in the
@@ -70,6 +73,12 @@ func HistoryPoolCap(defaultBytes int64) int64 { return defaultBytes }
 
 // SetHistoryPoolCap does nothing in the release build.
 func SetHistoryPoolCap(int64) {}
+
+// InitialDatabaseHistory returns None in the release build.
+func InitialDatabaseHistory() opt.Val[ids.DatabaseHistory] { return opt.None[ids.DatabaseHistory]() }
+
+// SetInitialDatabaseHistory does nothing in the release build.
+func SetInitialDatabaseHistory(opt.Val[ids.DatabaseHistory]) {}
 
 // DMLChunkRows returns release in the release build.
 func DMLChunkRows(release, _ int64) int64 { return release }

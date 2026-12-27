@@ -37,6 +37,17 @@ func TestDatabaseHistoryConstructorsAndValidation(t *testing.T) {
 	if err != nil || fromText != hid {
 		t.Fatalf("ParseHistoryID = %v, %v; want %v", fromText, err, hid)
 	}
+	text, err := hid.MarshalText()
+	if err != nil || string(text) != hid.String() {
+		t.Fatalf("MarshalText = %q, %v; want %q", text, err, hid.String())
+	}
+	var unmarshaled ids.HistoryID
+	if err := unmarshaled.UnmarshalText(text); err != nil || unmarshaled != hid {
+		t.Fatalf("UnmarshalText = %v, %v; want %v", unmarshaled, err, hid)
+	}
+	if _, err := (ids.HistoryID{}).MarshalText(); err == nil {
+		t.Error("zero HistoryID.MarshalText succeeded, want error")
+	}
 
 	if _, err := ids.NewHistoryID(nil); err == nil {
 		t.Error("NewHistoryID accepted nil reader")
@@ -60,6 +71,10 @@ func TestDatabaseHistoryConstructorsAndValidation(t *testing.T) {
 	} {
 		if _, err := ids.ParseHistoryID(bad); err == nil {
 			t.Errorf("ParseHistoryID(%q) succeeded, want error", bad)
+		}
+		var badID ids.HistoryID
+		if err := badID.UnmarshalText([]byte(bad)); err == nil {
+			t.Errorf("UnmarshalText(%q) succeeded, want error", bad)
 		}
 	}
 
@@ -202,6 +217,18 @@ func FuzzParseHistoryID(f *testing.F) {
 		rt, err := ids.HistoryIDFromBytes(raw[:])
 		if err != nil || rt != id {
 			t.Fatalf("HistoryIDFromBytes round-trip = %v, %v, want %v", rt, err, id)
+		}
+		text, err := id.MarshalText()
+		if err != nil || string(text) != s {
+			t.Fatalf("MarshalText = %q, %v, want %q", text, err, s)
+		}
+		var um ids.HistoryID
+		var umErr error
+		fuzzcheck.Alloc(t, len(text), func() {
+			umErr = um.UnmarshalText(text)
+		})
+		if umErr != nil || um != id {
+			t.Fatalf("UnmarshalText(%q) = %v, %v, want %v", text, um, umErr, id)
 		}
 	})
 }

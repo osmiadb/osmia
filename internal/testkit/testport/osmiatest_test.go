@@ -20,6 +20,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -72,6 +74,9 @@ func stateLeft() string {
 	if historyPoolCap != 0 {
 		left = append(left, fmt.Sprintf("history pool cap override is %d", historyPoolCap))
 	}
+	if dh, ok := initialDatabaseHistory.Get(); ok {
+		left = append(left, fmt.Sprintf("initial database history override is %s", dh))
+	}
 	clockMu.Lock()
 	defer clockMu.Unlock()
 	if clockStopped {
@@ -89,7 +94,7 @@ func keepState(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	f, s, d, small, chunkRows := maps.Clone(faults), maps.Clone(scenes), maps.Clone(defects), smallThresholds, dmlChunkRows
-	hWin, hCap := historyWindow, historyPoolCap
+	hWin, hCap, initDH := historyWindow, historyPoolCap, initialDatabaseHistory
 	clockMu.Lock()
 	defer clockMu.Unlock()
 	stopped, at := clockStopped, clockAt
@@ -97,7 +102,7 @@ func keepState(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		faults, scenes, defects, smallThresholds, dmlChunkRows = f, s, d, small, chunkRows
-		historyWindow, historyPoolCap = hWin, hCap
+		historyWindow, historyPoolCap, initialDatabaseHistory = hWin, hCap, initDH
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		clockStopped, clockAt = stopped, at
@@ -312,6 +317,33 @@ func TestHistoryOverrides(t *testing.T) {
 	}
 	if got := HistoryPoolCap(16 << 20); got != 16<<20 {
 		t.Fatalf("HistoryPoolCap after clear = %d, want 16 MiB", got)
+	}
+}
+
+func TestInitialDatabaseHistoryOverride(t *testing.T) {
+	keepState(t)
+	if InitialDatabaseHistory().IsSome() {
+		t.Fatal("InitialDatabaseHistory default is Some, want None")
+	}
+	dbID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000001234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	histID, err := ids.ParseHistoryID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, 2, histID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetInitialDatabaseHistory(opt.Some(dh))
+	if got, ok := InitialDatabaseHistory().Get(); !ok || got != dh {
+		t.Fatalf("InitialDatabaseHistory override = (%v, %v), want (%v, true)", got, ok, dh)
+	}
+	SetInitialDatabaseHistory(opt.None[ids.DatabaseHistory]())
+	if InitialDatabaseHistory().IsSome() {
+		t.Fatal("InitialDatabaseHistory after clear is Some, want None")
 	}
 }
 

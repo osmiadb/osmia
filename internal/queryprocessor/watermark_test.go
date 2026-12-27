@@ -1878,8 +1878,8 @@ func TestReplayPreservesPageTokenAndUnrecordedKeyFails(t *testing.T) {
 		replayedPageToken = ""
 		_, rMeta, rErr := l.ExecuteBatch(t.Context(), Batch{
 			Steps: []Step{
-				step("INSERT INTO ids (k) VALUES (30)"),
-				{SQL: "SELECT k FROM ids ORDER BY k", PageSize: 1},
+				step("INSERT INTO t (id) VALUES (30)"),
+				{SQL: "SELECT id FROM t ORDER BY id", PageSize: 1},
 			},
 			Key:          batchKey,
 			MinWatermark: wm,

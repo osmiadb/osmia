@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -319,70 +320,182 @@ func TestCheckSerialTakesAPageThatStoppedAtTheLimitOfItsScanAtOtherRowIDs(t *tes
 	}
 }
 
-func TestSerialPageTokenRefs(t *testing.T) {
-	q := "SELECT k FROM t0 ORDER BY k"
-	t.Run("exact_response_with_left_out_step", func(t *testing.T) {
-		origSteps := []history.Step{
-			{SQL: "CANCEL ON s RECEIPT $p1"},
-			{SQL: q, PageSize: 2, PageDir: history.PageForward},
-			{SQL: q, PageSize: 2, PageToken: "tok1", PageDir: history.PageForward},
-			{SQL: q, PageSize: 2, PageToken: "tok2", PageDir: history.PageBackward},
-			{SQL: q, PageSize: 2, PageToken: "foreign", PageDir: history.PageForward},
-		}
-		keptSteps := origSteps[1:]
-		op := history.Op{
-			Request: &history.Request{Body: history.TransactionRequest{Steps: origSteps}},
-			Response: &history.Response{Results: []history.StepResult{
-				{},
-				{NextPageToken: "tok1"},
-				{PrevPageToken: "tok2"},
-				{},
-				{},
-			}},
-		}
-		refs, lastSrc := serialPageTokenRefs(op, keptSteps)
-		if lastSrc != 1 {
-			t.Fatalf("lastSrc = %d, want 1", lastSrc)
-		}
-		if refs[0].IsSome() || refs[3].IsSome() {
-			t.Fatalf("unexpected refs at 0 or 3: %+v", refs)
-		}
-		if r, ok := refs[1].Get(); !ok || r != (serialPageTokenRef{src: 0, prev: false}) {
-			t.Fatalf("refs[1] = (%+v, %v), want ({0 false}, true)", r, ok)
-		}
-		if r, ok := refs[2].Get(); !ok || r != (serialPageTokenRef{src: 1, prev: true}) {
-			t.Fatalf("refs[2] = (%+v, %v), want ({1 true}, true)", r, ok)
-		}
+func TestCheckSerialHTTPJSONExecuteTxPageWalk(t *testing.T) {
+	NeedProcesses(t)
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	ddlOp := workload.ExecuteTxOp("",
+		step(workload.CreateTenantType),
+		step(workload.CreateMarkerTable),
+		step(workload.CreateTenantMarkerTable),
+		step(workload.CreateData("tn0", false)),
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
+	reqs := []workload.TxOp{
+		ddlOp,
+		workload.ExecuteTxOp("ta",
+			step("INSERT INTO tn0 (k, w, b, n) VALUES (1, 'ta1', NULL, 100), (2, 'ta2', true, 100), (3, 'ta3', false, 90), (4, 'ta4', true, 120)"),
+			workload.MarkerStepIn("ta", 2),
+		),
+		{Tenant: "ta", Body: workload.ExecuteTxPageWalkBody{
+			Step:     history.Step{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward},
+			Backward: true,
+			Finish: workload.PageWalkReadWrite([]history.Step{
+				step("INSERT INTO tn0 (k, w, b, n) VALUES (10, 'ta10', true, 110)"),
+				workload.MarkerStepIn("ta", 3),
+			}),
+			Cut: opt.None[workload.BatchCut](),
+		}},
+	}
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	rec := &recorder{}
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryHTTPJSON, authIdentity{}, 0, 0, reqs, rec)
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
+		t.Fatalf("server stop: %v", vs)
+	}
+	ops, err := history.Ops(rec.history())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastOp := ops[len(ops)-1]
+	if len(lastOp.Request.Steps()) < 3 || lastOp.Request.Steps()[1].PageToken == "" || lastOp.Request.Steps()[2].PageToken == "" {
+		t.Fatalf("HTTP/JSON ExecuteTxPageWalk did not send forward and backward page tokens: %+v", lastOp.Request.Steps())
+	}
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalCommits, _, _, _, err := check.BuildEpochCommits(mr.frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byShard, err := openStopAll(dataDir, mr.byShard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, mergeVs := check.MergeShardLayers(byShard)
+	if len(mergeVs) > 0 {
+		t.Fatalf("mergeShardLayers: %v", mergeVs)
+	}
+	if vs := runSerialCheck(t, ops, globalCommits, layers); len(vs) > 0 {
+		t.Fatalf("serial check failed on HTTP/JSON ExecuteTxPageWalk: %v", vs)
+	}
+}
 
-	t.Run("unknown_outcome_fallback_skips_marker_and_step_refusal", func(t *testing.T) {
-		steps := []history.Step{
-			{SQL: q, PageSize: 2, PageDir: history.PageForward},
-			{SQL: q, PageSize: 2, PageToken: "tok1", PageDir: history.PageForward},
-			{SQL: q, PageSize: 2, PageToken: "tok2", PageDir: history.PageBackward},
-			{SQL: q, PageSize: 2, PageToken: workload.PageTokenMarker, PageDir: history.PageForward},
-		}
-		op := history.Op{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: steps}}}
-		refs, lastSrc := serialPageTokenRefs(op, steps)
-		if lastSrc != 1 {
-			t.Fatalf("lastSrc = %d, want 1", lastSrc)
-		}
-		if r, ok := refs[1].Get(); !ok || r != (serialPageTokenRef{src: 0, prev: false}) {
-			t.Fatalf("refs[1] = (%+v, %v), want ({0 false}, true)", r, ok)
-		}
-		if r, ok := refs[2].Get(); !ok || r != (serialPageTokenRef{src: 1, prev: true}) {
-			t.Fatalf("refs[2] = (%+v, %v), want ({1 true}, true)", r, ok)
-		}
-		if refs[3].IsSome() {
-			t.Fatalf("marker token must not be remapped: %+v", refs[3])
-		}
+func TestCheckSerialConcurrentShiftExecuteTxPageToken(t *testing.T) {
+	NeedProcesses(t)
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	for _, tc := range []struct {
+		name      string
+		insertRow string
+		wantShift bool
+	}{
+		{name: "nothing_on_page_1", insertRow: "INSERT INTO tn0 (k, w, b, n) VALUES (99, 'bot', true, 10)", wantShift: false},
+		{name: "insert_on_page_1", insertRow: "INSERT INTO tn0 (k, w, b, n) VALUES (99, 'top', true, 200)", wantShift: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ddlOp := workload.ExecuteTxOp("",
+				step(workload.CreateTenantType),
+				step(workload.CreateMarkerTable),
+				step(workload.CreateTenantMarkerTable),
+				step(workload.CreateData("tn0", false)),
+			)
+			exDDL, _ := ddlOp.ExecuteTx()
+			exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+			ddlOp.Body = exDDL
 
-		refusalOp := history.Op{Request: &history.Request{Body: history.ExecuteTxRequest{
-			Steps: steps[:2],
-			Probe: opt.Some(history.StepRefusalExecuteTxProbe()),
-		}}}
-		if _, last := serialPageTokenRefs(refusalOp, steps[:2]); last != -1 {
-			t.Fatalf("step refusal probe lastSrc = %d, want -1", last)
-		}
-	})
+			dir := t.TempDir()
+			dataDir := filepath.Join(dir, "data")
+			rec := &recorder{}
+			var seedTok, execStep0Tok string
+			stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
+				c, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
+				if err != nil {
+					return err
+				}
+				defer c.close()
+				seed := []workload.TxOp{
+					ddlOp,
+					workload.ExecuteTxOp("ta",
+						step("INSERT INTO tn0 (k, w, b, n) VALUES (1, 'a', NULL, 100), (2, 'b', true, 100), (3, 'c', false, 90), (4, 'd', true, 120)"),
+						workload.MarkerStepIn("ta", 2),
+					),
+				}
+				for _, op := range seed {
+					if _, _, _, err := c.sendOp(Context(t), 0, 0, op, "", rec); err != nil {
+						return err
+					}
+				}
+				// Simulate sendExecPageWalk: seed Query obtains page 1 token.
+				qStep := history.Step{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward}
+				_, _, qRes, err := c.sendOp(Context(t), 0, 0, workload.QueryStepOp("ta", qStep), "", rec)
+				if err != nil {
+					return err
+				}
+				seedTok = qRes.Results[0].NextPageToken
+				if _, _, _, err := c.sendOp(Context(t), 0, 1, workload.ExecuteTxOp("ta",
+					step(tc.insertRow),
+					workload.MarkerStepIn("ta", 3),
+				), "", rec); err != nil {
+					return err
+				}
+				step2 := qStep
+				step2.PageToken = seedTok
+				execOp := workload.ExecuteTxOp("ta",
+					qStep,
+					step2,
+					step("INSERT INTO tn0 (k, w, b, n) VALUES (10, 'ta10', true, 110)"),
+					workload.MarkerStepIn("ta", 4),
+				)
+				_, _, execRes, err := c.sendOp(Context(t), 0, 0, execOp, "", rec)
+				if err != nil {
+					return err
+				}
+				execStep0Tok = execRes.Results[0].NextPageToken
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vs := check.CheckStop(stop, nil); len(vs) > 0 {
+				t.Fatalf("server stop: %v", vs)
+			}
+			if seedTok == "" {
+				t.Fatal("seed Query returned empty NextPageToken")
+			}
+			if shifted := execStep0Tok != seedTok; shifted != tc.wantShift {
+				t.Fatalf("page 1 boundary shifted = %t (seed=%q, exec=%q), want %t", shifted, seedTok, execStep0Tok, tc.wantShift)
+			}
+			ops, err := history.Ops(rec.history())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			globalCommits, _, _, _, err := check.BuildEpochCommits(mr.frames)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, byShard, err := openStopAll(dataDir, mr.byShard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layers, mergeVs := check.MergeShardLayers(byShard)
+			if len(mergeVs) > 0 {
+				t.Fatalf("mergeShardLayers: %v", mergeVs)
+			}
+			if vs := runSerialCheck(t, ops, globalCommits, layers); len(vs) > 0 {
+				t.Fatalf("serial check failed: %v", vs)
+			}
+		})
+	}
 }

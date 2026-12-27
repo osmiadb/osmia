@@ -83,6 +83,25 @@ func (id HistoryID) String() string { return hex.EncodeToString(id.b[:]) }
 // IdentName implements dberr.Named.
 func (id HistoryID) IdentName() string { return id.String() }
 
+// MarshalText encodes id as 32 lowercase hexadecimal characters.
+func (id HistoryID) MarshalText() ([]byte, error) {
+	if id.b == ([HistoryIDSize]byte{}) {
+		return nil, errors.New("marshal history ID: value is all zeros")
+	}
+	return []byte(id.String()), nil
+}
+
+// UnmarshalText decodes 32 lowercase hexadecimal characters for a non-zero
+// HistoryID into id.
+func (id *HistoryID) UnmarshalText(text []byte) error {
+	parsed, err := ParseHistoryID(string(text))
+	if err != nil {
+		return err
+	}
+	*id = parsed
+	return nil
+}
+
 // DatabaseHistory identifies a database instance at one history generation:
 // its non-zero database ID, its 1-based history number, and its non-zero
 // history ID.

@@ -174,8 +174,16 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 	if inv.Protocol != WatchProtocolGRPC || inv.AfterWatermarkRaw != opt.Some(rawWM1) {
 		t.Fatalf("invoke mismatch: %+v", inv)
 	}
-	if aw, has := inv.AfterWatermark.Get(); !has || aw.DatabaseID != dbHist.DatabaseID() || aw.HistoryNumber != 2 || aw.HistoryID != "0123456789abcdef0123456789abcdef" || aw.LSN != 12 || aw.RefLSN != opt.Some[logentry.LSN](7) || aw.TenantID != "t0" {
+	if aw, has := inv.AfterWatermark.Get(); !has || aw.DatabaseID != dbHist.DatabaseID() || aw.HistoryNumber != 2 || aw.HistoryID != dbHist.HistoryID() || aw.LSN != 12 || aw.RefLSN != opt.Some[logentry.LSN](7) || aw.TenantID != "t0" {
 		t.Fatalf("decoded after_watermark mismatch: (%+v, %t)", aw, has)
+	}
+	if b, err := json.Marshal(dec1); err != nil {
+		t.Fatalf("marshal DecodedWatermark: %v", err)
+	} else if !bytes.Contains(b, []byte(`"history_number":2`)) || !bytes.Contains(b, []byte(`"history_id":"0123456789abcdef0123456789abcdef"`)) {
+		t.Fatalf("marshaled DecodedWatermark missing history fields: %s", b)
+	}
+	if _, err := json.Marshal(DecodedWatermark{DatabaseID: dbHist.DatabaseID()}); err == nil {
+		t.Fatal("expected error when marshaling DecodedWatermark with zero HistoryID")
 	}
 	if gotRead, ok := got[4].Kind.(WatermarkReadRecord); !ok || gotRead.Method != MethodQuery || gotRead.Protocol != WatchProtocolHTTPJSON {
 		t.Fatalf("got[4].Kind mismatch: %+v", got[4].Kind)

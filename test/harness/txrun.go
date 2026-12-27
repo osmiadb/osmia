@@ -432,7 +432,7 @@ func serverArgs(dataDir string) []string {
 // the output of the server in dir. The server has the small thresholds of
 // the test-only build, and keeps the segments that its WAL removes in the
 // directory removedWALDir of dir.
-func runServerLife(ctx context.Context, dir string, i int, dataDir string, authSeed opt.Val[uint64], load func(addr string) error) (check.Stop, error) {
+func runServerLife(ctx context.Context, dir string, i int, dataDir string, authSeed opt.Val[uint64], dbHistory opt.Val[ids.DatabaseHistory], load func(addr string) error) (check.Stop, error) {
 	keep := filepath.Join(dir, removedWALDir)
 	if err := os.MkdirAll(keep, 0o755); err != nil {
 		return check.Stop{}, fmt.Errorf("life %d: make the directory of the removed WAL segments: %w", i, err)
@@ -441,7 +441,15 @@ func runServerLife(ctx context.Context, dir string, i int, dataDir string, authS
 	if authSeed.IsSome() {
 		args = append(args, "--auth")
 	}
-	spec := serverSpec{Args: args, KeepWAL: keep, SmallThresholds: true, AuthBootstrapSeed: authSeed}
+	var dbHistorySpec opt.Val[databaseHistorySpec]
+	if dh, ok := dbHistory.Get(); ok {
+		dbHistorySpec = opt.Some(databaseHistorySpec{
+			DatabaseID:    dh.DatabaseID(),
+			HistoryNumber: dh.Number(),
+			HistoryID:     dh.HistoryID(),
+		})
+	}
+	spec := serverSpec{Args: args, KeepWAL: keep, SmallThresholds: true, AuthBootstrapSeed: authSeed, DatabaseHistory: dbHistorySpec}
 	p, err := startServer(ctx, dir, fmt.Sprintf("life-%d.spec.json", i), spec, nil)
 	if err != nil {
 		return check.Stop{}, fmt.Errorf("life %d: %w", i, err)

@@ -40,7 +40,7 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 | --- | --- |
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、テナント横断の `EMIT ASYNC INTO`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL`、DB の外の後始末のための `ON DELETE EMIT INTO` |
-| 全クエリへの `WHERE tenant_id = $tenant_id`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
+| 全クエリへの `WHERE tenant_id = $tenant_id`、イベントの公平スケジューリング、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信と Stream・Queue の上限、自動シャーディング |
 | アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 範囲集計を速くする列指向の投影を DB が自動で保つ、ふつうのテーブル |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
 | 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
@@ -190,7 +190,7 @@ OsmiaDB は時間駆動の処理を用途ごとに 3 つへ分けており、迷
 
 | やりたいこと | 使う仕組み | 向いている理由 |
 | --- | --- | --- |
-| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL`。DB の外の後始末には `ON DELETE EMIT INTO` | 期限切れの処理はワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、テナントのプランが許す期間だけの履歴保持など）。削除や期限切れで消えた行は、S3 の実体の削除を同じトランザクションで依頼できる |
+| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL`。DB の外の後始末には `ON DELETE EMIT INTO` | 期限切れの処理はワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、テナントのプランが許す期間だけの履歴保持など）。削除や期限切れで消えた行は、S3 の実体の遅延削除（`--backup-retention` 以上待ってから消す）を同じトランザクションで依頼できる |
 | ユーザーごと・レコードごとの期限やリマインダーを予約する | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | テナントのデータ更新と同じトランザクションで予約でき、不要なら `CANCEL` で取り消せる |
 | システム全体の定期バッチ（日次ダイジェスト・外部 API のポーリングなど）を動かす | `CREATE SCHEDULE` | 外部 cron や分散ロックなしで、ワーカーがティックを直接受け取る。前回の実行が続いている間は次の回を積み増さずに飛ばし、メンテナンス中は `PAUSE` / `RESUME` できる |
 
@@ -205,17 +205,25 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ```sql
 CREATE TABLE attachments (
-  tenant_id  workspace_id,
-  id         UUID DEFAULT uuidv7(),
-  object_key STRING,
-  created_at TIMESTAMP DEFAULT NOW(),
+  tenant_id    workspace_id,
+  id           UUID DEFAULT uuidv7(),
+  object_key   STRING,
+  created_at   TIMESTAMP DEFAULT NOW(),
+  confirmed_at Nullable(TIMESTAMP),
   ...
   PRIMARY KEY (id),
   LINK workspace (tenant_id) TO workspaces,
-  TTL (created_at + workspace.plan.files_for),  -- 保持期間はテナントのプランに従う
-  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- ワーカーが S3 の実体を消す
+  TTL (
+    CASE
+      WHEN confirmed_at IS NULL THEN created_at + INTERVAL '1 hour'
+      ELSE confirmed_at + workspace.plan.files_for  -- 保持期間はテナントのプランに従う
+    END
+  ),
+  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- グローバル Queue へ転送し、--backup-retention 後に削除
 ) TENANT KEY (tenant_id);
 ```
+
+アップロード前に行を予約しておけば、完了しなかったアップロードは期限切れで後始末に回ります。データベースのコピーを開発環境へ持ち込んでも本番バケットを指さないよう、バケット名は行に持ちません。復元時にファイルを失わないよう、S3 の実体はすぐには消しません。削除の仕事をグローバル Queue へ転送し、`VISIBLE AFTER` で `--backup-retention` 以上待ってから実体を消します（手順の全体は [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into) を参照してください）。
 
 ## 日々の開発と運用を楽にする設計
 
@@ -249,7 +257,7 @@ CREATE TABLE attachments (
 
 * **書き忘れようのない隔離。** `CREATE TENANT TYPE` と `TENANT KEY` を宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）の読み取りだけを行えます（別のテナント・別のテナント軸・グローバル Stream へのイベント連携は `EMIT ASYNC INTO` で安全に届けられます）。全テナント横断の読み取りには明示的な `CROSS TENANT SELECT` 構文と専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
 * **テナントごとの採番と制約。** `AUTO_INCREMENT` はテナントごとに 1 から始まり、`UNIQUE` 制約もテナントの中で効きます。
-* **ノイジーネイバー対策を標準で内蔵。** イベント配信、同時実行数、ストレージ容量の上限をデータベース側でテナントごとに管理するため、特定のテナントに負荷が集中してもほかのテナントの処理が止まりません。アプリ側でテナント別キューや公平スケジューラ、負荷制御の仕組みを作り込む必要はありません。
+* **イベントの公平配信と、テナントごとの Stream・Queue の上限。** データベースはテナント間でイベントを公平に配信します。Consumer と Queue では、テナントごとの同時配信数（`max_inflight_per_tenant`）を制限します。Stream・Queue・DLQ には、テナントごとの容量上限（`max_size_per_tenant` と `dead_letter_max_size_per_tenant`）を設定できます。クエリの数、トランザクションの数、テーブルの大きさは、アプリ側で監視してください。
 * **休止テナントのコストはゼロ。** テナントを増やしてもテーブルやキューやワーカーは増えないため、動いていないテナントが何百万あってもコストはかかりません。
 * **退会・解約時の完全削除も 1 文で。** ユーザーや組織が退会・解約したら、`PURGE TENANT` だけでそのテナントの行・履歴・イベントをまとめて削除できます。
 
@@ -312,7 +320,7 @@ OsmiaDB は、ユーザー・ワークスペース・ショップ・AI エージ
 
 * **個人向け・toC アプリ（テナント = ユーザー / プレイヤー）。** 家計簿、学習・習慣トラッカー、ゲームのプレイヤーデータと時限イベント、会員向けマイページなど。数百万の休眠アカウントがあってもコストはかからず、退会時は `PURGE TENANT` 1 文で完全削除できます。
 * **ワークスペース・ショップ型（テナント = ワークスペース / プロジェクト / ショップ）。** コラボツール、予約サイト、EC ショップ基盤など。ワークスペースやショップごとに 1 から採番でき、活動履歴を内蔵し、大規模チームは `PIN TENANT` 1 つで専用シャードに隔離できます。
-* **AI エージェント・自動化基盤（テナント = ユーザー / エージェント / プロジェクト）。** エージェントの状態・メモリ、リトライと DLQ 付きのツール実行キュー、自律タイマー（`VISIBLE AFTER` / `CANCEL`）、行の `TTL` 付きの実行トレース、さらに暴走した 1 エージェントが他を止めないノイジーネイバー対策まで揃います。
+* **AI エージェント・自動化基盤（テナント = ユーザー / エージェント / プロジェクト）。** エージェントの状態・メモリ、リトライと DLQ 付きのツール実行キュー、自律タイマー（`VISIBLE AFTER` / `CANCEL`）、行の `TTL` 付きの実行トレース、さらにテナント間の公平配信と配信数・Stream・Queue 容量のテナントごとの上限まで揃います。
 * **業務・チーム向けアプリ（テナント = 企業 / 組織）。** 会計・請求、CRM、HR、業務ワークフローなど、初日から厳格なテナント隔離が求められる領域。
 
 ### OsmiaDB を使わないほうがよいケース

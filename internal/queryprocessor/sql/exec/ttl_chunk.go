@@ -690,6 +690,7 @@ func ExecuteTTLChunk(
 		}
 		return true, TTLChunkResult{}, err
 	}
+	look := access.CellLookup(src, acct)
 	for _, cand := range cands {
 		if sr, isSkip := cand.skipReason.Get(); isSkip {
 			recordSkip(cand, sr)
@@ -753,7 +754,7 @@ func ExecuteTTLChunk(
 			written[ct.Pos] = true
 		}
 		omit := writeOnlyOmitted(t.Def, cand.old)
-		nextRow, eerr := encodeRowOmitFrom(t, cand.old, nextVals, written, upd.Generated, omit, env)
+		nextRow, eerr := encodeRowOmitFrom(t, cand.old, nextVals, written, upd.Generated, omit, env, look)
 		if eerr != nil {
 			rowAcct.Release()
 			sp.Rollback()
@@ -766,8 +767,20 @@ func ExecuteTTLChunk(
 			}
 			continue
 		}
-		publicChanged := !samePublicStoredRow(cand.old, nextRow, t.Def.Columns)
-		if !publicChanged && !hasMissingWriteOnlyGen(t.Def, cand.old) {
+		same, serr := samePublicStoredRow(cand.old, nextRow, t.Def.Columns, look)
+		if serr != nil {
+			rowAcct.Release()
+			sp.Rollback()
+			stop, errRes, retErr := handlePhase2Err(cand, serr)
+			if retErr != nil {
+				return errRes, retErr
+			}
+			if stop {
+				break
+			}
+			continue
+		}
+		if same && !hasMissingWriteOnlyGen(t.Def, cand.old) {
 			// Idempotent no-rewrite: replacement values and generated columns already agree.
 			rowAcct.Release()
 			sp.Rollback()

@@ -6,7 +6,10 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
+
+	"connectrpc.com/connect/v2"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -438,8 +441,11 @@ func TestDMLJobRacingRegistrationDropCascade(t *testing.T) {
 		releaseHold := func() { _ = setFault(e.ctl, testport.Disk, testport.DMLJobRegisterHold, false) }
 		w := testworkers.Start(1, func(int) error {
 			// Registration may either abort cleanly or commit and be killed by DROP sync.
-			_, _ = e.startDMLJob(ctx, tn, startSQL, nil)
-			return nil
+			_, err := e.startDMLJob(ctx, tn, startSQL, nil)
+			if connect.CodeOf(err) == connect.CodeNotFound && strings.Contains(err.Error(), "the table public.dml_race_drop does not exist") {
+				return nil
+			}
+			return err
 		})
 		if err := waitFaultStalled(e.ctl, testport.Disk, testport.DMLJobRegisterHold); err != nil {
 			releaseHold()

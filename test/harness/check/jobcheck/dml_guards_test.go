@@ -1464,6 +1464,37 @@ func TestDMLCheckFailedUnbindTransitionCrossReservationAndAllowlist(t *testing.T
 	if !hasInvariant(fOwnCurPutAtTenant.Violations(), "JB-2", "wrote unexpected key") {
 		t.Fatalf("CursorAfterTenant own 0x2b(0x02) put violations = %+v, want JB-2 wrote unexpected key", fOwnCurPutAtTenant.Violations())
 	}
+
+	for _, foreignKey := range [][]byte{curB, curOtherJob} {
+		fForeignDel := checkcore.NewFindings(nil, nil)
+		if err := Check(Input{ShardMap: sm, Findings: fForeignDel, RawFrames: append(append([]RawFrame(nil), baseCross...),
+			RawFrame{ShardID: sid, LSN: 3, Entry: logentry.Entry{LSN: 3, CatalogVersion: 1, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: kA1, Value: vA1New},
+				logentry.TableDelete{Key: foreignKey},
+				encodeJobProgressPut(t, tt, bucket, jidCross, 0, 1, jobfmt.CursorAfterTenant{TenantID: tA}),
+			}}},
+		)}); err != nil {
+			t.Fatal(err)
+		}
+		if !hasInvariant(fForeignDel.Violations(), "JB-2", "deleted unexpected key") {
+			t.Fatalf("foreign 0x2b(0x02) %x delete violations = %+v, want JB-2 deleted unexpected key", foreignKey, fForeignDel.Violations())
+		}
+	}
+
+	fOtherRes := checkcore.NewFindings(nil, nil)
+	if err := Check(Input{ShardMap: sm, Findings: fOtherRes, RawFrames: append(append([]RawFrame(nil), metaFrames...),
+		RawFrame{ShardID: sid, LSN: 1, IsSync: true, Entry: logentry.Entry{LSN: 1, CatalogVersion: 1, Mutations: []logentry.Mutation{makeDescPut(t, makeReservedTable(tbl, jidOther, false, 0)), encodeNamePut(t, "td", tbl.ID)}}},
+		RawFrame{ShardID: sid, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{logentry.TablePut{Key: kA1, Value: vA1}}}},
+		RawFrame{ShardID: sid, LSN: 3, Entry: logentry.Entry{LSN: 3, CatalogVersion: 1, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: kA1, Value: vA1New},
+			encodeJobProgressPut(t, tt, bucket, jidCross, 0, 1, jobfmt.CursorAfterTenant{TenantID: tA}),
+		}}},
+	)}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasInvariant(fOtherRes.Violations(), "JB-3", "without matching active reservation") {
+		t.Fatalf("other job reservation violations = %+v, want JB-3 without matching active reservation", fOtherRes.Violations())
+	}
 }
 
 func TestDMLCheckCrossTenantAllGuards(t *testing.T) {
@@ -2341,7 +2372,8 @@ func TestDMLCheckUUIDv7SentinelGuards(t *testing.T) {
 	sk1, sv1, _ := encodeRowKV(t, src, []types.Value{types.Int64Value(1), uPre})
 	sk2, sv2, _ := encodeRowKV(t, src, []types.Value{types.Int64Value(2), uPre})
 
-	run := func(target *catalog.Table, sqlText string, muts ...logentry.Mutation) *checkcore.Findings {
+	// runWithPre seeds targetRows into the target table before the job starts.
+	runWithPre := func(target *catalog.Table, sqlText string, targetRows []logentry.Mutation, muts ...logentry.Mutation) *checkcore.Findings {
 		jid := dmlTestJobID(0x4a)
 		spec := jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLInsertSelect{Source: src.ID, SourceNamespaceID: opt.Some(ids.ObjectID(catalog.PublicID)), HasConflictUpdate: false}, TargetNamespaceID: opt.Some(ids.ObjectID(catalog.PublicID)), TargetTableID: target.ID, FrozenNow: 100}
 		ak := mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(noTn, jid) })
@@ -2351,10 +2383,10 @@ func TestDMLCheckUUIDv7SentinelGuards(t *testing.T) {
 				makeDescPut(t, src), encodeNamePut(t, "us", src.ID),
 				makeDescPut(t, target), encodeNamePut(t, "ut", target.ID),
 			}}},
-			{ShardID: shardmap.GlobalID, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{
+			{ShardID: shardmap.GlobalID, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: append([]logentry.Mutation{
 				logentry.TablePut{Key: sk1, Value: sv1},
 				logentry.TablePut{Key: sk2, Value: sv2},
-			}}},
+			}, targetRows...)}},
 			{ShardID: shardmap.GlobalID, LSN: 3, Entry: logentry.Entry{LSN: 3, CatalogVersion: 1, Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: ak, Value: encodeDMLJobRec(t, jid, spec, jobfmt.StatusRunning{}, 0, 0)},
 				logentry.TablePut{Key: pk, Value: mustEncodePayload(t, sqlText)},
@@ -2371,6 +2403,9 @@ func TestDMLCheckUUIDv7SentinelGuards(t *testing.T) {
 		}
 		return f
 	}
+	run := func(target *catalog.Table, sqlText string, muts ...logentry.Mutation) *checkcore.Findings {
+		return runWithPre(target, sqlText, nil, muts...)
+	}
 
 	d1k, d1v, _ := encodeRowKV(t, dst, []types.Value{types.Int64Value(1), u1})
 	d2k, d2v, _ := encodeRowKV(t, dst, []types.Value{types.Int64Value(2), u2})
@@ -2386,12 +2421,25 @@ func TestDMLCheckUUIDv7SentinelGuards(t *testing.T) {
 	if vs := run(dst, "INSERT INTO ut (id, u) SELECT id, uuidv7() FROM us", logentry.TablePut{Key: d1k, Value: d1v}, logentry.TablePut{Key: d2k, Value: d2PreV}).Violations(); !hasInvariant(vs, "JB-2", "value mismatch") {
 		t.Fatalf("reused pre-image uuid violations = %+v, want JB-2 value mismatch", vs)
 	}
+	uTarget := parseUUID("019512ef-0000-7000-8000-0000000000bb")
+	oldK, oldV, _ := encodeRowKV(t, dst, []types.Value{types.Int64Value(99), uTarget})
+	_, d2TargetV, _ := encodeRowKV(t, dst, []types.Value{types.Int64Value(2), uTarget})
+	if vs := runWithPre(dst, "INSERT INTO ut (id, u) SELECT id, uuidv7() FROM us", []logentry.Mutation{logentry.TablePut{Key: oldK, Value: oldV}},
+		logentry.TablePut{Key: d1k, Value: d1v}, logentry.TablePut{Key: d2k, Value: d2TargetV}).Violations(); !hasInvariant(vs, "JB-2", "value mismatch") {
+		t.Fatalf("reused target pre-image uuid violations = %+v, want JB-2 value mismatch", vs)
+	}
 
 	p1k, p1v, _ := encodeRowKV(t, dstPK, []types.Value{u1, types.Int64Value(1)})
 	p2k, p2v, _ := encodeRowKV(t, dstPK, []types.Value{u2, types.Int64Value(2)})
 	p2BadK, p2BadV, _ := encodeRowKV(t, dstPK, []types.Value{uV4, types.Int64Value(2)})
 	if vs := run(dstPK, "INSERT INTO ut (u, id) SELECT uuidv7(), id FROM us", logentry.TablePut{Key: p1k, Value: p1v}, logentry.TablePut{Key: p2k, Value: p2v}).Violations(); len(vs) != 0 {
 		t.Fatalf("UUID PK uuidv7 violations = %+v, want none", vs)
+	}
+	// The committed UUID order is the reverse of the source row order.
+	r1k, r1v, _ := encodeRowKV(t, dstPK, []types.Value{u2, types.Int64Value(1)})
+	r2k, r2v, _ := encodeRowKV(t, dstPK, []types.Value{u1, types.Int64Value(2)})
+	if vs := run(dstPK, "INSERT INTO ut (u, id) SELECT uuidv7(), id FROM us", logentry.TablePut{Key: r1k, Value: r1v}, logentry.TablePut{Key: r2k, Value: r2v}).Violations(); len(vs) != 0 {
+		t.Fatalf("reversed UUID PK uuidv7 violations = %+v, want none", vs)
 	}
 	if vs := run(dstPK, "INSERT INTO ut (u, id) SELECT uuidv7(), id FROM us", logentry.TablePut{Key: p1k, Value: p1v}, logentry.TablePut{Key: p2BadK, Value: p2BadV}).Violations(); !hasInvariant(vs, "JB-2", "omitted PUT") {
 		t.Fatalf("UUID PK v4 violations = %+v, want JB-2 omitted PUT", vs)

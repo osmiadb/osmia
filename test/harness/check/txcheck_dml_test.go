@@ -354,6 +354,49 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 		}
 	})
 
+	// A data-shard commit that deletes a DML job's 0x27 key and payload is a
+	// classified progress cleanup.
+	t.Run("dml_progress_cleanup_classified", func(t *testing.T) {
+		jid := mkID(0x66)
+		payKey, err := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commits := []history.Commit{
+			{LSN: 1, Data: encode(1, 0, recPut(keyspace.JobKey(jid), jid, specCross, jobfmt.StatusSucceeded{FinishedAt: 20}, 0, 0))},
+			{LSN: 2, Data: encode(2, 1, logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}, logentry.TableDelete{Key: payKey})},
+		}
+		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.GlobalID}
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasInv(tc.Violations(), "TX-2", "") {
+			t.Fatalf("DML progress cleanup violations = %+v, want no TX-2", tc.Violations())
+		}
+	})
+
+	// A data-shard commit that deletes a TenantJob (0x28) key with a Global 0x06
+	// key is a classified retention GC.
+	t.Run("tenant_job_retention_gc_classified", func(t *testing.T) {
+		jid := mkID(0x67)
+		tjKey, err := keyspace.TenantJobKey(keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-0"), jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commits := []history.Commit{
+			{LSN: 1, Data: encode(1, 0, logentry.TableDelete{Key: tjKey}, logentry.TableDelete{Key: keyspace.JobKey(jid)})},
+		}
+		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.GlobalID}
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasInv(tc.Violations(), "TX-2", "") {
+			t.Fatalf("tenant job retention GC violations = %+v, want no TX-2", tc.Violations())
+		}
+	})
+
 	// 6. Meta DML client control transitions while BackgroundPaused stay allowed (no false OP-4).
 	for _, tc := range []struct {
 		name  string

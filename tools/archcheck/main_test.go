@@ -1338,23 +1338,28 @@ func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
 	}
 }
 
-func TestCheckRuleInvariantsEnforcesKVAndWorkloadStorageIsolation(t *testing.T) {
+func TestCheckRuleInvariantsEnforcesKVHarnessAndWorkloadStorageIsolation(t *testing.T) {
 	r := Rules{
-		Roots: map[string]Kind{"storage": Engine, "format": Format, "queryprocessor": Engine},
+		Roots: map[string]Kind{"storage": Engine, "format": Format, "queryprocessor": Engine, "node": Wiring},
 		Components: map[string]Component{
 			"storage/kv":            {MayUse: []string{"storage/mid"}},
 			"storage/mid":           {MayUse: []string{"format/ids"}},
 			"format/ids":            {},
 			"format/handler":        {MayUse: []string{"queryprocessor/helper"}},
-			"queryprocessor/helper": {MayUse: []string{"storage/stream"}},
+			"queryprocessor/helper": {MayUse: []string{"storage/stream", "node"}},
 			"storage/stream":        {},
+			"node":                  {},
 		},
 	}
 	got := checkRuleInvariants(r)
 	wantKV := `storage/kv reaches format/ids; the KV Store must treat keys and values as opaque bytes`
+	wantHarness := `workload-allowed component "format/handler" reaches forbidden component "node"`
 	wantWorkload := `workload-allowed component "format/handler" reaches forbidden storage component "storage/stream"`
 	if !slices.Contains(got, wantKV) {
 		t.Errorf("checkRuleInvariants = %q, want %q", got, wantKV)
+	}
+	if !slices.Contains(got, wantHarness) {
+		t.Errorf("checkRuleInvariants = %q, want %q", got, wantHarness)
 	}
 	if !slices.Contains(got, wantWorkload) {
 		t.Errorf("checkRuleInvariants = %q, want %q", got, wantWorkload)

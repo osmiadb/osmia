@@ -64,12 +64,14 @@
 //   - failed: the test failed, or its test binary ended while it ran without
 //     hitting its -timeout.
 //   - stopped: stress stopped the pass while the test ran with no event.
-//   - deadline: the test binary hit its -timeout while the test ran, or
-//     stress stopped the pass when its wall-clock deadline expired. A
-//     package that hit its -timeout or deadline while no test of it ran has
-//     the test name "-". When the pass deadline expires while no package
-//     runs, both the package name and the test name are "-". Any test that
-//     failed before the timeout or deadline stays failed.
+//   - deadline: the test binary hit its -timeout while the test ran,
+//     stress stopped the pass when its wall-clock deadline expired, or the
+//     deadline of the caller had passed before any pass ran (-budget 0s and
+//     -deadline 0s). A package that hit its -timeout or deadline while no
+//     test of it ran has the test name "-". When the pass deadline expires
+//     while no package runs, or the deadline of the caller had passed before
+//     any pass ran, both the package name and the test name are "-". Any
+//     test that failed before the timeout or deadline stays failed.
 //   - package: the package failed, and no test of it failed or ran at the
 //     end: it did not build, or its test binary failed outside a test. The
 //     name of the test is "-". A package that stress stopped while no test
@@ -87,10 +89,11 @@
 //
 // # Exit code
 //
-// The exit code is 0 when nothing failed, 1 when a test or a package failed
-// or a pass was stopped, and 2 when stress could not run "go test": go did
-// not start, ended on a signal that stress did not send, or exited with an
-// error and named no failure.
+// The exit code is 0 when nothing failed, 1 when a test or a package failed,
+// a pass was stopped, or the deadline of the caller had passed before any
+// pass ran (-budget 0s and -deadline 0s), and 2 when stress could not run
+// "go test": go did not start, ended on a signal that stress did not send,
+// or exited with an error and named no failure.
 //
 // go and the processes that it starts run in a process group of their own.
 // So a signal that the terminal or CI sends to stress does not reach them.

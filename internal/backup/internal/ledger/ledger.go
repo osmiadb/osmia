@@ -1308,11 +1308,9 @@ func (l *Ledger) look(ctx context.Context) error {
 	}
 	there, exists := thereOpt.Get()
 	if !exists || there.Item.ItemID() != known.Item.ItemID() {
-		sup, serr := l.supersededAtDestination(ctx, own)
-		if serr != nil {
-			return serr
-		}
-		if sup != nil {
+		// The loss is certain, so a failure to ask for a newer history does
+		// not replace it.
+		if sup, serr := l.supersededAtDestination(ctx, own); serr == nil && sup != nil {
 			return l.handleSuperseded(own, sup)
 		}
 		return &LostError{msg: fmt.Sprintf("backup destination no longer has log item %d", known.Index)}
@@ -1336,34 +1334,8 @@ func (l *Ledger) look(ctx context.Context) error {
 // CheckSuperseded checks whether the destination holds a newer history for own
 // without modifying the destination or the record's history entries. When a
 // newer history is found, it persists the superseded mark before returning
-// *SupersededError.
+// *SupersededError. Any other error means that it found none.
 func (l *Ledger) CheckSuperseded(ctx context.Context, own ids.DatabaseHistory) error {
-	if err := own.Validate(); err != nil {
-		return err
-	}
-	if cur, ok := l.cur(); ok {
-		if _, isKnown := cur.State.(backupfmt.KnownLog); isKnown && cur.URL == l.url {
-			return l.Look(ctx)
-		}
-	}
-	rec, err := l.records.Get()
-	if err != nil {
-		return err
-	}
-	for _, h := range rec.Histories {
-		kl, ok := h.State.(backupfmt.KnownLog)
-		if !ok || h.URL != l.url {
-			continue
-		}
-		sup, err := l.supersededAfterKnown(ctx, kl, own)
-		if err != nil {
-			return err
-		}
-		if sup != nil {
-			return l.handleSuperseded(own, sup)
-		}
-		return nil
-	}
 	sup, err := l.supersededAtDestination(ctx, own)
 	if err != nil {
 		return err
@@ -1374,55 +1346,8 @@ func (l *Ledger) CheckSuperseded(ctx context.Context, own ids.DatabaseHistory) e
 	return nil
 }
 
-func (l *Ledger) supersededAfterKnown(ctx context.Context, kl backupfmt.KnownLog, own ids.DatabaseHistory) (*SupersededError, error) {
-	known := kl.LastItem
-	thereOpt, err := ReadItem(ctx, l.store, kl.DestinationID, known.Index)
-	if err != nil {
-		return nil, err
-	}
-	there, exists := thereOpt.Get()
-	if !exists || there.Item.ItemID() != known.Item.ItemID() || there.Item.ItemIdentity() != own {
-		return l.supersededAtDestination(ctx, own)
-	}
-	if known.Index > 1 {
-		firstOpt, err := ReadFirstItem(ctx, l.store)
-		if err != nil {
-			return nil, err
-		}
-		first, ok := firstOpt.Get()
-		if !ok || backupfmt.DestinationIDOf(first.Item.ItemID()) != kl.DestinationID {
-			return l.supersededAtDestination(ctx, own)
-		}
-	}
-	prev := known
-	for idx := known.Index + 1; ; idx++ {
-		nextOpt, err := ReadItem(ctx, l.store, kl.DestinationID, idx)
-		if err != nil {
-			return nil, err
-		}
-		next, ok := nextOpt.Get()
-		if !ok {
-			return nil, nil
-		}
-		closeIt, isOwnClose := asOwnClose(next.Item, prev.Item, own)
-		if isOwnClose {
-			if prevFloor, hasPrev := prev.Item.ItemFloor().Get(); hasPrev {
-				if closeIt.Floor.Closed.Before(prevFloor.Closed) || closeIt.Floor.Oldest.Before(prevFloor.Oldest) || closeIt.Floor.OldestTime < prevFloor.OldestTime {
-					return nil, nil
-				}
-			}
-			prev = next
-			continue
-		}
-		if next.Item.ItemIdentity().DatabaseID() == own.DatabaseID() {
-			if _, isStart := next.Item.(backupfmt.StartItem); isStart {
-				return l.lastSupersededFrom(ctx, kl.DestinationID, idx+1, own, opt.Some(next.Item.ItemIdentity()), false), nil
-			}
-		}
-		return nil, nil
-	}
-}
-
+// supersededAtDestination classifies the log that is at the destination, from
+// its log item 1. It returns nil and no error when there is no log.
 func (l *Ledger) supersededAtDestination(ctx context.Context, own ids.DatabaseHistory) (*SupersededError, error) {
 	firstOpt, err := ReadFirstItem(ctx, l.store)
 	if err != nil {
@@ -1435,18 +1360,6 @@ func (l *Ledger) supersededAtDestination(ctx context.Context, own ids.DatabaseHi
 	err = l.classifyDestination(ctx, first, own)
 	if sup, isSup := errors.AsType[*SupersededError](err); isSup {
 		return sup, nil
-	}
-	if _, isForeign := errors.AsType[*ForeignDatabaseError](err); isForeign {
-		return nil, nil
-	}
-	if _, isBranch := errors.AsType[*OtherBranchError](err); isBranch {
-		return nil, nil
-	}
-	if _, isWriter := errors.AsType[*OtherWriterError](err); isWriter {
-		return nil, nil
-	}
-	if _, isLost := errors.AsType[*LostError](err); isLost {
-		return nil, nil
 	}
 	return nil, err
 }

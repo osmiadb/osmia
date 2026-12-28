@@ -2748,3 +2748,70 @@ func TestDeletePreviousGeneration(t *testing.T) {
 		t.Fatalf("Range after old delete: %v", err)
 	}
 }
+
+// failsAt answers errDown to each read of one of keys.
+type failsAt struct {
+	objstore.Store
+	keys []backupfmt.ObjectKey
+}
+
+func (s failsAt) Get(ctx context.Context, key backupfmt.ObjectKey) ([]byte, error) {
+	if slices.Contains(s.keys, key) {
+		return nil, errDown
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func (s failsAt) GetRange(ctx context.Context, key backupfmt.ObjectKey, off, length int64) ([]byte, error) {
+	if slices.Contains(s.keys, key) {
+		return nil, errDown
+	}
+	return s.Store.GetRange(ctx, key, off, length)
+}
+
+func TestMissingKnownItemWithNewerStartAndAFailedReadIsSuperseded(t *testing.T) {
+	own, newer := identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+	x, d := objstore.NewMem(), &dir{}
+	l := mustOpen(t, x, d, own)
+	p := backupfmt.Place{History: 1, Seq: 1}
+	if err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+		t.Fatal(err)
+	}
+	// The other log has the newer start as log item 1, and no item 2 that can
+	// be read, while this data directory knows an item 2.
+	y := objstore.NewMem()
+	mustOpen(t, y, &dir{}, newer)
+	s := failsAt{y, []backupfmt.ObjectKey{itemKeyFor(t, y, 2)}}
+	if _, err := openLedger(t, s, d, own, "test://x"); !isSupersededErr(err) {
+		t.Fatalf("Boot = %T (%v), want *SupersededError", err, err)
+	}
+	if _, ok := New(s, NewRecordStore(d), "test://x").Superseded(own); !ok {
+		t.Fatal("no superseded mark")
+	}
+}
+
+// A start with the own number and another history ID is another branch, also
+// when a later read fails.
+func TestSameNumberStartWithAFailedReadIsNotSuperseded(t *testing.T) {
+	first, own, branch := identity(t, 1, 1, 1), identity(t, 1, 2, 2), identity(t, 1, 2, 3)
+	x, _ := serverAtX(t, first)
+	writeTakeover(t, x, first, branch, 21)
+	d := &dir{}
+	s := failsAt{x, []backupfmt.ObjectKey{itemKeyFor(t, x, 3), itemKeyFor(t, x, 4)}}
+	if _, err := openLedger(t, s, d, own, "test://x"); !isDownErr(err) {
+		t.Fatalf("Boot = %T (%v), want errDown", err, err)
+	}
+	assertNoSupersededMark(t, d)
+}
+
+// CheckSuperseded must not report success when it could not read the log.
+func TestCheckSupersededReportsAFailedRead(t *testing.T) {
+	own := identity(t, 1, 1, 1)
+	x, d := serverAtX(t, own)
+	s := failsAt{x, []backupfmt.ObjectKey{backupfmt.FirstItemKey()}}
+	l := New(s, NewRecordStore(d), "test://x")
+	if err := l.CheckSuperseded(t.Context(), own); !isDownErr(err) {
+		t.Fatalf("CheckSuperseded = %v, want errDown", err)
+	}
+	assertNoSupersededMark(t, d)
+}

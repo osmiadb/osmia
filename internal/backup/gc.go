@@ -167,18 +167,17 @@ func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error
 		if !ok {
 			continue
 		}
-		var dest backupfmt.DestinationID
 		var hist backupfmt.HistoryRef
 		var boot backupfmt.CommitSeq
 		switch o := parsed.(type) {
 		case backupfmt.FileObject:
-			dest, hist, boot = o.Destination, o.History, o.Boot
+			hist, boot = o.History, o.Boot
 		case backupfmt.WALObject:
-			dest, hist, boot = o.Destination, o.History, o.Boot
+			hist, boot = o.History, o.Boot
 		default:
 			continue
 		}
-		if dest != h.Destination || hist.Index > h.Index {
+		if hist.Index > h.Index {
 			continue
 		}
 		if hist == curHist && (boot > bootSeq || boot == bootSeq && sending && u.Key == activeKey) {

@@ -1169,6 +1169,37 @@ func TestHaltedServerDetectsSuperseded(t *testing.T) {
 	})
 }
 
+// The known log item is gone and log item 1 cannot be decoded. The loss is
+// certain, so the failed question for a newer history must not replace it.
+func TestLostItemWithUnreadableFirstItemHalts(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	l := startLife(t, store, h)
+	_, dest := currentDest(t, store)
+	p := backupfmt.Place{History: 1, Seq: 1}
+	if err := l.led.Close(t.Context(), h.clk.Now(), backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+		t.Fatal(err)
+	}
+	key, err := backupfmt.ItemKey(2, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), backupfmt.FirstItemKey(), []byte("damaged")); err != nil {
+		t.Fatal(err)
+	}
+
+	l.nextLook = instant{}
+	if _, err := l.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	err = l.led.Look(t.Context())
+	if _, lost := errors.AsType[*ledger.LostError](err); !lost || l.haltedWith() != opt.Some(HaltDestinationMissing) {
+		t.Fatalf("halt = %v, Look = %T (%v), want DESTINATION_MISSING and *ledger.LostError", l.haltedWith(), err, err)
+	}
+}
+
 func TestHaltedMarkWriteFailureStopsWithWriteFailed(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	orig := startLife(t, store, h)

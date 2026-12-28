@@ -23,7 +23,18 @@
 // The account of a transaction counts its writes and the record of its
 // reads. The buffer of the writes and the record of the reads hold no count
 // of their own. When the account refuses a write or a read, the transaction
-// fails, and each later read returns the failure. The primary snapshot and
+// fails, and each later read returns the failure.
+//
+// Request and BuildAgain emit row_cell mutations relative to the baseline
+// table_row state of the state that builds the request: redundant deletes and
+// unchanged puts whose owning table_row is also buffered are omitted from both
+// Mutations and Writes, while the transaction account still counts elided
+// writes conservatively. RowOriginWrites declares both each buffered row
+// write's snapshot origin key (when present) and its target table_row key so
+// concurrent DDL backfills trigger BuildAgain before baseline-relative elision
+// runs.
+//
+// The primary snapshot and
 // optional pinned Shard 0 snapshot live behind internal/snapgate.Gate, so
 // data and catalog reads pass through Gate.Live or Gate.LiveBoth before
 // touching a snapshot or recording OCC reads; only immutable metadata, Close,

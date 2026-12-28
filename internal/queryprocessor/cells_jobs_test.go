@@ -2,11 +2,17 @@ package queryprocessor
 
 import (
 	"bytes"
+	"context"
+	"sync/atomic"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -194,5 +200,156 @@ func TestTenantDDLBackfillReadBytesBound(t *testing.T) {
 	}
 	if total != numRows || rowChunks != numRows {
 		t.Fatalf("TENANT KEY CHECK backfill took %d row chunks (%d total chunks) for %d rows (perChunk=%v), want %d row chunks of 1 row each", rowChunks, chunks, total, perChunk, numRows)
+	}
+}
+
+func TestBackfillRaceDoesNotLeaveOrphanRowCell(t *testing.T) {
+	big := types.BytesValue(string(bytes.Repeat([]byte("x"), 20<<10)))
+	big2 := types.BytesValue(string(bytes.Repeat([]byte("y"), 20<<10)))
+	small := types.BytesValue("s")
+	for _, tc := range []struct {
+		name  string
+		steps []Step
+	}{
+		{"delete+insert small", []Step{
+			step("DELETE FROM r WHERE id = 1"),
+			step("INSERT INTO r (id, big) VALUES (1, $p1)", small)}},
+		{"delete+insert ext+update small", []Step{
+			step("DELETE FROM r WHERE id = 1"),
+			step("INSERT INTO r (id, big) VALUES (1, $p1)", big2),
+			step("UPDATE r SET big = $p1 WHERE id = 1", small)}},
+		{"delete+insert ext+delete", []Step{
+			step("DELETE FROM r WHERE id = 1"),
+			step("INSERT INTO r (id, big) VALUES (1, $p1)", big2),
+			step("DELETE FROM r WHERE id = 1")}},
+		{"update ext+delete", []Step{
+			step("UPDATE r SET big = $p1 WHERE id = 1", big2),
+			step("DELETE FROM r WHERE id = 1")}},
+		{"update ext+update small", []Step{
+			step("UPDATE r SET big = $p1 WHERE id = 1", big2),
+			step("UPDATE r SET big = $p1 WHERE id = 1", small)}},
+		{"delete+insert same", []Step{
+			step("DELETE FROM r WHERE id = 1"),
+			step("INSERT INTO r (id, big) VALUES (1, $p1)", big)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			batch(t, l, step("CREATE TABLE r (id INT64, big BYTES, PRIMARY KEY (id))"))
+			batch(t, l, step("INSERT INTO r (id, big) VALUES (1, $p1), (2, $p1)", big))
+			coord := NewJobCoordinator(l)
+			res, _, err := l.StartJob(t.Context(), StartJobRequest{
+				SQL: "START JOB ALTER TABLE r ADD COLUMN g BYTES AS (big) STORED",
+				Cap: internalcap.MintLoopbackJob(),
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jid, err := ids.ParseJobID(res.JobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := mustSingleDDLJob(t, coord, jid)
+			if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
+				t.Fatal(err)
+			}
+			tasks, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orig := l.adj
+			var ranChunk atomic.Bool
+			var sawBuildAgain bool
+			l.adj = &jobHookAdj{Adjudicator: orig, commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+				if len(req.BackfillWrites) == 0 && ranChunk.CompareAndSwap(false, true) {
+					out, err := coord.ExecuteDDLChunk(ctx, shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
+					if err != nil {
+						return commitrequest.Answer{}, err
+					}
+					if _, ok := out.(ChunkAdvanced); !ok {
+						t.Errorf("chunk = %T (%+v), want ChunkAdvanced", out, out)
+					}
+				}
+				ans, err := orig.Commit(ctx, req)
+				if len(req.BackfillWrites) == 0 && ans.Kind == commitrequest.BuildAgain {
+					sawBuildAgain = true
+				}
+				return ans, err
+			}}
+			_, err = l.ExecuteTx(t.Context(), tenant.Key{}, tc.steps, nil, nil)
+			l.adj = orig
+			if err != nil {
+				t.Fatalf("ExecuteTx: %v", err)
+			}
+			s, err := l.confirmedSnapshot(t.Context(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			if err := codec.VerifyRowCells(s.Scan, s.Get); err != nil {
+				t.Errorf("VerifyRowCells: %v", err)
+			}
+			if !sawBuildAgain {
+				t.Error("expected concurrent backfill chunk to trigger BuildAgain")
+			}
+		})
+	}
+}
+
+func TestUpdateToExternalCellThenDeleteOmitsRowCellDelete(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	small := types.BytesValue("s")
+	big := types.BytesValue(string(bytes.Repeat([]byte("x"), 20<<10)))
+	batch(t, l, step("CREATE TABLE r (id INT64, big BYTES, PRIMARY KEY (id))"))
+	batch(t, l, step("INSERT INTO r (id, big) VALUES (1, $p1)", small))
+
+	orig := l.adj
+	var sawCommit bool
+	var sawRowDelete bool
+	var cellDeletes [][]byte
+	l.adj = &jobHookAdj{Adjudicator: orig, commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+		ans, err := orig.Commit(ctx, req)
+		if err == nil && ans.Kind == commitrequest.Committed {
+			sawCommit = true
+			for _, m := range req.Mutations {
+				del, ok := m.(logentry.TableDelete)
+				if !ok {
+					continue
+				}
+				kind, known := keys.KindOf(del.Key)
+				if !known {
+					continue
+				}
+				if kind == keys.TableRow {
+					sawRowDelete = true
+					continue
+				}
+				if kind == keys.RowCell {
+					cellDeletes = append(cellDeletes, bytes.Clone(del.Key))
+				}
+			}
+		}
+		return ans, err
+	}}
+	_, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("UPDATE r SET big = $p1 WHERE id = 1", big),
+		step("DELETE FROM r WHERE id = 1"),
+	}, nil, nil)
+	l.adj = orig
+	if err != nil {
+		t.Fatalf("ExecuteTx: %v", err)
+	}
+	if !sawCommit || !sawRowDelete {
+		t.Fatalf("sawCommit=%t sawRowDelete=%t, want both true", sawCommit, sawRowDelete)
+	}
+	if len(cellDeletes) != 0 {
+		t.Fatalf("committed entry unexpectedly deletes row_cell keys: %x", cellDeletes)
+	}
+	s, err := l.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := codec.VerifyRowCells(s.Scan, s.Get); err != nil {
+		t.Fatalf("VerifyRowCells: %v", err)
 	}
 }

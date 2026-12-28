@@ -321,6 +321,94 @@ func TestRequestPrunesRedundantRowCellMutations(t *testing.T) {
 		}
 	})
 
+	t.Run("one-sided range deletes guard row_cell key only", func(t *testing.T) {
+		rowSpan := keyspace.Span{Start: keys.TableRow.Tag(), End: keys.TableRow.End()}
+		cellSpan := keyspace.Span{Start: keys.RowCell.Tag(), End: keys.RowCell.End()}
+
+		// Range delete over row_cell only: a subsequent put must stay to restore
+		// the cell, and a subsequent delete is already covered by the range.
+		txCellPut := New(newSnapshot(1, string(rk), string(markedA), string(ck), string(payloadA)), &counter{}, request(t))
+		t.Cleanup(func() { _ = txCellPut.Close() })
+		deleteRange(t, txCellPut, cellSpan.Start, cellSpan.End)
+		if err := txCellPut.PutRow(rk, markedA, shapeRows{def: def}); err != nil {
+			t.Fatal(err)
+		}
+		if err := txCellPut.Put(ck, payloadA); err != nil {
+			t.Fatal(err)
+		}
+		reqCellPut, failure, err := txCellPut.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request(cell range + put): %v, %v", failure, err)
+		}
+		puts, dels := mutationSummary(reqCellPut.Mutations)
+		if len(puts) != 2 || puts[0] != string(rk) || puts[1] != string(ck) || len(dels) != 0 {
+			t.Fatalf("cell range + put mutations = (puts=%x, dels=%x), want puts=[%x %x]", puts, dels, rk, ck)
+		}
+
+		txCellDel := New(newSnapshot(1, string(rk), string(markedA), string(ck), string(payloadA)), &counter{}, request(t))
+		t.Cleanup(func() { _ = txCellDel.Close() })
+		deleteRange(t, txCellDel, cellSpan.Start, cellSpan.End)
+		if err := txCellDel.PutRow(rk, markedA, shapeRows{def: def}); err != nil {
+			t.Fatal(err)
+		}
+		if err := txCellDel.Put(ck, payloadA); err != nil {
+			t.Fatal(err)
+		}
+		if err := txCellDel.DeleteRow(rk, shapeRows{def: def}); err != nil {
+			t.Fatal(err)
+		}
+		if err := txCellDel.Delete(ck); err != nil {
+			t.Fatal(err)
+		}
+		reqCellDel, failure, err := txCellDel.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request(cell range + put + del): %v, %v", failure, err)
+		}
+		puts, dels = mutationSummary(reqCellDel.Mutations)
+		if len(puts) != 0 || len(dels) != 1 || dels[0] != string(rk) {
+			t.Fatalf("cell range + put + del mutations = (puts=%x, dels=%x), want only delete of %x", puts, dels, rk)
+		}
+
+		// Range delete over table_row only: the baseline row_cell is untouched by
+		// the range delete, so deleting it must emit TableDelete and re-putting the
+		// identical baseline payload is elided.
+		txRowDel := New(newSnapshot(1, string(rk), string(markedA), string(ck), string(payloadA)), &counter{}, request(t))
+		t.Cleanup(func() { _ = txRowDel.Close() })
+		deleteRange(t, txRowDel, rowSpan.Start, rowSpan.End)
+		if err := txRowDel.DeleteRow(rk, shapeRows{def: def}); err != nil {
+			t.Fatal(err)
+		}
+		if err := txRowDel.Delete(ck); err != nil {
+			t.Fatal(err)
+		}
+		reqRowDel, failure, err := txRowDel.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request(row range + del): %v, %v", failure, err)
+		}
+		puts, dels = mutationSummary(reqRowDel.Mutations)
+		if len(puts) != 0 || len(dels) != 2 || dels[0] != string(rk) || dels[1] != string(ck) {
+			t.Fatalf("row range + del mutations = (puts=%x, dels=%x), want dels=[%x %x]", puts, dels, rk, ck)
+		}
+
+		txRowPut := New(newSnapshot(1, string(rk), string(markedA), string(ck), string(payloadA)), &counter{}, request(t))
+		t.Cleanup(func() { _ = txRowPut.Close() })
+		deleteRange(t, txRowPut, rowSpan.Start, rowSpan.End)
+		if err := txRowPut.PutRow(rk, markedA, shapeRows{def: def}); err != nil {
+			t.Fatal(err)
+		}
+		if err := txRowPut.Put(ck, payloadA); err != nil {
+			t.Fatal(err)
+		}
+		reqRowPut, failure, err := txRowPut.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request(row range + put): %v, %v", failure, err)
+		}
+		puts, dels = mutationSummary(reqRowPut.Mutations)
+		if len(puts) != 1 || puts[0] != string(rk) || len(dels) != 0 {
+			t.Fatalf("row range + put mutations = (puts=%x, dels=%x), want only put of %x", puts, dels, rk)
+		}
+	})
+
 	t.Run("stray cell mutation without row write and mismatched mark are preserved", func(t *testing.T) {
 		txStray := New(newSnapshot(1, string(rk), string(inlineVal)), &counter{}, request(t))
 		t.Cleanup(func() { _ = txStray.Close() })

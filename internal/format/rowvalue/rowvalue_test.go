@@ -144,20 +144,21 @@ func TestFindMark(t *testing.T) {
 		{"zero colID", 0, Mark{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok, err := FindMark(val, tc.colID)
+			res, err := FindMark(val, tc.colID)
 			if err != nil {
 				t.Fatalf("FindMark(%d): %v", tc.colID, err)
 			}
+			got, ok := res.Get()
 			if ok != tc.found || got != tc.want {
 				t.Fatalf("FindMark(%d) = (%+v, %t), want (%+v, %t)", tc.colID, got, ok, tc.want, tc.found)
 			}
 		})
 	}
-	if _, _, err := FindMark([]byte{0x00, 0x00}, 7); err == nil {
+	if _, err := FindMark([]byte{0x00, 0x00}, 7); err == nil {
 		t.Error("FindMark accepted invalid row ID prefix")
 	}
 	badMark := EncodeMarkField(nil, 7, Mark{EncodedLength: 0, MemorySize: 64})
-	if _, _, err := FindMark(badMark, 7); err == nil {
+	if _, err := FindMark(badMark, 7); err == nil {
 		t.Error("FindMark accepted invalid mark body")
 	}
 }

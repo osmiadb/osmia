@@ -28,8 +28,10 @@ import (
 // checks, and the definition of each table that a statement used. The drop
 // of a table writes its definition, so a transaction that used the table
 // conflicts with the drop. The writes of the request are the ranges that t
-// deleted and the keys that t wrote. So a transaction that read a key in a
-// range that t deleted conflicts with t, as a reader of a key that t wrote
+// deleted and the keys that t wrote, except for row_cell mutations elided
+// against the baseline state that built the request; those elided cells
+// appear in neither Mutations nor Writes. So a transaction that read a key in
+// a range that t deleted conflicts with t, as a reader of a key that t wrote
 // does.
 //
 // The mutations were built with the catalog of the snapshot, so the catalog
@@ -90,8 +92,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return req, failure, nil
 	}
 	s := t.snaps.PostStep()
-	before := t.writes.baselineGet(s.Get)
-	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), before); err != nil {
+	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	req.RowOriginWrites = t.writes.originWrites()
@@ -237,7 +238,12 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 			return commitrequest.Request{}, err
 		}
 	}
-	before := t.writes.baselineGet(s.Get)
+	before := func(key []byte) ([]byte, bool, error) {
+		if t.writes.dropped(key) {
+			return nil, false, nil
+		}
+		return s.Get(key)
+	}
 	rebuildRanges, err := t.buildRows(c, before, b)
 	if err != nil {
 		return commitrequest.Request{}, err
@@ -251,7 +257,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	}
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
-	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), before); err != nil {
+	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
 		return commitrequest.Request{}, err
 	}
 	req.RowOriginWrites = t.writes.originWrites()

@@ -371,8 +371,8 @@ func New(store objstore.Store, records *RecordStore, url string) *Ledger {
 	return &Ledger{store: store, records: records, url: url}
 }
 
-// Load ensures the record of the data directory is loaded and reports whether
-// it contains at least one destination history.
+// Load ensures the record of the data directory is loaded and reports what
+// RecordStore.HasDestination reports.
 func (l *Ledger) Load() (bool, error) {
 	return l.records.HasDestination()
 }

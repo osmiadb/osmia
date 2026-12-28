@@ -394,7 +394,7 @@ func TestCreateAdminTokenAfterCleanBackupStopShipsRotationEntries(t *testing.T) 
 	})
 }
 
-func initMultiSegmentAuthNode(t *testing.T, fsys vfs.FS, dir string, clk *clock.Virtual) {
+func initMultiSegmentAuthNode(t *testing.T, fsys vfs.FS, dir string, clk *clock.Virtual) ids.DatabaseHistory {
 	t.Helper()
 	var logs bytes.Buffer
 	n, _, lead := openBackedUpAuthNode(t, fsys, dir, nil, clk, &logs)
@@ -408,8 +408,60 @@ func initMultiSegmentAuthNode(t *testing.T, fsys vfs.FS, dir string, clk *clock.
 		"INSERT INTO t (id) VALUES (2)",
 		"INSERT INTO t (id) VALUES (3)",
 	)
+	dh, ok := n.DatabaseHistory().Get()
+	if !ok {
+		t.Fatal("missing DatabaseHistory after Lead")
+	}
 	if err := n.Close(t.Context(), false); err != nil {
 		t.Fatal(err)
+	}
+	return dh
+}
+
+// A won takeover owns a destination before the first start names it in a
+// history, so rotating the admin token in between keeps the closed segments.
+func TestCreateAdminTokenRetainsClosedSegmentsAfterWonTakeover(t *testing.T) {
+	fsys, dir := vfs.NewMem(), "/data"
+	clk := clock.NewVirtual(clock.Real{})
+	oldDH := initMultiSegmentAuthNode(t, fsys, dir, clk)
+
+	_, env := makeWonRecordFile(t, objstore.NewMem(), oldDH, `file dir="/b"`, true)
+	_, payload, err := backupfmt.DecodeEnvelope(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	won, err := backupfmt.DecodeBackupRecord(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	won.Histories = nil
+	rs := backup.NewRecordStore(recordFile{fs: fsys, dir: dir})
+	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+		*rec = won
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeSegs := listWALSegments(t, fsys, dir)
+	if len(beforeSegs) < 3 {
+		t.Fatalf("expected at least 3 WAL segments before CreateAdminToken, got %v", beforeSegs)
+	}
+	if _, err := CreateAdminToken(t.Context(), fsys, dir, clk); err != nil {
+		t.Fatalf("CreateAdminToken: %v", err)
+	}
+	afterSegs := listWALSegments(t, fsys, dir)
+	for _, seg := range beforeSegs {
+		if !slices.Contains(afterSegs, seg) {
+			t.Fatalf("closed WAL segment %s was reclaimed: before=%v after=%v", seg, beforeSegs, afterSegs)
+		}
+	}
+	rec, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, isNone := rec.Takeover.(backupfmt.TakeoverNone); !isNone || len(rec.Histories) != 1 {
+		t.Fatalf("record after the first start = (%T, %d histories), want the takeover promoted", rec.Takeover, len(rec.Histories))
 	}
 }
 

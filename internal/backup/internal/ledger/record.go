@@ -69,14 +69,24 @@ func (s *RecordStore) Get() (backupfmt.BackupRecord, error) {
 	return cloneBackupRecord(s.rec), nil
 }
 
-// HasDestination loads the record if needed and reports whether it names at
-// least one destination history.
+// HasDestination loads the record if needed and reports whether the data
+// directory owns a backup destination: it names a destination history, or it
+// holds a won takeover, whose draft the next start promotes to the first
+// history. A sending or asked takeover does not count: it owns nothing until it
+// wins, and CheckRecordForOpen refuses to open such a data directory.
 func (s *RecordStore) HasDestination() (bool, error) {
 	rec, err := s.Get()
 	if err != nil {
 		return false, err
 	}
-	return len(rec.Histories) > 0, nil
+	switch rec.Takeover.(type) {
+	case backupfmt.TakeoverWon:
+		return true, nil
+	case backupfmt.TakeoverNone, backupfmt.TakeoverSending, backupfmt.TakeoverAsked:
+		return len(rec.Histories) > 0, nil
+	default:
+		return false, fmt.Errorf("check backup destination: unknown takeover state %T", rec.Takeover)
+	}
 }
 
 // Update calls fn on a deep copy of the record, encodes and durably saves the

@@ -859,6 +859,37 @@ func TestRecordStoreHasDestination(t *testing.T) {
 		}
 	})
 
+	t.Run("takeover without destination history", func(t *testing.T) {
+		own := identity(t, 1, 2, 2)
+		draft := backupfmt.TakeoverDraft{
+			URL:           `file dir="/b"`,
+			DestinationID: backupfmt.DestinationIDOf(itemID(t, 1)),
+			LastItemIndex: 1,
+			LastItemID:    itemID(t, 1),
+			HistoryID:     own.HistoryID(),
+		}
+		for _, tc := range []struct {
+			state backupfmt.TakeoverState
+			want  bool
+		}{
+			{backupfmt.TakeoverNone{}, false},
+			{backupfmt.TakeoverSending{Draft: draft}, false},
+			{backupfmt.TakeoverAsked{Draft: draft}, false},
+			{backupfmt.TakeoverWon{Draft: draft, Identity: own}, true},
+		} {
+			rs := NewRecordStore(&countingDir{})
+			if err := rs.updateMemory(func(rec *backupfmt.BackupRecord) {
+				rec.Takeover = tc.state
+			}); err != nil {
+				t.Fatal(err)
+			}
+			has, err := rs.HasDestination()
+			if err != nil || has != tc.want {
+				t.Fatalf("HasDestination() with %T = (%t, %v), want (%t, nil)", tc.state, has, err, tc.want)
+			}
+		}
+	})
+
 	t.Run("known log", func(t *testing.T) {
 		rs := NewRecordStore(&countingDir{})
 		seed := testSeedRecord(t)

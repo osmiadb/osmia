@@ -249,6 +249,9 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 		return background.Next{}, nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
+	if err == nil && !paused && rw.shardID != shardmap.MetaID {
+		paused, err = cfg.IsShardBackgroundPaused(ctx, rw.shardID)
+	}
 	if err != nil {
 		rw.clearScan()
 		return r.retentionError(ctx, cfg, rw, err), nil

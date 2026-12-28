@@ -36,6 +36,7 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 			return sh != nil && sh.currentAdj() != nil
 		},
 		IsBackgroundPaused:          coord.IsBackgroundPaused,
+		IsShardBackgroundPaused:     coord.IsShardBackgroundPaused,
 		IsDiskFull:                  n.diskMon.IsDiskFull,
 		ForegroundCount:             coord.ForegroundCount,
 		ListActiveMetaDDLJobs:       coord.ListActiveMetaDDLJobs,
@@ -158,17 +159,4 @@ func touchesJobDataPoint(m logentry.Mutation) bool {
 	default:
 		return false
 	}
-}
-
-func touchesControlState(m logentry.Mutation) bool {
-	var key []byte
-	switch m := m.(type) {
-	case logentry.TablePut:
-		key = m.Key
-	case logentry.TableDelete:
-		key = m.Key
-	default:
-		return false
-	}
-	return bytes.HasPrefix(key, keys.ControlState.Tag())
 }

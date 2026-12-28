@@ -155,12 +155,13 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 		ddlRemaining := 2
 		dmlRemaining := 2
 		cfg := Config{
-			SyncAllTo:          func(context.Context, logentry.LSN) error { return nil },
-			MetaLeading:        func() bool { return false },
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
-			ForegroundCount:    func(ids.ShardID) int { return 0 },
+			SyncAllTo:               func(context.Context, logentry.LSN) error { return nil },
+			MetaLeading:             func() bool { return false },
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
+			ForegroundCount:         func(ids.ShardID) int { return 0 },
 			ListActiveMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
 				if ddlRemaining == 0 {
 					return nil, nil

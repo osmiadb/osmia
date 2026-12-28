@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -38,6 +39,7 @@ type fakeHarness struct {
 	metaLeading        bool
 	shardLeading       map[ids.ShardID]bool
 	paused             bool
+	shardPaused        map[ids.ShardID]bool
 	diskFull           bool
 	foreground         map[ids.ShardID]int
 	jobs               []queryprocessor.MetaDDLJob
@@ -121,6 +123,11 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			return f.paused, nil
+		},
+		IsShardBackgroundPaused: func(_ context.Context, sid ids.ShardID) (bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.shardPaused[sid], nil
 		},
 		IsDiskFull: func() bool {
 			f.mu.Lock()
@@ -973,4 +980,51 @@ func TestValidationJobSkipsPromoteAndHandlesViolations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShardBackgroundPausedHoldsWorkerAndRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		f.paused = false
+		f.shardPaused = map[ids.ShardID]bool{shardmap.GlobalID: true}
+		r, cfg := f.runner(t, v)
+		var shardListCalls, shardRetCalls int
+		origList := cfg.ListShardPendingDDL
+		cfg.ListShardPendingDDL = func(ctx context.Context, sid ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
+			if sid == shardmap.GlobalID {
+				shardListCalls++
+			}
+			return origList(ctx, sid)
+		}
+		origRet := cfg.ReadShardJobSnapshotChunk
+		cfg.ReadShardJobSnapshotChunk = func(ctx context.Context, sid ids.ShardID, startFrom opt.Val[queryprocessor.JobScanCursor], limit int) (queryprocessor.JobShardSnapshotChunk, error) {
+			if sid == shardmap.GlobalID {
+				shardRetCalls++
+			}
+			return origRet(ctx, sid, startFrom, limit)
+		}
+		r.Start(cfg)
+		backgroundtest.RunFor(t, r.executor, v, 10*time.Second)
+
+		f.mu.Lock()
+		gotSweep := f.sweeps[shardmap.GlobalID]
+		f.mu.Unlock()
+		if gotSweep != 0 || shardListCalls != 0 || shardRetCalls != 0 {
+			t.Fatalf("locally paused global ran sweep=%d list=%d retention=%d, want 0/0/0", gotSweep, shardListCalls, shardRetCalls)
+		}
+
+		f.mu.Lock()
+		f.shardPaused[shardmap.GlobalID] = false
+		f.mu.Unlock()
+		r.WakeShard(shardmap.GlobalID, true)
+		r.executor.RunUntilQuiet()
+
+		f.mu.Lock()
+		gotSweep = f.sweeps[shardmap.GlobalID]
+		f.mu.Unlock()
+		if gotSweep != 1 || shardListCalls != 1 || shardRetCalls != 1 {
+			t.Fatalf("after global resume sweep=%d list=%d retention=%d, want 1/1/1", gotSweep, shardListCalls, shardRetCalls)
+		}
+	})
 }

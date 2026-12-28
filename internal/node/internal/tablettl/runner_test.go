@@ -71,10 +71,11 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return paused.Load(), nil },
-			IsDiskFull:         diskFull.Load,
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return paused.Load(), nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              diskFull.Load,
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -176,10 +177,11 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -281,10 +283,11 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -379,10 +382,11 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -493,10 +497,11 @@ func TestRunnerBufferFullHandlesMoreThanSixteenTargets(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{tbl}, nil
 				},
@@ -542,10 +547,11 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return leading.Load() },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return leading.Load() },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -605,10 +611,11 @@ func TestRunnerNoOverlapPerShard(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -652,10 +659,11 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				listCalls.Add(1)
 				if hasTable.Load() {
@@ -706,10 +714,11 @@ func TestRunnerRetriesAfterChunkError(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -752,10 +761,11 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return paused.Load(), nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return paused.Load(), nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{tbl}, nil
 				},
@@ -791,10 +801,11 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{tbl}, nil
 				},
@@ -845,10 +856,11 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -907,10 +919,11 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			},
@@ -965,10 +978,11 @@ func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{hot, cold}, nil
 			},
@@ -1017,10 +1031,11 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{tbl}, nil
 				},
@@ -1080,10 +1095,11 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					if listCalls.Add(1) == 1 {
 						return nil, context.Canceled
@@ -1121,10 +1137,11 @@ func TestRunnerConflictingTenantDoesNotStarveOtherTenants(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                clk.Now,
-			ShardLeading:       func(ids.ShardID) bool { return true },
-			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-			IsDiskFull:         func() bool { return false },
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
 			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 				return []queryprocessor.TTLTableTarget{makeTestTable(1, "a", true)}, nil
 			},
@@ -1166,10 +1183,11 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(1, "a", false)}, nil
 				},
@@ -1202,10 +1220,11 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(1, "a", false)}, nil
 				},
@@ -1251,10 +1270,11 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(1, "a", false)}, nil
 				},
@@ -1304,10 +1324,11 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(1, "a", false)}, nil
 				},
@@ -1366,10 +1387,11 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(81, "mid", false)}, nil
 				},
@@ -1413,10 +1435,11 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(82, "bound", false)}, nil
 				},
@@ -1464,10 +1487,11 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                func() time.Time { return leaderNow },
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     func() time.Time { return leaderNow },
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(83, "due", false)}, nil
 				},
@@ -1528,10 +1552,11 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 				r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 				defer func() { _ = r.Close() }()
 				r.Start(Config{
-					Now:                clk.Now,
-					ShardLeading:       func(ids.ShardID) bool { return true },
-					IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-					IsDiskFull:         func() bool { return false },
+					Now:                     clk.Now,
+					ShardLeading:            func(ids.ShardID) bool { return true },
+					IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+					IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+					IsDiskFull:              func() bool { return false },
 					ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 						return []queryprocessor.TTLTableTarget{tbl}, nil
 					},
@@ -1602,10 +1627,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(85, "cf", true)}, nil
 				},
@@ -1668,10 +1694,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(86, "tail", false)}, nil
 				},
@@ -1721,10 +1748,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(87, "nolast", false)}, nil
 				},
@@ -1766,10 +1794,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(88, "cap", false)}, nil
 				},
@@ -1848,10 +1877,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(91, "rcap", false)}, nil
 				},
@@ -1897,10 +1927,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(89, "rnf", false)}, nil
 				},
@@ -1941,10 +1972,11 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(90, "bo", false)}, nil
 				},
@@ -2007,10 +2039,11 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(92, "bf_meta", false)}, nil
 				},
@@ -2071,10 +2104,11 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(93, "bf_tail", false)}, nil
 				},
@@ -2153,10 +2187,11 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 					r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 					defer func() { _ = r.Close() }()
 					r.Start(Config{
-						Now:                clk.Now,
-						ShardLeading:       func(ids.ShardID) bool { return true },
-						IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-						IsDiskFull:         func() bool { return false },
+						Now:                     clk.Now,
+						ShardLeading:            func(ids.ShardID) bool { return true },
+						IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+						IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+						IsDiskFull:              func() bool { return false },
 						ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 							return []queryprocessor.TTLTableTarget{makeTestTable(95, "bf_held", false)}, nil
 						},
@@ -2201,10 +2236,11 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				Now:                clk.Now,
-				ShardLeading:       func(ids.ShardID) bool { return true },
-				IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-				IsDiskFull:         func() bool { return false },
+				Now:                     clk.Now,
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
 				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 					return []queryprocessor.TTLTableTarget{makeTestTable(94, "bf_single", false)}, nil
 				},
@@ -2249,5 +2285,49 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 				t.Fatalf("buffer_full skips = %d, want 1", ms[0].SkippedRows[metrics.TableTTLSkipBufferFull])
 			}
 		})
+	})
+}
+
+func TestShardBackgroundPausedPreventsBusySpin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		var shardPaused atomic.Bool
+		shardPaused.Store(true)
+		var listCalls, chunkCalls atomic.Int32
+		tbl := makeTestTable(99, "paused_shard", false)
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		r.Start(Config{
+			Now:                     clk.Now,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return shardPaused.Load(), nil },
+			IsDiskFull:              func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				listCalls.Add(1)
+				return []queryprocessor.TTLTableTarget{tbl}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				chunkCalls.Add(1)
+				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+		})
+		backgroundtest.RunFor(t, ex, clk, 10*time.Second)
+		if listCalls.Load() != 0 || chunkCalls.Load() != 0 {
+			t.Fatalf("locally paused shard ran list=%d chunk=%d, want 0/0", listCalls.Load(), chunkCalls.Load())
+		}
+		shardPaused.Store(false)
+		r.WakeShard(shardmap.GlobalID, true)
+		ex.RunUntilQuiet()
+		if listCalls.Load() != 1 || chunkCalls.Load() != 1 {
+			t.Fatalf("after shard resume list=%d chunk=%d, want 1/1", listCalls.Load(), chunkCalls.Load())
+		}
 	})
 }

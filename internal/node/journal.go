@@ -433,17 +433,13 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 		jobOrControl := slices.ContainsFunc(e.Mutations, touchesJobOrControl)
 		jobDataPoint := slices.ContainsFunc(e.Mutations, touchesJobDataPoint)
 		if sh.id == shardmap.MetaID {
-			if slices.ContainsFunc(e.Mutations, touchesControlState) {
-				n.jobs.WakeAll()
-			} else {
-				if catalogChanged || jobOrControl {
-					n.jobs.WakeMeta()
-				}
-				if jobOrControl {
-					n.jobs.WakeRetention(sh.id)
-				} else if jobDataPoint {
-					n.jobs.InvalidateJobMetrics(sh.id)
-				}
+			if catalogChanged || jobOrControl {
+				n.jobs.WakeMeta()
+			}
+			if jobOrControl {
+				n.jobs.WakeRetention(sh.id)
+			} else if jobDataPoint {
+				n.jobs.InvalidateJobMetrics(sh.id)
 			}
 		} else {
 			if catalogChanged || jobOrControl {

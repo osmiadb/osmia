@@ -326,6 +326,9 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return TTLChunkNotLeader{}, nil
 	}
 	paused, err := c.IsBackgroundPaused(ctx)
+	if err == nil && !paused {
+		paused, err = c.IsShardBackgroundPaused(ctx, shardID)
+	}
 	if err != nil {
 		if isLeaderLost(err) {
 			return TTLChunkNotLeader{}, nil
@@ -369,6 +372,13 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	})
 	if err != nil {
 		return classifyTTLChunkErr(err)
+	}
+	ctrl, cerr := catalog.Get(s.Get).ControlState()
+	if cerr != nil {
+		return nil, errors.Join(cerr, s.Close())
+	}
+	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused)) {
+		return TTLChunkHeld{DiskFull: false}, s.Close()
 	}
 	leaderNow := s.Taken().Truncate(time.Microsecond)
 	tx := p.newTxWithShared(s, shared, newRequest(ctx, tn))

@@ -35,14 +35,15 @@ func tableTTLConfig(n *Node, metaProc *queryprocessor.Processor) tablettl.Config
 			sh := n.byID[shardID]
 			return sh != nil && sh.currentAdj() != nil
 		},
-		IsBackgroundPaused:  coord.IsBackgroundPaused,
-		IsDiskFull:          n.diskMon.IsDiskFull,
-		ListShardTTLTables:  coord.ListShardTTLTables,
-		ListTTLTableTenants: coord.ListTTLTableTenants,
-		IsTTLTenantFenced:   coord.IsTTLTenantFenced,
-		ExecuteTTLChunk:     coord.ExecuteTTLChunk,
-		ReportRowSkipped:    reportTableTTLSkip(n.o.Logger),
-		ReportError:         reportTableTTLError(n.o.Logger),
+		IsBackgroundPaused:      coord.IsBackgroundPaused,
+		IsShardBackgroundPaused: coord.IsShardBackgroundPaused,
+		IsDiskFull:              n.diskMon.IsDiskFull,
+		ListShardTTLTables:      coord.ListShardTTLTables,
+		ListTTLTableTenants:     coord.ListTTLTableTenants,
+		IsTTLTenantFenced:       coord.IsTTLTenantFenced,
+		ExecuteTTLChunk:         coord.ExecuteTTLChunk,
+		ReportRowSkipped:        reportTableTTLSkip(n.o.Logger),
+		ReportError:             reportTableTTLError(n.o.Logger),
 	}
 }
 
@@ -137,9 +138,6 @@ func touchesTableTTLUpdate(m logentry.Mutation) bool {
 
 func wakeTableTTLForApply(n *Node, sh *shardUnit, e logentry.Entry, catalogChanged bool) {
 	if sh.id == shardmap.MetaID {
-		if slices.ContainsFunc(e.Mutations, touchesControlState) {
-			n.tableTTL.WakeAllData(false)
-		}
 		return
 	}
 	if e.TTLOrigin {

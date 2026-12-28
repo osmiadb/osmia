@@ -46,6 +46,9 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		return DMLChunkNotLeader{}, nil
 	}
 	paused, err := c.IsBackgroundPaused(ctx)
+	if err == nil && !paused {
+		paused, err = c.IsShardBackgroundPaused(ctx, shardID)
+	}
 	if err != nil {
 		if isLeaderLost(err) {
 			return DMLChunkNotLeader{}, nil
@@ -90,6 +93,13 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
+	ctrl, err := catalog.Get(s.Get).ControlState()
+	if err != nil {
+		return nil, err
+	}
+	if ctrl.BackgroundPaused {
+		return DMLChunkBackgroundPaused{}, nil
+	}
 
 	slotTables, serr := dmlSpec.SlotTableIDs()
 	if serr != nil {
@@ -190,6 +200,13 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	workSnap, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, 0)
 	if err != nil {
 		return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
+	}
+	workCtrl, err := catalog.Get(workSnap.Get).ControlState()
+	if err != nil {
+		return nil, errors.Join(err, workSnap.Close())
+	}
+	if workCtrl.BackgroundPaused {
+		return DMLChunkBackgroundPaused{}, workSnap.Close()
 	}
 	scanTableID := task.TableID
 	if srcID, hasSrc := dmlSpecSourceID(dmlSpec).Get(); hasSrc {
@@ -508,6 +525,13 @@ func executeCrossTenantRowChunk(
 		if err != nil {
 			return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
 		}
+	}
+	ctrl, err := catalog.Get(s.Get).ControlState()
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	if ctrl.BackgroundPaused {
+		return DMLChunkBackgroundPaused{}, s.Close()
 	}
 	var accum tenantTxAccum
 	// Anchor the stats origin at discoveryLSN when workSnap saw this tenant

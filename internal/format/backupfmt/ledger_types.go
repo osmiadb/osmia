@@ -522,10 +522,30 @@ type LocalHistory struct {
 	State LocalHistoryState
 }
 
+// SupersededMark records that this data directory saw a newer history for
+// Identity at some destination.
+type SupersededMark struct {
+	Identity  ids.DatabaseHistory
+	ByHistory ids.HistoryNumber
+}
+
+// Validate reports whether m holds a valid identity and a non-zero superseding
+// history number.
+func (m SupersededMark) Validate() error {
+	if err := m.Identity.Validate(); err != nil {
+		return err
+	}
+	if m.ByHistory == 0 {
+		return errors.New("superseding history number is 0")
+	}
+	return nil
+}
+
 // BackupRecord holds what a data directory knows about the destinations it
 // wrote to, most recent first.
 type BackupRecord struct {
-	Version   uint32
-	Histories []LocalHistory
-	Source    opt.Val[BackupSource]
+	Version    uint32
+	Histories  []LocalHistory
+	Source     opt.Val[BackupSource]
+	Superseded opt.Val[SupersededMark]
 }

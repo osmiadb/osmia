@@ -711,14 +711,29 @@ func TestACheckOfAPlaceThatWasEmptiedIsMadeAgain(t *testing.T) {
 }
 
 func TestClaimRefusesAsSupersededWhenATakeoverFollowsItemOne(t *testing.T) {
-	store, own, newer := objstore.NewMem(), identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+	store, d, own, newer := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1), identity(t, 1, 2, 2)
 	// Another writer makes log item 1 and a takeover before the create of the claim.
 	w := &wire{Store: store, fate: firstItemFate(func() fate {
 		commit(t, mustOpen(t, store, &dir{}, own), 1)
 		writeTakeover(t, store, own, newer, 11)
 		return onTime
 	})}
-	if _, err := openLedger(t, w, &dir{}, own, "test://x"); !isSupersededErr(err) {
+	if _, err := openLedger(t, w, d, own, "test://x"); !isSupersededErr(err) {
 		t.Fatalf("claim = %T (%v), want *SupersededError", err, err)
+	}
+	rec, err := loadRecord(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMark := opt.Some(backupfmt.SupersededMark{Identity: own, ByHistory: newer.Number()})
+	if rec.Superseded != wantMark {
+		t.Errorf("superseded mark = %+v, want %+v", rec.Superseded, wantMark)
+	}
+	if len(rec.Histories) != 1 {
+		t.Fatalf("histories len = %d, want 1", len(rec.Histories))
+	}
+	open, ok := rec.Histories[0].State.(backupfmt.OpenStart)
+	if !ok || len(open.SentItemIDs) != 1 {
+		t.Errorf("histories[0].State = %#v, want OpenStart with 1 sent item ID", rec.Histories[0].State)
 	}
 }

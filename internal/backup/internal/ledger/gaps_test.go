@@ -44,15 +44,23 @@ func TestALookAtACopyWithANewerHistoryKeepsTheRecord(t *testing.T) {
 	y := copyOf(t, x)
 	closeLog(t, y, own)
 	writeTakeover(t, y, own, identity(t, 1, 2, 2), 21)
-	before := bytes.Clone(d.data)
+	// RecordStore already holds the commit accepted at X in memory without a
+	// second write, so snapshot RecordStore before the Look at the copy.
+	beforeRec, err := l.records.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := encodeRecord(beforeRec)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Store = y
 	if err := l.Look(t.Context()); !isSupersededErr(err) {
 		t.Fatalf("Look at the copy = %T (%v), want *SupersededError", err, err)
 	}
-	if !sameRecord(d, before) {
-		t.Error("the Look changed the record")
-	}
+	assertOnlySupersededAdded(t, d, before, own, 2)
 	if _, err := openLedger(t, x, d, own, "test://x"); err != nil {
 		t.Fatalf("start at the own place = %v, want nil", err)
 	}
+	assertNoSupersededMark(t, d)
 }

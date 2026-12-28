@@ -375,6 +375,13 @@ func (r *recordingStore) PutExclusive(ctx context.Context, key backupfmt.ObjectK
 	return r.Store.PutExclusive(ctx, key, data)
 }
 
+func (r *recordingStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if err := r.record(objstore.OpPutExclusive, opt.Some(key)); err != nil {
+		return err
+	}
+	return r.Store.PutExclusiveOnce(ctx, key, data)
+}
+
 func (r *recordingStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
 	if err := r.record(objstore.OpPut, opt.Some(key)); err != nil {
 		return err
@@ -426,6 +433,7 @@ func (r *recordingStore) ListPage(ctx context.Context, prefix string, cursor opt
 func (r *recordingStore) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[objstore.PageCursor], maxKeys int) (objstore.ListIncompletePageResult, error) {
 	r.mu.Lock()
 	r.listPageMax = append(r.listPageMax, maxKeys)
+	r.listPrefixes = append(r.listPrefixes, prefix)
 	r.mu.Unlock()
 	if err := r.record(objstore.OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return objstore.ListIncompletePageResult{}, err

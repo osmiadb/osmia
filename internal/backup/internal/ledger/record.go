@@ -195,6 +195,9 @@ func recordDatabaseID(rec backupfmt.BackupRecord) (ids.DatabaseID, error) {
 	if src, ok := rec.Source.Get(); ok {
 		return src.DatabaseID, nil
 	}
+	if sup, ok := rec.Superseded.Get(); ok {
+		return sup.Identity.DatabaseID(), nil
+	}
 	return ids.DatabaseID{}, errors.New("encode backup record: no database ID in record")
 }
 

@@ -23,8 +23,8 @@ func (i Item) Meaning() string { return i.f.meaning }
 // The exit codes, in the order of the list.
 var (
 	Code0 = Item{f: fields{code: 0, meaning: "The server stopped because it was told to stop (`SIGTERM` or `SIGINT`)"}}
-	Code1 = Item{f: fields{code: 1, meaning: "The server stopped itself for one of the reasons in the table of the cases where it stops"}}
+	Code1 = Item{f: fields{code: 1, meaning: "The server stopped itself for one of the reasons in the table of the cases where it stops, but not because another data directory took over its backup destination"}}
 	Code2 = Item{f: fields{code: 2, meaning: "The Go runtime ended the process: a panic that nothing recovers, a fatal error of the runtime, or `SIGQUIT`"}}
-	Code3 = Item{f: fields{code: 3, meaning: "The server did not start, because of an error in the settings or in a condition for starting"}}
-	Code4 = Item{f: fields{code: 4, meaning: "The server stopped itself for one of the reasons in the table of the cases where it stops, and did not write the line of the reason"}}
+	Code3 = Item{f: fields{code: 3, meaning: "The server did not start, because of an error in the settings or in a condition for starting. Or it stopped itself, because another data directory took over its backup destination"}}
+	Code4 = Item{f: fields{code: 4, meaning: "The server stopped itself for one of the reasons of exit code 1, and did not write the line of the reason"}}
 )

@@ -443,3 +443,97 @@ func TestAStopAfterEndWritesNoLine(t *testing.T) {
 		t.Errorf("a Stop after End wrote %q, want no line", b.String())
 	}
 }
+
+type testEnded struct {
+	msg   string
+	event events.Record
+}
+
+func (e testEnded) Error() string             { return e.msg }
+func (e testEnded) StopRecord() events.Record { return e.event }
+
+func TestStopEndedExitsWith3EvenWithoutTheLine(t *testing.T) {
+	ended := testEnded{
+		msg:   "superseded",
+		event: events.BackupSuperseded(dberr.Sprintf("db1"), 1, 2),
+	}
+	t.Run("line written", func(t *testing.T) {
+		var b bytes.Buffer
+		h, e := newHalter(&b)
+		err := h.Stop(t.Context(), ended)
+		if got := e.got(); !slices.Equal(got, []int{3}) {
+			t.Fatalf("Stop(ended) exit = %v, want [3]", got)
+		}
+		if he, ok := errors.AsType[*halt.Error](err); !ok || he.Event != "backup_superseded" {
+			t.Fatalf("Stop(ended) returned %#v, want *halt.Error of backup_superseded", err)
+		}
+		ls := lines(t, &b)
+		if len(ls) != 1 || ls[0]["event"] != "backup_superseded" {
+			t.Fatalf("lines = %v, want 1 backup_superseded line", ls)
+		}
+		if ls[0]["history_number"] != float64(1) || ls[0]["superseded_by_history"] != float64(2) {
+			t.Fatalf("fields = %v, want history_number=1 superseded_by_history=2", ls[0])
+		}
+	})
+	t.Run("blocked output", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, w := io.Pipe()
+			e := &exits{}
+			h := halt.New(logging.New(w, slog.LevelDebug), e.exit)
+			start := clock.Real{}.Now()
+			err := h.Stop(t.Context(), ended)
+			if waited := (clock.Real{}).Now().Sub(start); waited != halt.LineLimit {
+				t.Errorf("Stop(ended) waited %s, want %s", waited, halt.LineLimit)
+			}
+			if got := e.got(); !slices.Equal(got, []int{3}) {
+				t.Fatalf("Stop(ended) on blocked pipe exit = %v, want [3]", got)
+			}
+			if he, ok := errors.AsType[*halt.Error](err); !ok || he.Event != "backup_superseded" {
+				t.Fatalf("Stop(ended) returned %#v, want *halt.Error of backup_superseded", err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("failing writer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := &exits{}
+			h := halt.New(logging.New(failingWriter{}, slog.LevelDebug), e.exit)
+			_ = h.Stop(t.Context(), ended)
+			if got := e.got(); !slices.Equal(got, []int{3}) {
+				t.Fatalf("Stop(ended) on failing writer exit = %v, want [3]", got)
+			}
+		})
+	})
+	t.Run("End waits for Stop(ended)", func(t *testing.T) {
+		r, w := io.Pipe()
+		e := &exits{}
+		h := halt.New(logging.New(w, slog.LevelDebug), e.exit)
+		stop := testworkers.Start(1, func(int) error {
+			_ = h.Stop(t.Context(), ended)
+			return nil
+		})
+		first := make([]byte, 1)
+		if _, err := io.ReadFull(r, first); err != nil {
+			t.Fatal(err)
+		}
+		var code serverexitcodes.Item
+		end := testworkers.Start(1, func(int) error {
+			code = h.End()
+			return nil
+		})
+		if _, err := bufio.NewReader(r).ReadBytes('\n'); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(stop.Wait(), end.Wait(), r.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if code != serverexitcodes.Code3 {
+			t.Fatalf("End during Stop(ended) = %d, want 3", code.Code())
+		}
+		if got := e.got(); !slices.Equal(got, []int{3}) {
+			t.Fatalf("exits = %v, want [3]", got)
+		}
+	})
+}

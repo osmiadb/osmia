@@ -282,6 +282,21 @@ func BackupHistoryConflict(databaseID dberr.Msg) Record {
 	return Record{event: "backup_history_conflict", level: slog.LevelError, message: "backup destination holds another writer in this history", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}}}
 }
 
+// BackupSuperseded returns a record of the event backup_superseded, at the level error.
+//
+// When: The backup destination has a newer history of this database. The server stops with exit code 3, and does not start again with the same destination.
+//
+// Message: "another data directory took over the backup destination".
+//
+// Field database_id (string): the ID of the DB of this server.
+//
+// Field history_number (unsigned integer): the number of the history of this server.
+//
+// Field superseded_by_history (unsigned integer): the number of the current history at the destination.
+func BackupSuperseded(databaseID dberr.Msg, historyNumber, supersededByHistory uint64) Record {
+	return Record{event: "backup_superseded", level: slog.LevelError, message: "another data directory took over the backup destination", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}, {Key: "history_number", Value: slog.Uint64Value(historyNumber)}, {Key: "superseded_by_history", Value: slog.Uint64Value(supersededByHistory)}}}
+}
+
 // BackupDestinationMissing returns a record of the event backup_destination_missing, at the level error.
 //
 // When: Ledger or commit records that this server previously confirmed are missing at the backup destination (for example, an unmounted volume or deleted objects). The server stops backup shipping and cleanup and keeps serving requests.

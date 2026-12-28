@@ -1064,4 +1064,27 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	}); err == nil {
 		t.Error("EncodeLogItem accepted mismatched Identity and Current history ID")
 	}
+	markOnly := backupfmt.BackupRecord{
+		Version:    backupfmt.BackupRecordVersion,
+		Superseded: opt.Some(backupfmt.SupersededMark{Identity: testIdentity(t, dbID, 2, 1), ByHistory: 2}),
+	}
+	encMark, err := backupfmt.EncodeBackupRecord(markOnly)
+	if err != nil {
+		t.Fatalf("EncodeBackupRecord(markOnly): %v", err)
+	}
+	decMark, err := backupfmt.DecodeBackupRecord(encMark)
+	if err != nil || !reflect.DeepEqual(decMark, markOnly) {
+		t.Fatalf("DecodeBackupRecord(markOnly) = %#v, %v; want %#v", decMark, err, markOnly)
+	}
+	for name, bad := range map[string]backupfmt.SupersededMark{
+		"zero by_history": {Identity: testIdentity(t, dbID, 1, 1)},
+		"zero identity":   {ByHistory: 2},
+	} {
+		if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+			Version:    backupfmt.BackupRecordVersion,
+			Superseded: opt.Some(bad),
+		}); err == nil {
+			t.Errorf("EncodeBackupRecord accepted superseded mark with %s", name)
+		}
+	}
 }

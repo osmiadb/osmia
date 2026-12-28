@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
@@ -14,8 +15,9 @@ import (
 )
 
 // gcPass is one run of retention. It checks the log at round start, deletes
-// what a previous Close put out of use more than gcGrace ago (plus unfinished
-// uploads of earlier or abandoned attempts), and then writes the next Close.
+// what the log put out of use more than gcGrace ago (plus unfinished uploads
+// from earlier processes, abandoned attempts, and superseded histories or
+// losing drafts), and then writes the next Close.
 type gcPass struct {
 	checked bool
 	uploads bool
@@ -87,8 +89,19 @@ func (s *Shipper) stepGC(ctx context.Context, now instant) error {
 	if !ok {
 		return errors.New("run backup retention: ledger has no known log item")
 	}
+	_, isStart := known.Item.(backupfmt.StartItem)
+	afterTakeover := isStart && known.Index > 1
 	hasFloor := known.Item.ItemFloor().IsSome()
-	aged := hasFloor && now.wall.Sub(time.Unix(0, int64(known.Item.ItemWrittenAt())).UTC()) >= s.gcGrace
+	var aged bool
+	if afterTakeover {
+		aged = now.mono.Sub(s.startedMono) >= s.gcGrace
+	} else {
+		aged = hasFloor && now.wall.Sub(time.Unix(0, int64(known.Item.ItemWrittenAt())).UTC()) >= s.gcGrace
+	}
+	if afterTakeover && !aged {
+		s.gc = nil
+		return nil
+	}
 	waiting := len(g.aborts) + len(g.objects)
 	_, hasNeed := g.need.Get()
 	switch {
@@ -130,7 +143,10 @@ func (s *Shipper) stepGC(ctx context.Context, now instant) error {
 }
 
 // listUploads finds unfinished uploads under this destination log that belong
-// to an earlier process or to an abandoned attempt of this process.
+// to an earlier process or abandoned attempt in the current history, or to any
+// other history whose log index is already in the log (including losing drafts
+// at the same index as the winner). Uploads under a number not yet in the log
+// are left alone.
 func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error {
 	h, err := s.led.History()
 	if err != nil {
@@ -151,21 +167,20 @@ func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error
 		if !ok {
 			continue
 		}
-		var dest backupfmt.DestinationID
 		var hist backupfmt.HistoryRef
 		var boot backupfmt.CommitSeq
 		switch o := parsed.(type) {
 		case backupfmt.FileObject:
-			dest, hist, boot = o.Destination, o.History, o.Boot
+			hist, boot = o.History, o.Boot
 		case backupfmt.WALObject:
-			dest, hist, boot = o.Destination, o.History, o.Boot
+			hist, boot = o.History, o.Boot
 		default:
 			continue
 		}
-		if dest != h.Destination || hist != curHist || boot > bootSeq {
+		if hist.Index > h.Index {
 			continue
 		}
-		if boot == bootSeq && sending && u.Key == activeKey {
+		if hist == curHist && (boot > bootSeq || boot == bootSeq && sending && u.Key == activeKey) {
 			continue
 		}
 		g.aborts = append(g.aborts, u)
@@ -174,62 +189,171 @@ func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error
 	return nil
 }
 
-// planSweep selects prefixes of the followed history to delete under the
-// destination log's current Floor.
+// listHistories discovers distinct histories with objects under dest whose log
+// index does not exceed maxIndex, jumping past each history with SkipTo and
+// AfterHistory so the number of list calls depends on the histories present
+// rather than the length of the log.
+func (s *Shipper) listHistories(ctx context.Context, dest backupfmt.DestinationID, maxIndex backupfmt.LogIndex) ([]backupfmt.HistoryRef, error) {
+	prefix := backupfmt.DestinationPrefix(dest)
+	var out []backupfmt.HistoryRef
+	var cursor opt.Val[objstore.PageCursor]
+	for {
+		page, err := s.store.ListPage(ctx, prefix, cursor, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(page.Objects) == 0 {
+			return out, nil
+		}
+		parsed, ok := backupfmt.ParseHistoryObject(page.Objects[0].Key)
+		if !ok {
+			if !page.NextCursor.IsSome() {
+				return out, nil
+			}
+			cursor = page.NextCursor
+			continue
+		}
+		hist := parsed.ObjectHistory()
+		if hist.Index > maxIndex {
+			return out, nil
+		}
+		out = append(out, hist)
+		cursor = opt.Some(objstore.SkipTo(backupfmt.AfterHistory(dest, hist)))
+	}
+}
+
+// planSweep selects prefixes of every history present under the followed
+// DestinationID up to the current log index according to the floor and lineage.
 func (s *Shipper) planSweep(ctx context.Context, g *gcPass) error {
 	h, err := s.led.History()
 	if err != nil {
 		return err
 	}
+	if err := h.LoadAll(ctx); err != nil {
+		return err
+	}
 	floor, hasFloor := h.Item.ItemFloor().Get()
-	if !hasFloor {
-		return nil
-	}
-	at, err := h.Find(ctx, floor.Oldest)
-	if err != nil {
-		return err
-	}
-	state, err := h.State(ctx, at)
-	if err != nil {
-		return err
-	}
-	oldest, err := s.filesOf(ctx, h.Destination, state)
-	if err != nil {
-		return err
-	}
-	g.oldest = oldest
-	seg := h.Segments[0]
-	if floor.Closed.History == seg.History.Index {
-		closedSeq := floor.Closed.Seq
-		beforeCommit := func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
-			o, ok := parsed.(backupfmt.CommitObject)
-			if !ok {
-				return false, false
-			}
-			return o.Seq < closedSeq, o.Seq >= closedSeq
+	if hasFloor {
+		at, err := h.Find(ctx, floor.Oldest)
+		if err != nil {
+			return err
 		}
-		beforeWAL := func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
-			o, ok := parsed.(backupfmt.WALObject)
-			if !ok {
-				return false, false
-			}
-			return o.Seq < closedSeq, o.Seq >= closedSeq
+		state, err := h.State(ctx, at)
+		if err != nil {
+			return err
 		}
-		g.targets = append(g.targets,
-			gcTarget{prefix: backupfmt.CommitPrefix(h.Destination, seg.History), gone: beforeCommit},
-			gcTarget{prefix: backupfmt.WALPrefix(h.Destination, seg.History), gone: beforeWAL},
-		)
+		oldest, err := s.filesOf(ctx, h.Destination, state)
+		if err != nil {
+			return err
+		}
+		g.oldest = oldest
 	}
-	g.targets = append(g.targets, gcTarget{
-		prefix: backupfmt.FilePrefix(h.Destination, seg.History),
-		gone: func(parsed backupfmt.HistoryObject, key backupfmt.ObjectKey) (bool, bool) {
-			o, ok := parsed.(backupfmt.FileObject)
-			if !ok {
-				return false, false
+	histories, err := s.listHistories(ctx, h.Destination, h.Index)
+	if err != nil {
+		return err
+	}
+	for _, hist := range histories {
+		i := slices.IndexFunc(h.Segments, func(seg ledger.Segment) bool { return seg.History == hist })
+		switch {
+		case i == 0:
+			if hasFloor && floor.Closed.History == hist.Index {
+				closedSeq := floor.Closed.Seq
+				beforeCommit := func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+					o, ok := parsed.(backupfmt.CommitObject)
+					return ok && o.Seq < closedSeq, ok && o.Seq >= closedSeq
+				}
+				beforeWAL := func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+					o, ok := parsed.(backupfmt.WALObject)
+					return ok && o.Seq < closedSeq, ok && o.Seq >= closedSeq
+				}
+				g.targets = append(g.targets,
+					gcTarget{prefix: backupfmt.CommitPrefix(h.Destination, hist), gone: beforeCommit},
+					gcTarget{prefix: backupfmt.WALPrefix(h.Destination, hist), gone: beforeWAL},
+				)
 			}
-			return g.unused(o, key), false
-		},
-	})
+			if hasFloor {
+				g.targets = append(g.targets, gcTarget{
+					prefix: backupfmt.FilePrefix(h.Destination, hist),
+					gone: func(parsed backupfmt.HistoryObject, key backupfmt.ObjectKey) (bool, bool) {
+						o, ok := parsed.(backupfmt.FileObject)
+						return ok && g.unused(o, key), false
+					},
+				})
+			}
+		case i > 0:
+			seg := h.Segments[i]
+			end, err := h.EndState(ctx, i)
+			if err != nil {
+				return err
+			}
+			cutSeq := seg.End
+			if hasFloor && floor.Closed.History == hist.Index {
+				closedSeq := floor.Closed.Seq
+				g.targets = append(g.targets,
+					gcTarget{
+						prefix: backupfmt.CommitPrefix(h.Destination, hist),
+						gone: func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+							o, ok := parsed.(backupfmt.CommitObject)
+							return ok && (o.Seq < closedSeq || o.Seq > cutSeq), false
+						},
+					},
+					gcTarget{
+						prefix: backupfmt.WALPrefix(h.Destination, hist),
+						gone: func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+							o, ok := parsed.(backupfmt.WALObject)
+							return ok && (o.Seq < closedSeq || o.Seq > cutSeq), false
+						},
+					},
+				)
+			} else {
+				g.targets = append(g.targets,
+					gcTarget{
+						prefix: backupfmt.CommitPrefix(h.Destination, hist),
+						gone: func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+							o, ok := parsed.(backupfmt.CommitObject)
+							return ok && o.Seq > cutSeq, false
+						},
+					},
+					gcTarget{
+						prefix: backupfmt.WALPrefix(h.Destination, hist),
+						gone: func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+							o, ok := parsed.(backupfmt.WALObject)
+							return ok && o.Seq > cutSeq, false
+						},
+					},
+				)
+			}
+			g.targets = append(g.targets, gcTarget{
+				prefix: backupfmt.FilePrefix(h.Destination, hist),
+				gone: func(parsed backupfmt.HistoryObject, key backupfmt.ObjectKey) (bool, bool) {
+					o, ok := parsed.(backupfmt.FileObject)
+					return ok && (hasFloor && g.unused(o, key) || sentAfter(o, end)), false
+				},
+			})
+		case hasFloor && hist.Index < floor.Closed.History:
+			g.targets = append(g.targets, gcTarget{
+				prefix: backupfmt.HistoryPrefix(h.Destination, hist),
+				gone: func(parsed backupfmt.HistoryObject, key backupfmt.ObjectKey) (bool, bool) {
+					switch o := parsed.(type) {
+					case backupfmt.CommitObject, backupfmt.WALObject:
+						return true, false
+					case backupfmt.FileObject:
+						oldest, ok := g.oldest[o.Shard]
+						return !ok || !oldest.keys[key.String()], false
+					default:
+						return false, false
+					}
+				},
+			})
+		default:
+			g.targets = append(g.targets, gcTarget{
+				prefix: backupfmt.HistoryPrefix(h.Destination, hist),
+				gone: func(backupfmt.HistoryObject, backupfmt.ObjectKey) (bool, bool) {
+					return true, false
+				},
+			})
+		}
+	}
 	return nil
 }
 
@@ -263,7 +387,7 @@ func (s *Shipper) filesOf(ctx context.Context, destID backupfmt.DestinationID, s
 	return out, nil
 }
 
-// sentBefore reports whether a was sent before b in the same history.
+// sentBefore reports whether a was sent before b.
 func sentBefore(a, b backupfmt.FileObject) bool {
 	if a.History.Index != b.History.Index {
 		return a.History.Index < b.History.Index
@@ -272,6 +396,24 @@ func sentBefore(a, b backupfmt.FileObject) bool {
 		return a.Boot < b.Boot
 	}
 	return a.N < b.N
+}
+
+// sentAfter reports whether file object o was sent after the last base
+// manifest of its shard in state, so that no commit up to state names it.
+func sentAfter(o backupfmt.FileObject, state backupfmt.BaseState) bool {
+	b, ok := baseOf(state, o.Shard).Get()
+	if !ok {
+		return true
+	}
+	parsed, ok := backupfmt.ParseHistoryObject(b.Manifest)
+	if !ok {
+		return false
+	}
+	man, ok := parsed.(backupfmt.FileObject)
+	if !ok {
+		return false
+	}
+	return sentBefore(man, o)
 }
 
 // unused reports whether file object o was sent before the oldest retained

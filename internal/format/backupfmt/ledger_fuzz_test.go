@@ -193,12 +193,21 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 				SentItemIDs: []backupfmt.ItemID{st.ID, testItemID(f, 2)},
 			},
 		}},
-		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
+		Source:     opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
+		Superseded: opt.Some(backupfmt.SupersededMark{Identity: dh, ByHistory: 2}),
 	})
 	if err != nil {
 		f.Fatal(err)
 	}
 	f.Add(b)
+	markOnly, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Version:    backupfmt.BackupRecordVersion,
+		Superseded: opt.Some(backupfmt.SupersededMark{Identity: dh, ByHistory: 3}),
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(markOnly)
 	f.Add([]byte(nil))
 	f.Add([]byte{0xff})
 	f.Fuzz(func(t *testing.T, data []byte) {

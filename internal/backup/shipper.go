@@ -319,6 +319,7 @@ type Shipper struct {
 	holes map[ids.ShardID]logentry.LSN
 	// uploaded holds bases at the destination that no commit names yet.
 	uploaded      []*uploadedBase
+	startedMono   time.Time
 	written       instant
 	pass          *walPass
 	base          *baseUploadState
@@ -398,6 +399,7 @@ func New(cfg Config) (*Shipper, error) {
 		s.pendingCloses = append(s.pendingCloses, c)
 	})
 	now := s.now()
+	s.startedMono = now.mono
 	s.nextWAL, s.nextLook = now, now
 	// The first retention round sweeps what an earlier process left.
 	s.nextGC = now
@@ -870,9 +872,6 @@ func classifyRefusal(err error) (HaltReason, string, bool) {
 	if e, ok := errors.AsType[*ledger.OtherBranchError](err); ok {
 		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
 	}
-	if e, ok := errors.AsType[*ledger.SupersededError](err); ok {
-		return HaltHistoryConflict, e.Error() + "; set --backup-url to a destination with no backup to resume backups from this data directory", true
-	}
 	if e, ok := errors.AsType[*ledger.OtherWriterError](err); ok {
 		return HaltHistoryConflict, e.Error() + "; the data directory went back or a copy started; set --backup-url to a destination with no backup to resume backups from this data directory, or restore from the destination into a new data directory", true
 	}
@@ -899,9 +898,46 @@ type DestinationError struct {
 func (e *DestinationError) Error() string { return e.Msg }
 func (e *DestinationError) Unwrap() error { return e.Err }
 
+// TakenOverError stops a server whose database has a newer history. It
+// implements halt.Ended.
+type TakenOverError struct {
+	DatabaseID ids.DatabaseID
+	OwnHistory ids.HistoryNumber
+	NewHistory ids.HistoryNumber
+}
+
+func (e *TakenOverError) Error() string {
+	return dberr.Sprintf("another data directory took over database %s from history %d as history %d",
+		dberr.IdentOf(e.DatabaseID), e.OwnHistory, e.NewHistory).String()
+}
+
+// StopRecord returns the line of the stop.
+func (e *TakenOverError) StopRecord() events.Record {
+	return events.BackupSuperseded(
+		dberr.Sprintf("%s", dberr.IdentOf(e.DatabaseID)),
+		uint64(e.OwnHistory),
+		uint64(e.NewHistory),
+	)
+}
+
+// takenOver returns the error that stops the server when err reports that the
+// database has a newer history, or nil.
+func (s *Shipper) takenOver(err error) *TakenOverError {
+	e, ok := errors.AsType[*ledger.SupersededError](err)
+	if !ok {
+		return nil
+	}
+	return &TakenOverError{
+		DatabaseID: e.Own.DatabaseID(),
+		OwnHistory: e.Own.Number(),
+		NewHistory: e.Found.Number(),
+	}
+}
+
 // VerifyDestinationAtBoot checks the destination before autonomous workers
 // start. A destination that cannot be reached allows an existing database to
-// start and defers the check to background steps.
+// start and defers the check to background steps, unless a durable superseded
+// mark matches the current database identity.
 func (s *Shipper) VerifyDestinationAtBoot(ctx context.Context) error {
 	err := s.check(ctx)
 	if err == nil || ctx.Err() != nil || localFailure(err) {
@@ -913,12 +949,30 @@ func (s *Shipper) VerifyDestinationAtBoot(ctx context.Context) error {
 			Err: err,
 		}
 	}
+	if end := s.takenOver(err); end != nil {
+		if s.logger != nil {
+			s.logger.Log(ctx, end.StopRecord())
+		}
+		return &DestinationError{
+			Msg: end.Error() + "; set --backup-url to a destination with no backup to run this data directory as another branch",
+			Err: err,
+		}
+	}
 	if reason, msg, ok := classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
 		s.haltReason = opt.Some(reason)
 		s.mu.Unlock()
 		return &DestinationError{Msg: msg, Err: err}
+	}
+	if dh, ok := s.host.DatabaseHistory().Get(); ok {
+		if m, marked := s.led.Superseded(dh); marked {
+			return &DestinationError{
+				Msg: dberr.Sprintf("database %s has a newer history %d, and the backup destination did not answer; wait until the destination answers or set --backup-url to a destination with no backup",
+					dberr.IdentOf(dh.DatabaseID()), m.ByHistory).String(),
+				Err: err,
+			}
+		}
 	}
 	s.noteFailure(ctx, subsysRecovery)
 	return nil
@@ -984,6 +1038,9 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	case localFailure(err):
 		return background.Next{}, err
 	}
+	if end := s.takenOver(err); end != nil {
+		return background.Next{}, errors.Join(end, s.releaseBase())
+	}
 	if reason, _, ok := classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
@@ -1001,12 +1058,27 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 }
 
 // stepHalted continues looking at the destination log every lookInterval after
-// a permanent halt without writing or deleting anything.
+// a permanent halt without writing or deleting anything. A newer history stops
+// the server even when shipping halted earlier for another reason.
 func (s *Shipper) stepHalted(ctx context.Context) (background.Next, error) {
+	var err error
 	if _, ok := s.led.Item(); ok {
-		if err := s.led.Look(ctx); err == nil {
-			s.flushLedgerEvents(ctx)
-		}
+		err = s.led.Look(ctx)
+	} else if own, ok := s.host.DatabaseHistory().Get(); ok {
+		err = s.led.CheckSuperseded(ctx, own)
+	}
+	if err == nil {
+		s.flushLedgerEvents(ctx)
+		return background.Next{After: lookInterval}, ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return background.Next{}, ctx.Err()
+	}
+	if localFailure(err) {
+		return background.Next{}, err
+	}
+	if end := s.takenOver(err); end != nil {
+		return background.Next{}, end
 	}
 	return background.Next{After: lookInterval}, ctx.Err()
 }

@@ -57,6 +57,7 @@ func definedEvents(t *testing.T) map[string]logEvent {
 		events.BackupRecovered,
 		events.BackupDestinationInUse,
 		events.BackupHistoryConflict,
+		events.BackupSuperseded,
 		events.BackupDestinationMissing,
 		events.BackupDestinationChanged,
 		events.BackupClosedWithDifferentRetention,
@@ -392,11 +393,11 @@ func TestEventFieldNamesFollowTheRules(t *testing.T) {
 		}
 	}
 	// An unsigned integer field is a size or a duration with its unit, a
-	// dimensionless count, or a number that identifies a version, a level, or
-	// an epoch.
+	// dimensionless count, or a number that identifies a version, a level, an
+	// epoch, or a history number.
 	unitSuffix := regexp.MustCompile(`_(bytes|seconds)$`)
 	countField := regexp.MustCompile(`(^count$|_count$)`)
-	identifier := regexp.MustCompile(`(^epoch$|_(version|level)$)`)
+	identifier := regexp.MustCompile(`(^epoch$|_(version|level|number|history)$)`)
 	for name, e := range definedEvents(t) {
 		for k, kind := range e.kinds {
 			if kind == slog.KindUint64 && !unitSuffix.MatchString(k) && !countField.MatchString(k) && !identifier.MatchString(k) {

@@ -1312,7 +1312,10 @@ type BackupRecord struct {
 	Source *BackupSource `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
 	// The version of the format. The current version is 1.
 	// Skip: an old binary never reads a BackupRecord written with version.
-	Version       uint32 `protobuf:"varint,4,opt,name=version,proto3" json:"version,omitempty"`
+	Version uint32 `protobuf:"varint,4,opt,name=version,proto3" json:"version,omitempty"`
+	// The newer history that this data directory saw for its identity.
+	// Skip: an old binary never reads a BackupRecord written with superseded.
+	Superseded    *SupersededMark `protobuf:"bytes,5,opt,name=superseded,proto3" json:"superseded,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1368,6 +1371,83 @@ func (x *BackupRecord) GetVersion() uint32 {
 	return 0
 }
 
+func (x *BackupRecord) GetSuperseded() *SupersededMark {
+	if x != nil {
+		return x.Superseded
+	}
+	return nil
+}
+
+// SupersededMark records that this data directory saw a newer history for its
+// database at some destination.
+type SupersededMark struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	DatabaseId          []byte                 `protobuf:"bytes,1,opt,name=database_id,json=databaseId,proto3" json:"database_id,omitempty"`
+	Number              uint64                 `protobuf:"varint,2,opt,name=number,proto3" json:"number,omitempty"`
+	HistoryId           []byte                 `protobuf:"bytes,3,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
+	SupersededByHistory uint64                 `protobuf:"varint,4,opt,name=superseded_by_history,json=supersededByHistory,proto3" json:"superseded_by_history,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *SupersededMark) Reset() {
+	*x = SupersededMark{}
+	mi := &file_internal_v1_backup_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SupersededMark) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SupersededMark) ProtoMessage() {}
+
+func (x *SupersededMark) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SupersededMark.ProtoReflect.Descriptor instead.
+func (*SupersededMark) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *SupersededMark) GetDatabaseId() []byte {
+	if x != nil {
+		return x.DatabaseId
+	}
+	return nil
+}
+
+func (x *SupersededMark) GetNumber() uint64 {
+	if x != nil {
+		return x.Number
+	}
+	return 0
+}
+
+func (x *SupersededMark) GetHistoryId() []byte {
+	if x != nil {
+		return x.HistoryId
+	}
+	return nil
+}
+
+func (x *SupersededMark) GetSupersededByHistory() uint64 {
+	if x != nil {
+		return x.SupersededByHistory
+	}
+	return 0
+}
+
 // BackupSource names a history and the point of it that a data directory has.
 type BackupSource struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
@@ -1381,7 +1461,7 @@ type BackupSource struct {
 
 func (x *BackupSource) Reset() {
 	*x = BackupSource{}
-	mi := &file_internal_v1_backup_proto_msgTypes[15]
+	mi := &file_internal_v1_backup_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1393,7 +1473,7 @@ func (x *BackupSource) String() string {
 func (*BackupSource) ProtoMessage() {}
 
 func (x *BackupSource) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[15]
+	mi := &file_internal_v1_backup_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1406,7 +1486,7 @@ func (x *BackupSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupSource.ProtoReflect.Descriptor instead.
 func (*BackupSource) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{15}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *BackupSource) GetDatabaseId() []byte {
@@ -1441,7 +1521,7 @@ type KnownItem struct {
 
 func (x *KnownItem) Reset() {
 	*x = KnownItem{}
-	mi := &file_internal_v1_backup_proto_msgTypes[16]
+	mi := &file_internal_v1_backup_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1453,7 +1533,7 @@ func (x *KnownItem) String() string {
 func (*KnownItem) ProtoMessage() {}
 
 func (x *KnownItem) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[16]
+	mi := &file_internal_v1_backup_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1466,7 +1546,7 @@ func (x *KnownItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KnownItem.ProtoReflect.Descriptor instead.
 func (*KnownItem) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{16}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *KnownItem) GetIndex() uint64 {
@@ -1494,7 +1574,7 @@ type CommitRef struct {
 
 func (x *CommitRef) Reset() {
 	*x = CommitRef{}
-	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	mi := &file_internal_v1_backup_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1506,7 +1586,7 @@ func (x *CommitRef) String() string {
 func (*CommitRef) ProtoMessage() {}
 
 func (x *CommitRef) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	mi := &file_internal_v1_backup_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1519,7 +1599,7 @@ func (x *CommitRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitRef.ProtoReflect.Descriptor instead.
 func (*CommitRef) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{17}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *CommitRef) GetSeq() uint64 {
@@ -1557,7 +1637,7 @@ type OpenStart struct {
 
 func (x *OpenStart) Reset() {
 	*x = OpenStart{}
-	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	mi := &file_internal_v1_backup_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1569,7 +1649,7 @@ func (x *OpenStart) String() string {
 func (*OpenStart) ProtoMessage() {}
 
 func (x *OpenStart) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	mi := &file_internal_v1_backup_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1582,7 +1662,7 @@ func (x *OpenStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenStart.ProtoReflect.Descriptor instead.
 func (*OpenStart) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{18}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *OpenStart) GetDatabaseId() []byte {
@@ -1639,7 +1719,7 @@ type LocalHistory struct {
 
 func (x *LocalHistory) Reset() {
 	*x = LocalHistory{}
-	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	mi := &file_internal_v1_backup_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1651,7 +1731,7 @@ func (x *LocalHistory) String() string {
 func (*LocalHistory) ProtoMessage() {}
 
 func (x *LocalHistory) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	mi := &file_internal_v1_backup_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1664,7 +1744,7 @@ func (x *LocalHistory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocalHistory.ProtoReflect.Descriptor instead.
 func (*LocalHistory) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{19}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *LocalHistory) GetUrl() string {
@@ -1825,11 +1905,21 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x0f_checkpoint_lsnB\x15\n" +
 	"\x13_cut_time_unix_nanoB\r\n" +
 	"\v_live_bytesB\x15\n" +
-	"\x13_taken_at_unix_nano\"\xa4\x01\n" +
+	"\x13_taken_at_unix_nano\"\xe1\x01\n" +
 	"\fBackupRecord\x127\n" +
 	"\thistories\x18\x01 \x03(\v2\x19.internal.v1.LocalHistoryR\thistories\x121\n" +
 	"\x06source\x18\x02 \x01(\v2\x19.internal.v1.BackupSourceR\x06source\x12\x18\n" +
-	"\aversion\x18\x04 \x01(\rR\aversionJ\x04\b\x03\x10\x04R\btakeover\"\x89\x01\n" +
+	"\aversion\x18\x04 \x01(\rR\aversion\x12;\n" +
+	"\n" +
+	"superseded\x18\x05 \x01(\v2\x1b.internal.v1.SupersededMarkR\n" +
+	"supersededJ\x04\b\x03\x10\x04R\btakeover\"\x9c\x01\n" +
+	"\x0eSupersededMark\x12\x1f\n" +
+	"\vdatabase_id\x18\x01 \x01(\fR\n" +
+	"databaseId\x12\x16\n" +
+	"\x06number\x18\x02 \x01(\x04R\x06number\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x03 \x01(\fR\thistoryId\x122\n" +
+	"\x15superseded_by_history\x18\x04 \x01(\x04R\x13supersededByHistory\"\x89\x01\n" +
 	"\fBackupSource\x12\x1f\n" +
 	"\vdatabase_id\x18\x01 \x01(\fR\n" +
 	"databaseId\x121\n" +
@@ -1876,29 +1966,30 @@ func file_internal_v1_backup_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_internal_v1_backup_proto_goTypes = []any{
-	(LogKind)(0),         // 0: internal.v1.LogKind
-	(*BaseFile)(nil),     // 1: internal.v1.BaseFile
-	(*BaseManifest)(nil), // 2: internal.v1.BaseManifest
-	(*WalEntryMeta)(nil), // 3: internal.v1.WalEntryMeta
-	(*LogItem)(nil),      // 4: internal.v1.LogItem
-	(*LogHistory)(nil),   // 5: internal.v1.LogHistory
-	(*LogPlace)(nil),     // 6: internal.v1.LogPlace
-	(*LogFloor)(nil),     // 7: internal.v1.LogFloor
-	(*LogCut)(nil),       // 8: internal.v1.LogCut
-	(*NoBases)(nil),      // 9: internal.v1.NoBases
-	(*LedgerCommit)(nil), // 10: internal.v1.LedgerCommit
-	(*ShardEnd)(nil),     // 11: internal.v1.ShardEnd
-	(*CommitWal)(nil),    // 12: internal.v1.CommitWal
-	(*BaseState)(nil),    // 13: internal.v1.BaseState
-	(*ShardBase)(nil),    // 14: internal.v1.ShardBase
-	(*BackupRecord)(nil), // 15: internal.v1.BackupRecord
-	(*BackupSource)(nil), // 16: internal.v1.BackupSource
-	(*KnownItem)(nil),    // 17: internal.v1.KnownItem
-	(*CommitRef)(nil),    // 18: internal.v1.CommitRef
-	(*OpenStart)(nil),    // 19: internal.v1.OpenStart
-	(*LocalHistory)(nil), // 20: internal.v1.LocalHistory
+	(LogKind)(0),           // 0: internal.v1.LogKind
+	(*BaseFile)(nil),       // 1: internal.v1.BaseFile
+	(*BaseManifest)(nil),   // 2: internal.v1.BaseManifest
+	(*WalEntryMeta)(nil),   // 3: internal.v1.WalEntryMeta
+	(*LogItem)(nil),        // 4: internal.v1.LogItem
+	(*LogHistory)(nil),     // 5: internal.v1.LogHistory
+	(*LogPlace)(nil),       // 6: internal.v1.LogPlace
+	(*LogFloor)(nil),       // 7: internal.v1.LogFloor
+	(*LogCut)(nil),         // 8: internal.v1.LogCut
+	(*NoBases)(nil),        // 9: internal.v1.NoBases
+	(*LedgerCommit)(nil),   // 10: internal.v1.LedgerCommit
+	(*ShardEnd)(nil),       // 11: internal.v1.ShardEnd
+	(*CommitWal)(nil),      // 12: internal.v1.CommitWal
+	(*BaseState)(nil),      // 13: internal.v1.BaseState
+	(*ShardBase)(nil),      // 14: internal.v1.ShardBase
+	(*BackupRecord)(nil),   // 15: internal.v1.BackupRecord
+	(*SupersededMark)(nil), // 16: internal.v1.SupersededMark
+	(*BackupSource)(nil),   // 17: internal.v1.BackupSource
+	(*KnownItem)(nil),      // 18: internal.v1.KnownItem
+	(*CommitRef)(nil),      // 19: internal.v1.CommitRef
+	(*OpenStart)(nil),      // 20: internal.v1.OpenStart
+	(*LocalHistory)(nil),   // 21: internal.v1.LocalHistory
 }
 var file_internal_v1_backup_proto_depIdxs = []int32{
 	1,  // 0: internal.v1.BaseManifest.files:type_name -> internal.v1.BaseFile
@@ -1917,19 +2008,20 @@ var file_internal_v1_backup_proto_depIdxs = []int32{
 	9,  // 13: internal.v1.LedgerCommit.no_bases:type_name -> internal.v1.NoBases
 	14, // 14: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
 	6,  // 15: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
-	20, // 16: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
-	16, // 17: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
-	5,  // 18: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
-	8,  // 19: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
-	4,  // 20: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
-	17, // 21: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
-	18, // 22: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
-	19, // 23: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
-	24, // [24:24] is the sub-list for method output_type
-	24, // [24:24] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	21, // 16: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
+	17, // 17: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
+	16, // 18: internal.v1.BackupRecord.superseded:type_name -> internal.v1.SupersededMark
+	5,  // 19: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
+	8,  // 20: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
+	4,  // 21: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
+	18, // 22: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
+	19, // 23: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
+	20, // 24: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
+	25, // [25:25] is the sub-list for method output_type
+	25, // [25:25] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_backup_proto_init() }
@@ -1958,7 +2050,7 @@ func file_internal_v1_backup_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_backup_proto_rawDesc), len(file_internal_v1_backup_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   20,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

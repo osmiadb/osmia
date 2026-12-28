@@ -14,7 +14,11 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/process/halt"
 )
+
+// Compile-time check that *backup.TakenOverError satisfies halt.Ended.
+var _ halt.Ended = (*backup.TakenOverError)(nil)
 
 func TestVerifyDestinationAtBootRejectsBeforeStartingAutonomousWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -104,4 +108,28 @@ func TestVerifyDestinationAtBootRejectsBeforeStartingAutonomousWorkers(t *testin
 			}
 		}
 	})
+}
+
+func TestTakenOverErrorHaltsWithExitCode3(t *testing.T) {
+	dbID, err := ids.NewDatabaseID(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, lines, codes := testHalter()
+	err = h.Stop(t.Context(), &backup.TakenOverError{
+		DatabaseID: dbID,
+		OwnHistory: 1,
+		NewHistory: 3,
+	})
+	if he, ok := errors.AsType[*halt.Error](err); !ok || he.Event != "backup_superseded" {
+		t.Fatalf("Stop returned %#v, want *halt.Error of backup_superseded", err)
+	}
+	if len(*codes) != 1 || (*codes)[0] != 3 {
+		t.Fatalf("halt exit codes = %v, want [3]", *codes)
+	}
+	if !strings.Contains(lines.String(), `"event":"backup_superseded"`) ||
+		!strings.Contains(lines.String(), `"history_number":1`) ||
+		!strings.Contains(lines.String(), `"superseded_by_history":3`) {
+		t.Fatalf("unexpected log line: %s", lines.String())
+	}
 }

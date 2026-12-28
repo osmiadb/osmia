@@ -6,8 +6,10 @@
 // drops each line that another goroutine writes after it, until the process
 // ends. Then it ends the process with the exit code 1. When the line is not
 // written within LineLimit, or its write fails, it ends the process with the
-// exit code 4 instead. It does not try the failed operation again, and it
-// does not restart the process.
+// exit code 4 instead. When err implements Ended, it writes StopRecord and
+// ends the process with the exit code 3, also when the line is not written
+// within LineLimit or its write fails. It does not try the failed operation
+// again, and it does not restart the process.
 //
 // The server and the child processes of the verification harness stop
 // through a Halter. Each part that meets a failure gets Stop as a function:
@@ -96,10 +98,12 @@ func New(logger *logging.Logger, exit func(code int)) *Halter {
 
 // Stop writes the line of the case of err as the last line of the logger,
 // and calls exit with the exit code 1. When the line is not written within
-// LineLimit, or its write fails, Stop calls exit with the exit code 4. The
-// logger writes no line after the first call began, also when it did not
-// write the line of the case. Only the first call writes a line. A call
-// while the first one runs waits for it, and a later call writes nothing.
+// LineLimit, or its write fails, Stop calls exit with the exit code 4. When
+// err implements Ended, Stop writes its StopRecord and calls exit with the
+// exit code 3, also when the line is not written within LineLimit or its write
+// fails. The logger writes no line after the first call began, also when it
+// did not write the line of the case. Only the first call writes a line. A
+// call while the first one runs waits for it, and a later call writes nothing.
 // With os.Exit, Stop does not return. When exit returns, Stop returns the
 // *Error of the first call.
 func (h *Halter) Stop(ctx context.Context, err error) error {
@@ -112,13 +116,15 @@ func (h *Halter) Stop(ctx context.Context, err error) error {
 	if h.ended {
 		return ErrEnded
 	}
-	r := Record(err)
+	r, code, noLineCode := Record(err), serverexitcodes.Code1, serverexitcodes.Code4
+	if end, ok := errors.AsType[Ended](err); ok {
+		r, code, noLineCode = end.StopRecord(), serverexitcodes.Code3, serverexitcodes.Code3
+	}
 	if testport.Enabled && testport.Defect(defectStoppingLine) {
 		h.logger.Log(context.WithoutCancel(ctx), events.ServerStopping())
 	}
-	code := serverexitcodes.Code1
 	if !h.writeLine(context.WithoutCancel(ctx), r) {
-		code = serverexitcodes.Code4
+		code = noLineCode
 	}
 	h.stopped, h.code = &Error{Event: r.Event(), err: err}, code
 	h.exit(code.Code())
@@ -160,6 +166,15 @@ func (h *Halter) writeLine(ctx context.Context, r events.Record) bool {
 	case <-limit.Done():
 		return false
 	}
+}
+
+// Ended is the error of a server that must not go on, and that has no failure:
+// what lets a server start does not hold any more. The process ends with exit
+// code 3, also when the line cannot be written in time or its write fails.
+type Ended interface {
+	error
+	// StopRecord returns the line of the stop.
+	StopRecord() events.Record
 }
 
 // Error is the error of a stop whose line is written.

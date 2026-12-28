@@ -230,6 +230,18 @@ message BackupRecord {
   // The version of the format. The current version is 1.
   // Skip: an old binary never reads a BackupRecord written with version.
   uint32 version = 4;
+  // The newer history that this data directory saw for its identity.
+  // Skip: an old binary never reads a BackupRecord written with superseded.
+  SupersededMark superseded = 5;
+}
+
+// SupersededMark records that this data directory saw a newer history for its
+// database at some destination.
+message SupersededMark {
+  bytes database_id = 1;
+  uint64 number = 2;
+  bytes history_id = 3;
+  uint64 superseded_by_history = 4;
 }
 
 // BackupSource names a history and the point of it that a data directory has.

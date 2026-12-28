@@ -170,10 +170,11 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 			}
 			warm()
 			warm()
-			// Warm only the columnar_watermark metadata lookup after the key
-			// reads, without running the aggregate itself, so any KV read of
-			// table rows or external cell values during the aggregate still
-			// shows up as a block cache miss.
+			// The aggregate also reads the columnar watermark of the tenant,
+			// which the reads by key do not read. Read it here, so that its
+			// block is in the cache. The aggregate itself does not run before
+			// the measurement, so a scan of the table rows in the KV Store
+			// still reads blocks that the cache does not hold.
 			v, err := sh.machine.Views().View()
 			if err != nil {
 				t.Fatalf("open view for columnar watermark: %v", err)

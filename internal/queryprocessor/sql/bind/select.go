@@ -136,9 +136,8 @@ func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) (selectItemsRe
 // written to a column of a table takes the type of that column, as a value of
 // VALUES does: target is then true.
 func (b binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
-	eb := b
 	if sc.level != nil && col < len(sc.level.targets) {
-		x, err = eb.compileAs(e, sc, typerule.Expect{T: sc.level.targets[col]})
+		x, err = b.compileAs(e, sc, typerule.Expect{T: sc.level.targets[col]})
 		return x, true, nil, err
 	}
 	if p, ok := e.(*syntax.Param); ok {
@@ -146,7 +145,7 @@ func (b binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target b
 			return nil, false, nil, err
 		}
 		if sc.level != nil && col == 0 && b.s.ec.inTarget.at == sc.level {
-			x, err = eb.compileParam(p, typerule.Expect{T: b.s.ec.inTarget.t, Compare: true})
+			x, err = b.compileParam(p, typerule.Expect{T: b.s.ec.inTarget.t, Compare: true})
 			return x, false, nil, err
 		}
 		if !b.s.ec.returning && sc.level != nil {
@@ -156,7 +155,7 @@ func (b binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target b
 			return &Expr{form: OtherForm{}}, false, p, nil
 		}
 	}
-	x, err = eb.compile(e, sc)
+	x, err = b.compile(e, sc)
 	return x, false, nil, err
 }
 

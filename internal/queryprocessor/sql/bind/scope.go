@@ -465,15 +465,14 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 		if prefixLen > 0 && m.rel.table != nil && b.s.ec.rule != nil && b.s.ec.rule.names != nil {
 			b.s.ec.rule.names(ref.Parts[prefixLen-1], nameUse{table: m.rel.table.ID})
 		}
-		pb := b
-		h, err := pb.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
+		h, err := b.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
 		if err != nil {
 			return nil, nil, err
 		}
 		var x *Expr
 		for i, name := range fields {
 			if h != nil {
-				nextExpr, nextH, err := pb.followLinkStep(h, name, ref.Depth, sc)
+				nextExpr, nextH, err := b.followLinkStep(h, name, ref.Depth, sc)
 				if err != nil {
 					return nil, nil, err
 				}

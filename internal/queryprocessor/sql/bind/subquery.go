@@ -422,11 +422,10 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 // statement probes lazily runs its Probe instead (semijoin.go).
 func (b binder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMaker, error) {
 	name := inOpName(e.Not)
-	eb := b
 	var x *Expr
 	var err error
 	if typerule.RankOf(e.X) == typerule.OwnType {
-		if x, err = eb.compile(e.X, sc); err != nil {
+		if x, err = b.compile(e.X, sc); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -443,7 +442,7 @@ func (b binder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMaker, e
 		return nil, nil, err
 	}
 	if x == nil {
-		if x, err = eb.compileAs(e.X, sc, typerule.Expect{T: col.Type, Compare: true}); err != nil {
+		if x, err = b.compileAs(e.X, sc, typerule.Expect{T: col.Type, Compare: true}); err != nil {
 			return nil, nil, err
 		}
 	}

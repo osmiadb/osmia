@@ -181,9 +181,8 @@ func (b binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.Ty
 func (b binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) error {
 	var x *Expr
 	var err error
-	eb := b
 	if !typerule.IsNull(colType) {
-		x, err = eb.compileParam(dp.param, typerule.Expect{T: colType})
+		x, err = b.compileParam(dp.param, typerule.Expect{T: colType})
 	} else {
 		knownSpec, kerr := b.s.out.knownParam(dp.param)
 		if kerr != nil {
@@ -193,7 +192,7 @@ func (b binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) 
 		if !ok {
 			return typerule.Mismatch(dp.param.Pos(), dberr.Sprintf("the parameter $%s has no type from its static context; write CAST($%s AS <type>)", dberr.IdentOf(dp.param), dberr.IdentOf(dp.param)))
 		}
-		x, err = eb.bindParam(dp.param, spec)
+		x, err = b.bindParam(dp.param, spec)
 	}
 	if err != nil {
 		return err

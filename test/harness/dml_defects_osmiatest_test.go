@@ -492,7 +492,9 @@ func TestWaitHelpersReturnQueryError(t *testing.T) {
 		name string
 		call func() error
 	}{
-		{"waitInt64Equal", func() error { return env.waitInt64Equal(t.Context(), "", "SELECT count(*) FROM no_such_table", 1) }},
+		{"waitInt64Until", func() error {
+			return env.waitInt64Until(t.Context(), "", "SELECT count(*) FROM no_such_table", "1", func(n int64) bool { return n == 1 })
+		}},
 		{"waitDMLJobState", func() error { return env.waitDMLJobState(t.Context(), "", jid, "SUCCEEDED") }},
 		{"waitDMLJobStateFenced", func() error { return env.waitDMLJobStateFenced(t.Context(), "tenant-0", "tok", jid, "SUCCEEDED") }},
 	} {

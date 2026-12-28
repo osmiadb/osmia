@@ -151,12 +151,6 @@ func (e *jobEnv) execTenantTxSteps(ctx context.Context, tenantID string, steps [
 	}, txReq, e.opRec, true)
 }
 
-func (e *jobEnv) waitInt64Equal(ctx context.Context, tenantID, sqlText string, want int64) error {
-	return e.waitInt64Until(ctx, tenantID, sqlText, fmt.Sprintf("%d", want), func(got int64) bool {
-		return got == want
-	})
-}
-
 func (e *jobEnv) waitInt64Until(ctx context.Context, tenantID, sqlText, want string, match func(int64) bool) error {
 	req := &osmiav1.QueryRequest{Sql: sqlText}
 	if tenantID != "" {

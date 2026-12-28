@@ -1,7 +1,9 @@
 // Package jobcheck verifies OP-1 and JB-1 through JB-4 over raw per-shard
 // commit streams (including catalog-sync entries captured before epoch
 // filtering), explicit stop-barrier acknowledgments, and interactive
-// read-vs-backfill observations.
+// read-vs-backfill observations. It reports TX-5 for a tenant type that does
+// not fit the tenant layout, and for a schema change in progress that does not
+// fit its pending DDL.
 //
 // Invariants:
 //   - JB-1: On SUCCEEDED, a DML job's committed chunk intervals cover its full
@@ -35,5 +37,13 @@
 //     until every owning shard has committed CursorBucketDone through
 //     keyspace.BucketCount-1. Concurrent backfill row rewrites never trigger
 //     TX_CONFLICT on interactive readers.
+//   - TX-5: A name entry of the public namespace for a type of
+//     sqlmodel.TenantTypes gives the object ID that Input.Layout gives that
+//     type (the base of the layout plus the position of the type).
+//     PendingExceptionsOf and PendingExceptionsWithProgress require each
+//     non-public index, unique constraint, CHECK constraint, link, column, and
+//     delete hook of a table to have a PendingDDL. When they check job records,
+//     each PendingDDL also has a job record that is RUNNING or PAUSED and that
+//     agrees with its header on StopSeq and on whether it is paused.
 //   - This package imports only checkcore of test/harness/check.
 package jobcheck

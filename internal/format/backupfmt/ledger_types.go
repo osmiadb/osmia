@@ -483,15 +483,43 @@ type BackupSource struct {
 	Cut        Cut
 }
 
+// LocalHistoryState is a sealed description of what a data directory knows
+// about one destination: KnownLog or OpenStart.
+type LocalHistoryState interface {
+	isLocalHistoryState()
+}
+
+// KnownLog describes a destination whose log item 1 is known to this data
+// directory.
+type KnownLog struct {
+	DestinationID DestinationID
+	LastItem      KnownItem
+	LastCommit    opt.Val[CommitRef]
+	SentCommitIDs []CommitID
+}
+
+// MaxSentItemIDs bounds OpenStart.SentItemIDs.
+const MaxSentItemIDs = 64
+
+// OpenStart is log item 1 that a data directory wants to make at a destination,
+// as long as it does not know the result of its creates. Identity names the
+// history with which the log begins.
+type OpenStart struct {
+	Identity ids.DatabaseHistory
+	// SentItemIDs holds the ID of each create of log item 1 that was sent, the
+	// last one at the end. Each ID is durable before its create is sent, and is
+	// sent only once. A record has an OpenStart only with at least one ID.
+	SentItemIDs []ItemID
+}
+
+func (KnownLog) isLocalHistoryState()  {}
+func (OpenStart) isLocalHistoryState() {}
+
 // LocalHistory holds what a data directory knows about its history at one
 // destination.
 type LocalHistory struct {
-	URL           string
-	DestinationID opt.Val[DestinationID]
-	LastItem      opt.Val[KnownItem]
-	PendingItem   opt.Val[StartItem]
-	LastCommit    opt.Val[CommitRef]
-	SentCommitIDs []CommitID
+	URL   string
+	State LocalHistoryState
 }
 
 // BackupRecord holds what a data directory knows about the destinations it

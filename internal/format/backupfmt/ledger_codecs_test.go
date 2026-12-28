@@ -554,12 +554,19 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 	rec := backupfmt.BackupRecord{
 		Version: backupfmt.BackupRecordVersion,
 		Histories: []backupfmt.LocalHistory{{
-			URL:           "file:///backup",
-			DestinationID: opt.Some(backupfmt.DestinationIDOf(items[0].ItemID())),
-			LastItem:      opt.Some(backupfmt.KnownItem{Index: 1, Item: items[0]}),
-			PendingItem:   opt.Some(items[1].(backupfmt.StartItem)),
-			LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 2, ID: cid1}),
-			SentCommitIDs: []backupfmt.CommitID{cid1},
+			URL: "file:///backup",
+			State: backupfmt.KnownLog{
+				DestinationID: backupfmt.DestinationIDOf(items[0].ItemID()),
+				LastItem:      backupfmt.KnownItem{Index: 1, Item: items[0]},
+				LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 2, ID: cid1}),
+				SentCommitIDs: []backupfmt.CommitID{cid1},
+			},
+		}, {
+			URL: "file:///sent",
+			State: backupfmt.OpenStart{
+				Identity:    items[1].ItemIdentity(),
+				SentItemIDs: []backupfmt.ItemID{items[1].ItemID(), items[0].ItemID()},
+			},
 		}},
 		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h2, Cut: cut}),
 	}
@@ -628,6 +635,48 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 			},
 			RetentionNanos: new(int64(100)),
 		}
+	}
+	validOpenStart := func() *internalv1.OpenStart {
+		return &internalv1.OpenStart{DatabaseId: dbBytes[:], Number: 1, HistoryId: h1Bytes[:], SentItemIds: [][]byte{idBytes[:]}}
+	}
+	sentItemIDs := func(n int) [][]byte {
+		out := make([][]byte, n)
+		for i := range out {
+			b := testItemID(t, byte(i+1)).Bytes()
+			out[i] = b[:]
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		mut     func(*internalv1.LocalHistory)
+		wantErr bool
+	}{
+		"valid":                {mut: func(*internalv1.LocalHistory) {}},
+		"nothing sent":         {mut: func(m *internalv1.LocalHistory) { m.OpenStart.SentItemIds = nil }, wantErr: true},
+		"64 sent IDs":          {mut: func(m *internalv1.LocalHistory) { m.OpenStart.SentItemIds = sentItemIDs(64) }},
+		"65 sent IDs":          {mut: func(m *internalv1.LocalHistory) { m.OpenStart.SentItemIds = sentItemIDs(65) }, wantErr: true},
+		"the same ID twice":    {mut: func(m *internalv1.LocalHistory) { m.OpenStart.SentItemIds = [][]byte{idBytes[:], idBytes[:]} }, wantErr: true},
+		"short sent ID":        {mut: func(m *internalv1.LocalHistory) { m.OpenStart.SentItemIds = [][]byte{idBytes[:15]} }, wantErr: true},
+		"zero sent ID":         {mut: func(m *internalv1.LocalHistory) { m.OpenStart.SentItemIds = [][]byte{make([]byte, 16)} }, wantErr: true},
+		"missing database_id":  {mut: func(m *internalv1.LocalHistory) { m.OpenStart.DatabaseId = nil }, wantErr: true},
+		"missing number":       {mut: func(m *internalv1.LocalHistory) { m.OpenStart.Number = 0 }, wantErr: true},
+		"missing history_id":   {mut: func(m *internalv1.LocalHistory) { m.OpenStart.HistoryId = nil }, wantErr: true},
+		"no start and no item": {mut: func(m *internalv1.LocalHistory) { m.OpenStart = nil }, wantErr: true},
+		"beside a last item": {mut: func(m *internalv1.LocalHistory) {
+			m.DestinationId, m.LastItem = idBytes[:], &internalv1.KnownItem{Index: 1, Item: validStart()}
+		}, wantErr: true},
+		"with a destination_id": {mut: func(m *internalv1.LocalHistory) { m.DestinationId = idBytes[:] }, wantErr: true},
+		"with a last commit":    {mut: func(m *internalv1.LocalHistory) { m.LastCommit = &internalv1.CommitRef{Seq: 1, Id: cid[:]} }, wantErr: true},
+		"with a sent commit ID": {mut: func(m *internalv1.LocalHistory) { m.SentCommitIds = [][]byte{cid[:]} }, wantErr: true},
+	} {
+		t.Run("open_start/"+name, func(t *testing.T) {
+			m := &internalv1.LocalHistory{Url: "file:///a", OpenStart: validOpenStart()}
+			tc.mut(m)
+			_, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{Version: 1, Histories: []*internalv1.LocalHistory{m}}))
+			if (err != nil) != tc.wantErr {
+				t.Errorf("DecodeBackupRecord = %v, want an error: %t", err, tc.wantErr)
+			}
+		})
 	}
 	for name, mut := range map[string]func(*internalv1.LogItem){
 		"missing version":      func(m *internalv1.LogItem) { m.Version = 0 },
@@ -906,7 +955,7 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		}
 	})
 
-	// BackupRecord validation: version required; pending item cannot be a CloseItem; empty URL rejected.
+	// BackupRecord validation: version required; empty URL rejected.
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{})); err == nil {
 		t.Error("DecodeBackupRecord accepted missing version")
 	}
@@ -915,13 +964,7 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
 		Version:   1,
-		Histories: []*internalv1.LocalHistory{{Url: "file:///a", PendingItem: validClose()}},
-	})); err == nil {
-		t.Error("DecodeBackupRecord accepted CloseItem as pending item")
-	}
-	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
-		Version:   1,
-		Histories: []*internalv1.LocalHistory{{Url: ""}},
+		Histories: []*internalv1.LocalHistory{{Url: "", OpenStart: validOpenStart()}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted empty URL")
 	}
@@ -946,13 +989,13 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
 		Version:   1,
-		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: make([]byte, backupfmt.DestinationIDSize)}},
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: make([]byte, backupfmt.DestinationIDSize), LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted zero destination_id")
 	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
 		Version:   1,
-		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: idBytes[:15]}},
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: idBytes[:15], LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted short destination_id")
 	}
@@ -971,15 +1014,45 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted item 2 without destination_id")
 	}
-	later.Histories[0].DestinationID = opt.None[backupfmt.DestinationID]()
+	laterKL := later.Histories[0].State.(backupfmt.KnownLog)
+	laterKL.DestinationID = backupfmt.DestinationID{}
+	later.Histories[0].State = laterKL
 	if _, err := backupfmt.EncodeBackupRecord(later); err == nil {
 		t.Error("EncodeBackupRecord accepted item 2 without destination_id")
 	}
+	if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Version:   backupfmt.BackupRecordVersion,
+		Histories: []backupfmt.LocalHistory{{URL: "file:///a"}},
+	}); err == nil {
+		t.Error("EncodeBackupRecord accepted nil local history state")
+	}
 	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
 		Version:   1,
-		Histories: []*internalv1.LocalHistory{{Url: "file:///a", LastCommit: &internalv1.CommitRef{Seq: 0, Id: cid[:]}}},
+		Histories: []*internalv1.LocalHistory{{Url: "file:///a", DestinationId: otherIDBytes[:], LastItem: &internalv1.KnownItem{Index: 2, Item: validClose()}, LastCommit: &internalv1.CommitRef{Seq: 0, Id: cid[:]}}},
 	})); err == nil {
 		t.Error("DecodeBackupRecord accepted last commit seq 0")
+	}
+	full := backupfmt.OpenStart{Identity: testIdentity(t, dbID, 1, 1)}
+	for i := range backupfmt.MaxSentItemIDs + 1 {
+		full.SentItemIDs = append(full.SentItemIDs, testItemID(t, byte(i+1)))
+	}
+	if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Version:   backupfmt.BackupRecordVersion,
+		Histories: []backupfmt.LocalHistory{{URL: "file:///a", State: full}},
+	}); err == nil {
+		t.Error("EncodeBackupRecord accepted 65 sent item IDs")
+	}
+	for name, open := range map[string]backupfmt.OpenStart{
+		"no sent item ID":     {Identity: testIdentity(t, dbID, 1, 1)},
+		"a zero sent item ID": {Identity: testIdentity(t, dbID, 1, 1), SentItemIDs: []backupfmt.ItemID{{}}},
+		"a zero identity":     {SentItemIDs: []backupfmt.ItemID{testItemID(t, 1)}},
+	} {
+		if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+			Version:   backupfmt.BackupRecordVersion,
+			Histories: []backupfmt.LocalHistory{{URL: "file:///a", State: open}},
+		}); err == nil {
+			t.Errorf("EncodeBackupRecord accepted an open start with %s", name)
+		}
 	}
 	if _, err := backupfmt.EncodeLogItem(nil); err == nil {
 		t.Error("EncodeLogItem(nil) succeeded")

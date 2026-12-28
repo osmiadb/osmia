@@ -232,6 +232,7 @@ func FuzzParseObjectKey(f *testing.F) {
 		f.Add(key.String())
 	}
 	seed(backupfmt.MarkerKey(), nil)
+	seed(backupfmt.CreateCheckKey(), nil)
 	seed(backupfmt.WatermarksKey(writerID))
 	seed(backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("obj"))))
 	seed(backupfmt.BaseManifestKey("shard_1", 10, backupfmt.MaxBaseGen))

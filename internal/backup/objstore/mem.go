@@ -78,6 +78,11 @@ func (m *Mem) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []
 	return nil
 }
 
+// PutExclusiveOnce is PutExclusive, which sends nothing again.
+func (m *Mem) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return m.PutExclusive(ctx, key, data)
+}
+
 func (m *Mem) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return storeErr(OpPut, opt.Some(key), opt.None[int](), err)

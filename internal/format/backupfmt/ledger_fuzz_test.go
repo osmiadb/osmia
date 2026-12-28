@@ -180,11 +180,18 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 	b, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
 		Version: backupfmt.BackupRecordVersion,
 		Histories: []backupfmt.LocalHistory{{
-			URL:           "file:///b",
-			DestinationID: opt.Some(backupfmt.DestinationIDOf(st.ID)),
-			LastItem:      opt.Some(backupfmt.KnownItem{Index: 1, Item: st}),
-			PendingItem:   opt.Some(st),
-			LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
+			URL: "file:///b",
+			State: backupfmt.KnownLog{
+				DestinationID: backupfmt.DestinationIDOf(st.ID),
+				LastItem:      backupfmt.KnownItem{Index: 1, Item: st},
+				LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
+			},
+		}, {
+			URL: "file:///c",
+			State: backupfmt.OpenStart{
+				Identity:    dh,
+				SentItemIDs: []backupfmt.ItemID{st.ID, testItemID(f, 2)},
+			},
 		}},
 		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
 	})

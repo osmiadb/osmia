@@ -16,7 +16,7 @@ func checkNetworkFault(op Op, key opt.Val[backupfmt.ObjectKey]) error {
 		return storeErr(op, key, opt.None[int](), ErrUnreachable)
 	}
 	if op == OpPutExclusive && testport.Fault(testport.Network, testport.BackupDestinationConflict409) {
-		return storeErr(op, key, opt.Some(http.StatusConflict), ErrAlreadyExists)
+		return storeErr(op, key, opt.Some(http.StatusConflict), ErrConflict)
 	}
 	return nil
 }
@@ -48,6 +48,13 @@ func (f *Fault) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data 
 		return err
 	}
 	return f.inner.PutExclusive(ctx, key, data)
+}
+
+func (f *Fault) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if err := f.check(OpPutExclusive, opt.Some(key)); err != nil {
+		return err
+	}
+	return f.inner.PutExclusiveOnce(ctx, key, data)
 }
 
 func (f *Fault) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {

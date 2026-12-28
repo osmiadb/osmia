@@ -115,6 +115,10 @@ func (f *fileStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, d
 	return nil
 }
 
+func (f *fileStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return f.PutExclusive(ctx, key, data)
+}
+
 func (f *fileStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return storeErr(OpPut, opt.Some(key), opt.None[int](), err)

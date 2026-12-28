@@ -148,8 +148,8 @@ func TestObjstoreFaultWrapperAndTestports(t *testing.T) {
 	testport.SetFault(testport.Network, testport.BackupDestinationConflict409, true)
 	defer testport.SetFault(testport.Network, testport.BackupDestinationConflict409, false)
 	err := base.PutExclusive(t.Context(), marker, []byte("x"))
-	if !errors.Is(err, objstore.ErrAlreadyExists) {
-		t.Fatalf("testport BackupDestinationConflict409 PutExclusive = %v, want ErrAlreadyExists", err)
+	if !errors.Is(err, objstore.ErrConflict) || errors.Is(err, objstore.ErrAlreadyExists) {
+		t.Fatalf("testport BackupDestinationConflict409 PutExclusive = %v, want ErrConflict", err)
 	}
 	se, ok := errors.AsType[*objstore.StoreError](err)
 	if !ok {

@@ -75,6 +75,7 @@ func MultipartPartSize(size int64) (int64, error) {
 // Sentinel errors wrapped by StoreError.
 var (
 	ErrAlreadyExists                = errors.New("backup object already exists")
+	ErrConflict                     = errors.New("another request for the backup object ran at the same time")
 	ErrNotFound                     = errors.New("backup object not found")
 	ErrBucketNotFound               = errors.New("backup bucket not found")
 	ErrConditionalCreateUnsupported = errors.New("backup destination does not support conditional create")
@@ -221,9 +222,18 @@ type Reader interface {
 // ErrNotFound nor ErrAlreadyExists. ListUploadedParts, ListIncomplete, and
 // ListIncompletePage do not promise this: CompleteMultipart checks each part
 // again, and an unfinished upload is only ever aborted.
+//
+// ErrConflict of PutExclusive does not say whether the object exists.
+//
+// A create can reach the destination after PutExclusive returned an error.
+// PutExclusive can also send its request again after a failure, so the request
+// can reach the destination twice, and the second time after the object of the
+// first one was deleted. PutExclusiveOnce is the same create, but it sends its
+// request at most once.
 type Store interface {
 	Reader
 	PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
+	PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
 	Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 	Delete(ctx context.Context, key backupfmt.ObjectKey) error

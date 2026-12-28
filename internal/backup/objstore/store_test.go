@@ -105,6 +105,21 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 		t.Fatalf("Get marker = %q, %v; want first", got, err)
 	}
 
+	// PutExclusiveOnce is the same create.
+	once := testWalKey(t, "meta", 90, 99)
+	if err := st.PutExclusiveOnce(ctx, marker, []byte("second")); !errors.Is(err, objstore.ErrAlreadyExists) {
+		t.Fatalf("PutExclusiveOnce of an object that exists = %v, want ErrAlreadyExists", err)
+	}
+	if err := st.PutExclusiveOnce(ctx, once, []byte("once")); err != nil {
+		t.Fatalf("PutExclusiveOnce: %v", err)
+	}
+	if got, err := st.Get(ctx, once); err != nil || string(got) != "once" {
+		t.Fatalf("Get after PutExclusiveOnce = %q, %v; want once", got, err)
+	}
+	if err := st.Delete(ctx, once); err != nil {
+		t.Fatal(err)
+	}
+
 	// Put replaces existing objects and GetRange reads the 32-byte envelope header.
 	var dbIDBytes [16]byte
 	dbIDBytes[0] = 0x42

@@ -108,6 +108,14 @@ func (s *s3Store) stripPrefix(full string) (backupfmt.ObjectKey, bool) {
 }
 
 func (s *s3Store) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return s.putExclusive(ctx, key, data)
+}
+
+func (s *s3Store) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return s.putExclusive(ctx, key, data, func(o *s3.Options) { o.Retryer = aws.NopRetryer{} })
+}
+
+func (s *s3Store) putExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte, optFns ...func(*s3.Options)) error {
 	if err := validateKey(OpPutExclusive, key); err != nil {
 		return err
 	}
@@ -123,7 +131,7 @@ func (s *s3Store) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, dat
 		Body:          bytes.NewReader(data),
 		ContentLength: new(int64(len(data))),
 		IfNoneMatch:   new("*"),
-	})
+	}, optFns...)
 	if err != nil {
 		return classifyPutExclusiveError(opt.Some(key), err)
 	}
@@ -637,8 +645,10 @@ func classifyPutExclusiveError(key opt.Val[backupfmt.ObjectKey], err error) erro
 	}
 	if status, hasStatus := httpStatusCode(err); hasStatus {
 		switch status {
-		case http.StatusPreconditionFailed, http.StatusConflict:
+		case http.StatusPreconditionFailed:
 			return storeErr(OpPutExclusive, key, opt.Some(status), ErrAlreadyExists)
+		case http.StatusConflict:
+			return storeErr(OpPutExclusive, key, opt.Some(status), ErrConflict)
 		case http.StatusNotImplemented, http.StatusMethodNotAllowed:
 			return storeErr(OpPutExclusive, key, opt.Some(status), ErrConditionalCreateUnsupported)
 		case http.StatusBadRequest:

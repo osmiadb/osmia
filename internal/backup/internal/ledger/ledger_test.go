@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,18 +70,66 @@ func itemID(t *testing.T, b byte) backupfmt.ItemID {
 
 var now = time.Unix(1, 0)
 
-func openLedger(t *testing.T, store objstore.Store, d *dir, own ids.DatabaseHistory, url string) (*Ledger, error) {
+// sentStarts is the store of every Ledger in these tests. It fails the test when
+// a Ledger sends log item 1 with a create that can repeat, with an ID that is
+// not in its record, or with an ID that any Ledger of any test sent before.
+type sentStarts struct {
+	objstore.Store
+	t     *testing.T
+	local Local
+}
+
+var sentStartIDs = map[backupfmt.ItemID]bool{}
+
+func (s sentStarts) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if key == backupfmt.FirstItemKey() {
+		s.t.Error("log item 1 went out with PutExclusive, which can send it again")
+	}
+	return s.Store.PutExclusive(ctx, key, data)
+}
+
+func (s sentStarts) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if key != backupfmt.FirstItemKey() {
+		s.t.Errorf("%s went out with PutExclusiveOnce, which gives up at the first failure", key)
+	}
+	id := itemIn(s.t, data).ItemID()
+	rec, err := LoadRecord(s.local)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if len(rec.Histories) == 0 {
+		s.t.Errorf("log item 1 went out with the ID %s, and the record has no entry", id)
+	} else if open, ok := rec.Histories[0].State.(backupfmt.OpenStart); !ok || !slices.Contains(open.SentItemIDs, id) {
+		s.t.Errorf("log item 1 went out with the ID %s, and the record does not have it: %+v", id, rec.Histories[0].State)
+	}
+	if sentStartIDs[id] {
+		s.t.Errorf("log item 1 went out twice with the ID %s", id)
+	}
+	sentStartIDs[id] = true
+	return s.Store.PutExclusiveOnce(ctx, key, data)
+}
+
+// itemIn returns the log item in the bytes of an object.
+func itemIn(t *testing.T, data []byte) backupfmt.Item {
 	t.Helper()
-	l := New(store, d, url)
-	ok, err := l.Load()
+	_, payload, err := backupfmt.DecodeEnvelope(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ok {
-		if err := l.Begin(own, now); err != nil {
-			t.Fatal(err)
-		}
+	it, err := backupfmt.DecodeLogItem(payload)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return it
+}
+
+func newLedger(t *testing.T, store objstore.Store, local Local, url string) *Ledger {
+	return New(sentStarts{store, t, local}, local, url)
+}
+
+func openLedger(t *testing.T, store objstore.Store, d *dir, own ids.DatabaseHistory, url string) (*Ledger, error) {
+	t.Helper()
+	l := newLedger(t, store, d, url)
 	return l, l.Boot(t.Context(), own, now)
 }
 
@@ -300,8 +349,8 @@ func TestAServerThatDiesAgainAndAgainStarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(rec.Histories[0].SentCommitIDs); got != 4 {
-		t.Fatalf("retained %d sent commit IDs, want 4", got)
+	if kl, ok := rec.Histories[0].State.(backupfmt.KnownLog); !ok || len(kl.SentCommitIDs) != 4 {
+		t.Fatalf("retained sent commit IDs = %#v, want 4", rec.Histories[0].State)
 	}
 	// Deliver the very first delayed boot commit.
 	l = mustOpen(t, &arrives{Store: store, items: delayed[:1]}, d, own)
@@ -311,8 +360,8 @@ func TestAServerThatDiesAgainAndAgainStarts(t *testing.T) {
 	if boot, hasBoot := l.BootSeq(); !hasBoot || boot != 4 {
 		t.Fatalf("boot=(%d,%t), want (4,true)", boot, hasBoot)
 	}
-	if cur, ok := l.cur(); !ok || len(cur.SentCommitIDs) != 0 {
-		t.Fatalf("in-memory sent commit IDs after boot = %v, want empty", cur.SentCommitIDs)
+	if kl, ok := l.knownLog(); !ok || len(kl.SentCommitIDs) != 0 {
+		t.Fatalf("in-memory sent commit IDs after boot = %v, want empty", kl.SentCommitIDs)
 	}
 	commit(t, l, 2)
 	rec, err = LoadRecord(d)
@@ -320,11 +369,11 @@ func TestAServerThatDiesAgainAndAgainStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// On disk, only the ID of commit 5 remains; none of the 4 delayed IDs remain.
-	if got := len(rec.Histories[0].SentCommitIDs); got != 1 {
-		t.Fatalf("retained %d sent commit IDs on disk after commit, want 1", got)
+	if kl, ok := rec.Histories[0].State.(backupfmt.KnownLog); !ok || len(kl.SentCommitIDs) != 1 {
+		t.Fatalf("retained sent commit IDs on disk after commit = %#v, want 1", rec.Histories[0].State)
 	}
-	if cur, ok := l.cur(); !ok || len(cur.SentCommitIDs) != 0 {
-		t.Fatalf("in-memory sent commit IDs after commit = %v, want empty", cur.SentCommitIDs)
+	if kl, ok := l.knownLog(); !ok || len(kl.SentCommitIDs) != 0 {
+		t.Fatalf("in-memory sent commit IDs after commit = %v, want empty", kl.SentCommitIDs)
 	}
 }
 
@@ -459,7 +508,7 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 		}, "test://y", own, isOtherWriter},
 		"empty mount point": {func(*testing.T, *objstore.Mem, *dir) *objstore.Mem { return objstore.NewMem() }, "test://x", own, isLost},
 		"missing log item 2 while log item 1 exists": {func(t *testing.T, store *objstore.Mem, d *dir) *objstore.Mem {
-			l := New(store, d, "test://x")
+			l := newLedger(t, store, d, "test://x")
 			if err := l.Boot(t.Context(), own, now); err != nil {
 				t.Fatal(err)
 			}
@@ -474,7 +523,7 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			return store
 		}, "test://x", own, isLost},
 		"missing log item 1 while log item 2 exists": {func(t *testing.T, store *objstore.Mem, d *dir) *objstore.Mem {
-			l := New(store, d, "test://x")
+			l := newLedger(t, store, d, "test://x")
 			if err := l.Boot(t.Context(), own, now); err != nil {
 				t.Fatal(err)
 			}
@@ -535,7 +584,11 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			commit(t, l, 1)
 			commit(t, l, 2)
 			at := tc.change(t, store, d)
-			before := countObjects(t, at)
+			// A probe of the refused start would make this object again.
+			if err := at.Delete(t.Context(), backupfmt.CreateCheckKey()); err != nil {
+				t.Fatal(err)
+			}
+			before, record := countObjects(t, at), bytes.Clone(d.data)
 			l, err := openLedger(t, at, d, tc.own, tc.url)
 			if err == nil || !tc.want(err) {
 				t.Fatalf("start returned %T: %v", err, err)
@@ -549,6 +602,9 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			}
 			if after := countObjects(t, at); after != before {
 				t.Errorf("refused start wrote %d objects", after-before)
+			}
+			if !sameRecord(d, record) {
+				t.Error("refused start changed the record")
 			}
 		})
 	}
@@ -662,6 +718,10 @@ func (o *overwriteStore) PutExclusive(ctx context.Context, key backupfmt.ObjectK
 	return o.Put(ctx, key, data)
 }
 
+func (o *overwriteStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return o.Put(ctx, key, data)
+}
+
 // TestConditionalCreateUnsupportedRefused verifies rule 4 refuses a
 // destination that ignores conditional create, including when it is our own.
 func TestConditionalCreateUnsupportedRefused(t *testing.T) {
@@ -679,13 +739,22 @@ type beforePutItemStore struct {
 	hook func(key backupfmt.ObjectKey)
 }
 
-func (b *beforePutItemStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+func (b *beforePutItemStore) run(key backupfmt.ObjectKey) {
 	if _, ok := backupfmt.ParseLogItemKey(key); ok && b.hook != nil {
 		h := b.hook
 		b.hook = nil
 		h(key)
 	}
+}
+
+func (b *beforePutItemStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	b.run(key)
 	return b.Store.PutExclusive(ctx, key, data)
+}
+
+func (b *beforePutItemStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	b.run(key)
+	return b.Store.PutExclusiveOnce(ctx, key, data)
 }
 
 // TestConcurrentCloseMonotonicAndRetention checks both orders of concurrent
@@ -801,7 +870,7 @@ func TestConcurrentCloseMonotonicAndRetention(t *testing.T) {
 func TestSameContentGetsUniqueNames(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	sum := sha256.Sum256([]byte("same"))
-	unbooted := New(store, d, "test://x")
+	unbooted := newLedger(t, store, d, "test://x")
 	if _, err := unbooted.NewFile("meta", sum); err == nil {
 		t.Error("NewFile succeeded before Boot")
 	}
@@ -888,7 +957,7 @@ func TestLookProves(t *testing.T) {
 		t.Errorf("proved = (%d,%t) after Look, want (2,true)", p, ok)
 	}
 	commit(t, l, 2)
-	twin := New(store, &dir{data: d.data}, "test://x")
+	twin := newLedger(t, store, &dir{data: d.data}, "test://x")
 	if err := twin.Boot(t.Context(), own, now); err != nil {
 		t.Fatal(err)
 	}
@@ -979,7 +1048,7 @@ func TestSettleConflictOnFreeNameIsRetryable(t *testing.T) {
 		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 		l := mustOpen(t, store, d, own)
 		phantom := &phantomExistsStore{Store: store, active: true}
-		l.store = phantom
+		l.store = sentStarts{phantom, t, l.local}
 		err := l.Commit(t.Context(), CommitInput{CutTime: 1})
 		if err == nil {
 			t.Fatal("expected retryable error on conflict")
@@ -1008,10 +1077,64 @@ func TestSettleConflictOnFreeNameIsRetryable(t *testing.T) {
 		if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 			t.Fatal(err)
 		}
-		l.store = &phantomExistsStore{Store: store, active: true}
+		l.store = sentStarts{&phantomExistsStore{Store: store, active: true}, t, l.local}
 		err := l.Commit(t.Context(), CommitInput{CutTime: 1})
 		if _, ok := errors.AsType[*LostError](err); !ok {
 			t.Fatalf("Commit with conflict and deleted log = %T (%v), want *LostError", err, err)
+		}
+	})
+}
+
+// answersConflict answers ErrConflict in the place of ErrAlreadyExists.
+type answersConflict struct{ objstore.Store }
+
+func (s answersConflict) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	err := s.Store.PutExclusive(ctx, key, data)
+	if errors.Is(err, objstore.ErrAlreadyExists) {
+		return objstore.ErrConflict
+	}
+	return err
+}
+
+// TestAConflictIsDecidedByTheObjectThatIsThere: a conflict does not say whether
+// the object exists, so a commit and a Close read the name.
+func TestAConflictIsDecidedByTheObjectThatIsThere(t *testing.T) {
+	setup := func(t *testing.T) (*objstore.Mem, *Ledger, *Ledger) {
+		store := objstore.NewMem()
+		l := mustOpen(t, store, &dir{}, identity(t, 1, 1, 1))
+		commit(t, l, 1)
+		other := *l
+		other.local = &dir{}
+		l.store = sentStarts{answersConflict{store}, t, l.local}
+		return store, l, &other
+	}
+	t.Run("a commit of another writer", func(t *testing.T) {
+		_, l, other := setup(t)
+		commit(t, other, 2)
+		if err := l.Commit(t.Context(), CommitInput{CutTime: 2}); !isOtherWriterErr(err) {
+			t.Fatalf("Commit = %T (%v), want *OtherWriterError", err, err)
+		}
+	})
+	t.Run("the own commit", func(t *testing.T) {
+		store, l, _ := setup(t)
+		l.store = sentStarts{&wire{Store: answersConflict{store}, fate: func(backupfmt.ObjectKey) fate { return answerLost }}, t, l.local}
+		if err := l.Commit(t.Context(), CommitInput{CutTime: 2}); err == nil {
+			t.Fatal("the commit got an answer")
+		}
+		l.store = sentStarts{answersConflict{store}, t, l.local}
+		if err := l.Settle(t.Context()); err != nil {
+			t.Fatalf("Settle = %v", err)
+		}
+		if made, _ := l.Made(); made != 3 {
+			t.Fatalf("made = %d, want 3", made)
+		}
+	})
+	t.Run("a Close of another writer", func(t *testing.T) {
+		_, l, other := setup(t)
+		closeBefore(t, other, 1, 1)
+		closeBefore(t, l, 2, 2)
+		if known, _ := l.Item(); known.Index != 3 {
+			t.Fatalf("the last item is %d, want 3", known.Index)
 		}
 	})
 }
@@ -1044,7 +1167,7 @@ func (r *recordCommitPuts) PutExclusive(ctx context.Context, key backupfmt.Objec
 func TestBootRetryResendsSameCommitBytes(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	recStore := &recordCommitPuts{Store: store, failRemaining: 10, ids: map[backupfmt.CommitID]bool{}}
-	l := New(recStore, d, "test://x")
+	l := newLedger(t, recStore, d, "test://x")
 	for range 10 {
 		if err := l.Boot(t.Context(), own, now); err == nil {
 			t.Fatal("expected error while commit unanswered")
@@ -1054,8 +1177,9 @@ func TestBootRetryResendsSameCommitBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(rec.Histories[0].SentCommitIDs); got != 1 || len(recStore.ids) != 1 || len(recStore.payloads) != 10 {
-		t.Fatalf("sent IDs=%d unique=%d attempts=%d, want 1, 1, 10", got, len(recStore.ids), len(recStore.payloads))
+	kl, ok := rec.Histories[0].State.(backupfmt.KnownLog)
+	if !ok || len(kl.SentCommitIDs) != 1 || len(recStore.ids) != 1 || len(recStore.payloads) != 10 {
+		t.Fatalf("sent IDs=%#v unique=%d attempts=%d, want 1, 1, 10", rec.Histories[0].State, len(recStore.ids), len(recStore.payloads))
 	}
 	for i := 1; i < len(recStore.payloads); i++ {
 		if !bytes.Equal(recStore.payloads[0], recStore.payloads[i]) {
@@ -1077,7 +1201,7 @@ func TestSettleResendsIdenticalBytesAfterFailure(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	recStore := &recordCommitPuts{Store: store, failRemaining: 1, ids: map[backupfmt.CommitID]bool{}}
-	l.store = recStore
+	l.store = sentStarts{recStore, t, l.local}
 	if err := l.Commit(t.Context(), CommitInput{CutTime: 5}); err == nil {
 		t.Fatal("expected unanswered commit error")
 	}
@@ -1199,12 +1323,16 @@ func (c *conflictStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKe
 	return c.Store.PutExclusive(ctx, key, data)
 }
 
+func (c *conflictStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return c.PutExclusive(ctx, key, data)
+}
+
 func TestCloseAndFollowDoNotSpinOnConflict(t *testing.T) {
 	t.Run("close", func(t *testing.T) {
 		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 		l := mustOpen(t, store, d, own)
 		c := &conflictStore{Store: store, items: true, limit: 100}
-		l.store = c
+		l.store = sentStarts{c, t, l.local}
 		p := backupfmt.Place{History: 1, Seq: 1}
 		err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10)
 		if err == nil || errors.Is(err, errConflictProbeGaveUp) || c.n != 1 {
@@ -1221,15 +1349,23 @@ func TestCloseAndFollowDoNotSpinOnConflict(t *testing.T) {
 	})
 }
 
+// lateItemStore holds back each create of a log item and gives no answer to it.
 type lateItemStore struct {
 	objstore.Store
 	key  backupfmt.ObjectKey
 	data []byte
 }
 
-func (s *lateItemStore) PutExclusive(_ context.Context, key backupfmt.ObjectKey, data []byte) error {
+func (s *lateItemStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if _, isItem := backupfmt.ParseLogItemKey(key); !isItem {
+		return s.Store.PutExclusive(ctx, key, data)
+	}
 	s.key, s.data = key, data
 	return errors.New("no answer")
+}
+
+func (s *lateItemStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	return s.PutExclusive(ctx, key, data)
 }
 
 func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
@@ -1271,9 +1407,9 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pendA, ok := recBefore.Histories[0].PendingItem.Get()
-		if !ok {
-			t.Fatal("missing pending item for A")
+		openA, ok := recBefore.Histories[0].State.(backupfmt.OpenStart)
+		if !ok || len(openA.SentItemIDs) != 1 {
+			t.Fatalf("open start for A = %+v (ok=%t), want 1 sent ID", openA, ok)
 		}
 		if _, err := openLedger(t, b, d, own, "test://b"); err != nil {
 			t.Fatal(err)
@@ -1283,8 +1419,8 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 			t.Fatalf("returning to A after unlanded start failed: %v", err)
 		}
 		known, ok := la.Item()
-		if !ok || known.Item.ItemID() != pendA.ID {
-			t.Fatalf("adopted item = %+v (ok=%t), want original pending ID %v", known, ok, pendA.ID)
+		if !ok || known.Item.ItemID() == openA.SentItemIDs[0] || known.Item.ItemIdentity() != own {
+			t.Fatalf("adopted item = %+v (ok=%t), want another ID than %v and the same identity", known, ok, openA.SentItemIDs[0])
 		}
 		rec, err := LoadRecord(d)
 		if err != nil {
@@ -1304,10 +1440,17 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 		if _, err := openLedger(t, b, d, own2, "test://b"); err != nil {
 			t.Fatal(err)
 		}
+		objects, record := countObjects(t, a), bytes.Clone(d.data)
 		if _, err := openLedger(t, a, d, own2, "test://a"); err == nil {
-			t.Fatal("expected error for mismatched pending identity")
+			t.Fatal("expected error for the mismatched identity of the open start")
 		} else if _, ok := errors.AsType[*OtherBranchError](err); !ok {
 			t.Fatalf("err = %T (%v), want *OtherBranchError", err, err)
+		}
+		if n := countObjects(t, a); n != objects {
+			t.Fatalf("refused start left %d objects, want %d", n, objects)
+		}
+		if !bytes.Equal(d.data, record) {
+			t.Fatal("refused start changed the record")
 		}
 	})
 }
@@ -1345,7 +1488,7 @@ func TestCloseWrittenAtIsWriterClock(t *testing.T) {
 
 func TestGettersBeforeAndAfterBootCommitLook(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
-	l := New(store, d, "test://x")
+	l := newLedger(t, store, d, "test://x")
 	if _, ok := l.Item(); ok {
 		t.Error("Item() ok before Boot, want false")
 	}
@@ -1409,10 +1552,6 @@ func (a *afterCommitPutHook) PutExclusive(ctx context.Context, key backupfmt.Obj
 
 func TestBootProvesThroughLook(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
-	l := New(store, d, "test://x")
-	if err := l.Begin(own, now); err != nil {
-		t.Fatal(err)
-	}
 	hooked := &afterCommitPutHook{
 		Store: store,
 		hook: func() {
@@ -1424,8 +1563,7 @@ func TestBootProvesThroughLook(t *testing.T) {
 			})
 		},
 	}
-	l.store = hooked
-	err := l.Boot(t.Context(), own, now)
+	l, err := openLedger(t, hooked, d, own, "test://x")
 	if _, ok := errors.AsType[*OtherWriterError](err); !ok || l.Booted() {
 		t.Fatalf("Boot with closed boot commit = %T (%v), booted=%t; want *OtherWriterError and false", err, err, l.Booted())
 	}
@@ -1479,25 +1617,6 @@ func TestBootingAgainKeepsBootSeq(t *testing.T) {
 	last, ok := l.Last().Get()
 	if !ok || last.Commit.BootSeq != 1 {
 		t.Fatalf("commit after second Boot = (%+v,%t), want BootSeq 1", last, ok)
-	}
-}
-
-func TestBeginBeforeLoadKeepsRecordedDestinations(t *testing.T) {
-	d, own := &dir{}, identity(t, 1, 1, 1)
-	mustOpen(t, objstore.NewMem(), d, own)
-	before, err := LoadRecord(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := New(objstore.NewMem(), d, "test://b").Begin(own, now); err != nil {
-		t.Fatal(err)
-	}
-	after, err := LoadRecord(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after.Histories) != 2 || !reflect.DeepEqual(after.Histories[1], before.Histories[0]) {
-		t.Fatalf("record after Begin has %d destinations, want the new one before the unchanged old one", len(after.Histories))
 	}
 }
 
@@ -1689,7 +1808,7 @@ func TestCloseRefusesUnbootedAndFuturePlaces(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	commit(t, l, 1)
-	unbooted := New(store, d, "test://x")
+	unbooted := newLedger(t, store, d, "test://x")
 	if _, err := unbooted.Load(); err != nil {
 		t.Fatal(err)
 	}
@@ -1812,7 +1931,7 @@ func TestEmptiedDestinationAndMissingStartAreLost(t *testing.T) {
 	})
 
 	t.Run("check_without_known_item_fails", func(t *testing.T) {
-		if err := New(objstore.NewMem(), &dir{}, "test://x").Check(t.Context()); err == nil {
+		if err := newLedger(t, objstore.NewMem(), &dir{}, "test://x").Check(t.Context()); err == nil {
 			t.Error("Check succeeded with no known item")
 		}
 	})
@@ -1846,6 +1965,11 @@ func (c *countingStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKe
 	return c.Store.PutExclusive(ctx, key, data)
 }
 
+func (c *countingStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	c.writes++
+	return c.Store.PutExclusiveOnce(ctx, key, data)
+}
+
 func (c *countingStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
 	c.writes++
 	return c.Store.Put(ctx, key, data)
@@ -1860,6 +1984,9 @@ func TestRequestCounts(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	cs := &countingStore{Store: store}
 	l := mustOpen(t, cs, d, own)
+	if cs.reads != 7 || cs.writes != 4 {
+		t.Fatalf("boot at a new destination: reads=%d writes=%d, want 7, 4", cs.reads, cs.writes)
+	}
 	st := testBaseState(t, l, 10)
 	if err := l.Commit(t.Context(), CommitInput{CutTime: 10, Restorable: true, NewState: opt.Some(st)}); err != nil {
 		t.Fatal(err)
@@ -1879,6 +2006,13 @@ func TestRequestCounts(t *testing.T) {
 		t.Fatalf("look: reads=%d writes=%d, want 2, 0", cs.reads, cs.writes)
 	}
 	cs.reset()
+	if err := l.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if cs.reads != 2 || cs.writes != 0 {
+		t.Fatalf("check with log/1: reads=%d writes=%d, want 2, 0", cs.reads, cs.writes)
+	}
+	cs.reset()
 	l2, err := openLedger(t, cs, d, own, "test://x")
 	if err != nil {
 		t.Fatal(err)
@@ -1894,6 +2028,13 @@ func TestRequestCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs.reset()
+	if err := l2.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if cs.reads != 3 || cs.writes != 0 {
+		t.Fatalf("check with log/2: reads=%d writes=%d, want 3, 0", cs.reads, cs.writes)
+	}
+	cs.reset()
 	if _, err := openLedger(t, cs, d, own, "test://x"); err != nil {
 		t.Fatal(err)
 	}
@@ -1904,14 +2045,14 @@ func TestRequestCounts(t *testing.T) {
 
 func TestPreFirstCommitCopyRefusedWithoutWrites(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
-	l := New(store, d, "test://x")
-	if err := l.Begin(own, now); err != nil {
+	l := newLedger(t, store, d, "test://x")
+	if _, err := l.Load(); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.choose(t.Context(), own, now); err != nil {
+	if err := l.choose(t.Context(), own); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.follow(t.Context(), own); err != nil {
+	if err := l.claim(t.Context(), own, now); err != nil {
 		t.Fatal(err)
 	}
 	preCopy := &dir{data: bytes.Clone(d.data)}
@@ -2167,7 +2308,7 @@ func TestContentSwitchDropsDestinationState(t *testing.T) {
 		long, short, d := twoDestinations(t, own)
 		m := &mount{Store: short}
 		local := &failingSaveDir{dir: d, down: true}
-		l := New(m, local, "test://short")
+		l := newLedger(t, m, local, "test://short")
 		if err := l.Boot(t.Context(), own, now); !errors.Is(err, errDown) {
 			t.Fatalf("Boot with failing save = %v, want %v", err, errDown)
 		}
@@ -2184,7 +2325,7 @@ func TestContentSwitchDropsDestinationState(t *testing.T) {
 		long, short, d := twoDestinations(t, own)
 		nameHead(t, short, d, own, "test://short", 100)
 		m := &mount{Store: long, failCommit: true}
-		l := New(m, d, "test://long")
+		l := newLedger(t, m, d, "test://long")
 		if err := l.Boot(t.Context(), own, now); !errors.Is(err, errDown) {
 			t.Fatalf("Boot with failing commit = %v, want %v", err, errDown)
 		}
@@ -2225,16 +2366,6 @@ func TestContentSwitchDropsDestinationState(t *testing.T) {
 		}
 		if _, err := openLedger(t, short, d, own, "test://short"); err != nil {
 			t.Fatalf("start on the switched destination: %v", err)
-		}
-	})
-
-	t.Run("begin", func(t *testing.T) {
-		l := mustOpen(t, objstore.NewMem(), &dir{}, own)
-		if err := l.Begin(own, now); err != nil {
-			t.Fatal(err)
-		}
-		if l.Booted() || l.Last().IsSome() {
-			t.Fatalf("after Begin: Booted=%t, Last present=%t, want neither", l.Booted(), l.Last().IsSome())
 		}
 	})
 }

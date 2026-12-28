@@ -1722,6 +1722,83 @@ func (x *CommitRef) GetId() []byte {
 	return nil
 }
 
+// OpenStart is log item 1 of a destination, as long as a data directory does
+// not know the result of its creates. It names the history with which the log
+// begins.
+type OpenStart struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 16-byte database ID.
+	DatabaseId []byte `protobuf:"bytes,1,opt,name=database_id,json=databaseId,proto3" json:"database_id,omitempty"`
+	// The number of the history.
+	Number uint64 `protobuf:"varint,2,opt,name=number,proto3" json:"number,omitempty"`
+	// The ID of the history.
+	HistoryId []byte `protobuf:"bytes,3,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
+	// The ID of each create of log item 1 that was sent, the last one at the end.
+	// Each ID is in here before its create is sent, and is sent only once. There
+	// is at least one, and only the last 64 stay.
+	SentItemIds   [][]byte `protobuf:"bytes,4,rep,name=sent_item_ids,json=sentItemIds,proto3" json:"sent_item_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OpenStart) Reset() {
+	*x = OpenStart{}
+	mi := &file_internal_v1_backup_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenStart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenStart) ProtoMessage() {}
+
+func (x *OpenStart) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenStart.ProtoReflect.Descriptor instead.
+func (*OpenStart) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *OpenStart) GetDatabaseId() []byte {
+	if x != nil {
+		return x.DatabaseId
+	}
+	return nil
+}
+
+func (x *OpenStart) GetNumber() uint64 {
+	if x != nil {
+		return x.Number
+	}
+	return 0
+}
+
+func (x *OpenStart) GetHistoryId() []byte {
+	if x != nil {
+		return x.HistoryId
+	}
+	return nil
+}
+
+func (x *OpenStart) GetSentItemIds() [][]byte {
+	if x != nil {
+		return x.SentItemIds
+	}
+	return nil
+}
+
 // LocalHistory is what a data directory knows about its history at one
 // destination. It is durable before a commit or a start is sent.
 type LocalHistory struct {
@@ -1730,22 +1807,25 @@ type LocalHistory struct {
 	Url string `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
 	// The last item of the log that this data directory knows, and its number.
 	LastItem *KnownItem `protobuf:"bytes,2,opt,name=last_item,json=lastItem,proto3" json:"last_item,omitempty"`
-	// The start at last_item.index + 1 (or 1 when empty) whose answer is not known.
-	PendingItem *LogItem `protobuf:"bytes,3,opt,name=pending_item,json=pendingItem,proto3" json:"pending_item,omitempty"`
 	// The last commit that is known to be at the destination.
 	LastCommit *CommitRef `protobuf:"bytes,4,opt,name=last_commit,json=lastCommit,proto3" json:"last_commit,omitempty"`
 	// The IDs of every commit that was sent with the number after last_commit.seq.
 	SentCommitIds [][]byte `protobuf:"bytes,5,rep,name=sent_commit_ids,json=sentCommitIds,proto3" json:"sent_commit_ids,omitempty"`
-	// The 16-byte ID of log item 1, which names the destination log.
+	// The 16-byte ID of log item 1, which names the destination log. It is set
+	// together with last_item.
 	// Skip: an old binary never reads a BackupRecord written with destination_id.
 	DestinationId []byte `protobuf:"bytes,6,opt,name=destination_id,json=destinationId,proto3" json:"destination_id,omitempty"`
+	// Log item 1 that this data directory wants to make here. It is set exactly
+	// when last_item is not.
+	// Skip: an old binary never reads a BackupRecord written with open_start.
+	OpenStart     *OpenStart `protobuf:"bytes,7,opt,name=open_start,json=openStart,proto3" json:"open_start,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LocalHistory) Reset() {
 	*x = LocalHistory{}
-	mi := &file_internal_v1_backup_proto_msgTypes[21]
+	mi := &file_internal_v1_backup_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1757,7 +1837,7 @@ func (x *LocalHistory) String() string {
 func (*LocalHistory) ProtoMessage() {}
 
 func (x *LocalHistory) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[21]
+	mi := &file_internal_v1_backup_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1770,7 +1850,7 @@ func (x *LocalHistory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocalHistory.ProtoReflect.Descriptor instead.
 func (*LocalHistory) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{21}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *LocalHistory) GetUrl() string {
@@ -1783,13 +1863,6 @@ func (x *LocalHistory) GetUrl() string {
 func (x *LocalHistory) GetLastItem() *KnownItem {
 	if x != nil {
 		return x.LastItem
-	}
-	return nil
-}
-
-func (x *LocalHistory) GetPendingItem() *LogItem {
-	if x != nil {
-		return x.PendingItem
 	}
 	return nil
 }
@@ -1811,6 +1884,13 @@ func (x *LocalHistory) GetSentCommitIds() [][]byte {
 func (x *LocalHistory) GetDestinationId() []byte {
 	if x != nil {
 		return x.DestinationId
+	}
+	return nil
+}
+
+func (x *LocalHistory) GetOpenStart() *OpenStart {
+	if x != nil {
+		return x.OpenStart
 	}
 	return nil
 }
@@ -1962,15 +2042,23 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x04item\x18\x02 \x01(\v2\x14.internal.v1.LogItemR\x04item\"-\n" +
 	"\tCommitRef\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\fR\x02id\"\x96\x02\n" +
+	"\x02id\x18\x02 \x01(\fR\x02id\"\x87\x01\n" +
+	"\tOpenStart\x12\x1f\n" +
+	"\vdatabase_id\x18\x01 \x01(\fR\n" +
+	"databaseId\x12\x16\n" +
+	"\x06number\x18\x02 \x01(\x04R\x06number\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x03 \x01(\fR\thistoryId\x12\"\n" +
+	"\rsent_item_ids\x18\x04 \x03(\fR\vsentItemIds\"\xa8\x02\n" +
 	"\fLocalHistory\x12\x10\n" +
 	"\x03url\x18\x01 \x01(\tR\x03url\x123\n" +
 	"\tlast_item\x18\x02 \x01(\v2\x16.internal.v1.KnownItemR\blastItem\x127\n" +
-	"\fpending_item\x18\x03 \x01(\v2\x14.internal.v1.LogItemR\vpendingItem\x127\n" +
 	"\vlast_commit\x18\x04 \x01(\v2\x16.internal.v1.CommitRefR\n" +
 	"lastCommit\x12&\n" +
 	"\x0fsent_commit_ids\x18\x05 \x03(\fR\rsentCommitIds\x12%\n" +
-	"\x0edestination_id\x18\x06 \x01(\fR\rdestinationId*K\n" +
+	"\x0edestination_id\x18\x06 \x01(\fR\rdestinationId\x125\n" +
+	"\n" +
+	"open_start\x18\a \x01(\v2\x16.internal.v1.OpenStartR\topenStartJ\x04\b\x03\x10\x04R\fpending_item*K\n" +
 	"\aLogKind\x12\x18\n" +
 	"\x14LOG_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eLOG_KIND_START\x10\x01\x12\x12\n" +
@@ -1990,7 +2078,7 @@ func file_internal_v1_backup_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_internal_v1_backup_proto_goTypes = []any{
 	(LogKind)(0),           // 0: internal.v1.LogKind
 	(*Marker)(nil),         // 1: internal.v1.Marker
@@ -2014,7 +2102,8 @@ var file_internal_v1_backup_proto_goTypes = []any{
 	(*BackupSource)(nil),   // 19: internal.v1.BackupSource
 	(*KnownItem)(nil),      // 20: internal.v1.KnownItem
 	(*CommitRef)(nil),      // 21: internal.v1.CommitRef
-	(*LocalHistory)(nil),   // 22: internal.v1.LocalHistory
+	(*OpenStart)(nil),      // 22: internal.v1.OpenStart
+	(*LocalHistory)(nil),   // 23: internal.v1.LocalHistory
 }
 var file_internal_v1_backup_proto_depIdxs = []int32{
 	2,  // 0: internal.v1.BaseManifest.files:type_name -> internal.v1.BaseFile
@@ -2034,14 +2123,14 @@ var file_internal_v1_backup_proto_depIdxs = []int32{
 	12, // 14: internal.v1.LedgerCommit.no_bases:type_name -> internal.v1.NoBases
 	17, // 15: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
 	9,  // 16: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
-	22, // 17: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
+	23, // 17: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
 	19, // 18: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
 	8,  // 19: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
 	11, // 20: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
 	7,  // 21: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
 	20, // 22: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
-	7,  // 23: internal.v1.LocalHistory.pending_item:type_name -> internal.v1.LogItem
-	21, // 24: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
+	21, // 23: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
+	22, // 24: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
 	25, // [25:25] is the sub-list for method output_type
 	25, // [25:25] is the sub-list for method input_type
 	25, // [25:25] is the sub-list for extension type_name
@@ -2075,7 +2164,7 @@ func file_internal_v1_backup_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_backup_proto_rawDesc), len(file_internal_v1_backup_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

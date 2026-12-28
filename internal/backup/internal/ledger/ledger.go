@@ -335,11 +335,7 @@ func New(store objstore.Store, records *RecordStore, url string) *Ledger {
 // Load ensures the record of the data directory is loaded and reports whether
 // it contains at least one destination history.
 func (l *Ledger) Load() (bool, error) {
-	rec, err := l.records.Get()
-	if err != nil {
-		return false, err
-	}
-	return len(rec.Histories) > 0, nil
+	return l.records.HasDestination()
 }
 
 // save makes the active entry of next durable through records, preserving all

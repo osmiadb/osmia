@@ -66,6 +66,16 @@ func (s *RecordStore) Get() (backupfmt.BackupRecord, error) {
 	return cloneBackupRecord(s.rec), nil
 }
 
+// HasDestination loads the record if needed and reports whether it names at
+// least one destination history.
+func (s *RecordStore) HasDestination() (bool, error) {
+	rec, err := s.Get()
+	if err != nil {
+		return false, err
+	}
+	return len(rec.Histories) > 0, nil
+}
+
 // Update calls fn on a deep copy of the record, encodes and durably saves the
 // result, and commits a deep copy to memory only if fn, encoding, and Save all
 // succeed. Callers must not perform network I/O inside fn.

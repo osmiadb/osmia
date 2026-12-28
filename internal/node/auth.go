@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -168,8 +169,13 @@ const (
 // the path of <dir>/admin-token (never the raw token value).
 //
 // dir and <dir>/wal must already exist as directories, so CreateAdminToken
-// never creates missing directories. It opens the node under a stepped
-// background executor so WAL replay stages run while zero autonomous or
+// never creates missing directories. Before opening the node, it checks the
+// data directory's backup record through backup.RecordStore without contacting
+// any destination; if the record names at least one destination, it sets
+// Options.RetainWALUntilShipped so no closed WAL segment is reclaimed, and if
+// the record cannot be read or decoded, it fails without opening the node. It
+// opens the node under a stepped background executor so WAL replay stages run
+// while zero autonomous or
 // maintenance tasks fire, writes and syncs <dir>/admin-token.tmp (0600)
 // before committing the catalog replacement (new token_id, generation 1),
 // prunes the retired token_id from token usage, closes the node and executor
@@ -196,15 +202,20 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 	if err := checkExistingDir(fsys, walDir, "WAL directory"); err != nil {
 		return "", err
 	}
+	hasBackup, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).HasDestination()
+	if err != nil {
+		return "", fmt.Errorf("create admin token: %w", err)
+	}
 	h := halt.New(logging.New(io.Discard, slog.LevelError), func(int) {})
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	n, err := Open(Options{
-		FS:          fsys,
-		Dir:         dir,
-		Clock:       clk,
-		Stop:        h.Stop,
-		Executor:    ex,
-		AuthEnabled: true,
+		FS:                    fsys,
+		Dir:                   dir,
+		Clock:                 clk,
+		Stop:                  h.Stop,
+		Executor:              ex,
+		AuthEnabled:           true,
+		RetainWALUntilShipped: hasBackup,
 	})
 	if err != nil {
 		err = errors.Join(err, ex.Close())

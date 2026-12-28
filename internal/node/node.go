@@ -313,6 +313,10 @@ type Options struct {
 	// Backup configures WAL and base checkpoint shipping to one destination.
 	// When nil, no backup is shipped.
 	Backup *backup.Options
+	// RetainWALUntilShipped retains closed CommitLog segments until shipped
+	// even when Backup is nil, for offline commands that open a data directory
+	// with a backup without contacting the destination.
+	RetainWALUntilShipped bool
 	testOptions
 }
 
@@ -532,7 +536,7 @@ func open(o Options) (*Node, error) {
 			Clock:              o.Clock,
 			Metrics:            o.Metrics,
 			Executor:           o.Executor,
-			RetainUntilShipped: o.Backup != nil,
+			RetainUntilShipped: o.Backup != nil || o.RetainWALUntilShipped,
 			Gate:               walGate,
 		})
 		if err != nil {

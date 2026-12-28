@@ -16,13 +16,14 @@
 //     together in a single immutable attachments snapshot. Leader, Delivery,
 //     and CloneSource return LEADER_UNAVAILABLE until attached.
 //   - Serve drains in order: refuse new requests (conns.Stop), close listener
-//     and drain Serve result, enter phaseStopping, end Clone streams
-//     immediately (conns.EndClones), end Watch streams immediately
-//     (conns.EndWatches), wait for active non-Consume/non-Clone/non-Watch
-//     requests up to StopWait, end Consume streams (conns.EndConsumes), and
-//     run hs.Shutdown (falling back to conns.CloseAfter and hs.Close on
-//     deadline exceeded). Serve never drains Consume credit readers; callers
-//     wait for all active RPC and Consume handlers to return first.
+//     and drain Serve result, enter phaseStopping (recording stoppedAt for
+//     LastSend), end Clone streams immediately (conns.EndClones), end Watch
+//     streams immediately (conns.EndWatches), wait for active
+//     non-Consume/non-Clone/non-Watch requests up to StopWait, end Consume
+//     streams (conns.EndConsumes), and run hs.Shutdown (falling back to
+//     conns.CloseAfter and hs.Close on deadline exceeded). Serve never drains
+//     Consume credit readers; callers wait for all active RPC and Consume
+//     handlers to return first.
 package lifecycle
 
 import (
@@ -38,6 +39,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -131,6 +133,11 @@ const defectServeTwice = "serve_twice"
 // the grace period of 30 seconds of common container platforms.
 const stopWaitLimit = 25 * time.Second
 
+// lastSendLimit is the time after the start of the stop at which the last send
+// of the backup ends. It gives that send at least 3 seconds after
+// stopWaitLimit, and leaves 2 seconds of the grace period to end the process.
+const lastSendLimit = 28 * time.Second
+
 // faultStopWait is the clock fault that makes the wait for the requests in
 // progress after SIGTERM pass its limit at once.
 const faultStopWait = "stop_wait"
@@ -157,6 +164,9 @@ type PhaseGate struct {
 	// returns. Serve then stops serving.
 	bugs        chan error
 	attachments atomic.Pointer[attachments]
+	// stoppedAt is the time on clock.Monotonic at which the stop began, or nil
+	// before that.
+	stoppedAt atomic.Pointer[time.Time]
 }
 
 // NewPhaseGate returns a PhaseGate in phaseStarting.
@@ -307,8 +317,19 @@ func (g *PhaseGate) Halt(ctx context.Context, err error) error {
 }
 
 func (g *PhaseGate) stopping(ctx context.Context) {
+	g.stoppedAt.Store(new(clock.Monotonic()))
 	g.phase.Store(int32(phaseStopping))
 	g.d.Logger.Log(ctx, events.ServerStopping())
+}
+
+// LastSend returns a context for the last send of the backup during a stop. It
+// ends lastSendLimit after the stop began.
+func (g *PhaseGate) LastSend(ctx context.Context) (context.Context, context.CancelFunc) {
+	left := lastSendLimit
+	if at := g.stoppedAt.Load(); at != nil {
+		left -= clock.Monotonic().Sub(*at)
+	}
+	return context.WithTimeout(ctx, left)
 }
 
 // Stopped records that the server finished stopping.

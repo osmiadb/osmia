@@ -1,15 +1,21 @@
 package conformance
 
 import (
+	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func emptyDirContents(t *testing.T, dir string) {
@@ -284,4 +290,324 @@ func TestABackupWithoutCommitsIsQuiet(t *testing.T) {
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("stop = %d, want 0", code)
 	}
+}
+
+func hasMutatingS3Request(reqs []s3fake.RecordedRequest) bool {
+	for _, req := range reqs {
+		if req.Method == http.MethodPut || req.Method == http.MethodDelete || req.Method == http.MethodPost {
+			return true
+		}
+	}
+	return false
+}
+
+func countBaseShardDirs(files map[string][]byte) int {
+	shards := map[string]struct{}{}
+	for k := range files {
+		_, after, ok := strings.Cut(k, "/f/")
+		if !ok {
+			continue
+		}
+		parts := strings.Split(after, "/")
+		if len(parts) >= 3 {
+			shards[parts[1]] = struct{}{}
+		}
+	}
+	return len(shards)
+}
+
+func writeBodyRows(t *testing.T, cl *client, from, to int64, body string) {
+	t.Helper()
+	for i := from; i <= to; i++ {
+		cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO bodies (id, body) VALUES (%d, '%s')", i, body)))
+	}
+}
+
+func restoreBodyCounts(t *testing.T, fromURL string, env []string) map[string]int64 {
+	t.Helper()
+	rdir := filepath.Join(t.TempDir(), "restored")
+	res := runCLI(t, []string{"restore", "--from", fromURL, "--data-dir", rdir}, env, "")
+	if res.code != 0 {
+		t.Fatalf("restore from %s exited %d: %s %s", fromURL, res.code, res.stdout, res.stderr)
+	}
+	s := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", rdir}, nil))
+	defer func() {
+		if code := s.stop(t); code != 0 {
+			t.Errorf("restored server stop = %d, want 0", code)
+		}
+	}()
+	rows := newClient(t, s, entryGRPC).queryNotRecorded(t, "", "SELECT body, COUNT(*) FROM bodies GROUP BY body")
+	counts := map[string]int64{}
+	for _, r := range rows {
+		vs := r.GetValues()
+		counts[vs[0].GetStringValue()] = vs[1].GetInt64Value()
+	}
+	return counts
+}
+
+const (
+	faultBackupBaseHold = "backup_base_hold"
+	createBodiesSQL     = "CREATE TABLE bodies (id INT64, body STRING, PRIMARY KEY (id))"
+)
+
+func TestSIGTERMSendsTheRestOfTheBackup(t *testing.T) {
+	parallel(t)
+
+	t.Run("the destination answers", func(t *testing.T) {
+		bdir := t.TempDir()
+		s, _ := startBackupServer(t, t.TempDir(), "file://"+bdir, nil, nil, false)
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep(createBodiesSQL))
+		writeBodyRows(t, cl, 1, 20, "sent")
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("unexpected backup_behind_at_stop: %v", s.p.logLines())
+		}
+		if got, want := restoreBodyCounts(t, "file://"+bdir, nil), (map[string]int64{"sent": 20}); !maps.Equal(got, want) {
+			t.Fatalf("restored rows = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("the first base did not start", func(t *testing.T) {
+		bdir := t.TempDir()
+		p, ask := startAskedEnv(t, []string{"--listen", listenAnyPort, "--data-dir", t.TempDir(), "--backup-url", "file://" + bdir}, nil)
+		ask(`{"op":"fault","kind":"network","name":"` + faultBackupBaseHold + `","on":true}`)
+		ask(`{"op":"resume"}`)
+		s := awaitServer(t, p)
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep(createBodiesSQL))
+		writeBodyRows(t, cl, 1, 5, "sent")
+		if n := countBaseShardDirs(collectBackupDirFiles(t, bdir)); n != 0 {
+			t.Fatalf("%d shards have base objects before SIGTERM, want 0", n)
+		}
+		if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		ask(`{"op":"fault","kind":"network","name":"` + faultBackupBaseHold + `","on":false}`)
+		if code := s.p.wait(t); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("unexpected backup_behind_at_stop: %v", s.p.logLines())
+		}
+		if got, want := restoreBodyCounts(t, "file://"+bdir, nil), (map[string]int64{"sent": 5}); !maps.Equal(got, want) {
+			t.Fatalf("restored rows = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("the limit of the stop passed", func(t *testing.T) {
+		bdir := t.TempDir()
+		s, ask := startBackupServer(t, t.TempDir(), "file://"+bdir, nil, nil, false)
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep(createBodiesSQL))
+		waitBackupReady(t, cl)
+		writeBodyRows(t, cl, 1, 5, "sent")
+		ask(`{"op":"fault","kind":"clock","name":"stop_wait","on":true}`)
+		ask(`{"op":"fault","kind":"disk","name":"` + faultStall + `","on":true}`)
+		calls := testworkers.Start(1, func(int) error {
+			_, err := cl.send(t.Context(), sqlBatch("INSERT INTO bodies (id, body) VALUES (6, 'unknown')"))
+			if err == nil {
+				return errors.New("the commit at the limit of the stop returned success")
+			}
+			return nil
+		})
+		ask(`{"op":"stalled","kind":"disk","name":"` + faultStall + `"}`)
+		if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := calls.Wait(); err != nil {
+			t.Error(err)
+		}
+		ask(`{"op":"fault","kind":"disk","name":"` + faultStall + `","on":false}`)
+		if code := s.p.wait(t); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("unexpected backup_behind_at_stop: %v", s.p.logLines())
+		}
+		if got := restoreBodyCounts(t, "file://"+bdir, nil); got["sent"] != 5 {
+			t.Fatalf("restored rows = %v, want 5 committed rows", got)
+		}
+	})
+
+	t.Run("the destination does not answer", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "stop", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		dir := t.TempDir()
+		s, _ := startBackupServer(t, dir, "s3://stop/p", nil, s3Env(srv, false), false)
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep(createBodiesSQL))
+		waitBackupReady(t, cl)
+		srv.SetFault(func(*http.Request) s3fake.FaultAction {
+			return s3fake.FaultAction{Status: http.StatusForbidden, Code: "AccessDenied", Message: "denied"}
+		})
+		writeBodyRows(t, cl, 1, 3, "kept")
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if !hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("expected backup_behind_at_stop event: %v", s.p.logLines())
+		}
+		srv.SetFault(nil)
+		s2, _ := startBackupServer(t, dir, "s3://stop/p", nil, s3Env(srv, false), false)
+		if code := s2.stop(t); code != 0 {
+			t.Fatalf("second stop exit code = %d, want 0", code)
+		}
+		if got, want := restoreBodyCounts(t, "s3://stop/p", s3Env(srv, false)), (map[string]int64{"kept": 3}); !maps.Equal(got, want) {
+			t.Fatalf("restored rows = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestSIGTERMWhenBackupAlreadyHalted(t *testing.T) {
+	parallel(t)
+
+	t.Run("HISTORY_CONFLICT", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "halt-conflict", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		srcDir := t.TempDir()
+		copyDir := filepath.Join(t.TempDir(), "copy")
+		t0, err := time.Parse(time.RFC3339, clockStart)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1, ask1 := startBackupServer(t, srcDir, "s3://halt-conflict/p", nil, s3Env(srv, false), true)
+		clk1 := &outboxClock{control: func(r string) { ask1(r) }, ask: ask1, t0: t0, now: t0}
+		cl1 := newClient(t, s1, entryGRPC)
+		cl1.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
+		cl1.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (1, 'orig')"))
+		_, t1 := waitBackupReady(t, cl1)
+		eventually(t, "pending WAL drains", func() bool {
+			return gauge(t, s1, "osmia_backup_pending_wal_bytes") == 0
+		})
+		copyBackupDir(t, srcDir, copyDir)
+
+		s2, ask2 := startBackupServer(t, copyDir, "s3://halt-conflict/p", nil, s3Env(srv, false), true)
+		clk2 := &outboxClock{control: func(r string) { ask2(r) }, ask: ask2, t0: t0, now: t0}
+		cl2 := newClient(t, s2, entryGRPC)
+		clk2.step(2 * time.Second)
+		cl2.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (2, 'copy')"))
+		waitRestorablePast(t, cl2, t1)
+		if code := s2.stop(t); code != 0 {
+			t.Fatalf("s2 stop = %d, want 0", code)
+		}
+
+		cl1.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (3, 'triggers-conflict')"))
+		clk1.step(6 * time.Second)
+		eventually(t, "s1 halts with HISTORY_CONFLICT", func() bool {
+			reason, has := queryNullableString(t, cl1, "backup_halt_reason")
+			return has && reason == "HISTORY_CONFLICT"
+		})
+		cl1.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (4, 'unsent')"))
+		srv.ClearRequests()
+		if code := s1.stop(t); code != 0 {
+			t.Fatalf("s1 stop = %d, want 0", code)
+		}
+		if hasMutatingS3Request(srv.Requests()) {
+			t.Fatalf("unexpected mutating S3 requests after halt + SIGTERM: %v", srv.Requests())
+		}
+		if hasEvent(s1.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("unexpected backup_behind_at_stop after HISTORY_CONFLICT: %v", s1.p.logLines())
+		}
+		if !hasEvent(s1.p.logLines(), "backup_history_conflict") {
+			t.Fatalf("missing backup_history_conflict: %v", s1.p.logLines())
+		}
+		pRestart := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", srcDir, "--backup-url", "s3://halt-conflict/p"}, s3Env(srv, false))
+		if code := pRestart.wait(t); code != 3 {
+			t.Fatalf("restart exit = %d, want 3", code)
+		}
+	})
+
+	t.Run("DESTINATION_MISSING", func(t *testing.T) {
+		bdir := t.TempDir()
+		srcDir := t.TempDir()
+		t0, err := time.Parse(time.RFC3339, clockStart)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, ask := startBackupServer(t, srcDir, "file://"+bdir, nil, nil, true)
+		clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
+		waitBackupReady(t, cl)
+		emptyDirContents(t, bdir)
+		clk.step(6 * time.Second)
+		eventually(t, "server halts with DESTINATION_MISSING", func() bool {
+			reason, has := queryNullableString(t, cl, "backup_halt_reason")
+			return has && reason == "DESTINATION_MISSING"
+		})
+		cl.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (1, 'unsent')"))
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("stop = %d, want 0", code)
+		}
+		if got := collectBackupDirFiles(t, bdir); len(got) != 0 {
+			t.Fatalf("destination received %d files after DESTINATION_MISSING + SIGTERM, want 0", len(got))
+		}
+		if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("unexpected backup_behind_at_stop after DESTINATION_MISSING: %v", s.p.logLines())
+		}
+		if !hasEvent(s.p.logLines(), "backup_destination_missing") {
+			t.Fatalf("missing backup_destination_missing: %v", s.p.logLines())
+		}
+		pRestart := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", srcDir, "--backup-url", "file://" + bdir}, nil)
+		if code := pRestart.wait(t); code != 3 {
+			t.Fatalf("restart exit = %d, want 3", code)
+		}
+	})
+
+	t.Run("DESTINATION_IN_USE", func(t *testing.T) {
+		foreignBdir := t.TempDir()
+		fs, _ := startBackupServer(t, t.TempDir(), "file://"+foreignBdir, nil, nil, false)
+		waitBackupReady(t, newClient(t, fs, entryGRPC))
+		if code := fs.stop(t); code != 0 {
+			t.Fatalf("foreign seed server exit = %d, want 0", code)
+		}
+		foreignFiles := collectBackupDirFiles(t, foreignBdir)
+		if len(foreignFiles) == 0 {
+			t.Fatal("foreign backup directory is empty")
+		}
+		srv := s3fake.New(s3fake.Options{Bucket: "halt-in-use", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+			if r.Header.Get("X-Test-Seed") == "1" {
+				return s3fake.FaultAction{}
+			}
+			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
+		})
+		srcDir := t.TempDir()
+		s, _ := startBackupServer(t, srcDir, "s3://halt-in-use/p", nil, s3Env(srv, false), false)
+		eventually(t, "backup_failing logged at unreachable boot", func() bool {
+			return hasEvent(s.p.logLines(), "backup_failing")
+		})
+		for rel, data := range foreignFiles {
+			seedS3Object(t, srv, "p/"+rel, data)
+		}
+		srv.SetFault(nil)
+		cl := newClient(t, s, entryGRPC)
+		eventually(t, "server halts with DESTINATION_IN_USE", func() bool {
+			reason, has := queryNullableString(t, cl, "backup_halt_reason")
+			return has && reason == "DESTINATION_IN_USE"
+		})
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (1, 'unsent')"))
+		srv.ClearRequests()
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("stop = %d, want 0", code)
+		}
+		if hasMutatingS3Request(srv.Requests()) {
+			t.Fatalf("unexpected mutating S3 requests after halt + SIGTERM: %v", srv.Requests())
+		}
+		if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("unexpected backup_behind_at_stop after DESTINATION_IN_USE: %v", s.p.logLines())
+		}
+		if !hasEvent(s.p.logLines(), "backup_destination_in_use") {
+			t.Fatalf("missing backup_destination_in_use: %v", s.p.logLines())
+		}
+		pRestart := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", srcDir, "--backup-url", "s3://halt-in-use/p"}, s3Env(srv, false))
+		if code := pRestart.wait(t); code != 3 {
+			t.Fatalf("restart exit = %d, want 3", code)
+		}
+	})
 }

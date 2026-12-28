@@ -102,6 +102,9 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 		return server.NewStartupError(fmt.Errorf("listen on %s: %w", d.Config.Listen, err))
 	}
 	srv := server.New(d, reg)
+	if backupOpts != nil {
+		backupOpts.LastSend = srv.LastSend
+	}
 	srv.Start(ln)
 	stallStartup()
 	ex := background.New(background.Options{Clock: d.Clock})

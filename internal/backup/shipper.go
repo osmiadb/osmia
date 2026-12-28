@@ -111,6 +111,8 @@ type Options struct {
 	// credentials.
 	URL       string
 	Retention time.Duration
+	// LastSend bounds the last send of a server that stops. nil sets no bound.
+	LastSend func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // CheckpointFile identifies one file pinned by a HeldCheckpoint.
@@ -179,6 +181,8 @@ type Config struct {
 	// OnFirstLag runs outside Shipper.mu once after the first restorable
 	// commit completes and backup_lag becomes non-NULL.
 	OnFirstLag func()
+	// LastSend bounds SendRest. nil sets no bound.
+	LastSend func(ctx context.Context) (context.Context, context.CancelFunc)
 
 	// Optional overrides for unit tests; zero selects defaults.
 	WALInterval       time.Duration
@@ -303,6 +307,7 @@ type Shipper struct {
 	clk               clock.Clock
 	logger            *logging.Logger
 	onFirstLag        func()
+	lastSend          func(ctx context.Context) (context.Context, context.CancelFunc)
 	walInterval       time.Duration
 	keepaliveInterval time.Duration
 	gcInterval        time.Duration
@@ -381,7 +386,7 @@ func New(cfg Config) (*Shipper, error) {
 	}
 	s := &Shipper{
 		store: cfg.Store, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
-		onFirstLag: cfg.OnFirstLag, led: led,
+		onFirstLag: cfg.OnFirstLag, lastSend: cfg.LastSend, led: led,
 		walInterval:       orDefault(cfg.WALInterval, defaultWALInterval),
 		keepaliveInterval: orDefault(cfg.KeepaliveInterval, small(defaultKeepaliveInterval, smallKeepaliveInterval)),
 		gcInterval:        orDefault(cfg.GCInterval, defaultGCInterval),
@@ -457,6 +462,106 @@ func (s *Shipper) releaseBase() error {
 		return nil
 	}
 	return b.held.Close()
+}
+
+// CloseCutFunc closes a cut, as Host.CloseCut does.
+type CloseCutFunc func(ctx context.Context) (time.Time, error)
+
+// SendRest sends what a restore needs and the destination still lacks, after
+// Close, for a server that stops: the remaining WAL, and a base of each shard
+// that has none or has a WAL gap. When shipping was already permanently halted,
+// SendRest sends nothing, emits no backup_behind_at_stop event, and leaves the
+// halt reason intact. Otherwise it ends when a restorable commit is proved by
+// a look, at the first failure, or when the context of Config.LastSend ends,
+// logging backup_behind_at_stop if anything remains unsent.
+func (s *Shipper) SendRest(ctx context.Context, closeCut CloseCutFunc) error {
+	s.mu.Lock()
+	halted := s.haltReason.IsSome()
+	s.mu.Unlock()
+	if halted {
+		return s.releaseBase()
+	}
+	if s.lastSend != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = s.lastSend(ctx)
+		defer cancel()
+	}
+	err := s.sendRest(ctx, closeCut)
+	cerr := s.releaseBase()
+	if localFailure(err) {
+		return errors.Join(err, cerr)
+	}
+	if reason, _, ok := classifyRefusal(err); ok {
+		s.logRefusal(ctx, reason, err)
+		s.mu.Lock()
+		s.haltReason = opt.Some(reason)
+		s.mu.Unlock()
+	}
+	if err != nil && s.logger != nil {
+		s.logger.Log(ctx, events.BackupBehindAtStop(uint64(max(0, s.host.UnshippedBytes()))))
+	}
+	return cerr
+}
+
+func (s *Shipper) needsBaseAtStop(id ids.ShardID) bool {
+	if hole, hasHole := s.holes[id]; hasHole {
+		return !slices.ContainsFunc(s.uploaded, func(u *uploadedBase) bool {
+			return u.base.ShardID == id && u.base.CheckpointLSN >= hole
+		})
+	}
+	if baseOf(s.led.State(), id).IsSome() {
+		return false
+	}
+	return !slices.ContainsFunc(s.uploaded, func(u *uploadedBase) bool {
+		return u.base.ShardID == id
+	})
+}
+
+func (s *Shipper) sendRest(ctx context.Context, closeCut CloseCutFunc) error {
+	s.pass = nil
+	s.baseQueue = nil
+	if !s.led.Ready() {
+		if err := s.check(ctx); err != nil {
+			return err
+		}
+	}
+	// Round 0 commits the remaining WAL; if unrestorable, missing or
+	// gap-covering bases upload next. Round 1 commits those bases, and round
+	// 2 runs only when an uploaded base (such as an empty shard's base cut
+	// after round 0) waited for round 1's cut time to enter state.
+	for round := range 3 {
+		cut, err := closeCut(ctx)
+		if err != nil {
+			return err
+		}
+		s.startPass(cut, true)
+		for s.pass != nil {
+			if err := s.stepPass(ctx); err != nil {
+				return err
+			}
+		}
+		if last, ok := s.led.Last().Get(); ok && last.Commit.Restorable {
+			return s.look(ctx)
+		}
+		switch round {
+		case 0:
+			s.baseQueue = slices.DeleteFunc(s.host.ShardIDs(), func(id ids.ShardID) bool {
+				return !s.needsBaseAtStop(id)
+			})
+			for len(s.baseQueue) > 0 || s.base != nil {
+				if _, err := s.stepBase(ctx); err != nil {
+					return err
+				}
+			}
+		case 1:
+			if len(s.uploaded) == 0 {
+				return errors.New("the last commit does not have every entry")
+			}
+		case 2:
+			return errors.New("the last commit does not have every entry")
+		}
+	}
+	return errors.New("the last commit does not have every entry")
 }
 
 // Stats returns unshipped WAL bytes, lag, permanent halt reason, current

@@ -356,6 +356,17 @@ func BackupUnrestorableRecovered() Record {
 	return Record{event: "backup_unrestorable_recovered", level: slog.LevelInfo, message: "backup restorable range recovered with a new base checkpoint"}
 }
 
+// BackupBehindAtStop returns a record of the event backup_behind_at_stop, at the level warn.
+//
+// When: The backup destination lacks recent commits or a base checkpoint that a restore needs when the server stops. The data directory has all data. Keep it until the server runs again and sends the rest.
+//
+// Message: "server stops before the backup sent everything".
+//
+// Field backup_pending_wal_bytes (unsigned integer).
+func BackupBehindAtStop(backupPendingWalBytes uint64) Record {
+	return Record{event: "backup_behind_at_stop", level: slog.LevelWarn, message: "server stops before the backup sent everything", fields: []slog.Attr{{Key: "backup_pending_wal_bytes", Value: slog.Uint64Value(backupPendingWalBytes)}}}
+}
+
 // JwksFetchFailing returns a record of the event jwks_fetch_failing, at the level warn.
 //
 // When: Fetching the public keys (JWKS) began to fail. The server keeps verifying with the keys that it has.

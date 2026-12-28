@@ -188,6 +188,12 @@ func (s *Server) Close() error {
 	return s.lc.Close()
 }
 
+// LastSend returns the context that bounds the last send of the backup during
+// the stop that Serve or StopStarting began.
+func (s *Server) LastSend(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.gate.LastSend(ctx)
+}
+
 // Finish runs the post-Serve shutdown sequence: it calls closeNode(err == nil)
 // so a clean stop checkpoints while a self-stop skips checkpointing, waits for
 // Consume credit readers to finish after active handlers return, halts when

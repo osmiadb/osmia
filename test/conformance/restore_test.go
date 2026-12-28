@@ -376,6 +376,55 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
+	// 5b. Directory with only empty lost+found succeeds and preserves lost+found;
+	// a directory with an unfinished restore mark refuses server start (exit 3)
+	// and succeeds when osmia restore runs again.
+	t.Run("restore_into_empty_lost_found_and_recover_mark", func(t *testing.T) {
+		lfDir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(lfDir, "lost+found"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", lfDir}, nil, "")
+		if r.code != 0 {
+			t.Fatalf("restore into empty lost+found exit = %d, stderr = %q", r.code, r.stderr)
+		}
+		if info, err := os.Stat(filepath.Join(lfDir, "lost+found")); err != nil || !info.IsDir() {
+			t.Fatalf("lost+found lost after restore: info=%v err=%v", info, err)
+		}
+		rs, _ := startBackupServer(t, lfDir, "file://"+t.TempDir(), nil, nil, false)
+		rcl := newClient(t, rs, entryGRPC)
+		if got := queryCount(t, rcl, "SELECT count(*) FROM items"); got != 3 {
+			t.Fatalf("count = %d, want 3", got)
+		}
+		if code := rs.stop(t); code != 0 {
+			t.Fatalf("restored server exit = %d, want 0", code)
+		}
+
+		halfDir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(halfDir, "lost+found"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(halfDir, ".osmia-restore-in-progress"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pHalf := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", halfDir}, nil)
+		if code := pHalf.wait(t); code != 3 {
+			t.Fatalf("server start on marked dir exit = %d, want 3", code)
+		}
+		r = runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", halfDir}, nil, "")
+		if r.code != 0 {
+			t.Fatalf("restore retry on marked dir exit = %d, stderr = %q", r.code, r.stderr)
+		}
+		rs2, _ := startBackupServer(t, halfDir, "file://"+t.TempDir(), nil, nil, false)
+		rcl2 := newClient(t, rs2, entryGRPC)
+		if got := queryCount(t, rcl2, "SELECT count(*) FROM items"); got != 3 {
+			t.Fatalf("count after retry = %d, want 3", got)
+		}
+		if code := rs2.stop(t); code != 0 {
+			t.Fatalf("retried server exit = %d, want 0", code)
+		}
+	})
+
 	// 6. Mixed DatabaseIDs rejected with exit 1 listing both IDs.
 	t.Run("reject_mixed_database_ids", func(t *testing.T) {
 		mixed := t.TempDir()

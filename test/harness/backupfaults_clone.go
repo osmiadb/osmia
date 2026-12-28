@@ -262,7 +262,7 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 	dirEntries, readDirErr := os.ReadDir(dir)
 	var leftoverCloneDirs []string
 	for _, ent := range dirEntries {
-		if strings.HasPrefix(ent.Name(), ".osmia-clone-") {
+		if strings.HasPrefix(ent.Name(), ".osmia-clone-") || strings.HasPrefix(ent.Name(), ".osmia-restore-") {
 			leftoverCloneDirs = append(leftoverCloneDirs, ent.Name())
 		}
 	}

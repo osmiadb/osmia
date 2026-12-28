@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup/internal/newdir"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -111,46 +112,25 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult,
 		clk = clock.Real{}
 	}
 	dataDir := filepath.Clean(opts.DataDir)
-	parent := filepath.Dir(dataDir)
-	if parent == dataDir {
-		return CloneResult{}, fmt.Errorf("clone remote: data directory %s cannot be a filesystem root", dataDir)
-	}
-	targetExisted, err := checkTargetDataDir(opts.FS, dataDir)
-	if err != nil {
-		return CloneResult{}, err
-	}
-	if err := ensureParentDir(opts.FS, parent); err != nil {
-		return CloneResult{}, err
-	}
-	stagingDir, err := createStagingDirWithPrefix(opts.FS, parent, ".osmia-clone-")
-	if err != nil {
+	if err := newdir.CheckFree(opts.FS, dataDir); err != nil {
 		return CloneResult{}, fmt.Errorf("clone remote: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			retErr = errors.Join(retErr, removeAllFS(opts.FS, stagingDir))
-		}
-	}()
-	stagingRoot, err := vfs.OpenRoot(opts.FS, stagingDir)
+	stage, err := newdir.Prepare(opts.FS, dataDir, "clone remote")
 	if err != nil {
-		return CloneResult{}, fmt.Errorf("clone remote: open staging root %s: %w", stagingDir, err)
+		return CloneResult{}, err
 	}
-	stagingClosed := false
-	closeStaging := func() error {
-		if stagingClosed {
-			return nil
-		}
-		stagingClosed = true
-		return stagingRoot.Close()
-	}
+	defer func() {
+		retErr = errors.Join(retErr, stage.Abort())
+	}()
+	stagingDir := stage.Dir()
+	stagingRoot := stage.Root()
 	recv := &cloneRemoteRecv{
 		root:     stagingRoot,
 		shardSet: make(map[ids.ShardID]bool),
 		byShard:  make(map[ids.ShardID]*cloneShardRecv),
 	}
 	defer func() {
-		retErr = errors.Join(retErr, recv.closeOpenFiles(), closeStaging())
+		retErr = errors.Join(retErr, recv.closeOpenFiles())
 	}()
 
 	if err := stagingRoot.MkdirAll(shardsDirName); err != nil {
@@ -191,10 +171,9 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult,
 	if err != nil {
 		return CloneResult{}, err
 	}
-	if err := publishStagingDir(opts.FS, stagingRoot, closeStaging, stagingDir, dataDir, parent, targetExisted, "clone remote"); err != nil {
+	if err := stage.Commit(); err != nil {
 		return CloneResult{}, err
 	}
-	committed = true
 	return CloneResult{
 		DatabaseHistory: newHistory,
 		CutTime:         recv.cutTime.UTC(),

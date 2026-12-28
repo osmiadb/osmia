@@ -2222,7 +2222,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 						if err != nil {
 							return nil, err
 						}
-						if !strings.Contains(dir, ".osmia-clone-") {
+						if !strings.Contains(dir, ".osmia-restore-") {
 							return r, nil
 						}
 						return &syncFaultRoot{
@@ -2259,7 +2259,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 						if err != nil {
 							return nil, err
 						}
-						if !strings.Contains(dir, ".osmia-clone-") {
+						if !strings.Contains(dir, ".osmia-restore-") {
 							return r, nil
 						}
 						return &syncFaultRoot{
@@ -2288,7 +2288,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 						if err != nil {
 							return nil, err
 						}
-						if !strings.Contains(dir, ".osmia-clone-") {
+						if !strings.Contains(dir, ".osmia-restore-") {
 							return r, nil
 						}
 						return &syncFaultRoot{

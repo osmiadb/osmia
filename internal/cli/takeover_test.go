@@ -369,8 +369,9 @@ func TestTakeoverPromptCancelDuringBlockedRead(t *testing.T) {
 	// command returns, so the reader goroutine is gone at once.
 	t.Run("deadline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			pr, pw := io.Pipe()
-			t.Cleanup(func() { _ = pw.Close() })
+			// The write end stays open: only the deadline ends the read, so a
+			// reader left behind fails the bubble.
+			pr, _ := io.Pipe()
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			_, err := readLineCtx(ctx, pr, func(at time.Time) error {

@@ -957,6 +957,17 @@ func TestTakeoverDryRunKeepsParentInAskedAndWon(t *testing.T) {
 					t.Errorf("asked parent = %+v, want %+v", asked.Plan.Summary.Parent, fresh.Plan.Summary.Parent)
 				}
 
+				unchecked, err := runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) {
+					o.DryRun = true
+					o.ExpectedHistory = opt.Some[ids.HistoryNumber](9)
+				})
+				if err == nil || unchecked.Plan.RunState != (TakeoverRunAsked{Outcome: AskedNotChecked}) {
+					t.Errorf("wrong expected history: run state = %+v, err = %v, want AskedNotChecked", unchecked.Plan.RunState, err)
+				}
+				if unchecked.Plan.Summary.Parent != fresh.Plan.Summary.Parent {
+					t.Errorf("unchecked asked parent = %+v, want %+v", unchecked.Plan.Summary.Parent, fresh.Plan.Summary.Parent)
+				}
+
 				if _, err := runTakeover(t, store, prod, urlOf(store), nil); err != nil {
 					t.Fatalf("resume: %v", err)
 				}

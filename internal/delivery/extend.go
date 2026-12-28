@@ -147,6 +147,11 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN, cap auth.
 	default:
 		return fmt.Errorf("a lease has the kind %d, which has no meaning", l.Kind)
 	}
+	if s.onClientWrite != nil {
+		if err := s.onClientWrite(); err != nil {
+			return err
+		}
+	}
 	fullAtSend := s.diskFull()
 	_, err = s.shards.Commit(ctx, shID, op, tn, commitrequest.DiskFullAdmitClient)
 	if rejected, ok := errors.AsType[*commitrequest.FenceRejected](err); ok && rejected.Fenced {

@@ -101,6 +101,20 @@ func (r recordFile) Save(data []byte) error {
 	return nil
 }
 
+// markLocalChange records the first client-initiated change on a restored data
+// directory before a request goes to the Adjudicator. On a write failure it
+// stops the process with write_failed and returns the error so nothing commits.
+func (n *Node) markLocalChange() error {
+	if n.records == nil {
+		return nil
+	}
+	if err := n.records.MarkLocalChange(n.o.Clock.Now()); err != nil {
+		n.stopOnFailure(err)
+		return err
+	}
+	return nil
+}
+
 func (h nodeBackupHost) ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error {
 	if h.n.cluster == nil {
 		return fmt.Errorf("backup scan shard %q: node has no shared commit log", shardID)

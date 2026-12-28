@@ -22,6 +22,20 @@ const takeoverName = "osmia takeover"
 // ErrTakeoverCanceled reports that the operator canceled the takeover prompt.
 var ErrTakeoverCanceled = errors.New("takeover canceled")
 
+const localChangeTimeFormat = "2006-01-02T15:04:05.000Z"
+
+// LocalChangesError marks an error from IO.Takeover reporting client changes
+// made to a restored directory without --allow-local-changes.
+type LocalChangesError struct {
+	err error
+}
+
+// NewLocalChangesError wraps err so runTakeover prints it with the "osmia:" prefix.
+func NewLocalChangesError(err error) error { return &LocalChangesError{err: err} }
+
+func (e *LocalChangesError) Error() string { return e.err.Error() }
+func (e *LocalChangesError) Unwrap() error { return e.err }
+
 // TakeoverSourceKind identifies whether a takeover runs on a restored or
 // existing data directory.
 type TakeoverSourceKind uint8
@@ -143,27 +157,29 @@ type TakeoverSummary struct {
 // TakeoverPlan carries everything displayed on both the confirmation prompt and
 // --dry-run output.
 type TakeoverPlan struct {
-	Summary         TakeoverSummary
-	LocalStateUpTo  opt.Val[time.Time]
-	LocalHistoryNum ids.HistoryNumber
-	RunState        TakeoverRunState
-	DestinationURL  string
-	DataDir         string
+	Summary          TakeoverSummary
+	LocalStateUpTo   opt.Val[time.Time]
+	LocalHistoryNum  ids.HistoryNumber
+	FirstLocalChange opt.Val[time.Time]
+	RunState         TakeoverRunState
+	DestinationURL   string
+	DataDir          string
 }
 
 // TakeoverRequest carries the validated arguments of osmia takeover.
 type TakeoverRequest struct {
-	To               string
-	DataDir          string
-	ExpectedHistory  opt.Val[ids.HistoryNumber]
-	DryRun           bool
-	Yes              bool
-	Confirm          func(plan TakeoverPlan) (bool, error)
-	OnUploadProgress func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
-	OnSwitchStart    func()
-	OnSwitchDone     func(won bool)
-	OnRetry          func(tryNum int, at time.Time)
-	OnCutClosed      func()
+	To                string
+	DataDir           string
+	ExpectedHistory   opt.Val[ids.HistoryNumber]
+	AllowLocalChanges bool
+	DryRun            bool
+	Yes               bool
+	Confirm           func(plan TakeoverPlan) (bool, error)
+	OnUploadProgress  func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
+	OnSwitchStart     func()
+	OnSwitchDone      func(won bool)
+	OnRetry           func(tryNum int, at time.Time)
+	OnCutClosed       func()
 }
 
 // TakeoverResult is the result returned by IO.Takeover.
@@ -174,23 +190,26 @@ type TakeoverResult struct {
 
 func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	var (
-		to          string
-		toSet       bool
-		dataDir     string
-		dataDirSet  bool
-		expectedRaw string
-		expectedSet bool
-		dryRunRaw   string
-		dryRunSet   bool
-		yesRaw      string
-		yesSet      bool
-		formatRaw   string
-		formatSet   bool
+		to                   string
+		toSet                bool
+		dataDir              string
+		dataDirSet           bool
+		expectedRaw          string
+		expectedSet          bool
+		allowLocalChangesRaw string
+		allowLocalChangesSet bool
+		dryRunRaw            string
+		dryRunSet            bool
+		yesRaw               string
+		yesSet               bool
+		formatRaw            string
+		formatSet            bool
 	)
 	own := []commandFlag{
 		{name: "--to", value: &to, set: &toSet},
 		{name: "--data-dir", value: &dataDir, set: &dataDirSet},
 		{name: "--expected-history", value: &expectedRaw, set: &expectedSet},
+		{name: "--allow-local-changes", value: &allowLocalChangesRaw, set: &allowLocalChangesSet, boolean: true},
 		{name: "--dry-run", value: &dryRunRaw, set: &dryRunSet, boolean: true},
 		{name: "--yes", value: &yesRaw, set: &yesSet, boolean: true},
 		{name: "--format", value: &formatRaw, set: &formatSet},
@@ -202,6 +221,9 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		}
 		return clidefs.ExitCode0
 	} else if err != nil {
+		if _, ok := errors.AsType[*LocalChangesError](err); ok {
+			return fail(sys, "osmia", err)
+		}
 		return fail(sys, takeoverName, err)
 	}
 	if !toSet || to == "" {
@@ -210,6 +232,7 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if !dataDirSet || dataDir == "" {
 		return fail(sys, takeoverName, usagef("the flag --data-dir is required and must not be empty"))
 	}
+	allowLocalChanges := allowLocalChangesSet && allowLocalChangesRaw == "true"
 	dryRun := dryRunSet && dryRunRaw == "true"
 	yes := yesSet && yesRaw == "true"
 	if dryRun && yes {
@@ -251,11 +274,12 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	}
 
 	res, err := sys.Takeover(ctx, TakeoverRequest{
-		To:              to,
-		DataDir:         dataDir,
-		ExpectedHistory: expected,
-		DryRun:          dryRun,
-		Yes:             yes,
+		To:                to,
+		DataDir:           dataDir,
+		ExpectedHistory:   expected,
+		AllowLocalChanges: allowLocalChanges,
+		DryRun:            dryRun,
+		Yes:               yes,
 		Confirm: func(plan TakeoverPlan) (bool, error) {
 			if err := writeTakeoverPlan(sys.Stderr, plan); err != nil {
 				return false, err
@@ -306,6 +330,9 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 				writeTakeoverStateNote(sys.Stdout, res.Plan.RunState)
 			}
 		}
+		if _, ok := errors.AsType[*LocalChangesError](err); ok {
+			return fail(sys, "osmia", err)
+		}
 		return fail(sys, takeoverName, err)
 	}
 	if format == formatJSON {
@@ -313,6 +340,9 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			writeTakeoverStateNote(sys.Stderr, res.Plan.RunState)
 		}
 		if err := writeTakeoverJSON(sys.Stdout, res); err != nil {
+			if _, ok := errors.AsType[*LocalChangesError](err); ok {
+				return fail(sys, "osmia", err)
+			}
 			return fail(sys, takeoverName, err)
 		}
 		return clidefs.ExitCode0
@@ -322,11 +352,17 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			writeTakeoverStateNote(sys.Stdout, res.Plan.RunState)
 		}
 		if err := writeTakeoverPlan(sys.Stdout, res.Plan); err != nil {
+			if _, ok := errors.AsType[*LocalChangesError](err); ok {
+				return fail(sys, "osmia", err)
+			}
 			return fail(sys, takeoverName, err)
 		}
 		return clidefs.ExitCode0
 	}
 	if err := writeTakeoverDone(sys.Stdout, res); err != nil {
+		if _, ok := errors.AsType[*LocalChangesError](err); ok {
+			return fail(sys, "osmia", err)
+		}
 		return fail(sys, takeoverName, err)
 	}
 	return clidefs.ExitCode0
@@ -354,6 +390,8 @@ type takeoverJSON struct {
 	DiscardedTo           *string `json:"discarded_to"`
 	UploadedBytes         uint64  `json:"uploaded_bytes"`
 	ReusedBytes           uint64  `json:"reused_bytes"`
+	LocalChanges          bool    `json:"local_changes"`
+	FirstLocalChange      *string `json:"first_local_change"`
 	DryRun                bool    `json:"dry_run"`
 }
 
@@ -389,6 +427,10 @@ func writeTakeoverJSON(w io.Writer, res TakeoverResult) error {
 	}
 	if t, ok := s.DiscardedTo.Get(); ok {
 		out.DiscardedTo = new(formatTakeoverTime(t))
+	}
+	if t, ok := res.Plan.FirstLocalChange.Get(); ok {
+		out.LocalChanges = true
+		out.FirstLocalChange = new(formatLocalChangeTime(t))
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -443,7 +485,11 @@ func writeTakeoverPlan(w io.Writer, info TakeoverPlan) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Database:             %s\n", s.DatabaseID.String())
 	if s.SourceKind == TakeoverSourceRestored {
-		fmt.Fprintf(&b, "Source directory:     restored directory (%s)\n", info.DataDir)
+		if t, ok := info.FirstLocalChange.Get(); ok {
+			fmt.Fprintf(&b, "Source directory:     restored directory (%s, changed by a client since %s)\n", info.DataDir, formatLocalChangeTime(t))
+		} else {
+			fmt.Fprintf(&b, "Source directory:     restored directory (%s, no client writes since the restore)\n", info.DataDir)
+		}
 	} else {
 		histNum := s.PreviousHistoryNumber
 		if info.LocalHistoryNum != 0 {
@@ -506,7 +552,6 @@ func writeTakeoverPlan(w io.Writer, info TakeoverPlan) error {
 		b.WriteString("WARNING:              discarded writes cannot be restored after the takeover, and the other writer will stop with exit code 3 when it sees the takeover.\n")
 	}
 	if s.SourceKind == TakeoverSourceRestored {
-		b.WriteString("NOTE:                 changes made in this directory after the restore are not checked, and become part of the new history.\n")
 		b.WriteString("NOTE:                 writes that the current server has not sent, and writes that it accepts until it sees the takeover and stops, will be lost.\n")
 	}
 	_, err := io.WriteString(w, b.String())
@@ -536,6 +581,10 @@ func writeTakeoverDone(w io.Writer, res TakeoverResult) error {
 
 func formatTakeoverTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func formatLocalChangeTime(t time.Time) string {
+	return t.UTC().Format(localChangeTimeFormat)
 }
 
 func formatBytes(n uint64) string {
@@ -628,11 +677,12 @@ func readLineCtx(ctx context.Context, r io.Reader, setDeadline func(time.Time) e
 
 func writeTakeoverHelp(w io.Writer) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Usage: %s --to <URL> --data-dir <dir> [--expected-history <n>] [--dry-run] [--yes] [--format <table|json>]\n\n%s.\n%s.\n\nFlags:\n",
+	fmt.Fprintf(&b, "Usage: %s --to <URL> --data-dir <dir> [--expected-history <n>] [--allow-local-changes] [--dry-run] [--yes] [--format <table|json>]\n\n%s.\n%s.\n\nFlags:\n",
 		takeoverName, clidefs.CommandTakeover.Description(), clidefs.CommandTakeover.ServerState())
 	b.WriteString("  --to <URL>              Backup destination URL (required)\n")
 	b.WriteString("  --data-dir <dir>        Data directory to make current (required)\n")
 	b.WriteString("  --expected-history <n>  Expected current history number before takeover (required with --yes)\n")
+	b.WriteString("  --allow-local-changes   Take over a restored directory that a client changed after the restore\n")
 	b.WriteString("  --dry-run               Inspect and print the plan without writing anything\n")
 	b.WriteString("  --yes                   Skip confirmation prompt (requires --expected-history)\n")
 	b.WriteString("  --format <table|json>   Output format (default: table)\n")

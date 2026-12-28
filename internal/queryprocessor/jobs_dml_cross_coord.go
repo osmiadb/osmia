@@ -591,6 +591,11 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
 		return 0, 0, 0, 0, false, false, err
 	}
+	if c.meta.onClientWrite != nil {
+		if merr := c.meta.onClientWrite(); merr != nil {
+			return 0, 0, 0, 0, false, false, merr
+		}
+	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(context.WithoutCancel(ctx), tx, c.meta.adj.Commit, commitrequest.DiskFullAdmitClient, nil, evs...)
 	if err != nil {

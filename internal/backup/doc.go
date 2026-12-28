@@ -157,8 +157,10 @@
 // Meta identity (and pauses unfinished jobs for restored directories), and
 // clears Source and any stale SupersededMark or open-start-only entries of
 // other identities during the first server start (regardless of --backup-url).
-// Restore writes BackupSource; only FinishTakeover and Ledger.save (on a new
-// empty destination's confirmed log/1) clear it.
+// Restore writes BackupSource, RecordStore.MarkLocalChange sets
+// BackupSource.FirstLocalChange on the first client-initiated change, and only
+// FinishTakeover and Ledger.save (on a new empty destination's confirmed log/1)
+// clear BackupSource and its mark together in one write.
 //
 // Restore stages files strictly through a vfs.OpenRoot handle inside a sibling
 // .osmia-restore-<hex> directory (syncing newly created ancestor directories),

@@ -476,12 +476,14 @@ type CommitRef struct {
 }
 
 // BackupSource names the destination, history, and cut from which a restored
-// data directory originated.
+// data directory originated. FirstLocalChange records the time of the first
+// client-initiated change after the restore.
 type BackupSource struct {
-	DestinationID DestinationID
-	DatabaseID    ids.DatabaseID
-	Current       HistoryRef
-	Cut           Cut
+	DestinationID    DestinationID
+	DatabaseID       ids.DatabaseID
+	Current          HistoryRef
+	Cut              Cut
+	FirstLocalChange opt.Val[UnixNanos]
 }
 
 // LocalHistoryState is a sealed description of what a data directory knows

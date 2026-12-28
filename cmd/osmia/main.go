@@ -79,23 +79,27 @@ func main() {
 					}
 				}
 				res, err := boot.Takeover(ctx, boot.TakeoverOptions{
-					To:               req.To,
-					DataDir:          req.DataDir,
-					ExpectedHistory:  req.ExpectedHistory,
-					DryRun:           req.DryRun,
-					Yes:              req.Yes,
-					LookupEnv:        os.LookupEnv,
-					Confirm:          confirm,
-					OnUploadProgress: req.OnUploadProgress,
-					OnSwitchStart:    req.OnSwitchStart,
-					OnSwitchDone:     req.OnSwitchDone,
-					OnRetry:          req.OnRetry,
-					OnCutClosed:      req.OnCutClosed,
+					To:                req.To,
+					DataDir:           req.DataDir,
+					ExpectedHistory:   req.ExpectedHistory,
+					AllowLocalChanges: req.AllowLocalChanges,
+					DryRun:            req.DryRun,
+					Yes:               req.Yes,
+					LookupEnv:         os.LookupEnv,
+					Confirm:           confirm,
+					OnUploadProgress:  req.OnUploadProgress,
+					OnSwitchStart:     req.OnSwitchStart,
+					OnSwitchDone:      req.OnSwitchDone,
+					OnRetry:           req.OnRetry,
+					OnCutClosed:       req.OnCutClosed,
 				})
 				cliRes := toCLITakeoverResult(res)
 				if err != nil {
 					if _, ok := errors.AsType[*server.StartupError](err); ok {
 						return cliRes, cli.NewUsageError(err)
+					}
+					if _, ok := errors.AsType[*boot.LocalChangesError](err); ok {
+						return cliRes, cli.NewLocalChangesError(err)
 					}
 					return cliRes, err
 				}
@@ -312,12 +316,13 @@ func toCLIWonOutcome(o boot.WonOutcome) cli.WonOutcome {
 
 func toCLITakeoverPlan(p boot.TakeoverPlan) cli.TakeoverPlan {
 	return cli.TakeoverPlan{
-		Summary:         toCLITakeoverSummary(p.Summary),
-		LocalStateUpTo:  p.LocalStateUpTo,
-		LocalHistoryNum: p.LocalHistoryNum,
-		RunState:        toCLITakeoverRunState(p.RunState),
-		DestinationURL:  p.DestinationURL,
-		DataDir:         p.DataDir,
+		Summary:          toCLITakeoverSummary(p.Summary),
+		LocalStateUpTo:   p.LocalStateUpTo,
+		LocalHistoryNum:  p.LocalHistoryNum,
+		FirstLocalChange: p.FirstLocalChange,
+		RunState:         toCLITakeoverRunState(p.RunState),
+		DestinationURL:   p.DestinationURL,
+		DataDir:          p.DataDir,
 	}
 }
 

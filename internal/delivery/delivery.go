@@ -115,6 +115,7 @@ type Config struct {
 	StopOnFailure func(error)
 	DiskFull      func() bool
 	OnDelivered   func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery)
+	OnClientWrite func() error
 }
 
 // Service holds the subscriptions of the Consumers, Queues, and Schedules of
@@ -127,6 +128,7 @@ type Service struct {
 	stopOnFailure func(error)
 	diskFull      func() bool
 	onDelivered   func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery)
+	onClientWrite func() error
 
 	mu sync.Mutex
 	// subs holds the subscriptions of each Consumer, Queue, or Schedule with
@@ -153,6 +155,7 @@ func New(cfg Config) *Service {
 		stopOnFailure: cfg.StopOnFailure,
 		diskFull:      diskFull,
 		onDelivered:   cfg.OnDelivered,
+		onClientWrite: cfg.OnClientWrite,
 		subs:          map[ids.ObjectID]map[subKey]*subscription{},
 		ctx:           ctx,
 		cancel:        cancel,
@@ -910,6 +913,11 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 	op := commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit}
 	if id, has := sub.tenant.Get(); has {
 		op.Tenant = keyspace.ForTenant(sub.tenant.TypeID(), id)
+	}
+	if sub.s.onClientWrite != nil {
+		if err := sub.s.onClientWrite(); err != nil {
+			return false, err
+		}
 	}
 	ans, err := sub.s.shards.Commit(ctx, shardID, op, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 	if err != nil {

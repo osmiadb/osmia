@@ -425,3 +425,143 @@ func TestTakeoverPromptCancelDuringBlockedRead(t *testing.T) {
 		}
 	})
 }
+
+func TestTakeoverAllowLocalChangesFlagAndOutput(t *testing.T) {
+	changeAt := time.Date(2026, 12, 28, 15, 2, 11, 480_000_000, time.UTC)
+	restoredSummary := testTakeoverSummary(t, TakeoverSourceRestored, true)
+
+	// Help documents --allow-local-changes.
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"takeover", "--help"}, IO{Stdout: &stdout, Stderr: &stderr})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("help exit = %d, want 0", code.Code())
+	}
+	if !strings.Contains(stdout.String(), "--allow-local-changes") {
+		t.Errorf("help missing --allow-local-changes:\n%s", stdout.String())
+	}
+
+	// Restored directory without local changes prints the new Source directory line
+	// and drops the old NOTE line.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "./osmia-recovered", "--dry-run"}, IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
+			if req.AllowLocalChanges {
+				t.Fatal("AllowLocalChanges = true without flag")
+			}
+			return TakeoverResult{
+				Plan: TakeoverPlan{
+					Summary:        restoredSummary,
+					DestinationURL: "file:///b",
+					DataDir:        "./osmia-recovered",
+				},
+				DryRun: true,
+			}, nil
+		},
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("clean restored dry-run exit = %d, want 0 (stderr=%q)", code.Code(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Source directory:     restored directory (./osmia-recovered, no client writes since the restore)\n") {
+		t.Errorf("clean restored stdout missing expected Source directory line:\n%s", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "changes made in this directory after the restore are not checked") {
+		t.Errorf("stdout still contains removed NOTE line:\n%s", stdout.String())
+	}
+
+	// Restored directory with local changes and --allow-local-changes prints the
+	// millisecond timestamp in both table and JSON (with fields right before dry_run).
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "./osmia-rollback", "--allow-local-changes", "--dry-run"}, IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
+			if !req.AllowLocalChanges {
+				t.Fatal("AllowLocalChanges = false with --allow-local-changes")
+			}
+			return TakeoverResult{
+				Plan: TakeoverPlan{
+					Summary:          restoredSummary,
+					FirstLocalChange: opt.Some(changeAt),
+					DestinationURL:   "file:///b",
+					DataDir:          "./osmia-rollback",
+				},
+				DryRun: true,
+			}, nil
+		},
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("allowed restored dry-run exit = %d, want 0 (stderr=%q)", code.Code(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Source directory:     restored directory (./osmia-rollback, changed by a client since 2026-12-28T15:02:11.480Z)\n") {
+		t.Errorf("allowed restored stdout missing expected Source directory line:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "./osmia-rollback", "--allow-local-changes", "--expected-history", "1", "--yes", "--format", "json"}, IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
+			return TakeoverResult{
+				Plan: TakeoverPlan{
+					Summary:          restoredSummary,
+					FirstLocalChange: opt.Some(changeAt),
+					RunState:         TakeoverRunNone{},
+				},
+			}, nil
+		},
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("allowed JSON exit = %d, want 0 (stderr=%q)", code.Code(), stderr.String())
+	}
+	const wantSuffix = `"local_changes":true,"first_local_change":"2026-12-28T15:02:11.480Z","dry_run":false}`
+	if !strings.Contains(stdout.String(), wantSuffix) {
+		t.Errorf("JSON = %q, want suffix %q", stdout.String(), wantSuffix)
+	}
+
+	// Production / clean JSON includes false and null right before dry_run.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "/prod", "--expected-history", "1", "--yes", "--format", "json"}, IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
+			return TakeoverResult{
+				Plan: TakeoverPlan{
+					Summary:  testTakeoverSummary(t, TakeoverSourceExisting, true),
+					RunState: TakeoverRunNone{},
+				},
+			}, nil
+		},
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("existing JSON exit = %d, want 0 (stderr=%q)", code.Code(), stderr.String())
+	}
+	const wantCleanSuffix = `"local_changes":false,"first_local_change":null,"dry_run":false}`
+	if !strings.Contains(stdout.String(), wantCleanSuffix) {
+		t.Errorf("JSON = %q, want suffix %q", stdout.String(), wantCleanSuffix)
+	}
+
+	// LocalChangesError prints with the "osmia:" prefix and exits 1 (even on --dry-run).
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"takeover", "--to", "s3://my-bucket/prod", "--data-dir", "./osmia-rollback", "--dry-run"}, IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
+			return TakeoverResult{DryRun: true}, NewLocalChangesError(errors.New(
+				"data directory \"./osmia-rollback\" was changed by a client after the restore (first change at 2026-12-28T15:02:11.480Z)\n  To take over with these changes:\n    osmia takeover --to 's3://my-bucket/prod' --data-dir './osmia-rollback' --allow-local-changes\n  To take over without them, restore again into a new directory.",
+			))
+		},
+	})
+	if code != clidefs.ExitCode1 {
+		t.Fatalf("LocalChangesError exit = %d, want 1", code.Code())
+	}
+	if !strings.HasPrefix(stderr.String(), "osmia: data directory \"./osmia-rollback\" was changed by a client after the restore (first change at 2026-12-28T15:02:11.480Z)\n") {
+		t.Errorf("stderr = %q, want osmia: prefix and exact message", stderr.String())
+	}
+}

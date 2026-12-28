@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -37,16 +39,19 @@ type Local interface {
 //     It is never held across requests to a backup destination.
 //   - Update is durable when it returns. If the callback, encoding, or local
 //     write fails, the in-memory record remains unchanged.
-//   - updateMemory mutates only in-memory state without syncing the file and is
-//     used exclusively by Ledger to publish accepted knowledge, so a commit
-//     stays one synced write.
+//   - updateMemory applies in-memory knowledge updates for Ledger without
+//     syncing the file, so a commit stays one synced write.
+//   - markSettled caches whether BackupSource is absent or already carries a
+//     durable FirstLocalChange timestamp, and is set to true for a mark only
+//     after Save succeeds.
 type RecordStore struct {
 	local Local
 	// mu is a capacity-1 channel lock so contention is durably blocked in
 	// testing/synctest bubbles while keeping mutex happens-before semantics.
-	mu     chan struct{}
-	loaded bool
-	rec    backupfmt.BackupRecord
+	mu          chan struct{}
+	loaded      bool
+	rec         backupfmt.BackupRecord
+	markSettled atomic.Bool
 }
 
 // NewRecordStore returns a RecordStore backed by local. It performs no I/O
@@ -110,7 +115,46 @@ func (s *RecordStore) Update(fn func(*backupfmt.BackupRecord) error) error {
 		return err
 	}
 	s.rec = cloneBackupRecord(next)
+	s.markSettled.Store(!needsLocalChangeMark(s.rec))
 	return nil
+}
+
+// MarkLocalChange durably records at as the first client-initiated change on a
+// restored data directory when BackupSource is present without a mark. When
+// BackupSource is absent or the mark is already durable, it returns nil with
+// no disk I/O. Concurrent callers wait until the first write completes.
+func (s *RecordStore) MarkLocalChange(at time.Time) error {
+	if s.markSettled.Load() {
+		return nil
+	}
+	s.lock()
+	defer s.unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	src, hasSrc := s.rec.Source.Get()
+	if !hasSrc || src.FirstLocalChange.IsSome() {
+		s.markSettled.Store(true)
+		return nil
+	}
+	next := cloneBackupRecord(s.rec)
+	src.FirstLocalChange = opt.Some(backupfmt.UnixNanos(at.UTC().UnixNano()))
+	next.Source = opt.Some(src)
+	data, err := encodeRecord(next)
+	if err != nil {
+		return err
+	}
+	if err := s.local.Save(data); err != nil {
+		return err
+	}
+	s.rec = cloneBackupRecord(next)
+	s.markSettled.Store(true)
+	return nil
+}
+
+func needsLocalChangeMark(rec backupfmt.BackupRecord) bool {
+	src, hasSrc := rec.Source.Get()
+	return hasSrc && !src.FirstLocalChange.IsSome()
 }
 
 // updateMemory applies fn to a deep copy of the record in memory without
@@ -126,6 +170,7 @@ func (s *RecordStore) updateMemory(fn func(*backupfmt.BackupRecord)) error {
 	next := cloneBackupRecord(s.rec)
 	fn(&next)
 	s.rec = cloneBackupRecord(next)
+	s.markSettled.Store(!needsLocalChangeMark(s.rec))
 	return nil
 }
 
@@ -139,6 +184,7 @@ func (s *RecordStore) loadLocked() error {
 	}
 	s.rec = rec
 	s.loaded = true
+	s.markSettled.Store(!needsLocalChangeMark(s.rec))
 	return nil
 }
 

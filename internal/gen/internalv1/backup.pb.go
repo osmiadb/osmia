@@ -1571,8 +1571,12 @@ type BackupSource struct {
 	// was restored.
 	// Skip: an old binary never reads a BackupRecord written with destination_id.
 	DestinationId []byte `protobuf:"bytes,4,opt,name=destination_id,json=destinationId,proto3" json:"destination_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// When the first client request that changes data arrived after the restore,
+	// in nanoseconds since the Unix epoch.
+	// Skip: an old binary never reads a BackupRecord written with first_local_change_unix_nano.
+	FirstLocalChangeUnixNano *int64 `protobuf:"varint,5,opt,name=first_local_change_unix_nano,json=firstLocalChangeUnixNano,proto3,oneof" json:"first_local_change_unix_nano,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *BackupSource) Reset() {
@@ -1631,6 +1635,13 @@ func (x *BackupSource) GetDestinationId() []byte {
 		return x.DestinationId
 	}
 	return nil
+}
+
+func (x *BackupSource) GetFirstLocalChangeUnixNano() int64 {
+	if x != nil && x.FirstLocalChangeUnixNano != nil {
+		return *x.FirstLocalChangeUnixNano
+	}
+	return 0
 }
 
 // TakeoverParentCut is the history and time that the new history continues
@@ -2707,13 +2718,15 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x06number\x18\x02 \x01(\x04R\x06number\x12\x1d\n" +
 	"\n" +
 	"history_id\x18\x03 \x01(\fR\thistoryId\x122\n" +
-	"\x15superseded_by_history\x18\x04 \x01(\x04R\x13supersededByHistory\"\xb0\x01\n" +
+	"\x15superseded_by_history\x18\x04 \x01(\x04R\x13supersededByHistory\"\x96\x02\n" +
 	"\fBackupSource\x12\x1f\n" +
 	"\vdatabase_id\x18\x01 \x01(\fR\n" +
 	"databaseId\x121\n" +
 	"\acurrent\x18\x02 \x01(\v2\x17.internal.v1.LogHistoryR\acurrent\x12%\n" +
 	"\x03cut\x18\x03 \x01(\v2\x13.internal.v1.LogCutR\x03cut\x12%\n" +
-	"\x0edestination_id\x18\x04 \x01(\fR\rdestinationId\"\x87\x01\n" +
+	"\x0edestination_id\x18\x04 \x01(\fR\rdestinationId\x12C\n" +
+	"\x1cfirst_local_change_unix_nano\x18\x05 \x01(\x03H\x00R\x18firstLocalChangeUnixNano\x88\x01\x01B\x1f\n" +
+	"\x1d_first_local_change_unix_nano\"\x87\x01\n" +
 	"\x11TakeoverParentCut\x12%\n" +
 	"\x0ehistory_number\x18\x01 \x01(\x04R\rhistoryNumber\x12+\n" +
 	"\x12cut_time_unix_nano\x18\x02 \x01(\x03R\x0fcutTimeUnixNano\x12\x1e\n" +
@@ -2927,6 +2940,7 @@ func file_internal_v1_backup_proto_init() {
 		(*CommitWal_Object)(nil),
 	}
 	file_internal_v1_backup_proto_msgTypes[13].OneofWrappers = []any{}
+	file_internal_v1_backup_proto_msgTypes[16].OneofWrappers = []any{}
 	file_internal_v1_backup_proto_msgTypes[19].OneofWrappers = []any{
 		(*TakeoverSummary_ParentCut)(nil),
 		(*TakeoverSummary_NoParent)(nil),

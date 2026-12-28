@@ -123,15 +123,20 @@ type TakeoverSummary struct {
 	ReusedBytes           uint64
 }
 
+// LocalChangesError reports that a restored data directory was changed by a
+// client after the restore and --allow-local-changes was not passed.
+type LocalChangesError = backup.LocalChangesError
+
 // TakeoverPlan carries everything displayed on both the confirmation prompt and
 // --dry-run output.
 type TakeoverPlan struct {
-	Summary         TakeoverSummary
-	LocalStateUpTo  opt.Val[time.Time]
-	LocalHistoryNum ids.HistoryNumber
-	RunState        TakeoverRunState
-	DestinationURL  string
-	DataDir         string
+	Summary          TakeoverSummary
+	LocalStateUpTo   opt.Val[time.Time]
+	LocalHistoryNum  ids.HistoryNumber
+	FirstLocalChange opt.Val[time.Time]
+	RunState         TakeoverRunState
+	DestinationURL   string
+	DataDir          string
 }
 
 // TakeoverResult summarizes a completed takeover or --dry-run inspection.
@@ -142,19 +147,20 @@ type TakeoverResult struct {
 
 // TakeoverOptions configures an offline Takeover run.
 type TakeoverOptions struct {
-	To               string
-	DataDir          string
-	ExpectedHistory  opt.Val[ids.HistoryNumber]
-	DryRun           bool
-	Yes              bool
-	LookupEnv        func(string) (string, bool)
-	IsolateEnv       bool
-	Confirm          func(plan TakeoverPlan) (bool, error)
-	OnUploadProgress func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
-	OnSwitchStart    func()
-	OnSwitchDone     func(won bool)
-	OnRetry          func(tryNum int, at time.Time)
-	OnCutClosed      func()
+	To                string
+	DataDir           string
+	ExpectedHistory   opt.Val[ids.HistoryNumber]
+	AllowLocalChanges bool
+	DryRun            bool
+	Yes               bool
+	LookupEnv         func(string) (string, bool)
+	IsolateEnv        bool
+	Confirm           func(plan TakeoverPlan) (bool, error)
+	OnUploadProgress  func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
+	OnSwitchStart     func()
+	OnSwitchDone      func(won bool)
+	OnRetry           func(tryNum int, at time.Time)
+	OnCutClosed       func()
 }
 
 // Takeover validates the destination URL and configuration (wrapping
@@ -203,22 +209,23 @@ func Takeover(ctx context.Context, opts TakeoverOptions) (TakeoverResult, error)
 				retErr = errors.Join(retErr, store.Close())
 			}()
 			return backup.Takeover(ctx, backup.TakeoverOptions{
-				Store:            store,
-				DestinationName:  urlName,
-				DestinationURL:   destURL,
-				DataDir:          absDir,
-				Records:          records,
-				Host:             host,
-				Clock:            clock.Real{},
-				ExpectedHistory:  opts.ExpectedHistory,
-				DryRun:           opts.DryRun,
-				Yes:              opts.Yes,
-				Confirm:          confirm,
-				OnUploadProgress: opts.OnUploadProgress,
-				OnSwitchStart:    opts.OnSwitchStart,
-				OnSwitchDone:     opts.OnSwitchDone,
-				OnRetry:          opts.OnRetry,
-				OnCutClosed:      opts.OnCutClosed,
+				Store:             store,
+				DestinationName:   urlName,
+				DestinationURL:    destURL,
+				DataDir:           absDir,
+				Records:           records,
+				Host:              host,
+				Clock:             clock.Real{},
+				ExpectedHistory:   opts.ExpectedHistory,
+				AllowLocalChanges: opts.AllowLocalChanges,
+				DryRun:            opts.DryRun,
+				Yes:               opts.Yes,
+				Confirm:           confirm,
+				OnUploadProgress:  opts.OnUploadProgress,
+				OnSwitchStart:     opts.OnSwitchStart,
+				OnSwitchDone:      opts.OnSwitchDone,
+				OnRetry:           opts.OnRetry,
+				OnCutClosed:       opts.OnCutClosed,
 			})
 		},
 	})
@@ -323,12 +330,13 @@ func toBootWonOutcome(o backup.WonOutcome) WonOutcome {
 
 func toBootTakeoverPlan(p backup.TakeoverPlan) TakeoverPlan {
 	return TakeoverPlan{
-		Summary:         toBootSummary(p.Summary),
-		LocalStateUpTo:  p.LocalStateUpTo,
-		LocalHistoryNum: p.LocalHistoryNum,
-		RunState:        toBootRunState(p.RunState),
-		DestinationURL:  p.DestinationURL,
-		DataDir:         p.DataDir,
+		Summary:          toBootSummary(p.Summary),
+		LocalStateUpTo:   p.LocalStateUpTo,
+		LocalHistoryNum:  p.LocalHistoryNum,
+		FirstLocalChange: p.FirstLocalChange,
+		RunState:         toBootRunState(p.RunState),
+		DestinationURL:   p.DestinationURL,
+		DataDir:          p.DataDir,
 	}
 }
 

@@ -331,6 +331,14 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 				return commitResult{}, eerr
 			}
 		}
+		if ca != nil && failure == nil && p.onClientWrite != nil {
+			if merr := p.onClientWrite(); merr != nil {
+				if hasHandle {
+					_ = h.LeaveCommit(inflight.OutcomeRetryableAbort)
+				}
+				return commitResult{}, merr
+			}
+		}
 		ans, err := send(sendCtx, req)
 		if hasHandle && testport.Enabled {
 			testport.Stall(testport.Disk, testport.CommitApplyHold)

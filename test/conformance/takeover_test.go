@@ -427,3 +427,136 @@ func TestTakeoverProdTokensAndAfterCloseParentHistoryNumber(t *testing.T) {
 		t.Fatalf("s3 stop = %d, want 0", code)
 	}
 }
+
+func TestTakeoverLocalChanges(t *testing.T) {
+	parallel(t)
+	admission.AdmitWeight(t, serverWeight(false))
+
+	t0, err := time.Parse(time.RFC3339, clockStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdir := t.TempDir()
+	prodDir := t.TempDir()
+	backupURL := "file://" + bdir
+
+	s, ask := startBackupServer(t, prodDir, backupURL, nil, nil, true)
+	clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep("CREATE TABLE lc_t (id INT64, v STRING, PRIMARY KEY (id))"))
+	cl.batch(t, sqlStep("INSERT INTO lc_t (id, v) VALUES (1, 'prod')"))
+	waitBackupReady(t, cl)
+	clk.step(time.Minute + time.Second)
+	cutTime := waitRestorablePast(t, cl, t0.Add(time.Second))
+	if code := s.stop(t); code != 0 {
+		t.Fatalf("prod stop = %d, want 0", code)
+	}
+
+	// 1. Clean restored directory: SELECT alone does not mark it, takeover succeeds without flag.
+	cleanDir := filepath.Join(t.TempDir(), "clean-restored")
+	resClean := runCLIProc(t, []string{"restore", "--from", backupURL, "--to-time", cutTime.UTC().Format(time.RFC3339Nano), "--data-dir", cleanDir}, nil)
+	resClean.wantExit(t, 0)
+	pClean := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", cleanDir}, nil)
+	sClean := awaitServer(t, pClean)
+	sClean.dataDir = cleanDir
+	clClean := newClient(t, sClean, entryGRPC)
+	if out, _ := clClean.query(t, &osmiav1.QueryRequest{Sql: "SELECT id, v FROM lc_t"}); out.code != 0 {
+		t.Fatalf("SELECT on clean restored dir: %v", out)
+	}
+	if code := sClean.stop(t); code != 0 {
+		t.Fatalf("clean restored stop = %d, want 0", code)
+	}
+	dryClean := runCLIProc(t, []string{"takeover", "--to", backupURL, "--data-dir", cleanDir, "--dry-run"}, nil)
+	dryClean.wantExit(t, 0)
+	if !strings.Contains(dryClean.stdout, "no client writes since the restore") {
+		t.Fatalf("clean restored dry-run missing expected wording:\n%s", dryClean.stdout)
+	}
+	if strings.Contains(dryClean.stdout, "changes made in this directory after the restore are not checked") {
+		t.Fatalf("clean restored dry-run still contains old NOTE line:\n%s", dryClean.stdout)
+	}
+	dryCleanJSON := runCLIProc(t, []string{"takeover", "--to", backupURL, "--data-dir", cleanDir, "--dry-run", "--format", "json"}, nil)
+	dryCleanJSON.wantExit(t, 0)
+	var cleanJSON map[string]any
+	if err := json.Unmarshal([]byte(dryCleanJSON.stdout), &cleanJSON); err != nil {
+		t.Fatalf("unmarshal clean JSON %q: %v", dryCleanJSON.stdout, err)
+	}
+	if cleanJSON["local_changes"] != false || cleanJSON["first_local_change"] != nil {
+		t.Fatalf("clean JSON local_changes fields = (%v, %v), want (false, nil)", cleanJSON["local_changes"], cleanJSON["first_local_change"])
+	}
+
+	// 2. Dirty restored directory: client write sets exact first-change timestamp.
+	dirtyDir := filepath.Join(t.TempDir(), "dirty-restored")
+	resDirty := runCLIProc(t, []string{"restore", "--from", backupURL, "--to-time", cutTime.UTC().Format(time.RFC3339Nano), "--data-dir", dirtyDir}, nil)
+	resDirty.wantExit(t, 0)
+	changeAt := time.Date(2026, 12, 28, 15, 2, 11, 480_000_000, time.UTC)
+	pDirty, askDirty := startAskedEnv(t, []string{"--listen", listenAnyPort, "--data-dir", dirtyDir}, nil)
+	askDirty(`{"op":"clock","name":"` + faultOSClock + `","set":"` + changeAt.Format(time.RFC3339Nano) + `"}`)
+	askDirty(`{"op":"resume"}`)
+	sDirty := awaitServer(t, pDirty)
+	sDirty.dataDir = dirtyDir
+	clDirty := newClient(t, sDirty, entryGRPC)
+	clDirty.batch(t, sqlStep("INSERT INTO lc_t (id, v) VALUES (2, 'local')"))
+	if code := sDirty.stop(t); code != 0 {
+		t.Fatalf("dirty restored stop = %d, want 0", code)
+	}
+
+	wantTime := "2026-12-28T15:02:11.480Z"
+	for _, extra := range [][]string{
+		{"--dry-run"},
+		{"--expected-history", "1", "--yes"},
+	} {
+		args := append([]string{"takeover", "--to", backupURL, "--data-dir", dirtyDir}, extra...)
+		refused := runCLIProc(t, args, nil)
+		refused.wantExit(t, 1)
+		for _, want := range []string{
+			"osmia: data directory \"" + dirtyDir + "\" was changed by a client after the restore (first change at " + wantTime + ")",
+			"--allow-local-changes",
+			"To take over without them, restore again into a new directory.",
+		} {
+			if !strings.Contains(refused.stderr, want) {
+				t.Errorf("args=%v stderr missing %q:\n%s", args, want, refused.stderr)
+			}
+		}
+	}
+
+	dryDirty := runCLIProc(t, []string{"takeover", "--to", backupURL, "--data-dir", dirtyDir, "--allow-local-changes", "--dry-run"}, nil)
+	dryDirty.wantExit(t, 0)
+	if !strings.Contains(dryDirty.stdout, "changed by a client since "+wantTime) {
+		t.Fatalf("allowed dirty dry-run missing first-change time:\n%s", dryDirty.stdout)
+	}
+
+	tkDirty := runCLIProc(t, []string{"takeover", "--to", backupURL, "--data-dir", dirtyDir, "--allow-local-changes", "--expected-history", "1", "--yes", "--format", "json"}, nil)
+	tkDirty.wantExit(t, 0)
+	var dirtyJSON map[string]any
+	if err := json.Unmarshal([]byte(tkDirty.stdout), &dirtyJSON); err != nil {
+		t.Fatalf("unmarshal dirty JSON %q: %v", tkDirty.stdout, err)
+	}
+	if dirtyJSON["local_changes"] != true || dirtyJSON["first_local_change"] != wantTime {
+		t.Fatalf("dirty JSON local_changes fields = (%v, %v), want (true, %q)", dirtyJSON["local_changes"], dirtyJSON["first_local_change"], wantTime)
+	}
+
+	// 3. Production directory never needs --allow-local-changes and reports false/null.
+	prodDir2 := t.TempDir()
+	bdir2 := t.TempDir()
+	backupURL2 := "file://" + bdir2
+	sProd2, askProd2 := startBackupServer(t, prodDir2, backupURL2, nil, nil, true)
+	clkProd2 := &outboxClock{control: func(r string) { askProd2(r) }, ask: askProd2, t0: t0, now: t0}
+	clProd2 := newClient(t, sProd2, entryGRPC)
+	clProd2.execDDL(t, sqlStep("CREATE TABLE lc_p (id INT64, PRIMARY KEY (id))"))
+	clProd2.batch(t, sqlStep("INSERT INTO lc_p (id) VALUES (1)"))
+	waitBackupReady(t, clProd2)
+	clkProd2.step(time.Minute + time.Second)
+	waitRestorablePast(t, clProd2, t0.Add(time.Second))
+	if code := sProd2.stop(t); code != 0 {
+		t.Fatalf("prod2 stop = %d, want 0", code)
+	}
+	tkProd := runCLIProc(t, []string{"takeover", "--to", backupURL2, "--data-dir", prodDir2, "--expected-history", "1", "--yes", "--format", "json"}, nil)
+	tkProd.wantExit(t, 0)
+	var prodJSON map[string]any
+	if err := json.Unmarshal([]byte(tkProd.stdout), &prodJSON); err != nil {
+		t.Fatalf("unmarshal prod JSON %q: %v", tkProd.stdout, err)
+	}
+	if prodJSON["local_changes"] != false || prodJSON["first_local_change"] != nil {
+		t.Fatalf("prod JSON local_changes fields = (%v, %v), want (false, nil)", prodJSON["local_changes"], prodJSON["first_local_change"])
+	}
+}

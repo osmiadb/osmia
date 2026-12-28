@@ -97,6 +97,9 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := c.n.markLocalChange(); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	fullAtSend := c.n.diskMon.IsDiskFull()
 	var lastAdj *adjudicator.Adjudicator
 	ans, err := shardcommit.Committer{

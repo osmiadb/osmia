@@ -56,6 +56,7 @@ import (
 const (
 	exitFailure = 1
 	exitUsage   = 2
+	bufModfile  = "tools/buf/go.mod"
 )
 
 // generatedDirs are the directories that hold generated Go code. A generated
@@ -264,7 +265,7 @@ func exportFromBundle(bundle *model.Bundle, specVersion string) (outputs, error)
 // buildSchemas compiles every Protobuf file of the buf workspace.
 func buildSchemas(tmp string) (*protoregistry.Files, error) {
 	out := filepath.Join(tmp, "schemas.binpb")
-	if err := goTool("buf", "build", "--as-file-descriptor-set", "--output", out); err != nil {
+	if err := goTool("-modfile="+bufModfile, "buf", "build", "--as-file-descriptor-set", "--output", out); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(out)
@@ -282,7 +283,7 @@ func buildSchemas(tmp string) (*protoregistry.Files, error) {
 // file that it writes to want.
 func bufGenerate(tmp string, want outputs) error {
 	dir := filepath.Join(tmp, "buf")
-	if err := goTool("buf", "generate", "--output", dir); err != nil {
+	if err := goTool("-modfile="+bufModfile, "buf", "generate", "--output", dir); err != nil {
 		return err
 	}
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
@@ -302,8 +303,8 @@ func bufGenerate(tmp string, want outputs) error {
 	})
 }
 
-// goTool runs a tool of the Go module in the current directory. The tool
-// writes its messages to the standard error of defgen.
+// goTool runs a go tool command in the current directory. The tool writes
+// its messages to the standard error of defgen.
 func goTool(args ...string) error {
 	cmd := exec.Command("go", append([]string{"tool"}, args...)...)
 	cmd.Stdout = os.Stderr

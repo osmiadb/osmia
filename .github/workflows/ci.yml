@@ -233,7 +233,7 @@ jobs:
           mkdir "$base"
           git archive "$BASE" proto buf.yaml buf.lock | tar -x -C "$base"
           status=0
-          go tool buf breaking --against "$base" || status=1
+          go tool -modfile=tools/buf/go.mod buf breaking --against "$base" || status=1
           go run ./tools/protonote "$base" || status=1
           exit "$status"
         env:
@@ -255,7 +255,7 @@ jobs:
           fi
           echo "compare osmia.v1 with the release $release"
           git fetch --no-tags --depth=1 origin "refs/tags/$release:refs/tags/$release"
-          go tool buf breaking --config "$CONFIG" --path proto/osmia/v1 --against ".git#tag=$release"
+          go tool -modfile=tools/buf/go.mod buf breaking --config "$CONFIG" --path proto/osmia/v1 --against ".git#tag=$release"
         env:
           CONFIG: |
             version: v2

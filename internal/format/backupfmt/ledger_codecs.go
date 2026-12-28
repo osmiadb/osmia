@@ -1054,6 +1054,9 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 			Current:       encodeHistoryRefMsg(src.Current),
 			Cut:           encodeCutMsg(src.Cut),
 		}
+		if t, ok := src.FirstLocalChange.Get(); ok {
+			msg.Source.FirstLocalChangeUnixNano = new(int64(t))
+		}
 	}
 	if sup, ok := rec.Superseded.Get(); ok {
 		dbBytes, histBytes := sup.Identity.DatabaseID().Bytes(), sup.Identity.HistoryID().Bytes()
@@ -1309,7 +1312,17 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 		if err != nil {
 			return BackupRecord{}, fmt.Errorf("source cut: %w", err)
 		}
-		rec.Source = opt.Some(BackupSource{DestinationID: destID, DatabaseID: dbID, Current: current, Cut: cut})
+		var firstLocalChange opt.Val[UnixNanos]
+		if msg.Source.FirstLocalChangeUnixNano != nil {
+			firstLocalChange = opt.Some(UnixNanos(*msg.Source.FirstLocalChangeUnixNano))
+		}
+		rec.Source = opt.Some(BackupSource{
+			DestinationID:    destID,
+			DatabaseID:       dbID,
+			Current:          current,
+			Cut:              cut,
+			FirstLocalChange: firstLocalChange,
+		})
 	}
 	if msg.Superseded != nil {
 		sup, err := decodeSupersededMarkMsg(msg.Superseded)

@@ -194,7 +194,13 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 				SentItemIDs: []backupfmt.ItemID{st.ID, testItemID(f, 2)},
 			},
 		}},
-		Source:     opt.Some(backupfmt.BackupSource{DestinationID: destID, DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
+		Source: opt.Some(backupfmt.BackupSource{
+			DestinationID:    destID,
+			DatabaseID:       dbID,
+			Current:          h1,
+			Cut:              backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1},
+			FirstLocalChange: opt.Some(backupfmt.UnixNanos(1798470131480000000)),
+		}),
 		Superseded: opt.Some(backupfmt.SupersededMark{Identity: dh, ByHistory: 2}),
 		Takeover:   backupfmt.TakeoverNone{},
 	})

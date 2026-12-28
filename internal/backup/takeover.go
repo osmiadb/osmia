@@ -25,6 +25,21 @@ import (
 // prompt or sent a stop signal before the switch was committed locally.
 var ErrTakeoverCanceled = errors.New("takeover canceled")
 
+const localChangeTimeFormat = "2006-01-02T15:04:05.000Z"
+
+// LocalChangesError reports that a restored data directory was changed by a
+// client after the restore and --allow-local-changes was not passed.
+type LocalChangesError struct {
+	DataDir        string
+	DestinationURL string
+	FirstChange    time.Time
+}
+
+func (e *LocalChangesError) Error() string {
+	return fmt.Sprintf("data directory %q was changed by a client after the restore (first change at %s)\n  To take over with these changes:\n    osmia takeover --to %s --data-dir %s --allow-local-changes\n  To take over without them, restore again into a new directory.",
+		e.DataDir, e.FirstChange.UTC().Format(localChangeTimeFormat), ledger.ShellQuote(e.DestinationURL), ledger.ShellQuote(e.DataDir))
+}
+
 // UnfinishedTakeoverError reports a sending or asked takeover blocking open.
 type UnfinishedTakeoverError = ledger.UnfinishedTakeoverError
 
@@ -270,26 +285,28 @@ func toPublicSummary(s backupfmt.TakeoverSummary, hasHistoryID bool) TakeoverSum
 // TakeoverPlan carries everything displayed on both the confirmation prompt and
 // --dry-run output.
 type TakeoverPlan struct {
-	Summary         TakeoverSummary
-	LocalStateUpTo  opt.Val[time.Time]
-	LocalHistoryNum ids.HistoryNumber
-	RunState        TakeoverRunState
-	DestinationURL  string
-	DataDir         string
+	Summary          TakeoverSummary
+	LocalStateUpTo   opt.Val[time.Time]
+	LocalHistoryNum  ids.HistoryNumber
+	FirstLocalChange opt.Val[time.Time]
+	RunState         TakeoverRunState
+	DestinationURL   string
+	DataDir          string
 }
 
 // TakeoverOptions configures Takeover.
 type TakeoverOptions struct {
-	Store           objstore.Store
-	DestinationName string
-	DestinationURL  string
-	DataDir         string
-	Records         *RecordStore
-	Host            TakeoverHost
-	Clock           clock.Clock
-	ExpectedHistory opt.Val[ids.HistoryNumber]
-	DryRun          bool
-	Yes             bool
+	Store             objstore.Store
+	DestinationName   string
+	DestinationURL    string
+	DataDir           string
+	Records           *RecordStore
+	Host              TakeoverHost
+	Clock             clock.Clock
+	ExpectedHistory   opt.Val[ids.HistoryNumber]
+	AllowLocalChanges bool
+	DryRun            bool
+	Yes               bool
 	// Confirm displays plan and reports whether the operator accepted. When nil
 	// and Yes is false (and DryRun is false), Takeover fails.
 	Confirm func(plan TakeoverPlan) (bool, error)
@@ -360,24 +377,69 @@ func Takeover(ctx context.Context, opts TakeoverOptions) (TakeoverResult, error)
 	if err != nil {
 		return TakeoverResult{}, err
 	}
+	firstChange := firstLocalChangeOpt(rec)
 	switch st := rec.Takeover.(type) {
 	case backupfmt.TakeoverAsked:
-		return resumeAsked(ctx, opts, st, 1, false)
+		return resumeAsked(ctx, opts, st, firstChange, 1, false)
 	case backupfmt.TakeoverWon:
-		return checkWonTakeover(ctx, opts, st)
+		return checkWonTakeover(ctx, opts, st, firstChange)
 	case backupfmt.TakeoverSending:
+		if t, hasChange := firstChange.Get(); hasChange && !opts.AllowLocalChanges {
+			runState := TakeoverRunState(TakeoverRunSending{})
+			if !opts.DryRun {
+				if err := ledger.RevertTakeoverSending(opts.Records); err != nil {
+					return TakeoverResult{}, err
+				}
+				runState = TakeoverRunNone{}
+			}
+			return TakeoverResult{
+				Plan:   draftPlan(opts, st.Draft.Summary, firstChange, runState),
+				DryRun: opts.DryRun,
+			}, &LocalChangesError{
+				DataDir:        opts.DataDir,
+				DestinationURL: opts.DestinationURL,
+				FirstChange:    t,
+			}
+		}
 		if opts.DryRun {
-			return runFreshTakeover(ctx, opts, TakeoverRunSending{})
+			return runFreshTakeover(ctx, opts, firstChange, TakeoverRunSending{})
 		}
 		if err := ledger.RevertTakeoverSending(opts.Records); err != nil {
 			return TakeoverResult{}, err
 		}
-		return runFreshTakeover(ctx, opts, TakeoverRunNone{})
+		return runFreshTakeover(ctx, opts, firstChange, TakeoverRunNone{})
 	case backupfmt.TakeoverNone, nil:
-		return runFreshTakeover(ctx, opts, TakeoverRunNone{})
+		if t, hasChange := firstChange.Get(); hasChange && !opts.AllowLocalChanges {
+			return TakeoverResult{
+				Plan: TakeoverPlan{
+					FirstLocalChange: firstChange,
+					RunState:         TakeoverRunNone{},
+					DestinationURL:   opts.DestinationURL,
+					DataDir:          opts.DataDir,
+				},
+				DryRun: opts.DryRun,
+			}, &LocalChangesError{
+				DataDir:        opts.DataDir,
+				DestinationURL: opts.DestinationURL,
+				FirstChange:    t,
+			}
+		}
+		return runFreshTakeover(ctx, opts, firstChange, TakeoverRunNone{})
 	default:
 		return TakeoverResult{}, fmt.Errorf("takeover: unknown state %T", rec.Takeover)
 	}
+}
+
+func firstLocalChangeOpt(rec backupfmt.BackupRecord) opt.Val[time.Time] {
+	src, hasSrc := rec.Source.Get()
+	if !hasSrc {
+		return opt.None[time.Time]()
+	}
+	t, hasMark := src.FirstLocalChange.Get()
+	if !hasMark {
+		return opt.None[time.Time]()
+	}
+	return opt.Some(time.Unix(0, int64(t)).UTC())
 }
 
 func checkExpectedHistory(expected opt.Val[ids.HistoryNumber], actual ids.HistoryNumber) error {
@@ -395,20 +457,21 @@ func localStateUpToOpt(host TakeoverHost) opt.Val[time.Time] {
 	return opt.None[time.Time]()
 }
 
-func draftPlan(opts TakeoverOptions, summary backupfmt.TakeoverSummary, runState TakeoverRunState) TakeoverPlan {
+func draftPlan(opts TakeoverOptions, summary backupfmt.TakeoverSummary, firstChange opt.Val[time.Time], runState TakeoverRunState) TakeoverPlan {
 	return TakeoverPlan{
-		Summary:         toPublicSummary(summary, true),
-		LocalStateUpTo:  localStateUpToOpt(opts.Host),
-		LocalHistoryNum: summary.PreviousHistoryNumber,
-		RunState:        runState,
-		DestinationURL:  opts.DestinationURL,
-		DataDir:         opts.DataDir,
+		Summary:          toPublicSummary(summary, true),
+		LocalStateUpTo:   localStateUpToOpt(opts.Host),
+		LocalHistoryNum:  summary.PreviousHistoryNumber,
+		FirstLocalChange: firstChange,
+		RunState:         runState,
+		DestinationURL:   opts.DestinationURL,
+		DataDir:          opts.DataDir,
 	}
 }
 
-func checkWonTakeover(ctx context.Context, opts TakeoverOptions, won backupfmt.TakeoverWon) (TakeoverResult, error) {
+func checkWonTakeover(ctx context.Context, opts TakeoverOptions, won backupfmt.TakeoverWon, firstChange opt.Val[time.Time]) (TakeoverResult, error) {
 	res := TakeoverResult{
-		Plan:   draftPlan(opts, won.Draft.Summary, TakeoverRunWon{Outcome: WonNotChecked}),
+		Plan:   draftPlan(opts, won.Draft.Summary, firstChange, TakeoverRunWon{Outcome: WonNotChecked}),
 		DryRun: opts.DryRun,
 	}
 	if err := checkExpectedHistory(opts.ExpectedHistory, won.Draft.Summary.PreviousHistoryNumber); err != nil {
@@ -460,9 +523,9 @@ func newSwitchGuard(opts TakeoverOptions) (start func(), finish func(won bool)) 
 	return start, finish
 }
 
-func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.TakeoverAsked, tryNum int, prevHadCut bool) (TakeoverResult, error) {
+func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.TakeoverAsked, firstChange opt.Val[time.Time], tryNum int, prevHadCut bool) (TakeoverResult, error) {
 	baseRes := TakeoverResult{
-		Plan:   draftPlan(opts, asked.Draft.Summary, TakeoverRunAsked{Outcome: AskedNotChecked}),
+		Plan:   draftPlan(opts, asked.Draft.Summary, firstChange, TakeoverRunAsked{Outcome: AskedNotChecked}),
 		DryRun: opts.DryRun,
 	}
 	if opts.DestinationName != asked.Draft.URL {
@@ -538,7 +601,7 @@ func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.Take
 		}
 	}
 
-	return finishAskedOutcome(ctx, opts, asked, ownStart, outcome, tryNum, prevHadCut, finishSwitch)
+	return finishAskedOutcome(ctx, opts, asked, ownStart, firstChange, outcome, tryNum, prevHadCut, finishSwitch)
 }
 
 func finishAskedOutcome(
@@ -546,6 +609,7 @@ func finishAskedOutcome(
 	opts TakeoverOptions,
 	asked backupfmt.TakeoverAsked,
 	ownStart backupfmt.StartItem,
+	firstChange opt.Val[time.Time],
 	outcome ledger.TakeoverOutcome,
 	tryNum int,
 	prevHadCut bool,
@@ -565,7 +629,7 @@ func finishAskedOutcome(
 			return TakeoverResult{}, err
 		}
 		finishSwitch(true)
-		plan := draftPlan(opts, asked.Draft.Summary, TakeoverRunAsked{Outcome: AskedOwn})
+		plan := draftPlan(opts, asked.Draft.Summary, firstChange, TakeoverRunAsked{Outcome: AskedOwn})
 		return TakeoverResult{Plan: plan}, nil
 
 	case ledger.OutcomeLost:
@@ -599,7 +663,7 @@ func finishAskedOutcome(
 			opts.OnRetry(nextTry, opts.Clock.Now().UTC())
 		}
 		_, hadCut := asked.Draft.Summary.Parent.(backupfmt.TakeoverParentCut)
-		return runTakeoverLoop(ctx, opts, TakeoverRunNone{}, nextTry, true, prevHadCut || hadCut)
+		return runTakeoverLoop(ctx, opts, firstChange, TakeoverRunNone{}, nextTry, true, prevHadCut || hadCut)
 
 	case ledger.OutcomeFree:
 		finishSwitch(false)
@@ -625,11 +689,11 @@ func askedAnchorError(dataDir string, err error) error {
 	return err
 }
 
-func runFreshTakeover(ctx context.Context, opts TakeoverOptions, dryRunState TakeoverRunState) (TakeoverResult, error) {
-	return runTakeoverLoop(ctx, opts, dryRunState, 1, false, false)
+func runFreshTakeover(ctx context.Context, opts TakeoverOptions, firstChange opt.Val[time.Time], dryRunState TakeoverRunState) (TakeoverResult, error) {
+	return runTakeoverLoop(ctx, opts, firstChange, dryRunState, 1, false, false)
 }
 
-func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState TakeoverRunState, tryNum int, confirmed bool, prevHadCut bool) (TakeoverResult, error) {
+func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, firstChange opt.Val[time.Time], dryRunState TakeoverRunState, tryNum int, confirmed bool, prevHadCut bool) (TakeoverResult, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return TakeoverResult{}, ErrTakeoverCanceled
@@ -672,12 +736,13 @@ func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState Take
 			return TakeoverResult{}, err
 		}
 		displayPlan := TakeoverPlan{
-			Summary:         toPublicSummary(summary, !opts.DryRun),
-			LocalStateUpTo:  localStateUpToOpt(opts.Host),
-			LocalHistoryNum: localID.Number(),
-			RunState:        dryRunState,
-			DestinationURL:  opts.DestinationURL,
-			DataDir:         opts.DataDir,
+			Summary:          toPublicSummary(summary, !opts.DryRun),
+			LocalStateUpTo:   localStateUpToOpt(opts.Host),
+			LocalHistoryNum:  localID.Number(),
+			FirstLocalChange: firstChange,
+			RunState:         dryRunState,
+			DestinationURL:   opts.DestinationURL,
+			DataDir:          opts.DataDir,
 		}
 		if opts.DryRun {
 			return TakeoverResult{Plan: displayPlan, DryRun: true}, nil
@@ -750,7 +815,7 @@ func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState Take
 			}
 			continue
 		}
-		return finishAskedOutcome(ctx, opts, asked, ownStart, outcome, tryNum, prevHadCut, finishSwitch)
+		return finishAskedOutcome(ctx, opts, asked, ownStart, firstChange, outcome, tryNum, prevHadCut, finishSwitch)
 	}
 }
 

@@ -249,6 +249,7 @@ osmia takeover --to s3://my-bucket/prod --data-dir /var/lib/osmia/data --expecte
   * `--to <URL>`（必須）：バックアップの送り先。途中で止まった引き継ぎの続きでは、前と同じ送り先を指定する（[進み方と、やめ方](operations.ja.md#進み方とやめ方)）。
   * `--data-dir <ディレクトリ>`（必須）：引き継ぐデータディレクトリ。
   * `--expected-history <番号>`（`1` 以上の整数。`--yes` には必須）：確認の画面の `Current history` と比べる。違えば、何も書かずに終了コード `1` で断る。途中で止まった引き継ぎの続きと、終わった引き継ぎの再実行では、引き継ぐ前の番号と比べる。そのため、同じコマンドをそのまま繰り返せる。
+  * `--allow-local-changes`：復元した後にクライアントの書き込みがあったデータディレクトリを、その変更ごと引き継ぐ（[引き継げるデータディレクトリ](operations.ja.md#引き継げるデータディレクトリ)）。切り替えの記録を送ることを手元に残した引き継ぎの続きでは、要らない。
   * `--dry-run`：調べるだけで終わる。確認の画面と同じ内容を、結果として書く。送り先には何も書かない。データディレクトリの DB の中身、引き継ぎの状態、まだ送っていない WAL も変えない。途中で止まった引き継ぎがあるときも同じである。そのときの `Current history` と `previous_history_number` は、引き継ぐ前の番号である。いまの状態と、もう一度実行するとどうなるかも書く（`--format json` では `stderr` に書く）。
   * `--yes`：確認を省略する。
   * `--format <table|json>`（既定値 `table`）：結果の形式。
@@ -262,14 +263,13 @@ osmia takeover --to s3://my-bucket/prod --data-dir /var/lib/osmia/data --expecte
 ```text
 # 1. 復元したディレクトリ
 Database:             019412a4-7c1b-7000-8000-112233445566
-Source directory:     restored directory (./osmia-recovered)
+Source directory:     restored directory (./osmia-recovered, no client writes since the restore)
 Destination:          s3://my-bucket/prod
 Current history:      1
 Parent history:       1 (cut at 2026-12-28T14:00:00Z, 10 shards)
 New history:          2
 Discarded in backup:  nothing
 Base upload needed:   184 KiB across 10 shards (1.17 GiB reused from the parent base)
-NOTE:                 changes made in this directory after the restore are not checked, and become part of the new history.
 NOTE:                 writes that the current server has not sent, and writes that it accepts until it sees the takeover and stops, will be lost.
 Proceed with takeover from history 1 to history 2? [y/N]: y
 Uploading initial base for history 2: 184 KiB / 184 KiB (10/10 shards)... done
@@ -292,22 +292,35 @@ took over backup destination for database 019412a4-7c1b-7000-8000-112233445566 a
 # 4. 送っている間に現役が記録を書き、やり直すとき（stderr）
 the current server closed old backups and took the next number of the log; starting again (try 2, 2026-12-28T15:20:11Z). To let the takeover finish, stop the current server
 the point of the parent history was closed in the meantime; going on without a parent history
+
+# 5. --allow-local-changes を付けて、復元した後に書き込みがあったディレクトリを引き継ぐとき（変わるところだけ）
+Source directory:     restored directory (./osmia-rollback, changed by a client since 2026-12-28T15:02:11.480Z)
+```
+
+復元した後にクライアントの書き込みがあったディレクトリを、`--allow-local-changes` なしで指定したときは、`--dry-run` でも、次のエラーを出して終了コード `1` で終わる。
+
+```text
+osmia: data directory "./osmia-rollback" was changed by a client after the restore (first change at 2026-12-28T15:02:11.480Z)
+  To take over with these changes:
+    osmia takeover --to 's3://my-bucket/prod' --data-dir './osmia-rollback' --allow-local-changes
+  To take over without them, restore again into a new directory.
 ```
 
 `--format json` は、次の形の 1 行を書く。
 
 ```json
-{"database_id":"019412a4-7c1b-7000-8000-112233445566","previous_history_number":1,"history_number":2,"history_id":"7f3c21d0-9b6e-4a52-8c11-d2a0e4c5b617","parent_history_number":1,"source_kind":"existing","cut_time":"2026-12-28T14:10:05.004Z","shard_count":10,"discarded_from":"2026-12-28T14:10:05.004Z","discarded_to":"2026-12-28T14:15:09.330Z","uploaded_bytes":113665638,"reused_bytes":1138166333,"dry_run":false}
+{"database_id":"019412a4-7c1b-7000-8000-112233445566","previous_history_number":1,"history_number":2,"history_id":"7f3c21d0-9b6e-4a52-8c11-d2a0e4c5b617","parent_history_number":1,"source_kind":"existing","cut_time":"2026-12-28T14:10:05.004Z","shard_count":10,"discarded_from":"2026-12-28T14:10:05.004Z","discarded_to":"2026-12-28T14:15:09.330Z","uploaded_bytes":113665638,"reused_bytes":1138166333,"local_changes":false,"first_local_change":null,"dry_run":false}
 ```
 
 * `source_kind` は、`"restored"`（復元したディレクトリ）か `"existing"`（本番だったディレクトリ）である。
+* `local_changes` は、復元した後にクライアントの書き込みがあったディレクトリで `true`、それ以外で `false` とする。`first_local_change` は、その最初の時刻とし、`local_changes` が `false` のときは `null` とする。
 * 切り口を持たないときは、`parent_history_number` と `cut_time` を `null` とする。捨てるものがないときは、`discarded_from` と `discarded_to` を `null` とする。
 * `--dry-run` のときは、`history_id` を `null` とし、`uploaded_bytes` と `reused_bytes` を見込みの量とする。まだ歴史の ID を決めていないためである。切り替えの記録を送ることを手元に残した引き継ぎでは、`--dry-run` でも決まった ID を書く。
 
 | 結果 | 終了コード |
 | --- | --- |
 | 引き継ぎが終わった。途中で止まった引き継ぎの続きが終わったとき、終わった引き継ぎを最初の起動の前にもう一度実行したとき、`--dry-run` で引き継げると分かったときを含む | `0` |
-| 引き継がなかった。確認への `N`、`SIGINT` と `SIGTERM`、使用中または対象外の `--data-dir`、復元元や前に使った送り先との不一致、いまの歴史の不一致、続きでの `--to` の不一致、`--expected-history` の不一致、別のデータディレクトリの引き継ぎ、送り先に届かないとき、`--dry-run` で引き継げないと分かったときを含む | `1` |
+| 引き継がなかった。確認への `N`、`SIGINT` と `SIGTERM`、使用中または対象外の `--data-dir`、`--allow-local-changes` がないときの復元した後の書き込み、復元元や前に使った送り先との不一致、いまの歴史の不一致、続きでの `--to` の不一致、`--expected-history` の不一致、別のデータディレクトリの引き継ぎ、送り先に届かないとき、`--dry-run` で引き継げないと分かったときを含む | `1` |
 | 引き継いだかどうかが、まだ分からない。同じコマンドをもう一度実行する必要がある | `1` |
 | フラグか URL の誤り。必須のフラグがないとき、`--yes` に `--expected-history` がないとき、`--dry-run` と `--yes` を同時に指定したとき、標準入力が端末でないのに `--yes` も `--dry-run` もないときを含む | `3` |
 

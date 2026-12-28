@@ -207,6 +207,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		OnDelivered: func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery) {
 			recordDeliveries(n, shardID, origin, commitTime, deliveries)
 		},
+		OnClientWrite: n.markLocalChange,
 	})
 	obShards := make([]outbox.Shard, len(n.dataShards))
 	for i, sh := range n.dataShards {

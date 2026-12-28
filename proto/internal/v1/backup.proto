@@ -257,6 +257,10 @@ message BackupSource {
   // was restored.
   // Skip: an old binary never reads a BackupRecord written with destination_id.
   bytes destination_id = 4;
+  // When the first client request that changes data arrived after the restore,
+  // in nanoseconds since the Unix epoch.
+  // Skip: an old binary never reads a BackupRecord written with first_local_change_unix_nano.
+  optional int64 first_local_change_unix_nano = 5;
 }
 
 // TakeoverSourceKind classifies the data directory running a takeover.

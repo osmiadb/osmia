@@ -1166,3 +1166,44 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		t.Error("DecodeBackupRecord accepted BackupSource without destination_id")
 	}
 }
+
+func TestBackupSourceFirstLocalChangeRoundTrip(t *testing.T) {
+	dbID := testDBID(t)
+	dest := testDestinationID(t, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: testHistoryID(t, 1)}
+	cut := backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(t, "c1"), ToTime: 100}
+	for _, tc := range []struct {
+		name string
+		mark opt.Val[backupfmt.UnixNanos]
+	}{
+		{"unset", opt.None[backupfmt.UnixNanos]()},
+		{"epoch_zero", opt.Some(backupfmt.UnixNanos(0))},
+		{"positive", opt.Some(backupfmt.UnixNanos(1798470131480000000))},
+		{"negative", opt.Some(backupfmt.UnixNanos(-42))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := backupfmt.BackupRecord{
+				Version: backupfmt.BackupRecordVersion,
+				Source: opt.Some(backupfmt.BackupSource{
+					DestinationID:    dest,
+					DatabaseID:       dbID,
+					Current:          h1,
+					Cut:              cut,
+					FirstLocalChange: tc.mark,
+				}),
+				Takeover: backupfmt.TakeoverNone{},
+			}
+			enc, err := backupfmt.EncodeBackupRecord(rec)
+			if err != nil {
+				t.Fatalf("EncodeBackupRecord: %v", err)
+			}
+			got, err := backupfmt.DecodeBackupRecord(enc)
+			if err != nil {
+				t.Fatalf("DecodeBackupRecord: %v", err)
+			}
+			if !reflect.DeepEqual(got, rec) {
+				t.Fatalf("round-trip = %#v, want %#v", got, rec)
+			}
+		})
+	}
+}

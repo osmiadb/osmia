@@ -80,10 +80,11 @@
 //     TakeoverSending, TakeoverAsked, TakeoverWon). The takeover draft stays
 //     outside Histories (which holds at most 8 destinations) until
 //     FinishTakeover promotes it on the first start after TakeoverWon.
-//   - BackupSource is written only by Restore and is cleared in exactly two
-//     places: FinishTakeover on the first start after a won takeover, and
-//     Ledger.save when this data directory confirms its own log/1 at a new
-//     empty destination.
+//   - BackupSource (including any FirstLocalChange timestamp) is written by
+//     Restore and RecordStore.MarkLocalChange, and is cleared in one write in
+//     exactly two places: FinishTakeover on the first start after a won
+//     takeover, and Ledger.save when this data directory confirms its own
+//     log/1 at a new empty destination.
 //   - TakeoverAsked is the point of no return: from that save on, a takeover
 //     never reverts to TakeoverNone except when SettleAsked proves OutcomeLost
 //     (atomically writing SupersededMark for an existing directory) or

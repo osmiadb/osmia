@@ -337,6 +337,10 @@ type Config struct {
 	// Budget, when non-nil, receives estimated cached plan bytes under its
 	// PlanCache account.
 	Budget *memlimit.Budget
+	// OnClientWrite, when non-nil, runs after commit authorization passes and
+	// precondition checks hold, directly before a client-initiated write is
+	// sent to the Adjudicator.
+	OnClientWrite func() error
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -362,6 +366,7 @@ type Processor struct {
 	leases        *joblease.Tracker
 	diskFull      func() bool
 	stats         StatsRecorder
+	onClientWrite func() error
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -450,7 +455,8 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 			}
 			return baseDiskFull()
 		},
-		stats: c.Stats,
+		stats:         c.Stats,
+		onClientWrite: c.OnClientWrite,
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,

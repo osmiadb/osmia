@@ -131,6 +131,13 @@ var fixedSeeds = []Seed{
 	// Data Shard executors checked Meta's background_paused instead of their
 	// own commit snapshot.
 	13847116774120166211,
+	// Completion-run fault seed whose kill run i=6980 (variant 5, child seed
+	// 12126280137188665709) triggered TX-2 for an external row_cell: an UPDATE
+	// that grew an inline column into an external cell followed by a DELETE of
+	// the same row in one transaction emitted a delete for a row_cell key that
+	// did not exist at the transaction baseline. Short runs draw i=0..14 and
+	// do not reach i=6980; the SQL regression test guards that sequence.
+	16300968776566945862,
 }
 
 // FixedSeeds returns the fixed seeds, in the order of the list.

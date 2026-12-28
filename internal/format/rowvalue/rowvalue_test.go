@@ -111,6 +111,58 @@ func TestCellKeyAndMarkRoundTrip(t *testing.T) {
 	}
 }
 
+func TestFindMark(t *testing.T) {
+	var m Mark
+	m.EncodedLength = 2048
+	m.MemorySize = 2112
+	m.SHA256 = sha256.Sum256(bytes.Repeat([]byte("m"), 2048))
+
+	val := AppendRowIDPrefix(nil, 11)
+	val = binary.AppendUvarint(val, 2)
+	val = binary.AppendUvarint(val, 0) // NULL
+	val = binary.AppendUvarint(val, 4)
+	val = binary.AppendUvarint(val, 3) // inline 2 bytes
+	val = append(val, "hi"...)
+	val = EncodeMarkField(val, 7, m)
+	val = binary.AppendUvarint(val, 9)
+	val = binary.AppendUvarint(val, 2) // inline 1 byte
+	val = append(val, 'z')
+
+	for _, tc := range []struct {
+		name  string
+		colID uint32
+		want  Mark
+		found bool
+	}{
+		{"before first field", 1, Mark{}, false},
+		{"null field", 2, Mark{}, false},
+		{"gap before mark", 3, Mark{}, false},
+		{"inline field", 4, Mark{}, false},
+		{"marked field", 7, m, true},
+		{"after mark", 9, Mark{}, false},
+		{"past last field", 12, Mark{}, false},
+		{"zero colID", 0, Mark{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := FindMark(val, tc.colID)
+			if err != nil {
+				t.Fatalf("FindMark(%d): %v", tc.colID, err)
+			}
+			got, ok := res.Get()
+			if ok != tc.found || got != tc.want {
+				t.Fatalf("FindMark(%d) = (%+v, %t), want (%+v, %t)", tc.colID, got, ok, tc.want, tc.found)
+			}
+		})
+	}
+	if _, err := FindMark([]byte{0x00, 0x00}, 7); err == nil {
+		t.Error("FindMark accepted invalid row ID prefix")
+	}
+	badMark := EncodeMarkField(nil, 7, Mark{EncodedLength: 0, MemorySize: 64})
+	if _, err := FindMark(badMark, 7); err == nil {
+		t.Error("FindMark accepted invalid mark body")
+	}
+}
+
 func TestDecodeMarkRejectsInvalidInputs(t *testing.T) {
 	if _, err := DecodeMark(nil); err == nil {
 		t.Error("empty mark accepted")

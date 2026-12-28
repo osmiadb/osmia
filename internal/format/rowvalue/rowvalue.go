@@ -29,6 +29,7 @@ import (
 	"math/bits"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
@@ -214,6 +215,36 @@ func EncodeMarkField(dst []byte, colID uint32, m Mark) []byte {
 	dst = binary.AppendUvarint(dst, uint64(colID))
 	dst = binary.AppendUvarint(dst, MarkHeaderBase+uint64(bodyLen))
 	return AppendMark(dst, m)
+}
+
+// FindMark returns the external cell mark for colID in value, or none when
+// colID is absent, NULL, or stored inline. It stops as soon as fields reach
+// colID.
+func FindMark(value []byte, colID uint32) (opt.Val[Mark], error) {
+	_, rest, err := DecodeRowIDPrefix(value)
+	if err != nil {
+		return opt.None[Mark](), err
+	}
+	var last uint64
+	for len(rest) > 0 {
+		f, after, err := CutField(value, rest, last)
+		if err != nil {
+			return opt.None[Mark](), err
+		}
+		last, rest = f.ID, after
+		if f.ID < uint64(colID) {
+			continue
+		}
+		if f.ID > uint64(colID) || !f.IsMark() {
+			return opt.None[Mark](), nil
+		}
+		m, err := DecodeMark(f.Payload)
+		if err != nil {
+			return opt.None[Mark](), err
+		}
+		return opt.Some(m), nil
+	}
+	return opt.None[Mark](), nil
 }
 
 // WalkMarks invokes fn for every external cell mark in value in ascending

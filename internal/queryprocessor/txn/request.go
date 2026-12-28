@@ -28,8 +28,10 @@ import (
 // checks, and the definition of each table that a statement used. The drop
 // of a table writes its definition, so a transaction that used the table
 // conflicts with the drop. The writes of the request are the ranges that t
-// deleted and the keys that t wrote. So a transaction that read a key in a
-// range that t deleted conflicts with t, as a reader of a key that t wrote
+// deleted and the keys that t wrote, except for row_cell mutations elided
+// against the baseline state that built the request; those elided cells
+// appear in neither Mutations nor Writes. So a transaction that read a key in
+// a range that t deleted conflicts with t, as a reader of a key that t wrote
 // does.
 //
 // The mutations were built with the catalog of the snapshot, so the catalog
@@ -89,7 +91,10 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if failure != nil {
 		return req, failure, nil
 	}
-	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
+	s := t.snaps.PostStep()
+	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
+		return commitrequest.Request{}, nil, err
+	}
 	req.RowOriginWrites = t.writes.originWrites()
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.alloc.gaveIDs {
@@ -97,7 +102,6 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	}
 	req.Marks = append(req.Marks, t.alloc.counterMarks()...)
 	req.CounterRaises = t.alloc.counterRaises()
-	s := t.snaps.PostStep()
 	cat := s.Catalog().Reader(s.Get)
 	if t.schema.wroteCatalog {
 		cat = catalog.Get(writesOver{t: t, state: s}.Get)
@@ -253,7 +257,9 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	}
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
-	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
+	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
+		return commitrequest.Request{}, err
+	}
 	req.RowOriginWrites = t.writes.originWrites()
 	req.RebuildReads = commitrequest.RebuildReads{Snapshot: req.RebuildReads.Snapshot, Ranges: rebuildRanges}
 	t.writes.stampOnCommit(req.Mutations)

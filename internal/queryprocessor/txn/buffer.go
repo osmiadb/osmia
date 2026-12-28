@@ -2,6 +2,7 @@ package txn
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"time"
@@ -9,6 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/rowvalue"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -344,27 +347,130 @@ func (b *buffer) keys(s KeySpan) []string {
 	return b.order.span(s)
 }
 
-// originWrites returns deduplicated point ranges for every buffered row write
-// whose origin key existed before the transaction.
+// originWrites returns deduplicated point ranges for every buffered row write,
+// including both its snapshot origin key (when non-empty) and its target row
+// key. Baseline-relative row_cell mutation elision reads the target row's
+// baseline state, so declaring the target row key ensures concurrent
+// BackfillWrites trigger BuildAgain.
 func (b *buffer) originWrites() []commitrequest.Range {
 	var seen map[string]struct{}
 	var out []commitrequest.Range
 	for _, k := range b.keys(everyKey) {
 		w := b.writes[k]
-		if w.rows == nil || len(w.origin) == 0 {
+		if w.rows == nil {
 			continue
 		}
-		ok := string(w.origin)
-		if _, dup := seen[ok]; dup {
-			continue
+		for _, key := range [2][]byte{w.origin, []byte(k)} {
+			if len(key) == 0 {
+				continue
+			}
+			if _, dup := seen[string(key)]; dup {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
+			seen[string(key)] = struct{}{}
+			out = append(out, commitrequest.Point(key))
 		}
-		if seen == nil {
-			seen = make(map[string]struct{})
-		}
-		seen[ok] = struct{}{}
-		out = append(out, commitrequest.Point(w.origin))
 	}
 	return out
+}
+
+// cachedRow holds the baseline table_row lookup result for one row key.
+type cachedRow struct {
+	key   []byte
+	value opt.Val[[]byte]
+}
+
+// rowMarkCache caches the last baseline table_row lookup across contiguous
+// sorted row_cell keys belonging to the same row.
+type rowMarkCache struct {
+	before  func([]byte) ([]byte, bool, error)
+	entry   opt.Val[cachedRow]
+	scratch []byte
+}
+
+func (c *rowMarkCache) get(rowKey []byte) (opt.Val[[]byte], error) {
+	if e, ok := c.entry.Get(); ok && bytes.Equal(e.key, rowKey) {
+		return e.value, nil
+	}
+	val, found, err := c.before(rowKey)
+	if err != nil {
+		return opt.None[[]byte](), err
+	}
+	var prevKey []byte
+	if e, ok := c.entry.Get(); ok {
+		prevKey = e.key
+	}
+	value := opt.None[[]byte]()
+	if found {
+		value = opt.Some(val)
+	}
+	c.entry = opt.Some(cachedRow{
+		key:   append(prevKey[:0], rowKey...),
+		value: value,
+	})
+	return value, nil
+}
+
+func markMatchesPayload(m rowvalue.Mark, payload []byte) bool {
+	if uint64(len(payload)) != m.EncodedLength {
+		return false
+	}
+	if sha256.Sum256(payload) != m.SHA256 {
+		return false
+	}
+	return !m.HasPrefix || (len(payload) >= rowvalue.MarkStringPrefixBytes && bytes.Equal(payload[:rowvalue.MarkStringPrefixBytes], m.StringPrefix[:]))
+}
+
+// shouldEmitCell reports whether the buffered point mutation w at cellKey
+// changes the baseline row_cell state seen after the buffer's range deletes.
+// It elides only mutations whose owning table_row is also in b.writes so a
+// stray row_cell write for an untouched row is never hidden.
+func (b *buffer) shouldEmitCell(cellKey []byte, w write, cache *rowMarkCache) (bool, error) {
+	var colID uint32
+	var err error
+	cache.scratch, colID, err = rowvalue.WriteRowKeyFromCellKey(cache.scratch, cellKey)
+	if err != nil {
+		return false, err
+	}
+	rowW, rowTouched := b.writes[string(cache.scratch)]
+	if !rowTouched {
+		return true, nil
+	}
+	if b.dropped(cellKey) {
+		// Range deletes precede point mutations in the committed entry, so a
+		// point delete inside a deleted range is redundant while a put must
+		// stay to restore the cell.
+		return !w.deleted, nil
+	}
+	baseVal, err := cache.get(cache.scratch)
+	if err != nil {
+		return false, err
+	}
+	var baseMark opt.Val[rowvalue.Mark]
+	if val, ok := baseVal.Get(); ok {
+		baseMark, err = rowvalue.FindMark(val, colID)
+		if err != nil {
+			return false, err
+		}
+	}
+	bm, hasBaseMark := baseMark.Get()
+	if w.deleted {
+		return hasBaseMark, nil
+	}
+	if !hasBaseMark || rowW.deleted || !markMatchesPayload(bm, w.value) {
+		return true, nil
+	}
+	newMark, err := rowvalue.FindMark(rowW.value, colID)
+	if err != nil {
+		return false, err
+	}
+	if nm, hasNewMark := newMark.Get(); hasNewMark && nm.EncodedLength == bm.EncodedLength && nm.SHA256 == bm.SHA256 {
+		return false, nil
+	}
+	return true, nil
 }
 
 // mutations returns the writes as the mutations of an entry: a
@@ -377,6 +483,8 @@ func (b *buffer) originWrites() []commitrequest.Range {
 // It also returns the ranges that the transaction wrote, in the same order:
 // each range that it deleted, and the point range of each key of keys. The
 // key of a mutation and its range share one copy of the key.
+//
+// mutations does not consult baseline state.
 func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.Range) {
 	n := len(keys)
 	for _, d := range b.deletes {
@@ -391,11 +499,11 @@ func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.
 		}
 	}
 	for _, k := range keys {
+		w := b.writes[k]
 		buf := make([]byte, len(k)+1)
 		copy(buf, k)
 		key := buf[:len(k):len(k)]
 		written = append(written, commitrequest.Range{Lower: key, Upper: buf})
-		w := b.writes[k]
 		if w.deleted {
 			mutations = append(mutations, logentry.TableDelete{Key: key})
 		} else {
@@ -403,6 +511,30 @@ func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.
 		}
 	}
 	return mutations, written
+}
+
+// commitMutations filters keyList against the baseline state read by before
+// and returns the resulting entry mutations and written ranges. It omits
+// row_cell deletes that have no baseline mark (or are already covered by a
+// buffered range delete) and row_cell puts whose baseline and final marks both
+// match the payload.
+func (b *buffer) commitMutations(keyList []string, before func([]byte) ([]byte, bool, error)) ([]logentry.Mutation, []commitrequest.Range, error) {
+	kept := make([]string, 0, len(keyList))
+	cache := rowMarkCache{before: before}
+	for _, k := range keyList {
+		if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.RowCell {
+			emit, err := b.shouldEmitCell([]byte(k), b.writes[k], &cache)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !emit {
+				continue
+			}
+		}
+		kept = append(kept, k)
+	}
+	muts, written := b.mutations(kept)
+	return muts, written, nil
 }
 
 // keyOrder is a set of keys in order. It keeps them in two sorted slices: a

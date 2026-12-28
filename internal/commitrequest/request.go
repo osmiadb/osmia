@@ -57,7 +57,8 @@ type Request struct {
 	RebuildReads RebuildReads
 	// BackfillWrites are non-conflicting backfill ranges skipped by Reads checks.
 	BackfillWrites []Range
-	// RowOriginWrites are pre-existing row origins checked against BackfillWrites.
+	// RowOriginWrites are the snapshot origin keys (when present) and target
+	// table_row keys of buffered row writes, checked against BackfillWrites.
 	RowOriginWrites []Range
 	// SharedSnapshot is the Global Shard LSN of the state of the SHARED
 	// tables that a transaction of a tenant read, when SharedReads is

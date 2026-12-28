@@ -430,14 +430,13 @@ func TestBuildAgainFailsOnACellKeyThatDoesNotDecode(t *testing.T) {
 			}
 		}
 	}
-	req, failure, err := tx.Request()
-	if err != nil || failure != nil {
-		t.Fatalf("Request: %v, %v", failure, err)
+	if _, _, err := tx.Request(); err == nil || !strings.Contains(err.Error(), "decode row_cell key") {
+		t.Errorf("Request = %v, want the failure to decode the cell key", err)
 	}
 	if err := tx.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, err = tx.BuildAgain(req, newSnapshot(9, definition(t, 7, 2)...), catalog.NewVersions().Take(6), shapes{})
+	_, err := tx.BuildAgain(commitrequest.Request{}, newSnapshot(9, definition(t, 7, 2)...), catalog.NewVersions().Take(6), shapes{})
 	if err == nil || !strings.Contains(err.Error(), "decode row_cell key") {
 		t.Errorf("BuildAgain = %v, want the failure to decode the cell key", err)
 	}

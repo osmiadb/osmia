@@ -6,8 +6,10 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
@@ -58,11 +60,32 @@ func newLifeWithConfig(t *testing.T, store objstore.Store, host *fakeHost, reten
 	return life{Shipper: s, records: records, host: host, logs: &logs}
 }
 
+// memURLs numbers the in-memory stores, so that no two of them have one
+// URL. The address of a store does not do this: a new store can get the
+// address of a collected one, while a backup record still has its URL. The
+// weak keys do not keep the stores alive.
+var memURLs struct {
+	mu sync.Mutex
+	n  map[weak.Pointer[objstore.Mem]]int
+}
+
 func urlOf(store objstore.Store) string {
-	if m, ok := store.(*objstore.Mem); ok {
-		return fmt.Sprintf("test://%p", m)
+	m, ok := store.(*objstore.Mem)
+	if !ok {
+		return "test://destination"
 	}
-	return "test://destination"
+	memURLs.mu.Lock()
+	defer memURLs.mu.Unlock()
+	key := weak.Make(m)
+	n, ok := memURLs.n[key]
+	if !ok {
+		if memURLs.n == nil {
+			memURLs.n = map[weak.Pointer[objstore.Mem]]int{}
+		}
+		n = len(memURLs.n)
+		memURLs.n[key] = n
+	}
+	return fmt.Sprintf("test://mem-%d", n)
 }
 
 func startLife(t *testing.T, store objstore.Store, host *fakeHost) life {

@@ -3,6 +3,7 @@ package conformance
 import (
 	"fmt"
 	"testing"
+	"uuid"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -413,24 +414,35 @@ func TestSystemServerShowsTheServer(t *testing.T) {
 			inMemory := c.configuration == configInMemory
 			const sql = "SELECT version, format_version, feature_level, finalized, min_downgrade_version, tzdata_version, unicode_version, " +
 				"disk_free_bytes > 0, disk_write_stop_bytes > 0, disk_space_low, backup_pending_wal_bytes, backup_lag, " +
-				"database_id IS NOT NULL, backup_halt_reason, backup_restorable_from, backup_restorable_to, " +
+				"database_id IS NOT NULL, history_number, history_id IS NOT NULL, backup_halt_reason, backup_restorable_from, backup_restorable_to, " +
 				"in_memory, memory_limit_bytes, outbox_paused, background_paused FROM system.server"
 			all := viewColumns(systemviews.Server)
 			columns := append(append([]*osmiav1.Column{}, all[:7]...), &osmiav1.Column{Type: "Nullable(BOOL)"}, &osmiav1.Column{Type: "BOOL"})
 			columns = append(columns, all[9:12]...)
 			columns = append(columns, &osmiav1.Column{Type: "BOOL"})
-			columns = append(columns, all[13:]...)
+			columns = append(columns, all[13], &osmiav1.Column{Type: "BOOL"})
+			columns = append(columns, all[15:]...)
 			free := boolValue(true)
 			stopPositive := boolValue(true)
 			if inMemory {
 				free = nullValue()
 				stopPositive = boolValue(false)
 			}
+			// Each server has a random history ID, so the recorded query,
+			// which the entry points must answer alike, does not select it.
+			ids := cl.queryNotRecorded(t, "", "SELECT history_id FROM system.server")
+			if len(ids) != 1 {
+				t.Fatalf("system.server has %d rows, want 1", len(ids))
+			}
+			historyID, err := uuid.Parse(ids[0].GetValues()[0].GetUuidValue())
+			if err != nil || historyID == uuid.Nil() {
+				t.Fatalf("history_id = %v (%v), want a UUID that is not zero", ids[0].GetValues()[0], err)
+			}
 			cl.checkView(t, sql, nil, columns, []*osmiav1.Row{values(
 				stringValue(info.GetVersion()), uint64Value(1), uint64Value(uint64(info.GetFeatureLevel())), boolValue(true),
 				stringValue(info.GetVersion()), stringValue(tzSrc.Version), stringValue(ucdVer),
 				free, stopPositive, boolValue(false), uint64Value(0), nullValue(),
-				boolValue(true), nullValue(), nullValue(), nullValue(),
+				boolValue(true), uint64Value(1), boolValue(true), nullValue(), nullValue(), nullValue(),
 				boolValue(inMemory), uint64Value(100<<20), boolValue(false), boolValue(false),
 			)}, false)
 		},

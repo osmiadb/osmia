@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
@@ -139,6 +141,12 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 		}
 		c.n.o.Executor.Resume(background.Maintenance)
 		c.sealAll(sh, rows)
+		tid := ids.ObjectID(c.tableID(sh))
+		tnID, ok := tn.Get()
+		if !ok {
+			t.Fatalf("tenant key %v has no ID", tn)
+		}
+		kt := keyspace.ForTenant(tn.TypeID(), tnID)
 		// Pause Maintenance and Autonomous background task classes while
 		// warming the cache and measuring pool counters so background tasks
 		// (columnar steps, KV compactions, checkpoints, upkeep, and stream
@@ -146,6 +154,12 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 		// window. Pause does not stop background Stages such as kv flush.
 		func() {
 			defer pauseBackgroundTasks(c.n.o.Executor)()
+			// Checkpoint while tasks are paused so the unpaused checkpoint
+			// stage cannot flush the columnar watermark key between warming
+			// and measuring.
+			if err := c.n.checkpointer.Checkpoint(); err != nil {
+				t.Fatalf("checkpoint: %v", err)
+			}
 			// The reads of some rows by their keys, twice, warm the block cache.
 			warm := func() {
 				for id := 0; id < rows; id += 97 {
@@ -156,6 +170,22 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 			}
 			warm()
 			warm()
+			// The aggregate also reads the columnar watermark of the tenant,
+			// which the reads by key do not read. Read it here, so that its
+			// block is in the cache. The aggregate itself does not run before
+			// the measurement, so a scan of the table rows in the KV Store
+			// still reads blocks that the cache does not hold.
+			v, err := sh.machine.Views().View()
+			if err != nil {
+				t.Fatalf("open view for columnar watermark: %v", err)
+			}
+			wm, err := v.ColumnarWatermark(tid, kt)
+			if cerr := errors.Join(err, v.Close()); cerr != nil {
+				t.Fatalf("warm columnar watermark: %v", cerr)
+			}
+			if wm.GetSealedRowId() != rows {
+				t.Fatalf("sealed watermark row ID = %d, want %d", wm.GetSealedRowId(), rows)
+			}
 			before := c.n.pool.Stats()
 			cpart.Store(0)
 			got, reason := c.query(tn, agg)

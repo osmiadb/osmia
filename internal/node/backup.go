@@ -77,11 +77,9 @@ func (n *Node) newDatabaseIdentity(ctx context.Context) (ids.DatabaseHistory, er
 	if n.o.InMemory {
 		return dbid.Random(ctx)
 	}
-	records := backup.NewRecordStore(backup.NewFileRecord(n.o.FS, n.o.Dir))
-	if err := backup.CheckNoOpenStart(records); err != nil {
-		return ids.DatabaseHistory{}, err
-	}
-	return dbid.Random(ctx)
+	return backup.NewIdentityWithoutDestination(n.o.FS, n.o.Dir, func() (ids.DatabaseHistory, error) {
+		return dbid.Random(ctx)
+	})
 }
 
 // markLocalChange records the first client-initiated change on a restored data

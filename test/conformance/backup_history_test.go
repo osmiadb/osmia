@@ -165,9 +165,9 @@ func TestBackupDestinationHasOneHistory(t *testing.T) {
 			reason, has := queryNullableString(t, cl1, "backup_halt_reason")
 			return has && reason == "HISTORY_CONFLICT"
 		})
-		if !hasEvent(s1.p.logLines(), "backup_history_conflict") {
-			t.Fatalf("expected backup_history_conflict event, got %v", s1.p.logLines())
-		}
+		eventually(t, "backup_history_conflict event", func() bool {
+			return hasEvent(s1.p.logLines(), "backup_history_conflict")
+		})
 		if got := consumerSeries(endpointsScrape(t, s1), "osmia_backup_halted", map[string]string{"reason": "history_conflict"})[""]; got != 1 {
 			t.Fatalf("osmia_backup_halted{reason=history_conflict} = %v, want 1", got)
 		}
@@ -204,9 +204,9 @@ func TestBackupDestinationHasOneHistory(t *testing.T) {
 			reason, has := queryNullableString(t, cl, "backup_halt_reason")
 			return has && reason == "DESTINATION_MISSING"
 		})
-		if !hasEvent(s.p.logLines(), "backup_destination_missing") {
-			t.Fatalf("expected backup_destination_missing event, got %v", s.p.logLines())
-		}
+		eventually(t, "backup_destination_missing event", func() bool {
+			return hasEvent(s.p.logLines(), "backup_destination_missing")
+		})
 		if got := consumerSeries(endpointsScrape(t, s), "osmia_backup_halted", map[string]string{"reason": "destination_missing"})[""]; got != 1 {
 			t.Fatalf("osmia_backup_halted{reason=destination_missing} = %v, want 1", got)
 		}

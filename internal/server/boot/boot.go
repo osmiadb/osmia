@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -146,9 +147,12 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 					return d.Halt.Stop(ctx, errors.Join(err, cerr))
 				}
 				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					stopCtx := context.WithoutCancel(ctx)
+					d.Logger.Log(stopCtx, events.ServerStopping())
 					if cerr != nil {
 						return server.NewStartupError(cerr)
 					}
+					d.Logger.Log(stopCtx, events.ServerStopped())
 					return nil
 				}
 				return server.NewStartupError(errors.Join(err, cerr))

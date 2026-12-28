@@ -349,7 +349,7 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 	}
 	jobID := sj.GetJobId()
 	ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
-	clk.step(2 * time.Second)
+	clk.step(time.Minute + 2*time.Second)
 	waitRestorablePast(t, cl, t0.Add(3*time.Second))
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")

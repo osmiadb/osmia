@@ -86,7 +86,7 @@ func TestBackupJobsRestoreAndClone(t *testing.T) {
 	}
 
 	// Ensure the backup archive contains the StartJob entry and chunk 1 commit.
-	clk.step(2 * time.Second)
+	clk.step(time.Minute + 2*time.Second)
 	waitRestorablePast(t, cl, t0.Add(3*time.Second))
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")

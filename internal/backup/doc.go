@@ -101,11 +101,10 @@
 //     <data-dir>/backup-state). When the data directory exists, Claim holds an
 //     exclusive LockDir on it (creating no file inside it) from before the
 //     first read of the record until it returns; when it does not exist, Claim
-//     performs read-only destination checks first, creates and locks the
-//     directory, proceeds directly to Steps 3 and 4 when this call created an
-//     empty directory, and otherwise runs the full claim under the lock. Under
-//     the lock, Claim
-//     refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
+//     performs read-only destination checks first, and then creates and locks
+//     the directory. Only the holder of the lock removes a directory that it
+//     created, so a claim that cannot take the lock removes nothing. Under the
+//     lock, Claim refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
 //     removes any stale backup-state.tmp, refuses any record that already holds
 //     a KnownLog, reads log/1, the legacy marker, and one bounded ListPage over
 //     log/0000000000 after log/1, probes conditional create before writing
@@ -117,7 +116,8 @@
 //     settles it after Meta stores the identity).
 //   - CheckNoOpenStart returns OpenStartWithoutDestinationError when opening a
 //     data directory without --backup-url (or offline create-admin-token) and
-//     backup-state holds an open start.
+//     backup-state holds an open start. NewIdentityWithoutDestination runs that
+//     check and makes the identity under the lock of Claim.
 //   - VerifyDestinationAtBoot rejects incompatible formats, foreign databases,
 //     other branches, superseded histories, history conflicts, missing
 //     confirmed logs/commits, and destinations lacking conditional create with

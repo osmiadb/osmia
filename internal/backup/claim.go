@@ -17,12 +17,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/logging"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // DirInUseError reports that another process holds the data directory claim
-// lock or initialized the directory before Claim acquired it. Callers exit
-// with code 3.
+// lock, initialized the directory before the lock was taken, or kept removing
+// the directory while this call tried to lock it. Callers exit with code 3.
 type DirInUseError struct {
 	Dir string
 	Err error
@@ -56,6 +55,27 @@ func CheckNoOpenStart(records *RecordStore) error {
 	return nil
 }
 
+// NewIdentityWithoutDestination returns the identity that newID makes for a
+// database that starts without a backup destination. It holds the claim lock of
+// dir while it checks the record and calls newID, so no Claim on dir runs in
+// between. It returns DirInUseError when another process holds the lock, and
+// OpenStartWithoutDestinationError when the record holds an open start.
+func NewIdentityWithoutDestination(fsys vfs.FS, dir string, newID func() (ids.DatabaseHistory, error)) (id ids.DatabaseHistory, retErr error) {
+	lock, err := lockDataDir(fsys, dir)
+	if err != nil {
+		return ids.DatabaseHistory{}, err
+	}
+	defer func() {
+		if cerr := lock.Close(); cerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("unlock data directory %s: %w", dir, cerr))
+		}
+	}()
+	if err := CheckNoOpenStart(NewRecordStore(NewFileRecord(fsys, dir))); err != nil {
+		return ids.DatabaseHistory{}, err
+	}
+	return newID()
+}
+
 // ClaimConfig configures Claim.
 type ClaimConfig struct {
 	Store             objstore.Store
@@ -73,11 +93,10 @@ type ClaimConfig struct {
 // When cfg.Dir exists, Claim holds an exclusive directory lock on it (without
 // creating files inside it) from before the first read of the record until it
 // returns. When cfg.Dir does not exist, Claim performs read-only destination
-// checks before creating the directory, acquires the directory lock, proceeds
-// straight to Steps 3 and 4 if this call created an empty directory, and
-// otherwise re-runs the full claim under the lock so every mutation and Step
-// 3/4 decision observes locked state. Claim never settles the open start; Boot
-// does so after Meta durably stores the returned identity.
+// checks before creating the directory, so a refused destination leaves no
+// directory, and then creates and locks it. The full claim always runs under
+// the lock. Claim never settles the open start; Boot does so after Meta durably
+// stores the returned identity.
 func Claim(ctx context.Context, cfg ClaimConfig) (id ids.DatabaseHistory, retErr error) {
 	if cfg.Store == nil {
 		return ids.DatabaseHistory{}, errors.New("claim backup destination: store is nil")
@@ -104,31 +123,16 @@ func Claim(ctx context.Context, cfg ClaimConfig) (id ids.DatabaseHistory, retErr
 		return wrapClaimError(ctx, cfg.Logger, err)
 	}
 
-	var (
-		dirLock     io.Closer
-		created     []string
-		unusedCheck opt.Val[ledger.UnusedCheck]
-	)
-	lock, err := cfg.FS.LockDir(cfg.Dir)
-	switch {
-	case err == nil:
-		dirLock = lock
-	case errors.Is(err, fs.ErrNotExist):
-		chk, verr := led.VerifyUnused(ctx)
-		if verr != nil {
+	var created []string
+	dirLock, err := lockDataDir(cfg.FS, cfg.Dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if verr := led.VerifyUnused(ctx); verr != nil {
 			return ids.DatabaseHistory{}, classify(verr)
 		}
-		lk, made, lerr := createAndLockDir(cfg.FS, cfg.Dir)
-		if lerr != nil {
-			return ids.DatabaseHistory{}, lerr
-		}
-		dirLock = lk
-		created = made
-		unusedCheck = opt.Some(chk)
-	case isDirBusy(err):
-		return ids.DatabaseHistory{}, &DirInUseError{Dir: cfg.Dir, Err: err}
-	default:
-		return ids.DatabaseHistory{}, fmt.Errorf("lock data directory %s: %w", cfg.Dir, err)
+		dirLock, created, err = createAndLockDir(cfg.FS, cfg.Dir)
+	}
+	if err != nil {
+		return ids.DatabaseHistory{}, err
 	}
 	defer func() {
 		if retErr != nil && len(created) > 0 {
@@ -152,48 +156,51 @@ func Claim(ctx context.Context, cfg ClaimConfig) (id ids.DatabaseHistory, retErr
 		return ids.DatabaseHistory{}, err
 	}
 
-	now := clk.Now().UTC()
-	if chk, ok := unusedCheck.Get(); ok && len(created) > 0 {
-		entries, lerr := cfg.FS.List(cfg.Dir)
-		if lerr != nil {
-			return ids.DatabaseHistory{}, fmt.Errorf("list data directory %s: %w", cfg.Dir, lerr)
-		}
-		if len(entries) == 0 {
-			id, err = led.ClaimEmptyDir(ctx, chk, now)
-			if err != nil {
-				return ids.DatabaseHistory{}, classify(err)
-			}
-			return id, nil
-		}
-	}
-	id, err = led.Claim(ctx, now)
+	id, err = led.Claim(ctx, clk.Now().UTC())
 	if err != nil {
 		return ids.DatabaseHistory{}, classify(err)
 	}
 	return id, nil
 }
 
+// lockDataDir takes the claim lock of dir. It returns DirInUseError when
+// another process holds it.
+func lockDataDir(fsys vfs.FS, dir string) (io.Closer, error) {
+	lock, err := fsys.LockDir(dir)
+	switch {
+	case err == nil:
+		return lock, nil
+	case isDirBusy(err):
+		return nil, &DirInUseError{Dir: dir, Err: err}
+	default:
+		return nil, fmt.Errorf("lock data directory %s: %w", dir, err)
+	}
+}
+
+// createAndLockDir makes dir and locks it, and returns the directories that it
+// made. It removes nothing when it fails: only the holder of the lock of a
+// directory removes it, and a failed call holds no lock.
 func createAndLockDir(fsys vfs.FS, dir string) (io.Closer, []string, error) {
-	// Retry once if another process deleted an empty directory between mkdir and LockDir.
+	// A refused claim removes the directories that it made, which can happen
+	// between the steps of this call. Try one more time then.
 	var lastErr error
 	for range 2 {
-		made, merr := makeDataDirTrack(fsys, dir)
-		if merr != nil {
-			return nil, nil, errors.Join(merr, removeEmptyCreatedDirs(fsys, made))
-		}
-		lk, lerr := fsys.LockDir(dir)
-		if lerr == nil {
-			return lk, made, nil
-		}
-		rerr := removeEmptyCreatedDirs(fsys, made)
-		if errors.Is(lerr, fs.ErrNotExist) {
-			lastErr = errors.Join(fmt.Errorf("lock data directory %s: %w", dir, lerr), rerr)
+		made, err := makeDataDirTrack(fsys, dir)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, nil, err
+			}
+			lastErr = err
 			continue
 		}
-		if isDirBusy(lerr) {
-			return nil, nil, errors.Join(&DirInUseError{Dir: dir, Err: lerr}, rerr)
+		lock, err := lockDataDir(fsys, dir)
+		if err == nil {
+			return lock, made, nil
 		}
-		return nil, nil, errors.Join(fmt.Errorf("lock data directory %s: %w", dir, lerr), rerr)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, err
+		}
+		lastErr = &DirInUseError{Dir: dir, Err: err}
 	}
 	return nil, nil, lastErr
 }
@@ -248,6 +255,9 @@ func wrapClaimError(ctx context.Context, logger *logging.Logger, err error) erro
 			logger.Log(ctx, events.BackupDestinationMissing(dberr.Sprintf("unknown")))
 		}
 		return &DestinationError{Msg: err.Error() + newDestHint, Err: err}
+	}
+	if _, ok := errors.AsType[*ledger.UnidentifiedLogError](err); ok {
+		return &DestinationError{Msg: err.Error() + "; use an empty data directory", Err: err}
 	}
 	if _, ok := errors.AsType[*ledger.OtherWriterError](err); ok {
 		return &DestinationError{Msg: err.Error() + newDestHint, Err: err}

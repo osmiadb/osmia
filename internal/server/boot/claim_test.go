@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -201,7 +202,14 @@ func TestBootSIGTERMDuringClaimExitsCleanly(t *testing.T) {
 				}
 			}
 			d, codes := bootDeps(dir, "s3://cancel-claim/p", env)
+			var log bytes.Buffer
+			d.Logger = logging.New(&log, slog.LevelInfo)
 			err := Run(ctx, d)
+			for _, event := range []string{"server_stopping", "server_stopped"} {
+				if !strings.Contains(log.String(), event) {
+					t.Errorf("no %s in the log: %s", event, log.String())
+				}
+			}
 			if err != nil {
 				t.Fatalf("boot.Run canceled during claim = %v, want nil (clean exit 0)", err)
 			}
@@ -257,4 +265,50 @@ func TestBootNoBackupURLFatalErrorOnCorruptOrUnreadableRecord(t *testing.T) {
 			t.Fatalf("unreadable backup-state err = %v, want ErrDataCorrupted", err)
 		}
 	})
+}
+
+// wal/ appears after boot.Run looked for it and before the early claim looks.
+// The test holds the lock of the WAL, so a claim that goes on cannot serve.
+func TestBootEarlyClaimRefusesADatabaseThatAppeared(t *testing.T) {
+	bdir, dir := t.TempDir(), t.TempDir()
+	walDir := filepath.Join(dir, node.WALDir)
+	var walLock io.Closer
+	d, _ := bootDeps(dir, "file://"+bdir, nil)
+	d.Disk = &vfstest.HookFS{Base: vfs.OS{}, OnLockDir: func(base vfs.FS, name string) (io.Closer, error) {
+		if name == dir && walLock == nil {
+			if err := os.Mkdir(walDir, 0o700); err != nil {
+				return nil, err
+			}
+			lock, err := base.Lock(filepath.Join(walDir, "LOCK"))
+			if err != nil {
+				return nil, err
+			}
+			walLock = lock
+		}
+		return base.LockDir(name)
+	}}
+	err := Run(t.Context(), d)
+	if walLock == nil {
+		t.Fatal("boot.Run did not lock the data directory")
+	}
+	defer func() { _ = walLock.Close() }()
+	_, isStartup := errors.AsType[*server.StartupError](err)
+	if _, busy := errors.AsType[*backup.DirInUseError](err); !isStartup || !busy {
+		t.Fatalf("boot.Run = %v, want *server.StartupError with *backup.DirInUseError", err)
+	}
+	if entries, err := os.ReadDir(bdir); err != nil || len(entries) != 0 {
+		t.Fatalf("destination after the refusal = %v (err=%v), want empty", entries, err)
+	}
+}
+
+func TestBootWithBackupURLStopsTheProcessOnACorruptRecord(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), []byte("corrupt-backup-state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, codes := bootDeps(dir, "file://"+t.TempDir(), nil)
+	err := Run(t.Context(), d)
+	if !slices.Equal(*codes, []int{1}) || !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("boot.Run = %v with exit codes %v, want ErrDataCorrupted and [1]", err, *codes)
+	}
 }

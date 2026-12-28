@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -18,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 type claimStopStore struct {
@@ -235,5 +237,56 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type claimProbeStore struct {
+	objstore.Store
+	onProbe func()
+}
+
+func (s *claimProbeStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	s.onProbe()
+	return s.Store.PutExclusive(ctx, key, data)
+}
+
+// A start with a destination holds the claim lock and has written nothing. A
+// start without one makes no identity then.
+func TestNewDatabaseIdentityIsRefusedWhileAClaimHoldsTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	fsys := vfs.OS{}
+	inProbe, release := make(chan struct{}), make(chan struct{})
+	entered := sync.OnceFunc(func() { close(inProbe) })
+	var hold sync.Once
+	store := &claimProbeStore{Store: objstore.NewMem(), onProbe: func() {
+		hold.Do(func() { entered(); <-release })
+	}}
+	var claimErr error
+	claim := testworkers.Start(1, func(int) error {
+		defer entered()
+		_, claimErr = backup.Claim(t.Context(), backup.ClaimConfig{
+			Store: store, URL: "mem://dest", Records: backup.NewRecordStore(backup.NewFileRecord(fsys, dir)),
+			FS: fsys, Dir: dir, Clock: clock.Real{}, RequireNoDatabase: true,
+		})
+		return nil
+	})
+	<-inProbe
+	n := openNodeForClaimTest(t, fsys, dir, nil)
+	_, leadErr := n.Lead(t.Context())
+	_, hasID := n.DatabaseHistory().Get()
+	lsn := n.meta.log.CommittedLSN()
+	closeErr := n.Close(t.Context(), false)
+	close(release)
+	if err := claim.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := errors.AsType[*backup.DirInUseError](leadErr); !ok {
+		t.Fatalf("Lead = %v, want *backup.DirInUseError", leadErr)
+	}
+	if hasID || lsn != 0 {
+		t.Fatalf("identity = %v and Meta LSN = %d after the refusal, want none", hasID, lsn)
+	}
+	if claimErr != nil || closeErr != nil {
+		t.Fatalf("claim = %v, close = %v", claimErr, closeErr)
 	}
 }

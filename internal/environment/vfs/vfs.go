@@ -82,8 +82,9 @@ type FS interface {
 	// LockDir takes an exclusive lock on the existing directory at name. It
 	// creates neither name nor any file inside it. It fails when name does not
 	// exist, when name is not a directory, or when another LockDir holds the
-	// directory, also when that LockDir is in the same process. Close releases
-	// the lock.
+	// directory, also when that LockDir is in the same process. It fails with
+	// fs.ErrNotExist when the directory is removed or replaced before the lock
+	// is taken. Close releases the lock.
 	LockDir(name string) (io.Closer, error)
 	// Statfs returns the space of the disk that holds name.
 	Statfs(name string) (DiskSpace, error)

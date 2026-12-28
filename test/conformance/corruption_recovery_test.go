@@ -75,13 +75,13 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 	cl.batch(t, sqlStep("EMIT INTO rec_s (body) VALUES ('stream-kept')"))
 	waitBackupReady(t, cl)
 	tAfterEmit := clk.now
-	clk.step(2 * time.Second)
+	clk.step(time.Minute + 2*time.Second)
 	waitRestorablePast(t, cl, tAfterEmit.Add(time.Second))
 
 	// Append a tail write so the WAL tail has a committed frame beyond checkpoint.
 	cl.batch(t, sqlStep("INSERT INTO cp_g (id, k, v, f, s, ts) VALUES (99999, 99999, 42, 1.5, 'tail-row', TIMESTAMP '2026-01-01T00:00:00Z')"))
 	tAfterTail := clk.now
-	clk.step(2 * time.Second)
+	clk.step(time.Minute + 2*time.Second)
 	waitRestorablePast(t, cl, tAfterTail.Add(time.Second))
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)

@@ -36,49 +36,30 @@ func (e *MissingFirstItemError) Error() string {
 
 var errNoChange = errors.New("backup record unchanged")
 
-// UnusedCheck attests that VerifyUnused passed Steps 1 and 2 for an empty
-// record. It authorizes ClaimEmptyDir to proceed directly to Steps 3 and 4 once
-// the caller holds the lock on a directory verified to be empty.
-type UnusedCheck struct {
-	verified bool
+// UnidentifiedLogError reports a local record that knows a log while the
+// database has no identity in Meta. The destination is not read.
+type UnidentifiedLogError struct{}
+
+func (*UnidentifiedLogError) Error() string {
+	return "the data directory has a backup record of a confirmed log, but its database has no identity"
 }
 
 // VerifyUnused performs the read-only destination checks (log/1, legacy marker,
 // later log items, and conditional-create probe) without reading or modifying
 // records. Callers use it before creating a missing data directory so refusals
 // leave nothing behind on disk.
-func (l *Ledger) VerifyUnused(ctx context.Context) (UnusedCheck, error) {
+func (l *Ledger) VerifyUnused(ctx context.Context) error {
 	firstOpt, err := ReadFirstItem(ctx, l.store)
 	if err != nil {
-		return UnusedCheck{}, err
+		return err
 	}
 	if first, exists := firstOpt.Get(); exists {
-		return UnusedCheck{}, &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
+		return &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
 	}
 	if err := l.verifyNoMarkerOrLaterItem(ctx); err != nil {
-		return UnusedCheck{}, err
+		return err
 	}
-	if err := l.probe(ctx); err != nil {
-		return UnusedCheck{}, err
-	}
-	return UnusedCheck{verified: true}, nil
-}
-
-// ClaimEmptyDir performs Steps 3 and 4 after VerifyUnused passed and the caller
-// acquired the lock on a directory verified to be empty. It refuses any record
-// that already contains a KnownLog.
-func (l *Ledger) ClaimEmptyDir(ctx context.Context, check UnusedCheck, now time.Time) (ids.DatabaseHistory, error) {
-	if !check.verified {
-		return ids.DatabaseHistory{}, errors.New("claim backup destination: unused check was not verified")
-	}
-	rec, err := l.records.Get()
-	if err != nil {
-		return ids.DatabaseHistory{}, err
-	}
-	if hasAnyKnownLog(rec) {
-		return ids.DatabaseHistory{}, &LostError{msg: "backup record already knows a log, but Meta has no database identity"}
-	}
-	return l.claimSteps34(ctx, now)
+	return l.probe(ctx)
 }
 
 // Claim claims an unused destination for a database that has no identity in
@@ -94,7 +75,7 @@ func (l *Ledger) Claim(ctx context.Context, now time.Time) (ids.DatabaseHistory,
 		return ids.DatabaseHistory{}, err
 	}
 	if hasAnyKnownLog(rec) {
-		return ids.DatabaseHistory{}, &LostError{msg: "backup record already knows a log, but Meta has no database identity"}
+		return ids.DatabaseHistory{}, &UnidentifiedLogError{}
 	}
 
 	// Step 1: read log/1, the old-format marker, and one bounded list of
@@ -126,10 +107,7 @@ func (l *Ledger) Claim(ctx context.Context, now time.Time) (ids.DatabaseHistory,
 	if err := l.probe(ctx); err != nil {
 		return ids.DatabaseHistory{}, err
 	}
-	return l.claimSteps34(ctx, now)
-}
 
-func (l *Ledger) claimSteps34(ctx context.Context, now time.Time) (ids.DatabaseHistory, error) {
 	// Steps 3 and 4: persist a fresh item ID (reusing any open start identity
 	// in the record), send log/1 once, and read it back regardless of result.
 	var lastErr error

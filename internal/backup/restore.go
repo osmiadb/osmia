@@ -368,7 +368,8 @@ func replayShardIntoStaging(
 	nextLSN := base.manifest.CheckpointLSN + 1
 	prevTime := base.manifest.CutTime
 	reachedCut := hasEnd && nextLSN > shippedLSN
-	for _, sp := range reader.db.wals[shardID] {
+	spans := reader.db.wals[shardID]
+	for si, sp := range spans {
 		if reachedCut || sp.last < nextLSN {
 			continue
 		}
@@ -377,6 +378,9 @@ func replayShardIntoStaging(
 		}
 		frames, err := readSpan(ctx, reader.store, reader.db.id, sp)
 		if err != nil {
+			if sp.object && errors.Is(err, objstore.ErrNotFound) {
+				return shardReplayStats{}, missingSpanGapError(ctx, reader.store, reader.db.id, shardID, sp, spans[si+1:], nextLSN, shippedLSN, hasEnd, prevTime)
+			}
 			return shardReplayStats{}, err
 		}
 		for _, fr := range frames {

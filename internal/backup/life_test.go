@@ -76,10 +76,10 @@ func (l life) pass(t *testing.T) {
 func (l life) stopped() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.haltReason != HaltNone
+	return l.haltReason.IsSome()
 }
 
-func (l life) haltedWith() HaltReason {
+func (l life) haltedWith() opt.Val[HaltReason] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.haltReason

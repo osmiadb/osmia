@@ -213,6 +213,7 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	cl.batch(t, sqlStep("INSERT INTO items (id, body) VALUES (3, 'v3')"))
 	clk.step(2 * time.Second)
 	tSafe := waitRestorablePast(t, cl, tAfterV1.Add(23*time.Second))
+	srcDBID := querySingleString(t, cl, "SELECT database_id FROM system.server")
 
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
@@ -331,28 +332,30 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	t.Run("reject_mixed_database_ids", func(t *testing.T) {
 		mixed := t.TempDir()
 		copyBackupDir(t, bdir, mixed)
-		origLog, err := os.ReadFile(filepath.Join(bdir, "log", "00000000000000000001"))
-		if err != nil || len(origLog) < 28 {
-			t.Fatalf("read source log/1: len=%d err=%v", len(origLog), err)
-		}
-		mb := origLog[12:28]
-		srcDBID := fmt.Sprintf("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-			mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6], mb[7],
-			mb[8], mb[9], mb[10], mb[11], mb[12], mb[13], mb[14], mb[15])
-		commitPaths := findBackupKeys(mixed, func(rel string) bool {
-			return strings.Contains(rel, "/main/c/")
-		})
-		if len(commitPaths) == 0 {
-			t.Fatal("no commit files found in backup copy")
-		}
-		raw, err := os.ReadFile(commitPaths[len(commitPaths)-1])
-		if err != nil || len(raw) < 36 {
-			t.Fatalf("read commit: len=%d err=%v", len(raw), err)
+		candidates := findBackupKeys(mixed, func(string) bool { return true })
+		if len(candidates) == 0 {
+			t.Fatal("no backup objects found in backup copy")
 		}
 		fid := foreignID()
+		var targetPath string
+		var bestSize int64 = -1
+		for _, p := range candidates {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() > bestSize && info.Size() >= 36 {
+				bestSize = info.Size()
+				targetPath = p
+			}
+		}
+		raw, err := os.ReadFile(targetPath)
+		if err != nil || len(raw) < 36 {
+			t.Fatalf("read object %s: len=%d err=%v", targetPath, len(raw), err)
+		}
 		copy(raw[12:28], fid[:])
 		binary.LittleEndian.PutUint32(raw[28:32], crc32.Checksum(raw[0:28], crc32.MakeTable(crc32.Castagnoli)))
-		if err := os.WriteFile(commitPaths[len(commitPaths)-1], raw, 0o600); err != nil {
+		if err := os.WriteFile(targetPath, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + mixed, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
@@ -364,47 +367,67 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
-	// 7. Missing base file object rejected with exit 1.
-	t.Run("reject_missing_base_file", func(t *testing.T) {
-		gapped := t.TempDir()
-		copyBackupDir(t, bdir, gapped)
-		baseFiles := findBackupKeys(gapped, func(rel string) bool {
-			return strings.Contains(rel, "/f/")
-		})
-		if len(baseFiles) == 0 {
-			t.Fatal("expected base files in backup copy")
+	// 7. Missing WAL object (LSN gap) rejected with exit 1 naming the missing LSN range.
+	t.Run("reject_missing_wal_segment", func(t *testing.T) {
+		walBdir := t.TempDir()
+		ws, wask := startBackupServer(t, t.TempDir(), "file://"+walBdir, nil, nil, true)
+		wclk := &outboxClock{control: func(r string) { wask(r) }, ask: wask, t0: t0, now: t0}
+		wcl := newClient(t, ws, entryGRPC)
+		wcl.execDDL(t, sqlStep("CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id))"))
+		_, wt0 := waitBackupReady(t, wcl)
+		canary := "WAL-CANARY-" + strings.Repeat("Z", 300<<10)
+		wclk.step(2 * time.Second)
+		wcl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(canary)))
+		waitRestorablePast(t, wcl, wt0)
+		if code := ws.stop(t); code != 0 {
+			t.Fatalf("wal source stop = %d, want 0", code)
 		}
-		if err := os.Remove(baseFiles[0]); err != nil {
+		gapped := t.TempDir()
+		copyBackupDir(t, walBdir, gapped)
+		hits := findByteMarkers(collectBackupDirFiles(t, gapped), [][]byte{[]byte(canary)})
+		if len(hits) != 1 {
+			t.Fatalf("expected unique WAL canary object, found %v", hits)
+		}
+		if err := os.Remove(filepath.Join(gapped, filepath.FromSlash(hits[0]))); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + gapped, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
-		if r.code != 1 {
-			t.Fatalf("exit = %d stderr = %q, want exit 1", r.code, r.stderr)
+		if r.code != 1 || !strings.Contains(r.stderr, "LSN") {
+			t.Fatalf("exit = %d stderr = %q, want exit 1 naming LSN gap", r.code, r.stderr)
 		}
 	})
 
-	// 8. CRC-32C corruption rejected with exit 1.
+	// 8. CRC-32C corruption rejected with exit 1 naming file and byte offset.
 	t.Run("reject_crc_corruption", func(t *testing.T) {
 		corrupt := t.TempDir()
 		copyBackupDir(t, bdir, corrupt)
-		commitPaths := findBackupKeys(corrupt, func(rel string) bool {
-			return strings.Contains(rel, "/main/c/")
-		})
-		if len(commitPaths) == 0 {
-			t.Fatal("expected commit files")
+		candidates := findBackupKeys(corrupt, func(string) bool { return true })
+		if len(candidates) == 0 {
+			t.Fatal("expected backup files")
 		}
-		latest := commitPaths[len(commitPaths)-1]
-		data, err := os.ReadFile(latest)
+		var targetPath string
+		var bestSize int64 = -1
+		for _, p := range candidates {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() > bestSize && info.Size() >= 36 {
+				bestSize = info.Size()
+				targetPath = p
+			}
+		}
+		data, err := os.ReadFile(targetPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 		data[len(data)-1] ^= 0x55
-		if err := os.WriteFile(latest, data, 0o600); err != nil {
+		if err := os.WriteFile(targetPath, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + corrupt, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
-		if r.code != 1 || !strings.Contains(strings.ToLower(r.stderr), "crc") {
-			t.Fatalf("exit = %d stderr = %q, want exit 1 naming CRC corruption", r.code, r.stderr)
+		if r.code != 1 || !strings.Contains(r.stderr, "byte offset") || !strings.Contains(strings.ToLower(r.stderr), "crc") {
+			t.Fatalf("exit = %d stderr = %q, want exit 1 naming CRC corruption and byte offset", r.code, r.stderr)
 		}
 	})
 
@@ -645,13 +668,12 @@ func TestBackupErasurePreDeleteRestore(t *testing.T) {
 				sqlStep("INSERT INTO t_row (id, body) VALUES (1, $p1)", stringValue(rowCanary)),
 				sqlStep("INSERT INTO t_range (id, body) VALUES (1, $p1)", stringValue(rangeCanary)),
 			)
+			waitBackupReady(t, cl)
 			eventually(t, "backup captures pre-delete canaries", func() bool {
 				files := listAll()
-				return countShardFileDirs(files) >= 10 &&
-					len(findByteMarkers(files, [][]byte{[]byte(rowCanary)})) > 0 &&
+				return len(findByteMarkers(files, [][]byte{[]byte(rowCanary)})) > 0 &&
 					len(findByteMarkers(files, [][]byte{[]byte(rangeCanary)})) > 0
 			})
-			waitBackupReady(t, cl)
 			clk.step(2 * time.Second)
 			tPreDelete := clk.now
 			clk.step(time.Minute + time.Second)

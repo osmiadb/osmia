@@ -96,6 +96,9 @@ func TestVerifyDestinationAtBootRejectsBeforeStartingAutonomousWorkers(t *testin
 				name == "position retirement" ||
 				name == "stream rewrite" ||
 				name == "outbox upkeep" ||
+				name == "idempotency removal" ||
+				name == "backup" ||
+				strings.HasPrefix(name, "outbox delivery ") ||
 				strings.HasPrefix(name, "consumer") {
 				t.Fatalf("autonomous worker %q ran despite VerifyDestinationAtBoot rejection", name)
 			}

@@ -639,7 +639,7 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 			return BackupStats{
 				PendingWALBytes: 8192,
 				Lag:             opt.Some(3 * time.Second),
-				HaltReason:      "HISTORY_CONFLICT",
+				HaltReason:      opt.Some(BackupHaltHistoryConflict),
 				RestorableFrom:  opt.Some(rFrom),
 				RestorableTo:    opt.Some(rTo),
 			}

@@ -73,8 +73,8 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 				backupLag = types.IntervalValue(iv)
 			}
 		}
-		if st.HaltReason != "" {
-			backupHaltReason = types.StringValue(st.HaltReason)
+		if hr, ok := st.HaltReason.Get(); ok {
+			backupHaltReason = types.StringValue(backupHaltReasonString(hr))
 		}
 		if t, ok := st.RestorableFrom.Get(); ok {
 			backupRestorableFrom = timestampOrNull(t)
@@ -105,6 +105,18 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		OutboxPaused:          types.BoolValue(control.OutboxPaused),
 		BackgroundPaused:      types.BoolValue(control.BackgroundPaused),
 	})
+}
+
+func backupHaltReasonString(hr BackupHaltReason) string {
+	switch hr {
+	case BackupHaltHistoryConflict:
+		return "HISTORY_CONFLICT"
+	case BackupHaltDestinationMissing:
+		return "DESTINATION_MISSING"
+	case BackupHaltDestinationInUse:
+		return "DESTINATION_IN_USE"
+	}
+	return ""
 }
 
 func timestampOrNull(t time.Time) types.Value {

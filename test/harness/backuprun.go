@@ -332,7 +332,7 @@ func executeBackupFaultRun(
 	)
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, curObjs, ok := readArchive(srv, backupPrefix)
-		if !ok || !watermarksAtOrPast(dest, wantShards, safeNanos) {
+		if !ok || !restorableAtOrPast(dest, wantShards, safeNanos) {
 			return false
 		}
 		finalDest, objs = dest, curObjs

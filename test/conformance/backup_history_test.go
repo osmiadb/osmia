@@ -4,10 +4,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
@@ -95,9 +95,8 @@ func TestBackupDestinationHasOneHistory(t *testing.T) {
 			ts, ok := queryNullableTimestamp(t, cl2, "backup_restorable_to")
 			from, fok := queryNullableTimestamp(t, cl2, "backup_restorable_from")
 			halt, hok := queryNullableString(t, cl2, "backup_halt_reason")
-			commits := findBackupKeys(bdir, func(rel string) bool { return strings.Contains(rel, "/main/c/") })
-			t.Fatalf("backup_restorable_to did not advance past %s: t1=%s from=(%s,%t) to=(%s,%t) halt=(%q,%t) commits=%d",
-				t1.Add(time.Minute), t1, from, fok, ts, ok, halt, hok, len(commits))
+			t.Fatalf("backup_restorable_to did not advance past %s: t1=%s from=(%s,%t) to=(%s,%t) halt=(%q,%t)",
+				t1.Add(time.Minute), t1, from, fok, ts, ok, halt, hok)
 		}
 
 		pCopy := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", copyDir, "--backup-url", "file://" + bdir}, nil)
@@ -226,9 +225,42 @@ func TestABackupWithoutCommitsIsQuiet(t *testing.T) {
 	clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
 	cl := newClient(t, s, entryGRPC)
 	_, t1 := waitBackupReady(t, cl)
+	// Wait for the initial boot retention round (log/2) to settle before
+	// measuring idle keepalive PUTs.
+	prevReqs := -1
+	lastChange := clock.Monotonic()
+	eventually(t, "initial backup activity settles", func() bool {
+		cur := len(srv.Requests())
+		if cur != prevReqs {
+			prevReqs = cur
+			lastChange = clock.Monotonic()
+			return false
+		}
+		return clock.Monotonic().Sub(lastChange) >= 500*time.Millisecond
+	})
 	srv.ClearRequests()
 
-	for range 3 {
+	// Advance in sub-minute steps first: zero PUTs must occur before 1 minute elapses.
+	for range 2 {
+		clk.step(20 * time.Second)
+		procrunner.AssertQuietFor(t, 500*time.Millisecond, "idle backup wrote PUT before 1-minute keepalive elapsed", func() bool {
+			for _, req := range srv.Requests() {
+				if req.Method == http.MethodPut {
+					t.Logf("unexpected early PUT: %s", req.Key)
+					return false
+				}
+			}
+			return true
+		})
+	}
+	// Finish the first minute and two more idle minutes.
+	clk.step(25 * time.Second)
+	eventually(t, "restorable_to advances on first keepalive", func() bool {
+		ts, ok := queryNullableTimestamp(t, cl, "backup_restorable_to")
+		return ok && ts.After(t1)
+	})
+	t1, _ = queryNullableTimestamp(t, cl, "backup_restorable_to")
+	for range 2 {
 		clk.step(time.Minute)
 		eventually(t, "restorable_to advances on keepalive", func() bool {
 			ts, ok := queryNullableTimestamp(t, cl, "backup_restorable_to")

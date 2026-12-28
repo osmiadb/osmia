@@ -24,8 +24,8 @@ type gcPass struct {
 	cursor  opt.Val[objstore.PageCursor]
 	objects []backupfmt.ObjectKey
 	aborts  []objstore.IncompleteUpload
-	// need is the commit whose proof lets deletes begin, or 0 while listing.
-	need   backupfmt.CommitSeq
+	// need is the commit whose proof lets deletes begin, or None while listing.
+	need   opt.Val[backupfmt.CommitSeq]
 	oldest map[ids.ShardID]baseFiles
 }
 
@@ -34,18 +34,30 @@ const sweepBatch = 10_000
 
 // waitsForCommit reports whether the pass needs a commit after its listing.
 func (g *gcPass) waitsForCommit(made backupfmt.CommitSeq) bool {
-	return g != nil && g.need > made
+	if g == nil {
+		return false
+	}
+	need, ok := g.need.Get()
+	return ok && need > made
 }
 
 // waitsForProof reports whether the commit that the pass needs is made and not
 // yet proved.
 func (g *gcPass) waitsForProof(made, proved backupfmt.CommitSeq) bool {
-	return g != nil && g.need != 0 && g.need <= made && proved < g.need
+	if g == nil {
+		return false
+	}
+	need, ok := g.need.Get()
+	return ok && need <= made && proved < need
 }
 
 func (s *Shipper) gcReady() bool {
+	need, ok := s.gc.need.Get()
+	if !ok {
+		return true
+	}
 	proved, _ := s.led.Proved()
-	return s.gc.need == 0 || proved >= s.gc.need
+	return proved >= need
 }
 
 // gcTarget is one prefix to list under the followed destination log.
@@ -78,34 +90,35 @@ func (s *Shipper) stepGC(ctx context.Context, now instant) error {
 	hasFloor := known.Item.ItemFloor().IsSome()
 	aged := hasFloor && now.wall.Sub(time.Unix(0, int64(known.Item.ItemWrittenAt())).UTC()) >= s.gcGrace
 	waiting := len(g.aborts) + len(g.objects)
+	_, hasNeed := g.need.Get()
 	switch {
-	case g.need != 0 && len(g.aborts) > 0:
+	case hasNeed && len(g.aborts) > 0:
 		if err := s.store.AbortIncomplete(ctx, g.aborts[0]); err != nil && !errors.Is(err, objstore.ErrNotFound) {
 			return err
 		}
 		g.aborts = g.aborts[1:]
-	case g.need != 0 && len(g.objects) > 0:
+	case hasNeed && len(g.objects) > 0:
 		s.fireHook(hookBeforeGCDelete, "", g.objects[0])
 		if err := s.store.Delete(ctx, g.objects[0]); err != nil && !errors.Is(err, objstore.ErrNotFound) {
 			return err
 		}
 		g.objects = g.objects[1:]
-	case g.need != 0:
-		g.need = 0
+	case hasNeed:
+		g.need = opt.None[backupfmt.CommitSeq]()
 	case waiting >= sweepBatch:
 		made, _ := s.led.Made()
-		g.need = made + 1
+		g.need = opt.Some(made + 1)
 		s.nextWAL = now
 	case !g.uploads:
-		return s.listUploads(ctx, g)
+		return s.listUploads(ctx, g, sweepBatch-waiting)
 	case !g.planned && aged:
 		g.planned = true
 		return s.planSweep(ctx, g)
 	case len(g.targets) > 0:
-		return s.listTarget(ctx, g)
+		return s.listTarget(ctx, g, sweepBatch-waiting)
 	case waiting > 0:
 		made, _ := s.led.Made()
-		g.need = made + 1
+		g.need = opt.Some(made + 1)
 		s.nextWAL = now
 	default:
 		s.gc = nil
@@ -118,7 +131,7 @@ func (s *Shipper) stepGC(ctx context.Context, now instant) error {
 
 // listUploads finds unfinished uploads under this destination log that belong
 // to an earlier process or to an abandoned attempt of this process.
-func (s *Shipper) listUploads(ctx context.Context, g *gcPass) error {
+func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error {
 	h, err := s.led.History()
 	if err != nil {
 		return err
@@ -128,7 +141,7 @@ func (s *Shipper) listUploads(ctx context.Context, g *gcPass) error {
 		return errors.New("list incomplete backup uploads: ledger has not booted")
 	}
 	curHist := h.Segments[0].History
-	page, err := s.store.ListIncompletePage(ctx, backupfmt.DestinationPrefix(h.Destination), g.cursor, 0)
+	page, err := s.store.ListIncompletePage(ctx, backupfmt.DestinationPrefix(h.Destination), g.cursor, maxKeys)
 	if err != nil {
 		return err
 	}
@@ -268,9 +281,9 @@ func (g *gcPass) unused(o backupfmt.FileObject, key backupfmt.ObjectKey) bool {
 	return ok && !oldest.keys[key.String()] && sentBefore(o, oldest.manifest)
 }
 
-func (s *Shipper) listTarget(ctx context.Context, g *gcPass) error {
+func (s *Shipper) listTarget(ctx context.Context, g *gcPass, maxKeys int) error {
 	t := g.targets[0]
-	page, err := s.store.ListPage(ctx, t.prefix, g.cursor, 0)
+	page, err := s.store.ListPage(ctx, t.prefix, g.cursor, maxKeys)
 	if err != nil {
 		return err
 	}

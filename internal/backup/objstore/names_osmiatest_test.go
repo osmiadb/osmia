@@ -112,6 +112,63 @@ var storeAnswers = map[string]func(t *testing.T, st objstore.Store, key backupfm
 // the change fails. Then somebody asks whether the object exists, and the
 // power fails after the answer. The test does this for each write and each
 // sync of each change.
+// TestSharedMainWDirSettlesConcurrentProcessWrite verifies that shared main/w
+// directories are never cached in durableNames.settled, so a concurrent write
+// by another process whose SyncDir did not finish is settled before returning
+// the object and survives a loss of power.
+func TestSharedMainWDirSettlesConcurrentProcessWrite(t *testing.T) {
+	rec := newBackupDisk(t)
+	dest, hist := testDest(t)
+	wal1, err := backupfmt.WALKey(dest, hist, 1, 1, 1, sha256.Sum256([]byte("wal-1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal2, err := backupfmt.WALKey(dest, hist, 2, 2, 1, sha256.Sum256([]byte("wal-2")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	walDir := "/backup/" + path.Dir(wal1.String())
+
+	procA := openFileStore(t, rec)
+	if err := procA.PutExclusive(t.Context(), wal1, []byte("wal-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := procA.Get(t.Context(), wal1); err != nil {
+		t.Fatal(err)
+	}
+
+	procB := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
+		if class == vfs.ClassSync && name == walDir {
+			return errors.New("process B died before syncing main/w")
+		}
+		return nil
+	}))
+	if err := procB.PutExclusive(t.Context(), wal2, []byte("wal-2")); err == nil {
+		t.Fatal("expected procB PutExclusive to fail on SyncDir")
+	}
+
+	got, err := procA.Get(t.Context(), wal2)
+	if err != nil {
+		t.Fatalf("procA.Get(wal2): %v", err)
+	}
+	if string(got) != "wal-2" {
+		t.Fatalf("got %q, want wal-2", got)
+	}
+
+	crashed, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := objstore.OpenReader(t.Context(), "file:///backup", objstore.Options{FS: crashed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	if _, err := reader.Get(t.Context(), wal2); err != nil {
+		t.Fatalf("wal2 disappeared after power loss even though procA.Get returned it: %v", err)
+	}
+}
+
 func TestFileStoreAnswersHoldAfterALossOfPower(t *testing.T) {
 	manifest := func(lsn logentry.LSN) backupfmt.ObjectKey {
 		dest, hist := testDest(t)

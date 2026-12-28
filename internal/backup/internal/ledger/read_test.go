@@ -759,6 +759,39 @@ func TestReadCommitRejectsWrongPlaceAndWALHistory(t *testing.T) {
 	}
 }
 
+func TestLastItemRejectsDatabaseIDMismatch(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	dh2 := identity(t, 2, 1, 1)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	destID := backupfmt.DestinationIDOf(itemID(t, 1))
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 1), WrittenAt: 1, Identity: dh1, Current: h1,
+	})
+	p := backupfmt.Place{History: 1, Seq: 1}
+	payload, err := backupfmt.EncodeLogItem(backupfmt.CloseItem{
+		Version: backupfmt.LogItemVersion, ID: itemID(t, 2), WrittenAt: 2, Identity: dh2, Current: h1,
+		Floor: backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, Retention: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := backupfmt.EncodeEnvelope(dh2.DatabaseID(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := backupfmt.ItemKey(2, destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutExclusive(t.Context(), key2, env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LastItem(t.Context(), store); err == nil {
+		t.Fatal("LastItem accepted log item 2 with mismatched database ID")
+	}
+}
+
 func TestHistoryOldestTime(t *testing.T) {
 	sum := sha256.Sum256([]byte("manifest"))
 	destID := backupfmt.DestinationIDOf(itemID(t, 1))

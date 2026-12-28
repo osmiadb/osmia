@@ -58,11 +58,9 @@ func defectOn(name string) bool { return testport.Enabled && testport.Defect(nam
 type HaltReason uint8
 
 const (
-	// HaltNone indicates that backup shipping is not permanently halted.
-	HaltNone HaltReason = iota
 	// HaltHistoryConflict indicates that another writer took the next commit
 	// position or the destination moved past this data directory.
-	HaltHistoryConflict
+	HaltHistoryConflict HaltReason = iota + 1
 	// HaltDestinationMissing indicates that confirmed log or commit records
 	// disappeared from the destination.
 	HaltDestinationMissing
@@ -71,8 +69,7 @@ const (
 	HaltDestinationInUse
 )
 
-// String returns the system.server backup_halt_reason string, or "" for
-// HaltNone.
+// String returns the system.server backup_halt_reason string for r.
 func (r HaltReason) String() string {
 	switch r {
 	case HaltHistoryConflict:
@@ -81,28 +78,8 @@ func (r HaltReason) String() string {
 		return "DESTINATION_MISSING"
 	case HaltDestinationInUse:
 		return "DESTINATION_IN_USE"
-	case HaltNone:
-		return ""
-	default:
-		return ""
 	}
-}
-
-// MetricLabel returns the osmia_backup_halted reason label value, or "" for
-// HaltNone.
-func (r HaltReason) MetricLabel() string {
-	switch r {
-	case HaltHistoryConflict:
-		return "history_conflict"
-	case HaltDestinationMissing:
-		return "destination_missing"
-	case HaltDestinationInUse:
-		return "destination_in_use"
-	case HaltNone:
-		return ""
-	default:
-		return ""
-	}
+	return ""
 }
 
 // ErrRangeReclaimed reports that a requested WAL LSN was already reclaimed
@@ -209,7 +186,7 @@ type Config struct {
 type Stats struct {
 	PendingWALBytes uint64
 	Lag             opt.Val[time.Duration]
-	HaltReason      HaltReason
+	HaltReason      opt.Val[HaltReason]
 	RestorableFrom  opt.Val[time.Time]
 	RestorableTo    opt.Val[time.Time]
 	Unrestorable    bool
@@ -219,10 +196,20 @@ type failureSubsystem uint8
 
 const (
 	subsysRecovery failureSubsystem = iota
+	subsysLook
+	subsysRange
 	subsysWAL
 	subsysBase
 	subsysGC
 	subsysCount
+)
+
+type adoptMode uint8
+
+const (
+	adoptBoot adoptMode = iota
+	adoptSettle
+	adoptCommit
 )
 
 // baseCut is the instant at which a base checkpoint was cut. The periodic
@@ -334,15 +321,16 @@ type Shipper struct {
 	nextLook      instant
 	pendingCloses []backupfmt.CloseItem
 	// resolveRangePending triggers a one-time History.Oldest/OldestTime read
-	// on the first background Step after a restart before any Close item.
+	// at low priority after a restart before any Close item.
 	resolveRangePending bool
+	nextRange           instant
 	cachedOldestTime    opt.Val[backupfmt.UnixNanos]
 	cachedRestorableTo  opt.Val[restorableCutCache]
 
 	mu             sync.Mutex
 	task           *background.Task
 	hook           testHook
-	haltReason     HaltReason
+	haltReason     opt.Val[HaltReason]
 	failingSubsys  [subsysCount]bool
 	lagReported    bool
 	lastCompleted  opt.Val[time.Time]
@@ -422,7 +410,7 @@ func (s *Shipper) Attach(task *background.Task) {
 func (s *Shipper) Start() {
 	s.mu.Lock()
 	task := s.task
-	idle := s.haltReason != HaltNone || s.closed
+	idle := s.haltReason.IsSome() || s.closed
 	s.mu.Unlock()
 	if task != nil && !idle {
 		task.Wake()
@@ -632,7 +620,7 @@ func (s *Shipper) check(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return s.adopt(ctx, true)
+		return s.adopt(ctx, adoptSettle, opt.None[ids.ShardID]())
 	}
 	if _, err := s.led.Load(); err != nil {
 		return diskerr.Corrupted(err)
@@ -648,12 +636,51 @@ func (s *Shipper) check(ctx context.Context) error {
 		return err
 	}
 	s.nextLook = s.now().add(lookInterval)
-	return s.adopt(ctx, true)
+	return s.adopt(ctx, adoptBoot, opt.None[ids.ShardID]())
 }
 
-// adopt refreshes in-memory commit state from ledger. When resolveRange is
-// true, it also resolves restorable bounds that are not cached locally.
-func (s *Shipper) adopt(ctx context.Context, resolveRange bool) error {
+func allShardsHaveBases(state backupfmt.BaseState, shards []ids.ShardID) bool {
+	if len(shards) == 0 {
+		return false
+	}
+	for _, id := range shards {
+		if !baseOf(state, id).IsSome() {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Shipper) syncUnrestorable(ctx context.Context, emit bool, newHoleShard opt.Val[ids.ShardID], last ledger.Commit) {
+	s.mu.Lock()
+	wasUnrestorable := s.unrestorable
+	nowUnrestorable := len(s.holes) > 0 ||
+		(!last.Commit.Restorable && last.Commit.LastRestorable.IsSome() &&
+			(wasUnrestorable || allShardsHaveBases(s.led.State(), s.host.ShardIDs())))
+	s.unrestorable = nowUnrestorable
+	s.mu.Unlock()
+	if !emit || s.logger == nil {
+		return
+	}
+	if nowUnrestorable && !wasUnrestorable {
+		var shard ids.ShardID
+		if sh, ok := newHoleShard.Get(); ok {
+			shard = sh
+		} else {
+			for id := range s.holes {
+				if shard == "" || id < shard {
+					shard = id
+				}
+			}
+		}
+		s.logger.Log(ctx, events.BackupUnrestorableStarted(shardMsg(shard)))
+	} else if wasUnrestorable && !nowUnrestorable {
+		s.logger.Log(ctx, events.BackupUnrestorableRecovered())
+	}
+}
+
+// adopt refreshes in-memory commit state from ledger.
+func (s *Shipper) adopt(ctx context.Context, mode adoptMode, newHoleShard opt.Val[ids.ShardID]) error {
 	last, hasLast := s.led.Last().Get()
 	clear(s.ends)
 	clear(s.bytes)
@@ -693,19 +720,19 @@ func (s *Shipper) adopt(ctx context.Context, resolveRange bool) error {
 		}
 		s.uploaded = slices.DeleteFunc(s.uploaded, func(u *uploadedBase) bool { return u.base.Manifest == b.Manifest })
 	}
-	if resolveRange {
-		s.syncRestorableFromMemory(last)
-		s.resolveRangePending = true
-		s.mu.Lock()
-		s.unrestorable = len(s.holes) > 0
-		s.mu.Unlock()
-	} else {
-		s.syncRestorableFromMemory(last)
+	fromKnown, toKnown := s.syncRestorableFromMemory(ctx, last)
+	if mode != adoptCommit {
+		needResolve := !fromKnown || (!toKnown && last.Commit.LastRestorable.IsSome())
+		s.resolveRangePending = needResolve
+		if needResolve {
+			s.nextRange = instant{}
+		}
 	}
+	s.syncUnrestorable(ctx, mode != adoptBoot, newHoleShard, last)
 	return nil
 }
 
-func (s *Shipper) syncRestorableFromMemory(last ledger.Commit) {
+func (s *Shipper) syncRestorableFromMemory(ctx context.Context, last ledger.Commit) (fromKnown, toKnown bool) {
 	known, hasKnown := s.led.Item()
 	var from opt.Val[time.Time]
 	if hasKnown {
@@ -730,7 +757,14 @@ func (s *Shipper) syncRestorableFromMemory(last ledger.Commit) {
 	if to.IsSome() {
 		s.restorableTo = to
 	}
+	fromKnown = s.restorableFrom.IsSome()
+	toKnown = s.restorableTo.IsSome()
 	s.mu.Unlock()
+	if fromKnown && (toKnown || !last.Commit.LastRestorable.IsSome()) && s.resolveRangePending {
+		s.resolveRangePending = false
+		s.noteSuccess(ctx, subsysRange)
+	}
+	return fromKnown, toKnown
 }
 
 func (s *Shipper) updateRestorableRange(ctx context.Context, last ledger.Commit) error {
@@ -798,7 +832,7 @@ func (s *Shipper) look(ctx context.Context) error {
 		return err
 	}
 	if last, ok := s.led.Last().Get(); ok {
-		s.syncRestorableFromMemory(last)
+		s.syncRestorableFromMemory(ctx, last)
 	}
 	return s.releaseEnds()
 }
@@ -839,10 +873,7 @@ func classifyRefusal(err error) (HaltReason, string, bool) {
 	if e, ok := errors.AsType[*ledger.LostError](err); ok {
 		return HaltDestinationMissing, e.Error() + "; check whether a mount is missing or objects were deleted, then remount and restart or set --backup-url to a destination with no backup", true
 	}
-	if errors.Is(err, objstore.ErrConditionalCreateUnsupported) {
-		return HaltDestinationInUse, "backup destination does not support conditional create (If-None-Match: *); set --backup-url to a destination that supports conditional create", true
-	}
-	return HaltNone, "", false
+	return 0, "", false
 }
 
 func localFailure(err error) bool {
@@ -867,10 +898,16 @@ func (s *Shipper) VerifyDestinationAtBoot(ctx context.Context) error {
 	if err == nil || ctx.Err() != nil || localFailure(err) {
 		return err
 	}
+	if errors.Is(err, objstore.ErrConditionalCreateUnsupported) {
+		return &DestinationError{
+			Msg: "backup destination does not support conditional create (If-None-Match: *); set --backup-url to a destination that supports conditional create",
+			Err: err,
+		}
+	}
 	if reason, msg, ok := classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
-		s.haltReason = reason
+		s.haltReason = opt.Some(reason)
 		s.mu.Unlock()
 		return &DestinationError{Msg: msg, Err: err}
 	}
@@ -898,7 +935,6 @@ func (s *Shipper) logRefusal(ctx context.Context, reason HaltReason, err error) 
 		s.logger.Log(ctx, events.BackupHistoryConflict(ownID))
 	case HaltDestinationMissing:
 		s.logger.Log(ctx, events.BackupDestinationMissing(ownID))
-	case HaltNone:
 	}
 }
 
@@ -910,7 +946,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	}
 	s.mu.Lock()
 	closed := s.closed
-	halted := s.haltReason != HaltNone
+	halted := s.haltReason.IsSome()
 	s.mu.Unlock()
 	if closed {
 		return background.Next{}, nil
@@ -932,11 +968,14 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	if reason, _, ok := classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
-		s.haltReason = reason
+		s.haltReason = opt.Some(reason)
 		s.mu.Unlock()
 		return background.Next{After: lookInterval}, s.releaseBase()
 	}
 	s.noteFailure(ctx, sub)
+	if sub == subsysRange {
+		return background.Next{After: s.nextWAL.until(s.now())}, nil
+	}
 	s.pass, s.gc = nil, nil
 	s.nextWAL = s.now().add(s.walInterval)
 	return background.Next{After: s.walInterval}, nil
@@ -963,18 +1002,13 @@ func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {
 			s.noteSuccess(ctx, subsysRecovery)
 		}
 		return subsysRecovery, true, err
-	case s.resolveRangePending:
-		s.resolveRangePending = false
-		if last, ok := s.led.Last().Get(); ok {
-			if err := s.updateRestorableRange(ctx, last); err != nil {
-				s.resolveRangePending = true
-				return subsysRecovery, true, err
-			}
-		}
-		return subsysRecovery, true, nil
 	case s.nextLook.reached(now) || s.pass == nil && s.gc.waitsForProof(made, proved):
 		s.nextLook = now.add(lookInterval)
-		return subsysRecovery, true, s.look(ctx)
+		err := s.look(ctx)
+		if err == nil {
+			s.noteSuccess(ctx, subsysLook)
+		}
+		return subsysLook, true, err
 	case s.pass != nil:
 		err := s.stepPass(ctx)
 		if err == nil && s.pass == nil {
@@ -1007,6 +1041,17 @@ func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {
 			s.noteSuccess(ctx, subsysGC)
 		}
 		return subsysGC, err == nil, err
+	case s.resolveRangePending && s.nextRange.reached(now):
+		s.resolveRangePending = false
+		if last, ok := s.led.Last().Get(); ok {
+			if err := s.updateRestorableRange(ctx, last); err != nil {
+				s.resolveRangePending = true
+				s.nextRange = now.add(lookInterval)
+				return subsysRange, false, err
+			}
+		}
+		s.noteSuccess(ctx, subsysRange)
+		return subsysRange, false, nil
 	}
 	return subsysWAL, false, nil
 }

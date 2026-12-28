@@ -436,7 +436,7 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		drained = waitForArchiveCondition(backupShipTimeout, func() bool {
 			dest, _, ok := readArchive(srv, backupPrefix)
 			return ok && allShardsHaveBases(dest, wantShards) &&
-				watermarksAtOrPast(dest, wantShards, safeFloor) &&
+				restorableAtOrPast(dest, wantShards, safeFloor) &&
 				logHasEvent(pSrc.stdout(), "backup_recovered")
 		})
 		if !drained {

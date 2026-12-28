@@ -127,7 +127,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	drained := waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
 		return ok && allShardsHaveBases(dest, wantShards) &&
-			watermarksAtOrPast(dest, wantShards, safeFloor1) &&
+			restorableAtOrPast(dest, wantShards, safeFloor1) &&
 			logHasEvent(p.stdout(), "backup_recovered")
 	})
 	if !drained {
@@ -171,7 +171,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	var finalDest archive.Destination
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
-		if !ok || !watermarksAtOrPast(dest, wantShards, safeFloor2) {
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor2) {
 			return false
 		}
 		finalDest = dest
@@ -576,7 +576,7 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 	}
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
-		if !ok || !watermarksAtOrPast(dest, wantShards, safeFloor) {
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor) {
 			return false
 		}
 		postGCDest = dest
@@ -717,7 +717,7 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 			return false
 		}
 		dest, _, ok := readArchive(srv, backupPrefix)
-		if !ok || !watermarksAtOrPast(dest, wantShards, safeFloor) {
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor) {
 			return false
 		}
 		return tornKeyRecovered(srv, *kp)
@@ -981,7 +981,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	var finalDest archive.Destination
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
-		if !ok || !watermarksAtOrPast(dest, wantShards, safeFloor) {
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor) {
 			return false
 		}
 		finalDest = dest
@@ -1159,7 +1159,7 @@ func backupCopyNextToServerFaultRun(ctx context.Context, dir string, s Seed, def
 	keepaliveFloor := backupfmt.UnixNanos(t0.Add(time.Minute).UnixNano())
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
-		return ok && watermarksAtOrPast(dest, wantShards, keepaliveFloor)
+		return ok && restorableAtOrPast(dest, wantShards, keepaliveFloor)
 	}) {
 		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("idle keepalive commit did not advance archive"), serr)
@@ -1302,7 +1302,7 @@ func backupRollbackToSnapshotFaultRun(ctx context.Context, dir string, s Seed, d
 	floor1 := backupfmt.UnixNanos(t0.Add(2 * time.Second).UnixNano())
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
-		return ok && watermarksAtOrPast(dest, wantShards, floor1)
+		return ok && restorableAtOrPast(dest, wantShards, floor1)
 	}) {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("life 1 backup did not advance"), serr)

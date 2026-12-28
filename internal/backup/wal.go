@@ -18,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -327,19 +326,13 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 		}
 	}
 
+	prevLastOpt := s.led.Last()
 	known, hasKnown := s.led.Item()
 	hasFloor := hasKnown && known.Item.ItemFloor().IsSome()
-	if restorable && !hasFloor && !s.cachedOldestTime.IsSome() {
-		if !hasLast {
-			if len(effectiveState.Bases) > 0 {
-				latest := effectiveState.Bases[0].CutTime
-				for _, b := range effectiveState.Bases[1:] {
-					latest = max(latest, b.CutTime)
-				}
-				s.cachedOldestTime = opt.Some(latest)
-			}
-		} else if !s.cachedRestorableTo.IsSome() {
-			s.cachedOldestTime = opt.Some(last.Commit.CutTime + 1)
+	isFreshRoot := hasKnown && !hasFloor
+	if isFreshRoot {
+		if st, isStart := known.Item.(backupfmt.StartItem); isStart && st.Cut.IsSome() {
+			isFreshRoot = false
 		}
 	}
 
@@ -355,14 +348,18 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 	if err != nil {
 		return err
 	}
+	if restorable && isFreshRoot && !s.cachedOldestTime.IsSome() && (!hasLast || !s.cachedRestorableTo.IsSome()) {
+		if t, ok := ledger.FirstCommitTime(prevLastOpt, effectiveState); ok {
+			s.cachedOldestTime = opt.Some(t)
+		}
+	}
 	s.written = writtenAt
-	if err := s.adopt(ctx, false); err != nil {
+	if err := s.adopt(ctx, adoptCommit, p.newHoleShard); err != nil {
 		return err
 	}
 	if restorable {
 		s.noteComplete(writtenAt.wall)
 	}
-	s.updateUnrestorableEvents(ctx, p.newHoleShard, restorable)
 	if defectOn(defectBackupReleasesWithoutProof) {
 		if rerr := s.releaseEnds(); rerr != nil {
 			return rerr
@@ -370,38 +367,6 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 	}
 	s.fireHook(hookAfterWALPass, "", backupfmt.ObjectKey{})
 	return nil
-}
-
-func (s *Shipper) updateUnrestorableEvents(ctx context.Context, newHoleShard opt.Val[ids.ShardID], restorable bool) {
-	s.mu.Lock()
-	wasUnrestorable := s.unrestorable
-	var emitStarted, emitRecovered bool
-	if len(s.holes) > 0 && !wasUnrestorable {
-		s.unrestorable = true
-		emitStarted = true
-	} else if wasUnrestorable && len(s.holes) == 0 && restorable {
-		s.unrestorable = false
-		emitRecovered = true
-	}
-	s.mu.Unlock()
-	if s.logger == nil {
-		return
-	}
-	if emitStarted {
-		var shard ids.ShardID
-		if sh, ok := newHoleShard.Get(); ok {
-			shard = sh
-		} else {
-			for id := range s.holes {
-				shard = id
-				break
-			}
-		}
-		s.logger.Log(ctx, events.BackupUnrestorableStarted(shardMsg(shard)))
-	}
-	if emitRecovered {
-		s.logger.Log(ctx, events.BackupUnrestorableRecovered())
-	}
 }
 
 func baseOf(state backupfmt.BaseState, shard ids.ShardID) opt.Val[backupfmt.ShardBase] {

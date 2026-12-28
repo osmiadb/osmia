@@ -181,7 +181,7 @@ func checkArchiveCoversBurst(bases map[ids.ShardID][]archiveBaseDetail, wantShar
 	return nil
 }
 
-func watermarksAtOrPast(dest archive.Destination, wantShards []ids.ShardID, floor backupfmt.UnixNanos) bool {
+func restorableAtOrPast(dest archive.Destination, wantShards []ids.ShardID, floor backupfmt.UnixNanos) bool {
 	if !allShardsHaveBases(dest, wantShards) {
 		return false
 	}

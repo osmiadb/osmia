@@ -203,20 +203,42 @@ func backupMetricsOf(n *Node) metrics.Backup {
 		return metrics.Backup{}
 	}
 	st := n.shipper.Stats()
+	var halt opt.Val[metrics.BackupHaltReason]
+	if r, ok := st.HaltReason.Get(); ok {
+		switch r {
+		case backup.HaltHistoryConflict:
+			halt = opt.Some(metrics.BackupHaltHistoryConflict)
+		case backup.HaltDestinationMissing:
+			halt = opt.Some(metrics.BackupHaltDestinationMissing)
+		case backup.HaltDestinationInUse:
+			halt = opt.Some(metrics.BackupHaltDestinationInUse)
+		}
+	}
 	return metrics.Backup{
 		PendingWALBytes: st.PendingWALBytes,
 		Lag:             st.Lag,
-		HaltReason:      st.HaltReason.MetricLabel(),
+		HaltReason:      halt,
 		Unrestorable:    st.Unrestorable,
 	}
 }
 
 func backupSysviewStatsOf(sh *backup.Shipper) sysview.BackupStats {
 	st := sh.Stats()
+	var halt opt.Val[sysview.BackupHaltReason]
+	if r, ok := st.HaltReason.Get(); ok {
+		switch r {
+		case backup.HaltHistoryConflict:
+			halt = opt.Some(sysview.BackupHaltHistoryConflict)
+		case backup.HaltDestinationMissing:
+			halt = opt.Some(sysview.BackupHaltDestinationMissing)
+		case backup.HaltDestinationInUse:
+			halt = opt.Some(sysview.BackupHaltDestinationInUse)
+		}
+	}
 	return sysview.BackupStats{
 		PendingWALBytes: st.PendingWALBytes,
 		Lag:             st.Lag,
-		HaltReason:      st.HaltReason.String(),
+		HaltReason:      halt,
 		RestorableFrom:  st.RestorableFrom,
 		RestorableTo:    st.RestorableTo,
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 type write struct {
@@ -118,7 +119,7 @@ func TestEachTimeInTheRetentionRestores(t *testing.T) {
 }
 
 func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
-	store, h := objstore.NewMem(), realHost(t)
+	store, h := newRecordingStore(objstore.NewMem()), realHost(t)
 	s := &story{life: startLife(t, store, h), store: store}
 	closed := func() backupfmt.CommitSeq {
 		known, _ := s.led.Item()
@@ -159,6 +160,15 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 		t.Errorf("commit went 59 minutes after close: %v", err)
 	}
 	h.clk.Advance(2 * time.Minute)
+	// Record the last commit made at the moment GC finishes listing (on the test
+	// side, independent of s.gc.need) so omitting the post-list commit fails.
+	var madeAtListEnd backupfmt.CommitSeq
+	store.onAction = func(op objstore.Op, _ opt.Val[backupfmt.ObjectKey]) error {
+		if op == objstore.OpList || op == objstore.OpListIncomplete {
+			madeAtListEnd, _ = s.led.Made()
+		}
+		return nil
+	}
 	deleted := 0
 	s.setHook(func(stage hookStage, _ ids.ShardID, _ backupfmt.ObjectKey) {
 		if stage != hookBeforeGCDelete {
@@ -166,8 +176,8 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 		}
 		deleted++
 		proved, _ := s.led.Proved()
-		if s.gc.need == 0 || proved < s.gc.need {
-			t.Errorf("delete began while commit %d is proved, need %d", proved, s.gc.need)
+		if madeAtListEnd == 0 || proved <= madeAtListEnd {
+			t.Errorf("delete began while commit %d is proved, want > %d (made at end of GC listing)", proved, madeAtListEnd)
 		}
 	})
 	s.nextGC = instant{}
@@ -408,7 +418,7 @@ func TestTheWorkOfRetentionFollowsWhatItCloses(t *testing.T) {
 }
 
 func TestTheWorkOfACommitAndAStartIsConstant(t *testing.T) {
-	run := func(rounds int) (commit, start int, commitOps, startOps []string) {
+	run := func(rounds int) (commit, start, firstStep int, commitOps, startOps []string) {
 		store, h := newRecordingStore(objstore.NewMem()), realHost(t)
 		s := &story{life: startLife(t, store, h), store: store}
 		s.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s.now().mono.Add(100_000 * time.Hour)}
@@ -424,19 +434,32 @@ func TestTheWorkOfACommitAndAStartIsConstant(t *testing.T) {
 		commit = len(store.ops)
 		commitOps = slices.Clone(store.ops)
 		store.ops = nil
-		if err := newLife(t, store, h).VerifyDestinationAtBoot(t.Context()); err != nil {
+		restarted := newLife(t, store, h)
+		restarted.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: restarted.now().mono.Add(100_000 * time.Hour)}
+		if err := restarted.VerifyDestinationAtBoot(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		return commit, len(store.ops), commitOps, slices.Clone(store.ops)
+		start = len(store.ops)
+		startOps = slices.Clone(store.ops)
+		restarted.nextWAL = restarted.now().add(time.Hour)
+		restarted.nextLook = restarted.now().add(time.Hour)
+		if _, err := restarted.Step(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		firstStep = len(store.ops) - start
+		return commit, start, firstStep, commitOps, startOps
 	}
-	c1, s1, cops1, sops1 := run(5)
-	c2, s2, _, _ := run(80)
-	t.Logf("commit=%d/%d (ops=%v) start=%d/%d (ops=%v)", c1, c2, cops1, s1, s2, sops1)
+	c1, s1, f1, cops1, sops1 := run(5)
+	c2, s2, f2, _, _ := run(80)
+	t.Logf("commit=%d/%d (ops=%v) start=%d/%d (ops=%v) firstStep=%d/%d", c1, c2, cops1, s1, s2, sops1, f1, f2)
 	if c1 != 3 || c2 != 3 {
 		t.Errorf("commit requests = %d and %d, want 3 and 3", c1, c2)
 	}
 	if s1 != 10 || s2 != 10 {
 		t.Errorf("start requests = %d and %d, want 10 and 10", s1, s2)
+	}
+	if f1 != f2 || f1 > 8 {
+		t.Errorf("firstStep requests = %d and %d, want equal and <= 8", f1, f2)
 	}
 }
 

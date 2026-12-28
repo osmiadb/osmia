@@ -342,15 +342,36 @@ func TestFileDestinationEmptiedWhileRunningHalts(t *testing.T) {
 	} else if _, ok := errors.AsType[*DestinationError](err); !ok {
 		t.Errorf("new start err = %v, want *DestinationError", err)
 	}
-	// Running server commits may miss until look, then halt with DESTINATION_MISSING.
+	// Running server commits a new entry (not yet proved), destination is wiped,
+	// and then look runs: halt with DESTINATION_MISSING without releasing WAL.
 	before := h.markedShipped[tenant]
-	h.put(t, tenant, "x", "after-wipe")
+	h.put(t, tenant, "x", "after-wipe-unproved")
+	cut, err := h.CloseCut(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.startPass(cut, true)
+	for s.Shipper.pass != nil {
+		if err := s.stepPass(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Wipe destination contents again so the next look fails with LostError.
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s.nextLook = instant{}
 	_, err = s.Step(t.Context())
 	if err != nil {
 		t.Fatalf("Step after wipe: %v", err)
 	}
-	if s.haltedWith() != HaltDestinationMissing {
+	if s.haltedWith() != opt.Some(HaltDestinationMissing) {
 		t.Fatalf("halt reason = %v, want HaltDestinationMissing", s.haltedWith())
 	}
 	if countEvent(s.logs.String(), "backup_destination_missing") != 1 {
@@ -413,7 +434,7 @@ func TestLogItem1DeletedDetectedByRetentionAndBoot(t *testing.T) {
 			if _, err := s.Step(t.Context()); err != nil {
 				t.Fatalf("retention Step: %v", err)
 			}
-			if s.haltedWith() != HaltDestinationMissing {
+			if s.haltedWith() != opt.Some(HaltDestinationMissing) {
 				t.Fatalf("halt reason = %v, want HaltDestinationMissing", s.haltedWith())
 			}
 			if countEvent(s.logs.String(), "backup_destination_missing") != 1 {
@@ -590,75 +611,134 @@ func TestRetentionSweepsOverTenThousandNamesAndRetriesImmediately(t *testing.T) 
 }
 
 func TestBaseCadenceCooldownAndPostCutWALBytes(t *testing.T) {
-	store, h := objstore.NewMem(), realHost(t)
-	s := newLife(t, store, h)
-	s.basePeriodic = 156 * time.Hour
-	s.baseCooldown = 5 * time.Minute
-	s.baseMinBytes = 100
-	if err := s.VerifyDestinationAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	s.pass(t)
-	// First base established; idle shard does not cut repeatedly every second.
-	h.clk.Advance(time.Second)
-	s.pass(t)
-	if len(s.baseQueue) != 0 || s.base != nil {
-		t.Fatal("idle shard triggered redundant base")
-	}
-	// Periodic cadence counts from cut, not upload end: hold upload for 10h,
-	// advance 146h (total 156h from cut) -> base becomes due again.
-	h.clk.Advance(156 * time.Hour)
-	s.pass(t)
-	cutStart := h.clk.Now()
-	s.enqueueBase(tenant)
-	// Start base hold, advance 10h during upload.
-	if _, err := s.stepBase(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	h.clk.Advance(10 * time.Hour)
-	for s.base != nil {
+	synctest.Test(t, func(t *testing.T) {
+		store, h := objstore.NewMem(), realHost(t)
+		s := newLife(t, store, h)
+		s.basePeriodic = 156 * time.Hour
+		s.baseCooldown = 5 * time.Minute
+		s.baseMinBytes = 100
+		s.watchdogTimeout = 24 * time.Hour
+		if err := s.VerifyDestinationAtBoot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.pass(t)
+		// First base established; idle shard does not cut repeatedly every second.
+		h.clk.Advance(time.Second)
+		s.pass(t)
+		if len(s.baseQueue) != 0 || s.base != nil {
+			t.Fatal("idle shard triggered redundant base")
+		}
+		// Periodic cadence counts from cut, not upload end, on both wall and
+		// monotonic clocks: hold upload for 10h, then advance 146h (156h from cut).
+		h.clk.Advance(156 * time.Hour)
+		<-clock.NewTimer(clock.Real{}, 156*time.Hour).C()
+		s.pass(t)
+		cutStart := h.clk.Now()
+		s.enqueueBase(tenant)
 		if _, err := s.stepBase(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-	}
-	lastRec := s.lastBase[tenant]
-	if !lastRec.cut.wall.Equal(cutStart) {
-		t.Errorf("cut time = %v, want %v (before upload)", lastRec.cut.wall, cutStart)
-	}
-	// Cooldown counts from upload end: immediately after upload end, even with
-	// lots of WAL, base waits for cooldown.
-	h.put(t, tenant, "x", strings.Repeat("a", 500))
-	s.pass(t)
-	if s.baseDue(tenant, s.now()) {
-		t.Error("base due immediately after slow upload; cooldown must count from upload end")
-	}
-	h.clk.Advance(5 * time.Minute)
-	if !s.baseDue(tenant, s.now()) {
-		t.Error("base not due after 5m cooldown from upload end")
-	}
+		h.clk.Advance(10 * time.Hour)
+		<-clock.NewTimer(clock.Real{}, 10*time.Hour).C()
+		for s.base != nil {
+			if _, err := s.stepBase(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lastRec := s.lastBase[tenant]
+		if !lastRec.cut.wall.Equal(cutStart) {
+			t.Errorf("cut time = %v, want %v (before upload)", lastRec.cut.wall, cutStart)
+		}
+		// Cooldown counts from upload end: immediately after upload end, even with
+		// lots of WAL, base waits for cooldown.
+		h.put(t, tenant, "x", strings.Repeat("a", 500))
+		s.pass(t)
+		if s.baseDue(tenant, s.now()) {
+			t.Error("base due immediately after slow upload; cooldown must count from upload end")
+		}
+		h.clk.Advance(5 * time.Minute)
+		<-clock.NewTimer(clock.Real{}, 5*time.Minute).C()
+		if !s.baseDue(tenant, s.now()) {
+			t.Error("base not due after 5m cooldown from upload end")
+		}
 
-	// Post-cut WAL bytes preserved across base upload, commit entry, and restart.
-	s.enqueueBase(tenant)
-	if _, err := s.stepBase(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	// Write WAL after the held checkpoint LSN while base upload is active.
-	h.put(t, tenant, "y", strings.Repeat("b", 400))
-	s.pass(t)
-	for s.base != nil {
+		// Reset WAL bytes via a fresh base so we isolate the 156h periodic trigger
+		// measured strictly from cutStart on both wall and monotonic clocks.
+		s.enqueueBase(tenant)
+		for s.base != nil || len(s.baseQueue) > 0 {
+			if _, err := s.stepBase(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.pass(t)
+		s.pass(t)
+		// Slow upload where time advances during HoldShardCheckpoint itself:
+		// cut must be read BEFORE the hold (kills B3).
+		s.enqueueBase(tenant)
+		cut2 := h.clk.Now()
+		h.onHold = func(shard ids.ShardID) (HeldCheckpoint, error) {
+			h.onHold = nil
+			h.clk.Advance(10 * time.Hour)
+			<-clock.NewTimer(clock.Real{}, 10*time.Hour).C()
+			return h.HoldShardCheckpoint(t.Context(), shard)
+		}
 		if _, err := s.stepBase(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-	}
-	s.pass(t) // base enters commit
-	if s.bytes[tenant] < 400 {
-		t.Errorf("post-cut WAL bytes lost when base entered commit: got %d, want >= 400", s.bytes[tenant])
-	}
-	savedBytes := s.bytes[tenant]
-	restarted := startLife(t, store, h)
-	if restarted.bytes[tenant] != savedBytes {
-		t.Errorf("WAL bytes after restart = %d, want %d", restarted.bytes[tenant], savedBytes)
-	}
+		for s.base != nil {
+			if _, err := s.stepBase(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.pass(t)
+		s.pass(t)
+		if !s.lastBase[tenant].cut.wall.Equal(cut2) {
+			t.Fatalf("cut2 = %v, want %v", s.lastBase[tenant].cut.wall, cut2)
+		}
+		// At T+155h59m (145h59m post-upload), base is not due yet.
+		h.clk.Advance(145*time.Hour + 59*time.Minute)
+		<-clock.NewTimer(clock.Real{}, 145*time.Hour+59*time.Minute).C()
+		if s.baseDue(tenant, s.now()) {
+			t.Error("periodic base due before 156h from cut")
+		}
+		// At T+156h (146h post-upload), periodic base is due on wall clock.
+		h.clk.Advance(time.Minute)
+		if !s.baseDue(tenant, s.now()) {
+			t.Error("periodic base not due at 156h from cut on wall clock (measured from upload end?)")
+		}
+		// Roll wall clock back to cut2; monotonic clock alone must still fire at 156h from cut2.
+		h.clk.Advance(-156 * time.Hour)
+		<-clock.NewTimer(clock.Real{}, time.Minute).C()
+		if !s.baseDue(tenant, s.now()) {
+			t.Error("periodic base not due at 156h from cut on monotonic clock")
+		}
+		h.clk.Advance(156 * time.Hour)
+
+		// Post-cut WAL bytes preserved across base upload, commit entry, and restart.
+		s.enqueueBase(tenant)
+		if _, err := s.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if s.base == nil {
+			t.Fatal("expected active base upload before writing post-cut WAL")
+		}
+		h.put(t, tenant, "y", strings.Repeat("b", 400))
+		s.pass(t)
+		for s.base != nil {
+			if _, err := s.stepBase(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.pass(t) // base enters commit
+		if s.bytes[tenant] < 400 {
+			t.Errorf("post-cut WAL bytes lost when base entered commit: got %d, want >= 400", s.bytes[tenant])
+		}
+		savedBytes := s.bytes[tenant]
+		restarted := startLife(t, store, h)
+		if restarted.bytes[tenant] != savedBytes {
+			t.Errorf("WAL bytes after restart = %d, want %d", restarted.bytes[tenant], savedBytes)
+		}
+	})
 }
 
 func TestWALBeforeFirstBaseDiskFullBatchCapAndWatchdog(t *testing.T) {
@@ -744,9 +824,43 @@ func TestWALBeforeFirstBaseDiskFullBatchCapAndWatchdog(t *testing.T) {
 	if got := openCalls.Load(); got != 2 {
 		t.Errorf("held checkpoint Open calls = %d, want 2 (Check + single stream Open)", got)
 	}
-	// Let the uploaded base enter a commit before enqueuing another base for the watchdog check.
+	// Let the uploaded base enter a commit before enqueuing another base for the DISK_FULL check.
 	s.pass(t)
 	s.pass(t)
+	// DISK_FULL during an active multipart base upload releases the hold and
+	// re-queues the shard without dropping it (use distinct bytes so Rule 9
+	// does not reuse the previous upload).
+	bigData2 := bytes.Repeat([]byte("N"), int(objstore.MinMultipartPartSize)+1024)
+	cp = &fakeHeldCheckpoint{
+		lsn: 2, leaderTime: h.clk.Now(), files: map[string][]byte{"kv/big2": bigData2},
+	}
+	s.enqueueBase(tenant)
+	for range 10 {
+		if _, err := s.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if s.base != nil && s.base.curFile != nil {
+			if _, isMP := s.base.curFile.phase.(baseFileMultipartUpload); isMP {
+				break
+			}
+		}
+	}
+	if s.base == nil || s.base.curFile == nil {
+		t.Fatal("failed to enter active multipart upload phase")
+	}
+	h.diskFull = true
+	_, err := s.stepBase(t.Context())
+	if !errors.Is(err, errBaseDeferredDiskFull) {
+		t.Fatalf("stepBase during DISK_FULL = %v, want errBaseDeferredDiskFull", err)
+	}
+	if s.base != nil {
+		t.Error("active multipart base was not released during DISK_FULL")
+	}
+	if !slices.Contains(s.baseQueue, tenant) {
+		t.Error("deferred shard was not re-queued during DISK_FULL")
+	}
+	h.diskFull = false
+	s.baseQueue = nil
 	// Watchdog aborts stalled upload after timeout.
 	s.watchdogTimeout = 10 * time.Millisecond
 	s.enqueueBase(tenant)
@@ -971,7 +1085,7 @@ func TestUnreachableAtBootThenEveryRule11Halt(t *testing.T) {
 			if _, err := life.Step(t.Context()); err != nil {
 				t.Fatalf("first contact Step failed service instead of halting: %v", err)
 			}
-			if life.haltedWith() != tc.wantHalt {
+			if life.haltedWith() != opt.Some(tc.wantHalt) {
 				t.Errorf("halt reason = %v, want %v", life.haltedWith(), tc.wantHalt)
 			}
 			if countEvent(life.logs.String(), tc.wantEvent) != 1 {
@@ -985,9 +1099,61 @@ func TestConditionalCreateUnsupportedRefused(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	startLife(t, store, h)
 	ign := &ignoreExclusiveStore{Store: store}
-	err := newLife(t, ign, h).VerifyDestinationAtBoot(t.Context())
+	bootLife := newLife(t, ign, h)
+	err := bootLife.VerifyDestinationAtBoot(t.Context())
 	if _, ok := errors.AsType[*DestinationError](err); !ok {
 		t.Fatalf("err = %v, want *DestinationError", err)
+	}
+	if countEvent(bootLife.logs.String(), "backup_destination_in_use") != 0 {
+		t.Errorf("boot refusal emitted backup_destination_in_use for conditional-create failure: %s", bootLife.logs)
+	}
+	// Post-boot first contact (destination unreachable at boot, then ignores
+	// conditional create): emits backup_failing once, keeps halt_reason unset,
+	// and never ships anything.
+	var down atomic.Bool
+	down.Store(true)
+	rec := newRecordingStore(ign)
+	rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error {
+		if down.Load() {
+			return objstore.ErrUnreachable
+		}
+		return nil
+	}
+	var logs bytes.Buffer
+	s, err := New(Config{Store: rec, URL: urlOf(store), Retention: time.Hour, Host: h, Clock: h.clk, Logger: logging.New(&logs, slog.LevelInfo)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := life{Shipper: s, host: h, logs: &logs}
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatalf("unreachable boot must succeed: %v", err)
+	}
+	down.Store(false)
+	before, err := store.List(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Step(t.Context()); err != nil {
+		t.Fatalf("post-boot Step: %v", err)
+	}
+	if l.haltedWith().IsSome() {
+		t.Errorf("post-boot conditional-create unsupported set haltReason = %v, want None", l.haltedWith())
+	}
+	if countEvent(l.logs.String(), "backup_destination_in_use") != 0 {
+		t.Errorf("post-boot emitted backup_destination_in_use: %s", l.logs)
+	}
+	if countEvent(l.logs.String(), "backup_failing") != 1 {
+		t.Errorf("post-boot expected 1 backup_failing event, logs:\n%s", l.logs)
+	}
+	if l.led.Ready() {
+		t.Error("ledger must not become ready on conditional-create-unsupported destination")
+	}
+	after, err := store.List(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("post-boot shipped objects despite unsupported conditional create: before=%d after=%d", len(before), len(after))
 	}
 }
 
@@ -1074,6 +1240,116 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 	if _, err := store.Get(t.Context(), foreignKey); err != nil {
 		t.Errorf("foreign DestinationID object was touched: %v", err)
 	}
+
+	// Healthy GC sweep must also preserve unknown names, foreign DestinationID
+	// incomplete uploads, and future-boot incomplete uploads of the same history,
+	// while aborting earlier/same-boot abandoned uploads and retrying after a
+	// failed AbortIncomplete.
+	t.Run("healthy_gc_preserves_unknown_and_foreign_and_retries_abort", func(t *testing.T) {
+		gs, gh := objstore.NewMem(), realHost(t)
+		gl := startLife(t, gs, gh)
+		lh, err := gl.led.History()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bootSeq, _ := gl.led.BootSeq()
+		curHist := lh.Segments[0].History
+		// Foreign DestinationID incomplete upload.
+		fDest, _ := backupfmt.ParseDestinationID("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+		fHist, _ := ids.NewHistoryID(rand.Reader)
+		fUpKey, err := backupfmt.FileKey(fDest, backupfmt.HistoryRef{Index: 1, ID: fHist}, 1, tenant, 1, sha256.Sum256([]byte("fup")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gs.StartMultipart(t.Context(), fUpKey, objstore.MinMultipartPartSize+1); err != nil {
+			t.Fatal(err)
+		}
+		// Same destination, future bootSeq incomplete upload (well above check's bootSeq).
+		futureKey, err := backupfmt.FileKey(lh.Destination, curHist, bootSeq+100, tenant, 1, sha256.Sum256([]byte("fut")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gs.StartMultipart(t.Context(), futureKey, objstore.MinMultipartPartSize+1); err != nil {
+			t.Fatal(err)
+		}
+		// Own abandoned incomplete upload that must be aborted on retry after 1 failure.
+		ownKey, err := backupfmt.FileKey(lh.Destination, curHist, bootSeq, tenant, 99, sha256.Sum256([]byte("own")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gs.StartMultipart(t.Context(), ownKey, objstore.MinMultipartPartSize+1); err != nil {
+			t.Fatal(err)
+		}
+		// Unknown object name and unknown incomplete upload under destination prefix.
+		if err := gs.Put(t.Context(), backupfmt.MarkerKey(), []byte("keep-unknown")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gs.StartMultipart(t.Context(), backupfmt.MarkerKey(), objstore.MinMultipartPartSize+1); err != nil {
+			t.Fatal(err)
+		}
+		failAbort := true
+		grec := newRecordingStore(gs)
+		grec.onAction = func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
+			if op == objstore.OpAbortIncomplete && failAbort {
+				if k, ok := key.Get(); ok && k == ownKey {
+					failAbort = false
+					return objstore.ErrUnreachable
+				}
+			}
+			return nil
+		}
+		gl.store = grec
+		gl.led = ledger.New(grec, gh, urlOf(gs))
+		if err := gl.check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		gl.nextWAL = gl.now().add(time.Hour)
+		gl.nextLook = gl.now().add(time.Hour)
+		gl.nextGC = instant{}
+		// First sweep fails once on AbortIncomplete; nextGC must remain due for immediate retry.
+		for range 10 {
+			if _, err := gl.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !failAbort {
+				break
+			}
+		}
+		if failAbort {
+			t.Fatal("AbortIncomplete fault never fired")
+		}
+		// Retry sweeps own abandoned upload while keeping foreign, future, and unknown entries.
+		gl.nextGC = instant{}
+		for range 20 {
+			gl.pass(t)
+			if gl.gc == nil {
+				break
+			}
+		}
+		left, err := gs.ListIncomplete(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var leftKeys []backupfmt.ObjectKey
+		for _, u := range left {
+			leftKeys = append(leftKeys, u.Key)
+		}
+		if !slices.Contains(leftKeys, fUpKey) {
+			t.Errorf("healthy GC aborted foreign DestinationID upload %s (left=%v)", fUpKey, leftKeys)
+		}
+		if !slices.Contains(leftKeys, futureKey) {
+			t.Errorf("healthy GC aborted future-boot upload %s (left=%v)", futureKey, leftKeys)
+		}
+		if !slices.Contains(leftKeys, backupfmt.MarkerKey()) {
+			t.Errorf("healthy GC aborted unknown-key upload %s (left=%v)", backupfmt.MarkerKey(), leftKeys)
+		}
+		if slices.Contains(leftKeys, ownKey) {
+			t.Errorf("healthy GC did not abort own abandoned upload %s after retry (left=%v)", ownKey, leftKeys)
+		}
+		if _, err := gs.Get(t.Context(), backupfmt.MarkerKey()); err != nil {
+			t.Errorf("healthy GC deleted unknown key: %v", err)
+		}
+	})
 }
 
 func TestFileStoreRemovesEmptyRetiredBaseDirs(t *testing.T) {
@@ -1148,16 +1424,25 @@ func TestRestoreSymlinkEscapeCleanupAndValidationErrors(t *testing.T) {
 	if err := store.Put(t.Context(), walKey, raw); err != nil {
 		t.Fatal(err)
 	}
-	tmp := t.TempDir()
+	// Symlink inside staging pointing outside must be rejected by confined root.
 	outside := t.TempDir()
-	targetLink := filepath.Join(tmp, "link")
-	if err := os.Symlink(outside, targetLink); err != nil {
+	stage := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(stage, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Restore(t.Context(), RestoreOptions{FS: vfs.OS{}, Store: store, DataDir: filepath.Join(targetLink, "db")}); err != nil {
-		// Symlink parent check or clean target works; ensure staging cleaned up on injected fault.
-		t.Logf("restore into symlinked target: %v", err)
+	root, err := vfs.OpenRoot(vfs.OS{}, stage)
+	if err != nil {
+		t.Fatal(err)
 	}
+	err = writeConfinedFile(root, "escape/pwned", []byte("bad"))
+	_ = root.Close()
+	if err == nil {
+		t.Fatal("writeConfinedFile followed symlink escaping staging")
+	}
+	if _, serr := os.Stat(filepath.Join(outside, "pwned")); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("symlink escape created file outside staging: %v", serr)
+	}
+
 	// Non-empty target fails cleanly without leaving staging dirs.
 	nonEmpty := t.TempDir()
 	if err := os.WriteFile(filepath.Join(nonEmpty, "keep"), []byte("1"), 0o600); err != nil {
@@ -1252,4 +1537,62 @@ func TestMultiShardGapAndTransientCheckRetry(t *testing.T) {
 	if countEvent(s.logs.String(), "backup_unrestorable_recovered") != 1 {
 		t.Errorf("expected 1 backup_unrestorable_recovered once all gaps healed, logs:\n%s", s.logs)
 	}
+
+	// Verify backup_failing and backup_recovered emit once per outage episode
+	// across WAL and GC failures, and verify transient first-check failure retry.
+	t.Run("failing_recovered_once_and_transient_check_retry", func(t *testing.T) {
+		fs, fh := objstore.NewMem(), realHost(t)
+		startLife(t, fs, fh)
+		var down atomic.Bool
+		down.Store(true)
+		rec := newRecordingStore(fs)
+		rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error {
+			if down.Load() {
+				return objstore.ErrUnreachable
+			}
+			return nil
+		}
+		var logs bytes.Buffer
+		sh, err := New(Config{Store: rec, URL: urlOf(fs), Retention: time.Hour, Host: fh, Clock: fh.clk, Logger: logging.New(&logs, slog.LevelInfo)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := life{Shipper: sh, host: fh, logs: &logs}
+		if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+			t.Fatalf("unreachable boot: %v", err)
+		}
+		// Multiple failed first-check retries emit backup_failing only once.
+		for range 3 {
+			fh.clk.Advance(time.Second)
+			if _, err := l.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := countEvent(l.logs.String(), "backup_failing"); got != 1 {
+			t.Errorf("backup_failing during outage = %d, want 1", got)
+		}
+		down.Store(false)
+		l.pass(t)
+		if got := countEvent(l.logs.String(), "backup_recovered"); got != 1 {
+			t.Errorf("backup_recovered after recovery = %d, want 1", got)
+		}
+		// Second outage on WAL emits backup_failing once and recovers once.
+		down.Store(true)
+		fh.put(t, tenant, "z", "1")
+		l.nextWAL = instant{}
+		for range 10 {
+			if _, err := l.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := countEvent(l.logs.String(), "backup_failing"); got != 2 {
+			t.Errorf("backup_failing on second outage = %d, want 2", got)
+		}
+		down.Store(false)
+		fh.put(t, tenant, "z2", "2")
+		l.pass(t)
+		if got := countEvent(l.logs.String(), "backup_recovered"); got != 2 {
+			t.Errorf("backup_recovered on second recovery = %d, want 2", got)
+		}
+	})
 }

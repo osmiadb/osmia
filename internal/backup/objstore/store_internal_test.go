@@ -101,7 +101,6 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	histDir := strings.TrimSuffix(backupfmt.HistoryPrefix(dest, hist), "/")
 	want := []string{
 		histDir + "/f/00000000000000000001/meta",
-		histDir + "/main/w",
 	}
 	if got := settled(); !slices.Equal(got, want) {
 		t.Fatalf("settled directories = %q, want %q", got, want)
@@ -114,6 +113,9 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	}
 	if _, ok := lookupTrackedDir(histDir + "/main/c"); ok {
 		t.Fatalf("commit directory must not be cached in settled")
+	}
+	if _, ok := lookupTrackedDir(histDir + "/main/w"); ok {
+		t.Fatalf("shared WAL directory main/w must not be cached in settled")
 	}
 	for _, dir := range []string{"", ".", "./" + histDir + "/main/w/", histDir + "//main/w"} {
 		if err := fs.names.ensureDir(dir); err != nil {

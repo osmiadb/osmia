@@ -7,21 +7,46 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-var backupHaltReasonLabels = []string{
-	"history_conflict",
-	"destination_missing",
-	"destination_in_use",
+// BackupHaltReason identifies why backup shipping and retention stopped
+// permanently for the osmia_backup_halted reason label.
+type BackupHaltReason uint8
+
+const (
+	// BackupHaltHistoryConflict maps to label "history_conflict".
+	BackupHaltHistoryConflict BackupHaltReason = iota + 1
+	// BackupHaltDestinationMissing maps to label "destination_missing".
+	BackupHaltDestinationMissing
+	// BackupHaltDestinationInUse maps to label "destination_in_use".
+	BackupHaltDestinationInUse
+)
+
+var backupHaltReasons = []BackupHaltReason{
+	BackupHaltHistoryConflict,
+	BackupHaltDestinationMissing,
+	BackupHaltDestinationInUse,
+}
+
+func (r BackupHaltReason) label() string {
+	switch r {
+	case BackupHaltHistoryConflict:
+		return "history_conflict"
+	case BackupHaltDestinationMissing:
+		return "destination_missing"
+	case BackupHaltDestinationInUse:
+		return "destination_in_use"
+	}
+	return ""
 }
 
 // Backup holds the live values of osmia_backup_pending_wal_bytes,
 // osmia_backup_lag_seconds, osmia_backup_halted, and
 // osmia_backup_unrestorable. Lag is None before the first restorable commit
-// completes or when backup is not configured. HaltReason is empty when backup
-// shipping is not permanently halted, or one of backupHaltReasonLabels.
+// completes or when backup is not configured. HaltReason is None when backup
+// shipping is not permanently halted.
 type Backup struct {
 	PendingWALBytes uint64
 	Lag             opt.Val[time.Duration]
-	HaltReason      string
+	HaltReason      opt.Val[BackupHaltReason]
 	Unrestorable    bool
 }
 
@@ -71,16 +96,17 @@ func (r *Registry) registerBackup() error {
 		return fmt.Errorf("register osmia_backup_pending_wal_bytes: %w", err)
 	}
 	if err := r.reg.RegisterOsmiaBackupHaltedFunc(func(add func(reason string, n float64)) error {
-		var halted string
+		var halted opt.Val[BackupHaltReason]
 		if f := r.backup.Load(); f != nil {
 			halted = (*f)().HaltReason
 		}
-		for _, label := range backupHaltReasonLabels {
+		got, isHalted := halted.Get()
+		for _, reason := range backupHaltReasons {
 			v := 0.0
-			if label == halted {
+			if isHalted && reason == got {
 				v = 1.0
 			}
-			add(label, v)
+			add(reason.label(), v)
 		}
 		return nil
 	}); err != nil {

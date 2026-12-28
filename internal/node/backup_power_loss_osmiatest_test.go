@@ -53,20 +53,19 @@ func newBackupDisk(t *testing.T) *backupDisk {
 	return &backupDisk{rec: vfs.NewRecording(disk), clk: clock.NewVirtual(clock.Real{}), shards: shards}
 }
 
-func (d *backupDisk) run(t *testing.T, inject vfs.Injector, work func(p *queryprocessor.Processor, ex *background.Executor)) bool {
+func (d *backupDisk) run(t *testing.T, inject vfs.Injector, work func(p *queryprocessor.Processor, ex *background.Executor)) {
 	t.Helper()
 	store, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: vfs.NewFault(d.rec, inject)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ran := d.runNode(t, d.rec, "/data", &backup.Options{Store: store, URL: "file:///backup", Retention: time.Hour}, work)
+	d.runNode(t, d.rec, "/data", &backup.Options{Store: store, URL: "file:///backup", Retention: time.Hour}, work)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return ran
 }
 
-func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.Options, work func(p *queryprocessor.Processor, ex *background.Executor)) bool {
+func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.Options, work func(p *queryprocessor.Processor, ex *background.Executor)) {
 	t.Helper()
 	h, _, codes := testHalter()
 	ex := backgroundtest.New(t, d.clk)
@@ -78,11 +77,7 @@ func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.O
 	}
 	p, err := n.Lead(t.Context())
 	if err != nil {
-		cerr := n.Close(context.Background(), false)
-		if _, ok := errors.AsType[*backup.DestinationError](err); ok && cerr == nil && d.rows == 0 {
-			return false
-		}
-		t.Fatal(errors.Join(err, cerr))
+		t.Fatal(errors.Join(err, n.Close(context.Background(), false)))
 	}
 	work(p, ex)
 	if err := n.Close(context.Background(), true); err != nil {
@@ -91,12 +86,11 @@ func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.O
 	if len(*codes) != 0 {
 		t.Fatalf("node stopped with codes %v", *codes)
 	}
-	return true
 }
 
-func (d *backupDisk) commit(t *testing.T, inject vfs.Injector) bool {
+func (d *backupDisk) commit(t *testing.T, inject vfs.Injector) {
 	t.Helper()
-	return d.run(t, inject, func(p *queryprocessor.Processor, ex *background.Executor) {
+	d.run(t, inject, func(p *queryprocessor.Processor, ex *background.Executor) {
 		if d.rows == 0 {
 			mustRun(t, p, tenant.Key{}, "CREATE TABLE t (id INT64, PRIMARY KEY (id))")
 		}
@@ -242,7 +236,7 @@ func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 					before[name](t, d)
 					n := 0
 					stopped = false
-					made := d.commit(t, func(class vfs.Class, name string) error {
+					d.commit(t, func(class vfs.Class, name string) error {
 						if class == vfs.ClassSync && !strings.HasPrefix(name, "/backup/.tmp") {
 							n++
 							if n == at {
@@ -255,11 +249,7 @@ func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 						}
 						return nil
 					})
-					if made {
-						d.idle(t)
-					} else {
-						d.commit(t, noFault)
-					}
+					d.idle(t)
 					d.checkRestoreAfterPowerLoss(t)
 					d.advance(t, basePeriod)
 					d.idle(t)

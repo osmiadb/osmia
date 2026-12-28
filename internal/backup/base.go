@@ -170,9 +170,9 @@ func (s *Shipper) walFrom(ctx context.Context, shard ids.ShardID, lsn logentry.L
 	}
 	hist := h.Segments[0].History
 	made, _ := s.led.Made()
-	lo, hi := backupfmt.CommitSeq(1), made+1
+	lo, hi := h.Segments[0].First, made+1
 	if before, ok := baseOf(s.led.State(), shard).Get(); ok && before.WalFrom.History == hist.Index {
-		lo = before.WalFrom.Seq
+		lo = max(lo, before.WalFrom.Seq)
 	}
 	for s.ends[shard] > lsn && lo < hi {
 		mid := lo + (hi-lo)/2
@@ -213,11 +213,14 @@ func (s *Shipper) sentFiles(ctx context.Context, shard ids.ShardID) (map[[32]byt
 	}
 	mOpt, err := ledger.ReadBaseManifest(ctx, s.store, h.Destination, before.Manifest)
 	if err != nil {
+		if _, isFormat := errors.AsType[*ledger.FormatError](err); isFormat {
+			return nil, nil
+		}
 		return nil, err
 	}
 	m, ok := mOpt.Get()
 	if !ok {
-		return nil, fmt.Errorf("read backup base manifest %s: %w", before.Manifest.IdentName(), objstore.ErrNotFound)
+		return nil, nil
 	}
 	out := map[[32]byte]backupfmt.ObjectKey{}
 	for _, f := range m.Files {

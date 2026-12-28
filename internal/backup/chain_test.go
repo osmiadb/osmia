@@ -227,7 +227,7 @@ func TestTwoServersMakeOneChain(t *testing.T) {
 	if a.stopped() {
 		want, loser, loserLife = map[string]string{"g": "B"}, h, a
 	}
-	if loserLife.haltedWith() != HaltHistoryConflict {
+	if loserLife.haltedWith() != opt.Some(HaltHistoryConflict) {
 		t.Errorf("loser halt reason = %v, want HaltHistoryConflict", loserLife.haltedWith())
 	}
 	if countEvent(loserLife.logs.String(), "backup_history_conflict") != 1 {

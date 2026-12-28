@@ -25,10 +25,8 @@ type parsedArchive struct {
 	dest      archive.Destination
 	dbID      ids.DatabaseID
 	snap      archive.Snapshot
-	window    archive.RestorableRange
 	bases     map[ids.ShardID]archive.ShardSnapshot
 	allFrames map[ids.ShardID][]archive.WALFrame
-	snapWAL   map[ids.ShardID][]archive.WALFrame
 }
 
 type smPoint struct {
@@ -75,10 +73,8 @@ func parseArchive(objs map[string][]byte, target opt.Val[backupfmt.UnixNanos]) (
 		return nil, fmt.Errorf("unexpected archive lookup result %T", r)
 	}
 	bases := make(map[ids.ShardID]archive.ShardSnapshot, len(snap.Shards))
-	snapWAL := make(map[ids.ShardID][]archive.WALFrame, len(snap.Shards))
 	for _, s := range snap.Shards {
 		bases[s.ShardID] = s
-		snapWAL[s.ShardID] = s.WAL
 	}
 	byShardLSN := map[ids.ShardID]map[logentry.LSN]archive.WALFrame{}
 	for _, ci := range dest.OpenCommits() {
@@ -104,10 +100,8 @@ func parseArchive(objs map[string][]byte, target opt.Val[backupfmt.UnixNanos]) (
 		dest:      dest,
 		dbID:      dest.Identity().DatabaseID(),
 		snap:      snap,
-		window:    restRange,
 		bases:     bases,
 		allFrames: allFrames,
-		snapWAL:   snapWAL,
 	}, nil
 }
 

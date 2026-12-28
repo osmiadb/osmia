@@ -73,6 +73,19 @@ func archiveErr(key backupfmt.ObjectKey, off opt.Val[int64], msg string, cause e
 	return &ArchiveError{Key: opt.Some(key), Offset: off, Msg: msg, Err: cause}
 }
 
+func toArchiveError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*ArchiveError](err); ok {
+		return err
+	}
+	if fe, ok := errors.AsType[*ledger.FormatError](err); ok {
+		return archiveErr(fe.Key, fe.Offset, fe.Error(), fe)
+	}
+	return &ArchiveError{Msg: err.Error(), Err: err}
+}
+
 // RangeError reports a requested restore time outside [TMin, TSafe].
 type RangeError struct {
 	Requested backupfmt.UnixNanos
@@ -181,7 +194,7 @@ func openSnapshotReaderAt(ctx context.Context, store objstore.Reader, target opt
 	for attempt := 0; ; attempt++ {
 		firstOpt, err := ledger.ReadFirstItem(ctx, store)
 		if err != nil {
-			return nil, &ArchiveError{Msg: err.Error(), Err: err}
+			return nil, toArchiveError(err)
 		}
 		if !firstOpt.IsSome() {
 			if _, merr := store.Get(ctx, backupfmt.MarkerKey()); merr == nil {
@@ -193,10 +206,11 @@ func openSnapshotReaderAt(ctx context.Context, store objstore.Reader, target opt
 		}
 		h, err := ledger.ReadHistory(ctx, store)
 		if err != nil {
-			return nil, &ArchiveError{Msg: err.Error(), Err: err}
+			return nil, toArchiveError(err)
 		}
 		r, err := openHistoryAt(ctx, store, h, target)
-		if errors.Is(err, objstore.ErrNotFound) && attempt < maxArchiveScanRetries {
+		_, isLSNGap := errors.AsType[*LSNGapError](err)
+		if (errors.Is(err, objstore.ErrNotFound) || isLSNGap) && attempt < maxArchiveScanRetries {
 			moved, merr := h.Moved(ctx)
 			if merr != nil {
 				return nil, merr
@@ -204,6 +218,9 @@ func openSnapshotReaderAt(ctx context.Context, store objstore.Reader, target opt
 			if moved {
 				continue
 			}
+		}
+		if isLSNGap {
+			return r, err
 		}
 		if errors.Is(err, objstore.ErrNotFound) {
 			err = &ArchiveError{Msg: err.Error(), Err: err}
@@ -219,7 +236,7 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 	}
 	last, err := h.Head(ctx)
 	if err != nil {
-		return nil, &ArchiveError{Msg: err.Error(), Err: err}
+		return nil, toArchiveError(err)
 	}
 	if !last.Commit.Commit.Restorable {
 		place, ok := last.Commit.Commit.LastRestorable.Get()
@@ -227,7 +244,10 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 			return nil, &ArchiveError{Msg: "backup destination has no restorable commit yet"}
 		}
 		if last, err = h.Find(ctx, place); err != nil {
-			return nil, err
+			if errors.Is(err, objstore.ErrNotFound) {
+				return nil, err
+			}
+			return nil, toArchiveError(err)
 		}
 	}
 	window := RestoreWindow{TSafe: last.Commit.Commit.CutTime}
@@ -236,14 +256,20 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 	} else {
 		oldest, ok, err := h.Oldest(ctx)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, objstore.ErrNotFound) {
+				return nil, err
+			}
+			return nil, toArchiveError(err)
 		}
 		if !ok {
 			oldest = last
 		}
 		tMin, err := h.OldestTime(ctx, opt.None[backupfmt.Place](), oldest)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, objstore.ErrNotFound) {
+				return nil, err
+			}
+			return nil, toArchiveError(err)
 		}
 		window.TMin = tMin
 	}
@@ -285,7 +311,10 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 func findCommit(ctx context.Context, h *ledger.History, oldestPlace opt.Val[backupfmt.Place], t backupfmt.UnixNanos) (ledger.At, error) {
 	at, ok, err := h.Search(ctx, t)
 	if err != nil {
-		return ledger.At{}, err
+		if errors.Is(err, objstore.ErrNotFound) {
+			return ledger.At{}, err
+		}
+		return ledger.At{}, toArchiveError(err)
 	}
 	if !ok {
 		return ledger.At{}, &ArchiveError{Msg: fmt.Sprintf("backup has no commit at or after %s", formatUnixNanos(t))}
@@ -299,17 +328,30 @@ func findCommit(ctx context.Context, h *ledger.History, oldestPlace opt.Val[back
 		if !hasOldest || !place.Before(oldest) {
 			before, err := h.Find(ctx, place)
 			if err != nil {
-				return ledger.At{}, err
+				if errors.Is(err, objstore.ErrNotFound) {
+					return ledger.At{}, err
+				}
+				return ledger.At{}, toArchiveError(err)
 			}
 			e.After = opt.Some(before.Commit.Commit.CutTime)
 		}
 	}
 	after, ok, err := h.Restorable(ctx, at)
 	if err != nil {
-		return ledger.At{}, err
+		if errors.Is(err, objstore.ErrNotFound) {
+			return ledger.At{}, err
+		}
+		return ledger.At{}, toArchiveError(err)
 	}
 	if ok {
-		e.Until = opt.Some(after.Commit.Commit.CutTime)
+		until, err := h.OldestTime(ctx, opt.None[backupfmt.Place](), after)
+		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) {
+				return ledger.At{}, err
+			}
+			return ledger.At{}, toArchiveError(err)
+		}
+		e.Until = opt.Some(until)
 	}
 	return ledger.At{}, e
 }
@@ -328,7 +370,10 @@ func readCommitsOf(ctx context.Context, store objstore.Reader, h *ledger.History
 	}
 	state, err := h.State(ctx, at)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, objstore.ErrNotFound) {
+			return nil, err
+		}
+		return nil, toArchiveError(err)
 	}
 	first := at.Commit.Commit.Place.Seq + 1
 	for _, b := range state.Bases {
@@ -366,7 +411,7 @@ func readCommitsOf(ctx context.Context, store objstore.Reader, h *ledger.History
 		return nil
 	})
 	if err != nil && !errors.Is(err, objstore.ErrNotFound) {
-		err = &ArchiveError{Msg: err.Error(), Err: err}
+		err = toArchiveError(err)
 	}
 	return db, err
 }
@@ -374,6 +419,9 @@ func readCommitsOf(ctx context.Context, store objstore.Reader, h *ledger.History
 func readManifest(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, key backupfmt.ObjectKey) (backupfmt.BaseManifest, error) {
 	mOpt, err := ledger.ReadBaseManifest(ctx, store, destID, key)
 	if err != nil {
+		if fe, ok := errors.AsType[*ledger.FormatError](err); ok {
+			return backupfmt.BaseManifest{}, archiveErr(fe.Key, fe.Offset, fe.Error(), fe)
+		}
 		return backupfmt.BaseManifest{}, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), err.Error(), err)
 	}
 	m, ok := mOpt.Get()
@@ -616,7 +664,8 @@ func readMetaShardMapRun(
 	if shippedLSN <= base.manifest.CheckpointLSN {
 		return history, nextLSN, prevTime, opt.None[metaRunGap](), true, nil
 	}
-	for _, sp := range db.wals[shardmap.MetaID] {
+	metaSpans := db.wals[shardmap.MetaID]
+	for si, sp := range metaSpans {
 		if sp.last < nextLSN {
 			continue
 		}
@@ -628,6 +677,9 @@ func readMetaShardMapRun(
 		}
 		frames, err := readSpan(ctx, store, db.id, sp)
 		if err != nil {
+			if sp.object && errors.Is(err, objstore.ErrNotFound) {
+				return nil, 0, 0, opt.None[metaRunGap](), false, missingSpanGapError(ctx, store, db.id, shardmap.MetaID, sp, metaSpans[si+1:], nextLSN, shippedLSN, true, prevTime)
+			}
 			return nil, 0, 0, opt.None[metaRunGap](), false, err
 		}
 		for _, fr := range frames {
@@ -727,9 +779,46 @@ func readVerifiedBaseObject(ctx context.Context, store objstore.Reader, wantDB i
 	return payload, nil
 }
 
+func missingSpanGapError(
+	ctx context.Context,
+	store objstore.Reader,
+	dbID ids.DatabaseID,
+	shardID ids.ShardID,
+	missing archiveWALSpan,
+	later []archiveWALSpan,
+	nextLSN, shippedLSN logentry.LSN,
+	hasEnd bool,
+	prevTime backupfmt.UnixNanos,
+) *LSNGapError {
+	missingFirst := max(nextLSN, missing.first)
+	missingLast := missing.last
+	if hasEnd && shippedLSN < missingLast {
+		missingLast = shippedLSN
+	}
+	var nextTime opt.Val[backupfmt.UnixNanos]
+	for _, next := range later {
+		if next.last < missingLast+1 {
+			continue
+		}
+		if frames, ferr := readSpan(ctx, store, dbID, next); ferr == nil && len(frames) > 0 {
+			nextTime = opt.Some(frames[0].Meta.Time)
+			break
+		}
+	}
+	return &LSNGapError{
+		ShardID:      shardID,
+		MissingFirst: missingFirst,
+		MissingLast:  missingLast,
+		PrevTime:     opt.Some(prevTime),
+		NextTime:     nextTime,
+	}
+}
+
 func readSpan(ctx context.Context, store objstore.Reader, wantDB ids.DatabaseID, sp archiveWALSpan) ([]DecodedWALFrame, error) {
 	payload := sp.frames
+	baseOff := int64(0)
 	if sp.object {
+		baseOff = backupfmt.EnvelopeHeaderSize
 		data, err := store.Get(ctx, sp.key)
 		if err != nil {
 			return nil, fmt.Errorf("read backup WAL %s: %w", sp.key, err)
@@ -743,14 +832,14 @@ func readSpan(ctx context.Context, store objstore.Reader, wantDB ids.DatabaseID,
 		}
 		payload = decoded
 	}
-	frames, err := decodeWALFramesWithOffset(sp.key, payload)
+	frames, err := decodeWALFramesWithOffset(sp.key, baseOff, payload)
 	if err != nil {
 		return nil, err
 	}
 	next := sp.first
 	for _, fr := range frames {
 		if fr.Meta.LSN != next {
-			return nil, archiveErr(sp.key, opt.Some(int64(fr.Offset)), fmt.Sprintf("WAL frame has LSN %d, want %d", fr.Meta.LSN, next), nil)
+			return nil, archiveErr(sp.key, opt.Some(baseOff+int64(fr.Offset)), fmt.Sprintf("WAL frame has LSN %d, want %d", fr.Meta.LSN, next), nil)
 		}
 		next++
 	}
@@ -760,7 +849,7 @@ func readSpan(ctx context.Context, store objstore.Reader, wantDB ids.DatabaseID,
 	return frames, nil
 }
 
-func decodeWALFramesWithOffset(key backupfmt.ObjectKey, payload []byte) ([]DecodedWALFrame, error) {
+func decodeWALFramesWithOffset(key backupfmt.ObjectKey, baseOff int64, payload []byte) ([]DecodedWALFrame, error) {
 	frames, err := DecodeWALFrames(payload)
 	if err == nil {
 		return frames, nil
@@ -768,7 +857,7 @@ func decodeWALFramesWithOffset(key backupfmt.ObjectKey, payload []byte) ([]Decod
 	off := 0
 	for off < len(payload) {
 		frameStart := off
-		objOff := int64(backupfmt.EnvelopeHeaderSize + frameStart)
+		objOff := baseOff + int64(frameStart)
 		if len(payload)-off < 4 {
 			return nil, archiveErr(key, opt.Some(objOff), "truncated WAL frame metadata length", err)
 		}
@@ -795,7 +884,7 @@ func decodeWALFramesWithOffset(key backupfmt.ObjectKey, payload []byte) ([]Decod
 			return nil, archiveErr(key, opt.Some(objOff), merr.Error(), merr)
 		}
 	}
-	return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), err.Error(), err)
+	return nil, archiveErr(key, opt.Some(baseOff), err.Error(), err)
 }
 
 func ensureConfinedParentDirs(root vfs.Root, dir string) ([]string, error) {

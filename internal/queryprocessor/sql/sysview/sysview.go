@@ -181,11 +181,24 @@ func (c *Context) names() catalog.Scan {
 	}
 }
 
+// BackupHaltReason identifies why backup shipping and retention stopped
+// permanently for system.server.backup_halt_reason.
+type BackupHaltReason uint8
+
+const (
+	// BackupHaltHistoryConflict formats as "HISTORY_CONFLICT".
+	BackupHaltHistoryConflict BackupHaltReason = iota + 1
+	// BackupHaltDestinationMissing formats as "DESTINATION_MISSING".
+	BackupHaltDestinationMissing
+	// BackupHaltDestinationInUse formats as "DESTINATION_IN_USE".
+	BackupHaltDestinationInUse
+)
+
 // BackupStats holds the backup status exposed by system.server.
 type BackupStats struct {
 	PendingWALBytes uint64
 	Lag             opt.Val[time.Duration]
-	HaltReason      string
+	HaltReason      opt.Val[BackupHaltReason]
 	RestorableFrom  opt.Val[time.Time]
 	RestorableTo    opt.Val[time.Time]
 }

@@ -300,14 +300,29 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	}
 }
 
-func TestStampPendingPreservesExistingAndUsesLazyClock(t *testing.T) {
+type countingClock struct {
+	base  clock.Clock
+	onNow func()
+}
+
+func (c *countingClock) Now() time.Time {
+	if c.onNow != nil {
+		c.onNow()
+	}
+	return c.base.Now()
+}
+
+func TestStampPendingAndPartsPreserveExistingAndUseLazyClock(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0).UTC()
 	vc := newStepClock(start)
-	up := openTestUptime(t, vc)
+	var nowCalls int
+	cc := &countingClock{base: vc, onNow: func() { nowCalls++ }}
+	up := openTestUptime(t, cc)
+	nowCalls = 0
 	r := &Runner{clock: vc, uptime: up}
 
-	var hClean, hDirty, hOther [sha256.Size]byte
-	hClean[0], hDirty[0], hOther[0] = 1, 2, 3
+	var hClean, hDirty, hOther, hPart [sha256.Size]byte
+	hClean[0], hDirty[0], hOther[0], hPart[0] = 1, 2, 3, 4
 	up.SetCpart("shard_2", uptime.PartDigest(hOther), uptime.CpartStamp{MarkedAt: 5 * time.Second})
 
 	clean := statemachine.ColumnarPart{Hash: hClean, Meta: &internalv1.ColumnarPartMeta{RowCount: 80}}
@@ -317,7 +332,9 @@ func TestStampPendingPreservesExistingAndUsesLazyClock(t *testing.T) {
 	if r.StampPending("shard_1", []statemachine.ColumnarPart{clean}) {
 		t.Fatal("StampPending returned true for clean parts")
 	}
-	// Clean parts must not touch uptime or advance its clock anchor.
+	if nowCalls != 0 {
+		t.Fatalf("clean StampPending called clock Now %d times, want 0", nowCalls)
+	}
 	if got := up.Cparts(); len(got) != 1 || got[0].Key.Shard != "shard_2" {
 		t.Fatalf("clean StampPending modified stamps: %+v", got)
 	}
@@ -325,11 +342,24 @@ func TestStampPendingPreservesExistingAndUsesLazyClock(t *testing.T) {
 	if !r.StampPending("shard_1", []statemachine.ColumnarPart{clean, marked}) {
 		t.Fatal("StampPending returned false for dirty part")
 	}
+	if nowCalls != 1 {
+		t.Fatalf("first dirty StampPending called clock Now %d times, want 1", nowCalls)
+	}
 	st, ok := up.Cpart("shard_1", uptime.PartDigest(hDirty))
 	if !ok || st.MarkedAt != 10*time.Second || st.DeletedAt.IsSome() {
 		t.Fatalf("dirty stamp = (%+v, %v), want MarkedAt=10s without DeletedAt", st, ok)
 	}
-	if _, err := vc.Advance(20 * time.Second); err != nil {
+	// Repeating StampPending when all parts already have their stamps must not read the clock.
+	if _, err := vc.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if !r.StampPending("shard_1", []statemachine.ColumnarPart{marked}) {
+		t.Fatal("repeat StampPending returned false for dirty part")
+	}
+	if nowCalls != 1 {
+		t.Fatalf("repeat dirty StampPending called clock Now %d times, want 1", nowCalls)
+	}
+	if _, err := vc.Advance(15 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 	deleted := statemachine.ColumnarPart{
@@ -339,13 +369,142 @@ func TestStampPendingPreservesExistingAndUsesLazyClock(t *testing.T) {
 	if !r.StampPending("shard_1", []statemachine.ColumnarPart{deleted}) {
 		t.Fatal("StampPending returned false for deleted part")
 	}
+	if nowCalls != 2 {
+		t.Fatalf("deleted StampPending called clock Now %d times, want 2", nowCalls)
+	}
 	st, ok = up.Cpart("shard_1", uptime.PartDigest(hDirty))
 	del, hasDel := st.DeletedAt.Get()
 	if !ok || st.MarkedAt != 10*time.Second || !hasDel || del != 30*time.Second {
 		t.Fatalf("deleted stamp = (%+v, %v), want MarkedAt=10s DeletedAt=30s", st, ok)
 	}
+	// Calling StampPending again later must preserve DeletedAt and avoid reading the clock.
+	if _, err := vc.Advance(15 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if !r.StampPending("shard_1", []statemachine.ColumnarPart{deleted}) {
+		t.Fatal("repeat deleted StampPending returned false")
+	}
+	if nowCalls != 2 {
+		t.Fatalf("repeat deleted StampPending called clock Now %d times, want 2", nowCalls)
+	}
+	st, ok = up.Cpart("shard_1", uptime.PartDigest(hDirty))
+	del, hasDel = st.DeletedAt.Get()
+	if !ok || st.MarkedAt != 10*time.Second || !hasDel || del != 30*time.Second {
+		t.Fatalf("repeat deleted stamp = (%+v, %v), want MarkedAt=10s DeletedAt=30s", st, ok)
+	}
+
+	// StampParts shares the same lazy clock and stamp-preservation rules.
+	if r.StampParts("shard_1", nil) {
+		t.Fatal("StampParts returned true for empty slice")
+	}
+	if nowCalls != 2 {
+		t.Fatalf("empty StampParts called clock Now %d times, want 2", nowCalls)
+	}
+	if !r.StampParts("shard_1", []statemachine.ColumnarDirtyPart{{Hash: hPart, HasDeleted: false}}) {
+		t.Fatal("StampParts returned false for dirty part")
+	}
+	if nowCalls != 3 {
+		t.Fatalf("first StampParts called clock Now %d times, want 3", nowCalls)
+	}
+	if _, err := vc.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if !r.StampParts("shard_1", []statemachine.ColumnarDirtyPart{{Hash: hPart, HasDeleted: false}}) {
+		t.Fatal("repeat dirty StampParts returned false")
+	}
+	if nowCalls != 3 {
+		t.Fatalf("repeat dirty StampParts called clock Now %d times, want 3", nowCalls)
+	}
+	if !r.StampParts("shard_1", []statemachine.ColumnarDirtyPart{{Hash: hPart, HasDeleted: true}}) {
+		t.Fatal("deleted StampParts returned false")
+	}
+	if nowCalls != 4 {
+		t.Fatalf("deleted StampParts called clock Now %d times, want 4", nowCalls)
+	}
+	if _, err := vc.Advance(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if !r.StampParts("shard_1", []statemachine.ColumnarDirtyPart{{Hash: hPart, HasDeleted: true}}) {
+		t.Fatal("repeat deleted StampParts returned false")
+	}
+	if nowCalls != 4 {
+		t.Fatalf("repeat deleted StampParts called clock Now %d times, want 4", nowCalls)
+	}
+	st, ok = up.Cpart("shard_1", uptime.PartDigest(hPart))
+	del, hasDel = st.DeletedAt.Get()
+	if !ok || st.MarkedAt != 45*time.Second || !hasDel || del != 50*time.Second {
+		t.Fatalf("StampParts stamp = (%+v, %v), want MarkedAt=45s DeletedAt=50s", st, ok)
+	}
 	if _, ok := up.Cpart("shard_2", uptime.PartDigest(hOther)); !ok {
 		t.Fatal("StampPending deleted unrelated shard stamp")
+	}
+}
+
+func TestWorkHoldsApplyLockAcrossSyncAndCandidate(t *testing.T) {
+	vc := clock.NewVirtual(clock.Real{})
+	exec := background.New(background.Options{Clock: vc})
+	defer func() {
+		if err := exec.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	pool := kv.NewPool(kv.PoolOptions{})
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	sm, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+		Tables: kv.Options{Clock: vc, Pool: pool, Executor: exec},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := sm.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+	var held bool
+	var totalNow, unlockedNow int
+	cc := &countingClock{base: vc, onNow: func() {
+		totalNow++
+		if !held {
+			unlockedNow++
+		}
+	}}
+	up := openTestUptime(t, cc)
+	totalNow, unlockedNow = 0, 0
+	r := New(Config{
+		Clock:    vc,
+		Executor: exec,
+		Pool:     pool,
+		Cache:    columnar.NewChunkCache(0),
+		Uptime:   up,
+		DataShards: []Shard{{
+			ID:      "global",
+			Machine: sm,
+			LockApply: func() func() {
+				held = true
+				return func() { held = false }
+			},
+		}},
+		AllMachines:   []*statemachine.Machine{sm},
+		DiskFull:      func() bool { return false },
+		FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+		WakeDisk:      func() {},
+		Checkpoint:    func() error { return nil },
+		SetDue:        func() {},
+		StopOnFailure: func(error) {},
+	})
+	if _, _, _, err := r.work(t.Context(), r.dataShards[0]); err != nil {
+		t.Fatal(err)
+	}
+	if totalNow == 0 {
+		t.Fatal("work did not read uptime clock during syncAndCandidate")
+	}
+	if unlockedNow != 0 {
+		t.Fatalf("work called uptime clock %d times without holding apply lock", unlockedNow)
 	}
 }
 

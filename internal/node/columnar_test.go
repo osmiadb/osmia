@@ -1072,29 +1072,154 @@ func TestDirtyAndDeletedMarksStampUptimeSynchronouslyAndAcrossRestart(t *testing
 		t.Fatal(err)
 	}
 	n2, _ := open(true)
-	defer func() { closeNode(n2, true) }()
-
 	if st, ok := n2.uptime.Cpart(shDirty, uptime.PartDigest(dirtyHash)); !ok || st.MarkedAt != 0 || st.DeletedAt.IsSome() {
+		closeNode(n2, true)
 		t.Fatalf("startup dirty stamp with Maintenance paused = (%+v, %v), want MarkedAt=0 without DeletedAt", st, ok)
 	}
 	if st, ok := n2.uptime.Cpart(shDel, uptime.PartDigest(delHash)); !ok || !st.DeletedAt.IsSome() {
+		closeNode(n2, true)
 		t.Fatalf("startup deleted stamp with Maintenance paused = (%+v, %v), want DeletedAt set", st, ok)
 	}
+	closeNode(n2, true)
 
-	// Advance clock past MarkRewriteAge before Maintenance ever runs (matching
+	// Reopen with Maintenance active and no manual Wake call: startup must
+	// wake colbuild automatically and rewrite the dirty part once
+	// MarkRewriteAge has elapsed.
+	if err := fsys.Remove(filepath.Join("data", uptime.FileName)); err != nil {
+		t.Fatal(err)
+	}
+	n3, _ := open(false)
+	defer func() { closeNode(n3, true) }()
+
+	// Advance clock past MarkRewriteAge before Maintenance runs (matching
 	// colbuild waiting behind KV Pool turns across a 72h jump).
 	if _, err := vc.Advance(colbuild.MarkRewriteAge); err != nil {
 		t.Fatal(err)
 	}
-	n2.o.Executor.Resume(background.Maintenance)
-	runColumnar(t, n2, vc)
-	runColumnar(t, n2, vc)
+	counts := n3.o.Executor.RunUntilQuiet()
+	if counts["columnar steps"] == 0 {
+		t.Fatalf("startup did not wake columnar steps for dirty/deleted parts: %v", counts)
+	}
 
-	dirtyAfter := parts(n2.byID[shDirty])
+	dirtyAfter := parts(n3.byID[shDirty])
 	if len(dirtyAfter) != 1 || dirtyAfter[0].Hash == dirtyHash || dirtyAfter[0].Meta.GetMarkedRows() != 0 {
-		t.Fatalf("dirty part did not rewrite immediately once Maintenance resumed after 72h: %+v (old=%x)", dirtyAfter, dirtyHash)
+		t.Fatalf("dirty part did not rewrite immediately once startup woke colbuild after 72h: %+v (old=%x)", dirtyAfter, dirtyHash)
 	}
 	if len(*codes) != 0 {
 		t.Errorf("the process stopped with the exit codes %v", *codes)
+	}
+}
+
+// TestColbuildSealInstallStampsDirtyPart verifies that when a seal installs a
+// new .cpart file that already has a mark from an UPDATE applied after its
+// build View, colbuild stamps the installed part before Work returns.
+func TestColbuildSealInstallStampsDirtyPart(t *testing.T) {
+	c := openColNode(t)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	c.insert(tn, 0, 80)
+
+	c.n.o.Executor.Pause(background.Maintenance)
+	c.vc.Freeze()
+	if _, err := c.vc.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	wantAt := c.n.uptime.Now()
+
+	var hookRan bool
+	var hookErr error
+	c.n.columnar.SetAfterBuildHook(func(id ids.ShardID) {
+		if id != sh.id || hookRan {
+			return
+		}
+		hookRan = true
+		if err := execOn(c.t.Context(), c.p, tn, "UPDATE facts SET v = 999 WHERE id = 5"); err != nil {
+			hookErr = err
+			return
+		}
+		hookErr = c.n.applyCommitted()
+	})
+	t.Cleanup(func() { c.n.columnar.SetAfterBuildHook(nil) })
+
+	_, did, err := c.n.columnar.Work(c.t.Context(), sh.id)
+	if err != nil {
+		t.Fatalf("Work: %v", err)
+	}
+	if !did {
+		t.Fatal("Work did not run the seal")
+	}
+	if !hookRan || hookErr != nil {
+		t.Fatalf("afterBuild hook ran=%v err=%v", hookRan, hookErr)
+	}
+	ps := parts(sh)
+	if len(ps) != 1 || ps[0].Meta.GetMarkedRows() != 1 {
+		t.Fatalf("sealed parts = %+v, want 1 part with 1 marked row", ps)
+	}
+	st, ok := c.n.uptime.Cpart(sh.id, uptime.PartDigest(ps[0].Hash))
+	if !ok || st.MarkedAt != wantAt || st.DeletedAt.IsSome() {
+		t.Fatalf("stamp after dirty seal install = (%+v, %v), want MarkedAt=%v without DeletedAt", st, ok, wantAt)
+	}
+}
+
+// TestColbuildSameHashRewriteStampsDirtyPart verifies that when a rewrite
+// writes the same bytes (so new hash == old hash) and an UPDATE marks a row
+// after its build View, DeleteCpart(retiredHash) does not leave the new part
+// unstamped after Work returns.
+func TestColbuildSameHashRewriteStampsDirtyPart(t *testing.T) {
+	c := openColNode(t)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	c.insert(tn, 0, 80)
+	c.run()
+	before := parts(sh)
+	if len(before) != 1 {
+		t.Fatalf("expected 1 sealed part, got %d", len(before))
+	}
+	oldHash := before[0].Hash
+
+	c.n.o.Executor.Pause(background.Maintenance)
+	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
+	c.exec(tn, "UPDATE facts SET v = v - 1 WHERE id < 30")
+	if err := c.n.applyCommitted(); err != nil {
+		t.Fatal(err)
+	}
+	c.vc.Freeze()
+	if _, err := c.vc.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	wantAt := c.n.uptime.Now()
+
+	var hookRan bool
+	var hookErr error
+	c.n.columnar.SetAfterBuildHook(func(id ids.ShardID) {
+		if id != sh.id || hookRan {
+			return
+		}
+		hookRan = true
+		if err := execOn(c.t.Context(), c.p, tn, "UPDATE facts SET v = v + 100 WHERE id = 5"); err != nil {
+			hookErr = err
+			return
+		}
+		hookErr = c.n.applyCommitted()
+	})
+	t.Cleanup(func() { c.n.columnar.SetAfterBuildHook(nil) })
+
+	_, did, err := c.n.columnar.Work(c.t.Context(), sh.id)
+	if err != nil {
+		t.Fatalf("Work: %v", err)
+	}
+	if !did {
+		t.Fatal("Work did not run the rewrite")
+	}
+	if !hookRan || hookErr != nil {
+		t.Fatalf("afterBuild hook ran=%v err=%v", hookRan, hookErr)
+	}
+	ps := parts(sh)
+	if len(ps) != 1 || ps[0].Hash != oldHash || ps[0].Meta.GetMarkedRows() != 1 {
+		t.Fatalf("rewritten parts = %+v, want 1 part with hash=%x and 1 marked row", ps, oldHash)
+	}
+	st, ok := c.n.uptime.Cpart(sh.id, uptime.PartDigest(ps[0].Hash))
+	if !ok || st.MarkedAt != wantAt || st.DeletedAt.IsSome() {
+		t.Fatalf("stamp after same-hash dirty rewrite = (%+v, %v), want MarkedAt=%v without DeletedAt", st, ok, wantAt)
 	}
 }

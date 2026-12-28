@@ -169,9 +169,11 @@ type colState struct {
 	// and DeletedDataOldestMicros of ColumnarStats, which reads them from
 	// any goroutine.
 	deletedParts, deletedOldest atomic.Int64
-	// dirtyGen counts applies and projection installs that transitioned a
-	// .cpart file from clean to marked or deleted.
-	dirtyGen atomic.Uint64
+	// pendingDirty holds the live .cpart hashes that transitioned from clean
+	// to marked or from non-deleted to deleted since the last
+	// TakeColumnarDirtyParts call, mapped to whether the part holds deleted
+	// rows.
+	pendingDirty map[[sha256.Size]byte]bool
 }
 
 // colTable is the projection of one table.
@@ -240,7 +242,7 @@ type colPart struct {
 // the state of tables names, and loads the projection of each table, which
 // the state at lsn holds.
 func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string, lsn logentry.LSN) error {
-	c.tables, c.rowsDeletedAt = map[ids.ObjectID]*colTable{}, lsn
+	c.tables, c.rowsDeletedAt, c.pendingDirty = map[ids.ObjectID]*colTable{}, lsn, nil
 	descs := map[ids.ObjectID]*internalv1.TableDescriptor{}
 	table := func(id ids.ObjectID) (*colTable, error) {
 		if t := c.tables[id]; t != nil {
@@ -576,9 +578,9 @@ type colTx struct {
 	singleTenant bool
 	// changed holds the tables whose files or watermarks the entry changed.
 	changed map[ids.ObjectID]bool
-	// dirtyPart is true when the entry transitioned a live .cpart file from
-	// clean to marked or deleted.
-	dirtyPart bool
+	// dirtyParts holds the .cpart files that the entry transitioned from clean
+	// to marked or from non-deleted to deleted.
+	dirtyParts map[*colPart]struct{}
 }
 
 // pendingMark is a chunk of marks that the entry changes.
@@ -683,7 +685,7 @@ func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID ids.RowI
 	if ct := t.tenants[enc]; ct != nil {
 		if p := ct.claimOf(rowID); p != nil {
 			if p.meta.GetMarkedRows() == 0 {
-				x.dirtyPart = true
+				x.noteDirty(p)
 			}
 			p.meta.MarkedRows++
 			if p.oldestMark == 0 || pm.at < p.oldestMark {
@@ -839,7 +841,7 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 		}
 		if p.meta.GetOldestDeletedAtMicros() == 0 {
 			p.meta.OldestDeletedAtMicros = int64(x.at)
-			x.dirtyPart = true
+			x.noteDirty(p)
 		}
 		x.parts[p] = t
 	}
@@ -923,9 +925,41 @@ func (c *colState) rangeDeleted(lower, upper []byte, lsn logentry.LSN) {
 // changesStore reports whether the entry retires a file.
 func (x *colTx) changesStore() bool { return x != nil && len(x.retire) > 0 }
 
-// madeDirty reports whether the entry transitioned a live .cpart file from
-// clean to marked or deleted.
-func (x *colTx) madeDirty() bool { return x != nil && x.dirtyPart }
+// noteDirty records that p transitioned from clean to marked or from
+// non-deleted to deleted within this entry.
+func (x *colTx) noteDirty(p *colPart) {
+	if x.dirtyParts == nil {
+		x.dirtyParts = map[*colPart]struct{}{}
+	}
+	x.dirtyParts[p] = struct{}{}
+}
+
+// recordDirty records the live dirty transitions of the entry and drops any
+// retired parts from c.pendingDirty after the entry's batch is written.
+func (x *colTx) recordDirty() {
+	if x == nil || (len(x.dirtyParts) == 0 && len(x.retire) == 0) {
+		return
+	}
+	for _, id := range slices.Sorted(maps.Keys(x.retire)) {
+		for _, h := range x.retire[id] {
+			delete(x.c.pendingDirty, h)
+		}
+	}
+	for _, p := range slices.SortedFunc(maps.Keys(x.dirtyParts), func(a, b *colPart) int { return bytes.Compare(a.hash[:], b.hash[:]) }) {
+		if _, live := x.parts[p]; !live {
+			continue
+		}
+		x.c.recordDirty(p.hash, p.meta.GetOldestDeletedAtMicros() > 0)
+	}
+}
+
+// recordDirty adds hash to c.pendingDirty, preserving HasDeleted if already set.
+func (c *colState) recordDirty(hash [sha256.Size]byte, hasDeleted bool) {
+	if c.pendingDirty == nil {
+		c.pendingDirty = map[[sha256.Size]byte]bool{}
+	}
+	c.pendingDirty[hash] = c.pendingDirty[hash] || hasDeleted
+}
 
 // installRetired retires the files of the entry from the Store, after the
 // write of its batch. The caller holds the store lock of the Views, and a
@@ -952,10 +986,32 @@ type ColumnarStats struct {
 	DeletedDataOldestMicros ids.EpochMicros
 }
 
-// ColumnarDirtyGen returns the monotonic count of applied entries and
-// projection installs that transitioned a .cpart file from clean to marked
-// or deleted.
-func (m *Machine) ColumnarDirtyGen() uint64 { return m.col.dirtyGen.Load() }
+// ColumnarDirtyPart identifies a live .cpart file that transitioned from
+// clean to marked or from non-deleted to deleted.
+type ColumnarDirtyPart struct {
+	Hash       [sha256.Size]byte
+	HasDeleted bool
+}
+
+// TakeColumnarDirtyParts drains and returns the live .cpart files that
+// transitioned from clean to marked or from non-deleted to deleted since the
+// last call, in increasing hash order. The owner calls it under the apply lock
+// after Apply or InstallProjection.
+func (m *Machine) TakeColumnarDirtyParts() []ColumnarDirtyPart {
+	c := m.col
+	if len(c.pendingDirty) == 0 {
+		return nil
+	}
+	hashes := slices.SortedFunc(maps.Keys(c.pendingDirty), func(a, b [sha256.Size]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	out := make([]ColumnarDirtyPart, len(hashes))
+	for i, h := range hashes {
+		out[i] = ColumnarDirtyPart{Hash: h, HasDeleted: c.pendingDirty[h]}
+	}
+	c.pendingDirty = nil
+	return out
+}
 
 // ColumnarStats returns the numbers of the Columnar Store of m. It is safe
 // for concurrent use, and takes no lock that Apply, an install, or a

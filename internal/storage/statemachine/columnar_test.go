@@ -1373,51 +1373,113 @@ func buildFromView(m *statemachine.Machine, rewrite bool) (*colStep, error) {
 	return s, nil
 }
 
-func TestColumnarDirtyGenTransitions(t *testing.T) {
+func TestColumnarDirtyPartsTransitions(t *testing.T) {
 	c := newColModel(t, vfs.NewMem())
-	before := c.m.ColumnarDirtyGen()
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("initial TakeColumnarDirtyParts = %+v, want empty", got)
+	}
 	c.put("a", 1, pks("a", 20)...)
 	c.put("b", 1, pks("b", 20)...)
-	if got := c.m.ColumnarDirtyGen(); got != before {
-		t.Fatalf("unsealed puts changed ColumnarDirtyGen %d -> %d", before, got)
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("unsealed puts reported dirty parts %+v", got)
 	}
 	c.seal("a", "b")
-	if got := c.m.ColumnarDirtyGen(); got != before {
-		t.Fatalf("clean seal changed ColumnarDirtyGen %d -> %d", before, got)
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("clean seal reported dirty parts %+v", got)
 	}
-	// First mark on a clean part increments ColumnarDirtyGen; a second mark on
-	// the same already-marked part does not.
+	abParts := c.m.ColumnarParts()
+	if len(abParts) != 1 {
+		t.Fatalf("expected 1 sealed part for a+b, got %d", len(abParts))
+	}
+	abHash := abParts[0].Hash
+
+	// First mark on a clean part emits it without HasDeleted; draining twice
+	// returns empty, and a second mark on the already-marked part emits nothing.
 	c.put("a", 2, "a0000")
-	afterFirstMark := c.m.ColumnarDirtyGen()
-	if afterFirstMark <= before {
-		t.Fatalf("first mark did not increment ColumnarDirtyGen (got %d, before %d)", afterFirstMark, before)
+	got := c.m.TakeColumnarDirtyParts()
+	want := []statemachine.ColumnarDirtyPart{{Hash: abHash, HasDeleted: false}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("first mark TakeColumnarDirtyParts = %+v, want %+v", got, want)
+	}
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("second drain returned %+v, want empty", got)
 	}
 	c.put("a", 3, "a0001")
-	if got := c.m.ColumnarDirtyGen(); got != afterFirstMark {
-		t.Fatalf("second mark on dirty part changed ColumnarDirtyGen %d -> %d", afterFirstMark, got)
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("second mark on dirty part reported %+v, want empty", got)
 	}
-	// Purge setting OldestDeletedAtMicros on an already-marked mixed part
-	// increments ColumnarDirtyGen; a subsequent mark/purge does not.
+
+	// Purge setting OldestDeletedAtMicros on an already-marked mixed part emits
+	// it with HasDeleted=true; a subsequent mark emits nothing.
 	c.purge("b")
-	afterPurge := c.m.ColumnarDirtyGen()
-	if afterPurge <= afterFirstMark {
-		t.Fatalf("purge on mixed part did not increment ColumnarDirtyGen (got %d, before %d)", afterPurge, afterFirstMark)
+	got = c.m.TakeColumnarDirtyParts()
+	want = []statemachine.ColumnarDirtyPart{{Hash: abHash, HasDeleted: true}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("purge on mixed part TakeColumnarDirtyParts = %+v, want %+v", got, want)
 	}
 	c.put("a", 4, "a0002")
-	if got := c.m.ColumnarDirtyGen(); got != afterPurge {
-		t.Fatalf("mark on already-deleted part changed ColumnarDirtyGen %d -> %d", afterPurge, got)
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("mark on already-deleted part reported %+v, want empty", got)
 	}
-	// A seal whose fresh part already holds a mark from a write after its View
-	// increments ColumnarDirtyGen at InstallProjection.
+
+	// Rewriting a dirty part without draining clears the old hash from pending
+	// dirty parts when the rewrite produces a clean part.
 	c.put("c", 1, pks("c", 10)...)
 	step := c.beginSeal("c")
 	c.put("c", 2, "c0000")
 	c.buildSeal(step)
-	beforeInstall := c.m.ColumnarDirtyGen()
 	if err := c.install(step); err != nil {
 		t.Fatalf("Install dirty seal: %v", err)
 	}
-	if got := c.m.ColumnarDirtyGen(); got <= beforeInstall {
-		t.Fatalf("install of seal with post-View mark did not increment ColumnarDirtyGen (got %d, before %d)", got, beforeInstall)
+	var cHash [sha256.Size]byte
+	for _, p := range c.m.ColumnarParts() {
+		if p.Hash != abHash {
+			cHash = p.Hash
+		}
+	}
+	if cHash == ([sha256.Size]byte{}) {
+		t.Fatal("failed to find sealed part for tenant c")
+	}
+	got = c.m.TakeColumnarDirtyParts()
+	want = []statemachine.ColumnarDirtyPart{{Hash: cHash, HasDeleted: false}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("install of seal with post-View mark TakeColumnarDirtyParts = %+v, want %+v", got, want)
+	}
+
+	// Mark a clean single-tenant part, leave it undrained, and rewrite it
+	// clean; the old hash must not remain pending.
+	c.put("d", 1, pks("d", 10)...)
+	c.seal("d")
+	var dHash [sha256.Size]byte
+	for _, p := range c.m.ColumnarParts() {
+		if p.Hash != abHash && p.Hash != cHash {
+			dHash = p.Hash
+		}
+	}
+	if dHash == ([sha256.Size]byte{}) {
+		t.Fatal("failed to find sealed part for tenant d")
+	}
+	c.put("d", 2, "d0000")
+	rw := c.beginRewrite(dHash)
+	c.buildRewrite(rw)
+	if err := c.install(rw); err != nil {
+		t.Fatalf("Install clean rewrite: %v", err)
+	}
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("clean rewrite left stale pending dirty parts %+v", got)
+	}
+
+	// Marking a clean single-tenant part and purging it in the next entry
+	// without draining must remove the retired part from pending dirty parts.
+	var dNewHash [sha256.Size]byte
+	for _, p := range c.m.ColumnarParts() {
+		if p.Hash != abHash && p.Hash != cHash {
+			dNewHash = p.Hash
+		}
+	}
+	c.put("d", 3, "d0001")
+	c.purge("d")
+	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+		t.Fatalf("purge retiring dirty single-tenant part %x left pending %+v", dNewHash, got)
 	}
 }

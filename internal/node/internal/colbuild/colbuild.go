@@ -15,11 +15,11 @@
 //     ends, also when the clock stops or goes back.
 //   - Stale projection builds (statemachine.ErrProjectionStale) are ignored so
 //     the next pass re-reads the updated catalog.
-//   - Callers holding a shard's apply lock call StampPending at startup and
-//     when an apply transitions a .cpart file from clean to marked or deleted;
-//     install does the same when InstallProjection transitions a file. That
-//     starts cumulative-uptime erasure timers immediately instead of waiting
-//     for a maintenance pass or KV Pool turn.
+//   - Callers holding a shard's apply lock call StampParts after applies and
+//     installs using only the transitioned parts returned by
+//     Machine.TakeColumnarDirtyParts, and StampPending once at startup across
+//     all Data Shards. That starts cumulative-uptime erasure timers
+//     immediately instead of waiting for a maintenance pass or KV Pool turn.
 //   - work holds the shard's apply lock across ColumnarParts and
 //     syncAndCandidate so maintenance cleanup cannot race with StampPending
 //     or install. Lock order is AcquireShard -> apply lock -> uptime.
@@ -234,13 +234,9 @@ func (r *Runner) SyncUptime(shardID ids.ShardID, parts []statemachine.ColumnarPa
 	return pending
 }
 
-// StampPending records missing cumulative-uptime stamps for dirty or deleted
-// .cpart files on shardID without deleting existing stamps or touching pass
-// cursor state. Callers must hold shardID's apply lock. It returns true if any
-// part has deleted or marked rows.
-func (r *Runner) StampPending(shardID ids.ShardID, parts []statemachine.ColumnarPart) bool {
+func (r *Runner) lazyUptime() func() time.Duration {
 	var now opt.Val[time.Duration]
-	readNow := func() time.Duration {
+	return func() time.Duration {
 		if v, ok := now.Get(); ok {
 			return v
 		}
@@ -248,6 +244,29 @@ func (r *Runner) StampPending(shardID ids.ShardID, parts []statemachine.Columnar
 		now = opt.Some(v)
 		return v
 	}
+}
+
+// StampParts records missing cumulative-uptime stamps for the dirty or deleted
+// .cpart files returned by Machine.TakeColumnarDirtyParts without deleting
+// existing stamps or touching pass cursor state. Callers must hold shardID's
+// apply lock. It returns true if parts is non-empty.
+func (r *Runner) StampParts(shardID ids.ShardID, parts []statemachine.ColumnarDirtyPart) bool {
+	if len(parts) == 0 {
+		return false
+	}
+	readNow := r.lazyUptime()
+	for _, p := range parts {
+		r.ensurePartStamp(shardID, uptime.PartDigest(p.Hash), p.HasDeleted, readNow)
+	}
+	return true
+}
+
+// StampPending records missing cumulative-uptime stamps for dirty or deleted
+// .cpart files on shardID without deleting existing stamps or touching pass
+// cursor state. Callers must hold shardID's apply lock. It returns true if any
+// part has deleted or marked rows.
+func (r *Runner) StampPending(shardID ids.ShardID, parts []statemachine.ColumnarPart) bool {
+	readNow := r.lazyUptime()
 	pending := false
 	for _, p := range parts {
 		hasDel := p.Meta.GetOldestDeletedAtMicros() > 0
@@ -436,14 +455,13 @@ func ignoreStale(err error) error {
 func (r *Runner) install(sh Shard, v *statemachine.View, b *statemachine.ProjectionBuild, retiredHash opt.Val[uptime.PartDigest]) error {
 	r.hooks.onAfterBuild(sh.ID)
 	unlock := sh.LockApply()
-	dirtyBefore := sh.Machine.ColumnarDirtyGen()
 	retired, err := sh.Machine.InstallProjection(b)
 	if err == nil {
 		if h, ok := retiredHash.Get(); ok {
 			r.uptime.DeleteCpart(sh.ID, h)
 		}
-		if sh.Machine.ColumnarDirtyGen() != dirtyBefore {
-			r.StampPending(sh.ID, sh.Machine.ColumnarParts())
+		if dirty := sh.Machine.TakeColumnarDirtyParts(); len(dirty) > 0 {
+			r.StampParts(sh.ID, dirty)
 		}
 	}
 	unlock()

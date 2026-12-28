@@ -472,9 +472,9 @@ type projInstall struct {
 	added bool
 	// marks holds the chunks of marks that the install changes, by their
 	// keys, and all the marks of t after the install.
-	marks     map[string]*pendingMark
-	allMarks  map[string]*pendingMark
-	dirtyPart bool
+	marks      map[string]*pendingMark
+	allMarks   map[string]*pendingMark
+	dirtyParts [][sha256.Size]byte
 }
 
 // prepareInstall checks that the state that b read is not gone, and reads
@@ -817,8 +817,11 @@ func (in *projInstall) commit() (retired bool, err error) {
 	}
 	t.since = max(t.since, b.view.LSN())
 	c.publishDeleted()
-	if in.dirtyPart {
-		c.dirtyGen.Add(1)
+	if !b.seal {
+		delete(c.pendingDirty, b.old)
+	}
+	for _, h := range in.dirtyParts {
+		c.recordDirty(h, t.parts[h].meta.GetOldestDeletedAtMicros() > 0)
 	}
 	return len(retire) > 0, nil
 }
@@ -858,7 +861,7 @@ func (in *projInstall) recount(fresh [][sha256.Size]byte) [][sha256.Size]byte {
 		changed := slices.Contains(fresh, h) || prevMarked != counts[p]
 		if changed {
 			if prevMarked == 0 && counts[p] > 0 {
-				in.dirtyPart = true
+				in.dirtyParts = append(in.dirtyParts, h)
 			}
 			p.meta = proto.Clone(p.meta).(*internalv1.ColumnarPartMeta)
 			p.meta.MarkedRows = counts[p]

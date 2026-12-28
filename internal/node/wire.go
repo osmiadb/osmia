@@ -538,6 +538,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	pendingCol := false
 	for _, sh := range n.dataShards {
 		sh.applyMu.Lock()
+		_ = sh.machine.TakeColumnarDirtyParts()
 		if n.columnar.StampPending(sh.id, sh.machine.ColumnarParts()) {
 			pendingCol = true
 		}

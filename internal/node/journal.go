@@ -357,7 +357,6 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 	}
 	catalogBefore := sh.machine.CatalogVersion()
 	rangeBefore := sh.machine.RangeDeletes()
-	colDirtyBefore := sh.machine.ColumnarDirtyGen()
 	var err error
 	var refApplied refkv.Applied
 	if sh == n.global {
@@ -373,8 +372,10 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 	catVer := ids.CatalogVersion(sh.machine.CatalogVersion())
 	catalogChanged := logentry.LSN(catVer) != catalogBefore
 	rangeDeleted := sh.machine.RangeDeletes() != rangeBefore
-	if err == nil && sh != n.meta && sh.machine.ColumnarDirtyGen() != colDirtyBefore {
-		n.columnar.StampPending(sh.id, sh.machine.ColumnarParts())
+	if err == nil && sh != n.meta {
+		if dirty := sh.machine.TakeColumnarDirtyParts(); len(dirty) > 0 {
+			n.columnar.StampParts(sh.id, dirty)
+		}
 	}
 	sh.applyMu.Unlock()
 	if err != nil {

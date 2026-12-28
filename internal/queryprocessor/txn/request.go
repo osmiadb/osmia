@@ -89,7 +89,11 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if failure != nil {
 		return req, failure, nil
 	}
-	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
+	s := t.snaps.PostStep()
+	before := t.writes.baselineGet(s.Get)
+	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), before); err != nil {
+		return commitrequest.Request{}, nil, err
+	}
 	req.RowOriginWrites = t.writes.originWrites()
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.alloc.gaveIDs {
@@ -97,7 +101,6 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	}
 	req.Marks = append(req.Marks, t.alloc.counterMarks()...)
 	req.CounterRaises = t.alloc.counterRaises()
-	s := t.snaps.PostStep()
 	cat := s.Catalog().Reader(s.Get)
 	if t.schema.wroteCatalog {
 		cat = catalog.Get(writesOver{t: t, state: s}.Get)
@@ -234,12 +237,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 			return commitrequest.Request{}, err
 		}
 	}
-	before := func(key []byte) ([]byte, bool, error) {
-		if t.writes.dropped(key) {
-			return nil, false, nil
-		}
-		return s.Get(key)
-	}
+	before := t.writes.baselineGet(s.Get)
 	rebuildRanges, err := t.buildRows(c, before, b)
 	if err != nil {
 		return commitrequest.Request{}, err
@@ -253,7 +251,9 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	}
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
-	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
+	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), before); err != nil {
+		return commitrequest.Request{}, err
+	}
 	req.RowOriginWrites = t.writes.originWrites()
 	req.RebuildReads = commitrequest.RebuildReads{Snapshot: req.RebuildReads.Snapshot, Ranges: rebuildRanges}
 	t.writes.stampOnCommit(req.Mutations)

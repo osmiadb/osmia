@@ -131,6 +131,11 @@ var fixedSeeds = []Seed{
 	// Data Shard executors checked Meta's background_paused instead of their
 	// own commit snapshot.
 	13847116774120166211,
+	// The history check of TX-2 for external row_cell entries: an UPDATE that
+	// grew a column into an external cell followed by a DELETE of the same row
+	// in one transaction emitted a delete for a row_cell key that did not exist
+	// at the transaction baseline.
+	16300968776566945862,
 }
 
 // FixedSeeds returns the fixed seeds, in the order of the list.

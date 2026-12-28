@@ -42,7 +42,8 @@ type CloneLocalOptions struct {
 // CloneLocal creates a fresh, background-paused, credential-scrubbed clone
 // from a stopped local data directory without mutating the source directory.
 // It fails immediately if the source WAL or shard KV locks are held by a
-// running server or if opts.DataDir exists and is non-empty.
+// running server, if the source directory holds an unfinished mark, or if
+// opts.DataDir is not free according to internal/backup/internal/newdir.
 func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, retErr error) {
 	if opts.FS == nil {
 		return CloneResult{}, errors.New("clone local: filesystem is nil")

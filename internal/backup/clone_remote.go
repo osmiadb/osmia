@@ -40,7 +40,8 @@ type CloneRemoteOptions struct {
 	Clock   clock.Clock
 }
 
-// CloneResult summarizes a completed, atomically published clone.
+// CloneResult summarizes a completed clone published into the target data
+// directory.
 type CloneResult struct {
 	DatabaseHistory ids.DatabaseHistory
 	CutTime         time.Time
@@ -93,10 +94,12 @@ type cloneRemoteRecv struct {
 	walSeq     uint64
 }
 
-// CloneRemote consumes a server Clone stream into a sibling staging directory
-// confined via vfs.OpenRoot, verifies every chunk checksum and file digest,
-// replays tail WAL entries up to cut_lsns, applies FixupClone, seeds a fresh
-// CommitLog, and atomically publishes the staging directory to opts.DataDir.
+// CloneRemote consumes a server Clone stream into a staging directory inside
+// opts.DataDir managed by internal/backup/internal/newdir and confined via
+// vfs.OpenRoot, verifies every chunk checksum and file digest, replays tail
+// WAL entries up to cut_lsns, applies FixupClone, seeds a fresh CommitLog, and
+// publishes the result by moving top-level entries into opts.DataDir and
+// removing the mark file.
 func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult, retErr error) {
 	if opts.FS == nil {
 		return CloneResult{}, errors.New("clone remote: filesystem is nil")

@@ -294,13 +294,25 @@ func TestLinkGivesAFileASecondName(t *testing.T) {
 func TestLockIsExclusive(t *testing.T) {
 	eachDisk(t, func(t *testing.T, fsys vfs.FS, dir string) {
 		name := filepath.Join(dir, "LOCK")
-		l, err := fsys.Lock(name)
+		_, err := fsys.LockExisting(name)
+		failsWith(t, "LockExisting on a missing file", err, fs.ErrNotExist)
+		if exists(t, fsys, name) {
+			t.Error("LockExisting created the missing file")
+		}
+		l, err := fsys.LockCreate(name)
 		must(t, err)
 		if !exists(t, fsys, name) {
-			t.Error("Lock did not make the file")
+			t.Error("LockCreate did not make the file")
 		}
 		_, err = fsys.Lock(name)
 		fails(t, "a second Lock", err)
+		_, err = fsys.LockExisting(name)
+		fails(t, "LockExisting on a held file", err)
+		_, err = fsys.LockCreate(name)
+		failsWith(t, "LockCreate on an existing file", err, fs.ErrExist)
+		closeFile(t, l)
+		l, err = fsys.LockExisting(name)
+		must(t, err)
 		closeFile(t, l)
 		l, err = fsys.Lock(name)
 		must(t, err)

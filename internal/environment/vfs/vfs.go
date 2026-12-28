@@ -61,8 +61,22 @@ type FS interface {
 	Stat(name string) (fs.FileInfo, error)
 	// Lock takes an exclusive lock on the file at name, and makes the file
 	// when it does not exist. It fails when another Lock holds the file,
-	// also when that Lock is in the same process. Close releases the lock.
+	// also when that Lock is in the same process. On return, the locked file
+	// is the file currently at name (not an unlinked or replaced file), and
+	// Close releases the lock. On unix, a symlink at name is refused.
 	Lock(name string) (io.Closer, error)
+	// LockExisting takes an exclusive lock on the existing file at name
+	// without creating it. It returns fs.ErrNotExist when no file exists at
+	// name, and follows the same exclusivity, path-identity, and symlink
+	// rules as Lock.
+	LockExisting(name string) (io.Closer, error)
+	// LockCreate creates a new empty file at name and takes an exclusive lock
+	// on it. It fails with fs.ErrExist when a file or directory already
+	// exists at name (or replaces the created file before locking completes),
+	// and returns fs.ErrNotExist when the created file is unlinked before
+	// locking completes. It follows the same exclusivity, path-identity, and
+	// symlink rules as Lock.
+	LockCreate(name string) (io.Closer, error)
 	// Statfs returns the space of the disk that holds name.
 	Statfs(name string) (DiskSpace, error)
 	RootOpener

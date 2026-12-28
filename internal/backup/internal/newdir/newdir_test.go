@@ -2,6 +2,7 @@ package newdir
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -295,14 +296,22 @@ func TestExtraFileAddedAfterStopStays(t *testing.T) {
 		t.Fatalf("first Prepare: %v", err)
 	}
 	writeStageDB(t, s1, "old")
-	if err := s1.CloseRoot(); err != nil {
+	if err := s1.closeRoot(); err != nil {
 		t.Fatal(err)
 	}
 	namesLine, err := encodeNamesLine([]string{"shards", "wal"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := appendAndSync(mem, s1.markPath, namesLine); err != nil {
+	tRoot, err := vfs.OpenRoot(mem, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAndSync(tRoot, MarkFileName, namesLine); err != nil {
+		_ = tRoot.Close()
+		t.Fatal(err)
+	}
+	if err := tRoot.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := mem.Rename(filepath.Join(s1.Dir(), "shards"), filepath.Join(target, "shards")); err != nil {
@@ -354,7 +363,7 @@ func TestCollidingExtraEntryAfterStep2RefusedUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s1.CloseRoot(); err != nil {
+	if err := s1.closeRoot(); err != nil {
 		t.Fatal(err)
 	}
 	if err := s1.releaseLock(); err != nil {
@@ -497,7 +506,7 @@ func TestSymlinkEscapeAndMarkValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("bad_header_or_names_with_shards_refused_untouched", func(t *testing.T) {
+	t.Run("bad_header_or_names_with_shards_preserves_shards", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			data []byte
@@ -521,14 +530,19 @@ func TestSymlinkEscapeAndMarkValidation(t *testing.T) {
 				if err := mf.Close(); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := Prepare(mem, target, "restore backup"); err == nil {
-					t.Fatal("Prepare succeeded despite unreadable mark and shards/")
+				s, err := Prepare(mem, target, "restore backup")
+				if err != nil {
+					t.Fatalf("Prepare failed on pre-existing %s: %v", tc.name, err)
+				}
+				writeStageDB(t, s, "new")
+				if err := s.Commit(); err == nil {
+					t.Fatal("Commit succeeded despite colliding shards/")
+				}
+				if err := s.Abort(); err != nil {
+					t.Fatalf("Abort: %v", err)
 				}
 				if _, err := mem.Stat(filepath.Join(target, "shards")); err != nil {
 					t.Fatalf("shards/ removed: %v", err)
-				}
-				if _, err := mem.Stat(filepath.Join(target, MarkFileName)); err != nil {
-					t.Fatalf("mark removed: %v", err)
 				}
 			})
 		}
@@ -607,4 +621,396 @@ type step6SyncRoot struct {
 
 func (r *step6SyncRoot) SyncDir(name string) error {
 	return r.onSync(name)
+}
+
+type hookRoot struct {
+	vfs.Root
+	onRename func(oldname, newname string) error
+	onRemove func(name string) error
+	onSync   func(name string) error
+}
+
+func (r *hookRoot) Rename(oldname, newname string) error {
+	if r.onRename != nil {
+		return r.onRename(oldname, newname)
+	}
+	return r.Root.Rename(oldname, newname)
+}
+
+func (r *hookRoot) Remove(name string) error {
+	if r.onRemove != nil {
+		return r.onRemove(name)
+	}
+	return r.Root.Remove(name)
+}
+
+func (r *hookRoot) SyncDir(name string) error {
+	if r.onSync != nil {
+		return r.onSync(name)
+	}
+	return r.Root.SyncDir(name)
+}
+
+func TestCommitVsPrepareRaceDoesNotPoisonDB(t *testing.T) {
+	t.Run("on_lock_existing", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "db")
+		sA, err := Prepare(vfs.OS{}, target, "restore backup")
+		if err != nil {
+			t.Fatalf("Prepare A: %v", err)
+		}
+		writeStageDB(t, sA, "winner")
+
+		var committed bool
+		fsB := &vfstest.HookFS{
+			Base: vfs.OS{},
+			OnLockExisting: func(base vfs.FS, name string) (io.Closer, error) {
+				if !committed {
+					committed = true
+					if cerr := sA.Commit(); cerr != nil {
+						t.Errorf("Commit A: %v", cerr)
+					}
+				}
+				return base.LockExisting(name)
+			},
+		}
+		if _, err := Prepare(fsB, target, "restore backup"); err == nil {
+			t.Fatal("Prepare B succeeded on finished DB")
+		}
+		if !committed {
+			t.Fatal("OnLockExisting hook did not fire")
+		}
+		verifyStageDB(t, vfs.OS{}, target, "winner")
+		if _, err := Prepare(vfs.OS{}, target, "restore backup"); err == nil {
+			t.Fatal("third Prepare succeeded on finished DB")
+		}
+		verifyStageDB(t, vfs.OS{}, target, "winner")
+	})
+
+	t.Run("on_lock_create", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "db")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var committed bool
+		fsB := &vfstest.HookFS{
+			Base: vfs.OS{},
+			OnLockCreate: func(base vfs.FS, name string) (io.Closer, error) {
+				if !committed {
+					committed = true
+					sA, aerr := Prepare(vfs.OS{}, target, "restore backup")
+					if aerr != nil {
+						t.Errorf("Prepare A: %v", aerr)
+					} else {
+						writeStageDB(t, sA, "winner")
+						if cerr := sA.Commit(); cerr != nil {
+							t.Errorf("Commit A: %v", cerr)
+						}
+					}
+				}
+				return base.LockCreate(name)
+			},
+		}
+		if _, err := Prepare(fsB, target, "restore backup"); err == nil {
+			t.Fatal("Prepare B succeeded on finished DB")
+		}
+		if !committed {
+			t.Fatal("OnLockCreate hook did not fire")
+		}
+		verifyStageDB(t, vfs.OS{}, target, "winner")
+		if _, err := Prepare(vfs.OS{}, target, "restore backup"); err == nil {
+			t.Fatal("third Prepare succeeded on finished DB")
+		}
+		verifyStageDB(t, vfs.OS{}, target, "winner")
+	})
+}
+
+func TestAbortDoesNotDeleteForeignEntry(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "db")
+	foreignCreated := false
+	fsys := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+			r, err := base.OpenRoot(dir)
+			if err != nil {
+				return nil, err
+			}
+			if filepath.Clean(dir) != filepath.Clean(target) {
+				return r, nil
+			}
+			return &hookRoot{
+				Root: r,
+				onRename: func(oldname, newname string) error {
+					if !foreignCreated && newname == "wal" {
+						foreignCreated = true
+						if err := os.Mkdir(filepath.Join(target, "wal"), 0o700); err != nil {
+							return err
+						}
+						if err := os.WriteFile(filepath.Join(target, "wal", "foreign"), []byte("keep"), 0o600); err != nil {
+							return err
+						}
+					}
+					return r.Rename(oldname, newname)
+				},
+			}, nil
+		},
+	}
+	s, err := Prepare(fsys, target, "restore backup")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	writeStageDB(t, s, "new")
+	if err := s.Commit(); err == nil {
+		t.Fatal("Commit succeeded despite colliding foreign wal/")
+	}
+	if !foreignCreated {
+		t.Fatal("foreign wal/ hook did not fire")
+	}
+	if err := s.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(target, "wal", "foreign"))
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("foreign wal/foreign altered: got=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "shards")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("moved shards/ survived Abort: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, MarkFileName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("mark survived Abort: %v", err)
+	}
+}
+
+func TestRecoveryRefusesNameInBothStagingAndTarget(t *testing.T) {
+	mem := vfs.NewMem()
+	target := "/mnt/data"
+	if err := vfs.MkdirAll(mem, target); err != nil {
+		t.Fatal(err)
+	}
+	s1, err := Prepare(mem, target, "restore backup")
+	if err != nil {
+		t.Fatalf("first Prepare: %v", err)
+	}
+	writeStageDB(t, s1, "old")
+	if err := s1.closeRoot(); err != nil {
+		t.Fatal(err)
+	}
+	namesLine, err := encodeNamesLine([]string{"shards", "wal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tRoot, err := vfs.OpenRoot(mem, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAndSync(tRoot, MarkFileName, namesLine); err != nil {
+		_ = tRoot.Close()
+		t.Fatal(err)
+	}
+	if err := tRoot.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Move shards/ only; wal/ stays in staging (simulating a stop mid-step 4).
+	if err := mem.Rename(filepath.Join(s1.Dir(), "shards"), filepath.Join(target, "shards")); err != nil {
+		t.Fatal(err)
+	}
+	stagingDir := s1.Dir()
+	if err := s1.releaseLock(); err != nil {
+		t.Fatal(err)
+	}
+	// Place a foreign wal/user while staging/wal still exists.
+	if err := vfs.MkdirAll(mem, filepath.Join(target, "wal")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := mem.Create(filepath.Join(target, "wal", "user"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("precious")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(mem, target, "restore backup"); err == nil {
+		t.Fatal("Prepare succeeded when wal exists in both staging and target")
+	}
+	if got, err := vfs.ReadFile(mem, filepath.Join(target, "wal", "user")); err != nil || string(got) != "precious" {
+		t.Fatalf("foreign wal/user altered: got=%q err=%v", got, err)
+	}
+	if _, err := mem.Stat(filepath.Join(target, "shards")); err != nil {
+		t.Fatalf("target shards/ removed on refused recovery: %v", err)
+	}
+	if _, err := mem.Stat(filepath.Join(stagingDir, "wal")); err != nil {
+		t.Fatalf("staging wal/ removed on refused recovery: %v", err)
+	}
+	if _, err := mem.Stat(filepath.Join(target, MarkFileName)); err != nil {
+		t.Fatalf("mark removed on refused recovery: %v", err)
+	}
+}
+
+func TestExtraFileWithPreExistingEmptyOrTornMarkRecovers(t *testing.T) {
+	staleStaging := StagingPrefix + "deadbeef01234567"
+	cases := []struct {
+		name        string
+		data        []byte
+		createStale bool
+	}{
+		{name: "empty_mark", data: nil},
+		{name: "bad_header", data: []byte("osmia-restore-1 stag")},
+		{
+			name:        "bad_names",
+			data:        append(slices.Clone(encodeStagingLine(staleStaging)), []byte("osmia-restore-1 names shards deadbeef\n")...),
+			createStale: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := vfs.NewMem()
+			target := "/mnt/data"
+			if err := vfs.MkdirAll(mem, target); err != nil {
+				t.Fatal(err)
+			}
+			mf, err := mem.Create(filepath.Join(target, MarkFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mf.Write(tc.data); err != nil {
+				t.Fatal(err)
+			}
+			if err := mf.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.createStale {
+				if err := vfs.MkdirAll(mem, filepath.Join(target, staleStaging, "old")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			extraPath := filepath.Join(target, "note.txt")
+			ef, err := mem.Create(extraPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ef.Write([]byte("keep-me")); err != nil {
+				t.Fatal(err)
+			}
+			if err := ef.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, err := Prepare(mem, target, "restore backup")
+			if err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+			writeStageDB(t, s, "recovered")
+			if err := s.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			verifyStageDB(t, mem, target, "recovered")
+			got, err := vfs.ReadFile(mem, extraPath)
+			if err != nil || string(got) != "keep-me" {
+				t.Fatalf("note.txt altered: got=%q err=%v", got, err)
+			}
+			if tc.createStale {
+				if _, err := mem.Stat(filepath.Join(target, staleStaging)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("stale staging dir remained: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAbortKeepsMarkWhenCleanupFails(t *testing.T) {
+	injected := errors.New("injected cleanup failure")
+	for _, tc := range []struct {
+		name string
+		wrap func(target string, stageName string, r vfs.Root) vfs.Root
+	}{
+		{
+			name: "remove_staging_fails",
+			wrap: func(_, stageName string, r vfs.Root) vfs.Root {
+				return &hookRoot{
+					Root: r,
+					onRemove: func(name string) error {
+						if strings.HasPrefix(filepath.Clean(name), stageName) {
+							return injected
+						}
+						return r.Remove(name)
+					},
+				}
+			},
+		},
+		{
+			name: "pre_unlink_sync_fails",
+			wrap: func(_, _ string, r vfs.Root) vfs.Root {
+				first := true
+				return &hookRoot{
+					Root: r,
+					onSync: func(name string) error {
+						if first && filepath.Clean(name) == "." {
+							first = false
+							return injected
+						}
+						return r.SyncDir(name)
+					},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := vfs.NewMem()
+			target := "/mnt/db"
+			if err := vfs.MkdirAll(mem, target); err != nil {
+				t.Fatal(err)
+			}
+			var stageName string
+			active := false
+			fsys := &vfstest.HookFS{
+				Base: mem,
+				OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+					r, err := base.OpenRoot(dir)
+					if err != nil {
+						return nil, err
+					}
+					if active && filepath.Clean(dir) == target {
+						return tc.wrap(target, stageName, r), nil
+					}
+					return r, nil
+				},
+			}
+			s, err := Prepare(fsys, target, "restore backup")
+			if err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+			stageName = filepath.Base(s.Dir())
+			writeStageDB(t, s, "x")
+			active = true
+			if err := s.Abort(); !errors.Is(err, injected) {
+				t.Fatalf("Abort err = %v, want %v", err, injected)
+			}
+			err = CheckReady(mem, target)
+			if _, ok := errors.AsType[*IncompleteError](err); !ok {
+				t.Fatalf("CheckReady after failed Abort = %v, want *IncompleteError", err)
+			}
+		})
+	}
+}
+
+func TestSymlinkMarkRefusedUntouched(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(target, MarkFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(vfs.OS{}, target, "restore backup"); err == nil {
+		t.Fatal("Prepare followed symlink mark file")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil || string(got) != "untouched" {
+		t.Fatalf("outside file altered: got=%q err=%v", got, err)
+	}
 }

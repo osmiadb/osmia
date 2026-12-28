@@ -612,7 +612,19 @@ func (s *SpaceFS) List(name string) ([]string, error) { return s.fs.List(name) }
 func (s *SpaceFS) Stat(name string) (fs.FileInfo, error) { return s.fs.Stat(name) }
 
 func (s *SpaceFS) Lock(name string) (io.Closer, error) {
-	c, err := s.fs.Lock(name)
+	return s.lockAndRecord(name, s.fs.Lock)
+}
+
+func (s *SpaceFS) LockExisting(name string) (io.Closer, error) {
+	return s.fs.LockExisting(name)
+}
+
+func (s *SpaceFS) LockCreate(name string) (io.Closer, error) {
+	return s.lockAndRecord(name, s.fs.LockCreate)
+}
+
+func (s *SpaceFS) lockAndRecord(name string, fn func(string) (io.Closer, error)) (io.Closer, error) {
+	c, err := fn(name)
 	if err != nil {
 		return nil, err
 	}

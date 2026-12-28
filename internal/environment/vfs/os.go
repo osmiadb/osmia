@@ -110,18 +110,72 @@ func (OS) Stat(name string) (fs.FileInfo, error) { return os.Stat(name) }
 // the open file, so a second Lock on the same file fails, also in the same
 // process.
 func (OS) Lock(name string) (io.Closer, error) {
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, fileMode)
-	if err != nil {
-		return nil, err
-	}
-	if err := flock(f); err != nil {
-		err = pathError("lock", name, err)
-		if cerr := f.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
+	return lockOS(name, os.O_CREATE, nil)
+}
+
+// LockExisting takes an exclusive lock on the existing file at name without
+// creating it.
+func (OS) LockExisting(name string) (io.Closer, error) {
+	return lockOS(name, 0, nil)
+}
+
+// LockCreate creates a new empty file at name and takes an exclusive lock on
+// it.
+func (OS) LockCreate(name string) (io.Closer, error) {
+	return lockOS(name, os.O_CREATE|os.O_EXCL, nil)
+}
+
+// lockOS opens name with lockOpenFlags(extraFlags), acquires flock(2), and
+// verifies via f.Stat and os.Lstat that the locked inode is still the entry
+// at name. afterOpen, when non-nil, runs once between open and flock.
+func lockOS(name string, extraFlags int, afterOpen func(*os.File)) (io.Closer, error) {
+	create := extraFlags&os.O_CREATE != 0
+	excl := extraFlags&os.O_EXCL != 0
+	for {
+		f, err := os.OpenFile(name, lockOpenFlags(extraFlags), fileMode)
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
+		if afterOpen != nil {
+			cb := afterOpen
+			afterOpen = nil
+			cb(f)
+		}
+		if err := flock(f); err != nil {
+			err = pathError("lock", name, err)
+			if cerr := f.Close(); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
+			return nil, err
+		}
+		fi, ferr := f.Stat()
+		if ferr != nil {
+			err = pathError("lock", name, ferr)
+			if cerr := f.Close(); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
+			return nil, err
+		}
+		pi, perr := os.Lstat(name)
+		if perr == nil && os.SameFile(fi, pi) {
+			return f, nil
+		}
+		if cerr := f.Close(); cerr != nil {
+			return nil, pathError("lock", name, cerr)
+		}
+		if perr != nil && !errors.Is(perr, fs.ErrNotExist) {
+			return nil, pathError("lock", name, perr)
+		}
+		switch {
+		case excl && errors.Is(perr, fs.ErrNotExist):
+			return nil, pathError("lock", name, perr)
+		case excl:
+			return nil, pathError("lock", name, syscall.EEXIST)
+		case !create && errors.Is(perr, fs.ErrNotExist):
+			return nil, pathError("lock", name, perr)
+		}
+		// The file was unlinked or replaced between open and flock; retry.
 	}
-	return f, nil
 }
 
 // Statfs returns the space of the disk that holds name.

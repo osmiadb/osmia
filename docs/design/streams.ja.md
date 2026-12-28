@@ -331,6 +331,7 @@ ORDER BY _visible_at;
 
 * `TENANT KEY` Stream・Queue（および `TENANT KEY` Stream を購読する Consumer）に対して同じテナント型を `tenant` に指定したリクエストでは、そのテナントのイベントだけが見える。`tenant` を指定せずに全テナントを横断して読む場合は、`Query` RPC で `CROSS TENANT SELECT ...` を送る（通常 SQL で `tenant` を省いた場合は `INVALID_REQUEST`）。要る権限とパーティション軸の規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)と[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
 * 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `FROM <stream>` では `ORDER BY _seq`、`scheduled_events()` では `ORDER BY _visible_at` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream>` と `scheduled_events()` のどちらでも `_seq` である。キーの順に読める `ORDER BY` は、`FROM <stream>` では `_seq` だけのもの、`scheduled_events()` では `_visible_at` だけのものである。
+* 読んだところを覚えて `WHERE _seq > $last_seq` で続きを読むアプリは、`_seq` と一緒に、その読み取りの応答の `watermark` を保存し、次の読み取りの `min_watermark` に渡す。バックアップの時点へ戻した後は、失われたイベントの `_seq` を、別のイベントがもう一度使うことがあるためである。`WATERMARK_INVALID` を受けたときは、先頭から読み直し、`_event_id` で処理済みのイベントを除く（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
 * `FROM <stream>` では `_seq` と `_emitted_at`、`scheduled_events()` では `_visible_at`・`_seq`・`_name`・`_event_id`（および `CROSS TENANT` クエリでの `TENANT KEY` 対象における `TENANT KEY` の列）への条件を書くと、読む範囲が、その範囲に狭まる。それ以外の条件（他の定義列への条件を含む）だけでは、対象パーティションの全体が読む範囲になる。トランザクション内の読み取りでは、読む範囲を競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
 
 ## Stream のデータを消す

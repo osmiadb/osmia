@@ -46,7 +46,7 @@ errors {
 errors {
   name: "WATERMARK_INVALID"
   code: FAILED_PRECONDITION
-  situation: "The `watermark` belongs to a different database instance (for example, from before `osmia restore` or from the source of `osmia clone`)"
+  situation: "The `watermark` belongs to another database, or to another history of this database (for example, from before `osmia restore` or `osmia takeover`, or from the source of `osmia clone`)"
   retry: RETRY_NEVER
 }
 errors {
@@ -453,6 +453,14 @@ metadata_fields {
   reasons: "CHECK_VIOLATION"
   reasons: "INVALID_VALUE"
   reasons: "SIZE_LIMIT_EXCEEDED"
+}
+metadata_fields {
+  name: "watermarkCause"
+  description: "Why the server does not accept the `watermark`. With `server_newer`, the history of the server has a higher number, and a new read without the `watermark` helps"
+  reasons: "WATERMARK_INVALID"
+  values: "different_database"
+  values: "server_newer"
+  values: "server_older"
 }
 code_fallbacks {
   code: ABORTED

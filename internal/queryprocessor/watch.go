@@ -81,7 +81,7 @@ func RunWatch(ctx context.Context, p *Processor, params ParamMap, req WatchReque
 	if err != nil {
 		return err
 	}
-	page, err := buildPageRequest(parsed, params, req.Tenant, req.PageSize, req.PageToken)
+	page, err := buildPageRequest(p.router, parsed, params, req.Tenant, req.PageSize, req.PageToken)
 	if err != nil {
 		return err
 	}

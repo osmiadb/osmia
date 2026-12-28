@@ -132,8 +132,8 @@ func (r *nodeRouter) shardForTenantIn(m shardmap.Map, typeID ids.TenantTypeID, t
 	return sh, nil
 }
 
-func (r *nodeRouter) DatabaseID() opt.Val[ids.DatabaseID] {
-	return r.node.DatabaseID()
+func (r *nodeRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return r.node.DatabaseHistory()
 }
 
 func (r *nodeRouter) ShardMapEpoch() ids.ShardMapEpoch {

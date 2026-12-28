@@ -92,11 +92,11 @@ func (a *sharedConflictAlone) Commit(ctx context.Context, req commitrequest.Requ
 }
 
 type twoShardRouter struct {
-	global  twoShardEntry
-	tenant  twoShardEntry
-	dbID    opt.Val[ids.DatabaseID]
-	epoch   ids.ShardMapEpoch
-	catchUp func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
+	global    twoShardEntry
+	tenant    twoShardEntry
+	dbHistory opt.Val[ids.DatabaseHistory]
+	epoch     ids.ShardMapEpoch
+	catchUp   func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
 }
 
 type twoShardEntry struct {
@@ -113,10 +113,10 @@ func (e twoShardEntry) BeginInFlight(mode SlotAdmission) (func(), error) {
 	return e.proc.BeginSlot(mode)
 }
 
-func (r *twoShardRouter) Meta() Shard                         { return r.global }
-func (r *twoShardRouter) Global() Shard                       { return r.global }
-func (r *twoShardRouter) DataShards() []Shard                 { return []Shard{r.tenant} }
-func (r *twoShardRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
+func (r *twoShardRouter) Meta() Shard                                   { return r.global }
+func (r *twoShardRouter) Global() Shard                                 { return r.global }
+func (r *twoShardRouter) DataShards() []Shard                           { return []Shard{r.tenant} }
+func (r *twoShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
 func (r *twoShardRouter) ShardMapEpoch() ids.ShardMapEpoch {
 	if r.epoch == 0 {
 		return shardmap.Default().Epoch
@@ -273,7 +273,15 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	if err != nil {
 		t.Fatalf("DatabaseIDFromBytes: %v", err)
 	}
-	router := &twoShardRouter{dbID: opt.Some(dbID), epoch: shardmap.Default().Epoch}
+	histID, err := ids.HistoryIDFromBytes([]byte{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2})
+	if err != nil {
+		t.Fatalf("HistoryIDFromBytes: %v", err)
+	}
+	dbHist, err := ids.NewDatabaseHistory(dbID, 1, histID)
+	if err != nil {
+		t.Fatalf("NewDatabaseHistory: %v", err)
+	}
+	router := &twoShardRouter{dbHistory: opt.Some(dbHist), epoch: shardmap.Default().Epoch}
 
 	makeShard := func(id string, c twoShards, ref Ref) *Processor {
 		var e *env

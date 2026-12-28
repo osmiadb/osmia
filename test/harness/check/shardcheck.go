@@ -113,8 +113,8 @@ func shardOwnsJobProgressBucket(sm shardmap.Map, shardID ids.ShardID, tt ids.Ten
 }
 
 // MergeShardLayers combines the KV and Stream layers across all shards into
-// a single unified Model for state-wide validation (catalog and ShardMap
-// from meta, data and streams from Data Shards),
+// a single unified Model for state-wide validation (catalog, database_id, and
+// ShardMap from meta, data and streams from Data Shards),
 // reporting any cross-shard data collision as an SH-1 violation. The merged
 // Model leaves out the keys of the end and of the counts of each Stream,
 // which each shard keeps under the same keys.
@@ -128,7 +128,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 	if hasMeta {
 		for _, k := range slices.Sorted(maps.Keys(meta.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) || bytes.HasPrefix(kb, keys.TableJobLease.Tag()) || isMetaJobDataKey(kb) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.DatabaseId.Tag()) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) || bytes.HasPrefix(kb, keys.TableJobLease.Tag()) || isMetaJobDataKey(kb) {
 				out.Tables[k] = meta.Tables[k]
 			}
 		}

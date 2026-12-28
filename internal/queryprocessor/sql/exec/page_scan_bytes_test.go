@@ -548,7 +548,7 @@ func TestPageScannedBytesHeapPagesOfBitmapAndEventReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			acct := newAcct()
-			if _, err := StreamPage(Transactional(tx), acct, p, bind.Values(), &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: QueryFingerprint(parsed, nil, tenant.Key{})}, &pageStreamSink{}); err != nil {
+			if _, err := StreamPage(Transactional(tx), acct, p, bind.Values(), &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})}, &pageStreamSink{}); err != nil {
 				t.Fatalf("StreamPage %s: %v", c.sql, err)
 			}
 			if got := acct.PageScannedBytes(); got == 0 || got != direct.ScannedBytes() {

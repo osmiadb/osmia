@@ -261,20 +261,17 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open node 1: %v", err)
 	}
-	if n1.DatabaseID().IsSome() {
-		t.Fatal("DatabaseID set before Lead")
+	if n1.DatabaseHistory().IsSome() {
+		t.Fatal("DatabaseHistory set before Lead")
 	}
 	if _, err := n1.Lead(t.Context()); err != nil {
 		t.Fatalf("lead node 1: %v", err)
 	}
-	id1, ok := n1.DatabaseID().Get()
-	if !ok {
-		t.Fatal("DatabaseID missing after Lead")
+	dh1, ok := n1.DatabaseHistory().Get()
+	if !ok || dh1.Number() != 1 || dh1.HistoryID() == (ids.HistoryID{}) {
+		t.Fatalf("DatabaseHistory after Lead = (%v, %v), want valid with number 1", dh1, ok)
 	}
-	dh1, ok := n1.dbID.Get().Get()
-	if !ok || dh1.DatabaseID() != id1 || dh1.Number() != 1 || dh1.HistoryID() == (ids.HistoryID{}) {
-		t.Fatalf("DatabaseHistory after Lead = (%v, %v), want valid with DBID %s and number 1", dh1, ok, id1)
-	}
+	id1 := dh1.DatabaseID()
 	if err := n1.Close(t.Context(), true); err != nil {
 		t.Fatalf("close node 1: %v", err)
 	}
@@ -287,13 +284,13 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lead node 2: %v", err)
 	}
-	id2, ok := n2.DatabaseID().Get()
-	if !ok || id2 != id1 {
-		t.Fatalf("DatabaseID after restart = (%v, %v), want %v", id2, ok, id1)
-	}
-	dh2, ok := n2.dbID.Get().Get()
+	dh2, ok := n2.DatabaseHistory().Get()
 	if !ok || dh2 != dh1 {
 		t.Fatalf("DatabaseHistory after restart = (%v, %v), want %v", dh2, ok, dh1)
+	}
+	id2 := dh2.DatabaseID()
+	if id2 != id1 {
+		t.Fatalf("DatabaseID after restart = %v, want %v", id2, id1)
 	}
 	// Verify database_id is NOT replicated to Data Shards by catalog sync.
 	if _, _, err := lead2.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{

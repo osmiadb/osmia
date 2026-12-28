@@ -160,7 +160,7 @@ func outcomeOf(t *testing.T, method string, res proto.Message, err error) outcom
 	t.Helper()
 	o := outcome{method: method}
 	if err == nil {
-		norm := normalizeWatermark(t, method, res)
+		norm := normalizeOpaqueTokens(t, method, res)
 		b, err := protojson.Marshal(norm)
 		if err != nil {
 			t.Fatalf("encode the response of %s: %v", method, err)
@@ -192,24 +192,55 @@ func outcomeOf(t *testing.T, method string, res proto.Message, err error) outcom
 	return o
 }
 
-func normalizeWatermark(t *testing.T, method string, res proto.Message) proto.Message {
+func normalizeOpaqueTokens(t *testing.T, method string, res proto.Message) proto.Message {
 	t.Helper()
+	hasStepPageToken := func(sr *osmiav1.StepResult) bool {
+		return sr != nil && (sr.GetNextPageToken() != "" || sr.GetPrevPageToken() != "")
+	}
+	clearStepPageToken := func(sr *osmiav1.StepResult) {
+		if sr.GetNextPageToken() != "" {
+			sr.NextPageToken = "<page_token>"
+		}
+		if sr.GetPrevPageToken() != "" {
+			sr.PrevPageToken = "<page_token>"
+		}
+	}
 	switch r := res.(type) {
 	case *osmiav1.ExecuteTxResponse:
-		if r.GetWatermark() == "" {
+		anyPage := false
+		for _, sr := range r.GetResults() {
+			if hasStepPageToken(sr) {
+				anyPage = true
+				break
+			}
+		}
+		if r.GetWatermark() == "" && !anyPage {
 			return res
 		}
-		checkOpaqueWatermark(t, method, r.GetWatermark())
 		c := proto.CloneOf(r)
-		c.Watermark = "<watermark>"
+		if c.GetWatermark() != "" {
+			checkOpaqueWatermark(t, method, c.GetWatermark())
+			c.Watermark = "<watermark>"
+		}
+		for _, sr := range c.GetResults() {
+			clearStepPageToken(sr)
+		}
 		return c
 	case *osmiav1.QueryResponse:
-		if r.GetWatermark() == "" {
+		if r.GetWatermark() == "" && r.GetNextPageToken() == "" && r.GetPrevPageToken() == "" {
 			return res
 		}
-		checkOpaqueWatermark(t, method, r.GetWatermark())
 		c := proto.CloneOf(r)
-		c.Watermark = "<watermark>"
+		if c.GetWatermark() != "" {
+			checkOpaqueWatermark(t, method, c.GetWatermark())
+			c.Watermark = "<watermark>"
+		}
+		if c.GetNextPageToken() != "" {
+			c.NextPageToken = "<page_token>"
+		}
+		if c.GetPrevPageToken() != "" {
+			c.PrevPageToken = "<page_token>"
+		}
 		return c
 	case *osmiav1.WatchResponse:
 		if r.GetWatermark() == "" {
@@ -220,12 +251,19 @@ func normalizeWatermark(t *testing.T, method string, res proto.Message) proto.Me
 		c.Watermark = "<watermark>"
 		return c
 	case *osmiav1.TransactionResponse:
-		if r.GetCommitted() == nil || r.GetCommitted().GetWatermark() == "" {
+		hasWM := r.GetCommitted() != nil && r.GetCommitted().GetWatermark() != ""
+		hasPage := hasStepPageToken(r.GetStep())
+		if !hasWM && !hasPage {
 			return res
 		}
-		checkOpaqueWatermark(t, method, r.GetCommitted().GetWatermark())
 		c := proto.CloneOf(r)
-		c.GetCommitted().Watermark = "<watermark>"
+		if hasWM {
+			checkOpaqueWatermark(t, method, c.GetCommitted().GetWatermark())
+			c.GetCommitted().Watermark = "<watermark>"
+		}
+		if hasPage {
+			clearStepPageToken(c.GetStep())
+		}
 		return c
 	}
 	return res
@@ -233,8 +271,8 @@ func normalizeWatermark(t *testing.T, method string, res proto.Message) proto.Me
 
 func checkOpaqueWatermark(t *testing.T, method, wm string) {
 	t.Helper()
-	if len(wm) < 74 || len(wm) > 256 {
-		t.Errorf("%s returned watermark of length %d, want 74..256", method, len(wm))
+	if len(wm) < 106 || len(wm) > 288 {
+		t.Errorf("%s returned watermark of length %d, want 106..288", method, len(wm))
 		return
 	}
 	for i := range len(wm) {

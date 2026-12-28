@@ -104,27 +104,27 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 		},
 		{
 			name: "a reason that gives an identifier of the Go code",
-			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "ERROR"`),
+			edit: edit(reasonsPath, `name: "RECEIPT_INVALID"`, `name: "ERROR"`),
 			want: "defs/reasons.txtpb: the reason ERROR gives the Go identifier Error, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives an identifier of the fallback API",
-			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "CODE_FALLBACK"`),
+			edit: edit(reasonsPath, `name: "RECEIPT_INVALID"`, `name: "CODE_FALLBACK"`),
 			want: "defs/reasons.txtpb: the reason CODE_FALLBACK gives the Go identifier CodeFallback, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives the CodeFallbacks identifier of the fallback API",
-			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "CODE_FALLBACKS"`),
+			edit: edit(reasonsPath, `name: "RECEIPT_INVALID"`, `name: "CODE_FALLBACKS"`),
 			want: "defs/reasons.txtpb: the reason CODE_FALLBACKS gives the Go identifier CodeFallbacks, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives the OtherCodeFallback identifier of the fallback API",
-			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "OTHER_CODE_FALLBACK"`),
+			edit: edit(reasonsPath, `name: "RECEIPT_INVALID"`, `name: "OTHER_CODE_FALLBACK"`),
 			want: "defs/reasons.txtpb: the reason OTHER_CODE_FALLBACK gives the Go identifier OtherCodeFallback, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives the identifier of an error with no reason",
-			edit: edit(reasonsPath, `name: "WATERMARK_INVALID"`, `name: "INTERNAL"`),
+			edit: edit(reasonsPath, `name: "RECEIPT_INVALID"`, `name: "INTERNAL"`),
 			want: "defs/reasons.txtpb: the error with the gRPC code INTERNAL and no reason gives the Go identifier Internal, which the reason INTERNAL also gives",
 		},
 		{

@@ -38,9 +38,10 @@ import (
 //
 // The server decides some values when it runs a statement: the object ID of
 // a new table, the id_counter, the LSN of an entry, and the leader time. The
-// serial run gets other such values than the run. So the checks compare the
-// tables by their names and the rows by their values, and leave out those
-// values, and the state digests, which hold them.
+// serial run gets other such values than the run. It keeps the database
+// history of the run, so recorded page_tokens replay unchanged. So the checks
+// compare the tables by their names and the rows by their values, and leave
+// out those values, and the state digests, which hold them.
 //
 // The events of the serial run have other IDs, receipts, and times than
 // those of the run, and become visible at other times, and its Consumers

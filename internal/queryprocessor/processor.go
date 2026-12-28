@@ -471,7 +471,15 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		if err != nil {
 			return nil, fmt.Errorf("start the leader: %w", err)
 		}
-		p.router = singleShardRouter{shard: singleShard{reader: p.reader}, dbID: opt.Some(dbID)}
+		histID, err := ids.NewHistoryID(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("start the leader: %w", err)
+		}
+		dh, err := ids.NewDatabaseHistory(dbID, 1, histID)
+		if err != nil {
+			return nil, fmt.Errorf("start the leader: %w", err)
+		}
+		p.router = singleShardRouter{shard: singleShard{reader: p.reader}, dbHistory: opt.Some(dh)}
 	}
 	p.auth = authorizer{
 		clock:    c.Clock,
@@ -779,17 +787,21 @@ func checkPageStatement(parsed *syntax.Parsed, pageSize uint32, pageToken string
 	return nil
 }
 
-func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
+func buildPageRequest(r ShardRouter, parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
 	if err := checkPageStatement(parsed, pageSize, pageToken); err != nil {
 		return exec.PageRequest{}, err
 	}
 	if pageSize == 0 {
 		return exec.PageRequest{}, nil
 	}
+	dh, err := requireDatabaseID(r)
+	if err != nil {
+		return exec.PageRequest{}, err
+	}
 	return exec.PageRequest{
 		Size:        pageSize,
 		Token:       pageToken,
-		Fingerprint: exec.QueryFingerprint(parsed, params, tn),
+		Fingerprint: exec.QueryFingerprint(dh, parsed, params, tn),
 	}, nil
 }
 

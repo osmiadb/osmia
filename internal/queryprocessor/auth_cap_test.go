@@ -54,7 +54,7 @@ func TestZeroValueCapabilitiesFailAtRuntime(t *testing.T) {
 		}},
 		{"execute nil stmtAuth", func() error {
 			tx := &txn.Tx{}
-			_, err := execute(tx, nil, 0, nil, Step{}, exec.PageRequest{}, nil, false, nil, nil, nil, nil, nil, nil, nil, nil)
+			_, err := execute(nil, tx, nil, 0, nil, Step{}, exec.PageRequest{}, nil, false, nil, nil, nil, nil, nil, nil, nil, nil)
 			return err
 		}},
 		{"authorizeBound nil Bound", func() error {

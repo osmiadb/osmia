@@ -54,7 +54,7 @@ type ShardRouter interface {
 	MetaCatalogVersion(ctx context.Context) (logentry.LSN, error)
 	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error
 	CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, shardIDs ...ids.ShardID) error
-	DatabaseID() opt.Val[ids.DatabaseID]
+	DatabaseHistory() opt.Val[ids.DatabaseHistory]
 	ShardMapEpoch() ids.ShardMapEpoch
 	Watches() (WatchRegistry, bool)
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
@@ -119,16 +119,16 @@ func (s singleShard) BeginInFlight(SlotAdmission) (func(), error) { return func(
 func (s singleShard) Processor() (*Processor, bool)               { return nil, false }
 
 type singleShardRouter struct {
-	shard singleShard
-	dbID  opt.Val[ids.DatabaseID]
+	shard     singleShard
+	dbHistory opt.Val[ids.DatabaseHistory]
 }
 
-func (r singleShardRouter) Meta() Shard                         { return r.shard }
-func (r singleShardRouter) Global() Shard                       { return r.shard }
-func (r singleShardRouter) DataShards() []Shard                 { return []Shard{r.shard} }
-func (r singleShardRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
-func (r singleShardRouter) ShardMapEpoch() ids.ShardMapEpoch    { return shardmap.Default().Epoch }
-func (r singleShardRouter) Watches() (WatchRegistry, bool)      { return nil, false }
+func (r singleShardRouter) Meta() Shard                                   { return r.shard }
+func (r singleShardRouter) Global() Shard                                 { return r.shard }
+func (r singleShardRouter) DataShards() []Shard                           { return []Shard{r.shard} }
+func (r singleShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r singleShardRouter) ShardMapEpoch() ids.ShardMapEpoch              { return shardmap.Default().Epoch }
+func (r singleShardRouter) Watches() (WatchRegistry, bool)                { return nil, false }
 func (r singleShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
 	return r.shard, nil
 }

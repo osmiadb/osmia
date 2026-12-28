@@ -244,7 +244,7 @@ func compilePaginatedIn(t *testing.T, cat catalog.Reader, sql string) (plan.Plan
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	return plan.Build(bound.Statement), QueryFingerprint(parsed, nil, tenant.Key{})
+	return plan.Build(bound.Statement), QueryFingerprint(testDatabaseHistory(), parsed, nil, tenant.Key{})
 }
 
 // pathQuery is a statement of TestOrderPathsReadAlikeWithOrWithoutTheFiles,

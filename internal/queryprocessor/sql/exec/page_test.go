@@ -355,6 +355,22 @@ func makePageTestTable(t *testing.T) *catalog.Table {
 	return tbl
 }
 
+func testDatabaseHistory() ids.DatabaseHistory {
+	dbID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000001")
+	if err != nil {
+		panic(err)
+	}
+	hid, err := ids.ParseHistoryID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		panic(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, 1, hid)
+	if err != nil {
+		panic(err)
+	}
+	return dh
+}
+
 func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []types.Value) (plan.Plan, [32]byte) {
 	t.Helper()
 	parsed, perr := syntax.ParseCanonical(sql)
@@ -367,7 +383,7 @@ func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []typ
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(parsed, paramSlots(params), tenant.Key{})
+	fp := QueryFingerprint(testDatabaseHistory(), parsed, paramSlots(params), tenant.Key{})
 	return p, fp
 }
 
@@ -564,7 +580,7 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return QueryFingerprint(parsed, paramSlots(params), tn)
+		return QueryFingerprint(testDatabaseHistory(), parsed, paramSlots(params), tn)
 	}
 
 	base := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, true, "t1")

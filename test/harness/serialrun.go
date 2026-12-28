@@ -11,7 +11,17 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -41,10 +51,19 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 	if err != nil {
 		return nil, fmt.Errorf("plan the serial run: %w", err)
 	}
+	dbHistory, err := databaseHistoryFromModel(state)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("make the directory of the serial run: %w", err)
 	}
 	dataDir := filepath.Join(dir, "data")
+	if dh, ok := dbHistory.Get(); ok {
+		if err := seedDatabaseHistory(dataDir, dh); err != nil {
+			return nil, fmt.Errorf("give the serial run the database history: %w", err)
+		}
+	}
 	stop, err := runServerLife(ctx, dir, 0, dataDir, authSeed, func(addr string) error {
 		return sendSerial(ctx, addr, auth, c.SerialRequest, steps)
 	})
@@ -83,10 +102,64 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 	return append(vs, check.CheckSerialState(state, serial, layout)...), nil
 }
 
+// databaseHistoryFromModel decodes the run's persisted DatabaseHistory from
+// state when present.
+func databaseHistoryFromModel(m history.Model) (opt.Val[ids.DatabaseHistory], error) {
+	raw, ok := m.Tables[string(keyspace.DatabaseIdKey())]
+	if !ok {
+		return opt.None[ids.DatabaseHistory](), nil
+	}
+	dh, err := ids.DatabaseHistoryFromBytes([]byte(raw))
+	if err != nil {
+		return opt.None[ids.DatabaseHistory](), fmt.Errorf("decode database history from run state: %w", err)
+	}
+	return opt.Some(dh), nil
+}
+
+// seedDatabaseHistory makes the new data directory dataDir hold history as
+// the identity of its database, so that a server that starts on it keeps
+// history and does not make a new one. A page token is valid only under the
+// database history that made it. The directory gets the state of a restore:
+// the state of Meta holds the entry that writes history, and the CommitLog
+// starts after that entry.
+func seedDatabaseHistory(dataDir string, history ids.DatabaseHistory) error {
+	// A data directory whose CommitLog has a shard must have the directory of
+	// every shard.
+	for _, sid := range node.AllShardIDs() {
+		if err := os.MkdirAll(node.ShardDir(dataDir, sid), 0o755); err != nil {
+			return fmt.Errorf("make the directory of the shard %q: %w", sid, err)
+		}
+	}
+	raw := history.Bytes()
+	const lsn = logentry.LSN(1)
+	entry, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:       lsn,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]}},
+	})
+	if err != nil {
+		return fmt.Errorf("encode the entry of the database history: %w", err)
+	}
+	m, err := statemachine.Open(vfs.OS{}, node.ShardDir(dataDir, shardmap.MetaID), statemachine.Options{
+		CatalogOnly: true,
+		Tables:      kv.Options{Clock: clock.Real{}},
+	})
+	if err != nil {
+		return fmt.Errorf("open the state of Meta: %w", err)
+	}
+	err = m.Apply(lsn, entry)
+	if err == nil {
+		err = m.Checkpoint()
+	}
+	if err = errors.Join(err, m.Close()); err != nil {
+		return fmt.Errorf("write the database history to the state of Meta: %w", err)
+	}
+	return commitlog.Seed(vfs.OS{}, filepath.Join(dataDir, node.WALDir), []commitlog.SeedShard{{ShardID: shardmap.MetaID, AppliedLSN: lsn}})
+}
+
 // sendSerial sends the request that request returns for each step to the
 // server at addr, one after the other, through the entry point of the
-// request, and keeps the answer in the step. It returns an error only when
-// it cannot send a request, which is a defect in the harness.
+// request, and keeps the answer in the step. It returns an error only when it
+// cannot send a request, which is a defect in the harness.
 func sendSerial(ctx context.Context, addr string, auth authIdentity, request func(check.SerialStep) history.Request, steps []check.SerialStep) error {
 	clients := map[string]*serverClient{}
 	defer func() {

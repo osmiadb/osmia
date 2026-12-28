@@ -96,12 +96,12 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 				_ = n.Close(ctx, false)
 				t.Fatal(err)
 			}
-			var ok bool
-			srcDBID, ok = n.DatabaseID().Get()
+			srcHist, ok := n.DatabaseHistory().Get()
 			if !ok {
 				_ = n.Close(ctx, false)
-				t.Fatal("source DatabaseID missing after Lead")
+				t.Fatal("source DatabaseHistory missing after Lead")
 			}
+			srcDBID = srcHist.DatabaseID()
 			synctest.Wait()
 			_ = ex.RunUntilQuiet()
 			synctest.Wait()
@@ -146,10 +146,10 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 				_ = n.Close(ctx, false)
 				t.Fatal(err)
 			}
-			dstDBID, ok := n.DatabaseID().Get()
-			if !ok || dstDBID != res.DatabaseHistory.DatabaseID() {
+			dstHist, ok := n.DatabaseHistory().Get()
+			if !ok || dstHist != res.DatabaseHistory {
 				_ = n.Close(ctx, false)
-				t.Fatalf("booted restored DatabaseID = (%v, %v), want %v", dstDBID, ok, res.DatabaseHistory.DatabaseID())
+				t.Fatalf("booted restored DatabaseHistory = (%v, %v), want %v", dstHist, ok, res.DatabaseHistory)
 			}
 			if err := n.Close(ctx, true); err != nil {
 				t.Fatal(err)

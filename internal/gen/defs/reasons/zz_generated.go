@@ -138,6 +138,7 @@ var (
 	MetadataChangedCount    = MetadataField{21} // changedCount
 	MetadataOnDelete        = MetadataField{22} // onDelete
 	MetadataTarget          = MetadataField{23} // target
+	MetadataWatermarkCause  = MetadataField{24} // watermarkCause
 )
 
 // All returns every error of the list, in the order of the list.
@@ -279,10 +280,11 @@ var errorTable = [...]errorEntry{
 		retry:  osmiadefsv1.Retry_RETRY_NEVER,
 	},
 	{
-		name:   "WATERMARK_INVALID",
-		reason: "WATERMARK_INVALID",
-		code:   9, // FAILED_PRECONDITION
-		retry:  osmiadefsv1.Retry_RETRY_NEVER,
+		name:     "WATERMARK_INVALID",
+		reason:   "WATERMARK_INVALID",
+		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
+		metadata: []MetadataField{MetadataWatermarkCause},
 	},
 	{
 		name:   "IDEMPOTENCY_KEY_REUSED",
@@ -744,4 +746,5 @@ var fieldTable = [...]fieldEntry{
 	{name: "changedCount"},
 	{name: "onDelete"},
 	{name: "target"},
+	{name: "watermarkCause", values: []string{"different_database", "server_newer", "server_older"}},
 }

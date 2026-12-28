@@ -1135,23 +1135,36 @@ func decodeWatchTestWatermarkPos(t *testing.T, raw string) (lsn logentry.LSN, re
 	if err != nil {
 		t.Fatalf("decode watermark base64 %q: %v", raw, err)
 	}
-	if len(b) < 55 || b[0] != 1 {
-		t.Fatalf("unexpected watermark header: len=%d ver=%d", len(b), b[0])
+	// version, history, partition flag, [tenant type ID, ID length, ID],
+	// LSN, RefLSN flag, RefLSN, catalog version, shard map epoch, CRC.
+	const (
+		partitionOff = 1 + ids.DatabaseHistorySize
+		tailLen      = 8 + 1 + 8 + 8 + 8 + 4
+		minLen       = partitionOff + 1 + tailLen
+	)
+	if len(b) < minLen || b[0] != 1 {
+		t.Fatalf("unexpected watermark header: len=%d bytes=%x", len(b), b)
 	}
-	off := 1 + 16
-	flag := b[off]
-	off++
-	if flag == 1 {
-		off += 8
-		tidLen := int(b[off])
-		off += 1 + tidLen
+	off := partitionOff + 1
+	switch flag := b[partitionOff]; flag {
+	case 0:
+	case 1:
+		tidLenOff := off + 8
+		off = tidLenOff + 1 + int(b[tidLenOff])
+	default:
+		t.Fatalf("unexpected watermark partition flag %d", flag)
+	}
+	if len(b) != off+tailLen {
+		t.Fatalf("watermark length = %d, want %d", len(b), off+tailLen)
 	}
 	lsn = logentry.LSN(binary.BigEndian.Uint64(b[off : off+8]))
 	off += 8
-	hasRef := b[off]
-	off++
-	if hasRef == 1 {
-		refLSN = opt.Some(logentry.LSN(binary.BigEndian.Uint64(b[off : off+8])))
+	switch hasRef := b[off]; hasRef {
+	case 0:
+	case 1:
+		refLSN = opt.Some(logentry.LSN(binary.BigEndian.Uint64(b[off+1 : off+9])))
+	default:
+		t.Fatalf("unexpected watermark RefLSN flag %d", hasRef)
 	}
 	return lsn, refLSN
 }

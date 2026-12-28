@@ -191,7 +191,7 @@ type multiRouter struct {
 	dataShards   []*instrumentedShard
 	byID         map[ids.ShardID]*instrumentedShard
 	placement    shardmap.Map
-	dbID         opt.Val[ids.DatabaseID]
+	dbHistory    opt.Val[ids.DatabaseHistory]
 	catchUpErr   error
 	catchUpCalls []catchUpCall
 	onCatchUp    func(ctx context.Context) error
@@ -202,11 +202,11 @@ type multiRouter struct {
 	dropErr error
 }
 
-func (r *multiRouter) Meta() Shard                         { return r.meta }
-func (r *multiRouter) Global() Shard                       { return r.global }
-func (r *multiRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
-func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch    { return r.placement.Epoch }
-func (r *multiRouter) Watches() (WatchRegistry, bool)      { return nil, false }
+func (r *multiRouter) Meta() Shard                                   { return r.meta }
+func (r *multiRouter) Global() Shard                                 { return r.global }
+func (r *multiRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch              { return r.placement.Epoch }
+func (r *multiRouter) Watches() (WatchRegistry, bool)                { return nil, false }
 
 func (r *multiRouter) DataShards() []Shard {
 	out := make([]Shard, len(r.dataShards))
@@ -394,13 +394,21 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 	if err != nil {
 		t.Fatalf("DatabaseIDFromBytes: %v", err)
 	}
+	testHistID, err := ids.HistoryIDFromBytes([]byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1})
+	if err != nil {
+		t.Fatalf("HistoryIDFromBytes: %v", err)
+	}
+	testDBHist, err := ids.NewDatabaseHistory(testDBID, 1, testHistID)
+	if err != nil {
+		t.Fatalf("NewDatabaseHistory: %v", err)
+	}
 	router := &multiRouter{
 		meta:       meta,
 		global:     global,
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  shardmap.Default(),
-		dbID:       opt.Some(testDBID),
+		dbHistory:  opt.Some(testDBHist),
 	}
 
 	refEnv := newEnv(t, true)

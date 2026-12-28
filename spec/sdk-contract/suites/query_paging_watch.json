@@ -3644,6 +3644,9 @@
                   "rpc_error": {
                     "code": "FAILED_PRECONDITION",
                     "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "different_database"
+                    },
                     "message": "watermark belongs to another database instance"
                   }
                 }
@@ -3667,7 +3670,10 @@
             "expect_terminal": {
               "rpc_error": {
                 "code": "FAILED_PRECONDITION",
-                "reason": "WATERMARK_INVALID"
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "different_database"
+                }
               }
             }
           }
@@ -3705,7 +3711,10 @@
         "outcome": {
           "expected_error": {
             "code": "FAILED_PRECONDITION",
-            "reason": "WATERMARK_INVALID"
+            "reason": "WATERMARK_INVALID",
+            "metadata": {
+              "watermarkCause": "different_database"
+            }
           },
           "expect_metadata_preserved": true
         }
@@ -3768,6 +3777,9 @@
                   "rpc_error": {
                     "code": "FAILED_PRECONDITION",
                     "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "different_database"
+                    },
                     "message": "watermark belongs to another database instance"
                   }
                 }
@@ -3823,6 +3835,1305 @@
             "expect_terminal": {
               "rpc_error": {
                 "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "different_database"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "WATERMARK_INVALID",
+            "metadata": {
+              "watermarkCause": "different_database"
+            }
+          },
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "watch_watermark_invalid_server_newer_no_retry",
+      "description": "Watch returns WATERMARK_INVALID with watermarkCause=server_newer directly to the application without retrying.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "watch_server_newer",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-old-history"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "server_newer"
+                    },
+                    "message": "after_watermark belongs to an older history of this database"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "watch_attempt",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "wm-old-history"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "server_newer"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "Watch",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ],
+          "after_watermark": "wm-old-history"
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "WATERMARK_INVALID",
+            "metadata": {
+              "watermarkCause": "server_newer"
+            }
+          },
+          "expect_metadata_preserved": true
+        }
+      }
+    },
+    {
+      "id": "watch_query_server_newer_requeries_without_watermark",
+      "description": "WatchQuery drops its watermark on WATERMARK_INVALID with watermarkCause=server_newer and re-queries once without min_watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-0"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_server_newer",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "server_newer"
+                    },
+                    "message": "after_watermark belongs to an older history of this database"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "restart_query_without_min_watermark",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "2"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_after_restart_killed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-1"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "CANCELLED",
+                    "reason": "QUERY_KILLED",
+                    "message": "watch killed"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-0"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_server_newer",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "server_newer"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "restart_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "watch_after_restart_killed",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w1"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "CANCELLED",
+                "reason": "QUERY_KILLED"
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_sdk_clock": "0.5s"
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "CANCELLED",
+            "reason": "QUERY_KILLED"
+          },
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "watch_query_reread_server_newer_requeries_without_watermark",
+      "description": "WatchQuery drops its watermark when a re-read Query fails with WATERMARK_INVALID (watermarkCause=server_newer) and re-queries without min_watermark.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-0"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_changed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-0"
+                    }
+                  },
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_CHANGED",
+                      "watermark": "wm-1"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "reread_query_server_newer",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "min_watermark": "wm-1"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "server_newer"
+                    },
+                    "message": "min_watermark belongs to an older history of this database"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "restart_query_without_min_watermark",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "2"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_after_restart_killed",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-2"
+                  }
+                },
+                "frames": [
+                  {
+                    "watch": {
+                      "state": "WATCH_STATE_WATCHING",
+                      "watermark": "wm-2"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "rpc_error": {
+                    "code": "CANCELLED",
+                    "reason": "QUERY_KILLED",
+                    "message": "watch killed"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-0"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_changed",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-0"
+                }
+              },
+              {
+                "watch": {
+                  "state": "WATCH_STATE_CHANGED",
+                  "watermark": "wm-1"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w1"
+            }
+          }
+        },
+        {
+          "step_id": "reread_server_newer",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "min_watermark": "$slot:w1"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "server_newer"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "restart_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "2"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w2"
+            }
+          }
+        },
+        {
+          "step_id": "watch_after_restart_killed",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w2"
+              }
+            },
+            "expect_frames": [
+              {
+                "watch": {
+                  "state": "WATCH_STATE_WATCHING",
+                  "watermark": "wm-2"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "CANCELLED",
+                "reason": "QUERY_KILLED"
+              }
+            }
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "advance_sdk_clock": "0.5s"
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "CANCELLED",
+            "reason": "QUERY_KILLED"
+          },
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            },
+            {
+              "values": [
+                {
+                  "int64_value": "2"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "watch_query_server_newer_page_token_returns_invalid_value",
+      "description": "When WatchQuery has a non-empty page_token and restarts without min_watermark on server_newer, the resulting INVALID_VALUE is returned to the application.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "page_size": 1,
+                    "page_token": "tok-p1"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-0"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_server_newer",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "page_size": 1,
+                    "page_token": "tok-p1",
+                    "after_watermark": "wm-0"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "server_newer"
+                    },
+                    "message": "after_watermark belongs to an older history of this database"
+                  }
+                }
+              }
+            },
+            {
+              "interaction_id": "restart_query_invalid_page_token",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "page_size": 1,
+                    "page_token": "tok-p1"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "INVALID_ARGUMENT",
+                    "reason": "INVALID_VALUE",
+                    "message": "the page_token does not match the query"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "page_size": 1,
+                "page_token": "tok-p1"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-0"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_server_newer",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "page_size": 1,
+                "page_token": "tok-p1",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "server_newer"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "restart_query_invalid_page_token",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "page_size": 1,
+                "page_token": "tok-p1"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "INVALID_ARGUMENT",
+                "reason": "INVALID_VALUE"
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ],
+          "page_size": 1,
+          "page_token": "tok-p1"
+        },
+        "driver_steps": [
+          {
+            "advance_sdk_clock": "0.5s"
+          },
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "INVALID_ARGUMENT",
+            "reason": "INVALID_VALUE"
+          },
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "watch_query_watermark_invalid_server_older_no_retry",
+      "description": "WatchQuery returns WATERMARK_INVALID with watermarkCause=server_older immediately without retrying Watch or re-running Query.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-newer-history"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_server_older",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-newer-history"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "server_older"
+                    },
+                    "message": "after_watermark belongs to a newer history of this database"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-newer-history"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_server_older",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "server_older"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "WATERMARK_INVALID",
+            "metadata": {
+              "watermarkCause": "server_older"
+            }
+          },
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "watch_query_watermark_invalid_missing_cause_no_retry",
+      "description": "WatchQuery returns WATERMARK_INVALID without watermarkCause immediately without retrying Watch or re-running Query.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-missing-cause"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_missing_cause",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-missing-cause"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "message": "after_watermark is invalid"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-missing-cause"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_missing_cause",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
                 "reason": "WATERMARK_INVALID"
               }
             }
@@ -3863,6 +5174,181 @@
           "expected_error": {
             "code": "FAILED_PRECONDITION",
             "reason": "WATERMARK_INVALID"
+          },
+          "expect_metadata_preserved": true,
+          "expected_rows": [
+            {
+              "values": [
+                {
+                  "int64_value": "1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "watch_query_watermark_invalid_unknown_cause_no_retry",
+      "description": "WatchQuery returns WATERMARK_INVALID with an unknown watermarkCause immediately without retrying Watch or re-running Query.",
+      "server_script": {
+        "surrogate": {
+          "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",
+          "interactions": [
+            {
+              "interaction_id": "initial_query_ok",
+              "procedure": "RPC_PROCEDURE_QUERY",
+              "server_stream": {
+                "request": {
+                  "query": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC"
+                  }
+                },
+                "frames": [
+                  {
+                    "query": {
+                      "columns": [
+                        {
+                          "name": "id",
+                          "type": "INT64"
+                        }
+                      ],
+                      "rows": [
+                        {
+                          "values": [
+                            {
+                              "int64_value": "1"
+                            }
+                          ]
+                        }
+                      ],
+                      "watermark": "wm-unknown-cause"
+                    }
+                  }
+                ],
+                "terminal": {
+                  "stream_eof": true
+                }
+              }
+            },
+            {
+              "interaction_id": "watch_unknown_cause",
+              "procedure": "RPC_PROCEDURE_WATCH",
+              "server_stream": {
+                "request": {
+                  "watch": {
+                    "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                    "after_watermark": "wm-unknown-cause"
+                  }
+                },
+                "terminal": {
+                  "rpc_error": {
+                    "code": "FAILED_PRECONDITION",
+                    "reason": "WATERMARK_INVALID",
+                    "metadata": {
+                      "watermarkCause": "future_cause"
+                    },
+                    "message": "after_watermark is invalid"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "client_transcript": [
+        {
+          "step_id": "initial_query",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_QUERY",
+            "request": {
+              "query": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC"
+              }
+            },
+            "expect_frames": [
+              {
+                "query": {
+                  "rows": [
+                    {
+                      "values": [
+                        {
+                          "int64_value": "1"
+                        }
+                      ]
+                    }
+                  ],
+                  "watermark": "wm-unknown-cause"
+                }
+              }
+            ],
+            "expect_terminal": {
+              "stream_eof": true,
+              "capture_watermark_slot": "w0"
+            }
+          }
+        },
+        {
+          "step_id": "watch_unknown_cause",
+          "client_id": "client_1",
+          "server_stream_call": {
+            "procedure": "RPC_PROCEDURE_WATCH",
+            "request": {
+              "watch": {
+                "sql": "SELECT id FROM public.items ORDER BY id ASC",
+                "after_watermark": "$slot:w0"
+              }
+            },
+            "expect_terminal": {
+              "rpc_error": {
+                "code": "FAILED_PRECONDITION",
+                "reason": "WATERMARK_INVALID",
+                "metadata": {
+                  "watermarkCause": "future_cause"
+                }
+              }
+            }
+          }
+        },
+        {
+          "step_id": "assert_no_retry",
+          "client_id": "client_1",
+          "assert_quiescent": {
+            "forbidden_procedures": [
+              "RPC_PROCEDURE_WATCH",
+              "RPC_PROCEDURE_QUERY"
+            ]
+          }
+        }
+      ],
+      "sdk_expectations": {
+        "operation": {
+          "kind": "WatchQuery",
+          "steps": [
+            {
+              "sql": "SELECT id FROM public.items ORDER BY id ASC"
+            }
+          ]
+        },
+        "driver_steps": [
+          {
+            "assert_quiescent": {
+              "advance_sdk_clock": "10s",
+              "forbidden_procedures": [
+                "RPC_PROCEDURE_WATCH",
+                "RPC_PROCEDURE_QUERY"
+              ]
+            }
+          }
+        ],
+        "outcome": {
+          "expected_error": {
+            "code": "FAILED_PRECONDITION",
+            "reason": "WATERMARK_INVALID",
+            "metadata": {
+              "watermarkCause": "future_cause"
+            }
           },
           "expect_metadata_preserved": true,
           "expected_rows": [

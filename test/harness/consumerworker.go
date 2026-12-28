@@ -249,7 +249,6 @@ type consumeConn struct {
 	ended        bool
 	clientClosed bool
 	term         consumeTerm
-	creditErr    error
 }
 
 // openConsume opens the stream number n of a worker of the Consumer or the
@@ -276,14 +275,11 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 func startConsumeConn(stream consumeStream, consumer, oneTenant string, n int, credits uint32, cancel context.CancelFunc, onSub func(*osmiav1.SubscribeResult)) *consumeConn {
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
 	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: check.RequestTenant(oneTenant)}}}
+	var creditErr error
 	if err := stream.Send(init); err == nil && credits > 0 {
-		if cerr := c.sendCredit(credits); cerr != nil {
-			// Keep the send error as a fallback so a subsequent remote error or
-			// framing violation from Receive is never overwritten.
-			c.mu.Lock()
-			c.creditErr = cerr
-			c.mu.Unlock()
-		}
+		// Keep the send error as a fallback so a subsequent remote error or
+		// framing violation from Receive is never overwritten.
+		creditErr = c.sendCredit(credits)
 	}
 	c.reader = testworkers.Start(1, func(int) error {
 		failFrame := func(msg string) error {
@@ -321,8 +317,8 @@ func startConsumeConn(stream consumeStream, consumer, oneTenant string, n int, c
 				}
 				c.ended = true
 				if c.term == nil && (!c.clientClosed || remote) {
-					if !remote && c.creditErr != nil {
-						c.term = consumeLocalError{err: c.creditErr}
+					if !remote && creditErr != nil {
+						c.term = consumeLocalError{err: creditErr}
 					} else {
 						c.term = te
 					}

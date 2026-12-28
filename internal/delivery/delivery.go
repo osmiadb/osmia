@@ -302,7 +302,7 @@ func (s *Service) Ready(shardID ids.ShardID, consumers []ids.ObjectID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, id := range consumers {
-		for _, sub := range s.subs[id] {
+		for _, sub := range s.subsOf(id) {
 			sd, ok := sub.shardsByID[shardID]
 			if !ok {
 				continue

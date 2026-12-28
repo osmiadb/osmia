@@ -1296,16 +1296,18 @@ func TestConsumeMalformedStreamFramingRejected(t *testing.T) {
 }
 
 type scriptedConsumeStream struct {
-	ctx       context.Context
-	creditErr error
-	frames    []*osmiav1.ConsumeResponse
-	termErr   error
-	block     bool
-	idx       int
+	ctx        context.Context
+	creditErr  error
+	creditSent atomic.Int32
+	frames     []*osmiav1.ConsumeResponse
+	termErr    error
+	block      bool
+	idx        int
 }
 
 func (s *scriptedConsumeStream) Send(req *osmiav1.ConsumeRequest) error {
 	if req.GetCredit() != nil {
+		s.creditSent.Add(1)
 		return s.creditErr
 	}
 	return nil
@@ -1327,12 +1329,14 @@ func (s *scriptedConsumeStream) Receive() (*osmiav1.ConsumeResponse, error) {
 func (s *scriptedConsumeStream) Close() error { return nil }
 
 type failCreditStream struct {
-	inner     consumeStream
-	creditErr error
+	inner      consumeStream
+	creditErr  error
+	creditSent atomic.Int32
 }
 
 func (f *failCreditStream) Send(req *osmiav1.ConsumeRequest) error {
 	if req.GetCredit() != nil {
+		f.creditSent.Add(1)
 		return f.creditErr
 	}
 	return f.inner.Send(req)
@@ -1340,12 +1344,6 @@ func (f *failCreditStream) Send(req *osmiav1.ConsumeRequest) error {
 
 func (f *failCreditStream) Receive() (*osmiav1.ConsumeResponse, error) { return f.inner.Receive() }
 func (f *failCreditStream) Close() error                               { return f.inner.Close() }
-
-func creditErrOf(conn *consumeConn) error {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	return conn.creditErr
-}
 
 // TestConsumeCreditSendErrorPreservesPrimaryOutcome forces the initial
 // PullCredit Send to fail before Receive runs and verifies that remote errors
@@ -1398,8 +1396,8 @@ func TestConsumeCreditSendErrorPreservesPrimaryOutcome(t *testing.T) {
 		if _, cerr := conn.close(); cerr != nil {
 			t.Fatalf("close returned unexpected error: %v", cerr)
 		}
-		if !errors.Is(creditErrOf(conn), creditSendErr) {
-			t.Fatalf("creditErr = %v, want %v", creditErrOf(conn), creditSendErr)
+		if got := st.creditSent.Load(); got != 1 {
+			t.Fatalf("credit Send calls = %d, want 1", got)
 		}
 		te, ok := termErrorOf(conn)
 		re, isRemote := te.(consumeRemoteError)
@@ -1417,8 +1415,8 @@ func TestConsumeCreditSendErrorPreservesPrimaryOutcome(t *testing.T) {
 		if cerr == nil || !strings.Contains(cerr.Error(), "empty ConsumeResponse oneof") {
 			t.Fatalf("close err = %v, want substring %q", cerr, "empty ConsumeResponse oneof")
 		}
-		if !errors.Is(creditErrOf(conn), creditSendErr) {
-			t.Fatalf("creditErr = %v, want %v", creditErrOf(conn), creditSendErr)
+		if got := st.creditSent.Load(); got != 1 {
+			t.Fatalf("credit Send calls = %d, want 1", got)
 		}
 		te, ok := termErrorOf(conn)
 		if _, isFrame := te.(consumeFrameError); !ok || !isFrame {
@@ -1435,6 +1433,9 @@ func TestConsumeCreditSendErrorPreservesPrimaryOutcome(t *testing.T) {
 		if cerr == nil || !strings.Contains(cerr.Error(), "EOF before SubscribeResult") {
 			t.Fatalf("close err = %v, want substring %q", cerr, "EOF before SubscribeResult")
 		}
+		if got := st.creditSent.Load(); got != 1 {
+			t.Fatalf("credit Send calls = %d, want 1", got)
+		}
 		te, ok := termErrorOf(conn)
 		if _, isFrame := te.(consumeFrameError); !ok || !isFrame {
 			t.Fatalf("termError = (%#v, %t), want consumeFrameError", te, ok)
@@ -1449,6 +1450,9 @@ func TestConsumeCreditSendErrorPreservesPrimaryOutcome(t *testing.T) {
 		if _, cerr := conn.close(); cerr != nil {
 			t.Fatalf("close returned unexpected error: %v", cerr)
 		}
+		if got := st.creditSent.Load(); got != 1 {
+			t.Fatalf("credit Send calls = %d, want 1", got)
+		}
 		te, ok := termErrorOf(conn)
 		le, isLocal := te.(consumeLocalError)
 		if !ok || !isLocal || !errors.Is(le.err, creditSendErr) {
@@ -1462,6 +1466,9 @@ func TestConsumeCreditSendErrorPreservesPrimaryOutcome(t *testing.T) {
 		conn := startConsumeConn(st, "c_work", "", 0, 1, cancel, nil)
 		if _, cerr := conn.close(); cerr != nil {
 			t.Fatalf("close returned unexpected error: %v", cerr)
+		}
+		if got := st.creditSent.Load(); got != 1 {
+			t.Fatalf("credit Send calls = %d, want 1", got)
 		}
 		if te, ok := termErrorOf(conn); ok || te != nil {
 			t.Fatalf("termError = (%#v, %t), want (nil, false)", te, ok)

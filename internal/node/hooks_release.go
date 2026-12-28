@@ -11,6 +11,7 @@ import (
 type faultHooks struct{}
 
 func (h *faultHooks) onAfterApply(logentry.LSN)                      {}
+func (h *faultHooks) onTakeoverStep(takeoverStep) error              { return nil }
 func (h *faultHooks) onBeforeApply(*shardUnit, logentry.LSN)         {}
 func (h *faultHooks) onBeforeDetachInvalid(*shardUnit, logentry.LSN) {}
 func (h *faultHooks) onBeforeTerm(*shardUnit)                        {}

@@ -890,6 +890,9 @@ func validateBackupRecord(rec BackupRecord) error {
 		}
 	}
 	if src, ok := rec.Source.Get(); ok {
+		if src.DestinationID == (DestinationID{}) {
+			return errors.New("source destination ID is zero")
+		}
 		if src.DatabaseID == (ids.DatabaseID{}) {
 			return errors.New("source database ID is zero")
 		}
@@ -905,7 +908,94 @@ func validateBackupRecord(rec BackupRecord) error {
 			return fmt.Errorf("superseded: %w", err)
 		}
 	}
+	if err := validateTakeoverState(rec.Takeover); err != nil {
+		return fmt.Errorf("takeover: %w", err)
+	}
 	return nil
+}
+
+func validateTakeoverStartBytes(draft TakeoverDraft, startBytes []byte) (StartItem, error) {
+	if len(startBytes) == 0 {
+		return StartItem{}, errors.New("start bytes are empty")
+	}
+	hdr, payload, err := DecodeEnvelope(startBytes)
+	if err != nil {
+		return StartItem{}, fmt.Errorf("start bytes envelope: %w", err)
+	}
+	item, err := DecodeLogItem(payload)
+	if err != nil {
+		return StartItem{}, fmt.Errorf("start bytes item: %w", err)
+	}
+	st, ok := item.(StartItem)
+	if !ok {
+		return StartItem{}, fmt.Errorf("start bytes hold %T, want StartItem", item)
+	}
+	if hdr.DatabaseID != st.Identity.DatabaseID() {
+		return StartItem{}, errors.New("start bytes envelope database ID does not match item database ID")
+	}
+	if st.Current.Index != draft.LastItemIndex+1 {
+		return StartItem{}, fmt.Errorf("start item index %d does not equal %d + 1", st.Current.Index, draft.LastItemIndex)
+	}
+	if st.Current.ID != draft.HistoryID {
+		return StartItem{}, errors.New("start item history ID does not match draft history ID")
+	}
+	if st.Identity.DatabaseID() != draft.Summary.DatabaseID {
+		return StartItem{}, errors.New("start item database ID does not match summary database ID")
+	}
+	if st.Identity.Number() != draft.Summary.HistoryNumber {
+		return StartItem{}, fmt.Errorf("start item history number %d does not match summary history number %d", st.Identity.Number(), draft.Summary.HistoryNumber)
+	}
+	if st.Identity.HistoryID() != draft.HistoryID {
+		return StartItem{}, errors.New("start item identity history ID does not match draft history ID")
+	}
+	if _, hasParent := draft.Summary.Parent.(TakeoverParentCut); st.Cut.IsSome() != hasParent {
+		return StartItem{}, errors.New("start item cut presence does not match summary parent history presence")
+	}
+	return st, nil
+}
+
+func validateTakeoverState(state TakeoverState) error {
+	switch st := state.(type) {
+	case TakeoverNone:
+		return nil
+	case TakeoverSending:
+		return st.Draft.Validate()
+	case TakeoverAsked:
+		if err := st.Draft.Validate(); err != nil {
+			return err
+		}
+		if st.Commit1ID == (CommitID{}) {
+			return errors.New("commit 1 ID is zero")
+		}
+		_, err := validateTakeoverStartBytes(st.Draft, st.StartBytes)
+		return err
+	case TakeoverWon:
+		if err := st.Draft.Validate(); err != nil {
+			return err
+		}
+		if st.Commit1ID == (CommitID{}) {
+			return errors.New("commit 1 ID is zero")
+		}
+		item, err := validateTakeoverStartBytes(st.Draft, st.StartBytes)
+		if err != nil {
+			return err
+		}
+		if err := st.Identity.Validate(); err != nil {
+			return err
+		}
+		if st.Identity != item.Identity {
+			return errors.New("won identity does not match start item identity")
+		}
+		wantRestored := st.Draft.Summary.SourceKind == TakeoverSourceRestored
+		if st.Restored != wantRestored {
+			return fmt.Errorf("won restored=%t does not match source kind %s", st.Restored, st.Draft.Summary.SourceKind)
+		}
+		return nil
+	case nil:
+		return errors.New("state is nil")
+	default:
+		return fmt.Errorf("unknown takeover state %T", state)
+	}
 }
 
 func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
@@ -956,11 +1046,13 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 		}
 	}
 	if src, ok := rec.Source.Get(); ok {
+		destBytes := src.DestinationID.Bytes()
 		dbBytes := src.DatabaseID.Bytes()
 		msg.Source = &internalv1.BackupSource{
-			DatabaseId: dbBytes[:],
-			Current:    encodeHistoryRefMsg(src.Current),
-			Cut:        encodeCutMsg(src.Cut),
+			DestinationId: destBytes[:],
+			DatabaseId:    dbBytes[:],
+			Current:       encodeHistoryRefMsg(src.Current),
+			Cut:           encodeCutMsg(src.Cut),
 		}
 	}
 	if sup, ok := rec.Superseded.Get(); ok {
@@ -972,7 +1064,127 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 			SupersededByHistory: uint64(sup.ByHistory),
 		}
 	}
+	if ts := encodeTakeoverStateMsg(rec.Takeover); ts != nil {
+		msg.TakeoverState = ts
+	}
 	return msg, nil
+}
+
+func encodeTakeoverSummaryMsg(s TakeoverSummary) *internalv1.TakeoverSummary {
+	dbBytes, histBytes := s.DatabaseID.Bytes(), s.HistoryID.Bytes()
+	var kind internalv1.TakeoverSourceKind
+	switch s.SourceKind {
+	case TakeoverSourceRestored:
+		kind = internalv1.TakeoverSourceKind_TAKEOVER_SOURCE_KIND_RESTORED
+	case TakeoverSourceExisting:
+		kind = internalv1.TakeoverSourceKind_TAKEOVER_SOURCE_KIND_EXISTING
+	}
+	msg := &internalv1.TakeoverSummary{
+		DatabaseId:            dbBytes[:],
+		PreviousHistoryNumber: uint64(s.PreviousHistoryNumber),
+		HistoryNumber:         uint64(s.HistoryNumber),
+		HistoryId:             histBytes[:],
+		SourceKind:            kind,
+		ShardCount:            s.ShardCount,
+		UploadedBytes:         s.UploadedBytes,
+		ReusedBytes:           s.ReusedBytes,
+	}
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
+		msg.Parent = &internalv1.TakeoverSummary_ParentCut{ParentCut: &internalv1.TakeoverParentCut{
+			HistoryNumber:   uint64(p.HistoryNumber),
+			CutTimeUnixNano: int64(p.CutTime),
+			Restorable:      p.Restorable,
+		}}
+	case TakeoverNoParent:
+		msg.Parent = &internalv1.TakeoverSummary_NoParent{NoParent: &internalv1.TakeoverNoParent{
+			Reason: encodeTakeoverNoCutReason(p.Reason),
+		}}
+	}
+	if t, ok := s.DiscardedFrom.Get(); ok {
+		msg.DiscardedFromUnixNano = new(int64(t))
+	}
+	if t, ok := s.DiscardedTo.Get(); ok {
+		msg.DiscardedToUnixNano = new(int64(t))
+	}
+	return msg
+}
+
+func encodeTakeoverNoCutReason(r TakeoverNoCutReason) internalv1.TakeoverNoCutReason {
+	switch r {
+	case TakeoverNoCutClosed:
+		return internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_CLOSED
+	case TakeoverNoCutNoCommit:
+		return internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_NO_COMMIT
+	}
+	return internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_UNSPECIFIED
+}
+
+func decodeTakeoverNoCutReason(r internalv1.TakeoverNoCutReason) (TakeoverNoCutReason, error) {
+	switch r {
+	case internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_CLOSED:
+		return TakeoverNoCutClosed, nil
+	case internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_NO_COMMIT:
+		return TakeoverNoCutNoCommit, nil
+	case internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_UNSPECIFIED:
+	}
+	return 0, fmt.Errorf("takeover no-cut reason %d is invalid", r)
+}
+
+func encodeTakeoverDraftMsg(d TakeoverDraft) *internalv1.TakeoverDraft {
+	destBytes := d.DestinationID.Bytes()
+	lastBytes := d.LastItemID.Bytes()
+	histBytes := d.HistoryID.Bytes()
+	return &internalv1.TakeoverDraft{
+		Url:           d.URL,
+		DestinationId: destBytes[:],
+		LastItemIndex: uint64(d.LastItemIndex),
+		LastItemId:    lastBytes[:],
+		HistoryId:     histBytes[:],
+		Summary:       encodeTakeoverSummaryMsg(d.Summary),
+	}
+}
+
+func encodeTakeoverStateMsg(state TakeoverState) *internalv1.TakeoverState {
+	switch st := state.(type) {
+	case TakeoverNone:
+		return nil
+	case TakeoverSending:
+		return &internalv1.TakeoverState{
+			State: &internalv1.TakeoverState_Sending{
+				Sending: &internalv1.TakeoverSending{Draft: encodeTakeoverDraftMsg(st.Draft)},
+			},
+		}
+	case TakeoverAsked:
+		cid := st.Commit1ID.Bytes()
+		return &internalv1.TakeoverState{
+			State: &internalv1.TakeoverState_Asked{
+				Asked: &internalv1.TakeoverAsked{
+					Draft:      encodeTakeoverDraftMsg(st.Draft),
+					Commit1Id:  cid[:],
+					StartBytes: bytes.Clone(st.StartBytes),
+				},
+			},
+		}
+	case TakeoverWon:
+		cid := st.Commit1ID.Bytes()
+		dbBytes, histBytes := st.Identity.DatabaseID().Bytes(), st.Identity.HistoryID().Bytes()
+		return &internalv1.TakeoverState{
+			State: &internalv1.TakeoverState_Won{
+				Won: &internalv1.TakeoverWon{
+					Draft:      encodeTakeoverDraftMsg(st.Draft),
+					Commit1Id:  cid[:],
+					StartBytes: bytes.Clone(st.StartBytes),
+					DatabaseId: dbBytes[:],
+					Number:     uint64(st.Identity.Number()),
+					HistoryId:  histBytes[:],
+					Restored:   st.Restored,
+				},
+			},
+		}
+	default:
+		return nil
+	}
 }
 
 func decodeOpenStartMsg(msg *internalv1.OpenStart) (OpenStart, error) {
@@ -1081,6 +1293,10 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 		}
 	}
 	if msg.Source != nil {
+		destID, err := DestinationIDFromBytes(msg.Source.DestinationId)
+		if err != nil {
+			return BackupRecord{}, fmt.Errorf("source: %w", err)
+		}
 		dbID, err := ids.DatabaseIDFromBytes(msg.Source.DatabaseId)
 		if err != nil {
 			return BackupRecord{}, fmt.Errorf("source: %w", err)
@@ -1093,7 +1309,7 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 		if err != nil {
 			return BackupRecord{}, fmt.Errorf("source cut: %w", err)
 		}
-		rec.Source = opt.Some(BackupSource{DatabaseID: dbID, Current: current, Cut: cut})
+		rec.Source = opt.Some(BackupSource{DestinationID: destID, DatabaseID: dbID, Current: current, Cut: cut})
 	}
 	if msg.Superseded != nil {
 		sup, err := decodeSupersededMarkMsg(msg.Superseded)
@@ -1102,10 +1318,178 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 		}
 		rec.Superseded = opt.Some(sup)
 	}
+	ts, err := decodeTakeoverStateMsg(msg.TakeoverState)
+	if err != nil {
+		return BackupRecord{}, fmt.Errorf("takeover: %w", err)
+	}
+	rec.Takeover = ts
 	if err := validateBackupRecord(rec); err != nil {
 		return BackupRecord{}, err
 	}
 	return rec, nil
+}
+
+func decodeTakeoverSummaryMsg(msg *internalv1.TakeoverSummary) (TakeoverSummary, error) {
+	if msg == nil {
+		return TakeoverSummary{}, errors.New("summary is missing")
+	}
+	dbID, err := ids.DatabaseIDFromBytes(msg.DatabaseId)
+	if err != nil {
+		return TakeoverSummary{}, err
+	}
+	histID, err := ids.HistoryIDFromBytes(msg.HistoryId)
+	if err != nil {
+		return TakeoverSummary{}, err
+	}
+	var kind TakeoverSourceKind
+	switch msg.SourceKind {
+	case internalv1.TakeoverSourceKind_TAKEOVER_SOURCE_KIND_RESTORED:
+		kind = TakeoverSourceRestored
+	case internalv1.TakeoverSourceKind_TAKEOVER_SOURCE_KIND_EXISTING:
+		kind = TakeoverSourceExisting
+	case internalv1.TakeoverSourceKind_TAKEOVER_SOURCE_KIND_UNSPECIFIED:
+		return TakeoverSummary{}, errors.New("source kind is unspecified")
+	default:
+		return TakeoverSummary{}, fmt.Errorf("unsupported source kind %d", msg.SourceKind)
+	}
+	s := TakeoverSummary{
+		DatabaseID:            dbID,
+		PreviousHistoryNumber: ids.HistoryNumber(msg.PreviousHistoryNumber),
+		HistoryNumber:         ids.HistoryNumber(msg.HistoryNumber),
+		HistoryID:             histID,
+		SourceKind:            kind,
+		ShardCount:            msg.ShardCount,
+		UploadedBytes:         msg.UploadedBytes,
+		ReusedBytes:           msg.ReusedBytes,
+	}
+	switch p := msg.Parent.(type) {
+	case *internalv1.TakeoverSummary_ParentCut:
+		if p.ParentCut == nil {
+			return TakeoverSummary{}, errors.New("parent cut is missing")
+		}
+		s.Parent = TakeoverParentCut{
+			HistoryNumber: ids.HistoryNumber(p.ParentCut.HistoryNumber),
+			CutTime:       UnixNanos(p.ParentCut.CutTimeUnixNano),
+			Restorable:    p.ParentCut.Restorable,
+		}
+	case *internalv1.TakeoverSummary_NoParent:
+		if p.NoParent == nil {
+			return TakeoverSummary{}, errors.New("no-parent reason is missing")
+		}
+		reason, err := decodeTakeoverNoCutReason(p.NoParent.Reason)
+		if err != nil {
+			return TakeoverSummary{}, err
+		}
+		s.Parent = TakeoverNoParent{Reason: reason}
+	default:
+		return TakeoverSummary{}, fmt.Errorf("takeover parent %T is unsupported", msg.Parent)
+	}
+	if msg.DiscardedFromUnixNano != nil {
+		s.DiscardedFrom = opt.Some(UnixNanos(*msg.DiscardedFromUnixNano))
+	}
+	if msg.DiscardedToUnixNano != nil {
+		s.DiscardedTo = opt.Some(UnixNanos(*msg.DiscardedToUnixNano))
+	}
+	return s, nil
+}
+
+func decodeTakeoverDraftMsg(msg *internalv1.TakeoverDraft) (TakeoverDraft, error) {
+	if msg == nil {
+		return TakeoverDraft{}, errors.New("draft is missing")
+	}
+	destID, err := DestinationIDFromBytes(msg.DestinationId)
+	if err != nil {
+		return TakeoverDraft{}, err
+	}
+	lastID, err := ItemIDFromBytes(msg.LastItemId)
+	if err != nil {
+		return TakeoverDraft{}, err
+	}
+	histID, err := ids.HistoryIDFromBytes(msg.HistoryId)
+	if err != nil {
+		return TakeoverDraft{}, err
+	}
+	summary, err := decodeTakeoverSummaryMsg(msg.Summary)
+	if err != nil {
+		return TakeoverDraft{}, err
+	}
+	return TakeoverDraft{
+		URL:           msg.Url,
+		DestinationID: destID,
+		LastItemIndex: LogIndex(msg.LastItemIndex),
+		LastItemID:    lastID,
+		HistoryID:     histID,
+		Summary:       summary,
+	}, nil
+}
+
+func decodeTakeoverStateMsg(msg *internalv1.TakeoverState) (TakeoverState, error) {
+	if msg == nil {
+		return TakeoverNone{}, nil
+	}
+	switch st := msg.State.(type) {
+	case *internalv1.TakeoverState_Sending:
+		if st.Sending == nil {
+			return nil, errors.New("sending state is nil")
+		}
+		draft, err := decodeTakeoverDraftMsg(st.Sending.Draft)
+		if err != nil {
+			return nil, err
+		}
+		return TakeoverSending{Draft: draft}, nil
+	case *internalv1.TakeoverState_Asked:
+		if st.Asked == nil {
+			return nil, errors.New("asked state is nil")
+		}
+		draft, err := decodeTakeoverDraftMsg(st.Asked.Draft)
+		if err != nil {
+			return nil, err
+		}
+		cid, err := CommitIDFromBytes(st.Asked.Commit1Id)
+		if err != nil {
+			return nil, fmt.Errorf("commit 1 ID: %w", err)
+		}
+		return TakeoverAsked{
+			Draft:      draft,
+			Commit1ID:  cid,
+			StartBytes: bytes.Clone(st.Asked.StartBytes),
+		}, nil
+	case *internalv1.TakeoverState_Won:
+		if st.Won == nil {
+			return nil, errors.New("won state is nil")
+		}
+		draft, err := decodeTakeoverDraftMsg(st.Won.Draft)
+		if err != nil {
+			return nil, err
+		}
+		cid, err := CommitIDFromBytes(st.Won.Commit1Id)
+		if err != nil {
+			return nil, fmt.Errorf("commit 1 ID: %w", err)
+		}
+		dbID, err := ids.DatabaseIDFromBytes(st.Won.DatabaseId)
+		if err != nil {
+			return nil, fmt.Errorf("won database ID: %w", err)
+		}
+		histID, err := ids.HistoryIDFromBytes(st.Won.HistoryId)
+		if err != nil {
+			return nil, fmt.Errorf("won history ID: %w", err)
+		}
+		identity, err := ids.NewDatabaseHistory(dbID, ids.HistoryNumber(st.Won.Number), histID)
+		if err != nil {
+			return nil, fmt.Errorf("won identity: %w", err)
+		}
+		return TakeoverWon{
+			Draft:      draft,
+			Commit1ID:  cid,
+			StartBytes: bytes.Clone(st.Won.StartBytes),
+			Identity:   identity,
+			Restored:   st.Won.Restored,
+		}, nil
+	case nil:
+		return nil, errors.New("takeover state variant is missing")
+	default:
+		return nil, fmt.Errorf("unsupported takeover state %T", msg.State)
+	}
 }
 
 func decodeSupersededMarkMsg(msg *internalv1.SupersededMark) (SupersededMark, error) {

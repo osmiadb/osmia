@@ -317,6 +317,10 @@ type Options struct {
 	// even when Backup is nil, for offline commands that open a data directory
 	// with a backup without contacting the destination.
 	RetainWALUntilShipped bool
+	// HoldForTakeover opens a stopped data directory under wal/LOCK with
+	// RetainUntilShipped enabled and without starting background work,
+	// checkpointing, updating uptime, or refusing sending/asked takeover state.
+	HoldForTakeover bool
 	testOptions
 }
 
@@ -442,6 +446,8 @@ type Node struct {
 	outboxGate *outbox.SendGate
 	// outbox sends the events of EMIT ASYNC INTO to their receivers.
 	outbox *outbox.Engine
+	// records owns <data-dir>/backup-state when durable.
+	records *backup.RecordStore
 	// shipper ships WAL, watermarks, and base checkpoints when configured.
 	shipper *backup.Shipper
 
@@ -521,22 +527,38 @@ func open(o Options) (*Node, error) {
 			Memory:   pool,
 		})
 	}
+	var records *backup.RecordStore
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
 		c := mem.NewCluster(walGate)
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
-		if err := makeDataDir(o.FS, o.Dir); err != nil {
-			colCache.Close()
-			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+		if o.HoldForTakeover {
+			if err := checkExistingDir(o.FS, o.Dir, "data directory"); err != nil {
+				colCache.Close()
+				return nil, errors.Join(err, pool.Close())
+			}
+			if err := checkExistingDir(o.FS, filepath.Join(o.Dir, WALDir), "WAL directory"); err != nil {
+				colCache.Close()
+				return nil, errors.Join(err, pool.Close())
+			}
+			if err := checkExistingDir(o.FS, filepath.Join(o.Dir, ShardsDir), "shards directory"); err != nil {
+				colCache.Close()
+				return nil, errors.Join(err, pool.Close())
+			}
+		} else {
+			if err := makeDataDir(o.FS, o.Dir); err != nil {
+				colCache.Close()
+				return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+			}
 		}
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize:        o.SegmentSize,
 			Clock:              o.Clock,
 			Metrics:            o.Metrics,
 			Executor:           o.Executor,
-			RetainUntilShipped: o.Backup != nil || o.RetainWALUntilShipped,
+			RetainUntilShipped: o.Backup != nil || o.RetainWALUntilShipped || o.HoldForTakeover,
 			Gate:               walGate,
 		})
 		if err != nil {
@@ -545,6 +567,13 @@ func open(o Options) (*Node, error) {
 		}
 		initialWALShards = c.ShardIDs()
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
+		records = backup.NewRecordStore(recordFile{fs: o.FS, dir: o.Dir})
+		if !o.HoldForTakeover {
+			if err := backup.CheckRecordForOpen(records, o.Dir); err != nil {
+				colCache.Close()
+				return nil, errors.Join(err, cl.Close(), pool.Close())
+			}
+		}
 	}
 	var tu *tokenuse.Tracker
 	closePreShard := func(cause error) error {
@@ -701,7 +730,7 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(err)
 	}
 	refFS, refDir := vfs.FS(vfs.NewMem()), RefKVDir
-	if !o.InMemory {
+	if !o.InMemory && !o.HoldForTakeover {
 		refFS, refDir = o.FS, filepath.Join(o.Dir, RefKVDir)
 		if err := makeDataDir(refFS, refDir); err != nil {
 			err = errors.Join(err, globalView.Close())
@@ -725,10 +754,12 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(err)
 	}
 
-	if err := up.Save(); err != nil {
-		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
+	if !o.HoldForTakeover {
+		if err := up.Save(); err != nil {
+			return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
+		}
 	}
-	n, err := startNode(cl, walGate, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, termClk, initMap, o)
+	n, err := startNode(cl, walGate, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, termClk, initMap, records, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
@@ -920,6 +951,9 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			return nil, err
 		}
 	}
+	if err := applyWonTakeover(ctx, n); err != nil {
+		return nil, err
+	}
 
 	metaView, err := n.meta.machine.Views().View()
 	if err != nil {
@@ -1096,6 +1130,9 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	for _, sh := range n.shards {
+		if sh.run.stage == nil {
+			continue
+		}
 		rerr := sh.run.stage.Stop()
 		if !errors.Is(rerr, context.Canceled) {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))

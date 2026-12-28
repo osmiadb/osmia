@@ -303,6 +303,8 @@ type ServerRow[V any] struct {
 	BackupPendingWalBytes V // backup_pending_wal_bytes UINT64
 	BackupLag             V // backup_lag Nullable(INTERVAL)
 	DatabaseId            V // database_id UUID
+	HistoryNumber         V // history_number UINT64
+	HistoryId             V // history_id UUID
 	BackupHaltReason      V // backup_halt_reason Nullable(STRING)
 	BackupRestorableFrom  V // backup_restorable_from Nullable(TIMESTAMP)
 	BackupRestorableTo    V // backup_restorable_to Nullable(TIMESTAMP)
@@ -314,7 +316,7 @@ type ServerRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r ServerRow[V]) Values() []V {
-	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.DatabaseId, r.BackupHaltReason, r.BackupRestorableFrom, r.BackupRestorableTo, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused, r.BackgroundPaused}
+	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.DatabaseId, r.HistoryNumber, r.HistoryId, r.BackupHaltReason, r.BackupRestorableFrom, r.BackupRestorableTo, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused, r.BackgroundPaused}
 }
 
 // ClusterRow is a row of system.cluster, with one field for each column. The linter
@@ -1208,6 +1210,8 @@ var viewTable = [...]viewEntry{
 		{name: "backup_pending_wal_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The amount of WAL that the backup has not sent, in bytes"},
 		{name: "backup_lag", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The time since the backup destination was last known to have every commit, counted from completed backup commits. `NULL` when no backup is set"},
 		{name: "database_id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of this database instance"},
+		{name: "history_number", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the current history of this database. It starts at 1, and each `osmia takeover` adds 1"},
+		{name: "history_id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the current history of this database"},
 		{name: "backup_halt_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Why backup shipping and cleanup stopped permanently: `'HISTORY_CONFLICT'`, `'DESTINATION_MISSING'`, or `'DESTINATION_IN_USE'`. `NULL` when no backup is set, shipping is healthy, or a transient failure is retrying"},
 		{name: "backup_restorable_from", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The oldest point in time currently restorable from the backup destination. `NULL` when no backup is set or before the first restorable backup commit"},
 		{name: "backup_restorable_to", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The latest cutoff time currently restorable from the backup destination. `NULL` when no backup is set or before the first restorable backup commit"},

@@ -62,6 +62,7 @@ type shardReplayStats struct {
 	maxCatalogVer    logentry.LSN
 	maxShardMapEpoch ids.ShardMapEpoch
 	shardMap         opt.Val[shardmap.Map]
+	metaBaseIdentity opt.Val[ids.DatabaseHistory]
 }
 
 // Restore validates the archive in opts.Store, replays a consistent cross-shard
@@ -278,7 +279,12 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if src.DatabaseID() != reader.DatabaseID() {
+	// Any commit of a takeover history replayed before the restored
+	// directory's first start applies the destination identity to Meta still
+	// carries the identity of the takeover's Meta base (history number 1).
+	baseID, hasBaseID := metaStats.metaBaseIdentity.Get()
+	preFirstStartTakeover := reader.cutHist.Index > 1 && hasBaseID && baseID.Number() == 1 && src == baseID
+	if src.DatabaseID() != reader.DatabaseID() && !preFirstStartTakeover {
 		return RestoreResult{}, &ArchiveError{
 			Msg: fmt.Sprintf("restore backup: meta database ID %s does not match archive database ID %s", src.DatabaseID(), reader.DatabaseID()),
 		}
@@ -295,6 +301,19 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	}
 	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newHistory, mode, clk)
 	if err != nil {
+		return RestoreResult{}, err
+	}
+	if err := writeRestoredSource(stagingRoot, stagingDir, backupfmt.BackupSource{
+		DestinationID: reader.destID,
+		DatabaseID:    reader.DatabaseID(),
+		Current:       reader.current,
+		Cut: backupfmt.Cut{
+			History:  reader.cutHist,
+			Seq:      reader.cutSeq,
+			CommitID: reader.cutID,
+			ToTime:   cutTime,
+		},
+	}); err != nil {
 		return RestoreResult{}, err
 	}
 
@@ -360,6 +379,16 @@ func replayShardIntoStaging(
 	if m.AppliedLSN() != base.manifest.CheckpointLSN {
 		return shardReplayStats{}, archiveErr(base.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)),
 			fmt.Sprintf("shard %q base checkpoint applied LSN %d does not match manifest LSN %d", shardID, m.AppliedLSN(), base.manifest.CheckpointLSN), nil)
+	}
+	if shardID == shardmap.MetaID {
+		baseID, berr := readMetaDatabaseHistoryFrom(m)
+		if errors.Is(berr, diskerr.ErrDataCorrupted) {
+			return shardReplayStats{}, &ArchiveError{Msg: fmt.Sprintf("restore backup: %v", berr), Err: berr}
+		}
+		if berr != nil {
+			return shardReplayStats{}, berr
+		}
+		st.metaBaseIdentity = opt.Some(baseID)
 	}
 
 	st.maxCatalogVer = logentry.LSN(base.manifest.CatalogVersion)
@@ -589,6 +618,32 @@ func createStagingDirWithPrefix(fsys vfs.FS, parent, prefix string) (string, err
 		}
 	}
 	return "", errors.New("failed to allocate unique staging directory")
+}
+
+type stagingRecordFile struct {
+	root vfs.Root
+	dir  string
+}
+
+func (s stagingRecordFile) Path() string { return filepath.Join(s.dir, RecordFile) }
+
+func (s stagingRecordFile) Load() (opt.Val[[]byte], error) {
+	return opt.None[[]byte](), nil
+}
+
+func (s stagingRecordFile) Save(data []byte) error {
+	return writeConfinedFile(s.root, RecordFile, data)
+}
+
+func writeRestoredSource(stagingRoot vfs.Root, stagingDir string, src backupfmt.BackupSource) error {
+	records := NewRecordStore(stagingRecordFile{root: stagingRoot, dir: stagingDir})
+	if err := records.Update(func(rec *backupfmt.BackupRecord) error {
+		rec.Source = opt.Some(src)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("restore backup: write backup source record: %w", err)
+	}
+	return nil
 }
 
 func publishStagingDir(

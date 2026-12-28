@@ -42,6 +42,7 @@ func main() {
 	if cli.IsCommand(args) {
 		os.Exit(cli.Run(context.Background(), args, cli.IO{
 			Stdin:            os.Stdin,
+			StdinDeadline:    os.Stdin.SetReadDeadline,
 			Stdout:           os.Stdout,
 			Stderr:           os.Stderr,
 			StdinTerminal:    term.IsTerminal(int(os.Stdin.Fd())),
@@ -69,6 +70,36 @@ func main() {
 					CutTime:    res.CutTime,
 					ShardCount: res.ShardCount,
 				}, nil
+			},
+			Takeover: func(ctx context.Context, req cli.TakeoverRequest) (cli.TakeoverResult, error) {
+				var confirm func(boot.TakeoverPlan) (bool, error)
+				if req.Confirm != nil {
+					confirm = func(plan boot.TakeoverPlan) (bool, error) {
+						return req.Confirm(toCLITakeoverPlan(plan))
+					}
+				}
+				res, err := boot.Takeover(ctx, boot.TakeoverOptions{
+					To:               req.To,
+					DataDir:          req.DataDir,
+					ExpectedHistory:  req.ExpectedHistory,
+					DryRun:           req.DryRun,
+					Yes:              req.Yes,
+					LookupEnv:        os.LookupEnv,
+					Confirm:          confirm,
+					OnUploadProgress: req.OnUploadProgress,
+					OnSwitchStart:    req.OnSwitchStart,
+					OnSwitchDone:     req.OnSwitchDone,
+					OnRetry:          req.OnRetry,
+					OnCutClosed:      req.OnCutClosed,
+				})
+				cliRes := toCLITakeoverResult(res)
+				if err != nil {
+					if _, ok := errors.AsType[*server.StartupError](err); ok {
+						return cliRes, cli.NewUsageError(err)
+					}
+					return cliRes, err
+				}
+				return cliRes, nil
 			},
 			Clone: func(ctx context.Context, req cli.CloneRequest) (cli.CloneResult, error) {
 				var (
@@ -100,6 +131,9 @@ func main() {
 			},
 			NotifyInterrupt: func(ctx context.Context) (context.Context, context.CancelFunc) {
 				return signal.NotifyContext(ctx, os.Interrupt)
+			},
+			NotifyStop: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 			},
 		}).Code())
 	}
@@ -178,4 +212,118 @@ func startupFailed(ctx context.Context, logger *logging.Logger, err error) serve
 	//msgcheck:allow the error of the start names settings and their values, paths, and addresses, which the rule allows, and the errors of the operating system
 	logger.Log(ctx, events.StartupFailed(dberr.Sprintf("%s", err.Error())))
 	return serverexitcodes.Code3
+}
+
+func toCLITakeoverSummary(s boot.TakeoverSummary) cli.TakeoverSummary {
+	kind := cli.TakeoverSourceExisting
+	if s.SourceKind == boot.TakeoverSourceRestored {
+		kind = cli.TakeoverSourceRestored
+	}
+	return cli.TakeoverSummary{
+		DatabaseID:            s.DatabaseID,
+		PreviousHistoryNumber: s.PreviousHistoryNumber,
+		HistoryNumber:         s.HistoryNumber,
+		HistoryID:             s.HistoryID,
+		Parent:                toCLITakeoverParent(s.Parent),
+		SourceKind:            kind,
+		ShardCount:            s.ShardCount,
+		DiscardedFrom:         s.DiscardedFrom,
+		DiscardedTo:           s.DiscardedTo,
+		UploadedBytes:         s.UploadedBytes,
+		ReusedBytes:           s.ReusedBytes,
+	}
+}
+
+func toCLITakeoverParent(p boot.TakeoverParent) cli.TakeoverParent {
+	switch p := p.(type) {
+	case nil:
+		// A run that failed before it made a plan has none.
+		return nil
+	case boot.TakeoverParentCut:
+		return cli.TakeoverParentCut{HistoryNumber: p.HistoryNumber, CutTime: p.CutTime, Restorable: p.Restorable}
+	case boot.TakeoverNoParent:
+		return cli.TakeoverNoParent{Reason: toCLITakeoverNoCut(p.Reason)}
+	default:
+		panic(fmt.Sprintf("unknown boot takeover parent %T", p))
+	}
+}
+
+func toCLITakeoverNoCut(r boot.TakeoverNoCutReason) cli.TakeoverNoCutReason {
+	switch r {
+	case boot.TakeoverNoCutClosed:
+		return cli.TakeoverNoCutClosed
+	case boot.TakeoverNoCutNoCommit:
+		return cli.TakeoverNoCutNoCommit
+	default:
+		panic(fmt.Sprintf("unknown boot takeover no-cut reason %d", r))
+	}
+}
+
+func toCLITakeoverRunState(s boot.TakeoverRunState) cli.TakeoverRunState {
+	switch st := s.(type) {
+	case nil:
+		return nil
+	case boot.TakeoverRunNone:
+		return cli.TakeoverRunNone{}
+	case boot.TakeoverRunSending:
+		return cli.TakeoverRunSending{}
+	case boot.TakeoverRunAsked:
+		return cli.TakeoverRunAsked{Outcome: toCLIAskedOutcome(st.Outcome)}
+	case boot.TakeoverRunWon:
+		return cli.TakeoverRunWon{Outcome: toCLIWonOutcome(st.Outcome)}
+	default:
+		panic(fmt.Sprintf("unknown boot takeover run state %T", s))
+	}
+}
+
+func toCLIAskedOutcome(o boot.AskedOutcome) cli.AskedOutcome {
+	switch o {
+	case boot.AskedFree:
+		return cli.AskedFree
+	case boot.AskedOwn:
+		return cli.AskedOwn
+	case boot.AskedClosed:
+		return cli.AskedClosed
+	case boot.AskedLost:
+		return cli.AskedLost
+	case boot.AskedUnknown:
+		return cli.AskedUnknown
+	case boot.AskedNotChecked:
+		return cli.AskedNotChecked
+	default:
+		panic(fmt.Sprintf("unknown boot asked outcome %d", o))
+	}
+}
+
+func toCLIWonOutcome(o boot.WonOutcome) cli.WonOutcome {
+	switch o {
+	case boot.WonOwn:
+		return cli.WonOwn
+	case boot.WonLost:
+		return cli.WonLost
+	case boot.WonUnconfirmed:
+		return cli.WonUnconfirmed
+	case boot.WonNotChecked:
+		return cli.WonNotChecked
+	default:
+		panic(fmt.Sprintf("unknown boot won outcome %d", o))
+	}
+}
+
+func toCLITakeoverPlan(p boot.TakeoverPlan) cli.TakeoverPlan {
+	return cli.TakeoverPlan{
+		Summary:         toCLITakeoverSummary(p.Summary),
+		LocalStateUpTo:  p.LocalStateUpTo,
+		LocalHistoryNum: p.LocalHistoryNum,
+		RunState:        toCLITakeoverRunState(p.RunState),
+		DestinationURL:  p.DestinationURL,
+		DataDir:         p.DataDir,
+	}
+}
+
+func toCLITakeoverResult(res boot.TakeoverResult) cli.TakeoverResult {
+	return cli.TakeoverResult{
+		Plan:   toCLITakeoverPlan(res.Plan),
+		DryRun: res.DryRun,
+	}
 }

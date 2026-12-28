@@ -30,6 +30,7 @@ var (
 		clidefs.CommandHelp.Name():             true,
 		clidefs.CommandCreateAdminToken.Name(): true,
 		clidefs.CommandRestore.Name():          true,
+		clidefs.CommandTakeover.Name():         true,
 		clidefs.CommandAuthKeygen.Name():       true,
 		clidefs.CommandReady.Name():            true,
 	}
@@ -137,7 +138,9 @@ func TestSameFailureShowsSameReasonAcrossAllEntryPoints(t *testing.T) {
 		checkLocal(t, clidefs.CommandHelp, nil)
 		checkLocal(t, clidefs.CommandAuthKeygen, nil)
 		checkLocal(t, clidefs.CommandCreateAdminToken, []string{"--data-dir", srcDir})
-		checkLocal(t, clidefs.CommandRestore, []string{"--from", "file://" + bdir, "--data-dir", filepath.Join(t.TempDir(), "restored")})
+		restoredDir := filepath.Join(t.TempDir(), "restored")
+		checkLocal(t, clidefs.CommandRestore, []string{"--from", "file://" + bdir, "--data-dir", restoredDir})
+		checkLocal(t, clidefs.CommandTakeover, []string{"--to", "file://" + bdir, "--data-dir", restoredDir, "--dry-run"})
 
 		for name := range parityLocalNonRPC {
 			if !executedLocal[name] {

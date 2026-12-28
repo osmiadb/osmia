@@ -1005,7 +1005,7 @@ func TestAdoptLocalBehindAndReaderLogMoveRetry(t *testing.T) {
 	if _, ok := errors.AsType[*DestinationError](err); !ok {
 		t.Fatalf("local behind boot = %v, want *DestinationError (S7)", err)
 	}
-	if !strings.Contains(err.Error(), "ends at LSN 0") {
+	if !strings.Contains(err.Error(), "advanced past this data directory in history 1") || !strings.Contains(err.Error(), "osmia takeover --to") {
 		t.Errorf("unexpected error text: %v", err)
 	}
 

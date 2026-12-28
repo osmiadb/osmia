@@ -273,7 +273,7 @@ func BackupDestinationInUse(databaseID, destinationDatabaseID dberr.Msg) Record 
 
 // BackupHistoryConflict returns a record of the event backup_history_conflict, at the level error.
 //
-// When: Another writer took the next commit position at the backup destination, or the destination moved past this data directory. The server stops backup shipping and cleanup and keeps serving requests. Specify a new backup destination with no existing backup to resume backups from this data directory.
+// When: Another writer took the next commit position at the backup destination, or the destination moved past this data directory. The server stops backup shipping and cleanup and keeps serving requests. Run `osmia takeover` to make this data directory the current one, or specify a new backup destination with no existing backup.
 //
 // Message: "backup destination holds another writer in this history".
 //

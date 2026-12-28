@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"time"
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 )
@@ -33,17 +34,26 @@ type IO struct {
 	// writes in parts watches for an interrupt while it writes, to stop
 	// between two parts. Without it, an interrupt ends the process.
 	NotifyInterrupt func(context.Context) (context.Context, context.CancelFunc)
+	// NotifyStop returns a context that ends when the process gets SIGINT or
+	// SIGTERM, and the function that stops the watch.
+	NotifyStop func(context.Context) (context.Context, context.CancelFunc)
 	// CreateAdminToken rotates the reserved admin token offline in dataDir
 	// and returns the path of the written token file without exposing the
 	// token value.
 	CreateAdminToken func(ctx context.Context, dataDir string) (tokenPath string, err error)
 	// Restore restores a database backup offline into a new data directory.
 	Restore func(ctx context.Context, req RestoreRequest) (RestoreResult, error)
+	// Takeover makes a stopped data directory the current one at its backup
+	// destination.
+	Takeover func(ctx context.Context, req TakeoverRequest) (TakeoverResult, error)
 	// Clone clones a live server or stopped data directory into a new data
 	// directory.
 	Clone func(ctx context.Context, req CloneRequest) (CloneResult, error)
 	// Stat overrides os.Stat for local path classification in tests.
 	Stat func(string) (fs.FileInfo, error)
+	// StdinDeadline sets a read deadline on Stdin when supported so prompt
+	// reads unblock cleanly on cancellation.
+	StdinDeadline func(time.Time) error
 }
 
 // IsCommand says whether args, the arguments of the process without its
@@ -93,6 +103,8 @@ func built(cmd clidefs.Command) (builtCommand, bool) {
 		return dlqCommand(dlqDelete), true
 	case clidefs.CommandRestore.Name():
 		return builtCommand{run: runRestore, help: writeRestoreHelp}, true
+	case clidefs.CommandTakeover.Name():
+		return builtCommand{run: runTakeover, help: writeTakeoverHelp}, true
 	case clidefs.CommandClone.Name():
 		return builtCommand{run: runClone, help: writeCloneHelp}, true
 	case clidefs.CommandCreateAdminToken.Name():

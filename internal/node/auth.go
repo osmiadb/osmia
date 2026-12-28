@@ -171,7 +171,7 @@ const (
 // dir and <dir>/wal must already exist as directories, so CreateAdminToken
 // never creates missing directories. Before opening the node, it checks the
 // data directory's backup record through backup.RecordStore without contacting
-// any destination; if the record names at least one destination, it sets
+// any destination; if the directory owns a backup destination, it sets
 // Options.RetainWALUntilShipped so no closed WAL segment is reclaimed, and if
 // the record cannot be read or decoded, it fails without opening the node. It
 // opens the node under a stepped background executor so WAL replay stages run

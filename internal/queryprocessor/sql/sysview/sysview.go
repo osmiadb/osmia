@@ -206,9 +206,10 @@ type BackupStats struct {
 // Server is the state of the server that system.server shows, beyond the
 // versions of the build.
 type Server struct {
-	// DatabaseID returns the ID of this database instance, or None before
-	// initialization.
-	DatabaseID func() opt.Val[ids.DatabaseID]
+	// DatabaseHistory returns the database and history identity of this
+	// instance, or None before initialization. readServer populates
+	// database_id, history_number, and history_id from it.
+	DatabaseHistory func() opt.Val[ids.DatabaseHistory]
 	// InMemory is true when the server started with --in-memory.
 	InMemory bool
 	// MemoryLimit is the memory limit of the Go runtime, in bytes. 0 and
@@ -280,9 +281,9 @@ func (s Server) WithYield(yield func()) Server {
 		fn := s.DiskSpaceLow
 		s.DiskSpaceLow = func() bool { yield(); return fn() }
 	}
-	if s.DatabaseID != nil {
-		fn := s.DatabaseID
-		s.DatabaseID = func() opt.Val[ids.DatabaseID] { yield(); return fn() }
+	if s.DatabaseHistory != nil {
+		fn := s.DatabaseHistory
+		s.DatabaseHistory = func() opt.Val[ids.DatabaseHistory] { yield(); return fn() }
 	}
 	if s.BackupStats != nil {
 		fn := s.BackupStats

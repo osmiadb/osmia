@@ -475,12 +475,13 @@ type CommitRef struct {
 	ID  CommitID
 }
 
-// BackupSource names the history and cut from which a restored data directory
-// originated.
+// BackupSource names the destination, history, and cut from which a restored
+// data directory originated.
 type BackupSource struct {
-	DatabaseID ids.DatabaseID
-	Current    HistoryRef
-	Cut        Cut
+	DestinationID DestinationID
+	DatabaseID    ids.DatabaseID
+	Current       HistoryRef
+	Cut           Cut
 }
 
 // LocalHistoryState is a sealed description of what a data directory knows
@@ -541,6 +542,210 @@ func (m SupersededMark) Validate() error {
 	return nil
 }
 
+// TakeoverSourceKind classifies the data directory running a takeover.
+type TakeoverSourceKind uint8
+
+const (
+	// TakeoverSourceRestored marks a directory produced by osmia restore.
+	TakeoverSourceRestored TakeoverSourceKind = iota + 1
+	// TakeoverSourceExisting marks a directory that belonged to an existing database.
+	TakeoverSourceExisting
+)
+
+// String returns the external string representation of k.
+func (k TakeoverSourceKind) String() string {
+	switch k {
+	case TakeoverSourceRestored:
+		return "restored"
+	case TakeoverSourceExisting:
+		return "existing"
+	}
+	return ""
+}
+
+// Validate reports whether k is a known source kind.
+func (k TakeoverSourceKind) Validate() error {
+	switch k {
+	case TakeoverSourceRestored, TakeoverSourceExisting:
+		return nil
+	default:
+		return fmt.Errorf("takeover source kind %d is invalid", k)
+	}
+}
+
+// TakeoverNoCutReason explains why a takeover has no parent cut.
+type TakeoverNoCutReason uint8
+
+const (
+	// TakeoverNoCutClosed means the cut commit lies before the destination
+	// log's oldest restorable place.
+	TakeoverNoCutClosed TakeoverNoCutReason = iota + 1
+	// TakeoverNoCutNoCommit means no commit of the data directory ever arrived
+	// at the destination.
+	TakeoverNoCutNoCommit
+)
+
+// Validate reports whether r is a known reason.
+func (r TakeoverNoCutReason) Validate() error {
+	switch r {
+	case TakeoverNoCutClosed, TakeoverNoCutNoCommit:
+		return nil
+	default:
+		return fmt.Errorf("takeover no-cut reason %d is invalid", r)
+	}
+}
+
+// TakeoverParent is the sealed parent of a takeover's new history:
+// TakeoverParentCut or TakeoverNoParent.
+type TakeoverParent interface {
+	isTakeoverParent()
+}
+
+// TakeoverParentCut is the history and time that the new history continues
+// from.
+type TakeoverParentCut struct {
+	HistoryNumber ids.HistoryNumber
+	CutTime       UnixNanos
+	// Restorable is false when the cut commit lies inside an unrestorable
+	// range.
+	Restorable bool
+}
+
+// TakeoverNoParent reports that the new history has no parent, and why.
+type TakeoverNoParent struct {
+	Reason TakeoverNoCutReason
+}
+
+func (TakeoverParentCut) isTakeoverParent() {}
+func (TakeoverNoParent) isTakeoverParent()  {}
+
+// TakeoverSummary holds the fields displayed for a takeover plan or state.
+type TakeoverSummary struct {
+	DatabaseID            ids.DatabaseID
+	PreviousHistoryNumber ids.HistoryNumber
+	HistoryNumber         ids.HistoryNumber
+	HistoryID             ids.HistoryID
+	Parent                TakeoverParent
+	SourceKind            TakeoverSourceKind
+	ShardCount            uint64
+	DiscardedFrom         opt.Val[UnixNanos]
+	DiscardedTo           opt.Val[UnixNanos]
+	UploadedBytes         uint64
+	ReusedBytes           uint64
+}
+
+// Validate checks internal consistency of s.
+func (s TakeoverSummary) Validate() error {
+	if s.DatabaseID == (ids.DatabaseID{}) {
+		return errors.New("takeover summary: database ID is zero")
+	}
+	if s.PreviousHistoryNumber == 0 {
+		return errors.New("takeover summary: previous history number is 0")
+	}
+	if s.HistoryNumber != s.PreviousHistoryNumber+1 {
+		return fmt.Errorf("takeover summary: history number %d is not previous history %d + 1", s.HistoryNumber, s.PreviousHistoryNumber)
+	}
+	if s.HistoryID == (ids.HistoryID{}) {
+		return errors.New("takeover summary: history ID is zero")
+	}
+	if err := s.SourceKind.Validate(); err != nil {
+		return fmt.Errorf("takeover summary: %w", err)
+	}
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
+		if p.HistoryNumber == 0 || p.HistoryNumber > s.PreviousHistoryNumber {
+			return fmt.Errorf("takeover summary: parent history number %d is outside 1..%d", p.HistoryNumber, s.PreviousHistoryNumber)
+		}
+	case TakeoverNoParent:
+		if err := p.Reason.Validate(); err != nil {
+			return fmt.Errorf("takeover summary: %w", err)
+		}
+	default:
+		return fmt.Errorf("takeover summary: parent %T is invalid", s.Parent)
+	}
+	if s.DiscardedFrom.IsSome() != s.DiscardedTo.IsSome() {
+		return errors.New("takeover summary: discarded_from and discarded_to must be set together")
+	}
+	return nil
+}
+
+// TakeoverDraft holds the destination and history metadata shared across all
+// non-none takeover states. It is stored outside BackupRecord.Histories until
+// the first start after a won takeover.
+type TakeoverDraft struct {
+	// URL holds the canonical objstore.Name of the destination.
+	URL           string
+	DestinationID DestinationID
+	LastItemIndex LogIndex
+	LastItemID    ItemID
+	HistoryID     ids.HistoryID
+	Summary       TakeoverSummary
+}
+
+// Validate checks internal consistency of d.
+func (d TakeoverDraft) Validate() error {
+	if d.URL == "" {
+		return errors.New("takeover draft: url is empty")
+	}
+	if d.DestinationID == (DestinationID{}) {
+		return errors.New("takeover draft: destination ID is zero")
+	}
+	if d.LastItemIndex == 0 {
+		return errors.New("takeover draft: last item index is 0")
+	}
+	if d.LastItemID == (ItemID{}) {
+		return errors.New("takeover draft: last item ID is zero")
+	}
+	if d.HistoryID == (ids.HistoryID{}) {
+		return errors.New("takeover draft: history ID is zero")
+	}
+	if err := d.Summary.Validate(); err != nil {
+		return err
+	}
+	if d.Summary.HistoryID != d.HistoryID {
+		return errors.New("takeover draft: summary history ID does not match draft history ID")
+	}
+	return nil
+}
+
+// TakeoverState is the sealed state of a takeover in BackupRecord:
+// TakeoverNone, TakeoverSending, TakeoverAsked, or TakeoverWon.
+type TakeoverState interface {
+	isTakeoverState()
+}
+
+// TakeoverNone means no takeover is in progress or awaiting its first start.
+type TakeoverNone struct{}
+
+// TakeoverSending records that base uploads started before saving any switch
+// item to send.
+type TakeoverSending struct {
+	Draft TakeoverDraft
+}
+
+// TakeoverAsked records that the takeover is committed to sending StartBytes
+// for the switch item and cannot be undone.
+type TakeoverAsked struct {
+	Draft      TakeoverDraft
+	Commit1ID  CommitID
+	StartBytes []byte
+}
+
+// TakeoverWon records that the takeover's switch item won and awaits the first
+// server start to apply Identity (and pause unfinished jobs when Restored).
+type TakeoverWon struct {
+	Draft      TakeoverDraft
+	Commit1ID  CommitID
+	StartBytes []byte
+	Identity   ids.DatabaseHistory
+	Restored   bool
+}
+
+func (TakeoverNone) isTakeoverState()    {}
+func (TakeoverSending) isTakeoverState() {}
+func (TakeoverAsked) isTakeoverState()   {}
+func (TakeoverWon) isTakeoverState()     {}
+
 // BackupRecord holds what a data directory knows about the destinations it
 // wrote to, most recent first.
 type BackupRecord struct {
@@ -548,4 +753,5 @@ type BackupRecord struct {
 	Histories  []LocalHistory
 	Source     opt.Val[BackupSource]
 	Superseded opt.Val[SupersededMark]
+	Takeover   TakeoverState
 }

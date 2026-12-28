@@ -53,10 +53,16 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 	if l := c.Server.MemoryLimit; l > 0 && l < math.MaxInt64 {
 		limit = types.Uint64Value(uint64(l))
 	}
-	var dbUUID uuid.UUID
-	if c.Server.DatabaseID != nil {
-		if id, ok := c.Server.DatabaseID().Get(); ok {
-			dbUUID = uuid.UUID(id.Bytes())
+	var (
+		dbUUID   uuid.UUID
+		histNum  uint64
+		histUUID uuid.UUID
+	)
+	if c.Server.DatabaseHistory != nil {
+		if dh, ok := c.Server.DatabaseHistory().Get(); ok {
+			dbUUID = uuid.UUID(dh.DatabaseID().Bytes())
+			histNum = uint64(dh.Number())
+			histUUID = uuid.UUID(dh.HistoryID().Bytes())
 		}
 	}
 	var pendingWAL uint64
@@ -97,6 +103,8 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		BackupPendingWalBytes: types.Uint64Value(pendingWAL),
 		BackupLag:             backupLag,
 		DatabaseId:            types.UUIDValue(dbUUID),
+		HistoryNumber:         types.Uint64Value(histNum),
+		HistoryId:             types.UUIDValue(histUUID),
 		BackupHaltReason:      backupHaltReason,
 		BackupRestorableFrom:  backupRestorableFrom,
 		BackupRestorableTo:    backupRestorableTo,

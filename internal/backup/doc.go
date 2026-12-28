@@ -140,6 +140,26 @@
 // before any Close). Explicit targets are compared against [TMin, TSafe]
 // before calling History.Search.
 //
+// # Takeover and BackupSource lifecycle
+//
+// Takeover uploads commit 1 and all initial shard bases (reusing files from
+// the parent cut's base manifests) before switching the active history with a
+// single exclusive log create. It advances termclock's watermark floor before
+// sending commit 1 so post-takeover entries never precede the cut time. The
+// local directory opens with RetainUntilShipped enabled and no background
+// compaction or WAL release.
+//
+// RevertTakeoverSending reverts TakeoverSending to TakeoverNone on every exit
+// before TakeoverAsked is saved (and joins any revert error with the returned
+// error). Once TakeoverAsked is saved, only OutcomeLost (atomically writing
+// SupersededMark for an existing directory) or OutcomeClosed clears it back to
+// TakeoverNone. A won takeover promotes its draft into Histories[0], updates
+// Meta identity (and pauses unfinished jobs for restored directories), and
+// clears Source and any stale SupersededMark or open-start-only entries of
+// other identities during the first server start (regardless of --backup-url).
+// Restore writes BackupSource; only FinishTakeover and Ledger.save (on a new
+// empty destination's confirmed log/1) clear it.
+//
 // Restore stages files strictly through a vfs.OpenRoot handle inside a sibling
 // .osmia-restore-<hex> directory (syncing newly created ancestor directories),
 // replays tenant shards <= cutTime, Global >= maxRefLSN, and Meta >= (maxCatVer,

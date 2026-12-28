@@ -31,7 +31,8 @@ const (
 	// remote common options.
 	CliCommand_KIND_REMOTE CliCommand_Kind = 1
 	// The command works on a data directory with the storage engine of the
-	// binary. It takes the local common options.
+	// binary. It takes the local common options, unless no_common_options is
+	// set.
 	CliCommand_KIND_LOCAL CliCommand_Kind = 2
 	// The command touches only files. It takes no common option.
 	CliCommand_KIND_FILES CliCommand_Kind = 3
@@ -286,9 +287,13 @@ type CliCommand struct {
 	// KIND_LOCAL has it.
 	ServerState string `protobuf:"bytes,4,opt,name=server_state,json=serverState,proto3" json:"server_state,omitempty"`
 	// What the command does.
-	Description   string `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Description string `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
+	// The command takes no common option. A flag of it can have the name of a
+	// common option. The command reads that flag only from the command line, and
+	// the default of the common option does not apply to it.
+	NoCommonOptions bool `protobuf:"varint,6,opt,name=no_common_options,json=noCommonOptions,proto3" json:"no_common_options,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CliCommand) Reset() {
@@ -354,6 +359,13 @@ func (x *CliCommand) GetDescription() string {
 		return x.Description
 	}
 	return ""
+}
+
+func (x *CliCommand) GetNoCommonOptions() bool {
+	if x != nil {
+		return x.NoCommonOptions
+	}
+	return false
 }
 
 // CliOption is one option that every command of a kind takes.
@@ -533,14 +545,15 @@ const file_osmia_defs_v1_cli_proto_rawDesc = "" +
 	"\aoptions\x18\x02 \x03(\v2\x18.osmia.defs.v1.CliOptionR\aoptions\x129\n" +
 	"\n" +
 	"exit_codes\x18\x03 \x03(\v2\x1a.osmia.defs.v1.CliExitCodeR\texitCodes\x12\x18\n" +
-	"\aretired\x18\x04 \x03(\tR\aretired\"\x97\x02\n" +
+	"\aretired\x18\x04 \x03(\tR\aretired\"\xc3\x02\n" +
 	"\n" +
 	"CliCommand\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\targuments\x18\x02 \x03(\tR\targuments\x122\n" +
 	"\x04kind\x18\x03 \x01(\x0e2\x1e.osmia.defs.v1.CliCommand.KindR\x04kind\x12!\n" +
 	"\fserver_state\x18\x04 \x01(\tR\vserverState\x12 \n" +
-	"\vdescription\x18\x05 \x01(\tR\vdescription\"^\n" +
+	"\vdescription\x18\x05 \x01(\tR\vdescription\x12*\n" +
+	"\x11no_common_options\x18\x06 \x01(\bR\x0fnoCommonOptions\"^\n" +
 	"\x04Kind\x12\x14\n" +
 	"\x10KIND_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vKIND_REMOTE\x10\x01\x12\x0e\n" +

@@ -170,6 +170,11 @@ type shardMapSnapshot struct {
 // commit. It never writes to store.
 type SnapshotReader struct {
 	store     objstore.Reader
+	destID    backupfmt.DestinationID
+	current   backupfmt.HistoryRef
+	cutHist   backupfmt.HistoryRef
+	cutSeq    backupfmt.CommitSeq
+	cutID     backupfmt.CommitID
 	time      backupfmt.UnixNanos
 	db        *archiveDB
 	window    RestoreWindow
@@ -298,6 +303,11 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 	}
 	return &SnapshotReader{
 		store:     store,
+		destID:    h.Destination,
+		current:   h.Segments[0].History,
+		cutHist:   h.Segments[at.Segment].History,
+		cutSeq:    at.Commit.Commit.Place.Seq,
+		cutID:     at.Commit.ID,
 		db:        db,
 		window:    window,
 		time:      at.Time,

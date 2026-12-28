@@ -82,7 +82,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 				runErr = errors.Join(runErr, cerr)
 			}
 		}()
-		backupOpts = &backup.Options{Store: store, URL: urlName, Retention: d.Config.BackupRetention}
+		backupOpts = &backup.Options{Store: store, URL: urlName, DataDir: d.Config.DataDir, Retention: d.Config.BackupRetention}
 	}
 	var reloader *tlsreload.Reloader
 	if d.Config.TLSCert != "" {

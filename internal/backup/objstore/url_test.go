@@ -173,3 +173,41 @@ func FuzzName(f *testing.F) {
 		}
 	})
 }
+
+func TestURLOfNameRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		desc   string
+		rawURL string
+		vars   map[string]string
+		want   string
+	}{
+		{"file simple", "file:///var/backups/osmia", nil, "file:///var/backups/osmia"},
+		{"file trailing slash", "file:///var/backups/osmia/", nil, "file:///var/backups/osmia"},
+		{"file spaces", "file:///var/backups/my%20dir", nil, "file:///var/backups/my%20dir"},
+		{"s3 bucket only", "s3://my-bucket", map[string]string{"AWS_REGION": "us-east-1"}, "s3://my-bucket"},
+		{"s3 prefix and endpoint", "s3://my-bucket/prod/", map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000", "AWS_REGION": "ap-northeast-1"}, "s3://my-bucket/prod"},
+		{"s3 special chars in prefix", "s3://my-bucket/a%22%20endpoint=%22x%22%20region=%22y", map[string]string{"AWS_REGION": "eu-west-1"}, "s3://my-bucket/a%22%20endpoint=%22x%22%20region=%22y"},
+	} {
+		name, err := Name(tc.rawURL, envOf(tc.vars))
+		if err != nil {
+			t.Fatalf("%s: Name(%q): %v", tc.desc, tc.rawURL, err)
+		}
+		got, ok := URLOfName(name)
+		if !ok || got != tc.want {
+			t.Errorf("%s: URLOfName(%q) = (%q, %t), want (%q, true)", tc.desc, name, got, ok, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		`file dir="relative/path"`,
+		`file dir="/abs" extra`,
+		`s3 bucket="" prefix="" endpoint="" region=""`,
+		`s3 bucket="b" prefix="p" endpoint=""`,
+		`s3 bucket="b" prefix="p" endpoint="" region="r" extra`,
+		`unknown`,
+	} {
+		if got, ok := URLOfName(bad); ok {
+			t.Errorf("URLOfName(%q) = (%q, true), want (_, false)", bad, got)
+		}
+	}
+}

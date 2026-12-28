@@ -110,6 +110,7 @@ type Options struct {
 	// URL names the destination in the data directory record, without
 	// credentials.
 	URL       string
+	DataDir   string
 	Retention time.Duration
 	// LastSend bounds the last send of a server that stops. nil sets no bound.
 	LastSend func(ctx context.Context) (context.Context, context.CancelFunc)
@@ -172,6 +173,7 @@ type Host interface {
 type Config struct {
 	Store     objstore.Store
 	URL       string
+	DataDir   string
 	Retention time.Duration
 	// Records is the sole owner of the backup record file in the data directory.
 	Records *RecordStore
@@ -302,6 +304,8 @@ func (e *localBehindError) Error() string {
 // single maintenance task use the fields before mu.
 type Shipper struct {
 	store             objstore.Store
+	destName          string
+	dataDir           string
 	retention         time.Duration
 	host              Host
 	clk               clock.Clock
@@ -385,7 +389,7 @@ func New(cfg Config) (*Shipper, error) {
 		return time.Duration(testport.Threshold(int64(release), int64(s)))
 	}
 	s := &Shipper{
-		store: cfg.Store, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
+		store: cfg.Store, destName: cfg.URL, dataDir: cfg.DataDir, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
 		onFirstLag: cfg.OnFirstLag, lastSend: cfg.LastSend, led: led,
 		walInterval:       orDefault(cfg.WALInterval, defaultWALInterval),
 		keepaliveInterval: orDefault(cfg.KeepaliveInterval, small(defaultKeepaliveInterval, smallKeepaliveInterval)),
@@ -498,7 +502,7 @@ func (s *Shipper) SendRest(ctx context.Context, closeCut CloseCutFunc) error {
 	if end := s.takenOver(err); end != nil {
 		return errors.Join(end, cerr)
 	}
-	if reason, _, ok := classifyRefusal(err); ok {
+	if reason, _, ok := s.classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
 		s.haltReason = opt.Some(reason)
@@ -974,24 +978,55 @@ func (s *Shipper) releaseEnds() error {
 
 // classifyRefusal maps permanent destination failures to their HaltReason and
 // operator guidance message.
-func classifyRefusal(err error) (HaltReason, string, bool) {
+func (s *Shipper) classifyRefusal(err error) (HaltReason, string, bool) {
+	rawURL := s.destName
+	if u, ok := objstore.URLOfName(s.destName); ok {
+		rawURL = u
+	}
+	dir := s.dataDir
+	takeoverCmd := func() string {
+		if dir == "" {
+			return fmt.Sprintf("osmia takeover --to %s", ledger.ShellQuote(rawURL))
+		}
+		return fmt.Sprintf("osmia takeover --to %s --data-dir %s", ledger.ShellQuote(rawURL), ledger.ShellQuote(dir))
+	}
+	restoreCmd := func() string {
+		if dir == "" {
+			return fmt.Sprintf("osmia restore --from %s", ledger.ShellQuote(rawURL))
+		}
+		return fmt.Sprintf("osmia restore --from %s --data-dir %s", ledger.ShellQuote(rawURL), ledger.ShellQuote(dir+"-restored"))
+	}
+	ownHistory := uint64(0)
+	if dh, ok := s.host.DatabaseHistory().Get(); ok {
+		ownHistory = uint64(dh.Number())
+	}
+	if _, ok := errors.AsType[*ledger.RestoredSourceError](err); ok {
+		return HaltDestinationInUse, fmt.Sprintf("this data directory was restored from backup destination %q, and has not taken it over To make THIS data directory the active history there: %s", s.destName, takeoverCmd()), true
+	}
 	if e, ok := errors.AsType[*ledger.OldFormatError](err); ok {
-		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
+		return HaltDestinationInUse, fmt.Sprintf("backup destination %q holds a backup of an incompatible format; specify a new empty --backup-url (%s)", s.destName, e.Error()), true
 	}
 	if e, ok := errors.AsType[*ledger.ForeignDatabaseError](err); ok {
-		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
+		ownStr := "unknown"
+		if id, ok := s.ownDBID().Get(); ok {
+			ownStr = id.String()
+		}
+		return HaltDestinationInUse, fmt.Sprintf("backup destination %q belongs to database %s, not to database %s of this data directory; specify a new empty --backup-url", s.destName, e.Owner, ownStr), true
 	}
 	if e, ok := errors.AsType[*ledger.OtherBranchError](err); ok {
-		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
+		return HaltDestinationInUse, fmt.Sprintf("backup destination %q holds another branch of database %s (history %d there, history %d here); specify a new empty --backup-url", s.destName, e.Own.DatabaseID(), e.Found.Number(), e.Own.Number()), true
 	}
 	if e, ok := errors.AsType[*ledger.OtherWriterError](err); ok {
-		return HaltHistoryConflict, e.Error() + "; the data directory went back or a copy started; set --backup-url to a destination with no backup to resume backups from this data directory, or restore from the destination into a new data directory", true
+		if e.Kind == ledger.OtherWriterClosed {
+			return HaltHistoryConflict, fmt.Sprintf("the last confirmed backup of this data directory is no longer kept at backup destination %q To make THIS data directory the new active history (discards everything at the destination): %s To restore from the backup destination into a new directory instead: %s", s.destName, takeoverCmd(), restoreCmd()), true
+		}
+		return HaltHistoryConflict, fmt.Sprintf("backup destination %q advanced past this data directory in history %d To make THIS data directory the new active history (discards what the other writer sent after your last confirmed backup): %s To restore from the backup destination into a new directory instead: %s", s.destName, ownHistory, takeoverCmd(), restoreCmd()), true
 	}
-	if e, ok := errors.AsType[*localBehindError](err); ok {
-		return HaltHistoryConflict, e.Error() + "; the data directory went back or a copy started; set --backup-url to a destination with no backup to resume backups from this data directory, or restore from the destination into a new data directory", true
+	if _, ok := errors.AsType[*localBehindError](err); ok {
+		return HaltHistoryConflict, fmt.Sprintf("backup destination %q advanced past this data directory in history %d To make THIS data directory the new active history (discards what the other writer sent after your last confirmed backup): %s To restore from the backup destination into a new directory instead: %s", s.destName, ownHistory, takeoverCmd(), restoreCmd()), true
 	}
 	if e, ok := errors.AsType[*ledger.LostError](err); ok {
-		return HaltDestinationMissing, e.Error() + "; check whether a mount is missing or objects were deleted, then remount and restart or set --backup-url to a destination with no backup", true
+		return HaltDestinationMissing, fmt.Sprintf("backup destination %q lost records that this data directory confirmed there (check mount, bucket, endpoint, and rules that delete old files; to start a fresh backup intentionally, specify a new --backup-url): %s", s.destName, e.Error()), true
 	}
 	return 0, "", false
 }
@@ -1066,11 +1101,12 @@ func (s *Shipper) VerifyDestinationAtBoot(ctx context.Context) error {
 			s.logger.Log(ctx, end.StopRecord())
 		}
 		return &DestinationError{
-			Msg: end.Error() + "; set --backup-url to a destination with no backup to run this data directory as another branch",
+			Msg: fmt.Sprintf("backup destination %q has already moved on to history %d; this directory belongs to history %d and cannot start or take over this destination (use the new server, or specify a new empty --backup-url to run this directory as a separate branch)",
+				s.destName, end.NewHistory, end.OwnHistory),
 			Err: err,
 		}
 	}
-	if reason, msg, ok := classifyRefusal(err); ok {
+	if reason, msg, ok := s.classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
 		s.haltReason = opt.Some(reason)
@@ -1080,8 +1116,8 @@ func (s *Shipper) VerifyDestinationAtBoot(ctx context.Context) error {
 	if dh, ok := s.host.DatabaseHistory().Get(); ok {
 		if m, marked := s.led.Superseded(dh); marked {
 			return &DestinationError{
-				Msg: dberr.Sprintf("database %s has a newer history %d, and the backup destination did not answer; wait until the destination answers or set --backup-url to a destination with no backup",
-					dberr.IdentOf(dh.DatabaseID()), m.ByHistory).String(),
+				Msg: fmt.Sprintf("the database of this data directory has moved on to history %d, and this directory belongs to history %d; it starts only when its backup destination answers, and %q did not answer: %v (use the new server, or specify a new empty --backup-url to run this directory as a separate branch)",
+					m.ByHistory, dh.Number(), s.destName, err),
 				Err: err,
 			}
 		}
@@ -1153,7 +1189,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	if end := s.takenOver(err); end != nil {
 		return background.Next{}, errors.Join(end, s.releaseBase())
 	}
-	if reason, _, ok := classifyRefusal(err); ok {
+	if reason, _, ok := s.classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
 		s.haltReason = opt.Some(reason)

@@ -16,6 +16,16 @@ type faultHooks struct {
 	beforeDetachInvalid atomic.Pointer[func(*shardUnit, logentry.LSN)]
 	beforeTerm          atomic.Pointer[func(*shardUnit)]
 	beforeOutboxDrop    atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
+	takeoverStep        atomic.Pointer[func(takeoverStep) error]
+}
+
+// onTakeoverStep returns the error with which a test stops the first start
+// after a takeover at step.
+func (h *faultHooks) onTakeoverStep(step takeoverStep) error {
+	if fn := h.takeoverStep.Load(); fn != nil {
+		return (*fn)(step)
+	}
+	return nil
 }
 
 func (h *faultHooks) onAfterApply(lsn logentry.LSN) {

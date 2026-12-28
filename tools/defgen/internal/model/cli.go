@@ -237,12 +237,13 @@ var (
 
 // CLICommand is one validated CLI command.
 type CLICommand struct {
-	name        string
-	ident       string
-	arguments   []string
-	kind        CLICommandKind
-	serverState string
-	description string
+	name            string
+	ident           string
+	arguments       []string
+	kind            CLICommandKind
+	serverState     string
+	description     string
+	noCommonOptions bool
 }
 
 // Name returns the command words joined by one space.
@@ -262,6 +263,9 @@ func (c CLICommand) ServerState() string { return c.serverState }
 
 // Description returns the command description.
 func (c CLICommand) Description() string { return c.description }
+
+// NoCommonOptions reports whether the command accepts no common options.
+func (c CLICommand) NoCommonOptions() bool { return c.noCommonOptions }
 
 // CLIOption is one validated common CLI option.
 type CLIOption struct {
@@ -351,11 +355,12 @@ func cliOptionIdent(name string) string {
 }
 
 type rawCLICommand struct {
-	name        string
-	arguments   []string
-	kind        string
-	serverState string
-	description string
+	name            string
+	arguments       []string
+	kind            string
+	serverState     string
+	description     string
+	noCommonOptions bool
 }
 
 type rawCLIOption struct {
@@ -388,6 +393,7 @@ func readCLI(root fs.FS, p string, files *protoregistry.Files) (*CLIList, Source
 		fieldSpec{"Kind kind", "kind", protoreflect.EnumKind, false},
 		fieldSpec{"string server_state", "server_state", protoreflect.StringKind, false},
 		fieldSpec{"string description", "description", protoreflect.StringKind, false},
+		fieldSpec{"bool no_common_options", "no_common_options", protoreflect.BoolKind, false},
 	)
 	if err != nil {
 		return nil, SourceDoc{}, fmt.Errorf("%s: %w", p, err)
@@ -422,11 +428,12 @@ func readCLI(root fs.FS, p string, files *protoregistry.Files) (*CLIList, Source
 	for i := range commands.Len() {
 		m := commands.Get(i).Message()
 		rawCmds = append(rawCmds, rawCLICommand{
-			name:        m.Get(cf[0]).String(),
-			arguments:   stringValues(m.Get(cf[1]).List()),
-			kind:        enumName(cf[2], m),
-			serverState: m.Get(cf[3]).String(),
-			description: m.Get(cf[4]).String(),
+			name:            m.Get(cf[0]).String(),
+			arguments:       stringValues(m.Get(cf[1]).List()),
+			kind:            enumName(cf[2], m),
+			serverState:     m.Get(cf[3]).String(),
+			description:     m.Get(cf[4]).String(),
+			noCommonOptions: m.Get(cf[5]).Bool(),
 		})
 	}
 	var rawOpts []rawCLIOption
@@ -543,12 +550,13 @@ func validateCLICommands(p string, rawCmds []rawCLICommand, addIdent func(id, wh
 			}
 		}
 		cmd := CLICommand{
-			name:        c.name,
-			ident:       id,
-			arguments:   c.arguments,
-			kind:        kind,
-			serverState: c.serverState,
-			description: c.description,
+			name:            c.name,
+			ident:           id,
+			arguments:       c.arguments,
+			kind:            kind,
+			serverState:     c.serverState,
+			description:     c.description,
+			noCommonOptions: c.noCommonOptions,
 		}
 		byName[c.name] = cmd
 		out = append(out, cmd)

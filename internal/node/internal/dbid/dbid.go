@@ -25,7 +25,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // View provides the read snapshot of Meta needed to load or initialize
@@ -83,29 +82,17 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode database history from meta: %w", err))
 		}
 	} else {
-		var hasOverride bool
-		if testport.Enabled {
-			if override, ok := testport.InitialDatabaseHistory().Get(); ok {
-				if err := override.Validate(); err != nil {
-					return ids.DatabaseHistory{}, fmt.Errorf("override initial database history: %w", err)
-				}
-				id = override
-				hasOverride = true
-			}
+		dbID, err := ids.NewDatabaseID(rand.Reader)
+		if err != nil {
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
 		}
-		if !hasOverride {
-			dbID, err := ids.NewDatabaseID(rand.Reader)
-			if err != nil {
-				return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
-			}
-			histID, err := ids.NewHistoryID(rand.Reader)
-			if err != nil {
-				return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
-			}
-			id, err = ids.NewDatabaseHistory(dbID, 1, histID)
-			if err != nil {
-				return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
-			}
+		histID, err := ids.NewHistoryID(rand.Reader)
+		if err != nil {
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
+		}
+		id, err = ids.NewDatabaseHistory(dbID, 1, histID)
+		if err != nil {
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
 		}
 		raw := id.Bytes()
 		unexpected := func(ans commitrequest.Answer) error {

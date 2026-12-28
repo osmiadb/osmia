@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
 
@@ -55,10 +53,6 @@ func TestReleaseStubsAreNoOpsWithNonNilCleanups(t *testing.T) {
 	SetHistoryPoolCap(64 << 10)
 	if got := HistoryPoolCap(16 << 20); got != 16<<20 {
 		t.Fatalf("HistoryPoolCap() = %d, want 16 MiB", got)
-	}
-	SetInitialDatabaseHistory(opt.Some(ids.DatabaseHistory{}))
-	if InitialDatabaseHistory().IsSome() {
-		t.Fatal("InitialDatabaseHistory() = Some in release build, want None")
 	}
 	if got := PageScanThreshold(2048, 8); got != 2048 {
 		t.Fatalf("PageScanThreshold() = %d, want 2048", got)

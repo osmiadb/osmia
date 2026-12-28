@@ -31,7 +31,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -61,13 +60,6 @@ import (
 // serverSpec.
 const serverEnv = "OSMIA_HARNESS_SERVER"
 
-// databaseHistorySpec encodes an ids.DatabaseHistory override in serverSpec.
-type databaseHistorySpec struct {
-	DatabaseID    ids.DatabaseID    `json:"database_id"`
-	HistoryNumber ids.HistoryNumber `json:"history_number"`
-	HistoryID     ids.HistoryID     `json:"history_id"`
-}
-
 // serverSpec is what a server process runs. The parent writes it to a file.
 type serverSpec struct {
 	// Args are the settings of the server, as the command line of osmia
@@ -91,10 +83,6 @@ type serverSpec struct {
 	// byte cap and disables the member segment floor inside the child server
 	// process via testport.
 	HistoryPoolCap int64 `json:"history_pool_cap,omitzero"`
-	// DatabaseHistory, when set, overrides the initial DatabaseHistory written
-	// to Meta on an empty data directory via testport. It needs the test-only
-	// build.
-	DatabaseHistory opt.Val[databaseHistorySpec] `json:"database_history,omitzero"`
 	// Defects names the defect switches of the test-only build that the
 	// process turns on before the server starts.
 	Defects []string `json:"defects,omitempty"`
@@ -217,18 +205,6 @@ func runServer(path string) serverexitcodes.Item {
 	testport.SetWatchHistoryBudget(spec.WatchHistoryBudget)
 	testport.SetHistoryWindow(spec.HistoryWindow)
 	testport.SetHistoryPoolCap(spec.HistoryPoolCap)
-	var initialDBHistory opt.Val[ids.DatabaseHistory]
-	if dhs, ok := spec.DatabaseHistory.Get(); ok {
-		if !testport.Enabled {
-			failChild(errors.New("the database history override needs the test-only build; run the tests with -tags osmiatest"))
-		}
-		dh, derr := ids.NewDatabaseHistory(dhs.DatabaseID, dhs.HistoryNumber, dhs.HistoryID)
-		if derr != nil {
-			failChild(fmt.Errorf("decode initial database history override: %w", derr))
-		}
-		initialDBHistory = opt.Some(dh)
-	}
-	testport.SetInitialDatabaseHistory(initialDBHistory)
 	var hold <-chan struct{}
 	if spec.HoldSteps {
 		if !testport.Enabled {

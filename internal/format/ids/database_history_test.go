@@ -72,9 +72,12 @@ func TestDatabaseHistoryConstructorsAndValidation(t *testing.T) {
 		if _, err := ids.ParseHistoryID(bad); err == nil {
 			t.Errorf("ParseHistoryID(%q) succeeded, want error", bad)
 		}
-		var badID ids.HistoryID
+		badID := hid
 		if err := badID.UnmarshalText([]byte(bad)); err == nil {
 			t.Errorf("UnmarshalText(%q) succeeded, want error", bad)
+		}
+		if badID != hid {
+			t.Errorf("UnmarshalText(%q) changed the receiver to %v, want %v", bad, badID, hid)
 		}
 	}
 

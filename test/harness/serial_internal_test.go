@@ -14,7 +14,6 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -351,7 +350,7 @@ func TestCheckSerialHTTPJSONExecuteTxPageWalk(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
 		return sendAll(Context(t), addr, history.EntryHTTPJSON, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
@@ -415,7 +414,7 @@ func TestCheckSerialConcurrentShiftExecuteTxPageToken(t *testing.T) {
 			dataDir := filepath.Join(dir, "data")
 			rec := &recorder{}
 			var seedTok, execStep0Tok string
-			stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), opt.None[ids.DatabaseHistory](), func(addr string) error {
+			stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
 				c, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 				if err != nil {
 					return err

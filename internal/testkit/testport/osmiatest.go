@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -110,9 +109,6 @@ var (
 	// historyPoolCap overrides CommitHistory Pool's node-wide byte cap and
 	// disables the member segment floor when > 0.
 	historyPoolCap int64
-	// initialDatabaseHistory overrides the DatabaseHistory written to Meta on
-	// an empty data directory when set.
-	initialDatabaseHistory opt.Val[ids.DatabaseHistory]
 	// dmlChunkRows overrides DML and table TTL chunk-row limits when > 0.
 	dmlChunkRows int64
 	// released is true after the control connection ended. Then no stall
@@ -575,22 +571,6 @@ func SetHistoryPoolCap(bytes int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	historyPoolCap = bytes
-}
-
-// InitialDatabaseHistory returns the configured DatabaseHistory override for
-// an empty data directory, or None when unset.
-func InitialDatabaseHistory() opt.Val[ids.DatabaseHistory] {
-	mu.Lock()
-	defer mu.Unlock()
-	return initialDatabaseHistory
-}
-
-// SetInitialDatabaseHistory sets the DatabaseHistory override used when
-// initializing an empty data directory (None restores random generation).
-func SetInitialDatabaseHistory(h opt.Val[ids.DatabaseHistory]) {
-	mu.Lock()
-	defer mu.Unlock()
-	initialDatabaseHistory = h
 }
 
 // DMLChunkRows returns the configured override when positive, small when

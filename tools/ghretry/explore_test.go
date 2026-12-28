@@ -1,6 +1,7 @@
 package ghretry
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -970,4 +971,91 @@ func TestPartActionAgainExcludesDeadlineRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The part action gives each unit the time left until the deadline of the
+// runner. A unit after that deadline still runs stress, with a budget and a
+// deadline of 0s, and only stress writes the file of the failures.
+func TestPartActionGivesEachUnitTheTimeLeft(t *testing.T) {
+	actionPath := filepath.Join("..", "..", ".github", "actions", "part", "action.yml")
+	step := runBlock(t, actionPath, "")
+	_, rest, ok := strings.Cut(step, "# to_seconds parses")
+	if !ok {
+		t.Fatalf("%s has no function to_seconds", actionPath)
+	}
+	functions, _, ok := strings.Cut(rest, "# unit runs one command line")
+	if !ok {
+		t.Fatalf("%s has no end of the function run_stress", actionPath)
+	}
+	functions = "# to_seconds parses" + functions
+
+	t.Run("run_stress", func(t *testing.T) {
+		f := newFake(t, "", "")
+		temp := t.TempDir()
+		out := t.TempDir()
+		fakeStress := "#!/usr/bin/env bash\necho \"$*\" >> \"$RUNNER_TEMP/calls\"\n"
+		if err := os.WriteFile(filepath.Join(temp, "stress"), []byte(fakeStress), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// The script replaces now_ms with a clock that it sets. The step
+		// reads it first when the runner starts.
+		start := "deadline_start_ms=$(now_ms)"
+		if strings.Count(functions, start) != 1 {
+			t.Fatalf("%s does not read the start of the runner once", actionPath)
+		}
+		script := "errors=0\nclock_ms=5000\n" +
+			strings.Replace(functions, start, "now_ms() { echo \"$clock_ms\"; }\n"+start, 1) +
+			"run_stress 1 1m ./a\n" +
+			"clock_ms=95000\nrun_stress 2 10m ./b\n" +
+			"clock_ms=604001\nrun_stress 3 1m ./c\n" +
+			"clock_ms=705000\nrun_stress 4 1m ./d\n" +
+			"echo \"errors=$errors\"\n"
+		code, stdout, stderr := f.bash(t, script,
+			"RUNNER_TEMP="+temp, "DEADLINE=10m", "STALL=2m", "out="+out, "output="+filepath.Join(temp, "output.txt"))
+		if code != 0 || stdout != "errors=0\n" {
+			t.Fatalf("exit code %d, stdout %q; want 0 and no error of stress; stderr:\n%s", code, stdout, stderr)
+		}
+		call := func(id, budget, deadline, pkg string) string {
+			return fmt.Sprintf("-budget %s -deadline %s -stall 2m -failures %s/%s.failures -times %s/%s.times -- %s\n",
+				budget, deadline, out, id, out, id, pkg)
+		}
+		want := call("1", "1m", "600s", "./a") +
+			call("2", "510s", "510s", "./b") +
+			call("3", "0s", "0s", "./c") +
+			call("4", "0s", "0s", "./d")
+		if got := readFile(t, filepath.Join(temp, "calls")); got != want {
+			t.Errorf("calls of stress\n%s\nwant\n%s", got, want)
+		}
+		entries, err := os.ReadDir(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("the step wrote %v, want only stress to write result files", entries)
+		}
+	})
+
+	t.Run("to_seconds", func(t *testing.T) {
+		// An empty want says that to_seconds rejects the duration.
+		for _, c := range []struct{ duration, want string }{
+			{"35m", "2100"},
+			{"1h", "3600"},
+			{"1h2m3s", "3723"},
+			{"08m", "480"},
+			{"0s", ""},
+			{"1.5s", ""},
+			{"90", ""},
+			{"", ""},
+		} {
+			f := newFake(t, "", "")
+			code, stdout, stderr := f.bash(t, functions+"to_seconds \"$D\"\n", "DEADLINE=10m", "D="+c.duration)
+			want, wantCode := "", 1
+			if c.want != "" {
+				want, wantCode = c.want+"\n", 0
+			}
+			if code != wantCode || stdout != want {
+				t.Errorf("to_seconds %q: exit code %d, stdout %q; want %d and %q; stderr:\n%s", c.duration, code, stdout, wantCode, want, stderr)
+			}
+		}
+	})
 }

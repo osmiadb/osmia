@@ -42,11 +42,14 @@ type event struct {
 
 // pass is one run of "go test".
 type pass struct {
-	n     int
-	out   io.Writer
-	log   io.Writer
-	stall time.Duration
-	res   *results
+	n        int
+	out      io.Writer
+	log      io.Writer
+	stall    time.Duration
+	deadline time.Time
+	res      *results
+	// flush persists res after a failure, stop, deadline, or package end.
+	flush func() error
 	// pkgs are the packages that started and did not end.
 	pkgs map[string]*pkgRun
 	// stopped says that stress stopped the pass. After the stop, the pass
@@ -56,7 +59,7 @@ type pass struct {
 	ran bool
 	// failed says that the pass named a failure.
 	failed bool
-	// err is the first error of a write to out or log.
+	// err is the first error of a write to out, log, or results.
 	err error
 }
 
@@ -119,9 +122,19 @@ func (p *pass) run(e env, args []string) (string, error) {
 		}
 	}()
 	c := clock.Real{}
-	var stall, kill clock.Timer
-	var stallC, killC <-chan time.Time
+	var stall, deadline, kill clock.Timer
+	var stallC, deadlineC, killC <-chan time.Time
 	var signalErr error
+	now := c.Now()
+	if left := p.deadline.Sub(now); left <= 0 {
+		p.stopDeadline(now)
+		signalErr = errors.Join(signalErr, proc.quit())
+		kill = clock.NewTimer(c, killDelay)
+		killC = kill.C()
+	} else {
+		deadline = clock.NewTimer(c, left)
+		deadlineC = deadline.C()
+	}
 	for open := true; open; {
 		select {
 		case b, ok := <-lines:
@@ -145,7 +158,21 @@ func (p *pass) run(e env, args []string) (string, error) {
 				stallC = stall.C()
 				break
 			}
+			if deadline != nil {
+				deadline.Stop()
+				deadline, deadlineC = nil, nil
+			}
 			p.stop(now)
+			signalErr = errors.Join(signalErr, proc.quit())
+			kill = clock.NewTimer(c, killDelay)
+			killC = kill.C()
+		case now := <-deadlineC:
+			deadline, deadlineC = nil, nil
+			if stall != nil {
+				stall.Stop()
+				stall, stallC = nil, nil
+			}
+			p.stopDeadline(now)
 			signalErr = errors.Join(signalErr, proc.quit())
 			kill = clock.NewTimer(c, killDelay)
 			killC = kill.C()
@@ -154,7 +181,7 @@ func (p *pass) run(e env, args []string) (string, error) {
 			signalErr = errors.Join(signalErr, proc.kill())
 		}
 	}
-	for _, t := range []clock.Timer{stall, kill} {
+	for _, t := range []clock.Timer{stall, deadline, kill} {
 		if t != nil {
 			t.Stop()
 		}
@@ -286,8 +313,9 @@ func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 		}
 	}
 	pkg.held = append(pkg.held, block...)
-	if !strings.Contains(ev.Test, "/") {
+	if !strings.Contains(ev.Test, "/") && !p.stopped {
 		p.name(pkg, ev.Test, kindFailed)
+		p.flushResults()
 	}
 }
 
@@ -301,6 +329,7 @@ func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 	delete(p.pkgs, pkg.name)
 	if action != "fail" {
 		p.write(pkg.summary)
+		p.flushResults()
 		return
 	}
 	for _, line := range pkg.held {
@@ -320,28 +349,36 @@ func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 	p.write(pkg.summary)
 	leaves := pkg.running(true)
 	if pkg.timedOut {
-		if !p.stopped {
-			p.logDeadline(pkg, leaves, now)
-		}
-		failed := slices.Sorted(maps.Keys(pkg.subFailed))
-		for _, test := range failed {
+		p.recordDeadline(pkg, leaves, now)
+	} else {
+		for _, test := range topLevels(leaves) {
 			p.name(pkg, test, kindFailed)
 		}
-		for _, test := range topLevels(leaves) {
-			if !pkg.subFailed[test] {
-				p.name(pkg, test, kindDeadline)
-			}
+		if !pkg.named {
+			p.name(pkg, noTest, kindPackage)
 		}
-		if len(failed) == 0 && len(leaves) == 0 {
-			p.name(pkg, noTest, kindDeadline)
-		}
-		return
 	}
-	for _, test := range topLevels(leaves) {
+	p.flushResults()
+}
+
+// recordDeadline logs pkg's deadline summary when the pass is not stopped,
+// preserves top-level tests with failing subtests as failed, and records
+// other running top-level tests (or "-" if neither exists) as deadline.
+func (p *pass) recordDeadline(pkg *pkgRun, leaves []string, now time.Time) {
+	if !p.stopped {
+		p.logDeadline(pkg, leaves, now)
+	}
+	failed := slices.Sorted(maps.Keys(pkg.subFailed))
+	for _, test := range failed {
 		p.name(pkg, test, kindFailed)
 	}
-	if !pkg.named {
-		p.name(pkg, noTest, kindPackage)
+	for _, test := range topLevels(leaves) {
+		if !pkg.subFailed[test] {
+			p.name(pkg, test, kindDeadline)
+		}
+	}
+	if len(failed) == 0 && len(leaves) == 0 {
+		p.name(pkg, noTest, kindDeadline)
 	}
 }
 
@@ -421,6 +458,29 @@ func (p *pass) stop(now time.Time) {
 		}
 	}
 	p.stopped = true
+	p.flushResults()
+}
+
+// stopDeadline stops the pass at now when its wall-clock deadline expires,
+// records each running package as deadline (preserving failing subtests as
+// failed), and flushes results before signaling go.
+func (p *pass) stopDeadline(now time.Time) {
+	names := slices.Sorted(maps.Keys(p.pkgs))
+	if len(names) == 0 {
+		p.logf("stress: pass %d: reached pass deadline with no running package; stopping the pass\n", p.n)
+		p.failed = true
+		p.res.fail(noTest, noTest, kindDeadline)
+		p.stopped = true
+		p.flushResults()
+		return
+	}
+	p.logf("stress: pass %d: reached pass deadline; stopping the pass\n", p.n)
+	for _, name := range names {
+		pkg := p.pkgs[name]
+		p.recordDeadline(pkg, pkg.running(true), now)
+	}
+	p.stopped = true
+	p.flushResults()
 }
 
 // name names the test of pkg in a failure of kind. After a stop, it names
@@ -455,5 +515,11 @@ func (p *pass) write(s string) {
 func (p *pass) logf(format string, args ...any) {
 	if p.err == nil {
 		_, p.err = fmt.Fprintf(p.log, format, args...)
+	}
+}
+
+func (p *pass) flushResults() {
+	if err := p.flush(); err != nil && p.err == nil {
+		p.err = err
 	}
 }

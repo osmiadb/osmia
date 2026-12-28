@@ -30,7 +30,7 @@ inputs:
     description: The budget of stress. A budget of 1s runs one pass. A fuzz runner fuzzes each of its targets for an equal share of it.
     required: true
   deadline:
-    description: The deadline of stress, for each command line.
+    description: The deadline of the runner across all stress invocations.
     required: true
   run:
     description: A regular expression that replaces the -run of each command line, and selects the fuzz targets. Empty keeps each command line's own.
@@ -99,14 +99,82 @@ runs:
         n=0
         errors=0
 
-        # run_stress runs stress once. Its first argument names the files
-        # of the failures and of the times, its second is the budget, and
-        # the others go to go test. stress exits with 1 when a test failed
-        # and with 2 when it could not run go test.
+        # to_seconds parses a positive duration composed of h, m, and s units.
+        to_seconds() {
+          local rest=$1 total=0 num unit
+          if [ -z "$rest" ]; then
+            return 1
+          fi
+          while [ -n "$rest" ]; do
+            if [[ "$rest" =~ ^([0-9]+)([hms])(.*)$ ]]; then
+              num=${BASH_REMATCH[1]}
+              unit=${BASH_REMATCH[2]}
+              rest=${BASH_REMATCH[3]}
+              case "$unit" in
+                h) total=$((total + 10#$num * 3600)) ;;
+                m) total=$((total + 10#$num * 60)) ;;
+                s) total=$((total + 10#$num)) ;;
+              esac
+            else
+              return 1
+            fi
+          done
+          if [ "$total" -lt 1 ]; then
+            return 1
+          fi
+          printf '%s\n' "$total"
+        }
+
+        # now_ms returns a monotonic millisecond timestamp on Linux, falling
+        # back to bash SECONDS elsewhere.
+        now_ms() {
+          local up sec frac
+          if [ -r /proc/uptime ]; then
+            read -r up _ < /proc/uptime
+            sec=${up%%.*}
+            frac=${up#*.}
+            frac=${frac:0:2}
+            while [ "${#frac}" -lt 2 ]; do
+              frac="${frac}0"
+            done
+            printf '%s\n' $((sec * 1000 + 10#$frac * 10))
+          else
+            printf '%s\n' $((SECONDS * 1000))
+          fi
+        }
+
+        deadline_seconds=$(to_seconds "$DEADLINE") || {
+          echo "the deadline $DEADLINE is not a positive duration in hours (h), minutes (m), or seconds (s)"
+          exit 1
+        }
+        deadline_start_ms=$(now_ms)
+
+        # run_stress runs stress once within the runner's remaining deadline.
+        # Its first argument names the files of the failures and of the times,
+        # its second is the budget, and the others go to go test. stress exits
+        # with 1 when a test failed and with 2 when it could not run go test.
         run_stress() {
-          local id=$1 b=$2 code=0
+          local id=$1 b=$2 code=0 now elapsed_ms remaining_ms remaining b_sec b_arg
           shift 2
-          "$RUNNER_TEMP/stress" -budget "$b" -deadline "$DEADLINE" -stall "$STALL" \
+          now=$(now_ms)
+          elapsed_ms=$((now - deadline_start_ms))
+          remaining_ms=$((deadline_seconds * 1000 - elapsed_ms))
+          remaining=$((remaining_ms / 1000))
+          # With less than a second left, stress gets a budget and a
+          # deadline of 0s: it starts no pass and records the deadline.
+          if [ "$remaining" -lt 0 ]; then
+            remaining=0
+          fi
+          b_sec=$(to_seconds "$b") || {
+            printf 'stress: invalid budget %s for unit %s\n' "$b" "$id" | tee -a "$output"
+            errors=$((errors + 1))
+            return
+          }
+          b_arg=$b
+          if [ "$b_sec" -gt "$remaining" ]; then
+            b_arg="${remaining}s"
+          fi
+          "$RUNNER_TEMP/stress" -budget "$b_arg" -deadline "${remaining}s" -stall "$STALL" \
             -failures "$out/$id.failures" -times "$out/$id.times" -- "$@" 2>&1 | tee -a "$output" || code=$?
           if [ "$code" -gt 1 ]; then
             errors=$((errors + 1))
@@ -194,36 +262,45 @@ runs:
         # 1,4), in a random order: a pass with -count=5 runs each test 10
         # times in one process.
         case "$PART" in
-          # The package tests with the race detector run in six parts:
-          # internal/storage, internal/adjudicator, tools,
+          # The package tests with the race detector run in seven parts:
+          # internal/storage, internal/node with
+          # internal/node/internal/streamupkeep, internal/adjudicator, tools,
           # internal/queryprocessor with internal/queryprocessor/sql/exec
           # and test/querygen, and test/sdkcontract each have a part, and
           # units runs the other packages. Each of these parts has a test
           # binary that takes long with the race detector: with -count=5,
-          # internal/storage/kv/internal/engine took 1,197 seconds of a pass
-          # and tools/defgen 807 seconds, one run of internal/adjudicator
-          # took 830 seconds, with four CPUs,
-          # internal/queryprocessor/sql/exec took 891 seconds beside
-          # internal/node, and with -count=5 and -cpu 1,4,
+          # internal/storage/kv/internal/engine took 1,197 seconds of a pass,
+          # internal/node and internal/node/internal/streamupkeep each hit
+          # 25 minutes, tools/defgen took 807 seconds, tools/archcheck hit
+          # 25 minutes, one run of internal/adjudicator took 830 seconds,
+          # with four CPUs internal/queryprocessor/sql/exec took 891 seconds
+          # beside internal/node, and with -count=5 and -cpu 1,4
           # test/sdkcontract took 366 to 410 seconds locally on 24 cores
           # (about 6.5 minutes on 4 pinned CPUs) as it spawns osmia
           # --in-memory and osmia-sdk-testserver child processes across all
           # suites. So a pass runs the tests of internal/storage 3 times
-          # with each -cpu, those of internal/adjudicator,
-          # internal/queryprocessor, internal/queryprocessor/sql/exec, and
-          # test/querygen once (three tests of internal/queryprocessor hold
-          # 64 MiB or more to check the limit statement_memory), and
-          # test/sdkcontract 5 times with each -cpu in its own part.
+          # with each -cpu, those of internal/node,
+          # internal/node/internal/streamupkeep, internal/adjudicator,
+          # tools/archcheck, internal/queryprocessor,
+          # internal/queryprocessor/sql/exec, and test/querygen once (three
+          # tests of internal/queryprocessor hold 64 MiB or more to check
+          # the limit statement_memory), the other packages of tools twice,
+          # and test/sdkcontract 5 times with each -cpu in its own part.
           units)
-            list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/internal/queryprocessor/sql/exec$' -e '/test/querygen$' -e '/test/sdkcontract$')
+            list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/node$' -e '/internal/node/internal/streamupkeep$' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/internal/queryprocessor/sql/exec$' -e '/test/querygen$' -e '/test/sdkcontract$')
             mapfile -t packages <<< "$list"
             unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- "${packages[@]}" ;;
           units-storage)
             unit -cpu 1,4 -shuffle=on -race -count=3 -tags osmiatest -- ./internal/storage/... ;;
+          units-node)
+            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/node ./internal/node/internal/streamupkeep ;;
           units-adjudicator)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/adjudicator ;;
           units-tools)
-            unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./tools/... ;;
+            list=$(go list -tags osmiatest ./tools/... | grep -v -e '/tools/archcheck$')
+            mapfile -t packages <<< "$list"
+            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./tools/archcheck
+            unit -cpu 1,4 -shuffle=on -race -count=2 -tags osmiatest -- "${packages[@]}" ;;
           units-query)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./internal/queryprocessor/sql/exec ./test/querygen ;;
           units-sdkcontract)
@@ -439,13 +516,10 @@ runs:
                 printf '%s\t%s\n' "$pkg" "$target"
               fi
             done > "$mine"
-            case "$BUDGET" in
-              *m) seconds=$(( ${BUDGET%m} * 60 )) ;;
-              *s) seconds=${BUDGET%s} ;;
-              *)
-                echo "the budget $BUDGET of the part fuzz is not in minutes (m) or seconds (s)"
-                exit 1 ;;
-            esac
+            seconds=$(to_seconds "$BUDGET") || {
+              echo "the budget $BUDGET of the part fuzz is not a positive duration in hours (h), minutes (m), or seconds (s)"
+              exit 1
+            }
             count=$(wc -l < "$mine")
             if [ "$count" -gt 0 ]; then
               fuzztime="$(( seconds / count > 0 ? seconds / count : 1 ))s"

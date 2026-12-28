@@ -14,10 +14,19 @@
 // pass at once. It starts each later pass only when the time since its own
 // start, with the longest pass so far, is within the budget. Each pass gets
 // the time left until the deadline as its -timeout, so the arguments set no
-// -timeout. The -timeout ends a test binary that still runs at the
-// deadline. It is a limit for a broken stress, and not the way a hang ends.
+// -timeout. stress also enforces a pass-level wall-clock timer for the time
+// left until the deadline, covering all packages of the pass together. When
+// that timer expires, stress stops the pass with SIGQUIT and SIGKILL one
+// minute later, records each running package as deadline (or "-" if no
+// package runs) while keeping any test with a failing subtest in its current
+// run as failed, flushes the result files, and reports the pass as stopped.
 // A pass in which no test starts is the last pass: each pass runs the same
 // tests, so a later pass would start none either.
+//
+// A caller whose own deadline has passed gives -budget 0s and -deadline 0s,
+// both set on the command line. stress then starts no pass, records the
+// deadline with "-" for both the package name and the test name, and exits
+// with 1. So only stress writes the lines of the result files.
 //
 // # A stop on no progress
 //
@@ -55,9 +64,14 @@
 //   - failed: the test failed, or its test binary ended while it ran without
 //     hitting its -timeout.
 //   - stopped: stress stopped the pass while the test ran with no event.
-//   - deadline: the test binary hit its -timeout while the test ran. A
-//     package that hit its -timeout while no test of it ran has the test
-//     name "-". Any test that failed before the timeout stays failed.
+//   - deadline: the test binary hit its -timeout while the test ran,
+//     stress stopped the pass when its wall-clock deadline expired, or the
+//     deadline of the caller had passed before any pass ran (-budget 0s and
+//     -deadline 0s). A package that hit its -timeout or deadline while no
+//     test of it ran has the test name "-". When the pass deadline expires
+//     while no package runs, or the deadline of the caller had passed before
+//     any pass ran, both the package name and the test name are "-". Any
+//     test that failed before the timeout or deadline stays failed.
 //   - package: the package failed, and no test of it failed or ran at the
 //     end: it did not build, or its test binary failed outside a test. The
 //     name of the test is "-". A package that stress stopped while no test
@@ -69,14 +83,17 @@
 // that ended, and their total time and their longest time, in seconds.
 //
 // The lines of both files are sorted, and the files have no header. stress
-// writes them after the last pass, when its exit code is 0 or 1.
+// writes each file atomically through a sibling temporary file and rename. It
+// flushes both files when each package ends, immediately when a failure, stall
+// stop, or deadline is recorded, and again after the last pass.
 //
 // # Exit code
 //
-// The exit code is 0 when nothing failed, 1 when a test or a package failed
-// or a pass was stopped, and 2 when stress could not run "go test": go did
-// not start, ended on a signal that stress did not send, or exited with an
-// error and named no failure.
+// The exit code is 0 when nothing failed, 1 when a test or a package failed,
+// a pass was stopped, or the deadline of the caller had passed before any
+// pass ran (-budget 0s and -deadline 0s), and 2 when stress could not run
+// "go test": go did not start, ended on a signal that stress did not send,
+// or exited with an error and named no failure.
 //
 // go and the processes that it starts run in a process group of their own.
 // So a signal that the terminal or CI sends to stress does not reach them.
@@ -129,15 +146,33 @@ func run(args []string, stdout, stderr io.Writer, e env) int {
 	c := clock.Real{}
 	res := newResults()
 	start := c.Now()
+	deadline := start.Add(cfg.deadline)
+	// parse accepts a deadline of 0 only when the deadline of the caller
+	// has passed. The loop then starts no pass.
+	if cfg.deadline == 0 {
+		res.fail(noTest, noTest, kindDeadline)
+		if _, err := fmt.Fprintln(stderr, "stress: the deadline has passed, so no pass starts"); err != nil {
+			return fail(stderr, err)
+		}
+	}
 	begin := start
 	var longest time.Duration
 	for n := 1; ; n++ {
-		left := (cfg.deadline - begin.Sub(start)).Truncate(time.Second)
+		left := deadline.Sub(begin).Truncate(time.Second)
 		// A -timeout of 0 has no limit, so a pass needs at least a second.
 		if left < time.Second {
 			break
 		}
-		p := &pass{n: n, out: stdout, log: stderr, stall: cfg.stall, res: res, pkgs: map[string]*pkgRun{}}
+		p := &pass{
+			n:        n,
+			out:      stdout,
+			log:      stderr,
+			stall:    cfg.stall,
+			deadline: deadline,
+			res:      res,
+			flush:    func() error { return res.write(cfg.failures, cfg.times) },
+			pkgs:     map[string]*pkgRun{},
+		}
 		result, err := p.run(e, append([]string{"test", "-json", "-timeout=" + left.String()}, cfg.testArgs...))
 		if err != nil {
 			return fail(stderr, err)
@@ -183,12 +218,19 @@ func parse(args []string) (config, error) {
 		return config{}, fmt.Errorf("%w: %w", usage, err)
 	}
 	cfg.testArgs = fs.Args()
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	// Both flags are 0 when they are not set, so only flags that are set
+	// say that the deadline of the caller has passed.
+	passed := set["budget"] && set["deadline"] && cfg.budget == 0 && cfg.deadline == 0
 	switch {
-	case cfg.budget <= 0:
+	case cfg.budget <= 0 && !passed:
 		return config{}, fmt.Errorf("%w: the budget is %s, and it must be more than 0", usage, cfg.budget)
+	case !set["deadline"]:
+		return config{}, fmt.Errorf("%w: no deadline", usage)
 	case cfg.deadline < cfg.budget:
 		return config{}, fmt.Errorf("%w: the deadline %s is before the end of the budget %s", usage, cfg.deadline, cfg.budget)
-	case cfg.deadline < time.Second:
+	case cfg.deadline < time.Second && !passed:
 		return config{}, fmt.Errorf("%w: the deadline is %s, and the timeout of a pass must be at least 1s", usage, cfg.deadline)
 	case cfg.stall <= 0:
 		return config{}, fmt.Errorf("%w: the stall is %s, and it must be more than 0", usage, cfg.stall)

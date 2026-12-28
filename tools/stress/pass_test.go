@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -605,4 +610,208 @@ func TestPausedSiblingSubtestDoesNotHideSubtestFailureOnTimeout(t *testing.T) {
 			checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\n")
 		})
 	})
+}
+
+// checkDirEntries checks that dir contains exactly the sorted file names in want.
+func checkDirEntries(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("dir %s entries %q, want %q", dir, got, want)
+	}
+}
+
+func TestMidPassAbortPersistsFailuresAndTimesAtomically(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, steps: []step{
+			{line: ev("start", "p/a", "")},
+			{line: ev("run", "p/a", "TestB")},
+			{line: ended("fail", "p/a", "TestB", 1.5)},
+			{line: ev("run", "p/a", "TestA")},
+			{line: ended("fail", "p/a", "TestA", 0.5)},
+			{line: ev("run", "p/a", "TestOK")},
+			{line: ended("pass", "p/a", "TestOK", 0.25)},
+			{line: frame("p/a", "", "FAIL\tp/a\t2.250s\n")},
+			{line: ended("fail", "p/a", "", 2.25)},
+			{line: ev("start", "p/b", "")},
+			{line: ev("run", "p/b", "TestHang")},
+			{err: io.ErrUnexpectedEOF},
+		}}
+		dir := t.TempDir()
+		failures, times := filepath.Join(dir, "failures.tsv"), filepath.Join(dir, "times.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=1m", "-deadline=2m", "-failures", failures, "-times", times, "--", "./p/...")
+		if code != exitError {
+			t.Errorf("code %d, stderr %q; want %d", code, stderr, exitError)
+		}
+		wantFailures := "p/a\tTestA\tfailed\t1\np/a\tTestB\tfailed\t1\np/b\tTestHang\tfailed\t1\n"
+		if got := readFile(t, failures); got != wantFailures {
+			t.Errorf("failures\n%s\nwant\n%s", got, wantFailures)
+		}
+		wantTimes := "p/a\tTestA\t1\t0.500\t0.500\np/a\tTestB\t1\t1.500\t1.500\np/a\tTestOK\t1\t0.250\t0.250\n"
+		if got := readFile(t, times); got != wantTimes {
+			t.Errorf("times\n%s\nwant\n%s", got, wantTimes)
+		}
+		checkDirEntries(t, dir, "failures.tsv", "times.tsv")
+	})
+}
+
+func TestIncrementalFlushBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	failures, times := filepath.Join(dir, "failures.tsv"), filepath.Join(dir, "times.tsv")
+	res := newResults()
+	flushes := 0
+	p := &pass{
+		n:     1,
+		out:   io.Discard,
+		log:   io.Discard,
+		stall: time.Minute,
+		res:   res,
+		flush: func() error {
+			flushes++
+			return res.write(failures, times)
+		},
+		pkgs: map[string]*pkgRun{},
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// A top-level test failure flushes immediately before its package ends.
+	p.handle([]byte(ev("start", "p/a", "")), now)
+	p.handle([]byte(ev("run", "p/a", "TestZ")), now)
+	p.handle([]byte(ended("fail", "p/a", "TestZ", 1)), now)
+	if flushes != 1 {
+		t.Errorf("flushes after top-level failure = %d, want 1", flushes)
+	}
+	if got, want := readFile(t, failures), "p/a\tTestZ\tfailed\t1\n"; got != want {
+		t.Errorf("failures before package end = %q, want %q", got, want)
+	}
+
+	// A passing test does not flush; package completion flushes its times.
+	p.handle([]byte(ev("start", "p/b", "")), now)
+	p.handle([]byte(ev("run", "p/b", "TestOK")), now)
+	p.handle([]byte(ended("pass", "p/b", "TestOK", 0.25)), now)
+	if flushes != 1 {
+		t.Errorf("flushes after passing test = %d, want 1", flushes)
+	}
+	p.handle([]byte(ended("pass", "p/b", "", 0.25)), now)
+	if flushes != 2 {
+		t.Errorf("flushes after passing package = %d, want 2", flushes)
+	}
+	if got := readFile(t, times); !strings.Contains(got, "p/b\tTestOK\t1\t0.250\t0.250\n") {
+		t.Errorf("times after passing package = %q, want p/b TestOK", got)
+	}
+
+	// A failing package without a named test flushes immediately on package end.
+	p.handle([]byte(ev("start", "p/c", "")), now)
+	p.handle([]byte(ended("fail", "p/c", "", 0)), now)
+	if flushes != 3 {
+		t.Errorf("flushes after failing package = %d, want 3", flushes)
+	}
+	if got := readFile(t, failures); !strings.Contains(got, "p/c\t-\tpackage\t1\n") {
+		t.Errorf("failures after failing package = %q, want p/c package failure", got)
+	}
+
+	// A stall stop flushes immediately before package teardown.
+	p.handle([]byte(ev("start", "p/d", "")), now)
+	p.handle([]byte(ev("run", "p/d", "TestStall")), now)
+	p.stop(now.Add(2 * time.Minute))
+	if flushes != 4 {
+		t.Errorf("flushes after stall stop = %d, want 4", flushes)
+	}
+	if got := readFile(t, failures); !strings.Contains(got, "p/d\tTestStall\tstopped\t1\n") {
+		t.Errorf("failures after stall stop = %q, want p/d stopped", got)
+	}
+
+	// A deadline stop flushes immediately before package teardown.
+	p.stopped = false
+	p.pkgs = map[string]*pkgRun{}
+	p.handle([]byte(ev("start", "p/e", "")), now)
+	p.handle([]byte(ev("run", "p/e", "TestLate")), now)
+	p.stopDeadline(now.Add(3 * time.Minute))
+	if flushes != 5 {
+		t.Errorf("flushes after deadline stop = %d, want 5", flushes)
+	}
+	if got := readFile(t, failures); !strings.Contains(got, "p/e\tTestLate\tdeadline\t1\n") {
+		t.Errorf("failures after deadline stop = %q, want p/e deadline", got)
+	}
+	// A package that hits Go's -timeout flushes immediately on package end.
+	p.stopped = false
+	p.pkgs = map[string]*pkgRun{}
+	p.handle([]byte(ev("start", "p/t", "")), now)
+	p.handle([]byte(ev("run", "p/t", "TestTimeout")), now)
+	p.handle([]byte(out("p/t", "", "panic: test timed out after 1m0s\n")), now)
+	p.handle([]byte(ended("fail", "p/t", "", 60)), now)
+	if flushes != 6 {
+		t.Errorf("flushes after timed-out package = %d, want 6", flushes)
+	}
+	if got := readFile(t, failures); !strings.Contains(got, "p/t\tTestTimeout\tdeadline\t1\n") {
+		t.Errorf("failures after timed-out package = %q, want p/t deadline", got)
+	}
+	checkDirEntries(t, dir, "failures.tsv", "times.tsv")
+}
+
+func TestFlushErrorPropagatesFromPassRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sentinel := errors.New("flush failed")
+		g := passTaking(time.Second, true)
+		var outBuf, logBuf bytes.Buffer
+		p := &pass{
+			n:        1,
+			out:      &outBuf,
+			log:      &logBuf,
+			stall:    time.Minute,
+			deadline: clock.Real{}.Now().Add(time.Minute),
+			res:      newResults(),
+			flush:    func() error { return sentinel },
+			pkgs:     map[string]*pkgRun{},
+		}
+		_, err := p.run(&fakeEnv{runs: []*fakeGo{g}}, []string{"test", "-json", "-timeout=1m", "./p"})
+		if !errors.Is(err, sentinel) {
+			t.Errorf("err = %v, want %v", err, sentinel)
+		}
+	})
+}
+
+func TestWriteLinesAtomicAndCleansUpTempFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "failures.tsv")
+	if err := writeLines(path, []string{"b\n", "a\n"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readFile(t, path), "a\nb\n"; got != want {
+		t.Errorf("first write = %q, want %q", got, want)
+	}
+	if err := writeLines(path, []string{"c\n"}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Errorf("overwrite modified %s in place instead of replacing it by rename", path)
+	}
+	if got, want := readFile(t, path), "c\n"; got != want {
+		t.Errorf("overwrite = %q, want %q", got, want)
+	}
+	// Renaming a temporary file over an existing directory fails after CreateTemp,
+	// Write, Flush, and Close; the temporary file must be removed.
+	targetDir := filepath.Join(dir, "occupied")
+	if err := os.Mkdir(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLines(targetDir, []string{"x\n"}); err == nil {
+		t.Fatal("writeLines on directory succeeded, want error")
+	}
+	checkDirEntries(t, dir, "failures.tsv", "occupied")
 }

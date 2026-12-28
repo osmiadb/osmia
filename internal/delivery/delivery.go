@@ -37,6 +37,10 @@ const TickManual = logentry.TickManual
 // maxDeliverBatch is the most events of one request of the deliveries.
 const maxDeliverBatch = 256
 
+// deliveryRetryInterval is the delay before a shard dispatcher retries after
+// a transient *dberr.Error other than DISK_FULL.
+const deliveryRetryInterval = 10 * time.Millisecond
+
 // latestTimestampMicros is the last instant of TIMESTAMP, in microseconds
 // since the Unix epoch: 9999-12-31 23:59:59.999999 UTC.
 const latestTimestampMicros ids.EpochMicros = 253402300799999999
@@ -168,7 +172,9 @@ func (s *Service) WakeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sub := range s.all() {
-		sub.task.Wake()
+		for _, task := range sub.tasks {
+			task.Wake()
+		}
 	}
 }
 
@@ -295,9 +301,13 @@ func (s *Service) Ready(shardID ids.ShardID, consumers []ids.ObjectID) {
 	defer s.mu.Unlock()
 	for _, id := range consumers {
 		for _, sub := range s.subs[id] {
+			task, ok := sub.tasks[shardID]
+			if !ok {
+				continue
+			}
 			sub.ready[shardID] = true
 			sub.signals[shardID]++
-			sub.task.Wake()
+			task.Wake()
 		}
 	}
 }
@@ -403,7 +413,9 @@ func (s *Service) remove(sub *subscription) {
 	if len(byKey) == 0 {
 		delete(s.subs, sub.id)
 	}
-	sub.task.Retire()
+	for _, task := range sub.tasks {
+		task.Retire()
+	}
 }
 
 func (s *Service) newWorker(onEvict func(error)) *Worker {
@@ -411,11 +423,15 @@ func (s *Service) newWorker(onEvict func(error)) *Worker {
 }
 
 // attach adds w to the subscription of (id, kind, schema, object) on stream
-// for the tenant tn, or for every tenant with the zero Key, and registers its
-// dispatcher when it has none. It rejects attachment when w was already failed
-// before attach acquired s.mu. After the service stopped, w is marked closed.
-func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, maxDeliver uint64) error {
-	dataShards := s.shards.DataShards()
+// for the tenant tn, or for every tenant with the zero Key, and registers one
+// dispatcher task per shard that can hold its events when it has none. It
+// rejects attachment when w was already failed before attach acquired s.mu.
+// After the service stopped, w is marked closed.
+func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, hasTenant bool, maxDeliver uint64) error {
+	shards, err := s.eventShards(tn, kind == catalog.KindSchedule, hasTenant)
+	if err != nil {
+		return err
+	}
 	name := nameIdent.String()
 	k := subKey{schema: schema, object: object, tenant: tn}
 	info := SubscribeInfo{Target: name, MaxDeliver: maxDeliver}
@@ -443,10 +459,20 @@ func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, k
 			name:      name,
 			nameIdent: nameIdent,
 			tenant:    tn,
-			ready:     map[ids.ShardID]bool{},
-			signals:   map[ids.ShardID]uint64{},
+			hasTenant: hasTenant,
+			tasks:     make(map[ids.ShardID]background.Member, len(shards)),
+			ready:     make(map[ids.ShardID]bool, len(shards)),
+			signals:   make(map[ids.ShardID]uint64, len(shards)),
 		}
-		sub.task = s.dispatchers.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
+		for _, shID := range shards {
+			taskName := "dispatcher of the consumer " + name
+			if len(shards) > 1 {
+				taskName += " on shard " + string(shID)
+			}
+			sub.tasks[shID] = s.dispatchers.Register(taskName, background.Autonomous, func(ctx context.Context) (background.Next, error) {
+				return sub.stepShard(ctx, shID)
+			}, sub.failed)
+		}
 		if s.subs[id] == nil {
 			s.subs[id] = map[subKey]*subscription{}
 		}
@@ -454,17 +480,20 @@ func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, k
 	}
 	w.sub, w.info = sub, info
 	sub.workers = append(sub.workers, w)
-	for _, shID := range dataShards {
+	for _, shID := range shards {
 		sub.ready[shID] = true
 		sub.signals[shID]++
+		if task, exists := sub.tasks[shID]; exists {
+			task.Wake()
+		}
 	}
-	sub.task.Wake()
 	return nil
 }
 
 // subscription is a Consumer, Queue, or Schedule with workers, bound to one
-// qualified name and tenant (or every tenant when tenant is zero). Its
-// dispatcher asks the shards for deliveries while the workers have credits.
+// qualified name and tenant (or every tenant when tenant is zero). Each shard
+// that can hold its events owns a dispatcher task so a slow or failing shard
+// does not stall delivery on another shard.
 type subscription struct {
 	s         *Service
 	id        ids.ObjectID
@@ -475,18 +504,21 @@ type subscription struct {
 	name      string
 	nameIdent dberr.Ident
 	// tenant is the tenant of the workers, or the zero Key for the workers
-	// of every tenant.
-	tenant tenant.Key
-	// task is the dispatcher.
-	task background.Member
+	// of every tenant. hasTenant reports whether the target's event schema
+	// has a TENANT KEY.
+	tenant    tenant.Key
+	hasTenant bool
+	// tasks holds one dispatcher per shard that can hold the target's events.
+	tasks map[ids.ShardID]background.Member
 	// The fields below are under s.mu. ready holds the shards that can have
-	// events to deliver, signals counts the signals of each shard, and next
-	// is the index of the shard to ask first.
-	workers []*Worker
-	turn    int
-	ready   map[ids.ShardID]bool
-	signals map[ids.ShardID]uint64
-	next    int
+	// events to deliver, signals counts the signals of each shard, and
+	// inFlightCredits holds credits reserved by in-flight ConsumerDeliver
+	// requests so concurrent shard tasks never pull past worker credits.
+	workers         []*Worker
+	turn            int
+	ready           map[ids.ShardID]bool
+	signals         map[ids.ShardID]uint64
+	inFlightCredits uint64
 }
 
 func (sub *subscription) key() subKey {
@@ -584,7 +616,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 			return nil, err
 		}
 	}
-	shards, err := s.eventShards(tn, t.kind == catalog.KindSchedule)
+	shards, err := s.eventShards(tn, t.kind == catalog.KindSchedule, hasTenant)
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +637,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 			unreg()
 		}
 	}
-	if err := s.attach(w, t.id, t.stream, t.kind, t.schemaName, t.objectName, t.qualified, tn, t.maxDeliver); err != nil {
+	if err := s.attach(w, t.id, t.stream, t.kind, t.schemaName, t.objectName, t.qualified, tn, hasTenant, t.maxDeliver); err != nil {
 		if unreg != nil {
 			unreg()
 		}
@@ -662,15 +694,24 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	return w, nil
 }
 
-// eventShards returns the Data Shards of the events that a worker of the
-// tenant tn takes: the Global Shard for a Schedule, and the shards of
-// tenantShards otherwise.
-func (s *Service) eventShards(tn tenant.Key, schedule bool) ([]ids.ShardID, error) {
-	if schedule {
+// eventShards returns the Data Shards that can hold events for a worker of tn:
+// the Global Shard for a Schedule or a non-tenant target, the owning shard for
+// a single-tenant worker, and the tenant Data Shards (excluding the Global
+// Shard) for a multi-tenant wildcard worker.
+func (s *Service) eventShards(tn tenant.Key, schedule, hasTenant bool) ([]ids.ShardID, error) {
+	if schedule || !hasTenant {
 		return []ids.ShardID{s.shards.GlobalShard()}, nil
 	}
 	if _, has := tn.Get(); !has {
-		return s.shards.DataShards(), nil
+		all := s.shards.DataShards()
+		global := s.shards.GlobalShard()
+		out := make([]ids.ShardID, 0, len(all))
+		for _, shID := range all {
+			if shID != global {
+				out = append(out, shID)
+			}
+		}
+		return out, nil
 	}
 	shID, err := s.partitionShard(tn)
 	if err != nil {
@@ -819,7 +860,7 @@ func (sub *subscription) credits() uint64 {
 }
 
 func (sub *subscription) shards() ([]ids.ShardID, error) {
-	return sub.s.eventShards(sub.tenant, sub.kind == catalog.KindSchedule)
+	return sub.s.eventShards(sub.tenant, sub.kind == catalog.KindSchedule, sub.hasTenant)
 }
 
 func (sub *subscription) reads(shardID ids.ShardID) bool {
@@ -827,20 +868,9 @@ func (sub *subscription) reads(shardID ids.ShardID) bool {
 	return err != nil || slices.Contains(shards, shardID)
 }
 
-func (sub *subscription) pickShard(shards []ids.ShardID) (ids.ShardID, bool) {
-	for i := range shards {
-		shID := shards[(sub.next+i)%len(shards)]
-		if sub.ready[shID] {
-			sub.next = (sub.next + i + 1) % len(shards)
-			return shID, true
-		}
-	}
-	return "", false
-}
-
-func (sub *subscription) readyShards(shards []ids.ShardID) uint64 {
+func (sub *subscription) readyShardsLocked() uint64 {
 	n := uint64(0)
-	for _, shID := range shards {
+	for shID := range sub.tasks {
 		if sub.ready[shID] {
 			n++
 		}
@@ -848,28 +878,40 @@ func (sub *subscription) readyShards(shards []ids.ShardID) uint64 {
 	return max(n, 1)
 }
 
-func (sub *subscription) step(ctx context.Context) (background.Next, error) {
+func (sub *subscription) wakeReadyLocked(skip ids.ShardID) {
+	for shID, task := range sub.tasks {
+		if shID != skip && sub.ready[shID] {
+			task.Wake()
+		}
+	}
+}
+
+func isDiskFull(err error) bool {
+	de, ok := errors.AsType[*dberr.Error](err)
+	return ok && de.Reason() == reasons.DiskFull
+}
+
+func (sub *subscription) stepShard(ctx context.Context, shID ids.ShardID) (background.Next, error) {
 	s := sub.s
 	if s.diskFull() {
 		return background.Next{}, nil
 	}
-	shards, err := sub.shards()
-	if err != nil {
-		return background.Next{}, fmt.Errorf("find the shard of the tenant of a worker of the consumer %s: %w", sub.name, err)
-	}
 	s.mu.Lock()
-	var shID ids.ShardID
-	var picked bool
-	if credits := sub.credits(); credits > 0 {
-		shID, picked = sub.pickShard(shards)
-	}
-	if !picked {
+	if !sub.ready[shID] {
 		s.mu.Unlock()
 		return background.Next{}, nil
 	}
-	limit := int(min(max(sub.credits()/sub.readyShards(shards), 1), maxDeliverBatch))
+	total := sub.credits()
+	if total <= sub.inFlightCredits {
+		s.mu.Unlock()
+		return background.Next{}, nil
+	}
+	avail := total - sub.inFlightCredits
+	limit := int(min(max(avail/sub.readyShardsLocked(), 1), avail, maxDeliverBatch))
+	sub.inFlightCredits += uint64(limit)
 	signals := sub.signals[shID]
 	s.mu.Unlock()
+
 	more, err := sub.deliver(ctx, shID, limit)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -883,7 +925,9 @@ func (sub *subscription) step(ctx context.Context) (background.Next, error) {
 			// Keep sub.ready[shID] true so WakeAll resumes delivery on recovery.
 			return background.Next{}, nil
 		}
-		more = false
+		// Keep sub.ready[shID] true and retry after a short backoff so a
+		// transient failure never strands events committed before Subscribe.
+		return background.Next{After: deliveryRetryInterval}, nil
 	}
 	if !more {
 		// A signal during the request can come from an entry after the
@@ -893,6 +937,7 @@ func (sub *subscription) step(ctx context.Context) (background.Next, error) {
 			sub.ready[shID] = false
 		}
 		s.mu.Unlock()
+		return background.Next{}, nil
 	}
 	return background.Next{More: true}, nil
 }
@@ -910,6 +955,13 @@ func (sub *subscription) failed(err error) {
 }
 
 func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit int) (more bool, err error) {
+	reserved := uint64(limit)
+	released := false
+	defer func() {
+		if !released {
+			sub.releaseCredits(shardID, reserved, err == nil || !isDiskFull(err))
+		}
+	}()
 	op := commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit}
 	if id, has := sub.tenant.Get(); has {
 		op.Tenant = keyspace.ForTenant(sub.tenant.TypeID(), id)
@@ -979,11 +1031,22 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 	if err := v.Close(); err != nil {
 		return false, err
 	}
-	sub.give(out)
+	sub.give(shardID, out, reserved)
+	released = true
 	return ans.More || len(ans.Deliveries) == limit, nil
 }
 
-func (sub *subscription) give(ds []Delivered) {
+func (sub *subscription) releaseCredits(shardID ids.ShardID, reserved uint64, wake bool) {
+	s := sub.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sub.inFlightCredits -= reserved
+	if wake && sub.credits() > sub.inFlightCredits {
+		sub.wakeReadyLocked(shardID)
+	}
+}
+
+func (sub *subscription) give(shardID ids.ShardID, ds []Delivered, reserved uint64) {
 	s := sub.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -998,11 +1061,15 @@ func (sub *subscription) give(ds []Delivered) {
 			}
 		}
 		if w == nil {
-			return
+			break
 		}
 		w.credits--
 		w.queue = append(w.queue, d)
 		signal(w.signal)
+	}
+	sub.inFlightCredits -= reserved
+	if sub.credits() > sub.inFlightCredits {
+		sub.wakeReadyLocked(shardID)
 	}
 }
 

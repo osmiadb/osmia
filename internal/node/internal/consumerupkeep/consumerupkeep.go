@@ -4,8 +4,11 @@
 // inside streamupkeep's transition pass.
 //
 // Invariants:
-//   - Each Data Shard owns one shardCatalog cache keyed by catalog version;
-//     ResetShard drops it after a snapshot install.
+//   - Immutable ConsumerSet values for catalog versions > 0 are shared across
+//     Data Shards with the same global flag in a bounded version cache (up to
+//     maxCachedConsumerSets versions per flag); catalog version 0 stays cached
+//     per shard. ResetShard clears the shard's version-0 entry and its shared
+//     version cache after a snapshot install.
 //   - CommitOf catches the target shard up with Meta's catalog before building
 //     its request and retries via shardcommit.CommitRetry only when BuildAgain
 //     waits for a newer catalog version.
@@ -112,18 +115,12 @@ func (s *ConsumerSet) StreamColumns(id logentry.StreamID) ([]catalog.Column, boo
 	return st.columns, true
 }
 
-// buildConsumerSet decodes the ConsumerSet of v. When global is true, it also
-// includes Schedules.
+// buildConsumerSet decodes the ConsumerSet of v in a single namespace scan,
+// avoiding full descriptor scans over unrelated tables. When global is true,
+// it also includes Schedules.
 func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
-	defs, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
-	if err != nil {
-		return nil, err
-	}
+	scan := catalog.Scan(v.Scan)
 	get := catalog.Get(v.Get)
-	tenantTypes, err := catalog.Scan(v.Scan).TenantTypeNames()
-	if err != nil {
-		return nil, err
-	}
 	control, err := get.ControlState()
 	if err != nil {
 		return nil, err
@@ -132,37 +129,101 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 		catalog:              v.CatalogVersion(),
 		streams:              map[logentry.StreamID]*setStream{},
 		consumers:            map[ids.ObjectID]adjudicator.Consumer{},
-		tenantTypes:          tenantTypes,
+		tenantTypes:          map[ids.TenantTypeID]dberr.Ident{},
 		outboxPaused:         control.OutboxPaused,
 		backgroundPaused:     control.BackgroundPaused,
 		scheduleResumeMicros: control.ScheduleResumeMicros,
 	}
-	for _, d := range defs {
-		st := &setStream{columns: d.Def.Schema.Columns}
-		for _, a := range d.Def.Consumers {
-			desc, found, err := get.Descriptor(a.ID)
-			if err != nil {
-				return nil, err
-			}
-			c, ok := desc.(*catalog.Consumer)
-			if !found || !ok {
-				return nil, fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", d.Def.ID, a.ID)
-			}
-			ac := adjudicatorConsumer(c)
-			ac.TenantType = d.Def.Schema.TenantType
-			set.consumers[a.ID] = ac
-			st.consumers = append(st.consumers, a.ID)
+	err = scan.Names(catalog.NoNamespace, func(namespace string, ns catalog.NameTarget) error {
+		if ns.Kind != catalog.KindNamespace {
+			return nil
 		}
-		set.streams[logentry.StreamID(d.Def.ID)] = st
-	}
-	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
+		return scan.Names(ns.ID, func(name string, target catalog.NameTarget) error {
+			switch target.Kind {
+			case catalog.KindStream:
+				d, found, err := get.Descriptor(target.ID)
+				if err != nil {
+					return err
+				}
+				st, ok := d.(*catalog.Stream)
+				if !found || !ok {
+					return fmt.Errorf("the name of the %s %d names no definition of a %s", target.Kind, target.ID, target.Kind)
+				}
+				sst := &setStream{columns: st.Schema.Columns}
+				for _, a := range st.Consumers {
+					desc, found, err := get.Descriptor(a.ID)
+					if err != nil {
+						return err
+					}
+					c, ok := desc.(*catalog.Consumer)
+					if !found || !ok {
+						return fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", st.ID, a.ID)
+					}
+					ac := adjudicatorConsumer(c)
+					ac.TenantType = st.Schema.TenantType
+					set.consumers[a.ID] = ac
+					sst.consumers = append(sst.consumers, a.ID)
+				}
+				set.streams[logentry.StreamID(st.ID)] = sst
+			case catalog.KindQueue:
+				d, found, err := get.Descriptor(target.ID)
+				if err != nil {
+					return err
+				}
+				q, ok := d.(*catalog.Queue)
+				if !found || !ok {
+					return fmt.Errorf("the name of the %s %d names no definition of a %s", target.Kind, target.ID, target.Kind)
+				}
+				nameIdent, err := catalog.QualifiedName(namespace, "object", name)
+				if err != nil {
+					return err
+				}
+				set.consumers[q.ID] = adjudicatorQueue(q, nameIdent)
+				set.streams[q.ID] = &setStream{consumers: []ids.ObjectID{q.ID}, columns: q.Schema.Columns}
+			case catalog.KindSchedule:
+				if !global {
+					return nil
+				}
+				d, found, err := get.Descriptor(target.ID)
+				if err != nil {
+					return err
+				}
+				sch, ok := d.(*catalog.Schedule)
+				if !found || !ok {
+					return fmt.Errorf("the name of the %s %d names no definition of a %s", target.Kind, target.ID, target.Kind)
+				}
+				nameIdent, err := catalog.QualifiedName(namespace, "object", name)
+				if err != nil {
+					return err
+				}
+				c, err := adjudicatorSchedule(sch, nameIdent)
+				if err != nil {
+					return err
+				}
+				set.consumers[sch.ID] = c
+				set.streams[sch.ID] = &setStream{consumers: []ids.ObjectID{sch.ID}}
+				set.schedules = append(set.schedules, sch.ID)
+			case catalog.KindType:
+				raw, found, err := v.Get(catalog.DescriptorKey(target.ID))
+				if err != nil || !found {
+					return err
+				}
+				isTenant, err := catalog.IsTenantTypeDescriptor(raw)
+				if err != nil || !isTenant {
+					return err
+				}
+				nameIdent, err := catalog.QualifiedName(namespace, "type", name)
+				if err != nil {
+					return err
+				}
+				set.tenantTypes[ids.TenantTypeID(target.ID)] = nameIdent
+			case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer:
+			}
+			return nil
+		})
+	})
 	if err != nil {
 		return nil, err
-	}
-	for _, q := range queues {
-		id := q.Def.ID
-		set.consumers[id] = adjudicatorQueue(q.Def, q.NameIdent)
-		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}, columns: q.Def.Schema.Columns}
 	}
 	set.ofTenantType = map[ids.TenantTypeID][]ids.ObjectID{}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
@@ -170,24 +231,9 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 			set.ofTenantType[tt] = append(set.ofTenantType[tt], id)
 		}
 	}
-	if !global {
-		return set, nil
+	if global {
+		slices.Sort(set.schedules)
 	}
-	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
-	if err != nil {
-		return nil, err
-	}
-	for _, d := range schedules {
-		id := d.Def.ID
-		c, err := adjudicatorSchedule(d.Def, d.NameIdent)
-		if err != nil {
-			return nil, err
-		}
-		set.consumers[id] = c
-		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}}
-		set.schedules = append(set.schedules, id)
-	}
-	slices.Sort(set.schedules)
 	return set, nil
 }
 
@@ -273,30 +319,85 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 	return out
 }
 
-type shardCatalog struct {
+const maxCachedConsumerSets = 4
+
+type versionCache struct {
 	global bool
 	mu     sync.Mutex
-	last   *ConsumerSet
+	sets   []*ConsumerSet
 }
 
-func (c *shardCatalog) at(v *statemachine.View) (*ConsumerSet, error) {
+func (c *versionCache) get(ver logentry.LSN) *ConsumerSet {
+	if ver == 0 {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last != nil && c.last.catalog == v.CatalogVersion() {
-		return c.last, nil
+	for _, s := range c.sets {
+		if s.catalog == ver {
+			return s
+		}
+	}
+	return nil
+}
+
+func (c *versionCache) at(v *statemachine.View) (*ConsumerSet, error) {
+	ver := v.CatalogVersion()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range c.sets {
+		if s.catalog == ver {
+			return s, nil
+		}
 	}
 	set, err := buildConsumerSet(v, c.global)
 	if err != nil {
 		return nil, err
 	}
-	c.last = set
+	if len(c.sets) == maxCachedConsumerSets {
+		copy(c.sets, c.sets[1:])
+		c.sets[len(c.sets)-1] = set
+	} else {
+		c.sets = append(c.sets, set)
+	}
+	return set, nil
+}
+
+func (c *versionCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.sets)
+	c.sets = c.sets[:0]
+}
+
+type shardCatalog struct {
+	shared   *versionCache
+	mu       sync.Mutex
+	lastZero *ConsumerSet
+}
+
+func (c *shardCatalog) at(v *statemachine.View) (*ConsumerSet, error) {
+	if v.CatalogVersion() > 0 {
+		return c.shared.at(v)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastZero != nil {
+		return c.lastZero, nil
+	}
+	set, err := buildConsumerSet(v, c.shared.global)
+	if err != nil {
+		return nil, err
+	}
+	c.lastZero = set
 	return set, nil
 }
 
 func (c *shardCatalog) reset() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.last = nil
+	c.lastZero = nil
+	c.mu.Unlock()
+	c.shared.reset()
 }
 
 // Shard exposes the per-shard operations that Runner needs.
@@ -338,11 +439,17 @@ type Runner struct {
 
 // New constructs a Runner for cfg.DataShards.
 func New(cfg Config) *Runner {
+	globalCache := &versionCache{global: true}
+	tenantCache := &versionCache{global: false}
 	shards := make(map[ids.ShardID]Shard, len(cfg.DataShards))
 	catalogs := make(map[ids.ShardID]*shardCatalog, len(cfg.DataShards))
 	for _, sh := range cfg.DataShards {
 		shards[sh.ID] = sh
-		catalogs[sh.ID] = &shardCatalog{global: sh.IsGlobal}
+		shared := tenantCache
+		if sh.IsGlobal {
+			shared = globalCache
+		}
+		catalogs[sh.ID] = &shardCatalog{shared: shared}
 	}
 	return &Runner{
 		shards:          shards,
@@ -385,9 +492,12 @@ func (r *Runner) SetAt(shardID ids.ShardID, v *statemachine.View) (*ConsumerSet,
 func (r *Runner) Source(shardID ids.ShardID) adjudicator.ConsumerSource {
 	sh, shOK := r.shards[shardID]
 	cat, catOK := r.catalogs[shardID]
-	return func(ctx context.Context, _ logentry.LSN) (adjudicator.ConsumerSet, error) {
+	return func(ctx context.Context, wantVer logentry.LSN) (adjudicator.ConsumerSet, error) {
 		if !shOK || !catOK {
 			return nil, fmt.Errorf("shard %q is not open on this node", shardID)
+		}
+		if set := cat.shared.get(wantVer); set != nil {
+			return set, nil
 		}
 		if err := sh.WaitCatalogApplied(ctx); err != nil {
 			return nil, err

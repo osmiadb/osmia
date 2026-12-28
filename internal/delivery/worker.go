@@ -102,7 +102,7 @@ func (w *Worker) AddCredits(n uint64) error {
 	}
 	w.credits = sum
 	if w.sub != nil {
-		w.sub.task.Wake()
+		w.sub.wakeReadyLocked("")
 	}
 	return nil
 }

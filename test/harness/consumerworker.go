@@ -264,7 +264,14 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
 	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: check.RequestTenant(oneTenant)}}}
 	if err := stream.Send(init); err == nil && credits > 0 {
-		c.credit(credits)
+		if cerr := c.sendCredit(credits); cerr != nil {
+			c.mu.Lock()
+			c.ended = true
+			if c.term == nil {
+				c.term = consumeLocalError{err: cerr}
+			}
+			c.mu.Unlock()
+		}
 	}
 	c.reader = testworkers.Start(1, func(int) error {
 		failFrame := func(msg string) error {
@@ -343,7 +350,11 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 // credit adds n credits to the stream. A stream that ended takes none, and
 // its reader sees the end.
 func (c *consumeConn) credit(n uint32) {
-	_ = c.stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: n}}})
+	_ = c.sendCredit(n)
+}
+
+func (c *consumeConn) sendCredit(n uint32) error {
+	return c.stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: n}}})
 }
 
 // take returns the next delivery that the reader got, if any, and whether

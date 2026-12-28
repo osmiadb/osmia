@@ -3,6 +3,7 @@ package consumerupkeep
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -495,6 +496,196 @@ func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
 		at, due, err = completedDue(v, c, 0)
 		if err != nil || !due || at.IsSome() {
 			t.Fatalf("age zero: (%v, %v, %v), want (None, true, nil)", at, due, err)
+		}
+	})
+}
+
+func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		const (
+			streamID   ids.ObjectID = 10
+			consumerID ids.ObjectID = 11
+			queueID    ids.ObjectID = 12
+			schedID    ids.ObjectID = 13
+		)
+		putName := func(ns ids.ObjectID, name string, id ids.ObjectID, kind catalog.ObjectKind) logentry.TablePut {
+			raw, err := catalog.EncodeNameTarget(catalog.NameTarget{ID: id, Kind: kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: keyspace.NameKey(ns, name), Value: raw}
+		}
+		putDesc := func(id ids.ObjectID, desc catalog.Descriptor) logentry.TablePut {
+			raw, err := catalog.EncodeDescriptor(desc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: catalog.DescriptorKey(id), Value: raw}
+		}
+		policy := catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
+		tenLimits := catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}
+		st := catalog.NewStream(streamID)
+		st.Consumers = []catalog.AttachedConsumer{{ID: consumerID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: "c"}}
+		cons := &catalog.Consumer{ID: consumerID, Stream: streamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
+		q := &catalog.Queue{ID: queueID, MaxSize: opt.Some[uint64](catalog.StreamMaxSizeMinBytes), DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](4), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
+		sch := &catalog.Schedule{ID: schedID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1), DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
+		ctrlRaw, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime:     clk.Now(),
+			CatalogVersion: 1,
+			Mutations: []logentry.Mutation{
+				putName(catalog.NoNamespace, catalog.PublicName, catalog.PublicID, catalog.KindNamespace),
+				putName(catalog.PublicID, "s", streamID, catalog.KindStream),
+				putDesc(streamID, st),
+				putDesc(consumerID, cons),
+				putName(catalog.PublicID, "q", queueID, catalog.KindQueue),
+				putDesc(queueID, q),
+				putName(catalog.PublicID, "sc", schedID, catalog.KindSchedule),
+				putDesc(schedID, sch),
+				logentry.TablePut{Key: keyspace.ControlStateKey(), Value: ctrlRaw},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mg := openTestMachine(t, clk, ex)
+		m1 := openTestMachine(t, clk, ex)
+		m2 := openTestMachine(t, clk, ex)
+		for _, m := range []*statemachine.Machine{mg, m1, m2} {
+			if err := m.Apply(1, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var sh2Waits atomic.Int32
+		r := New(Config{
+			DataShards: []Shard{
+				{ID: "global", IsGlobal: true, Machine: mg, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_1", IsGlobal: false, Machine: m1, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_2", IsGlobal: false, Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
+			},
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
+		})
+		v1, err := m1.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v1.Close() }()
+		v2, err := m2.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v2.Close() }()
+		vg, err := mg.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = vg.Close() }()
+
+		set1, err := r.SetAt("shard_1", v1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set2, err := r.SetAt("shard_2", v2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if set1 != set2 {
+			t.Fatal("tenant shards did not share immutable ConsumerSet at catalog version 1")
+		}
+		if !set1.OutboxPaused() || set1.BackgroundPaused() {
+			t.Fatalf("control state = (outbox=%v bg=%v), want (true, false)", set1.OutboxPaused(), set1.BackgroundPaused())
+		}
+		if ids, ok := set1.Stream(streamID); !ok || len(ids) != 1 || ids[0] != consumerID {
+			t.Fatalf("stream consumers = (%v, %v), want ([%d], true)", ids, ok, consumerID)
+		}
+		if _, ok := set1.Consumer(queueID); !ok {
+			t.Fatal("queue missing from ConsumerSet")
+		}
+		if _, ok := set1.Consumer(schedID); ok {
+			t.Fatal("schedule unexpectedly included in non-global ConsumerSet")
+		}
+		setG, err := r.SetAt("global", vg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := setG.Consumer(schedID); !ok || len(setG.schedules) != 1 {
+			t.Fatalf("global ConsumerSet missing schedule: %+v", setG.schedules)
+		}
+		// Source on shard_2 for already-cached version 1 must return immediately without WaitCatalogApplied.
+		srcSet, err := r.Source("shard_2")(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if srcSet != set1 {
+			t.Fatal("Source(shard_2, 1) did not return shared cached ConsumerSet")
+		}
+		if got := sh2Waits.Load(); got != 0 {
+			t.Fatalf("WaitCatalogApplied called %d times on cache hit, want 0", got)
+		}
+		// ResetShard clears the shared tenant cache, so Source waits and rebuilds.
+		r.ResetShard("shard_1")
+		if _, err := r.Source("shard_2")(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if got := sh2Waits.Load(); got != 1 {
+			t.Fatalf("WaitCatalogApplied called %d times after ResetShard, want 1", got)
+		}
+		// Catalog version 0 stays isolated per shard.
+		z1 := openTestMachine(t, clk, ex)
+		z2 := openTestMachine(t, clk, ex)
+		e0, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: clk.Now(),
+			Mutations:  []logentry.Mutation{putName(catalog.NoNamespace, catalog.PublicName, catalog.PublicID, catalog.KindNamespace), putName(catalog.PublicID, "q", queueID, catalog.KindQueue), putDesc(queueID, q)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := z2.Apply(1, e0); err != nil {
+			t.Fatal(err)
+		}
+		rz := New(Config{
+			DataShards: []Shard{
+				{ID: "shard_1", IsGlobal: false, Machine: z1, CommittedLSN: nil, CatalogVersion: nil, Leading: nil, ConsumerState: nil, WaitCatalogApplied: nil},
+				{ID: "shard_2", IsGlobal: false, Machine: z2, CommittedLSN: nil, CatalogVersion: nil, Leading: nil, ConsumerState: nil, WaitCatalogApplied: nil},
+			},
+			CatchUpCatalog: nil, ConsumersReady: nil, DiskFull: nil, OnScheduleFired: nil,
+		})
+		vz1, err := z1.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = vz1.Close() }()
+		vz2, err := z2.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = vz2.Close() }()
+		zs1, err := rz.SetAt("shard_1", vz1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zs2, err := rz.SetAt("shard_2", vz2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := zs1.Consumer(queueID); ok {
+			t.Fatal("version-0 shard_1 leaked queue from shard_2")
+		}
+		if _, ok := zs2.Consumer(queueID); !ok {
+			t.Fatal("version-0 shard_2 missing its own queue")
 		}
 	})
 }

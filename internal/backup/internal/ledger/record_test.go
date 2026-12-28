@@ -963,6 +963,69 @@ func TestRecordStoreRemoveOnEmptyAndOpenStartName(t *testing.T) {
 	}
 }
 
+func TestRecordStoreKeepsARecordOfOnlyATakeover(t *testing.T) {
+	own := identity(t, 1, 2, 2)
+	draft := backupfmt.TakeoverDraft{
+		URL:           `file dir="/b"`,
+		DestinationID: backupfmt.DestinationIDOf(itemID(t, 1)),
+		LastItemIndex: 1,
+		LastItemID:    itemID(t, 1),
+		HistoryID:     own.HistoryID(),
+		Summary: backupfmt.TakeoverSummary{
+			DatabaseID:            own.DatabaseID(),
+			PreviousHistoryNumber: 1,
+			HistoryNumber:         own.Number(),
+			HistoryID:             own.HistoryID(),
+			SourceKind:            backupfmt.TakeoverSourceExisting,
+			Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
+		},
+	}
+	payload, err := backupfmt.EncodeLogItem(backupfmt.StartItem{
+		Version:   backupfmt.LogItemVersion,
+		ID:        itemID(t, 2),
+		WrittenAt: 10,
+		Identity:  own,
+		Current:   backupfmt.HistoryRef{Index: 2, ID: own.HistoryID()},
+		Floor: opt.Some(backupfmt.Floor{
+			Closed:     backupfmt.Place{History: 2, Seq: 1},
+			Oldest:     backupfmt.Place{History: 2, Seq: 1},
+			OldestTime: 10,
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := backupfmt.EncodeEnvelope(own.DatabaseID(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, state := range map[string]backupfmt.TakeoverState{
+		"sending": backupfmt.TakeoverSending{Draft: draft},
+		"asked":   backupfmt.TakeoverAsked{Draft: draft, Commit1ID: testCommitID(t, 1), StartBytes: start},
+		"won":     backupfmt.TakeoverWon{Draft: draft, Commit1ID: testCommitID(t, 1), StartBytes: start, Identity: own},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &countingDir{}
+			if err := NewRecordStore(d).Update(func(rec *backupfmt.BackupRecord) error {
+				rec.Takeover = state
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, saves := d.snapshot(); d.removes != 0 || saves < 1 {
+				t.Fatalf("removes=%d saves=%d, want no remove and a save", d.removes, saves)
+			}
+			got, err := NewRecordStore(d).Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Takeover, state) {
+				t.Fatalf("reloaded takeover = %#v, want %#v", got.Takeover, state)
+			}
+		})
+	}
+}
+
 func TestNamesEarlierDatabase(t *testing.T) {
 	own := identity(t, 1, 2, 2)
 	draft := backupfmt.TakeoverDraft{

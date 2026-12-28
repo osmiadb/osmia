@@ -173,9 +173,10 @@ func TestVerifyUnused(t *testing.T) {
 
 	t.Run("foreign_log_refuses_with_id_and_restore_hint_keeping_lost_found", func(t *testing.T) {
 		mem := objstore.NewMem()
+		const name = `file dir="/srv/osmia backup"`
 		ownerDir := t.TempDir()
 		ownerID, err := Claim(t.Context(), ClaimConfig{
-			Store: mem, URL: "mem://dest", Records: newClaimRecords(vfs.OS{}, ownerDir),
+			Store: mem, URL: name, Records: newClaimRecords(vfs.OS{}, ownerDir),
 			FS: vfs.OS{}, Dir: ownerDir, Clock: clock.Real{},
 		})
 		if err != nil {
@@ -186,11 +187,11 @@ func TestVerifyUnused(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = Claim(t.Context(), ClaimConfig{
-			Store: mem, URL: "mem://dest", Records: newClaimRecords(vfs.OS{}, dir),
+			Store: mem, URL: name, Records: newClaimRecords(vfs.OS{}, dir),
 			FS: vfs.OS{}, Dir: dir, Clock: clock.Real{},
 		})
 		destErr, ok := errors.AsType[*DestinationError](err)
-		if !ok || !strings.Contains(destErr.Error(), ownerID.DatabaseID().String()) || !strings.Contains(destErr.Error(), "osmia restore --from '") || !strings.Contains(destErr.Error(), "osmia takeover --to '") || !strings.Contains(destErr.Error(), "--data-dir '"+dir+"'") || !strings.Contains(destErr.Error(), "--backup-url") {
+		if !ok || !strings.Contains(destErr.Error(), ownerID.DatabaseID().String()) || !strings.Contains(destErr.Error(), "osmia restore --from 'file:///srv/osmia%20backup' --data-dir ") || !strings.Contains(destErr.Error(), "osmia takeover --to 'file:///srv/osmia%20backup' --data-dir ") || !strings.Contains(destErr.Error(), "--data-dir '"+dir+"'") || !strings.Contains(destErr.Error(), "--backup-url") {
 			t.Fatalf("foreign Claim = %v, want *DestinationError with DB ID %s, osmia restore, and --backup-url", err, ownerID.DatabaseID())
 		}
 		assertDirNames(t, vfs.OS{}, dir, "lost+found")
@@ -976,6 +977,36 @@ func TestClaimRemovesStaleTempFileOnRefusal(t *testing.T) {
 		t.Fatalf("Remove with stale .tmp: %v", err)
 	}
 	assertDirNames(t, vfs.OS{}, dir)
+}
+
+func TestOpenStartRefusalNamesTheNewestDestinationURL(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{`file dir="/srv/older"`, `file dir="/srv/newer"`} {
+		lost := &claimHookStore{
+			Store: objstore.NewMem(),
+			onPutOnce: func(_ context.Context, key backupfmt.ObjectKey, _ []byte) (bool, error) {
+				if key == backupfmt.FirstItemKey() {
+					return true, errors.New("lost before reaching destination")
+				}
+				return false, nil
+			},
+		}
+		if _, err := Claim(t.Context(), ClaimConfig{
+			Store: lost, URL: name, Records: newClaimRecords(vfs.OS{}, dir),
+			FS: vfs.OS{}, Dir: dir, Clock: clock.Real{},
+		}); err == nil {
+			t.Fatalf("Claim with a lost write to %s succeeded", name)
+		}
+	}
+
+	_, err := NewIdentityWithoutDestination(vfs.OS{}, dir, func() (ids.DatabaseHistory, error) {
+		t.Error("made an identity over an open start")
+		return ids.DatabaseHistory{}, nil
+	})
+	destErr, ok := errors.AsType[*DestinationError](err)
+	if !ok || !strings.Contains(destErr.Error(), "--backup-url 'file:///srv/newer' first") {
+		t.Fatalf("NewIdentityWithoutDestination = %v, want *DestinationError naming --backup-url 'file:///srv/newer'", err)
+	}
 }
 
 func TestClaimStep1RemovesStaleOpenStartOnForeignLog1(t *testing.T) {

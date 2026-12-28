@@ -56,7 +56,7 @@ func (s *Settle) accept(v statementVisitors) { v.stream.settle(s) }
 // transaction. The receipt
 // and REASON take STRING, and DELAY takes INTERVAL. Each also takes NULL,
 // which the statement checks when it runs.
-func (b eventBinder) bindSettle(s *syntax.Settle) (Statement, error) {
+func (b binder) bindSettle(s *syntax.Settle) (Statement, error) {
 	target, err := b.eventTarget(s.Target, dberr.Sprintf("%s", dberr.IdentOf(s.Action)), catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
 	if err != nil {
 		return nil, err
@@ -83,7 +83,7 @@ func (b eventBinder) bindSettle(s *syntax.Settle) (Statement, error) {
 		if p.expr == nil {
 			continue
 		}
-		x, err := exprBinder(b).compileForParam(p.expr, &scope{}, types.Of(p.kind))
+		x, err := b.compileForParam(p.expr, &scope{}, types.Of(p.kind))
 		if err != nil {
 			return nil, err
 		}
@@ -102,7 +102,7 @@ func (b eventBinder) bindSettle(s *syntax.Settle) (Statement, error) {
 // target with TENANT KEY takes a transaction of a tenant of its tenant
 // type, and a target whose events have columns and no tenant a transaction
 // without a tenant.
-func (b eventBinder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundType string, kinds ...catalog.ObjectKind) (EventTarget, error) {
+func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundType string, kinds ...catalog.ObjectKind) (EventTarget, error) {
 	c := b.s.cfg.catalog.Uses
 	target, nsName, found, err := lookupObject(name, c)
 	if err != nil {
@@ -192,7 +192,7 @@ func (s *DeleteDeadLetters) accept(v statementVisitors) { v.stream.deleteDeadLet
 
 // bindRedrive binds REDRIVE FROM dead_letters(<consumer|queue>) [AS
 // <alias>] [WHERE <condition>] [LIMIT <n>] [RETURNING <item>, ...].
-func (b eventBinder) bindRedrive(s *syntax.Redrive) (Statement, error) {
+func (b binder) bindRedrive(s *syntax.Redrive) (Statement, error) {
 	m, sc, err := b.deadLetterMatch(s.DeadLetters, s.Alias, s.Where, s.Limit)
 	if err != nil {
 		return nil, err
@@ -204,7 +204,7 @@ func (b eventBinder) bindRedrive(s *syntax.Redrive) (Statement, error) {
 	if err := b.s.out.recordEventPriv(authz.PrivRedrive, ek, m.Source.Schema, m.Source.Object); err != nil {
 		return nil, err
 	}
-	ret, err := dmlBinder(b).returningIn(s.Returning, sc)
+	ret, err := b.returningIn(s.Returning, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func (b eventBinder) bindRedrive(s *syntax.Redrive) (Statement, error) {
 
 // bindDeleteDeadLetters binds DELETE FROM dead_letters(<consumer|queue>)
 // [AS <alias>] [WHERE <condition>] [LIMIT <n>] [RETURNING <item>, ...].
-func (b eventBinder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
+func (b binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
 	m, sc, err := b.deadLetterMatch(s.DeadLetters, s.Alias, s.Where, s.Limit)
 	if err != nil {
 		return nil, err
@@ -225,7 +225,7 @@ func (b eventBinder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) 
 	if err := b.s.out.recordEventPriv(authz.PrivDelete, ek, m.Source.Schema, m.Source.Object); err != nil {
 		return nil, err
 	}
-	ret, err := dmlBinder(b).returningIn(s.Returning, sc)
+	ret, err := b.returningIn(s.Returning, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +253,7 @@ func deadLetterName(arg syntax.Expr) (*syntax.ObjectName, error) {
 // returns the scope of its events. The name of another object fails with
 // OBJECT_NOT_FOUND. alias, or else the name of the Consumer or the Queue,
 // qualifies the columns of the events and starts their paths.
-func (b eventBinder) deadLetterMatch(arg syntax.Expr, alias *syntax.Ident, where, limit syntax.Expr) (DeadLetterMatch, *scope, error) {
+func (b binder) deadLetterMatch(arg syntax.Expr, alias *syntax.Ident, where, limit syntax.Expr) (DeadLetterMatch, *scope, error) {
 	name, err := deadLetterName(arg)
 	if err != nil {
 		return DeadLetterMatch{}, nil, err
@@ -268,11 +268,11 @@ func (b eventBinder) deadLetterMatch(arg syntax.Expr, alias *syntax.Ident, where
 	}
 	m := DeadLetterMatch{Source: *src}
 	if where != nil {
-		if m.Where, err = exprBinder(b).condition(where, sc, "WHERE"); err != nil {
+		if m.Where, err = b.condition(where, sc, "WHERE"); err != nil {
 			return DeadLetterMatch{}, nil, err
 		}
 	}
-	if m.Limit, err = queryBinder(b).count(limit); err != nil {
+	if m.Limit, err = b.count(limit); err != nil {
 		return DeadLetterMatch{}, nil, err
 	}
 	return m, sc, nil
@@ -362,7 +362,7 @@ var deadLetterCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, cata
 // whose input rows have positions (InsertDeadLetters.RowIndexed), and fails
 // with INVALID_REQUEST on another statement; the value of a literal of a
 // row of VALUES that fails then fails its row, and not the statement.
-func (b eventBinder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
+func (b binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	switch {
 	case s.OnConflict != nil:
 		return nil, dberr.New(reasons.InvalidRequest, "INSERT INTO dead_letters() takes no ON CONFLICT; the DLQ gives each event a new event ID")
@@ -388,7 +388,7 @@ func (b eventBinder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) 
 		return nil, err
 	}
 	t := deadLetterRow(src)
-	checks, err := dmlBinder(b).rowChecks(t)
+	checks, err := b.rowChecks(t)
 	if err != nil {
 		return nil, err
 	}
@@ -403,12 +403,12 @@ func (b eventBinder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) 
 	}
 	out := &InsertDeadLetters{Target: *src, Checks: checks, OnRowErrorSkip: s.OnRowErrorSkip}
 	if s.Query != nil {
-		if out.Query, out.RowIndexed, _, err = dmlBinder(b).bindInsertQuery(s.Query, t, targets); err != nil {
+		if out.Query, out.RowIndexed, _, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
 			return nil, err
 		}
 		out.ErrorRowIndexed = out.RowIndexed
 	} else {
-		rowB := dmlBinder(b)
+		rowB := b
 		rowB.s.ec.deferRowLiteral = s.OnRowErrorSkip
 		out.Rows, err = rowB.insertValues(s.Values, t, targets)
 		if err != nil {
@@ -419,16 +419,16 @@ func (b eventBinder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) 
 	if s.OnRowErrorSkip && !out.RowIndexed {
 		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes an INSERT INTO dead_letters() with VALUES, or whose SELECT reads a standalone unnest(<parameter>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT")
 	}
-	out.Targets, out.FillsTenant = dmlBinder(b).fillTenant(t, targets)
+	out.Targets, out.FillsTenant = b.fillTenant(t, targets)
 	for _, pos := range out.Targets {
 		if pos < len(src.Events.Columns) {
 			out.EventTargets = append(out.EventTargets, pos)
 		}
 	}
-	if out.Defaults, err = dmlBinder(b).insertDefaults(t, out.Targets); err != nil {
+	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
 		return nil, err
 	}
-	if out.Generated, err = dmlBinder(b).generatedColumns(t); err != nil {
+	if out.Generated, err = b.generatedColumns(t); err != nil {
 		return nil, err
 	}
 	if s.Returning != nil {
@@ -495,7 +495,7 @@ func (s *SeekConsumer) accept(v statementVisitors) { v.stream.seekConsumer(s) }
 // <time> | SEQ <seq> }. TIMESTAMP takes TIMESTAMP, and SEQ takes UINT64, or INT64, which the
 // statement checks when it runs. Each also takes NULL, which the statement
 // checks when it runs.
-func (b eventBinder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
+func (b binder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 	def, _, schema, err := consumer(s.Consumer, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, typerule.At(err, s.Consumer.Pos())
@@ -518,7 +518,7 @@ func (b eventBinder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 	if s.To == syntax.SeekSeq {
 		want, what, takes = types.Uint64, dberr.Sprintf("SEQ"), []types.Kind{types.Uint64, types.Int64}
 	}
-	x, err := exprBinder(b).compileAs(s.Value, &scope{}, typerule.Expect{T: types.Of(want)})
+	x, err := b.compileAs(s.Value, &scope{}, typerule.Expect{T: types.Of(want)})
 	if err != nil {
 		return nil, err
 	}

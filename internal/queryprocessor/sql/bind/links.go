@@ -211,7 +211,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; make at least one constituent column Nullable", linkID, fullID))
 		}
 		if a != nil {
-			closes, err := alterBinder(b).reaches(targetDef.ID, d.objectID())
+			closes, err := b.reaches(targetDef.ID, d.objectID())
 			if err != nil {
 				return err
 			}
@@ -246,7 +246,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 	if self {
 		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	} else if a != nil {
-		peer, err := alterBinder(b).peer(a, targetDef.ID, targetFull)
+		peer, err := b.peer(a, targetDef.ID, targetFull)
 		if err != nil {
 			return err
 		}
@@ -258,7 +258,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 			return err
 		}
 		if added.Enforced {
-			return checkTTLForColumns(alterBinder(b), t, added.Columns, full, "ADD LINK")
+			return checkTTLForColumns(b, t, added.Columns, full, "ADD LINK")
 		}
 	}
 	return nil
@@ -406,8 +406,8 @@ func sameColumns(a, b []catalog.ColumnID) bool {
 // read: the target of each ENFORCED link of the table, and the table of each
 // ENFORCED link that points to it. The statement only uses them. A default
 // LINK has no check.
-func (b dmlBinder) writtenTable(name *syntax.ObjectName) (Table, error) {
-	t, err := stmtBinder(b).useTable(name)
+func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
+	t, err := b.useTable(name)
 	if err != nil {
 		return Table{}, err
 	}
@@ -482,7 +482,7 @@ func (b dmlBinder) writtenTable(name *syntax.ObjectName) (Table, error) {
 
 // usedTable returns the definition of the table id, which the statement
 // only uses: self when id is its ID.
-func (b dmlBinder) usedTable(id catalog.ObjectID, self *catalog.Table) (*catalog.Table, error) {
+func (b binder) usedTable(id catalog.ObjectID, self *catalog.Table) (*catalog.Table, error) {
 	if id == self.ID {
 		return self, nil
 	}

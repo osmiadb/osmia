@@ -84,7 +84,7 @@ func (b ddlBinder) checkCondition(e syntax.Expr, w writeRow, reads map[int]bool)
 	cb.s.ec.rule = &exprRule{what: dberr.Sprintf("the condition of a CHECK constraint"), def: w.def, deterministic: true}
 	sc := checkScope(w.def, w.full(), w.reads)
 	sc.level.reads = reads
-	return exprBinder(cb).condition(e, sc, "CHECK")
+	return cb.condition(e, sc, "CHECK")
 }
 
 // checkScope returns the scope of the condition of a CHECK constraint of d,
@@ -109,7 +109,7 @@ func CheckReads(cat catalog.Reader, t *catalog.Table, full string, ck catalog.Ch
 	schema, object := catalog.SplitName(full)
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	reads := map[int]bool{}
-	if _, err := ddlBinder(b).checkCondition(e, writeRow{def: tableDef{t}, schema: schema, object: object}, reads); err != nil {
+	if _, err := b.ddl().checkCondition(e, writeRow{def: tableDef{t}, schema: schema, object: object}, reads); err != nil {
 		return nil, fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, err.Error())
 	}
 	out := make([]int, 0, len(reads))
@@ -131,7 +131,7 @@ func CompileCheck(cat catalog.Reader, t *catalog.Table, full string, ck catalog.
 	schema, object := catalog.SplitName(full)
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	w := writeRow{def: tableDef{t}, schema: schema, object: object}
-	x, err := ddlBinder(b).checkCondition(e, w, nil)
+	x, err := b.ddl().checkCondition(e, w, nil)
 	if err != nil {
 		return Check{}, fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, err.Error())
 	}
@@ -173,7 +173,7 @@ func CheckRow(cat catalog.Reader, t *catalog.Table, full string, tableIdent dber
 // writes, with their conditions bound. The definition keeps the text of
 // each condition, which bound when the constraint was made, so an error
 // here is a defect of the DB.
-func (b dmlBinder) rowChecks(w writeRow) ([]Check, error) {
+func (b binder) rowChecks(w writeRow) ([]Check, error) {
 	def := w.def.columns()
 	if len(def.Checks) == 0 {
 		return nil, nil
@@ -184,7 +184,7 @@ func (b dmlBinder) rowChecks(w writeRow) ([]Check, error) {
 		if perr != nil {
 			return nil, fmt.Errorf("parse the condition of the CHECK constraint %q of the object %d: %s", c.Name, w.def.objectID(), perr.Error())
 		}
-		x, err := ddlBinder(b).checkCondition(e, w, nil)
+		x, err := b.ddl().checkCondition(e, w, nil)
 		if err != nil {
 			return nil, fmt.Errorf("bind the condition of the CHECK constraint %q of the object %d: %s", c.Name, w.def.objectID(), err.Error())
 		}

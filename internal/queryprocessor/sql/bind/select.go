@@ -58,7 +58,7 @@ func exprDefaultIdent(expr syntax.Expr) *syntax.Ident {
 // is a column alone, without AS, has the name of the column, and another item
 // without AS has no name. A name that AS gives follows types.CheckOutputName,
 // which keeps the case of a name in quotes.
-func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope) (selectItemsResult, error) {
+func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) (selectItemsResult, error) {
 	res := selectItemsResult{aliases: map[string]*Expr{}}
 	for _, item := range list {
 		if item.Star {
@@ -135,10 +135,9 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope) (selectIt
 // column at the index col of the result, in the scope sc. An item that is
 // written to a column of a table takes the type of that column, as a value of
 // VALUES does: target is then true.
-func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
-	eb := exprBinder(b)
+func (b binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
 	if sc.level != nil && col < len(sc.level.targets) {
-		x, err = eb.compileAs(e, sc, typerule.Expect{T: sc.level.targets[col]})
+		x, err = b.compileAs(e, sc, typerule.Expect{T: sc.level.targets[col]})
 		return x, true, nil, err
 	}
 	if p, ok := e.(*syntax.Param); ok {
@@ -146,7 +145,7 @@ func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, tar
 			return nil, false, nil, err
 		}
 		if sc.level != nil && col == 0 && b.s.ec.inTarget.at == sc.level {
-			x, err = eb.compileParam(p, typerule.Expect{T: b.s.ec.inTarget.t, Compare: true})
+			x, err = b.compileParam(p, typerule.Expect{T: b.s.ec.inTarget.t, Compare: true})
 			return x, false, nil, err
 		}
 		if !b.s.ec.returning && sc.level != nil {
@@ -156,7 +155,7 @@ func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, tar
 			return &Expr{form: OtherForm{}}, false, p, nil
 		}
 	}
-	x, err = eb.compile(e, sc)
+	x, err = b.compile(e, sc)
 	return x, false, nil, err
 }
 
@@ -177,7 +176,7 @@ const MaxOrderItems = 64
 // An item that is a name alone, and the name of an item of the SELECT with
 // AS, sorts by that item. Another item is an expression in the scope of sel.
 // An ORDER BY with more than MaxOrderItems items is INVALID_VALUE.
-func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, error) {
+func (b binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, error) {
 	if len(order) > MaxOrderItems {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY has %d items, more than the limit of %d", len(order), MaxOrderItems))
 	}
@@ -192,7 +191,7 @@ func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortK
 		}
 		if x == nil {
 			var err error
-			if x, err = exprBinder(b).compile(o.Expr, sel.sc); err != nil {
+			if x, err = b.compile(o.Expr, sel.sc); err != nil {
 				return nil, err
 			}
 			b.s.pass.recordExprSyntax(x, o.Expr)
@@ -217,11 +216,11 @@ func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortK
 // count checks the expression e of LIMIT. It reads no column, and its type
 // is INT64. It returns nil when e is nil. The statement checks its value when
 // it runs.
-func (b queryBinder) count(e syntax.Expr) (*Expr, error) {
+func (b binder) count(e syntax.Expr) (*Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
-	x, err := exprBinder(b).compileAs(e, &scope{}, typerule.Expect{T: types.Of(types.Int64)})
+	x, err := b.compileAs(e, &scope{}, typerule.Expect{T: types.Of(types.Int64)})
 	if err != nil {
 		return nil, err
 	}

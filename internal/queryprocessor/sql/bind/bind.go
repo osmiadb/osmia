@@ -113,6 +113,13 @@
 //     outside bind and plan do not receive *Query, *BoundSubquery, or *Path.
 //   - BoundSubquery pairs Query with SubqueryMeta. plan consumes Query and
 //     SubqueryMeta during Build and stores neither on finished plans.
+//   - Two binder receiver types partition transient bind-time state at compile
+//     time: ddlBinder holds ddlState (cfg, out, job) and cannot access
+//     passGates or exprCtx directly, while binder holds bindState (cfg, out,
+//     pass, ec). (binder).ddl narrows to ddlState carrying ec.job, and
+//     (ddlBinder).exprs enters binder with a fresh &passGates{} and
+//     newExprCtx(b.s.job) so DEFAULT and GENERATED column expressions stay
+//     isolated from enclosing query and expression state.
 //   - Even when Bind returns an error (such as UNIMPLEMENTED or a bind error),
 //     the returned Bound still carries every authorization requirement collected
 //     so far (Privileges, Sysviews, RequiresAdmin); callers must authorize
@@ -499,12 +506,12 @@ func (s *DropType) accept(v statementVisitors)      { v.schema.dropType(s) }
 func (s *Nothing) accept(v statementVisitors)       { v.auth.nothing(s) }
 
 // bindState holds the immutable configuration, statement-wide outputs, local
-// bind-pass gating maps, and lexical expression context shared across the
-// phase-segregated binder receivers. It is a small value: a method that
-// changes the context of the expressions that it checks changes its own copy,
-// and passes the copy on to the methods that it calls. So the context of an
-// expression reaches the expressions inside it, and goes back to its value
-// when the method returns, without a save and a restore.
+// bind-pass gating maps, and lexical expression context for binder. It is a
+// small value: a method that changes the context of the expressions that it
+// checks changes its own copy, and passes the copy on to the methods that it
+// calls. So the context of an expression reaches the expressions inside it,
+// and goes back to its value when the method returns, without a save and a
+// restore.
 type bindState struct {
 	cfg  bindConfig
 	out  *stmtOutput
@@ -512,19 +519,32 @@ type bindState struct {
 	ec   exprCtx
 }
 
-// Phase-segregated binder receivers share bindState layout without embedding
-// so each domain keeps a narrow method namespace.
+// ddlState holds only the configuration, statement-wide outputs, and START JOB
+// flag needed by DDL binding, keeping passGates and exprCtx unreachable from
+// ddlBinder at compile time.
+type ddlState struct {
+	cfg bindConfig
+	out *stmtOutput
+	job bool
+}
+
+// Two binder receiver types separate transient bind-time state by ownership.
 type (
-	stmtBinder  struct{ s bindState }
-	ddlBinder   struct{ s bindState }
-	alterBinder struct{ s bindState }
-	dmlBinder   struct{ s bindState }
-	eventBinder struct{ s bindState }
-	queryBinder struct{ s bindState }
-	exprBinder  struct{ s bindState }
-	callBinder  struct{ s bindState }
-	pathBinder  struct{ s bindState }
+	binder    struct{ s bindState }
+	ddlBinder struct{ s ddlState }
 )
+
+// ddl returns a ddlBinder sharing b's configuration and output accumulator and
+// carrying b's START JOB flag without exposing passGates or exprCtx.
+func (b binder) ddl() ddlBinder {
+	return ddlBinder{s: ddlState{cfg: b.s.cfg, out: b.s.out, job: b.s.ec.job}}
+}
+
+// exprs returns a binder for isolated DDL column expressions (DEFAULT and
+// GENERATED) with a fresh passGates and a reset exprCtx carrying only job.
+func (b ddlBinder) exprs() binder {
+	return binder{s: bindState{cfg: b.s.cfg, out: b.s.out, pass: &passGates{}, ec: newExprCtx(b.s.job)}}
+}
 
 // bindConfig is what the request and the parser give the bind of a
 // statement. Only query and readOnly change, on a copy for the statement
@@ -651,15 +671,33 @@ type inTarget struct {
 	t  types.Type
 }
 
-// newBinder returns a stmtBinder of configuration cfg with an empty statement
+// newExprCtx returns a fresh exprCtx with only job set.
+func newExprCtx(job bool) exprCtx {
+	return exprCtx{
+		cross:           false,
+		excludingFenced: false,
+		returning:       false,
+		insertLevel:     nil,
+		insertSelects:   nil,
+		inTarget:        inTarget{},
+		job:             job,
+		deferRowLiteral: false,
+		optional:        opt.None[OptionalID](),
+		in:              nil,
+		valueRow:        0,
+		rule:            nil,
+	}
+}
+
+// newBinder returns a binder of configuration cfg with an empty statement
 // output accumulator and local passGates for a statement with params
 // parameter occurrences.
-func newBinder(cfg bindConfig, paramNames []string, params int) stmtBinder {
+func newBinder(cfg bindConfig, paramNames []string, params int) binder {
 	ids := make(map[string]int, len(paramNames))
 	for id, name := range paramNames {
 		ids[name] = id
 	}
-	return stmtBinder{s: bindState{
+	return binder{s: bindState{
 		cfg: cfg,
 		out: &stmtOutput{
 			paramIDs:    ids,
@@ -670,20 +708,7 @@ func newBinder(cfg bindConfig, paramNames []string, params int) stmtBinder {
 			occurrences: make([][]int, len(paramNames)),
 		},
 		pass: &passGates{},
-		ec: exprCtx{
-			cross:           false,
-			excludingFenced: false,
-			returning:       false,
-			insertLevel:     nil,
-			insertSelects:   nil,
-			inTarget:        inTarget{},
-			job:             false,
-			deferRowLiteral: false,
-			optional:        opt.None[OptionalID](),
-			in:              nil,
-			valueRow:        0,
-			rule:            nil,
-		},
+		ec:   newExprCtx(false),
 	}}
 }
 
@@ -753,7 +778,7 @@ func bindParsed(p *syntax.Parsed, cfg bindConfig, paginated bool) (Bound, error)
 
 // statement binds the statement s with the function of its kind, and gives
 // it the subqueries, paths, used nominal types, and used links of the statement.
-func (b stmtBinder) statement(s syntax.Statement) (Statement, error) {
+func (b binder) statement(s syntax.Statement) (Statement, error) {
 	st, err := binders.Get(s.Kind())(b, s)
 	if err != nil {
 		return nil, err
@@ -815,7 +840,7 @@ func (o *stmtOutput) recordUsedLink(tableID catalog.ObjectID, linkID catalog.Lin
 // useTable returns the table name, which the statement only uses, in the
 // TenantScope of the request. It reads the names and the definition from
 // the catalog Uses. The definition is shared, so no stage changes it.
-func (b stmtBinder) useTable(name *syntax.ObjectName) (Table, error) {
+func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
 	t, schema, err := table(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return Table{}, err

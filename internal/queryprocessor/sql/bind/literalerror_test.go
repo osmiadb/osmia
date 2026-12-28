@@ -100,7 +100,7 @@ func compileLiteral(t *testing.T, sql string, want types.Type, deferred bool) (*
 	}
 	b := newBinder(bindConfig{}, nil, 0)
 	b.s.ec.deferRowLiteral = deferred
-	return exprBinder(b).compileAs(e, newScope(nil), typerule.Expect{T: want})
+	return b.compileAs(e, newScope(nil), typerule.Expect{T: want})
 }
 
 // compileLiteralRow is compileLiteral that fails the test when the binding

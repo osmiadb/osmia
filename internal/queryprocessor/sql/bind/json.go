@@ -33,7 +33,7 @@ func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
 		name, read = dberr.Sprintf("->>"), valueResult
 	}
 	typ := read(jsonvalue.Doc{}, false).typ
-	return func(_ exprBinder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
+	return func(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 		if !typerule.IsNull(t) && t.Kind() != types.JSON {
 			return foldStep{}, types.Type{}, typerule.Mismatch(s.At, dberr.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, dberr.IdentOf(t)))
 		}
@@ -89,7 +89,7 @@ func queryResult(found jsonvalue.Doc, ok bool) readResult {
 
 // compileJSONParamPostfix compiles a postfix chain whose first operand is '?'
 // followed by '->' or '->>', inferring JSON for '?'.
-func (b exprBinder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
+func (b binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 	rules := make([]postfixRule, len(e.Steps))
 	for i := len(e.Steps) - 1; i >= 0; i-- {
 		rule, err := postfixRuleOf(e.Steps[i].Op)

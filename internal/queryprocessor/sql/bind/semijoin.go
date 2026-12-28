@@ -657,7 +657,7 @@ func (x *Expr) lazySemi(env *Env) (bool, error) {
 // semiTerms makes the semi-join of each term of the top-level AND of the
 // condition where of WHERE that can be one, using candidates recorded in
 // semis.
-func (b queryBinder) semiTerms(where *Expr, semis *semiScope) {
+func (b binder) semiTerms(where *Expr, semis *semiScope) {
 	if len(semis.makers) == 0 {
 		return
 	}

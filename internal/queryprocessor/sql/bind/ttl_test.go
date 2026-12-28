@@ -663,13 +663,13 @@ func TestTTLRenameFieldPropagatesCatalogErrors(t *testing.T) {
 	}
 
 	failUses := failingDescriptorReader{base: s.tabs, failID: parent.ID, err: boom}
-	b := alterBinder(newBinder(bindConfig{catalog: Catalog{Uses: failUses, Reads: s.tabs, Snapshot: s.tabs}}, nil, 0))
+	b := newBinder(bindConfig{catalog: Catalog{Uses: failUses, Reads: s.tabs, Snapshot: s.tabs}}, nil, 0).ddl()
 	if err := renameFieldInTTLs(b, a, metaCol, []string{"at"}, "deadline"); !errors.Is(err, boom) {
 		t.Fatalf("renameFieldInTTLs err = %v, want %v", err, boom)
 	}
 
 	// Missing link target maps to INTERNAL.
-	bMissing := alterBinder(newBinder(bindConfig{catalog: Catalog{Uses: tables{}, Reads: s.tabs, Snapshot: s.tabs}}, nil, 0))
+	bMissing := newBinder(bindConfig{catalog: Catalog{Uses: tables{}, Reads: s.tabs, Snapshot: s.tabs}}, nil, 0).ddl()
 	err := renameFieldInTTLs(bMissing, a, metaCol, []string{"at"}, "deadline")
 	wantError(t, "renameFieldInTTLs missing link target", err, reasons.Internal, nil)
 }

@@ -33,7 +33,7 @@ func (*UnfenceTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []Used
 // and names none itself. The expression of REPLACE takes UUID, or a nominal
 // type over UUID, and a bare parameter takes UUID. It also takes NULL,
 // which the statement checks when it runs.
-func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
+func (b binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
 		if err := b.s.out.recordTenantTypePriv(authz.PrivFence, typeID); err != nil {
 			return nil, err
@@ -43,7 +43,7 @@ func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 	if s.Replace == nil {
 		return out, nil
 	}
-	x, err := exprBinder(b).compileAs(s.Replace, &scope{}, typerule.Expect{T: types.Of(types.UUID)})
+	x, err := b.compileAs(s.Replace, &scope{}, typerule.Expect{T: types.Of(types.UUID)})
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 
 // bindUnfenceTenant binds UNFENCE TENANT [FORCE], which removes the fence
 // of the tenant of the request.
-func (b ddlBinder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
+func (b binder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
 	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
 		if err := b.s.out.recordTenantTypePriv(authz.PrivFence, typeID); err != nil {
 			return nil, err

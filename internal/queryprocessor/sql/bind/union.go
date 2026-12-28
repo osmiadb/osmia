@@ -37,7 +37,7 @@ type Union struct {
 // to the type of another part. A literal in a part after the first is the
 // literal of the type of the column of the first part, as a literal is where
 // the clause expects a type.
-func (b queryBinder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
+func (b binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
 	if len(q.Selects) == 1 {
 		return nil
 	}
@@ -94,7 +94,7 @@ func (b queryBinder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) erro
 				continue
 			}
 			if !cols[j].Type.NonNull().Equal(t.NonNull()) {
-				x, err := exprBinder(b).compileAs(expr0, parts[0].sc, typerule.Expect{T: t.NonNull()})
+				x, err := b.compileAs(expr0, parts[0].sc, typerule.Expect{T: t.NonNull()})
 				if err != nil {
 					return err
 				}
@@ -150,7 +150,7 @@ func selectItemExpr(s *syntax.Select, j int) syntax.Expr {
 // unionColumn checks the column j of the SELECT part part, whose syntax is s,
 // against the type t of the column of the first part. A literal of another
 // type becomes a literal of t.
-func (b queryBinder) unionColumn(s *syntax.Select, part selectPart, j int, t types.Type) error {
+func (b binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.Type) error {
 	p := part.query
 	got := p.Columns[j].Type
 	if got.NonNull().Equal(t.NonNull()) {
@@ -158,7 +158,7 @@ func (b queryBinder) unionColumn(s *syntax.Select, part selectPart, j int, t typ
 	}
 	expr := selectItemExpr(s, j)
 	if expr != nil && typerule.IsLiteral(expr) {
-		x, err := exprBinder(b).compileAs(expr, part.sc, typerule.Expect{T: t.NonNull()})
+		x, err := b.compileAs(expr, part.sc, typerule.Expect{T: t.NonNull()})
 		if err != nil {
 			return err
 		}
@@ -178,12 +178,11 @@ func (b queryBinder) unionColumn(s *syntax.Select, part selectPart, j int, t typ
 // query q. It takes the type colType of the column of another part of a
 // UNION, or else the type of the other occurrences of its name that the
 // binder met. Without either, it fails with TYPE_MISMATCH.
-func (b queryBinder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) error {
+func (b binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) error {
 	var x *Expr
 	var err error
-	eb := exprBinder(b)
 	if !typerule.IsNull(colType) {
-		x, err = eb.compileParam(dp.param, typerule.Expect{T: colType})
+		x, err = b.compileParam(dp.param, typerule.Expect{T: colType})
 	} else {
 		knownSpec, kerr := b.s.out.knownParam(dp.param)
 		if kerr != nil {
@@ -193,7 +192,7 @@ func (b queryBinder) resolveDeferred(q *Query, dp deferredParam, colType types.T
 		if !ok {
 			return typerule.Mismatch(dp.param.Pos(), dberr.Sprintf("the parameter $%s has no type from its static context; write CAST($%s AS <type>)", dberr.IdentOf(dp.param), dberr.IdentOf(dp.param)))
 		}
-		x, err = eb.bindParam(dp.param, spec)
+		x, err = b.bindParam(dp.param, spec)
 	}
 	if err != nil {
 		return err
@@ -207,7 +206,7 @@ func (b queryBinder) resolveDeferred(q *Query, dp deferredParam, colType types.T
 // resolveOwnDeferred binds the deferred items deferred of the single SELECT
 // part q from the other occurrences of their names. A query of a UNION has
 // resolved them already, and has none left.
-func (b queryBinder) resolveOwnDeferred(deferred []deferredParam, q *Query) error {
+func (b binder) resolveOwnDeferred(deferred []deferredParam, q *Query) error {
 	for _, dp := range deferred {
 		if err := b.resolveDeferred(q, dp, types.Type{}); err != nil {
 			return err

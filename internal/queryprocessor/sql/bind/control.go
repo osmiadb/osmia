@@ -18,7 +18,7 @@ func BindKillUUID(p *syntax.Parsed, expr syntax.Expr, what dberr.ConstMsg) (*Exp
 		return nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s requires a UUID expression", dberr.Const(what)))
 	}
 	b := newBinder(configOf(Catalog{}, Request{}), p.ParamNames, p.Params)
-	x, err := exprBinder(b).compileAs(expr, &scope{}, typerule.Expect{T: types.Of(types.UUID)})
+	x, err := b.compileAs(expr, &scope{}, typerule.Expect{T: types.Of(types.UUID)})
 	if err != nil {
 		return nil, nil, err
 	}

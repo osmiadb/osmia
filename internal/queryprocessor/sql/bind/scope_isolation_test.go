@@ -1,11 +1,14 @@
 package bind
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 func TestReturningRejectsBareParamInUnionSubquery(t *testing.T) {
@@ -71,11 +74,11 @@ func TestSemiScopeIsolatesNonTopLevelClauses(t *testing.T) {
 		q := p.Statement.(*syntax.Query)
 		b := newBinder(configOf(Catalog{Uses: c, Reads: c}, Request{}), p.ParamNames, p.Params)
 		sc := newScope(nil)
-		if _, err := queryBinder(b).bindFrom(q.Selects[0].From, sc); err != nil {
+		if _, err := b.bindFrom(q.Selects[0].From, sc); err != nil {
 			t.Fatalf("bindFrom %q: %v", sql, err)
 		}
 		semis := newSemiScope()
-		if _, err := exprBinder(b).bindWhereTerm(q.Selects[0].Where, sc, semis); err != nil {
+		if _, err := b.bindWhereTerm(q.Selects[0].Where, sc, semis); err != nil {
 			t.Fatalf("bindWhereTerm %q: %v", sql, err)
 		}
 		if len(semis.makers) != 0 {
@@ -92,11 +95,11 @@ func TestSemiScopeIsolatesNonTopLevelClauses(t *testing.T) {
 		q := p.Statement.(*syntax.Query)
 		b := newBinder(configOf(Catalog{Uses: c, Reads: c}, Request{}), p.ParamNames, p.Params)
 		sc := newScope(nil)
-		if _, err := queryBinder(b).bindFrom(q.Selects[0].From, sc); err != nil {
+		if _, err := b.bindFrom(q.Selects[0].From, sc); err != nil {
 			t.Fatalf("bindFrom %q: %v", sql, err)
 		}
 		semis := newSemiScope()
-		if _, err := exprBinder(b).bindWhereTerm(q.Selects[0].Where, sc, semis); err != nil {
+		if _, err := b.bindWhereTerm(q.Selects[0].Where, sc, semis); err != nil {
 			t.Fatalf("bindWhereTerm %q: %v", sql, err)
 		}
 		for x := range semis.makers {
@@ -116,11 +119,11 @@ func TestPlanSemiIsPureOverInputs(t *testing.T) {
 	q := p.Statement.(*syntax.Query)
 	b := newBinder(configOf(Catalog{Uses: c, Reads: c}, Request{}), p.ParamNames, p.Params)
 	sc := newScope(nil)
-	if _, err := queryBinder(b).bindFrom(q.Selects[0].From, sc); err != nil {
+	if _, err := b.bindFrom(q.Selects[0].From, sc); err != nil {
 		t.Fatal(err)
 	}
 	exists := q.Selects[0].Where.(*syntax.Exists)
-	sq, err := queryBinder(b).subquery(exists.Query, sc)
+	sq, err := b.subquery(exists.Query, sc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,5 +186,76 @@ func TestPrefetchSetDeduplicatesPreservingOrder(t *testing.T) {
 	rz.add(relPrefetch{path: p2})
 	if len(rz.list) != 2 || rz.list[0].path.Index != 2 || rz.list[1].path.Index != 0 {
 		t.Fatalf("zero-value relPrefetchSet got %d entries, want [2, 0]", len(rz.list))
+	}
+}
+
+func TestBinderDDLAndExprsBoundary(t *testing.T) {
+	tbl := items(t)
+	var usesReads, readReads, snapReads int
+	uses := oneTable{t: tbl, reads: &usesReads}
+	reads := oneTable{t: tbl, reads: &readReads}
+	snap := oneTable{t: tbl, reads: &snapReads}
+	cfg := bindConfig{catalog: Catalog{Uses: uses, Reads: reads, Snapshot: snap}, query: true, paginated: true, readOnly: true}
+	lvl := &level{}
+	sq := &BoundSubquery{}
+	outerRule := &exprRule{def: tableDef{tbl}}
+	sameCfg := func(got bindConfig) bool {
+		return got.query == cfg.query &&
+			got.paginated == cfg.paginated &&
+			got.readOnly == cfg.readOnly &&
+			got.scope == cfg.scope &&
+			got.catalog.Uses == uses &&
+			got.catalog.Reads == reads &&
+			got.catalog.Snapshot == snap &&
+			got.catalog.Scan == nil
+	}
+	for _, job := range []bool{false, true} {
+		b := newBinder(cfg, []string{"p"}, 1)
+		b.s.ec = exprCtx{
+			cross:           true,
+			excludingFenced: true,
+			returning:       true,
+			insertLevel:     lvl,
+			insertSelects:   []*syntax.Select{{}},
+			inTarget:        inTarget{at: lvl, t: types.Of(types.Int64)},
+			job:             job,
+			deferRowLiteral: true,
+			optional:        opt.Some(OptionalID(2)),
+			in:              sq,
+			valueRow:        3,
+			rule:            outerRule,
+		}
+		outerPass := b.s.pass
+		outerOut := b.s.out
+
+		db := b.ddl()
+		if !sameCfg(db.s.cfg) || db.s.out != outerOut || db.s.job != job {
+			t.Fatalf("job=%v: ddl() state = %+v, want cfg=%+v out=%p job=%v", job, db.s, cfg, outerOut, job)
+		}
+
+		eb := db.exprs()
+		if !sameCfg(eb.s.cfg) || eb.s.out != outerOut {
+			t.Fatalf("job=%v: exprs() did not preserve cfg/out", job)
+		}
+		if eb.s.pass == nil || eb.s.pass == outerPass {
+			t.Fatalf("job=%v: exprs() reused or omitted passGates (got %p, outer %p)", job, eb.s.pass, outerPass)
+		}
+		wantEC := newExprCtx(job)
+		if eb.s.ec.job != job || !reflect.DeepEqual(eb.s.ec, wantEC) {
+			t.Fatalf("job=%v: exprs() ec = %+v, want %+v (job=%v)", job, eb.s.ec, wantEC, job)
+		}
+
+		keptRule := &exprRule{def: tableDef{tbl}}
+		if _, err := db.kept(keptRule, "public.t", func(kb binder, _ *scope) (*Expr, error) {
+			if kb.s.pass == nil || kb.s.pass == outerPass {
+				t.Fatalf("job=%v: kept() reused or omitted passGates", job)
+			}
+			if kb.s.ec.job != job || kb.s.ec.rule != keptRule || kb.s.ec.cross || kb.s.ec.deferRowLiteral || kb.s.ec.optional.IsSome() {
+				t.Fatalf("job=%v: kept() leaked outer exprCtx: %+v", job, kb.s.ec)
+			}
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("job=%v: kept() unexpected error: %v", job, err)
+		}
 	}
 }

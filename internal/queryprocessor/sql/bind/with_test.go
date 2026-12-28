@@ -14,7 +14,7 @@ import (
 
 // bindParts binds sql in the catalog c with the request req as Bind does,
 // and returns the binder after the statement, and the result.
-func bindParts(t *testing.T, sql string, c catalog.Reader, req Request) (stmtBinder, Bound, error) {
+func bindParts(t *testing.T, sql string, c catalog.Reader, req Request) (binder, Bound, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -39,7 +39,7 @@ func bindParts(t *testing.T, sql string, c catalog.Reader, req Request) (stmtBin
 // checkOnce fails t unless the binder b met each occurrence of a parameter
 // of the statement once, and the subqueries of the statement are distinct
 // and have the Index of their places.
-func checkOnce(t *testing.T, sql string, b stmtBinder) {
+func checkOnce(t *testing.T, sql string, b binder) {
 	t.Helper()
 	var all []int
 	for _, occ := range b.s.out.occurrences {
@@ -195,7 +195,7 @@ func TestAQueryOfWithThatNoItemNamesReadsNothingOutsideItself(t *testing.T) {
 // FROM names the query.
 func TestAQueryOfWithIsVolatileOnlyWhereAnItemNamesIt(t *testing.T) {
 	existsForTest(t)
-	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(exprBinder, *syntax.Call, *scope) (*Expr, error) {
+	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(binder, *syntax.Call, *scope) (*Expr, error) {
 		return constantOf(types.Int64Value(1), types.Of(types.Int64)), nil
 	}})
 	c := twoTables(t)

@@ -25,7 +25,7 @@ import (
 // has NULL parts.
 
 // index checks the step s, [i] or [k], after a value of the type t.
-func index(b exprBinder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
+func index(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	switch t.Kind() {
 	case types.Array:
 		return b.element(t, s, sc)
@@ -47,7 +47,7 @@ func index(b exprBinder, t types.Type, s syntax.Step, sc *scope) (foldStep, type
 // element checks the subscript [i] of an Array of the type t. i is an INT64,
 // and counts from 1. A NULL Array and a NULL i give NULL, before the check of
 // the range of i.
-func (b exprBinder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
+func (b binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	i, err := b.compileAs(s.Y, sc, typerule.Expect{T: types.Of(types.Int64)})
 	if err != nil {
 		return foldStep{}, types.Type{}, err
@@ -74,7 +74,7 @@ func (b exprBinder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, t
 
 // entry checks the key [k] of a Map of the type t. k has the type of the
 // keys. A missing key, a NULL Map, and a NULL k give NULL.
-func (b exprBinder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
+func (b binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	// k is compared with the keys and is not stored, so a number keeps its
 	// own digits, as in a comparison.
 	k, err := b.compileAs(s.Y, sc, typerule.Expect{T: t.Key(), Compare: true})
@@ -97,7 +97,7 @@ func (b exprBinder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, typ
 }
 
 // fieldRule is the rule of the postfix operator .name: the field of a Struct.
-func fieldRule(_ exprBinder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
+func fieldRule(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 	read, typ, err := field(t, s.Name)
 	if err != nil {
 		return foldStep{}, types.Type{}, err

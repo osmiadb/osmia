@@ -33,7 +33,7 @@ func BindDropOutbox(p *syntax.Parsed, c Catalog) (*DropOutbox, ParamTable, error
 		return nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("expected %s, found %s", dberr.IdentOf(statements.DropOutbox), dberr.IdentOf(p.Statement.Kind())))
 	}
 	b := newBinder(configOf(c, Request{}), p.ParamNames, p.Params)
-	out, err := ddlBinder(b).bindDropOutbox(s)
+	out, err := b.bindDropOutbox(s)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -86,14 +86,14 @@ func resolveDropOutboxTenantType(name *syntax.ObjectName, c catalog.Reader) (typ
 // TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
 // GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
 // target fails with INVALID_REQUEST.
-func (b ddlBinder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
+func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {
 		typ, ttID, fullID, err := resolveDropOutboxTenantType(s.TenantType, b.s.cfg.catalog.Uses)
 		if err != nil {
 			return nil, err
 		}
-		x, err := exprBinder(b).compileAs(s.Tenant, &scope{}, typerule.Expect{T: typ})
+		x, err := b.compileAs(s.Tenant, &scope{}, typerule.Expect{T: typ})
 		if err != nil {
 			return nil, err
 		}
@@ -108,7 +108,7 @@ func (b ddlBinder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	if s.On == nil {
 		return out, nil
 	}
-	target, err := eventBinder(b).asyncTarget(s.On, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
+	target, err := b.asyncTarget(s.On, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}

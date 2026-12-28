@@ -96,12 +96,12 @@ func (*AlterTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 // defaults, and the drops of indexes, links, and constraints in
 // alter_columns.go; the types and fields in alter_types.go; and the indexes,
 // links, and constraints added or rebuilt in alter_same_tx.go.
-func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
+func (b ddlBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
 		return nil, err
 	}
 	if s.Action == syntax.AlterAddLink && s.Link != nil {
-		if err := ddlBinder(b).recordLinkSchemas([]*syntax.LinkDef{s.Link}); err != nil {
+		if err := b.recordLinkSchemas([]*syntax.LinkDef{s.Link}); err != nil {
 			return nil, err
 		}
 	}
@@ -162,17 +162,17 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterDropField:
 		err = b.dropField(act, a)
 	case syntax.AlterAddIndex:
-		if b.s.ec.job {
+		if b.s.job {
 			return bindStartJobAddIndex(b, act, a)
 		}
 		err = b.addIndex(act, a)
 	case syntax.AlterRebuildIndex:
-		if b.s.ec.job {
+		if b.s.job {
 			return bindStartJobRebuildIndex(b, act, a)
 		}
 		err = rebuildIndex(act, a)
 	case syntax.AlterAddConstraint:
-		if b.s.ec.job {
+		if b.s.job {
 			if act.Constraint != nil && act.Constraint.Kind == syntax.ConstraintCheck {
 				return bindStartJobAddCheck(b, act, a)
 			}
@@ -180,17 +180,17 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		}
 		err = b.addTableConstraint(act, a)
 	case syntax.AlterRebuildConstraint:
-		if b.s.ec.job {
+		if b.s.job {
 			return bindStartJobRebuildConstraint(b, act, a)
 		}
 		err = rebuildConstraint(act, a)
 	case syntax.AlterAddLink:
-		if b.s.ec.job {
+		if b.s.job {
 			return bindStartJobAddLink(b, act, a)
 		}
-		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
+		err = b.addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
 	case syntax.AlterAddOnDelete:
-		if b.s.ec.job {
+		if b.s.job {
 			return bindStartJobAddOnDelete(b, act, a)
 		}
 		err = bindAlterAddOnDelete(b, act, a)
@@ -216,7 +216,7 @@ func ColumnDefault(cat catalog.Reader, t *catalog.Table, col catalog.Column, now
 		return types.Null(), nil
 	}
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
-	x, err := keptExpr(writeRow{def: tableDef{t}}, col, col.Default, ddlBinder(b).columnDefault)
+	x, err := keptExpr(writeRow{def: tableDef{t}}, col, col.Default, b.ddl().columnDefault)
 	if err != nil {
 		return types.Value{}, err
 	}

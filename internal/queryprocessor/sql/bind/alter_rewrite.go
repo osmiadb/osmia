@@ -174,7 +174,7 @@ type namedAt struct {
 // targets of the links of d through Uses. The definition keeps the texts,
 // so a text that does not parse is a defect, which fails with INTERNAL; a
 // text that does not bind fails with the error of the bind.
-func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, names []namedAt) error) error {
+func (b ddlBinder) keptNames(d schemaDef, full string, f func(k keptText, names []namedAt) error) error {
 	var names []namedAt
 	record := func(n *syntax.Ident, use nameUse) { names = append(names, namedAt{n: n, use: use}) }
 	def := d.columns()
@@ -189,7 +189,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 		rule := generatedRule(d, c)
 		rule.names, names = record, nil
 		cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
-		if _, err := ddlBinder(cb).kept(rule, full, func(eb exprBinder, sc *scope) (*Expr, error) { return eb.assigned(e, c, sc) }); err != nil {
+		if _, err := cb.ddl().kept(rule, full, func(eb binder, sc *scope) (*Expr, error) { return eb.assigned(e, c, sc) }); err != nil {
 			return err
 		}
 		if err := f(keptGenerated{col: i}, names); err != nil {
@@ -204,7 +204,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 		names = nil
 		cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
 		cb.s.ec.rule = &exprRule{what: dberr.Sprintf("the condition of a CHECK constraint"), def: d, deterministic: true, names: record}
-		if _, err := exprBinder(cb).condition(e, checkScope(d, full, nil), "CHECK"); err != nil {
+		if _, err := cb.condition(e, checkScope(d, full, nil), "CHECK"); err != nil {
 			return err
 		}
 		if err := f(keptCheck{check: i}, names); err != nil {
@@ -219,7 +219,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 				return err
 			}
 			names = nil
-			if _, _, err := bindTTLExpr(ddlBinder(cb), t, full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), nil, record); err != nil {
+			if _, _, err := bindTTLExpr(cb.ddl(), t, full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), nil, record); err != nil {
 				return err
 			}
 			if err := f(keptRowTTL{}, names); err != nil {
@@ -236,7 +236,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 				return err
 			}
 			names = nil
-			if _, _, err := bindTTLExpr(ddlBinder(cb), t, full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(full)), nil, record); err != nil {
+			if _, _, err := bindTTLExpr(cb.ddl(), t, full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(full)), nil, record); err != nil {
 				return err
 			}
 			if err := f(keptColumnTTL{col: i}, names); err != nil {
@@ -244,7 +244,7 @@ func (b alterBinder) keptNames(d schemaDef, full string, f func(k keptText, name
 			}
 		}
 		for hi, h := range t.OnDeleteEmits {
-			if err := bindKeptDeleteHook(alterBinder(cb), b.s.cfg.catalog.Uses, t, full, hi, h, false, f); err != nil {
+			if err := bindKeptDeleteHook(cb.ddl(), b.s.cfg.catalog.Uses, t, full, hi, h, false, f); err != nil {
 				return err
 			}
 		}
@@ -344,18 +344,18 @@ func (c changedObjects) Descriptor(id catalog.ObjectID) (catalog.Descriptor, boo
 // after the change. An expression that no longer binds fails with the
 // error of the bind, such as a name that now names both the table and a
 // column.
-func (b alterBinder) checkKept(a *alteration, full string) error {
+func (b ddlBinder) checkKept(a *alteration, full string) error {
 	defs := []catalog.Descriptor{a.object}
 	for _, p := range a.peers {
 		defs = append(defs, p.Def)
 	}
 	cb := newBinder(bindConfig{catalog: Catalog{Uses: changedObjects{base: b.s.cfg.catalog.Uses, defs: defs}, Reads: b.s.cfg.catalog.Reads, Snapshot: b.s.cfg.catalog.Snapshot}, scope: b.s.cfg.scope}, nil, 0)
 	none := func(keptText, []namedAt) error { return nil }
-	if err := alterBinder(cb).keptNames(a.def, full, none); err != nil {
+	if err := cb.ddl().keptNames(a.def, full, none); err != nil {
 		return err
 	}
 	for _, p := range a.peers {
-		if err := alterBinder(cb).keptNames(tableDef{p.Def}, p.Name, none); err != nil {
+		if err := cb.ddl().keptNames(tableDef{p.Def}, p.Name, none); err != nil {
 			return err
 		}
 	}

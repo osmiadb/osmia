@@ -70,7 +70,7 @@ type grouping struct {
 // after AS: the key is the expression of the item, and the name reads the
 // key in the clauses after GROUP BY. Two items with the name fail with
 // INVALID_REQUEST.
-func (b queryBinder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
+func (b binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
 	aggregates := slices.ContainsFunc(s.Items, func(item *syntax.SelectItem) bool {
 		return item.Expr != nil && callsAggregate(item.Expr)
 	})
@@ -91,7 +91,7 @@ func (b queryBinder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope,
 				g.keys[i], g.aliases[i] = item.Expr, ref.Parts[0].Name
 			}
 		}
-		x, err := exprBinder(b).compile(g.keys[i], sc)
+		x, err := b.compile(g.keys[i], sc)
 		if err != nil {
 			return nil, err
 		}
@@ -107,7 +107,7 @@ func (b queryBinder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope,
 	grouped.group = g
 	if s.Having != nil {
 		var err error
-		if out.Having, err = exprBinder(b).condition(s.Having, &grouped, "HAVING"); err != nil {
+		if out.Having, err = b.condition(s.Having, &grouped, "HAVING"); err != nil {
 			return nil, err
 		}
 	}

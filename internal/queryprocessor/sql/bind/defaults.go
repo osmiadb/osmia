@@ -66,8 +66,8 @@ type exprRule struct {
 // kept checks an expression of the definition of the table of the rule r,
 // by r: check checks the expression in the scope of a row of the table,
 // whose name with its namespace is full.
-func (b ddlBinder) kept(r *exprRule, full string, check func(b exprBinder, sc *scope) (*Expr, error)) (*Expr, error) {
-	kb := exprBinder(b)
+func (b ddlBinder) kept(r *exprRule, full string, check func(b binder, sc *scope) (*Expr, error)) (*Expr, error) {
+	kb := b.exprs()
 	kb.s.ec.rule = r
 	return check(kb, rowScope(r.def, full, r.reads))
 }
@@ -276,7 +276,7 @@ func (b ddlBinder) checkedDefault(d schemaDef, full string, col catalog.Column, 
 // columnDefault checks the DEFAULT e of the column col of d, whose name
 // with its namespace is full, and returns it.
 func (b ddlBinder) columnDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-	return b.kept(defaultRule(d, col), full, func(b exprBinder, sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
+	return b.kept(defaultRule(d, col), full, func(b binder, sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
 // generatedValue checks the expression e of the generated column col of d,
@@ -290,19 +290,19 @@ func (b ddlBinder) generatedValue(d schemaDef, full string, col catalog.Column, 
 func (b ddlBinder) generatedReading(d schemaDef, full string, col catalog.Column, e syntax.Expr, reads *ColumnSet) (*Expr, error) {
 	r := generatedRule(d, col)
 	r.reads = reads
-	return b.kept(r, full, func(b exprBinder, sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
+	return b.kept(r, full, func(b binder, sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
 // insertDefaults returns the DEFAULT of each column of the row w that a
 // write does not write: whose position is not in targets and whose stage is
 // not StageDeleteOnly.
-func (b dmlBinder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) {
+func (b binder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
 		if col.Stage == catalog.StageDeleteOnly || col.Default == nil || slices.Contains(targets, pos) {
 			continue
 		}
-		x, err := keptExpr(w, col, col.Default, ddlBinder(b).columnDefault)
+		x, err := keptExpr(w, col, col.Default, b.ddl().columnDefault)
 		if err != nil {
 			return nil, err
 		}
@@ -314,13 +314,13 @@ func (b dmlBinder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, erro
 // writeOnlyDefaults returns the DEFAULT of each StageWriteOnly column of w
 // that has a DEFAULT expression, so UPDATE and ON CONFLICT DO UPDATE populate
 // rows whose payload omits the column while preserving explicit NULL values.
-func (b dmlBinder) writeOnlyDefaults(w writeRow) ([]ColumnExpr, error) {
+func (b binder) writeOnlyDefaults(w writeRow) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
 		if col.Stage != catalog.StageWriteOnly || col.Default == nil {
 			continue
 		}
-		x, err := keptExpr(w, col, col.Default, ddlBinder(b).columnDefault)
+		x, err := keptExpr(w, col, col.Default, b.ddl().columnDefault)
 		if err != nil {
 			return nil, err
 		}
@@ -333,14 +333,14 @@ func (b dmlBinder) writeOnlyDefaults(w writeRow) ([]ColumnExpr, error) {
 // row w (excluding StageDeleteOnly columns), which a write of the row computes
 // from the row. The statement reads the columns that the expressions read, so
 // they count in the reads of w, as the columns that its CHECK conditions read do.
-func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
+func (b binder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
 		if col.Stage == catalog.StageDeleteOnly || col.Generated == nil {
 			continue
 		}
 		x, err := keptExpr(w, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-			return ddlBinder(b).generatedReading(d, name, col, e, w.reads)
+			return b.ddl().generatedReading(d, name, col, e, w.reads)
 		})
 		if err != nil {
 			return nil, err
@@ -355,7 +355,7 @@ func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 func CompileDefault(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {
 	schema, object := catalog.SplitName(full)
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
-	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Default, ddlBinder(b).columnDefault)
+	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Default, b.ddl().columnDefault)
 	if err != nil {
 		return EvalExpr{}, err
 	}
@@ -369,7 +369,7 @@ func GeneratedReads(cat catalog.Reader, t *catalog.Table, full string, col catal
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	reads := newColumnSet(len(t.Columns))
 	if _, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object, reads: reads}, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-		return ddlBinder(b).generatedReading(d, name, col, e, reads)
+		return b.ddl().generatedReading(d, name, col, e, reads)
 	}); err != nil {
 		return nil, err
 	}
@@ -381,7 +381,7 @@ func GeneratedReads(cat catalog.Reader, t *catalog.Table, full string, col catal
 func CompileGenerated(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {
 	schema, object := catalog.SplitName(full)
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
-	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Generated, ddlBinder(b).generatedValue)
+	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Generated, b.ddl().generatedValue)
 	if err != nil {
 		return EvalExpr{}, err
 	}

@@ -443,7 +443,7 @@ func (s *scope) named(parts []*syntax.Ident) (*relation, error) {
 
 // resolveRef resolves a dot-separated reference ref in scope sc to either a
 // value expression *Expr or an active *linkHandle (when ref ends at a LINK).
-func (b exprBinder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle, error) {
+func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle, error) {
 	if x := sc.group.key(ref); x != nil {
 		return x, nil, nil
 	}
@@ -465,15 +465,14 @@ func (b exprBinder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHa
 		if prefixLen > 0 && m.rel.table != nil && b.s.ec.rule != nil && b.s.ec.rule.names != nil {
 			b.s.ec.rule.names(ref.Parts[prefixLen-1], nameUse{table: m.rel.table.ID})
 		}
-		pb := pathBinder(b)
-		h, err := pb.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
+		h, err := b.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
 		if err != nil {
 			return nil, nil, err
 		}
 		var x *Expr
 		for i, name := range fields {
 			if h != nil {
-				nextExpr, nextH, err := pb.followLinkStep(h, name, ref.Depth, sc)
+				nextExpr, nextH, err := b.followLinkStep(h, name, ref.Depth, sc)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -513,7 +512,7 @@ func (b exprBinder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHa
 }
 
 // applyStructFields applies a sequence of .field steps to a Struct expression x.
-func (b exprBinder) applyStructFields(x *Expr, fields []*syntax.Ident, sc *scope) (*Expr, error) {
+func (b binder) applyStructFields(x *Expr, fields []*syntax.Ident, sc *scope) (*Expr, error) {
 	if len(fields) == 0 {
 		return x, nil
 	}
@@ -531,7 +530,7 @@ func (b exprBinder) applyStructFields(x *Expr, fields []*syntax.Ident, sc *scope
 // compileColumnRef checks the reference ref to a column, Struct field, or
 // LINK path in scope sc. A bare LINK without a trailing column or .(...) fails
 // with INVALID_REQUEST.
-func (b exprBinder) compileColumnRef(ref *syntax.ColumnRef, sc *scope) (*Expr, error) {
+func (b binder) compileColumnRef(ref *syntax.ColumnRef, sc *scope) (*Expr, error) {
 	x, h, err := b.resolveRef(ref, sc)
 	if err != nil {
 		return nil, err

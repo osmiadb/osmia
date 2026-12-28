@@ -146,7 +146,7 @@ type deferredParam struct {
 // compileParam checks the parameter placeholder e where its place expects
 // want. It rejects any '?' whose complete type is not uniquely fixed from
 // static context with TYPE_MISMATCH at e.Pos().
-func (b exprBinder) compileParam(e *syntax.Param, want typerule.Expect) (*Expr, error) {
+func (b binder) compileParam(e *syntax.Param, want typerule.Expect) (*Expr, error) {
 	if err := b.s.ec.rule.param(e.Pos()); err != nil {
 		return nil, err
 	}
@@ -163,7 +163,7 @@ func (b exprBinder) compileParam(e *syntax.Param, want typerule.Expect) (*Expr, 
 
 // compileExactParam binds '?' directly inside CAST(? AS <type>) to to with
 // Exact: true, preserving nullability, DECIMAL digits, and TIMESTAMP zone.
-func (b exprBinder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error) {
+func (b binder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error) {
 	if err := b.s.ec.rule.param(p.Pos()); err != nil {
 		return nil, err
 	}
@@ -174,7 +174,7 @@ func (b exprBinder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, er
 // bound expression, which reads the value of the parameter by its ParamID:
 // the index of its name in the order of the first occurrences of the names
 // in the text. An occurrence that binding visits again replaces its spec.
-func (b exprBinder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
+func (b binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 	if p.Index < 0 || p.Index >= len(b.s.out.params) {
 		return nil, fmt.Errorf("bind: parameter index %d out of range (%d)", p.Index, len(b.s.out.params))
 	}
@@ -361,7 +361,7 @@ func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 
 // compileForParam checks e in sc, providing Expect{T: typ} only when e is a
 // parameter placeholder so literal typing rules for the clause are unchanged.
-func (b exprBinder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Expr, error) {
+func (b binder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Expr, error) {
 	if typerule.RankOf(e) == typerule.ParamOnly {
 		return b.compileAs(e, sc, typerule.Expect{T: typ})
 	}

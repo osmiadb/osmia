@@ -112,7 +112,7 @@ func literalExpr(res typerule.LiteralResult) (*Expr, error) {
 // literal of a known type is an error of the row: it returns the expression
 // that fails with it, and the statement skips the row when it evaluates the
 // expression. Another failure fails the statement.
-func (b exprBinder) rowLiteral(x *Expr, err error) (*Expr, error) {
+func (b binder) rowLiteral(x *Expr, err error) (*Expr, error) {
 	if err == nil {
 		return x, nil
 	}
@@ -123,7 +123,7 @@ func (b exprBinder) rowLiteral(x *Expr, err error) (*Expr, error) {
 }
 
 // compileArray checks ARRAY[...], where its place expects want.
-func (b exprBinder) compileArray(e *syntax.ArrayLit, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileArray(e *syntax.ArrayLit, sc *scope, want typerule.Expect) (*Expr, error) {
 	w := want.T.NonNull()
 	var elems []*Expr
 	var err error
@@ -183,7 +183,7 @@ func (b exprBinder) compileArray(e *syntax.ArrayLit, sc *scope, want typerule.Ex
 }
 
 // compileMap checks MAP[...], where its place expects want.
-func (b exprBinder) compileMap(e *syntax.MapLit, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileMap(e *syntax.MapLit, sc *scope, want typerule.Expect) (*Expr, error) {
 	w := want.T.NonNull()
 	var keys, values []*Expr
 	var err error
@@ -261,7 +261,7 @@ func (b exprBinder) compileMap(e *syntax.MapLit, sc *scope, want typerule.Expect
 // compileStruct checks STRUCT(...), where its place expects want. A
 // STRUCT(...) without names takes the names from the Struct that its place
 // expects, which has as many fields.
-func (b exprBinder) compileStruct(e *syntax.StructLit, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want typerule.Expect) (*Expr, error) {
 	w := want.T.NonNull()
 	named := e.Fields[0].Name != nil
 	usable := w.Kind() == types.Struct && w.Complete() && len(w.Fields()) == len(e.Fields)
@@ -373,7 +373,7 @@ func checked(env *Env, v types.Value, typ types.Type, check bool, what dberr.Con
 // ParamOnly), propagating the unified non-null type to lower-priority ranks.
 // Non-parameter literals keep Compare: true so DECIMAL literals retain their
 // own digits for unification, while '?' uses paramCompare.
-func (b exprBinder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([]*Expr, error) {
+func (b binder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([]*Expr, error) {
 	xs := make([]*Expr, len(es))
 	var want types.Type
 	for _, r := range []typerule.OperandRank{typerule.OwnType, typerule.ZoneOnly, typerule.TakesAll, typerule.ParamOnly} {
@@ -424,7 +424,7 @@ func unifyAll(xs []*Expr, es []syntax.Expr, msg dberr.ConstMsg) (types.Type, err
 // them a type. Any other expression keeps its type, and CAST converts its
 // value: a CAST between two types that CAST does not convert fails with
 // TYPE_MISMATCH. The result has the type that cast.Compile gives.
-func (b exprBinder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
+func (b binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 	to, err := typerule.BindType(e.Type, b.s.out.nominalType(b.s.cfg.catalog.Uses))
 	if err != nil {
 		return nil, err

@@ -111,7 +111,7 @@ func bindTTLExpr(b ddlBinder, t *catalog.Table, full string, e syntax.Expr, what
 	}
 	cb.s.ec.rule = ttlExprRule(t, what, collector, out, names)
 	sc := checkScope(tableDef{t}, full, nil)
-	x, err := exprBinder(cb).compile(e, sc)
+	x, err := cb.compile(e, sc)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -170,7 +170,7 @@ func bindTTLSetExpr(b ddlBinder, t *catalog.Table, full string, colPos catalog.C
 		return types.Value{}, err
 	}
 	cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
-	x, err := exprBinder(cb).assigned(setExpr, col, &scope{})
+	x, err := cb.assigned(setExpr, col, &scope{})
 	if err != nil {
 		return types.Value{}, err
 	}

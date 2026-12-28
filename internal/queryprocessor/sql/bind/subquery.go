@@ -199,14 +199,14 @@ func (n *Nested) nest(prepare func() ([]*BoundSubquery, []*Path, []UsedType, []U
 // it to the subqueries of the statement. The query reads the columns of sc
 // and of the levels that enclose it by their names, after the columns of
 // its own FROM.
-func (b queryBinder) subquery(q *syntax.Query, sc *scope) (*BoundSubquery, error) {
+func (b binder) subquery(q *syntax.Query, sc *scope) (*BoundSubquery, error) {
 	return b.subqueryWithInTarget(q, sc, types.Type{})
 }
 
 // subqueryWithInTarget binds the query q of X IN (<query>) as subquery
 // does, where target is the static type of X when X was compiled before
 // the query, and the zero Type otherwise.
-func (b queryBinder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
+func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
 	sq, err := b.bindSubquery(q, sc, target)
 	if err != nil {
 		return nil, err
@@ -230,7 +230,7 @@ func (g *passGates) runs(sq *BoundSubquery, ec exprCtx) {
 
 // bindSubquery binds the query q in the scope sc as a subquery of the
 // statement that no place runs yet, as subqueryWithInTarget does.
-func (b queryBinder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
+func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
 	if err := b.s.ec.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
@@ -300,7 +300,7 @@ func oneColumn(q *BoundSubquery, what dberr.Msg, at int) (Column, error) {
 // subquery stops at its first row, and can have any number of columns. It has
 // ExistsForm, and a semi-join reads its rows when the check of WHERE makes
 // one (semijoin.go).
-func (b queryBinder) compileExistsTerm(e *syntax.Exists, sc *scope) (*Expr, semiMaker, error) {
+func (b binder) compileExistsTerm(e *syntax.Exists, sc *scope) (*Expr, semiMaker, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, nil, err
@@ -357,7 +357,7 @@ func columnsStruct(cols []Column, colIDs []dberr.Ident, what dberr.Msg, at int) 
 // (NULL on 0 rows; a Struct of all columns on 1 row, charged against
 // computed_value and statement_memory). A second row fails with
 // VALUE_OUT_OF_RANGE.
-func (b queryBinder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
+func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
@@ -420,13 +420,12 @@ func (b queryBinder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, e
 // and IN looks X up in it. Another subquery runs at each evaluation, and
 // stops at the first value that X equals. A semi-join of IN that the
 // statement probes lazily runs its Probe instead (semijoin.go).
-func (b queryBinder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMaker, error) {
+func (b binder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMaker, error) {
 	name := inOpName(e.Not)
-	eb := exprBinder(b)
 	var x *Expr
 	var err error
 	if typerule.RankOf(e.X) == typerule.OwnType {
-		if x, err = eb.compile(e.X, sc); err != nil {
+		if x, err = b.compile(e.X, sc); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -443,7 +442,7 @@ func (b queryBinder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMak
 		return nil, nil, err
 	}
 	if x == nil {
-		if x, err = eb.compileAs(e.X, sc, typerule.Expect{T: col.Type, Compare: true}); err != nil {
+		if x, err = b.compileAs(e.X, sc, typerule.Expect{T: col.Type, Compare: true}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -572,7 +571,7 @@ func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
 // their values, as the rows of DISTINCT do: the run of the subquery holds
 // them until it ends, and a Fixed subquery, whose Array the statement
 // keeps, holds them until the statement ends.
-func (b queryBinder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error) {
+func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err

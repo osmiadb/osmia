@@ -36,7 +36,7 @@ func (*SystemView) source() {}
 // without CROSS TENANT the views of the mode 2, and a CROSS TENANT query
 // the views of the mode 3. Each view of the mode 3 is a target of the
 // CROSS TENANT query.
-func (b queryBinder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
+func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	object := name.Name.Name.Name
 	v, ok := systemviews.Lookup(object)
 	if !ok {

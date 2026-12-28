@@ -173,18 +173,18 @@ func nullableOf(t *testing.T, typ types.Type) types.Type {
 // a call of a volatile function is Volatile.
 type function struct {
 	name     string
-	compile  func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error)
+	compile  func(b binder, e *syntax.Call, sc *scope) (*Expr, error)
 	volatile bool
 }
 
 // registerForTest adds f for the test t, and removes it at the end of t.
 func registerForTest(t *testing.T, f function) {
 	t.Helper()
-	testCalls[f.name] = func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error) {
+	testCalls[f.name] = func(b binder, e *syntax.Call, sc *scope) (*Expr, error) {
 		x, err := f.compile(b, e, sc)
 		if err == nil && f.volatile {
 			x.Volatile = true
-			callBinder(b).volatileCall()
+			b.volatileCall()
 		}
 		return x, err
 	}

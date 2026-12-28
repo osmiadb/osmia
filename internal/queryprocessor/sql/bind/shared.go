@@ -22,7 +22,7 @@ import (
 // The checks are static: they depend on the definition of t alone, and not
 // on the rows. across reports whether t is a target of a CROSS TENANT
 // query, which the caller records with readsAcross.
-func (b stmtBinder) checkTableAccess(t *catalog.Table, full string) (across bool, err error) {
+func (b binder) checkTableAccess(t *catalog.Table, full string) (across bool, err error) {
 	fullID := qualifiedIdent(full)
 	if typeID, has := b.s.cfg.scope.TenantType.Get(); has {
 		switch {
@@ -64,7 +64,7 @@ func tenantTypeIdent(t *catalog.Table) dberr.Ident {
 // checkTableWriteTarget rejects writes and TRUNCATE TABLE against a SHARED
 // table from a request with a tenant ID, while leaving reads of SHARED tables
 // inside subqueries or INSERT ... SELECT allowed.
-func (b dmlBinder) checkTableWriteTarget(name *syntax.ObjectName) error {
+func (b binder) checkTableWriteTarget(name *syntax.ObjectName) error {
 	if !b.s.cfg.scope.TenantType.IsSome() {
 		return nil
 	}
@@ -79,28 +79,28 @@ func (b dmlBinder) checkTableWriteTarget(name *syntax.ObjectName) error {
 	return nil
 }
 
-func (b dmlBinder) bindInsertAccess(s *syntax.Insert) (Statement, error) {
+func (b binder) bindInsertAccess(s *syntax.Insert) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
 	return b.bindInsert(s)
 }
 
-func (b dmlBinder) bindUpdateAccess(s *syntax.Update) (Statement, error) {
+func (b binder) bindUpdateAccess(s *syntax.Update) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
 	return b.bindUpdate(s)
 }
 
-func (b dmlBinder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
+func (b binder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
 	return b.bindDelete(s)
 }
 
-func (b dmlBinder) bindTruncateTableAccess(s *syntax.TruncateTable) (Statement, error) {
+func (b binder) bindTruncateTableAccess(s *syntax.TruncateTable) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}

@@ -93,7 +93,7 @@ func (s sentStarts) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKe
 		s.t.Errorf("%s went out with PutExclusiveOnce, which gives up at the first failure", key)
 	}
 	id := itemIn(s.t, data).ItemID()
-	rec, err := LoadRecord(s.local)
+	rec, err := loadRecord(s.local)
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func itemIn(t *testing.T, data []byte) backupfmt.Item {
 }
 
 func newLedger(t *testing.T, store objstore.Store, local Local, url string) *Ledger {
-	return New(sentStarts{store, t, local}, local, url)
+	return New(sentStarts{store, t, local}, NewRecordStore(local), url)
 }
 
 func openLedger(t *testing.T, store objstore.Store, d *dir, own ids.DatabaseHistory, url string) (*Ledger, error) {
@@ -345,7 +345,7 @@ func TestAServerThatDiesAgainAndAgainStarts(t *testing.T) {
 		}
 		delayed = append(delayed, heldItem{key: h.key, data: h.data})
 	}
-	rec, err := LoadRecord(d)
+	rec, err := loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +364,7 @@ func TestAServerThatDiesAgainAndAgainStarts(t *testing.T) {
 		t.Fatalf("in-memory sent commit IDs after boot = %v, want empty", kl.SentCommitIDs)
 	}
 	commit(t, l, 2)
-	rec, err = LoadRecord(d)
+	rec, err = loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,9 +777,9 @@ func TestConcurrentCloseMonotonicAndRetention(t *testing.T) {
 			commit(t, l, i+1)
 		}
 		a := *l
-		a.local = &dir{data: d.data}
+		a.records = NewRecordStore(&dir{data: d.data})
 		b := *l
-		b.local = &dir{data: d.data}
+		b.records = NewRecordStore(&dir{data: d.data})
 		hooked := &beforePutItemStore{Store: store, hook: func(backupfmt.ObjectKey) {
 			if err := b.Close(t.Context(), now.Add(time.Second), largeFloor, retLarge); err != nil {
 				t.Errorf("b.Close: %v", err)
@@ -807,9 +807,9 @@ func TestConcurrentCloseMonotonicAndRetention(t *testing.T) {
 			commit(t, l, i+1)
 		}
 		a := *l
-		a.local = &dir{data: d.data}
+		a.records = NewRecordStore(&dir{data: d.data})
 		b := *l
-		b.local = &dir{data: d.data}
+		b.records = NewRecordStore(&dir{data: d.data})
 		hooked := &beforePutItemStore{Store: store, hook: func(backupfmt.ObjectKey) {
 			if err := a.Close(t.Context(), now, smallFloor, retSmall); err != nil {
 				t.Errorf("a.Close: %v", err)
@@ -1002,7 +1002,7 @@ func TestTwoCopiesOfARunningMachineMakeOtherCommits(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	twin := *l
-	twin.local = &dir{data: d.data}
+	twin.records = NewRecordStore(&dir{data: d.data})
 	commit(t, l, 1)
 	err := twin.Commit(t.Context(), CommitInput{CutTime: 1})
 	if _, ok := errors.AsType[*OtherWriterError](err); !ok {
@@ -1019,7 +1019,7 @@ func TestRecordBoundsToEightDestinations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rec, err := LoadRecord(d)
+	rec, err := loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1052,7 +1052,7 @@ func TestSettleConflictOnFreeNameIsRetryable(t *testing.T) {
 		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 		l := mustOpen(t, store, d, own)
 		phantom := &phantomExistsStore{Store: store, active: true}
-		l.store = sentStarts{phantom, t, l.local}
+		l.store = sentStarts{phantom, t, l.records.local}
 		err := l.Commit(t.Context(), CommitInput{CutTime: 1})
 		if err == nil {
 			t.Fatal("expected retryable error on conflict")
@@ -1081,7 +1081,7 @@ func TestSettleConflictOnFreeNameIsRetryable(t *testing.T) {
 		if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 			t.Fatal(err)
 		}
-		l.store = sentStarts{&phantomExistsStore{Store: store, active: true}, t, l.local}
+		l.store = sentStarts{&phantomExistsStore{Store: store, active: true}, t, l.records.local}
 		err := l.Commit(t.Context(), CommitInput{CutTime: 1})
 		if _, ok := errors.AsType[*LostError](err); !ok {
 			t.Fatalf("Commit with conflict and deleted log = %T (%v), want *LostError", err, err)
@@ -1108,8 +1108,8 @@ func TestAConflictIsDecidedByTheObjectThatIsThere(t *testing.T) {
 		l := mustOpen(t, store, &dir{}, identity(t, 1, 1, 1))
 		commit(t, l, 1)
 		other := *l
-		other.local = &dir{}
-		l.store = sentStarts{answersConflict{store}, t, l.local}
+		other.records = NewRecordStore(&dir{})
+		l.store = sentStarts{answersConflict{store}, t, l.records.local}
 		return store, l, &other
 	}
 	t.Run("a commit of another writer", func(t *testing.T) {
@@ -1121,11 +1121,11 @@ func TestAConflictIsDecidedByTheObjectThatIsThere(t *testing.T) {
 	})
 	t.Run("the own commit", func(t *testing.T) {
 		store, l, _ := setup(t)
-		l.store = sentStarts{&wire{Store: answersConflict{store}, fate: func(backupfmt.ObjectKey) fate { return answerLost }}, t, l.local}
+		l.store = sentStarts{&wire{Store: answersConflict{store}, fate: func(backupfmt.ObjectKey) fate { return answerLost }}, t, l.records.local}
 		if err := l.Commit(t.Context(), CommitInput{CutTime: 2}); err == nil {
 			t.Fatal("the commit got an answer")
 		}
-		l.store = sentStarts{answersConflict{store}, t, l.local}
+		l.store = sentStarts{answersConflict{store}, t, l.records.local}
 		if err := l.Settle(t.Context()); err != nil {
 			t.Fatalf("Settle = %v", err)
 		}
@@ -1177,7 +1177,7 @@ func TestBootRetryResendsSameCommitBytes(t *testing.T) {
 			t.Fatal("expected error while commit unanswered")
 		}
 	}
-	rec, err := LoadRecord(d)
+	rec, err := loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1205,7 +1205,7 @@ func TestSettleResendsIdenticalBytesAfterFailure(t *testing.T) {
 	store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 	l := mustOpen(t, store, d, own)
 	recStore := &recordCommitPuts{Store: store, failRemaining: 1, ids: map[backupfmt.CommitID]bool{}}
-	l.store = sentStarts{recStore, t, l.local}
+	l.store = sentStarts{recStore, t, l.records.local}
 	if err := l.Commit(t.Context(), CommitInput{CutTime: 5}); err == nil {
 		t.Fatal("expected unanswered commit error")
 	}
@@ -1336,7 +1336,7 @@ func TestCloseAndFollowDoNotSpinOnConflict(t *testing.T) {
 		store, d, own := objstore.NewMem(), &dir{}, identity(t, 1, 1, 1)
 		l := mustOpen(t, store, d, own)
 		c := &conflictStore{Store: store, items: true, limit: 100}
-		l.store = sentStarts{c, t, l.local}
+		l.store = sentStarts{c, t, l.records.local}
 		p := backupfmt.Place{History: 1, Seq: 1}
 		err := l.Close(t.Context(), now, backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10)
 		if err == nil || errors.Is(err, errConflictProbeGaveUp) || c.n != 1 {
@@ -1389,7 +1389,7 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("returning to A after landed start failed: %v", err)
 		}
-		rec, err := LoadRecord(d)
+		rec, err := loadRecord(d)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1407,7 +1407,7 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 		if _, err := openLedger(t, h, d, own, "test://a"); err == nil {
 			t.Fatal("expected lost answer on start item")
 		}
-		recBefore, err := LoadRecord(d)
+		recBefore, err := loadRecord(d)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1426,7 +1426,7 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 		if !ok || known.Item.ItemID() == openA.SentItemIDs[0] || known.Item.ItemIdentity() != own {
 			t.Fatalf("adopted item = %+v (ok=%t), want another ID than %v and the same identity", known, ok, openA.SentItemIDs[0])
 		}
-		rec, err := LoadRecord(d)
+		rec, err := loadRecord(d)
 		if err != nil {
 			t.Fatal(err)
 		}

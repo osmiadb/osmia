@@ -88,7 +88,7 @@ func ownTakeover(t *testing.T, store *objstore.Mem, floor opt.Val[backupfmt.Floo
 		Floor:   floor,
 	}
 	writeItem(t, store, 2, start)
-	rec, err := EncodeRecord(backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Histories: []backupfmt.LocalHistory{{
+	rec, err := encodeRecord(backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Histories: []backupfmt.LocalHistory{{
 		URL: "test://x",
 		State: backupfmt.KnownLog{
 			DestinationID: storeDestID(t, store),
@@ -185,7 +185,7 @@ func checkedServer(t *testing.T, own ids.DatabaseHistory) (l, other *Ledger, d *
 	l = mustOpen(t, b, d, own)
 	commitWithBase(t, l, 10, 3)
 	twin := *l
-	twin.store, twin.local = store, &dir{data: bytes.Clone(d.data)}
+	twin.store, twin.records = store, NewRecordStore(&dir{data: bytes.Clone(d.data)})
 	return l, &twin, d, b
 }
 

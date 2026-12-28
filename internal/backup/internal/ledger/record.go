@@ -22,9 +22,132 @@ type Local interface {
 	Save(data []byte) error
 }
 
-// LoadRecord returns the record of a data directory, or an empty BackupRecord
+// RecordStore owns the backup record file in one open data directory. It needs
+// no destination store or URL, loads the file once on first access, and is safe
+// for concurrent use.
+//
+// # Invariants
+//
+//   - Callers never share memory with the owner's record, including nested
+//     history entries and sent-ID slices, on reads or after updates.
+//   - mu covers only the caller callback, encoding, and the local file write.
+//     It is never held across requests to a backup destination.
+//   - Update is durable when it returns. If the callback, encoding, or local
+//     write fails, the in-memory record remains unchanged.
+//   - updateMemory mutates only in-memory state without syncing the file and is
+//     used exclusively by Ledger to publish accepted knowledge, so a commit
+//     stays one synced write.
+type RecordStore struct {
+	local Local
+	// mu is a capacity-1 channel lock so contention is durably blocked in
+	// testing/synctest bubbles while keeping mutex happens-before semantics.
+	mu     chan struct{}
+	loaded bool
+	rec    backupfmt.BackupRecord
+}
+
+// NewRecordStore returns a RecordStore backed by local. It performs no I/O
+// until first use.
+func NewRecordStore(local Local) *RecordStore {
+	return &RecordStore{local: local, mu: make(chan struct{}, 1)}
+}
+
+func (s *RecordStore) lock()   { s.mu <- struct{}{} }
+func (s *RecordStore) unlock() { <-s.mu }
+
+// Get returns a deep copy of the record, loading the local file once on first
+// access.
+func (s *RecordStore) Get() (backupfmt.BackupRecord, error) {
+	s.lock()
+	defer s.unlock()
+	if err := s.loadLocked(); err != nil {
+		return backupfmt.BackupRecord{}, err
+	}
+	return cloneBackupRecord(s.rec), nil
+}
+
+// Update calls fn on a deep copy of the record, encodes and durably saves the
+// result, and commits a deep copy to memory only if fn, encoding, and Save all
+// succeed. Callers must not perform network I/O inside fn.
+func (s *RecordStore) Update(fn func(*backupfmt.BackupRecord) error) error {
+	s.lock()
+	defer s.unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	next := cloneBackupRecord(s.rec)
+	if err := fn(&next); err != nil {
+		return err
+	}
+	data, err := encodeRecord(next)
+	if err != nil {
+		return err
+	}
+	if err := s.local.Save(data); err != nil {
+		return err
+	}
+	s.rec = cloneBackupRecord(next)
+	return nil
+}
+
+// updateMemory applies fn to a deep copy of the record in memory without
+// writing the local file. Ledger.publish is its only caller: accept publishes
+// each commit of a booted Ledger, and finishBoot publishes what a successful
+// Boot accepted.
+func (s *RecordStore) updateMemory(fn func(*backupfmt.BackupRecord)) error {
+	s.lock()
+	defer s.unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	next := cloneBackupRecord(s.rec)
+	fn(&next)
+	s.rec = cloneBackupRecord(next)
+	return nil
+}
+
+func (s *RecordStore) loadLocked() error {
+	if s.loaded {
+		return nil
+	}
+	rec, err := loadRecord(s.local)
+	if err != nil {
+		return err
+	}
+	s.rec = rec
+	s.loaded = true
+	return nil
+}
+
+func cloneBackupRecord(rec backupfmt.BackupRecord) backupfmt.BackupRecord {
+	if rec.Histories != nil {
+		histories := make([]backupfmt.LocalHistory, len(rec.Histories))
+		for i, h := range rec.Histories {
+			histories[i] = cloneLocalHistory(h)
+		}
+		rec.Histories = histories
+	}
+	return rec
+}
+
+func cloneLocalHistory(h backupfmt.LocalHistory) backupfmt.LocalHistory {
+	switch st := h.State.(type) {
+	case backupfmt.KnownLog:
+		st.SentCommitIDs = slices.Clone(st.SentCommitIDs)
+		h.State = st
+	case backupfmt.OpenStart:
+		st.SentItemIDs = slices.Clone(st.SentItemIDs)
+		h.State = st
+	case nil:
+	default:
+		panic(fmt.Sprintf("unknown local history state %T", h.State))
+	}
+	return h
+}
+
+// loadRecord returns the record of a data directory, or an empty BackupRecord
 // when none exists yet.
-func LoadRecord(local Local) (backupfmt.BackupRecord, error) {
+func loadRecord(local Local) (backupfmt.BackupRecord, error) {
 	data, err := local.Load()
 	if err != nil {
 		return backupfmt.BackupRecord{}, err
@@ -44,13 +167,14 @@ func LoadRecord(local Local) (backupfmt.BackupRecord, error) {
 	return rec, nil
 }
 
-// EncodeRecord wraps rec in the backup object envelope.
-func EncodeRecord(rec backupfmt.BackupRecord) ([]byte, error) {
-	dbID, err := recordDatabaseID(rec)
+// encodeRecord wraps rec in the backup object envelope.
+func encodeRecord(rec backupfmt.BackupRecord) ([]byte, error) {
+	// EncodeBackupRecord validates rec, so it goes first.
+	payload, err := backupfmt.EncodeBackupRecord(rec)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := backupfmt.EncodeBackupRecord(rec)
+	dbID, err := recordDatabaseID(rec)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +187,9 @@ func recordDatabaseID(rec backupfmt.BackupRecord) (ids.DatabaseID, error) {
 		case backupfmt.OpenStart:
 			return st.Identity.DatabaseID(), nil
 		case backupfmt.KnownLog:
-			return st.LastItem.Item.ItemIdentity().DatabaseID(), nil
+			if st.LastItem.Item != nil {
+				return st.LastItem.Item.ItemIdentity().DatabaseID(), nil
+			}
 		}
 	}
 	if src, ok := rec.Source.Get(); ok {
@@ -83,4 +209,26 @@ func withoutOpenStart(list []backupfmt.LocalHistory, url string) []backupfmt.Loc
 		_, isOpen := h.State.(backupfmt.OpenStart)
 		return h.URL == url && isOpen
 	})
+}
+
+// placeKnownLog replaces any existing entry for kl.DestinationID, removes any
+// open start for entry.URL or matching kl.DestinationID, and places entry at
+// index 0 while preserving all other entries and rec.Source.
+func placeKnownLog(rec *backupfmt.BackupRecord, entry backupfmt.LocalHistory, kl backupfmt.KnownLog) {
+	firstItemID := backupfmt.ItemID(kl.DestinationID)
+	others := make([]backupfmt.LocalHistory, 0, len(rec.Histories))
+	for _, h := range rec.Histories {
+		switch st := h.State.(type) {
+		case backupfmt.KnownLog:
+			if st.DestinationID == kl.DestinationID {
+				continue
+			}
+		case backupfmt.OpenStart:
+			if h.URL == entry.URL || slices.Contains(st.SentItemIDs, firstItemID) {
+				continue
+			}
+		}
+		others = append(others, h)
+	}
+	rec.Histories = pushHistory(others, cloneLocalHistory(entry))
 }

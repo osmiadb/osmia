@@ -279,7 +279,7 @@ func TestAnAcceptedStartAtACopyMovesTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the start at Y = %T: %v", err, err)
 	}
-	rec, err := LoadRecord(d)
+	rec, err := loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -274,7 +274,7 @@ func firstItemFate(f func() fate) func(backupfmt.ObjectKey) fate {
 // openStartOf returns the open start of the active entry of d.
 func openStartOf(t *testing.T, d *dir) backupfmt.OpenStart {
 	t.Helper()
-	rec, err := LoadRecord(d)
+	rec, err := loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +532,7 @@ func TestAKnownLogEndsTheOpenStartOfItsURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	commit(t, l, 1)
-	rec, err := LoadRecord(d)
+	rec, err := loadRecord(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +570,7 @@ func TestAStartKnowsTheIDsOfEveryURL(t *testing.T) {
 			if got, want := storeDestID(t, store), backupfmt.DestinationIDOf(sentAtA[0]); got != want {
 				t.Fatalf("the log has the ID %s, want %s of the create at a", got, want)
 			}
-			rec, err := LoadRecord(d)
+			rec, err := loadRecord(d)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1096,7 +1096,7 @@ func TestAbandonedBaseAfterLostManifestPutIsSwept(t *testing.T) {
 		return nil
 	}
 	s.store = rec
-	s.led = ledger.New(rec, h, urlOf(store))
+	s.led = ledger.New(rec, s.records, urlOf(store))
 	if err := s.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1127,7 +1127,7 @@ func TestAbandonedBaseAfterLostManifestPutIsSwept(t *testing.T) {
 	h.put(t, tenant, "x", "2")
 	h.checkpoint(t, h.shards...)
 	s.store = store
-	s.led = ledger.New(store, h, urlOf(store))
+	s.led = ledger.New(store, s.records, urlOf(store))
 	if err := s.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}

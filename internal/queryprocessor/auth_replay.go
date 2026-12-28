@@ -16,8 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -28,8 +28,40 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-func errRecordedReplayDenied() error {
-	return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential lacks permission for the recorded idempotency key"))
+func hasJobPrivilege(pl idempotency.PrivilegeList) bool {
+	entries, ok := pl.Get()
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(entries, func(e idempotency.PrivilegeEntry) bool {
+		return e.Match(idempotency.PrivilegeTargetCases[bool]{
+			Admin:      func() bool { return false },
+			Instance:   func(p authz.Privilege) bool { return p == authz.PrivJob },
+			Schema:     func(p authz.Privilege, _ ids.ObjectID) bool { return p == authz.PrivJob },
+			TenantType: func(p authz.Privilege, _ ids.TenantTypeID) bool { return p == authz.PrivJob },
+			Object: func(_ idempotency.PrivilegeTargetKind, p authz.Privilege, _, _ ids.ObjectID) bool {
+				return p == authz.PrivJob
+			},
+			SystemView: func(systemviews.View) bool { return false },
+		})
+	})
+}
+
+// recordAllowsDDLSchemaFallback reports whether a dropped-schema entry in rec
+// may be satisfied by instance-level CREATE SCHEMA during replay authorization.
+// Only recorded DDL operations qualify: DML StartJob records always include JOB
+// privilege, while DDL StartJob records never do.
+func recordAllowsDDLSchemaFallback(rec idempotency.Record) bool {
+	switch rec.Kind {
+	case idempotency.RecordOfExecuteCatalogTx:
+		return true
+	case idempotency.RecordOfStartJob:
+		return !hasJobPrivilege(rec.Privileges)
+	case idempotency.RecordOfExecuteTx, idempotency.RecordOfTransaction:
+		return false
+	default:
+		return false
+	}
 }
 
 // resolvePrivilegeEntries translates bound authorization requirements into
@@ -179,7 +211,7 @@ func errCommitDenied() error {
 	return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential lacks permission to commit this operation"))
 }
 
-func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.Key, isCatalog, lifecycleOnly, forReplay bool, entries []idempotency.PrivilegeEntry) error {
+func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.Key, allowDDLSchemaFallback, lifecycleOnly, forReplay bool, entries []idempotency.PrivilegeEntry) error {
 	if slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
 		return nil
 	}
@@ -212,7 +244,7 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 					return err
 				}
 				if !found {
-					if forReplay && isCatalog {
+					if forReplay && allowDDLSchemaFallback {
 						return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
 							Privilege: authz.PrivCreateSchema,
 							Target:    authz.InstanceTarget(),
@@ -281,7 +313,7 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 						Tenant:    optTn,
 					})
 				}
-				if forReplay && isCatalog {
+				if forReplay && allowDDLSchemaFallback {
 					return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
 						Privilege: authz.PrivCreateSchema,
 						Target:    authz.InstanceTarget(),
@@ -318,9 +350,9 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 	return nil
 }
 
-func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, rec idempotency.Record) (out interactive.ReplayAuthOutcome, err error) {
+func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, rec idempotency.Record) (out admission.ReplayAuthOutcome, err error) {
 	if principal.IsLoopback() {
-		return interactive.ReplayAuthAllowed(), nil
+		return admission.ReplayAuthAllowed(), nil
 	}
 	snap, scan, closeFn, err := a.liveSnapshotAtLeast(ctx, minCatalog)
 	if err != nil {
@@ -334,7 +366,7 @@ func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Princip
 	liveSnap := snap.WithAuthEnabled(true)
 	lp, af := auth.VerifyLiveCredential(principal, a.clock.Now(), liveSnap)
 	if af != nil {
-		return interactive.ReplayAuthUnauth(af), nil
+		return admission.ReplayAuthUnauth(af), nil
 	}
 	entry := entryDataTx
 	if isCatalog {
@@ -344,32 +376,33 @@ func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Princip
 	if cerr != nil {
 		if de, isDB := errors.AsType[*dberr.Error](cerr); isDB && de.Reason() == reasons.PermissionDenied {
 			testport.Scene(testport.AuthReplayDenied)
-			return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
+			return admission.ReplayAuthDenied(admission.ErrRecordedReplayDenied()), nil
 		}
 		return nil, cerr
 	}
 	if testport.Enabled && testport.Defect(testport.AuthReplaySkipsPrivilege) {
-		return interactive.ReplayAuthAllowed(), nil
+		return admission.ReplayAuthAllowed(), nil
 	}
 	privs, recorded := rec.Privileges.Get()
 	if !recorded {
 		if lp.Principal().Scope().IsUnbound() && slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
-			return interactive.ReplayAuthAllowed(), nil
+			return admission.ReplayAuthAllowed(), nil
 		}
 		testport.Scene(testport.AuthReplayDenied)
-		return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
+		return admission.ReplayAuthDenied(admission.ErrRecordedReplayDenied()), nil
 	}
-	if perr := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, true, privs); perr != nil {
+	allowFallback := recordAllowsDDLSchemaFallback(rec)
+	if perr := checkPrivilegeEntries(lp, scan, tn, allowFallback, lifecycleOnly, true, privs); perr != nil {
 		if _, isAuth := errors.AsType[*auth.AuthFailureError](perr); isAuth {
-			return interactive.ReplayAuthUnauth(perr), nil
+			return admission.ReplayAuthUnauth(perr), nil
 		}
 		if de, isDB := errors.AsType[*dberr.Error](perr); isDB && de.Reason() == reasons.PermissionDenied {
 			testport.Scene(testport.AuthReplayDenied)
-			return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
+			return admission.ReplayAuthDenied(admission.ErrRecordedReplayDenied()), nil
 		}
 		return nil, perr
 	}
-	return interactive.ReplayAuthAllowed(), nil
+	return admission.ReplayAuthAllowed(), nil
 }
 
 func (a authorizer) verifyCommitAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) (roles []authz.RoleName, err error) {

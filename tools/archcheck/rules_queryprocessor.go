@@ -3,6 +3,7 @@ package main
 var queryprocessorComponents = map[string]Component{
 	"queryprocessor": {
 		MayUse: []string{
+			"queryprocessor/internal/admission",
 			"queryprocessor/internal/diskfull",
 			"queryprocessor/internal/holdcounter",
 			"queryprocessor/internal/idempotency",
@@ -222,6 +223,11 @@ var queryprocessorComponents = map[string]Component{
 			"format/logentry",
 		},
 	},
+	"queryprocessor/internal/admission": {
+		MayUse: []string{
+			"queryprocessor/internal/idempotency",
+		},
+	},
 	"queryprocessor/internal/idempotency": {
 		MayUse: []string{
 			"commitrequest",
@@ -243,6 +249,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/auth",
 			"queryprocessor/authz",
 			"queryprocessor/catalog",
+			"queryprocessor/internal/admission",
 			"queryprocessor/internal/diskfull",
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/keyroute",

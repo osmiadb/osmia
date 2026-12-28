@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -446,8 +447,8 @@ func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, o
 		},
 		OnCommitWatermark: onCommit,
 		OnReplayWatermark: onReplay,
-		PeekReplayAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, idempotency.Record) (ReplayAuthOutcome, error) {
-			return ReplayAuthAllowed(), nil
+		PeekReplayAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, idempotency.Record) (admission.ReplayAuthOutcome, error) {
+			return admission.ReplayAuthAllowed(), nil
 		},
 		VerifyCommitAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, []idempotency.PrivilegeEntry, bool) error {
 			return nil

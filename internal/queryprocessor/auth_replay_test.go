@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -236,12 +237,12 @@ func TestLegacyRecordWithoutPrivilegeBitFailsClosedToUnscopedAdmin(t *testing.T)
 		t.Fatal(err)
 	}
 	legacy := idempotency.Record{Kind: idempotency.RecordOfExecuteTx, Privileges: idempotency.LegacyPrivileges()}
-	assertDenied := func(label string, out interactive.ReplayAuthOutcome, err error) {
+	assertDenied := func(label string, out admission.ReplayAuthOutcome, err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatalf("%s returned unexpected error: %v", label, err)
 		}
-		got := interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[error]{
+		got := admission.MatchReplayAuth(out, admission.ReplayAuthCases[error]{
 			Allowed: func() error { return nil },
 			Unauth:  func(e error) error { return e },
 			Denied:  func(e error) error { return e },
@@ -256,7 +257,7 @@ func TestLegacyRecordWithoutPrivilegeBitFailsClosedToUnscopedAdmin(t *testing.T)
 	if err != nil {
 		t.Fatalf("unscoped admin legacy replay err = %v", err)
 	}
-	if !interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[bool]{
+	if !admission.MatchReplayAuth(out, admission.ReplayAuthCases[bool]{
 		Allowed: func() bool { return true },
 		Unauth:  func(error) bool { return false },
 		Denied:  func(error) bool { return false },
@@ -599,7 +600,7 @@ func TestInteractiveFencedTakeoverAndPostUnfenceZeroStepPrecedence(t *testing.T)
 
 	// Path 1: tenant fenced with ta; valid recorded key owned by writer;
 	// unauthorized other probe returns probe's error, authorized other probe
-	// returns PERMISSION_DENIED (NOT TENANT_FENCED).
+	// returns TENANT_FENCED before recorded-key PERMISSION_DENIED.
 	kFenced := &Idempotency{
 		Key:      "k-itx-fenced",
 		TTL:      time.Hour,
@@ -653,13 +654,10 @@ func TestInteractiveFencedTakeoverAndPostUnfenceZeroStepPrecedence(t *testing.T)
 		_, serr := it.Execute(step("INSERT INTO other_tbl (id) VALUES (1)"))
 		return Rollback, serr
 	})
-	wantReason(t, "fenced takeover step 0 denied recorded key before TENANT_FENCED", err, reasons.PermissionDenied)
-	if !strings.Contains(err.Error(), "recorded idempotency key") {
-		t.Fatalf("authorized probe error = %q, want recorded-key denial", err.Error())
-	}
+	wantReason(t, "fenced takeover step 0 fence beats denied recorded key", err, reasons.TenantFenced)
 
-	// Path 2: post-UNFENCE matching token with denied recorded key;
-	// 0-step BeginTx -> CommitTx returns PERMISSION_DENIED, NOT TENANT_FENCED.
+	// Path 2: post-UNFENCE non-matching token with denied recorded key;
+	// 0-step BeginTx -> CommitTx returns TENANT_FENCED before recorded-key PERMISSION_DENIED.
 	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
 		Tenant: f.tn,
 		Steps:  []Step{step("UNFENCE TENANT")},
@@ -682,7 +680,7 @@ func TestInteractiveFencedTakeoverAndPostUnfenceZeroStepPrecedence(t *testing.T)
 	}, func(*Interactive) (End, error) {
 		return Commit, nil
 	})
-	wantReason(t, "post-UNFENCE 0-step commit denied recorded key before TENANT_FENCED", err, reasons.PermissionDenied)
+	wantReason(t, "post-UNFENCE 0-step commit fence beats denied recorded key", err, reasons.TenantFenced)
 }
 
 func TestLoopbackFenceBatchPersistsFencePrivilege(t *testing.T) {
@@ -1000,11 +998,11 @@ func TestInteractiveUnfencedNonMatchingTokenPrecedence(t *testing.T) {
 		t.Fatalf("step 0 error = %q, want public.other_tbl", err.Error())
 	}
 
-	// (b) Unauthorized 0-step CommitTx returns PERMISSION_DENIED (NOT TENANT_FENCED).
+	// (b) Unauthorized 0-step CommitTx returns TENANT_FENCED before recorded-key PERMISSION_DENIED.
 	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Fence: tb, Cap: otherCap, Key: mkKey()}, func(*Interactive) (End, error) {
 		return Commit, nil
 	})
-	wantReason(t, "unfenced non-matching token 0-step commit", err, reasons.PermissionDenied)
+	wantReason(t, "unfenced non-matching token 0-step commit", err, reasons.TenantFenced)
 
 	// (c) Dropped token with non-matching fence_token fails at BeginTx with UNAUTHENTICATED.
 	batch(t, f.l, step("DROP TOKEN tok_other_u"))
@@ -1192,7 +1190,7 @@ func TestTenantScopeReplayOfPrivAnyTenantRegression(t *testing.T) {
 			t.Fatalf("%s error: %v", label, err)
 		}
 		if wantAllowed {
-			ok := interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[bool]{
+			ok := admission.MatchReplayAuth(out, admission.ReplayAuthCases[bool]{
 				Allowed: func() bool { return true },
 				Unauth:  func(error) bool { return false },
 				Denied:  func(error) bool { return false },
@@ -1202,7 +1200,7 @@ func TestTenantScopeReplayOfPrivAnyTenantRegression(t *testing.T) {
 			}
 			return
 		}
-		got := interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[error]{
+		got := admission.MatchReplayAuth(out, admission.ReplayAuthCases[error]{
 			Allowed: func() error { return nil },
 			Unauth:  func(e error) error { return e },
 			Denied:  func(e error) error { return e },

@@ -447,10 +447,11 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 		if b.readOnly {
 			tx.ReadOnly()
 		}
-		first, firstAuth, _, err := p.admitBatch(ctx, tx, b)
+		adm, err := p.admitBatchRun(ctx, tx, b)
 		if err != nil {
 			return nil, 0, abort(tx, err)
 		}
+		first, firstAuth := adm.first, adm.firstAuth
 		if b.minWatermark != "" && !b.wmChecked {
 			wb, werr := enforceMinWatermark(ctx, p, targetShard, p.journal, b.req.Tenant(), b.minWatermark)
 			if werr != nil {
@@ -535,7 +536,8 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		sharedLSN := sharedHandleLSN(shared)
 		snapCatalog := s.Catalog().Version()
 		tx := p.newTxWithShared(s, shared, b.req)
-		first, firstAuth, done, err := p.admitBatch(ctx, tx, b)
+		adm, err := p.admitBatchRun(ctx, tx, b)
+		first, firstAuth, done := adm.first, adm.firstAuth, adm.replayed
 		if done || err != nil {
 			if done && err == nil {
 				b.catalogVersion = snapCatalog
@@ -746,7 +748,8 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		} else {
 			tx = txn.New(s, p.txLeader(alone), b.req)
 		}
-		first, firstAuth, done, err := p.admitBatch(ctx, tx, b)
+		adm, err := p.admitBatchRun(ctx, tx, b)
+		first, firstAuth, done := adm.first, adm.firstAuth, adm.replayed
 		if done || err != nil {
 			if done && err == nil {
 				b.catalogVersion = snapCatalog
@@ -919,7 +922,7 @@ func batchKeyTTL(k *keyOfBatch) (bool, time.Duration) {
 // When a step fails, runSteps returns its error with the index of the step.
 // deferred is the failure of a RETURNING that reads a value that only the
 // commit gives, or nil when the commit completes the results. first is the
-// result of the first step when it ran before, as admitBatch runs FENCE
+// result of the first step when it ran before, as admitBatchRun runs FENCE
 // TENANT, or nil.
 func runSteps(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result, firstAuth firstStepAuth, full bool, ss stmtStats) ([]exec.Result, error) {
 	if b.auth == nil {
@@ -979,7 +982,7 @@ func runSteps(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx
 			stepPrivs, stepNonLifecycle = pe, nl
 			return nil
 		}
-		res, _, sample, err := executeWithBound(router, tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup, onBound, ss, &b.tenant)
+		res, _, sample, err := executeWithBound(router, tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, nil, postLookup, onBound, ss, &b.tenant)
 		ss.emit(sample)
 		if err != nil {
 			return nil, AtStep(i, err)
@@ -1041,11 +1044,11 @@ func complete(out []exec.Result, f commitrequest.Finalized, causedBy [][16]byte,
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
 func execute(router ShardRouter, tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, error) {
-	res, _, _, err := executeWithBound(router, tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, before, postLookup, nil, stmtStats{}, nil)
+	res, _, _, err := executeWithBound(router, tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, nil, before, postLookup, nil, stmtStats{}, nil)
 	return res, err
 }
 
-func executeWithBound(router ShardRouter, tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error, onBound func(bound *plancache.Bound, preCat catalog.Reader) error, ss stmtStats, tt *tenantTxAccum) (res exec.Result, bound *plancache.Bound, sample opt.Val[StatementSample], retErr error) {
+func executeWithBound(router ShardRouter, tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, checkFence, admitKey func() error, postLookup func(bind.DiskFullClass) error, onBound func(bound *plancache.Bound, preCat catalog.Reader) error, ss stmtStats, tt *tenantTxAccum) (res exec.Result, bound *plancache.Bound, sample opt.Val[StatementSample], retErr error) {
 	if sa == nil {
 		return exec.Result{}, nil, opt.None[StatementSample](), dberr.Internal(errors.New("statement authorization mode is missing"))
 	}
@@ -1072,9 +1075,14 @@ func executeWithBound(router ShardRouter, tx *txn.Tx, plans *plancache.Cache, st
 	if aerr := sa.authorize(cp.Bound); aerr != nil {
 		return exec.Result{}, nil, opt.None[StatementSample](), aerr
 	}
-	if before != nil && err == nil {
-		if berr := before(); berr != nil {
-			return exec.Result{}, nil, opt.None[StatementSample](), berr
+	if checkFence != nil {
+		if ferr := checkFence(); ferr != nil {
+			return exec.Result{}, nil, opt.None[StatementSample](), ferr
+		}
+	}
+	if admitKey != nil && err == nil {
+		if kerr := admitKey(); kerr != nil {
+			return exec.Result{}, nil, opt.None[StatementSample](), kerr
 		}
 	}
 	start := ss.startTime()

@@ -135,7 +135,7 @@ func bindStartJobAddColumn(b ddlBinder, a *alteration, col catalog.Column) (*DDL
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD COLUMN"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD COLUMN")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -157,7 +157,7 @@ func bindStartJobAddLink(b ddlBinder, s *syntax.SchemaAlteration, a *alteration)
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD LINK"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD LINK")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -187,7 +187,7 @@ func bindStartJobAddOnDelete(b ddlBinder, s *syntax.SchemaAlteration, a *alterat
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD ON DELETE"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD ON DELETE")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -245,7 +245,7 @@ func bindStartJobAddCheck(b ddlBinder, s *syntax.SchemaAlteration, a *alteration
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD CHECK"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD CHECK")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -278,7 +278,7 @@ func bindStartJobSetDataType(b ddlBinder, a *alteration, col catalog.Column, c t
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("SET DATA TYPE"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("SET DATA TYPE")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -315,7 +315,7 @@ func checkNoWriteOnlyIncomingOnCol(t *catalog.Table, colID catalog.ColumnID) err
 	check := func(targetUnique catalog.ConstraintID) error {
 		for _, in := range t.IncomingTableLinks {
 			if in.Stage == catalog.StageWriteOnly && in.TargetUnique == targetUnique {
-				return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("cannot start SET DATA TYPE while incoming link %s.%s is in WRITE_ONLY stage", in.TableIdent(), in.LinkIdent()))
+				return slotErr(dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("cannot start SET DATA TYPE while incoming link %s.%s is in WRITE_ONLY stage", in.TableIdent(), in.LinkIdent())))
 			}
 		}
 		return nil
@@ -341,7 +341,7 @@ func bindStartJobAddIndex(b ddlBinder, s *syntax.SchemaAlteration, a *alteration
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD INDEX"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD INDEX")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -372,7 +372,7 @@ func bindStartJobAddUnique(b ddlBinder, s *syntax.SchemaAlteration, a *alteratio
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD UNIQUE"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD UNIQUE")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -410,7 +410,7 @@ func bindStartJobRebuildIndex(b ddlBinder, s *syntax.SchemaAlteration, a *altera
 		return nil, err
 	}
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD INDEX"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD INDEX")))
 	}
 	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
@@ -455,7 +455,7 @@ func bindStartJobRebuildConstraint(b ddlBinder, s *syntax.SchemaAlteration, a *a
 	})
 	if i < 0 {
 		if jid, pending := pendingDDLJobForConstraint(oldTbl, name); pending {
-			return nil, jobInProgressErr(jid, a.full, dberr.Sprintf("REBUILD CONSTRAINT"))
+			return nil, slotErr(jobInProgressErr(jid, a.full, dberr.Sprintf("REBUILD CONSTRAINT")))
 		}
 		if err := rebuildConstraint(s, a); err != nil {
 			return nil, err
@@ -464,7 +464,7 @@ func bindStartJobRebuildConstraint(b ddlBinder, s *syntax.SchemaAlteration, a *a
 	}
 	oldU := oldTbl.Uniques[i]
 	if len(oldTbl.PendingDDL) > 0 {
-		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD CONSTRAINT"))
+		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD CONSTRAINT")))
 	}
 	return &DDLJobPlan{
 		NamespaceID: ns,
@@ -538,6 +538,32 @@ func oldTableOf(a *alteration) (*catalog.Table, error) {
 func alteredTableErr(a *alteration) error {
 	_, err := alteredTable(a)
 	return err
+}
+
+// SlotError wraps a JOB_IN_PROGRESS table-slot conflict raised on the START
+// JOB path so admission keeps slot occupancy distinct from statement bind
+// errors while preserving partial authorization requirements.
+type SlotError struct {
+	Err error
+}
+
+func (e *SlotError) Error() string { return e.Err.Error() }
+func (e *SlotError) Unwrap() error { return e.Err }
+
+func slotErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &SlotError{Err: err}
+}
+
+func pendingBackfillColumnJob(t *catalog.Table, colID catalog.ColumnID) (ids.JobID, bool) {
+	for _, p := range t.PendingDDL {
+		if op, ok := p.(catalog.PendingBackfillColumn); ok && op.ColumnID == colID {
+			return op.Header.JobID, true
+		}
+	}
+	return ids.JobID{}, false
 }
 
 func jobInProgressErr(jobID ids.JobID, full string, what dberr.Msg) error {

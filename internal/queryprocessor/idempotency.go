@@ -10,9 +10,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -84,62 +85,35 @@ type keyGetter interface {
 	Tenant() tenant.Key
 }
 
-// replayPeek is the sealed result of inspecting a batch idempotency key
-// without recording an OCC read.
-type replayPeek interface{ replayPeek() }
-
-type peekNone struct{}
-
-type peekExpired struct{ rawLen int }
-
-type peekValid struct {
-	record      idempotency.Record
-	rawLen      int
-	sameRequest bool
-	fenceAllows bool
-	auth        interactive.ReplayAuthOutcome
-}
-
-func (peekNone) replayPeek()    {}
-func (peekExpired) replayPeek() {}
-func (peekValid) replayPeek()   {}
-
-func (p *Processor) peekIdempotency(ctx context.Context, tx keyGetter, b batchRun, snapCatalog logentry.LSN, fenceAllowsFn func(idempotency.Record) bool) (replayPeek, error) {
-	k := b.key
+func (p *Processor) peekAdmissionKey(ctx context.Context, tx keyGetter, k *keyOfBatch, principal authz.Principal, isCatalog bool, snapCatalog logentry.LSN) (admission.KeyLookup, error) {
 	if k == nil {
-		return peekNone{}, nil
+		return admission.NoRecord{}, nil
 	}
 	value, found, err := tx.Lookup(k.record)
 	if err != nil || !found {
-		return peekNone{}, err
+		return admission.NoRecord{}, err
 	}
 	r, err := idempotency.DecodeRecord(value)
 	if err != nil {
-		return peekNone{}, err
+		return admission.NoRecord{}, err
 	}
 	rawLen := len(k.record) + len(value)
 	if !r.Valid(p.adj.LeaderTime()) {
-		return peekExpired{rawLen: rawLen}, nil
+		return admission.Expired{RawLen: rawLen}, nil
 	}
 	sameReq := r.Kind == k.kind && r.Hash == k.Hash
-	fenceAllows := true
-	if fenceAllowsFn != nil {
-		fenceAllows = fenceAllowsFn(r)
-	}
-	authOut, err := p.auth.checkReplayAuth(ctx, b.auth.principal(), tx.Tenant(), b.hasDDL, snapCatalog, r)
+	authOut, err := p.auth.checkReplayAuth(ctx, principal, tx.Tenant(), isCatalog, snapCatalog, r)
 	if err != nil {
 		return nil, err
 	}
-	return peekValid{
-		record:      r,
-		rawLen:      rawLen,
-		sameRequest: sameReq,
-		fenceAllows: fenceAllows,
-		auth:        authOut,
+	return admission.Recorded{
+		Record:      r,
+		SameRequest: sameReq,
+		Auth:        authOut,
 	}, nil
 }
 
-func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, pk peekValid) (wm string, done bool, err error) {
+func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, rec idempotency.Record) (wm string, done bool, err error) {
 	if b.hasDDL && batchHasDropCascade(b.parsed) {
 		snapCatalog := tx.CatalogVersion()
 		if err := tx.Close(); err != nil {
@@ -150,7 +124,7 @@ func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, p
 		}
 	}
 	if !b.hasDDL {
-		wm, err = encodeReplayWatermark(p.router, b.req.Tenant(), pk.record.CommitPos)
+		wm, err = encodeReplayWatermark(p.router, b.req.Tenant(), rec.CommitPos)
 		if err != nil {
 			return "", false, err
 		}
@@ -160,5 +134,5 @@ func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, p
 	}
 	b.tenant.markReplayed()
 	b.key.replayed = true
-	return wm, true, b.key.Replay(pk.record.Response)
+	return wm, true, b.key.Replay(rec.Response)
 }

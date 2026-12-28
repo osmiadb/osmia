@@ -14,15 +14,16 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -35,18 +36,6 @@ import (
 // MaxMetaUnfinishedJobs is the maximum number of non-terminal job records
 // allowed on the Meta Shard at one time.
 const MaxMetaUnfinishedJobs = 64
-
-type jobBatchAuth struct {
-	cap auth.JobCap
-}
-
-func (a jobBatchAuth) checkBatchAuth(tn tenant.Key) error { return a.cap.CheckTenant(tn) }
-func (jobBatchAuth) isCatalog() bool                      { return true }
-func (jobBatchAuth) dataCap() (auth.DataTxCap, bool)      { return auth.DataTxCap{}, false }
-func (a jobBatchAuth) principal() authz.Principal         { return a.cap.Principal() }
-func (jobBatchAuth) stmtAuthFor(context.Context, authorizer, *txn.Tx, statements.Kind) (stmtAuth, error) {
-	return nil, dberr.Internal(errors.New("job batch auth does not execute interactive statements"))
-}
 
 // startDDLJob registers one START JOB ALTER TABLE statement on the Meta Shard
 // p, enforcing replay-before-bind idempotency checks, authorization, table
@@ -129,76 +118,43 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		}
 	}()
 
-	var reused *peekValid
-	if keyState != nil {
-		br := batchRun{req: acctReq, hasDDL: true, key: keyState, auth: jobBatchAuth{cap: req.Cap}}
-		pk, perr := p.peekIdempotency(ctx, tx, br, snapCatalog, nil)
-		if perr != nil {
-			return StartJobResult{}, TxMeta{}, perr
-		}
-		switch v := pk.(type) {
-		case peekExpired:
-			keyState.replaced = int64(v.rawLen)
-			if _, _, gerr := tx.Get(nil, keyState.record); gerr != nil {
-				return StartJobResult{}, TxMeta{}, gerr
-			}
-		case peekNone:
-			keyState.replaced = 0
-			if _, _, gerr := tx.Get(nil, keyState.record); gerr != nil {
-				return StartJobResult{}, TxMeta{}, gerr
-			}
-		case peekValid:
-			if uerr := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[error]{
-				Allowed: func() error { return nil },
-				Unauth:  func(aerr error) error { return aerr },
-				Denied:  func(error) error { return nil },
-			}); uerr != nil {
-				recordOutcome(uerr, nil)
-				return StartJobResult{}, TxMeta{}, uerr
-			}
-			allowed := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[bool]{
-				Allowed: func() bool { return true },
-				Unauth:  func(error) bool { return false },
-				Denied:  func(error) bool { return false },
-			})
-			if v.sameRequest && allowed {
-				keyState.replayed = true
-				if err := keyState.Replay(v.record.Response); err != nil {
-					return StartJobResult{}, TxMeta{}, err
-				}
-				recordOutcome(nil, nil)
-				return StartJobResult{Replayed: true}, TxMeta{DDL: true, CatalogVersion: snapCatalog}, nil
-			}
-			r := v
-			reused = &r
-		}
-	}
-
+	var (
+		cp      plancache.Cached
+		slotErr error
+		bindErr error
+	)
 	scan := func(lower, upper []byte, fn func(key, value []byte) error) error {
 		return tx.Scan(nil, lower, upper, fn)
 	}
-	cp, bindErr := p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 	loadAuth := func() (catalog.AuthSnapshot, error) {
 		return s.Catalog().Auth(s.Scan)
 	}
-	if err := p.auth.job(loadAuth, req.Cap, tx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
+	adm, err := p.admit(ctx, tx, admitJobEntry{
+		key:       keyState,
+		fence:     req.Fence,
+		isCatalog: true,
+		cap:       req.Cap,
+		probe: func(admission.KeyLookup) (error, error) {
+			var rawBindErr error
+			cp, rawBindErr = p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+			slotErr, bindErr = splitBindSlotErr(rawBindErr)
+			if aerr := p.auth.job(loadAuth, req.Cap, tx.Tenant(), parsed.Statement.Kind(), cp.Bound); aerr != nil {
+				return aerr, nil
+			}
+			return nil, bindErr
+		},
+	})
+	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	if reused != nil {
-		if rerr := interactive.MatchReplayAuth(reused.auth, interactive.ReplayAuthCases[error]{
-			Allowed: func() error { return nil },
-			Unauth:  func(aerr error) error { return aerr },
-			Denied:  func(derr error) error { return derr },
-		}); rerr != nil {
-			recordOutcome(rerr, nil)
-			return StartJobResult{}, TxMeta{}, rerr
-		}
-		if !reused.sameRequest {
-			err := idempotency.KeyReused(reused.record, keyState.kind)
-			recordOutcome(err, nil)
-			return StartJobResult{}, TxMeta{}, err
-		}
+	if adm.replayed {
+		recordOutcome(nil, nil)
+		return StartJobResult{Replayed: true}, TxMeta{DDL: true, CatalogVersion: snapCatalog}, nil
+	}
+	if slotErr != nil {
+		recordOutcome(slotErr, nil)
+		return StartJobResult{}, TxMeta{}, slotErr
 	}
 	if bindErr != nil {
 		recordOutcome(bindErr, nil)

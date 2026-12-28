@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
@@ -190,7 +191,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			}
 			return nil
 		},
-		PeekReplayAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (interactive.ReplayAuthOutcome, error) {
+		PeekReplayAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (admission.ReplayAuthOutcome, error) {
 			return p.auth.checkReplayAuth(ctx, principal, tn, false, minCatalog, rec)
 		},
 		VerifyCommitAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) error {
@@ -261,12 +262,13 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	}
 	changes := fenceStatement(parsed.Statement)
 	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed)
-	before := func() error {
+	checkFence := func() error {
 		if !changes {
-			if err := hooks.Before(); err != nil {
-				return err
-			}
+			return hooks.Before()
 		}
+		return nil
+	}
+	admitKey := func() error {
 		if err := hooks.Admit(fenceCheck); err != nil {
 			admitRefused = true
 			return err
@@ -295,7 +297,7 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		return nil
 	}
 	ss := stmtStatsOf(p)
-	res, _, sample, err := executeWithBound(p.router, tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound, ss, ta)
+	res, _, sample, err := executeWithBound(p.router, tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, checkFence, admitKey, postLookup, onBound, ss, ta)
 	if err == nil {
 		err = hooks.After(changes)
 		if err == nil {

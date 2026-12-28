@@ -121,7 +121,7 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 // and its place among the links that point to its target. A REF that stops
 // allowing NULL closes no cycle of such links (alter_same_tx.go).
 func (b ddlBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) (Statement, error) {
-	pos, err := alteredColumn(s, a, dberr.Sprintf("SET DATA TYPE on column %s", dberr.IdentOf(s.Column)))
+	pos, err := alterColumnOfJob(a, s.Column, dberr.Sprintf("SET DATA TYPE on column %s", dberr.IdentOf(s.Column)), b.s.job)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +132,9 @@ func (b ddlBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) (State
 	}
 	if t, isTable := a.old.table(); isTable {
 		if err := checkPendingColumnAlter(t, a.full, col.ID, dberr.Sprintf("SET DATA TYPE on column %s", dberr.IdentOf(col))); err != nil {
+			if b.s.job {
+				return nil, slotErr(err)
+			}
 			return nil, err
 		}
 	}

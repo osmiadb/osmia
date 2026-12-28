@@ -20,15 +20,17 @@
 //     catch-up as opt.Val[ids.ShardID], or None when no pre-commit catch-up
 //     is required.
 //   - On the first statement of a session with an idempotency key, fence
-//     verification runs before recorded-key validation after take-over, which
-//     runs before the DISK_FULL idempotency TTL check (fence -> recorded key ->
-//     TTL). StepHooks.Admit runs this sequence before statement execution for
-//     FenceKnown transitions (and runs recorded key -> TTL after
-//     StepHooks.Before for FenceAlreadyChecked). StepHooks.AdmitDiskFull runs
-//     per-step DISK_FULL admission separately after bind. For FenceDeferred
-//     transitions, StepHooks.After runs fence (when the statement changes the
-//     fence) -> recorded key -> TTL after statement execution evaluates the
-//     transition.
+//     verification runs before any pending admitDenied return, recorded-key
+//     validation after take-over, and DISK_FULL idempotency TTL check.
+//     StepHooks.Before verifies the current fence even when admitDenied is
+//     pending. StepHooks.Admit verifies FenceKnown transitions first, returns
+//     pending admitDenied directly without re-checking TTL or permissions, and
+//     otherwise runs recorded key -> TTL. StepHooks.AdmitDiskFull runs per-step
+//     DISK_FULL admission separately after bind. For FenceDeferred transitions,
+//     StepHooks.After runs fence (when the statement changes the fence), then
+//     pending admitDenied, then recorded key -> TTL after statement execution
+//     evaluates the transition. Session.commit applies the same fence ->
+//     admitDenied -> admitTakeOver order.
 package interactive
 
 import (
@@ -52,6 +54,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -73,51 +76,6 @@ type AuditEntry struct {
 	QueryID    opt.Val[ids.QueryID]
 	WatchID    opt.Val[ids.WatchID]
 	JobID      opt.Val[ids.JobID]
-}
-
-// ReplayAuthOutcome is the sealed outcome of verifying a caller against a
-// valid recorded idempotency entry. I/O, snapshot, and internal errors are
-// returned separately as error.
-type ReplayAuthOutcome interface{ replayAuthOutcome() }
-
-type replayAuthAllowed struct{}
-type replayAuthUnauth struct{ err error }
-type replayAuthDenied struct{ err error }
-
-func (replayAuthAllowed) replayAuthOutcome() {}
-func (replayAuthUnauth) replayAuthOutcome()  {}
-func (replayAuthDenied) replayAuthOutcome()  {}
-
-// ReplayAuthAllowed reports that the caller may replay the recorded entry.
-func ReplayAuthAllowed() ReplayAuthOutcome { return replayAuthAllowed{} }
-
-// ReplayAuthUnauth reports that live credential verification failed.
-func ReplayAuthUnauth(err error) ReplayAuthOutcome { return replayAuthUnauth{err: err} }
-
-// ReplayAuthDenied reports that the caller lacks permission for the record.
-func ReplayAuthDenied(err error) ReplayAuthOutcome { return replayAuthDenied{err: err} }
-
-// ReplayAuthCases handles every ReplayAuthOutcome variant.
-//
-//exhaustruct:enforce
-type ReplayAuthCases[R any] struct {
-	Allowed func() R
-	Unauth  func(error) R
-	Denied  func(error) R
-}
-
-// MatchReplayAuth dispatches exhaustively over o.
-func MatchReplayAuth[R any](o ReplayAuthOutcome, c ReplayAuthCases[R]) R {
-	switch v := o.(type) {
-	case replayAuthAllowed:
-		return c.Allowed()
-	case replayAuthUnauth:
-		return c.Unauth(v.err)
-	case replayAuthDenied:
-		return c.Denied(v.err)
-	default:
-		panic(fmt.Sprintf("unknown replay auth outcome %T", o))
-	}
 }
 
 type admissionState interface{ admissionState() }
@@ -236,7 +194,7 @@ type Deps[S any] struct {
 	CheckMinWatermark func(ctx context.Context, tn tenant.Key, raw string) (minLSN, minCatVer logentry.LSN, refLSN opt.Val[logentry.LSN], err error)
 	OnCommitWatermark func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) error
 	OnReplayWatermark func(commitPos opt.Val[commitrequest.CommitPos]) error
-	PeekReplayAuth    func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (ReplayAuthOutcome, error)
+	PeekReplayAuth    func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (admission.ReplayAuthOutcome, error)
 	VerifyCommitAuth  func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) error
 	FenceError        func(tn tenant.Key, err error) error
 	DiskFull          func() bool
@@ -540,18 +498,15 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 	return StepHooks{
 		Cap: it.cap,
 		Before: func() error {
-			if _, denied := it.admission.(admitDenied); denied {
-				return nil
-			}
 			return it.checkFence()
 		},
 		Admit: func(fence FenceCheck) error {
-			if d, denied := it.admission.(admitDenied); denied {
-				it.admission = admitOwn{}
-				return d.err
-			}
 			switch f := fence.(type) {
 			case fenceChecked:
+				if d, denied := it.admission.(admitDenied); denied {
+					it.admission = admitOwn{}
+					return d.err
+				}
 				if needStmt0TTL {
 					if err := it.admitStmt0Key(); err != nil {
 						return err
@@ -561,6 +516,10 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 			case fenceReady:
 				if err := it.checkFenceFor(f.tr); err != nil {
 					return err
+				}
+				if d, denied := it.admission.(admitDenied); denied {
+					it.admission = admitOwn{}
+					return d.err
 				}
 				if needStmt0TTL {
 					if err := it.admitStmt0Key(); err != nil {
@@ -582,6 +541,10 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 				if err := it.checkFence(); err != nil {
 					return err
 				}
+			}
+			if d, denied := it.admission.(admitDenied); denied {
+				it.admission = admitOwn{}
+				return d.err
 			}
 			if _, takeOver := it.admission.(admitTakeOver); takeOver {
 				if err := it.recordedAfterTakeOver(); err != nil {
@@ -662,14 +625,14 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		return it.err
 	}
 	it.deps.OnRunning()
-	if d, denied := it.admission.(admitDenied); denied {
-		it.admission = admitOwn{}
-		it.end(d.err)
-		return it.err
-	}
 	tx := it.tx
 	if err := it.checkFence(); err != nil {
 		it.end(err)
+		return it.err
+	}
+	if d, denied := it.admission.(admitDenied); denied {
+		it.admission = admitOwn{}
+		it.end(d.err)
 		return it.err
 	}
 	if _, takeOver := it.admission.(admitTakeOver); takeOver {
@@ -841,9 +804,9 @@ func (it *Session[S]) recorded() (bool, error) {
 			} else if it.deps.PeekReplayAuth == nil {
 				err = dberr.Internal(errors.New("interactive PeekReplayAuth callback is missing"))
 			} else {
-				var out ReplayAuthOutcome
+				var out admission.ReplayAuthOutcome
 				if out, err = it.deps.PeekReplayAuth(it.ctx, it.cap.Principal(), it.tx.Tenant(), it.catalog, r); err == nil {
-					err = MatchReplayAuth(out, ReplayAuthCases[error]{
+					err = admission.MatchReplayAuth(out, admission.ReplayAuthCases[error]{
 						Allowed: func() error {
 							if r.Kind != idempotency.RecordOfTransaction || r.Hash != k.Hash {
 								return idempotency.KeyReused(r, idempotency.RecordOfTransaction)
@@ -978,7 +941,7 @@ func FenceAt(get func(key []byte) ([]byte, bool, error), tn tenant.Key) (keyspac
 	return f, err == nil, err
 }
 
-func (it *Session[S]) peekReplay(r idempotency.Record, dc auth.DataTxCap) (ReplayAuthOutcome, error) {
+func (it *Session[S]) peekReplay(r idempotency.Record, dc auth.DataTxCap) (admission.ReplayAuthOutcome, error) {
 	if it.deps.PeekReplayAuth == nil {
 		return nil, dberr.Internal(errors.New("interactive PeekReplayAuth callback is missing"))
 	}
@@ -1009,7 +972,7 @@ func (it *Session[S]) peekTakeOver(s *snapshots.Handle, dc auth.DataTxCap) (admi
 		state admissionState
 		err   error
 	}
-	got := MatchReplayAuth(out, ReplayAuthCases[res]{
+	got := admission.MatchReplayAuth(out, admission.ReplayAuthCases[res]{
 		Allowed: func() res { return res{state: admitTakeOver{}} },
 		Unauth:  func(aerr error) res { return res{err: aerr} },
 		Denied:  func(derr error) res { return res{state: admitDenied{err: derr}} },
@@ -1042,7 +1005,7 @@ func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Diges
 		state admissionState
 		err   error
 	}
-	got := MatchReplayAuth(out, ReplayAuthCases[res]{
+	got := admission.MatchReplayAuth(out, admission.ReplayAuthCases[res]{
 		Allowed: func() res {
 			if matched {
 				return res{state: admitOwn{}}
@@ -1101,7 +1064,7 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 	if err != nil {
 		return err
 	}
-	return MatchReplayAuth(out, ReplayAuthCases[error]{
+	return admission.MatchReplayAuth(out, admission.ReplayAuthCases[error]{
 		Allowed: func() error { return idempotency.KeyReused(r, idempotency.RecordOfTransaction) },
 		Unauth:  func(aerr error) error { return aerr },
 		Denied:  func(derr error) error { return derr },

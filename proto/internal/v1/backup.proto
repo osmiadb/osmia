@@ -283,6 +283,22 @@ message CommitRef {
   bytes id = 2;
 }
 
+// OpenStart is log item 1 of a destination, as long as a data directory does
+// not know the result of its creates. It names the history with which the log
+// begins.
+message OpenStart {
+  // The 16-byte database ID.
+  bytes database_id = 1;
+  // The number of the history.
+  uint64 number = 2;
+  // The ID of the history.
+  bytes history_id = 3;
+  // The ID of each create of log item 1 that was sent, the last one at the end.
+  // Each ID is in here before its create is sent, and is sent only once. There
+  // is at least one, and only the last 64 stay.
+  repeated bytes sent_item_ids = 4;
+}
+
 // LocalHistory is what a data directory knows about its history at one
 // destination. It is durable before a commit or a start is sent.
 message LocalHistory {
@@ -290,13 +306,18 @@ message LocalHistory {
   string url = 1;
   // The last item of the log that this data directory knows, and its number.
   KnownItem last_item = 2;
-  // The start at last_item.index + 1 (or 1 when empty) whose answer is not known.
-  LogItem pending_item = 3;
+  reserved 3;
+  reserved "pending_item";
   // The last commit that is known to be at the destination.
   CommitRef last_commit = 4;
   // The IDs of every commit that was sent with the number after last_commit.seq.
   repeated bytes sent_commit_ids = 5;
-  // The 16-byte ID of log item 1, which names the destination log.
+  // The 16-byte ID of log item 1, which names the destination log. It is set
+  // together with last_item.
   // Skip: an old binary never reads a BackupRecord written with destination_id.
   bytes destination_id = 6;
+  // Log item 1 that this data directory wants to make here. It is set exactly
+  // when last_item is not.
+  // Skip: an old binary never reads a BackupRecord written with open_start.
+  OpenStart open_start = 7;
 }

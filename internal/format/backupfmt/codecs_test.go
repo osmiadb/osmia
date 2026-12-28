@@ -541,6 +541,7 @@ func TestParseObjectKeyRoundTripAndRejection(t *testing.T) {
 	writer := testWriterID(t, "node-1.local_2")
 	valid := []backupfmt.ObjectKey{
 		backupfmt.MarkerKey(),
+		backupfmt.CreateCheckKey(),
 		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WatermarksKey(writer) }),
 		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("meta", sum) }),
 		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("global", sum) }),
@@ -567,6 +568,8 @@ func TestParseObjectKeyRoundTripAndRejection(t *testing.T) {
 		"",
 		"/marker",
 		"marker/",
+		"create-check/",
+		"probe",
 		"unknown",
 		"watermarks/../x.pb",
 		"watermarks/node-1.txt",

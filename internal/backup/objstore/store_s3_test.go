@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,7 +69,7 @@ func TestS3ConditionalCreateModes(t *testing.T) {
 		wantStatus int
 	}{
 		{"412_exists", s3fake.Conditional412, true, objstore.ErrAlreadyExists, http.StatusPreconditionFailed},
-		{"409_exists", s3fake.Conditional409, true, objstore.ErrAlreadyExists, http.StatusConflict},
+		{"409_conflict", s3fake.Conditional409, true, objstore.ErrConflict, http.StatusConflict},
 		{"501_unsupported", s3fake.Conditional501, false, objstore.ErrConditionalCreateUnsupported, http.StatusNotImplemented},
 		{"405_unsupported", s3fake.Conditional405, false, objstore.ErrConditionalCreateUnsupported, http.StatusMethodNotAllowed},
 		{"400_conditional_unsupported", s3fake.Conditional400, false, objstore.ErrConditionalCreateUnsupported, http.StatusBadRequest},
@@ -112,6 +113,42 @@ func TestS3ConditionalCreateModes(t *testing.T) {
 			t.Fatalf("raw object = %q (ok=%t), want overwritten", raw, ok)
 		}
 	})
+}
+
+// TestS3PutExclusiveOnceSendsOneRequest checks that no layer of the client sends
+// the request again after an answer that says nothing about the object, or after
+// no answer. A read before it leaves an open connection, which the client uses
+// again.
+func TestS3PutExclusiveOnceSendsOneRequest(t *testing.T) {
+	key := backupfmt.FirstItemKey()
+	for name, fault := range map[string]s3fake.FaultAction{
+		"500":                 {Status: http.StatusInternalServerError, Code: "InternalError"},
+		"503":                 {Status: http.StatusServiceUnavailable, Code: "SlowDown"},
+		"closed connection":   {CloseConn: true},
+		"closed after a part": {CloseConn: true, TearBodyBytes: 1},
+	} {
+		for _, reused := range []bool{false, true} {
+			t.Run(name+"/reused="+strconv.FormatBool(reused), func(t *testing.T) {
+				srv := s3fake.New(s3fake.Options{Bucket: "bk"})
+				t.Cleanup(srv.Close)
+				st := openS3FakeStore(t, srv, "", nil)
+				if reused {
+					if _, err := st.Get(t.Context(), key); !errors.Is(err, objstore.ErrNotFound) {
+						t.Fatalf("Get = %v, want ErrNotFound", err)
+					}
+				}
+				srv.ClearRequests()
+				srv.SetFault(func(*http.Request) s3fake.FaultAction { return fault })
+				if err := st.PutExclusiveOnce(t.Context(), key, []byte("start")); !errors.Is(err, objstore.ErrUnreachable) {
+					t.Errorf("PutExclusiveOnce = %v, want ErrUnreachable", err)
+				}
+				reqs := srv.Requests()
+				if len(reqs) != 1 || reqs[0].Method != http.MethodPut || reqs[0].IfNoneMatch != "*" {
+					t.Errorf("%d requests, want 1 conditional PUT: %+v", len(reqs), reqs)
+				}
+			})
+		}
+	}
 }
 
 func TestS3PathStyleValidationAndAutoSelection(t *testing.T) {

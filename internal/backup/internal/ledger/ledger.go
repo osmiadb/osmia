@@ -5,7 +5,8 @@
 // # Invariants
 //
 //   - An item of the log and a commit are only ever created under a free name
-//     with PutExclusive. Only the writer that gets the next number goes on.
+//     with PutExclusive or PutExclusiveOnce. Only the writer that gets the next
+//     number goes on.
 //   - No item of the log is deleted or changed. A missing or changed item means
 //     that the destination is not the one this data directory wrote to.
 //   - A made commit gets at most one successor.
@@ -17,10 +18,13 @@
 //   - The ID of a commit is durable in the data directory before the commit is
 //     sent, and stays until the number has a commit. So a data directory knows
 //     each commit that it made, also when it arrives late.
-//   - A process sends no other object before its first commit, the boot commit
-//     (which carries no new files), is made and proved. The names of uploaded
+//   - A process sends no object except create-check and log/1 before its first
+//     commit, the boot commit (which carries no new files), and no other one
+//     before that commit is made and proved. The names of uploaded
 //     files and WAL objects carry the boot commit number and an incrementing
 //     object counter, so repeated content gets a new name and names order sends.
+//   - Check finds a destination without the first open commit of the current
+//     history, with which ReadHistory begins. Look and Boot do not read it.
 //   - A commit is proved when a Look begun after it was made finds the last
 //     known item unchanged, follows any later items, and finds that the commit
 //     is not closed. A deleted number can be created again, and only Look tells
@@ -34,10 +38,34 @@
 //   - The record holds at most 8 destinations and records only what the data
 //     directory saw at each destination. The caller supplies the own
 //     ids.DatabaseHistory.
-//   - Every name except log/1 carries the ID of log item 1, the DestinationID.
+//   - Every name except log/1 and create-check carries the ID of log item 1, the
+//     DestinationID.
 //     A reader ignores names with another ID, and refuses an object that names
 //     one. The record keeps the DestinationID, and Boot, Close, and Check
 //     compare it with log/1. Nothing under another DestinationID is touched.
+//   - An ID of log/1 that can still arrive was never a DestinationID. Each
+//     create of log/1 has a new ID, which is durable in the open start of the
+//     record before the create is sent, and it is sent once. So a DestinationID
+//     never comes back at a place that was emptied, and a late request with it
+//     meets no log. Every other create may be sent any number of times.
+//   - log/1 is the own one only when its ID is in an open start of the record.
+//     The open start of any URL counts, because one place can have two URLs. It
+//     does not count at a URL where the record has a log that is gone. An open
+//     start keeps the newest 64 IDs. An older one that arrives is refused. The
+//     record has at most one open start for a URL, and a log that becomes known
+//     at the URL ends it.
+//   - The probe finds out whether the destination refuses to create an object
+//     that exists. It uses an object of its own, create-check, which always has
+//     the same bytes. It runs before the first create of a process, and after
+//     each read that can refuse the start. A process remembers only that the
+//     probe passed.
+//   - A start that is refused before it sends an ID leaves the record as it
+//     was. Boot keeps what it reads in memory: the URL, the items of the log, a
+//     late commit, and the entry of a new destination. It saves the record only
+//     together with an ID that it sends, of log/1 or of a commit, and by then
+//     every check passed. The next Boot begins with the saved record, and with
+//     the commits that the process itself made. A Look of a Ledger that has not
+//     booted saves nothing.
 //
 // # Limits
 //
@@ -46,9 +74,26 @@
 //     that never arrived, and uses the number again. WAL that is gone by then
 //     shows as a gap.
 //   - An entry of the record follows the content. When the last known item is
-//     found under another URL, the entry gets that URL. After a server uses a
-//     copy of a destination, it does not go back to the first one; it refuses
-//     that one as lost.
+//     found under another URL and the start there is accepted, the entry gets
+//     that URL. After a server accepts a copy of a destination and saves a
+//     newer log item or a second commit there (the first commit is saved only
+//     as a sent ID), it does not go back to the first one; it refuses that one.
+//   - Check reads one commit. It does not read the ones after it, the ones of
+//     an older history, or the files of a base. A delete in name order removes
+//     the files of a base before the commits; if it stops there, Check reports
+//     nothing wrong and no restore works until the server writes a new base.
+//     Check is no proof that a restore works; stop the server before deleting
+//     everything. When a delete of the whole place leaves log/1, that one
+//     commit can come back from a repeated create or from a copy of the data
+//     directory that starts there, and Check then finds nothing wrong.
+//   - Something between this process and the store that repeats a create of
+//     log/1 by itself (such as a reverse proxy that forwards a PUT after an
+//     error or timeout) breaks the rule that each ID is sent once and can let
+//     an earlier log/1 return silently.
+//   - Putting the content of an earlier log back at the same place can let a
+//     reader or server see that earlier log silently.
+//   - Copying a running machine with its memory between saving an ID of log/1
+//     and sending its create can send that ID twice silently.
 package ledger
 
 import (
@@ -140,14 +185,10 @@ type CommitInput struct {
 	NewState   opt.Val[backupfmt.BaseState]
 }
 
-// Ledger is not safe for concurrent use.
-type Ledger struct {
-	store   objstore.Store
-	local   Local
-	url     string
+// knowledge is the record, and what the process holds about the destination of
+// its active entry, which is the first one.
+type knowledge struct {
 	rec     opt.Val[backupfmt.BackupRecord]
-	own     opt.Val[ids.DatabaseHistory]
-	boot    opt.Val[backupfmt.ProcessID]
 	bootSeq opt.Val[backupfmt.CommitSeq]
 	last    opt.Val[Commit]
 	state   backupfmt.BaseState
@@ -155,7 +196,46 @@ type Ledger struct {
 	sending opt.Val[[]byte]
 	proved  opt.Val[backupfmt.CommitSeq]
 	probed  bool
+}
+
+func (k *knowledge) cur() (backupfmt.LocalHistory, bool) {
+	rec, ok := k.rec.Get()
+	if !ok || len(rec.Histories) == 0 {
+		return backupfmt.LocalHistory{}, false
+	}
+	return rec.Histories[0], true
+}
+
+func (k *knowledge) knownLog() (backupfmt.KnownLog, bool) {
+	cur, ok := k.cur()
+	if !ok {
+		return backupfmt.KnownLog{}, false
+	}
+	kl, ok := cur.State.(backupfmt.KnownLog)
+	return kl, ok
+}
+
+func (k *knowledge) setCur(h backupfmt.LocalHistory) {
+	rec, _ := k.rec.Get()
+	rec.Histories = slices.Clone(rec.Histories)
+	rec.Histories[0] = h
+	k.rec = opt.Some(rec)
+}
+
+// Ledger is not safe for concurrent use.
+type Ledger struct {
+	store   objstore.Store
+	local   Local
+	url     string
+	own     opt.Val[ids.DatabaseHistory]
+	boot    opt.Val[backupfmt.ProcessID]
 	objects backupfmt.ObjectSeq
+	knowledge
+	// saved is the knowledge at the last save, and after Boot succeeded it also
+	// holds commits that this process made without saving them to the disk.
+	// Each Boot begins with it. What a Boot reads is only in knowledge, until
+	// it saves the ID that it sends.
+	saved knowledge
 }
 
 // New returns a Ledger for the destination identified by canonical url.
@@ -166,18 +246,21 @@ func New(store objstore.Store, local Local, url string) *Ledger {
 // Load reads the record of the data directory and reports whether it contains
 // at least one destination history.
 func (l *Ledger) Load() (bool, error) {
-	if !l.rec.IsSome() {
+	if !l.saved.rec.IsSome() {
 		rec, err := LoadRecord(l.local)
 		if err != nil {
 			return false, err
 		}
-		l.rec = opt.Some(rec)
+		l.saved.rec = opt.Some(rec)
+		l.knowledge = l.saved
 	}
-	rec, _ := l.rec.Get()
+	rec, _ := l.saved.rec.Get()
 	return len(rec.Histories) > 0, nil
 }
 
-func (l *Ledger) save(rec backupfmt.BackupRecord) error {
+// save makes the record of next durable, and goes on with next.
+func (l *Ledger) save(next knowledge) error {
+	rec, _ := next.rec.Get()
 	data, err := EncodeRecord(rec)
 	if err != nil {
 		return err
@@ -185,92 +268,27 @@ func (l *Ledger) save(rec backupfmt.BackupRecord) error {
 	if err := l.local.Save(data); err != nil {
 		return err
 	}
-	l.rec = opt.Some(rec)
+	l.knowledge, l.saved = next, next
 	return nil
-}
-
-func (l *Ledger) cur() (backupfmt.LocalHistory, bool) {
-	rec, ok := l.rec.Get()
-	if !ok || len(rec.Histories) == 0 {
-		return backupfmt.LocalHistory{}, false
-	}
-	return rec.Histories[0], true
-}
-
-func (l *Ledger) saveCur(cur backupfmt.LocalHistory) error {
-	rec, _ := l.rec.Get()
-	rec.Histories = slices.Clone(rec.Histories)
-	rec.Histories[0] = cur
-	return l.save(rec)
-}
-
-func (l *Ledger) setCur(h backupfmt.LocalHistory) {
-	rec, _ := l.rec.Get()
-	rec.Histories = slices.Clone(rec.Histories)
-	rec.Histories[0] = h
-	l.rec = opt.Some(rec)
 }
 
 // Item returns the last item of the log that this data directory knows, and its
 // index.
 func (l *Ledger) Item() (backupfmt.KnownItem, bool) {
-	h, ok := l.cur()
+	kl, ok := l.knownLog()
 	if !ok {
 		return backupfmt.KnownItem{}, false
 	}
-	return h.LastItem.Get()
+	return kl.LastItem, true
 }
 
 // currentHistory returns the HistoryRef of the active destination entry.
 func (l *Ledger) currentHistory() (backupfmt.HistoryRef, error) {
-	h, ok := l.cur()
+	kl, ok := l.knownLog()
 	if !ok {
-		return backupfmt.HistoryRef{}, errors.New("backup ledger has no active destination")
+		return backupfmt.HistoryRef{}, errors.New("backup ledger active destination has no log item")
 	}
-	if pend, ok := h.PendingItem.Get(); ok {
-		return pend.Current, nil
-	}
-	if last, ok := h.LastItem.Get(); ok {
-		return last.Item.ItemCurrent(), nil
-	}
-	return backupfmt.HistoryRef{}, errors.New("backup ledger active destination has no log item")
-}
-
-// Begin records a pending StartItem for own at this ledger's URL so the next
-// Boot claims an empty destination with own.
-func (l *Ledger) Begin(own ids.DatabaseHistory, now time.Time) error {
-	if err := own.Validate(); err != nil {
-		return err
-	}
-	// Saving without the stored record would drop its destinations and sent IDs.
-	if _, err := l.Load(); err != nil {
-		return err
-	}
-	itemID, err := backupfmt.NewItemID(rand.Reader)
-	if err != nil {
-		return err
-	}
-	rec, _ := l.rec.Get()
-	writtenAt := backupfmt.UnixNanos(now.UnixNano())
-	start := backupfmt.StartItem{
-		Version:   backupfmt.LogItemVersion,
-		ID:        itemID,
-		WrittenAt: writtenAt,
-		Identity:  own,
-		Current:   backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
-	}
-	next := backupfmt.LocalHistory{
-		URL:           l.url,
-		DestinationID: opt.Some(backupfmt.DestinationIDOf(itemID)),
-		PendingItem:   opt.Some(start),
-	}
-	rec.Histories = pushHistory(rec.Histories, next)
-	if err := l.save(rec); err != nil {
-		return err
-	}
-	l.dropDestinationState()
-	l.own = opt.Some(own)
-	return nil
+	return kl.LastItem.Item.ItemCurrent(), nil
 }
 
 // Booted reports whether this process has made and proved its boot commit.
@@ -282,9 +300,16 @@ func (l *Ledger) Ready() bool { return l.Booted() && !l.sending.IsSome() }
 
 // Boot makes and proves the first commit of this process for own. It writes
 // nothing before it knows that the destination is empty or matches own and this
-// data directory's record. After an error, the caller runs Boot again.
+// data directory's record. It keeps what it reads in memory, and saves the
+// record only together with an ID that it sends. After an error, the caller runs
+// Boot again, which begins with the saved record.
 func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Time) error {
-	l.bootSeq = opt.None[backupfmt.CommitSeq]()
+	if l.Booted() {
+		// The process also knows that its last commit was made.
+		l.saved = l.knowledge
+	}
+	l.saved.bootSeq = opt.None[backupfmt.CommitSeq]()
+	l.knowledge = l.saved
 	if err := own.Validate(); err != nil {
 		return err
 	}
@@ -300,16 +325,19 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 	}
 	bootID, _ := l.boot.Get()
 	l.own = opt.Some(own)
-	if err := l.choose(ctx, own, now); err != nil {
+	if err := l.choose(ctx, own); err != nil {
+		return err
+	}
+	if err := l.claim(ctx, own, now); err != nil {
 		return err
 	}
 	if err := l.follow(ctx, own); err != nil {
 		return err
 	}
-	if err := l.probe(ctx); err != nil {
+	if err := l.findLast(ctx); err != nil {
 		return err
 	}
-	if err := l.findLast(ctx); err != nil {
+	if err := l.probe(ctx); err != nil {
 		return err
 	}
 	if l.sending.IsSome() {
@@ -369,18 +397,15 @@ func classifyIdentityError(found, own ids.DatabaseHistory) error {
 
 // choose matches the destination against this directory's record, refuses
 // mismatched or lost destinations without writing, or starts a new destination.
-func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.Time) error {
+func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory) error {
 	rec, _ := l.rec.Get()
 	missingKnown := false
 	for i, h := range rec.Histories {
-		known, ok := h.LastItem.Get()
+		kl, ok := h.State.(backupfmt.KnownLog)
 		if !ok {
 			continue
 		}
-		destID, hasDest := h.DestinationID.Get()
-		if !hasDest {
-			return errors.New("backup ledger record entry has last item without destination ID")
-		}
+		known, destID := kl.LastItem, kl.DestinationID
 		there, err := ReadItem(ctx, l.store, destID, known.Index)
 		if err != nil {
 			return err
@@ -408,33 +433,20 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.T
 				return &LostError{msg: "backup destination is missing log item 1"}
 			}
 		}
-		if err := l.promoteHistory(rec, i, h); err != nil {
-			return err
-		}
+		l.activate(i, h)
 		return nil
 	}
+	// The log that this data directory had at this URL is not there any more.
+	lost := slices.ContainsFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
+		_, isKnown := h.State.(backupfmt.KnownLog)
+		return h.URL == l.url && isKnown
+	})
 
 	first, err := ReadFirstItem(ctx, l.store)
 	if err != nil {
 		return err
 	}
 	if firstItem, exists := first.Get(); exists {
-		for i, h := range rec.Histories {
-			if h.LastItem.IsSome() {
-				continue
-			}
-			pend, ok := h.PendingItem.Get()
-			if !ok || firstItem.Item.ItemID() != pend.ID {
-				continue
-			}
-			if pend.Identity != own {
-				return classifyIdentityError(pend.Identity, own)
-			}
-			if firstItem.Item.ItemIdentity() != own {
-				return l.classifyDestination(ctx, own)
-			}
-			return l.promoteHistory(rec, i, h)
-		}
 		if missingKnown {
 			lastItem, err := lastItemFrom(ctx, l.store, firstItem)
 			if err != nil {
@@ -447,6 +459,12 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.T
 				return classifyIdentityError(lastItem.Item.ItemIdentity(), own)
 			}
 			return &LostError{msg: "backup destination is missing a log item that this data directory wrote"}
+		}
+		// A late start of this data directory does not replace a lost log.
+		if !lost {
+			if taken, err := l.takeStart(firstItem, own); taken || err != nil {
+				return err
+			}
 		}
 		return l.classifyDestination(ctx, own)
 	}
@@ -463,53 +481,62 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory, now time.T
 		return err
 	}
 
-	for _, h := range rec.Histories {
-		if h.LastItem.IsSome() && h.URL == l.url {
-			return &LostError{msg: "backup destination has no log, and this data directory wrote to it before"}
-		}
+	if lost {
+		return &LostError{msg: "backup destination has no log, and this data directory wrote to it before"}
 	}
 	for i, h := range rec.Histories {
-		if h.LastItem.IsSome() || h.URL != l.url {
+		open, ok := h.State.(backupfmt.OpenStart)
+		if !ok || h.URL != l.url {
 			continue
 		}
-		pend, ok := h.PendingItem.Get()
-		if !ok {
-			continue
+		if open.Identity != own {
+			return classifyIdentityError(open.Identity, own)
 		}
-		if pend.Identity != own {
-			return classifyIdentityError(pend.Identity, own)
-		}
-		return l.promoteHistory(rec, i, h)
-	}
-	return l.Begin(own, now)
-}
-
-func (l *Ledger) promoteHistory(rec backupfmt.BackupRecord, i int, h backupfmt.LocalHistory) error {
-	urlChanged := h.URL != l.url
-	if i == 0 && !urlChanged {
+		l.activate(i, h)
 		return nil
 	}
-	h.URL = l.url
-	rec.Histories = slices.Clone(rec.Histories)
-	if i == 0 {
-		rec.Histories[0] = h
-		return l.save(rec)
-	}
-	rec.Histories = slices.Delete(rec.Histories, i, i+1)
-	rec.Histories = pushHistory(rec.Histories, h)
-	if err := l.save(rec); err != nil {
-		return err
-	}
-	l.dropDestinationState()
+	rec.Histories = pushHistory(rec.Histories, backupfmt.LocalHistory{URL: l.url, State: backupfmt.OpenStart{Identity: own}})
+	l.knowledge = knowledge{rec: opt.Some(rec)}
 	return nil
 }
 
-// dropDestinationState forgets what the process holds about the destination of
-// the entry that was active.
-func (l *Ledger) dropDestinationState() {
-	l.last, l.state = opt.None[Commit](), backupfmt.BaseState{}
-	l.sending, l.proved = opt.None[[]byte](), opt.None[backupfmt.CommitSeq]()
-	l.bootSeq, l.probed = opt.None[backupfmt.CommitSeq](), false
+// activate makes h, which was entry i of the record, the active entry for this
+// URL. The process forgets what it holds about the destination of another entry.
+func (l *Ledger) activate(i int, h backupfmt.LocalHistory) {
+	rec, _ := l.rec.Get()
+	if i > 0 {
+		l.knowledge = knowledge{}
+	}
+	h.URL = l.url
+	others := slices.Delete(slices.Clone(rec.Histories), i, i+1)
+	rec.Histories = pushHistory(withoutOpenStart(others, l.url), h)
+	l.rec = opt.Some(rec)
+}
+
+// takeStart takes first, which is log item 1 of the destination, for the own one
+// when an open start of the record sent its ID. It looks at the open starts of
+// all URLs, because one place can have two. first becomes the last known item of
+// that entry, and its ID the DestinationID. takeStart reports false when no open
+// start sent the ID.
+func (l *Ledger) takeStart(first backupfmt.KnownItem, own ids.DatabaseHistory) (bool, error) {
+	rec, _ := l.rec.Get()
+	i := slices.IndexFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
+		open, ok := h.State.(backupfmt.OpenStart)
+		return ok && slices.Contains(open.SentItemIDs, first.Item.ItemID())
+	})
+	if i < 0 {
+		return false, nil
+	}
+	if found := first.Item.ItemIdentity(); found != own {
+		return false, classifyIdentityError(found, own)
+	}
+	h := rec.Histories[i]
+	h.State = backupfmt.KnownLog{
+		DestinationID: backupfmt.DestinationIDOf(first.Item.ItemID()),
+		LastItem:      first,
+	}
+	l.activate(i, h)
+	return true, nil
 }
 
 func (l *Ledger) classifyDestination(ctx context.Context, own ids.DatabaseHistory) error {
@@ -524,90 +551,141 @@ func (l *Ledger) classifyDestination(ctx context.Context, own ids.DatabaseHistor
 	return classifyIdentityError(lastItem.Item.ItemIdentity(), own)
 }
 
-// follow settles a pending start item and reads every subsequent item in the
-// log. A CloseItem for this history is accepted from any writer because it
-// depends only on the commits and the writer's retention setting.
+// claim makes log item 1 when the active entry is an open start. After an error
+// the caller runs Boot again, which reads log item 1 first, and sends another one
+// when none is there.
+func (l *Ledger) claim(ctx context.Context, own ids.DatabaseHistory, now time.Time) error {
+	cur, ok := l.cur()
+	if !ok {
+		return nil
+	}
+	if _, isOpen := cur.State.(backupfmt.OpenStart); !isOpen {
+		return nil
+	}
+	if err := l.probe(ctx); err != nil {
+		return err
+	}
+	env, err := l.newStart(now)
+	if err != nil {
+		return err
+	}
+	sendErr := l.store.PutExclusiveOnce(ctx, backupfmt.FirstItemKey(), env)
+	// The item that is there decides, whatever the create answered.
+	firstOpt, err := ReadFirstItem(ctx, l.store)
+	if err != nil {
+		return errors.Join(sendErr, err)
+	}
+	first, ok := firstOpt.Get()
+	if !ok {
+		return errors.Join(errors.New("claim backup destination: log item 1 is not present after its create"), sendErr)
+	}
+	if taken, err := l.takeStart(first, own); taken || err != nil {
+		return err
+	}
+	return classifyIdentityError(first.Item.ItemIdentity(), own)
+}
+
+// newStart returns log item 1 for the open start of the active entry, with a new
+// ID that is durable in the record. The save of the first ID also saves the
+// entry. The caller sends the item once.
+func (l *Ledger) newStart(now time.Time) ([]byte, error) {
+	cur, ok := l.cur()
+	if !ok {
+		return nil, errors.New("make start of backup log: ledger has no active destination")
+	}
+	open, ok := cur.State.(backupfmt.OpenStart)
+	if !ok {
+		return nil, errors.New("make start of backup log: active destination has no open start")
+	}
+	id, err := backupfmt.NewItemID(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	kept := open.SentItemIDs[max(0, len(open.SentItemIDs)+1-backupfmt.MaxSentItemIDs):]
+	open.SentItemIDs = append(slices.Clone(kept), id)
+	cur.State = open
+	next := l.knowledge
+	next.setCur(cur)
+	if err := l.save(next); err != nil {
+		return nil, err
+	}
+	return encodeItem(backupfmt.StartItem{
+		Version:   backupfmt.LogItemVersion,
+		ID:        id,
+		WrittenAt: backupfmt.UnixNanos(now.UnixNano()),
+		Identity:  open.Identity,
+		Current:   backupfmt.HistoryRef{Index: 1, ID: open.Identity.HistoryID()},
+	})
+}
+
+// follow makes the last item of the log the last known one. A server that has
+// booted saves each item. Before that, the destination can still be refused, so
+// the items stay in memory.
 func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
+	next := l.knowledge
+	cur, _ := next.cur()
+	kl, ok := cur.State.(backupfmt.KnownLog)
+	if !ok {
+		return errors.New("follow backup log: ledger has no known log item")
+	}
+	known := kl.LastItem
+	from := known.Index
 	for {
-		cur, ok := l.cur()
-		if !ok {
-			return errors.New("follow backup log: ledger has no active destination")
-		}
-		var nextIndex backupfmt.LogIndex = 1
-		known, hasKnown := cur.LastItem.Get()
-		var destID backupfmt.DestinationID
-		var nextOpt opt.Val[backupfmt.KnownItem]
-		var err error
-		if hasKnown {
-			var hasDest bool
-			destID, hasDest = cur.DestinationID.Get()
-			if !hasDest {
-				return errors.New("follow backup log: active destination has no destination ID")
-			}
-			nextIndex = known.Index + 1
-			nextOpt, err = ReadItem(ctx, l.store, destID, nextIndex)
-		} else {
-			nextOpt, err = ReadFirstItem(ctx, l.store)
-		}
+		itemOpt, err := l.nextItem(ctx, known, own)
 		if err != nil {
 			return err
 		}
-		pend, hasPend := cur.PendingItem.Get()
-		nextKnown, hasNext := nextOpt.Get()
-		switch {
-		case !hasNext && !hasPend:
-			return nil
-		case !hasNext:
-			putDest := destID
-			if nextIndex == 1 {
-				putDest = backupfmt.DestinationIDOf(pend.ID)
+		item, ok := itemOpt.Get()
+		if !ok {
+			break
+		}
+		known = item
+	}
+	if known.Index == from {
+		return nil
+	}
+	kl.LastItem = known
+	cur.State = kl
+	next.setCur(cur)
+	if !l.Booted() {
+		l.knowledge = next
+		return nil
+	}
+	return l.save(next)
+}
+
+// nextItem reads the log item after known, or None when known is the last one. A
+// CloseItem for this history is accepted from any writer because it depends only
+// on the commits and the writer's retention setting. Any other item is refused.
+func (l *Ledger) nextItem(ctx context.Context, known backupfmt.KnownItem, own ids.DatabaseHistory) (opt.Val[backupfmt.KnownItem], error) {
+	none := opt.None[backupfmt.KnownItem]()
+	destID, err := l.destinationID()
+	if err != nil {
+		return none, err
+	}
+	nextOpt, err := ReadItem(ctx, l.store, destID, known.Index+1)
+	if err != nil {
+		return none, err
+	}
+	next, ok := nextOpt.Get()
+	if !ok {
+		return none, nil
+	}
+	closeIt, ok := asOwnClose(next.Item, known.Item, own)
+	if !ok {
+		if next.Item.ItemIdentity().DatabaseID() == own.DatabaseID() {
+			if _, isStart := next.Item.(backupfmt.StartItem); isStart {
+				return none, &SupersededError{Found: next.Item.ItemIdentity(), Own: own}
 			}
-			err := l.putItem(ctx, nextIndex, putDest, pend)
-			if err == nil {
-				continue
-			}
-			if !errors.Is(err, objstore.ErrAlreadyExists) {
-				return err
-			}
-			checkOpt, rerr := ReadItem(ctx, l.store, putDest, nextIndex)
-			if rerr != nil {
-				return rerr
-			}
-			if !checkOpt.IsSome() {
-				return fmt.Errorf("follow backup log: item %d reported already existing but is not present: %w", nextIndex, err)
-			}
-		case hasPend && nextKnown.Item.ItemID() == pend.ID:
-			if nextKnown.Index == 1 {
-				cur.DestinationID = opt.Some(backupfmt.DestinationIDOf(nextKnown.Item.ItemID()))
-			}
-			cur.LastItem = opt.Some(nextKnown)
-			cur.PendingItem = opt.None[backupfmt.StartItem]()
-			if err := l.saveCur(cur); err != nil {
-				return err
-			}
-		case hasKnown:
-			if closeIt, ok := asOwnClose(nextKnown.Item, known.Item, own); ok {
-				if prevFloor, hasPrev := known.Item.ItemFloor().Get(); hasPrev {
-					if closeIt.Floor.Closed.Before(prevFloor.Closed) || closeIt.Floor.Oldest.Before(prevFloor.Oldest) || closeIt.Floor.OldestTime < prevFloor.OldestTime {
-						return fmt.Errorf("follow backup log: item %d moved floor back", nextIndex)
-					}
-				}
-				cur.LastItem = opt.Some(nextKnown)
-				if err := l.saveCur(cur); err != nil {
-					return err
-				}
-				continue
-			}
-			if nextKnown.Item.ItemIdentity().DatabaseID() == own.DatabaseID() {
-				if _, isStart := nextKnown.Item.(backupfmt.StartItem); isStart {
-					return &SupersededError{Found: nextKnown.Item.ItemIdentity(), Own: own}
-				}
-			}
-			return classifyIdentityError(nextKnown.Item.ItemIdentity(), own)
-		default:
-			return classifyIdentityError(nextKnown.Item.ItemIdentity(), own)
+		}
+		return none, classifyIdentityError(next.Item.ItemIdentity(), own)
+	}
+	if prevFloor, hasPrev := known.Item.ItemFloor().Get(); hasPrev {
+		if closeIt.Floor.Closed.Before(prevFloor.Closed) || closeIt.Floor.Oldest.Before(prevFloor.Oldest) || closeIt.Floor.OldestTime < prevFloor.OldestTime {
+			return none, fmt.Errorf("follow backup log: item %d moved floor back", next.Index)
 		}
 	}
+	return nextOpt, nil
 }
 
 func asOwnClose(next, known backupfmt.Item, own ids.DatabaseHistory) (backupfmt.CloseItem, bool) {
@@ -619,63 +697,51 @@ func asOwnClose(next, known backupfmt.Item, own ids.DatabaseHistory) (backupfmt.
 }
 
 func (l *Ledger) destinationID() (backupfmt.DestinationID, error) {
-	cur, ok := l.cur()
-	if !ok {
-		return backupfmt.DestinationID{}, errors.New("backup ledger has no active destination")
-	}
-	destID, ok := cur.DestinationID.Get()
+	kl, ok := l.knownLog()
 	if !ok {
 		return backupfmt.DestinationID{}, errors.New("backup ledger active destination has no destination ID")
 	}
-	return destID, nil
+	return kl.DestinationID, nil
 }
 
-func (l *Ledger) putItem(ctx context.Context, index backupfmt.LogIndex, destID backupfmt.DestinationID, it backupfmt.Item) error {
+func encodeItem(it backupfmt.Item) ([]byte, error) {
 	payload, err := backupfmt.EncodeLogItem(it)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	env, err := backupfmt.EncodeEnvelope(it.ItemIdentity().DatabaseID(), payload)
-	if err != nil {
-		return err
-	}
-	key, err := backupfmt.ItemKey(index, destID)
-	if err != nil {
-		return err
-	}
-	return l.store.PutExclusive(ctx, key, env)
+	return backupfmt.EncodeEnvelope(it.ItemIdentity().DatabaseID(), payload)
 }
 
-// probe verifies that the destination rejects a conditional create for an
-// existing key by re-creating the last log item.
+// probeContent is what the object create-check holds, at every destination.
+var probeContent = []byte("this object shows whether the destination refuses to create an object that exists\n")
+
+// probe verifies that the destination refuses to create an object that exists.
+// Only the answer ErrAlreadyExists shows that. After any other answer the next
+// Boot probes again, also when both creates made the object: the place can have
+// been emptied between them.
 func (l *Ledger) probe(ctx context.Context) error {
 	if l.probed {
 		return nil
 	}
-	known, ok := l.Item()
-	if !ok {
-		return errors.New("probe backup destination: no known log item")
+	// The first create can make the object. The second one finds it.
+	for range 2 {
+		err := l.store.PutExclusive(ctx, backupfmt.CreateCheckKey(), probeContent)
+		if errors.Is(err, objstore.ErrAlreadyExists) {
+			l.probed = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	destID, err := l.destinationID()
-	if err != nil {
-		return err
-	}
-	err = l.putItem(ctx, known.Index, destID, known.Item)
-	if err == nil {
-		return objstore.ErrConditionalCreateUnsupported
-	}
-	if !errors.Is(err, objstore.ErrAlreadyExists) {
-		return err
-	}
-	l.probed = true
-	return nil
+	return objstore.ErrConditionalCreateUnsupported
 }
 
 // findLast settles any late commit sent for the number after LastCommit and
 // verifies that LastCommit still exists unchanged and is not closed.
 func (l *Ledger) findLast(ctx context.Context) error {
-	if cur, _ := l.cur(); !cur.LastCommit.IsSome() {
-		known, _ := cur.LastItem.Get()
+	if kl, _ := l.knownLog(); !kl.LastCommit.IsSome() {
+		known := kl.LastItem
 		if floor, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
 			place := backupfmt.Place{History: known.Item.ItemCurrent().Index, Seq: 1}
 			if place.Before(floor.Closed) {
@@ -684,9 +750,9 @@ func (l *Ledger) findLast(ctx context.Context) error {
 		}
 	}
 	for {
-		cur, _ := l.cur()
+		kl, _ := l.knownLog()
 		var nextSeq backupfmt.CommitSeq = 1
-		if lc, ok := cur.LastCommit.Get(); ok {
+		if lc, ok := kl.LastCommit.Get(); ok {
 			nextSeq = lc.Seq + 1
 		}
 		nextOpt, err := l.read(ctx, nextSeq)
@@ -704,14 +770,14 @@ func (l *Ledger) findLast(ctx context.Context) error {
 			return err
 		}
 	}
-	cur, _ := l.cur()
-	lc, hasLast := cur.LastCommit.Get()
+	kl, _ := l.knownLog()
+	lc, hasLast := kl.LastCommit.Get()
 	if !hasLast {
 		l.last = opt.None[Commit]()
 		l.state = backupfmt.BaseState{}
 		return nil
 	}
-	known, _ := cur.LastItem.Get()
+	known := kl.LastItem
 	if floor, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
 		place := backupfmt.Place{History: known.Item.ItemCurrent().Index, Seq: lc.Seq}
 		if place.Before(floor.Closed) {
@@ -738,8 +804,10 @@ func (l *Ledger) accept(ctx context.Context, c Commit) error {
 	}
 	l.sending = opt.None[[]byte]()
 	cur, _ := l.cur()
-	cur.LastCommit = opt.Some(backupfmt.CommitRef{Seq: c.Commit.Place.Seq, ID: c.ID})
-	cur.SentCommitIDs = nil
+	kl, _ := cur.State.(backupfmt.KnownLog)
+	kl.LastCommit = opt.Some(backupfmt.CommitRef{Seq: c.Commit.Place.Seq, ID: c.ID})
+	kl.SentCommitIDs = nil
+	cur.State = kl
 	l.setCur(cur)
 	return nil
 }
@@ -830,9 +898,10 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 		return 0, errors.New("commit to backup destination: process ID is unset")
 	}
 	cur, _ := l.cur()
+	kl, _ := cur.State.(backupfmt.KnownLog)
 	var seq backupfmt.CommitSeq = 1
 	var prevID opt.Val[backupfmt.CommitID]
-	if lc, hasLast := cur.LastCommit.Get(); hasLast {
+	if lc, hasLast := kl.LastCommit.Get(); hasLast {
 		seq = lc.Seq + 1
 		prevID = opt.Some(lc.ID)
 	}
@@ -892,12 +961,15 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 	}
 	id := backupfmt.CommitIDOf(payload)
 	if !l.sent(id) {
-		cur.SentCommitIDs = append(slices.Clone(cur.SentCommitIDs), id)
+		kl.SentCommitIDs = append(slices.Clone(kl.SentCommitIDs), id)
+		cur.State = kl
 	}
-	if err := l.saveCur(cur); err != nil {
+	next := l.knowledge
+	next.setCur(cur)
+	next.sending = opt.Some(payload)
+	if err := l.save(next); err != nil {
 		return 0, err
 	}
-	l.sending = opt.Some(payload)
 	return seq, l.Settle(ctx)
 }
 
@@ -913,11 +985,11 @@ func (l *Ledger) nextLastRestorable() opt.Val[backupfmt.Place] {
 }
 
 func (l *Ledger) sent(id backupfmt.CommitID) bool {
-	cur, ok := l.cur()
+	kl, ok := l.knownLog()
 	if !ok {
 		return false
 	}
-	return slices.Contains(cur.SentCommitIDs, id)
+	return slices.Contains(kl.SentCommitIDs, id)
 }
 
 // Settle retries the commit without an answer until the next commit number is
@@ -939,15 +1011,12 @@ func (l *Ledger) Settle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	cur, _ := l.cur()
+	kl, _ := l.knownLog()
 	var seq backupfmt.CommitSeq = 1
-	if lc, hasLast := cur.LastCommit.Get(); hasLast {
+	if lc, hasLast := kl.LastCommit.Get(); hasLast {
 		seq = lc.Seq + 1
 	}
-	destID, err := l.destinationID()
-	if err != nil {
-		return err
-	}
+	destID := kl.DestinationID
 	key, err := backupfmt.CommitKey(destID, hist, seq)
 	if err != nil {
 		return err
@@ -963,7 +1032,7 @@ func (l *Ledger) Settle(ctx context.Context) error {
 	if err == nil {
 		return l.accept(ctx, Commit{Commit: c, ID: id})
 	}
-	if !errors.Is(err, objstore.ErrAlreadyExists) {
+	if !errors.Is(err, objstore.ErrAlreadyExists) && !errors.Is(err, objstore.ErrConflict) {
 		return err
 	}
 	thereOpt, rerr := l.read(ctx, seq)
@@ -975,7 +1044,7 @@ func (l *Ledger) Settle(ctx context.Context) error {
 		if lerr := l.Look(ctx); lerr != nil {
 			return lerr
 		}
-		return fmt.Errorf("backup commit %d reported already existing but is not present: %w", seq, err)
+		return fmt.Errorf("backup commit %d was refused but is not present: %w", seq, err)
 	}
 	if !l.sent(there.ID) {
 		return &OtherWriterError{msg: fmt.Sprintf("another writer made commit %d", seq)}
@@ -987,14 +1056,12 @@ func (l *Ledger) identity() (ids.DatabaseHistory, error) {
 	if own, ok := l.own.Get(); ok {
 		return own, nil
 	}
-	known, ok := l.Item()
-	if ok {
-		return known.Item.ItemIdentity(), nil
-	}
-	cur, hasCur := l.cur()
-	if hasCur {
-		if pend, ok := cur.PendingItem.Get(); ok {
-			return pend.Identity, nil
+	if cur, ok := l.cur(); ok {
+		switch st := cur.State.(type) {
+		case backupfmt.KnownLog:
+			return st.LastItem.Item.ItemIdentity(), nil
+		case backupfmt.OpenStart:
+			return st.Identity, nil
 		}
 	}
 	return ids.DatabaseHistory{}, errors.New("backup ledger has no database history identity")
@@ -1041,15 +1108,57 @@ func (l *Ledger) Look(ctx context.Context) error {
 	return nil
 }
 
-// Check verifies that the last known log item is still present with the same
-// ID and, when past item 1, that log item 1 is still present. It writes nothing
-// to the destination or the record.
+// Check verifies that the last known log item and log item 1 are still present,
+// and that the first open commit of the current history is there. ReadHistory
+// begins with that commit: without it a reader finds no commit at all, and each
+// new commit still succeeds. Check writes nothing to the destination or the
+// record. It follows the log only when the commit is missing, because Look does
+// that all the time.
 func (l *Ledger) Check(ctx context.Context) error {
 	known, ok := l.Item()
 	if !ok {
 		return errors.New("check backup log: ledger has no known log item")
 	}
-	return l.checkLog(ctx, known)
+	own, err := l.identity()
+	if err != nil {
+		return err
+	}
+	if err := l.checkLog(ctx, known); err != nil {
+		return err
+	}
+	for {
+		there, err := l.beginExists(ctx, known)
+		if there || err != nil {
+			return err
+		}
+		// Another writer can have deleted the commit, but only after it wrote a
+		// Close that is after known.
+		nextOpt, err := l.nextItem(ctx, known, own)
+		if err != nil {
+			return err
+		}
+		next, ok := nextOpt.Get()
+		if !ok {
+			return &LostError{msg: "backup destination is missing the commit with which its current history begins"}
+		}
+		known = next
+	}
+}
+
+// beginExists reports whether the first open commit of the current history is
+// there, which is where ReadHistory begins, when known is the last item of the
+// log. It reports true before the first commit of this data directory.
+func (l *Ledger) beginExists(ctx context.Context, known backupfmt.KnownItem) (bool, error) {
+	if _, hasMade := l.Made(); !hasMade {
+		return true, nil
+	}
+	destID, err := l.destinationID()
+	if err != nil {
+		return false, err
+	}
+	hist := known.Item.ItemCurrent()
+	c, err := ReadCommit(ctx, l.store, destID, hist, firstOpen(known.Item, hist.Index))
+	return c.IsSome(), err
 }
 
 func (l *Ledger) checkLog(ctx context.Context, known backupfmt.KnownItem) error {
@@ -1093,13 +1202,6 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 	}
 	if retention < 0 {
 		return fmt.Errorf("close backup log: retention %d is negative", retention)
-	}
-	cur, ok := l.cur()
-	if !ok {
-		return errors.New("close backup log: ledger has no active destination")
-	}
-	if cur.PendingItem.IsSome() {
-		return errors.New("close backup log: start item is still pending")
 	}
 	own, err := l.identity()
 	if err != nil {
@@ -1155,14 +1257,22 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 			Floor:     floor,
 			Retention: retention,
 		}
-		err = l.putItem(ctx, known.Index+1, destID, next)
+		env, err := encodeItem(next)
+		if err != nil {
+			return err
+		}
+		key, err := backupfmt.ItemKey(known.Index+1, destID)
+		if err != nil {
+			return err
+		}
+		err = l.store.PutExclusive(ctx, key, env)
 		if err == nil {
 			if cerr := l.checkLog(ctx, known); cerr != nil {
 				return cerr
 			}
 			return l.follow(ctx, own)
 		}
-		if !errors.Is(err, objstore.ErrAlreadyExists) {
+		if !errors.Is(err, objstore.ErrAlreadyExists) && !errors.Is(err, objstore.ErrConflict) {
 			return err
 		}
 		if cerr := l.checkLog(ctx, known); cerr != nil {
@@ -1173,7 +1283,7 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 		}
 		updated, hasUpdated := l.Item()
 		if !hasUpdated || updated.Index == known.Index {
-			return fmt.Errorf("close backup log: item %d reported already existing but is not present: %w", known.Index+1, err)
+			return fmt.Errorf("close backup log: item %d was refused but is not present: %w", known.Index+1, err)
 		}
 	}
 }
@@ -1183,11 +1293,11 @@ func (l *Ledger) Proved() (backupfmt.CommitSeq, bool) { return l.proved.Get() }
 
 // Made returns the sequence number of the last made commit, if any.
 func (l *Ledger) Made() (backupfmt.CommitSeq, bool) {
-	cur, ok := l.cur()
+	kl, ok := l.knownLog()
 	if !ok {
 		return 0, false
 	}
-	lc, ok := cur.LastCommit.Get()
+	lc, ok := kl.LastCommit.Get()
 	if !ok {
 		return 0, false
 	}

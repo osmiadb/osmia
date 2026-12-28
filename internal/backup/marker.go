@@ -121,7 +121,7 @@ func (s *Shipper) claimEmptyMarker(ctx context.Context, key backupfmt.ObjectKey,
 	switch {
 	case err == nil:
 		return s.selfProbeMarker(ctx, key, myID, myBytes, createdAt, true, atBoot)
-	case errors.Is(err, objstore.ErrAlreadyExists):
+	case errors.Is(err, objstore.ErrAlreadyExists), errors.Is(err, objstore.ErrConflict):
 		got, gerr := s.store.Get(ctx, key)
 		if gerr != nil {
 			s.noteFailure(ctx, subsysMarker)
@@ -147,9 +147,9 @@ func (s *Shipper) claimEmptyMarker(ctx context.Context, key backupfmt.ObjectKey,
 }
 
 // selfProbeMarker verifies that a second PutExclusive with distinct bytes
-// fails with ErrAlreadyExists. freshlyClaimed controls whether cleanup after
-// an ignored conditional create deletes the marker (newly claimed) or restores
-// expectedBytes (pre-existing own-DB marker).
+// fails with ErrAlreadyExists or ErrConflict. freshlyClaimed controls whether
+// cleanup after an ignored conditional create deletes the marker (newly
+// claimed) or restores expectedBytes (pre-existing own-DB marker).
 func (s *Shipper) selfProbeMarker(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID, expectedBytes []byte, expectedCreatedAt backupfmt.UnixNanos, freshlyClaimed, atBoot bool) error {
 	probeBytes, err := encodeMarkerEnvelope(myID, expectedCreatedAt^1)
 	if err != nil {
@@ -159,7 +159,7 @@ func (s *Shipper) selfProbeMarker(ctx context.Context, key backupfmt.ObjectKey, 
 	switch {
 	case probeErr == nil:
 		return s.handleIgnoredConditionalCreate(ctx, key, myID, probeBytes, expectedBytes, freshlyClaimed, atBoot)
-	case errors.Is(probeErr, objstore.ErrAlreadyExists):
+	case errors.Is(probeErr, objstore.ErrAlreadyExists), errors.Is(probeErr, objstore.ErrConflict):
 		got, gerr := s.store.Get(ctx, key)
 		if gerr != nil {
 			if ctx.Err() != nil && errors.Is(gerr, ctx.Err()) {

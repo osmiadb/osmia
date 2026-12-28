@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
@@ -825,6 +826,24 @@ func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 	return c, nil
 }
 
+func validateOpenStart(open OpenStart) error {
+	if err := open.Identity.Validate(); err != nil {
+		return err
+	}
+	if n := len(open.SentItemIDs); n < 1 || n > MaxSentItemIDs {
+		return fmt.Errorf("%d sent item IDs, want 1 to %d", n, MaxSentItemIDs)
+	}
+	for i, id := range open.SentItemIDs {
+		if id == (ItemID{}) {
+			return fmt.Errorf("sent item ID %d is zero", i)
+		}
+		if slices.Contains(open.SentItemIDs[:i], id) {
+			return fmt.Errorf("sent item ID %s stands twice", id)
+		}
+	}
+	return nil
+}
+
 func validateBackupRecord(rec BackupRecord) error {
 	if rec.Version != BackupRecordVersion {
 		return fmt.Errorf("unsupported backup record version %d, want %d", rec.Version, BackupRecordVersion)
@@ -833,41 +852,41 @@ func validateBackupRecord(rec BackupRecord) error {
 		if h.URL == "" {
 			return fmt.Errorf("history %d: url is empty", i)
 		}
-		destID, hasDest := h.DestinationID.Get()
-		if hasDest && destID == (DestinationID{}) {
-			return fmt.Errorf("history %d: destination ID is zero", i)
-		}
-		if last, ok := h.LastItem.Get(); ok {
-			if last.Index == 0 {
+		switch st := h.State.(type) {
+		case KnownLog:
+			if st.DestinationID == (DestinationID{}) {
+				return fmt.Errorf("history %d: destination ID is zero", i)
+			}
+			if st.LastItem.Index == 0 {
 				return fmt.Errorf("history %d: last item index is 0", i)
 			}
-			if _, err := encodeLogItemMsg(last.Item); err != nil {
+			if _, err := encodeLogItemMsg(st.LastItem.Item); err != nil {
 				return fmt.Errorf("history %d: last item: %w", i, err)
 			}
-			if !hasDest {
-				return fmt.Errorf("history %d: destination ID is missing with last item", i)
-			}
-			if last.Index == 1 && destID != DestinationIDOf(last.Item.ItemID()) {
+			if st.LastItem.Index == 1 && st.DestinationID != DestinationIDOf(st.LastItem.Item.ItemID()) {
 				return fmt.Errorf("history %d: destination ID does not match log item 1 ID", i)
 			}
-		}
-		if pend, ok := h.PendingItem.Get(); ok {
-			if err := validateStartItem(pend); err != nil {
-				return fmt.Errorf("history %d: pending item: %w", i, err)
+			if lc, ok := st.LastCommit.Get(); ok {
+				if lc.Seq == 0 {
+					return fmt.Errorf("history %d: last commit seq is 0", i)
+				}
+				if lc.ID == (CommitID{}) {
+					return fmt.Errorf("history %d: last commit ID is zero", i)
+				}
 			}
-		}
-		if lc, ok := h.LastCommit.Get(); ok {
-			if lc.Seq == 0 {
-				return fmt.Errorf("history %d: last commit seq is 0", i)
+			for j, id := range st.SentCommitIDs {
+				if id == (CommitID{}) {
+					return fmt.Errorf("history %d: sent commit ID %d is zero", i, j)
+				}
 			}
-			if lc.ID == (CommitID{}) {
-				return fmt.Errorf("history %d: last commit ID is zero", i)
+		case OpenStart:
+			if err := validateOpenStart(st); err != nil {
+				return fmt.Errorf("history %d: open start: %w", i, err)
 			}
-		}
-		for j, id := range h.SentCommitIDs {
-			if id == (CommitID{}) {
-				return fmt.Errorf("history %d: sent commit ID %d is zero", i, j)
-			}
+		case nil:
+			return fmt.Errorf("history %d: state is missing", i)
+		default:
+			return fmt.Errorf("history %d: unknown state type %T", i, h.State)
 		}
 	}
 	if src, ok := rec.Source.Get(); ok {
@@ -895,33 +914,37 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 		msg.Histories = make([]*internalv1.LocalHistory, len(rec.Histories))
 		for i, h := range rec.Histories {
 			lh := &internalv1.LocalHistory{Url: h.URL}
-			if destID, ok := h.DestinationID.Get(); ok {
-				b := destID.Bytes()
-				lh.DestinationId = b[:]
-			}
-			if last, ok := h.LastItem.Get(); ok {
-				itemMsg, err := encodeLogItemMsg(last.Item)
+			switch st := h.State.(type) {
+			case KnownLog:
+				destBytes := st.DestinationID.Bytes()
+				lh.DestinationId = destBytes[:]
+				itemMsg, err := encodeLogItemMsg(st.LastItem.Item)
 				if err != nil {
 					return nil, err
 				}
-				lh.LastItem = &internalv1.KnownItem{Index: uint64(last.Index), Item: itemMsg}
-			}
-			if pend, ok := h.PendingItem.Get(); ok {
-				itemMsg, err := encodeLogItemMsg(pend)
-				if err != nil {
-					return nil, err
+				lh.LastItem = &internalv1.KnownItem{Index: uint64(st.LastItem.Index), Item: itemMsg}
+				if lc, ok := st.LastCommit.Get(); ok {
+					b := lc.ID.Bytes()
+					lh.LastCommit = &internalv1.CommitRef{Seq: uint64(lc.Seq), Id: b[:]}
 				}
-				lh.PendingItem = itemMsg
-			}
-			if lc, ok := h.LastCommit.Get(); ok {
-				b := lc.ID.Bytes()
-				lh.LastCommit = &internalv1.CommitRef{Seq: uint64(lc.Seq), Id: b[:]}
-			}
-			if len(h.SentCommitIDs) > 0 {
-				lh.SentCommitIds = make([][]byte, len(h.SentCommitIDs))
-				for j, id := range h.SentCommitIDs {
+				if len(st.SentCommitIDs) > 0 {
+					lh.SentCommitIds = make([][]byte, len(st.SentCommitIDs))
+					for j, id := range st.SentCommitIDs {
+						b := id.Bytes()
+						lh.SentCommitIds[j] = b[:]
+					}
+				}
+			case OpenStart:
+				dbBytes, histBytes := st.Identity.DatabaseID().Bytes(), st.Identity.HistoryID().Bytes()
+				lh.OpenStart = &internalv1.OpenStart{
+					DatabaseId:  dbBytes[:],
+					Number:      uint64(st.Identity.Number()),
+					HistoryId:   histBytes[:],
+					SentItemIds: make([][]byte, len(st.SentItemIDs)),
+				}
+				for j, id := range st.SentItemIDs {
 					b := id.Bytes()
-					lh.SentCommitIds[j] = b[:]
+					lh.OpenStart.SentItemIds[j] = b[:]
 				}
 			}
 			msg.Histories[i] = lh
@@ -938,6 +961,36 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 	return msg, nil
 }
 
+func decodeOpenStartMsg(msg *internalv1.OpenStart) (OpenStart, error) {
+	dbID, err := ids.DatabaseIDFromBytes(msg.DatabaseId)
+	if err != nil {
+		return OpenStart{}, err
+	}
+	histID, err := ids.HistoryIDFromBytes(msg.HistoryId)
+	if err != nil {
+		return OpenStart{}, err
+	}
+	identity, err := ids.NewDatabaseHistory(dbID, ids.HistoryNumber(msg.Number), histID)
+	if err != nil {
+		return OpenStart{}, err
+	}
+	if n := len(msg.SentItemIds); n < 1 || n > MaxSentItemIDs {
+		return OpenStart{}, fmt.Errorf("%d sent item IDs, want 1 to %d", n, MaxSentItemIDs)
+	}
+	open := OpenStart{
+		Identity:    identity,
+		SentItemIDs: make([]ItemID, len(msg.SentItemIds)),
+	}
+	for i, raw := range msg.SentItemIds {
+		id, err := ItemIDFromBytes(raw)
+		if err != nil {
+			return OpenStart{}, fmt.Errorf("sent item ID %d: %w", i, err)
+		}
+		open.SentItemIDs[i] = id
+	}
+	return open, nil
+}
+
 func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 	if msg == nil {
 		return BackupRecord{}, errors.New("backup record is missing")
@@ -952,15 +1005,29 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 			if h == nil {
 				return BackupRecord{}, fmt.Errorf("history %d is nil", i)
 			}
+			hasKnown := h.LastItem != nil || len(h.DestinationId) > 0 || h.LastCommit != nil || len(h.SentCommitIds) > 0
+			hasOpen := h.OpenStart != nil
 			lh := LocalHistory{URL: h.Url}
-			if len(h.DestinationId) > 0 {
+			switch {
+			case hasKnown && hasOpen:
+				return BackupRecord{}, fmt.Errorf("history %d: open start stands beside a known log", i)
+			case hasOpen:
+				open, err := decodeOpenStartMsg(h.OpenStart)
+				if err != nil {
+					return BackupRecord{}, fmt.Errorf("history %d: open start: %w", i, err)
+				}
+				lh.State = open
+			case hasKnown:
+				if len(h.DestinationId) == 0 {
+					return BackupRecord{}, fmt.Errorf("history %d: destination ID is missing with last item", i)
+				}
 				destID, err := DestinationIDFromBytes(h.DestinationId)
 				if err != nil {
 					return BackupRecord{}, fmt.Errorf("history %d: %w", i, err)
 				}
-				lh.DestinationID = opt.Some(destID)
-			}
-			if h.LastItem != nil {
+				if h.LastItem == nil {
+					return BackupRecord{}, fmt.Errorf("history %d: last item is missing", i)
+				}
 				if h.LastItem.Index == 0 {
 					return BackupRecord{}, fmt.Errorf("history %d: last item index is 0", i)
 				}
@@ -968,38 +1035,33 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 				if err != nil {
 					return BackupRecord{}, fmt.Errorf("history %d: last item: %w", i, err)
 				}
-				lh.LastItem = opt.Some(KnownItem{Index: LogIndex(h.LastItem.Index), Item: item})
-			}
-			if h.PendingItem != nil {
-				item, err := decodeLogItemMsg(h.PendingItem)
-				if err != nil {
-					return BackupRecord{}, fmt.Errorf("history %d: pending item: %w", i, err)
+				kl := KnownLog{
+					DestinationID: destID,
+					LastItem:      KnownItem{Index: LogIndex(h.LastItem.Index), Item: item},
 				}
-				st, ok := item.(StartItem)
-				if !ok {
-					return BackupRecord{}, fmt.Errorf("history %d: pending item must be a start item", i)
-				}
-				lh.PendingItem = opt.Some(st)
-			}
-			if h.LastCommit != nil {
-				if h.LastCommit.Seq == 0 {
-					return BackupRecord{}, fmt.Errorf("history %d: last commit seq is 0", i)
-				}
-				cid, err := CommitIDFromBytes(h.LastCommit.Id)
-				if err != nil {
-					return BackupRecord{}, fmt.Errorf("history %d: last commit: %w", i, err)
-				}
-				lh.LastCommit = opt.Some(CommitRef{Seq: CommitSeq(h.LastCommit.Seq), ID: cid})
-			}
-			if len(h.SentCommitIds) > 0 {
-				lh.SentCommitIDs = make([]CommitID, len(h.SentCommitIds))
-				for j, raw := range h.SentCommitIds {
-					cid, err := CommitIDFromBytes(raw)
-					if err != nil {
-						return BackupRecord{}, fmt.Errorf("history %d: sent commit ID %d: %w", i, j, err)
+				if h.LastCommit != nil {
+					if h.LastCommit.Seq == 0 {
+						return BackupRecord{}, fmt.Errorf("history %d: last commit seq is 0", i)
 					}
-					lh.SentCommitIDs[j] = cid
+					cid, err := CommitIDFromBytes(h.LastCommit.Id)
+					if err != nil {
+						return BackupRecord{}, fmt.Errorf("history %d: last commit: %w", i, err)
+					}
+					kl.LastCommit = opt.Some(CommitRef{Seq: CommitSeq(h.LastCommit.Seq), ID: cid})
 				}
+				if len(h.SentCommitIds) > 0 {
+					kl.SentCommitIDs = make([]CommitID, len(h.SentCommitIds))
+					for j, raw := range h.SentCommitIds {
+						cid, err := CommitIDFromBytes(raw)
+						if err != nil {
+							return BackupRecord{}, fmt.Errorf("history %d: sent commit ID %d: %w", i, j, err)
+						}
+						kl.SentCommitIDs[j] = cid
+					}
+				}
+				lh.State = kl
+			default:
+				return BackupRecord{}, fmt.Errorf("history %d: last item and open start are missing", i)
 			}
 			rec.Histories[i] = lh
 		}

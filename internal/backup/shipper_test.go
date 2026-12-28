@@ -9,9 +9,11 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -601,7 +603,45 @@ func TestMarkerVerificationSelfProbeAndModes(t *testing.T) {
 			if _, exists := srv.RawObject("pref/marker"); !exists {
 				t.Fatalf("marker was not created")
 			}
+			s.mu.Lock()
+			_, verified := s.marker.(markerVerified)
+			s.mu.Unlock()
+			if !verified {
+				t.Fatal("marker is not verified")
+			}
 		})
+	}
+}
+
+// TestMarkerClaimReadsTheMarkerAfterAConflict: the marker of another database
+// arrives after the first read, and the create of the own one gets the answer
+// 409.
+func TestMarkerClaimReadsTheMarkerAfterAConflict(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	srv := s3fake.New(s3fake.Options{Bucket: "bkt", ConditionalMode: s3fake.Conditional409})
+	defer srv.Close()
+	store := openS3FakeBackupStore(t, srv, "pref")
+	other, err := encodeMarkerEnvelope(mustDBID(t), backupfmt.UnixNanos(t0.UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), backupfmt.MarkerKey(), other); err != nil {
+		t.Fatal(err)
+	}
+	var missed atomic.Bool
+	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.Method == http.MethodGet && missed.CompareAndSwap(false, true) {
+			return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey"}
+		}
+		return s3fake.FaultAction{}
+	})
+	s, err := New(Config{Store: store, Retention: time.Hour, Host: newFakeHost(mustDBID(t), newFakeClock(t0), "meta"), Clock: newFakeClock(t0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.VerifyMarkerAtBoot(t.Context())
+	if _, ok := errors.AsType[*MarkerError](err); !ok {
+		t.Fatalf("VerifyMarkerAtBoot = %v, want *MarkerError", err)
 	}
 }
 

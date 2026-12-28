@@ -66,6 +66,10 @@ func (id WriterID) IdentName() string { return id.s }
 // MarkerKey returns the key of the destination ownership marker object.
 func MarkerKey() ObjectKey { return ObjectKey{s: "marker"} }
 
+// CreateCheckKey returns the key of the object that shows whether the destination
+// refuses to create an object that exists. No reader of a backup reads it.
+func CreateCheckKey() ObjectKey { return ObjectKey{s: "create-check"} }
+
 // WatermarksKey returns the key "watermarks/<writer>.pb" for writer.
 func WatermarksKey(writer WriterID) (ObjectKey, error) {
 	if writer == (WriterID{}) {
@@ -110,11 +114,15 @@ func WalSegmentKey(shard ids.ShardID, firstLSN, lastLSN logentry.LSN) (ObjectKey
 	return ObjectKey{s: fmt.Sprintf("shards/%s/wal/%020d-%020d.wal", shard, firstLSN, lastLSN)}, nil
 }
 
-// ParseObjectKey parses a canonical backup object key produced by MarkerKey,
-// WatermarksKey, ObjectBlobKey, BaseManifestKey, or WalSegmentKey.
+// ParseObjectKey parses a canonical backup object key: a key of the ledger, or
+// a key produced by MarkerKey, CreateCheckKey, WatermarksKey, ObjectBlobKey,
+// BaseManifestKey, or WalSegmentKey.
 func ParseObjectKey(s string) (ObjectKey, error) {
-	if s == "marker" {
+	switch s {
+	case "marker":
 		return MarkerKey(), nil
+	case "create-check":
+		return CreateCheckKey(), nil
 	}
 	if key, ok := parseLedgerKey(s); ok {
 		return key, nil

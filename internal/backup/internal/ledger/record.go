@@ -59,12 +59,11 @@ func EncodeRecord(rec backupfmt.BackupRecord) ([]byte, error) {
 
 func recordDatabaseID(rec backupfmt.BackupRecord) (ids.DatabaseID, error) {
 	if len(rec.Histories) > 0 {
-		h := rec.Histories[0]
-		if pend, ok := h.PendingItem.Get(); ok {
-			return pend.Identity.DatabaseID(), nil
-		}
-		if last, ok := h.LastItem.Get(); ok {
-			return last.Item.ItemIdentity().DatabaseID(), nil
+		switch st := rec.Histories[0].State.(type) {
+		case backupfmt.OpenStart:
+			return st.Identity.DatabaseID(), nil
+		case backupfmt.KnownLog:
+			return st.LastItem.Item.ItemIdentity().DatabaseID(), nil
 		}
 	}
 	if src, ok := rec.Source.Get(); ok {
@@ -76,4 +75,12 @@ func recordDatabaseID(rec backupfmt.BackupRecord) (ids.DatabaseID, error) {
 func pushHistory(list []backupfmt.LocalHistory, h backupfmt.LocalHistory) []backupfmt.LocalHistory {
 	out := slices.Insert(slices.Clone(list), 0, h)
 	return out[:min(len(out), maxHistories)]
+}
+
+// withoutOpenStart returns list without the open start of url.
+func withoutOpenStart(list []backupfmt.LocalHistory, url string) []backupfmt.LocalHistory {
+	return slices.DeleteFunc(slices.Clone(list), func(h backupfmt.LocalHistory) bool {
+		_, isOpen := h.State.(backupfmt.OpenStart)
+		return h.URL == url && isOpen
+	})
 }

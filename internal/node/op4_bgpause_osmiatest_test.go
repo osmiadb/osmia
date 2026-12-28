@@ -19,11 +19,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-func openOP4ProbeNode(t *testing.T) (*Node, *queryprocessor.Processor, *clock.Virtual) {
+func openOP4ProbeNode(t *testing.T, executor func(testing.TB, Options) Options) (*Node, *queryprocessor.Processor, *clock.Virtual) {
 	t.Helper()
 	clk := clock.NewVirtual(clock.Real{})
 	h, _, codes := testHalter()
-	n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
+	n, err := Open(executor(t, Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Stop: h.Stop}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestGlobalSyncedBeforeMetaPublish(t *testing.T) {
 	for _, race := range []bool{false, true} {
 		t.Run(fmt.Sprint(race), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				n, p, clk := openOP4ProbeNode(t)
+				n, p, clk := openOP4ProbeNode(t, manualExecutor)
 				mustRun(t, p, tenant.Key{}, "CREATE TABLE g (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))")
 				if err := op4ProbeControl(t.Context(), p, "PAUSE BACKGROUND"); err != nil {
 					t.Fatal(err)
@@ -123,7 +123,7 @@ func TestTenantAfterCancelledResume(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				n, p, clk := openOP4ProbeNode(t)
+				n, p, clk := openOP4ProbeNode(t, withExecutor)
 				registerTestTenantType(t, n)
 				mustRun(t, p, tenant.Key{}, "CREATE TABLE tt (tn tk, id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) TENANT KEY (tn)")
 				if err := op4ProbeControl(t.Context(), p, "PAUSE BACKGROUND"); err != nil {

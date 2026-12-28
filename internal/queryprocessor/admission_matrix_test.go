@@ -1988,16 +1988,38 @@ func TestAdmissionMatrix(t *testing.T) {
 		}
 	}
 
-	// Assert EVERY tenant cell (2205 cells) via the admission rule model.
-	for _, r := range rows {
-		if !strings.HasPrefix(r.Group, "tenant/") {
-			continue
+	// Assert EVERY tenant cell (2205 cells) via the admission rule model. The
+	// axes are written out here, so a cell that collection drops is missing.
+	for _, ax := range []struct {
+		entry string
+		stmts []string
+	}{
+		{"execTx", []string{
+			"ok_r", "ok_other", "bind_missing", "fence_replace_null", "unfence_plain", "unfence_force",
+			"missing_then_unfence", "missing_then_unfence_force", "fence_plain_then_r", "fence_force_then_r",
+		}},
+		{"startJobDML", []string{"ok_r", "ok_other", "bind_missing"}},
+		{"interactive", []string{
+			"zero_commit", "ok_r", "ok_other", "bind_missing", "fence_plain_then_r", "fence_force_then_r",
+			"unfence_plain", "unfence_force",
+		}},
+	} {
+		for _, ft := range []struct{ fence, tok string }{
+			{"unfenced", "none"},
+			{"unfenced", "ta"},
+			{"fenced_ta", "none"},
+			{"fenced_ta", "ta"},
+			{"fenced_ta", "tb"},
+		} {
+			for _, rs := range []string{"keyless", "fresh", "expired", "same_unfenced", "same_ta", "diff_unfenced", "diff_ta"} {
+				for _, caller := range []string{"recorder", "other", "loopback"} {
+					for _, st := range ax.stmts {
+						id := fmt.Sprintf("tenant/%s/%s/%s/%s/%s/%s", ax.entry, ft.fence, ft.tok, rs, caller, st)
+						want(id, expectedTenantOutcome(ax.entry, ft.fence, ft.tok, rs, caller, st))
+					}
+				}
+			}
 		}
-		parts := strings.Split(r.ID, "/")
-		if len(parts) != 7 {
-			t.Fatalf("unexpected tenant cell ID format %q", r.ID)
-		}
-		want(r.ID, expectedTenantOutcome(parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]))
 	}
 
 	// Assert EVERY catalog cell (96 cells).

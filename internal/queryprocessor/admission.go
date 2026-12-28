@@ -25,10 +25,12 @@ import (
 
 type admitEntry interface{ admitEntry() }
 
+//exhaustruct:enforce
 type admitBatchEntry struct {
 	batch *batchRun
 }
 
+//exhaustruct:enforce
 type admitJobEntry struct {
 	key       *keyOfBatch
 	fence     fencetoken.Digest

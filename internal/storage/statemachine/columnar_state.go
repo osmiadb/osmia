@@ -169,6 +169,9 @@ type colState struct {
 	// and DeletedDataOldestMicros of ColumnarStats, which reads them from
 	// any goroutine.
 	deletedParts, deletedOldest atomic.Int64
+	// dirtyGen counts applies and projection installs that transitioned a
+	// .cpart file from clean to marked or deleted.
+	dirtyGen atomic.Uint64
 }
 
 // colTable is the projection of one table.
@@ -573,6 +576,9 @@ type colTx struct {
 	singleTenant bool
 	// changed holds the tables whose files or watermarks the entry changed.
 	changed map[ids.ObjectID]bool
+	// dirtyPart is true when the entry transitioned a live .cpart file from
+	// clean to marked or deleted.
+	dirtyPart bool
 }
 
 // pendingMark is a chunk of marks that the entry changes.
@@ -676,6 +682,9 @@ func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID ids.RowI
 	pm.chunk.Set(off)
 	if ct := t.tenants[enc]; ct != nil {
 		if p := ct.claimOf(rowID); p != nil {
+			if p.meta.GetMarkedRows() == 0 {
+				x.dirtyPart = true
+			}
 			p.meta.MarkedRows++
 			if p.oldestMark == 0 || pm.at < p.oldestMark {
 				p.oldestMark = pm.at
@@ -830,6 +839,7 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 		}
 		if p.meta.GetOldestDeletedAtMicros() == 0 {
 			p.meta.OldestDeletedAtMicros = int64(x.at)
+			x.dirtyPart = true
 		}
 		x.parts[p] = t
 	}
@@ -913,6 +923,10 @@ func (c *colState) rangeDeleted(lower, upper []byte, lsn logentry.LSN) {
 // changesStore reports whether the entry retires a file.
 func (x *colTx) changesStore() bool { return x != nil && len(x.retire) > 0 }
 
+// madeDirty reports whether the entry transitioned a live .cpart file from
+// clean to marked or deleted.
+func (x *colTx) madeDirty() bool { return x != nil && x.dirtyPart }
+
 // installRetired retires the files of the entry from the Store, after the
 // write of its batch. The caller holds the store lock of the Views, and a
 // hold of the files until the batch is durable.
@@ -937,6 +951,11 @@ type ColumnarStats struct {
 	DeletedDataParts        int
 	DeletedDataOldestMicros ids.EpochMicros
 }
+
+// ColumnarDirtyGen returns the monotonic count of applied entries and
+// projection installs that transitioned a .cpart file from clean to marked
+// or deleted.
+func (m *Machine) ColumnarDirtyGen() uint64 { return m.col.dirtyGen.Load() }
 
 // ColumnarStats returns the numbers of the Columnar Store of m. It is safe
 // for concurrent use, and takes no lock that Apply, an install, or a

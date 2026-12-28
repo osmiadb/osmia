@@ -956,3 +956,145 @@ func (c *colNode) syncCatalog() error {
 	}
 	return c.n.syncer.SyncAllTo(c.t.Context(), ver)
 }
+
+// TestDirtyAndDeletedMarksStampUptimeSynchronouslyAndAcrossRestart verifies
+// that dirty and deleted .cpart uptime stamps are recorded at apply time and
+// at startup (for every Data Shard) before any colbuild maintenance pass runs,
+// so delaying colbuild past MarkRewriteAge still rewrites immediately once it
+// reaches the shard.
+func TestDirtyAndDeletedMarksStampUptimeSynchronouslyAndAcrossRestart(t *testing.T) {
+	h, _, codes := testHalter()
+	fsys := vfs.NewMem()
+	vc := clock.NewVirtual(clock.Real{})
+	vc.Freeze()
+
+	open := func(pauseMaint bool) (*Node, *queryprocessor.Processor) {
+		ex := background.New(background.Options{Clock: vc, Stepped: true})
+		if pauseMaint {
+			ex.Pause(background.Maintenance)
+		}
+		n, err := Open(Options{FS: fsys, Dir: "data", Clock: vc, Executor: ex, Stop: h.Stop})
+		if err != nil {
+			_ = ex.Close()
+			t.Fatal(err)
+		}
+		n.columnar.SetSealRows(64)
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			_ = ex.Close()
+			t.Fatal(err)
+		}
+		return n, p
+	}
+	closeNode := func(n *Node, checkpoint bool) {
+		ex := n.o.Executor
+		if err := n.Close(context.Background(), checkpoint); err != nil {
+			t.Fatal(err)
+		}
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, p := open(false)
+	c := &colNode{t: t, n: n, p: p, vc: vc, codes: codes, sealRows: 64}
+	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, s STRING, d DECIMAL(10, 2), ts TIMESTAMP, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
+
+	// Pick two tenants on one shard (mixed .cpart for PURGE TENANT) and a
+	// third tenant on a different shard (dirty single-row UPDATE).
+	same, sameShards := c.tenants(2, true)
+	shDel := sameShards[0].id
+	var tnDirty tenant.Key
+	var shDirty ids.ShardID
+	typeID := same[0].TypeID()
+	sm := shardmap.Default()
+	for i := range 1000 {
+		raw := fmt.Sprintf("other-%03d", i)
+		sid := sm.ShardForTenant(typeID, raw)
+		if sid == shDel {
+			continue
+		}
+		tn, err := tenant.Parse(typeID, raw, "the tenant ID")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tnDirty, shDirty = tn, sid
+		break
+	}
+	if shDirty == "" {
+		t.Fatal("failed to find a second shard distinct from shDel")
+	}
+
+	c.insert(same[0], 0, 40)
+	c.insert(same[1], 100, 140)
+	c.run()
+	c.insert(tnDirty, 0, 80)
+	c.run()
+
+	dirtyBefore := parts(n.byID[shDirty])
+	delBefore := parts(n.byID[shDel])
+	if len(dirtyBefore) != 1 || len(delBefore) != 1 {
+		t.Fatalf("expected 1 part on each shard, got dirty=%d del=%d", len(dirtyBefore), len(delBefore))
+	}
+	dirtyHash := dirtyBefore[0].Hash
+	delHash := delBefore[0].Hash
+
+	// Pause Maintenance so colbuild cannot run a pass while we apply marks and
+	// deletions, and advance uptime so stamped values are non-zero.
+	if _, err := vc.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	stampAt := n.uptime.Now()
+	n.o.Executor.Pause(background.Maintenance)
+	c.exec(tnDirty, "UPDATE facts SET v = 999 WHERE id = 5")
+	c.exec(same[0], "PURGE TENANT")
+
+	// Wait for apply only (Maintenance stays paused).
+	if err := n.applyCommitted(); err != nil {
+		t.Fatal(err)
+	}
+	stDirty, ok := n.uptime.Cpart(shDirty, uptime.PartDigest(dirtyHash))
+	if !ok || stDirty.MarkedAt != stampAt || stDirty.DeletedAt.IsSome() {
+		t.Fatalf("dirty stamp immediately after apply = (%+v, %v), want MarkedAt=%v without DeletedAt", stDirty, ok, stampAt)
+	}
+	stDel, ok := n.uptime.Cpart(shDel, uptime.PartDigest(delHash))
+	delAt, hasDel := stDel.DeletedAt.Get()
+	if !ok || !hasDel || delAt != stampAt {
+		t.Fatalf("deleted stamp immediately after apply = (%+v, %v), want DeletedAt=%v", stDel, ok, stampAt)
+	}
+	closeNode(n, true)
+
+	// Remove persisted uptime to simulate restart with unstamped dirty/deleted
+	// parts across multiple shards, and reopen with Maintenance still paused.
+	if err := fsys.Remove(filepath.Join("data", uptime.FileName)); err != nil {
+		t.Fatal(err)
+	}
+	n2, _ := open(true)
+	defer func() { closeNode(n2, true) }()
+
+	if st, ok := n2.uptime.Cpart(shDirty, uptime.PartDigest(dirtyHash)); !ok || st.MarkedAt != 0 || st.DeletedAt.IsSome() {
+		t.Fatalf("startup dirty stamp with Maintenance paused = (%+v, %v), want MarkedAt=0 without DeletedAt", st, ok)
+	}
+	if st, ok := n2.uptime.Cpart(shDel, uptime.PartDigest(delHash)); !ok || !st.DeletedAt.IsSome() {
+		t.Fatalf("startup deleted stamp with Maintenance paused = (%+v, %v), want DeletedAt set", st, ok)
+	}
+
+	// Advance clock past MarkRewriteAge before Maintenance ever runs (matching
+	// colbuild waiting behind KV Pool turns across a 72h jump).
+	if _, err := vc.Advance(colbuild.MarkRewriteAge); err != nil {
+		t.Fatal(err)
+	}
+	n2.o.Executor.Resume(background.Maintenance)
+	runColumnar(t, n2, vc)
+	runColumnar(t, n2, vc)
+
+	dirtyAfter := parts(n2.byID[shDirty])
+	if len(dirtyAfter) != 1 || dirtyAfter[0].Hash == dirtyHash || dirtyAfter[0].Meta.GetMarkedRows() != 0 {
+		t.Fatalf("dirty part did not rewrite immediately once Maintenance resumed after 72h: %+v (old=%x)", dirtyAfter, dirtyHash)
+	}
+	if len(*codes) != 0 {
+		t.Errorf("the process stopped with the exit codes %v", *codes)
+	}
+}

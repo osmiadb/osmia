@@ -300,6 +300,55 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	}
 }
 
+func TestStampPendingPreservesExistingAndUsesLazyClock(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0).UTC()
+	vc := newStepClock(start)
+	up := openTestUptime(t, vc)
+	r := &Runner{clock: vc, uptime: up}
+
+	var hClean, hDirty, hOther [sha256.Size]byte
+	hClean[0], hDirty[0], hOther[0] = 1, 2, 3
+	up.SetCpart("shard_2", uptime.PartDigest(hOther), uptime.CpartStamp{MarkedAt: 5 * time.Second})
+
+	clean := statemachine.ColumnarPart{Hash: hClean, Meta: &internalv1.ColumnarPartMeta{RowCount: 80}}
+	if _, err := vc.Advance(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if r.StampPending("shard_1", []statemachine.ColumnarPart{clean}) {
+		t.Fatal("StampPending returned true for clean parts")
+	}
+	// Clean parts must not touch uptime or advance its clock anchor.
+	if got := up.Cparts(); len(got) != 1 || got[0].Key.Shard != "shard_2" {
+		t.Fatalf("clean StampPending modified stamps: %+v", got)
+	}
+	marked := statemachine.ColumnarPart{Hash: hDirty, Meta: &internalv1.ColumnarPartMeta{RowCount: 80, MarkedRows: 1}}
+	if !r.StampPending("shard_1", []statemachine.ColumnarPart{clean, marked}) {
+		t.Fatal("StampPending returned false for dirty part")
+	}
+	st, ok := up.Cpart("shard_1", uptime.PartDigest(hDirty))
+	if !ok || st.MarkedAt != 10*time.Second || st.DeletedAt.IsSome() {
+		t.Fatalf("dirty stamp = (%+v, %v), want MarkedAt=10s without DeletedAt", st, ok)
+	}
+	if _, err := vc.Advance(20 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	deleted := statemachine.ColumnarPart{
+		Hash: hDirty,
+		Meta: &internalv1.ColumnarPartMeta{RowCount: 80, MarkedRows: 1, OldestDeletedAtMicros: 1},
+	}
+	if !r.StampPending("shard_1", []statemachine.ColumnarPart{deleted}) {
+		t.Fatal("StampPending returned false for deleted part")
+	}
+	st, ok = up.Cpart("shard_1", uptime.PartDigest(hDirty))
+	del, hasDel := st.DeletedAt.Get()
+	if !ok || st.MarkedAt != 10*time.Second || !hasDel || del != 30*time.Second {
+		t.Fatalf("deleted stamp = (%+v, %v), want MarkedAt=10s DeletedAt=30s", st, ok)
+	}
+	if _, ok := up.Cpart("shard_2", uptime.PartDigest(hOther)); !ok {
+		t.Fatal("StampPending deleted unrelated shard stamp")
+	}
+}
+
 func TestEarlyWakeDoesNotBypassRoomRetryInterval(t *testing.T) {
 	vc := clock.NewVirtual(clock.Real{})
 	vc.Freeze()

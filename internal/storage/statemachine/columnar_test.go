@@ -1372,3 +1372,52 @@ func buildFromView(m *statemachine.Machine, rewrite bool) (*colStep, error) {
 	}
 	return s, nil
 }
+
+func TestColumnarDirtyGenTransitions(t *testing.T) {
+	c := newColModel(t, vfs.NewMem())
+	before := c.m.ColumnarDirtyGen()
+	c.put("a", 1, pks("a", 20)...)
+	c.put("b", 1, pks("b", 20)...)
+	if got := c.m.ColumnarDirtyGen(); got != before {
+		t.Fatalf("unsealed puts changed ColumnarDirtyGen %d -> %d", before, got)
+	}
+	c.seal("a", "b")
+	if got := c.m.ColumnarDirtyGen(); got != before {
+		t.Fatalf("clean seal changed ColumnarDirtyGen %d -> %d", before, got)
+	}
+	// First mark on a clean part increments ColumnarDirtyGen; a second mark on
+	// the same already-marked part does not.
+	c.put("a", 2, "a0000")
+	afterFirstMark := c.m.ColumnarDirtyGen()
+	if afterFirstMark <= before {
+		t.Fatalf("first mark did not increment ColumnarDirtyGen (got %d, before %d)", afterFirstMark, before)
+	}
+	c.put("a", 3, "a0001")
+	if got := c.m.ColumnarDirtyGen(); got != afterFirstMark {
+		t.Fatalf("second mark on dirty part changed ColumnarDirtyGen %d -> %d", afterFirstMark, got)
+	}
+	// Purge setting OldestDeletedAtMicros on an already-marked mixed part
+	// increments ColumnarDirtyGen; a subsequent mark/purge does not.
+	c.purge("b")
+	afterPurge := c.m.ColumnarDirtyGen()
+	if afterPurge <= afterFirstMark {
+		t.Fatalf("purge on mixed part did not increment ColumnarDirtyGen (got %d, before %d)", afterPurge, afterFirstMark)
+	}
+	c.put("a", 4, "a0002")
+	if got := c.m.ColumnarDirtyGen(); got != afterPurge {
+		t.Fatalf("mark on already-deleted part changed ColumnarDirtyGen %d -> %d", afterPurge, got)
+	}
+	// A seal whose fresh part already holds a mark from a write after its View
+	// increments ColumnarDirtyGen at InstallProjection.
+	c.put("c", 1, pks("c", 10)...)
+	step := c.beginSeal("c")
+	c.put("c", 2, "c0000")
+	c.buildSeal(step)
+	beforeInstall := c.m.ColumnarDirtyGen()
+	if err := c.install(step); err != nil {
+		t.Fatalf("Install dirty seal: %v", err)
+	}
+	if got := c.m.ColumnarDirtyGen(); got <= beforeInstall {
+		t.Fatalf("install of seal with post-View mark did not increment ColumnarDirtyGen (got %d, before %d)", got, beforeInstall)
+	}
+}

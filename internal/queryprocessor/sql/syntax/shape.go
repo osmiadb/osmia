@@ -1,14 +1,13 @@
 package syntax
 
 import (
+	"cmp"
 	"crypto/sha256"
+	"slices"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/gen/defs/functions"
-	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
 
 // MaxNormalizedSQLBytes is the maximum byte length of a NormalizedSQL string.
@@ -36,59 +35,10 @@ func (n NormalizedSQL) IdentName() string { return n.s }
 // String returns the normalized SQL text.
 func (n NormalizedSQL) String() string { return n.s }
 
-var builtinFuncNames = sync.OnceValue(func() map[string]bool {
-	all := functions.All()
-	out := make(map[string]bool, len(all))
-	for _, fn := range all {
-		out[upperASCII(fn.Name())] = true
-	}
-	return out
-})
-
-var builtinTypeNames = sync.OnceValue(func() map[string]bool {
-	all := sqltypes.All()
-	out := make(map[string]bool, len(all)+1)
-	for _, tp := range all {
-		out[upperASCII(tp.Name())] = true
-	}
-	out["NULLABLE"] = true
-	return out
-})
-
-var contextualKeywords = map[string]bool{
-	"ACK": true, "ADD": true, "AFTER": true, "ALTER": true, "ANY": true,
-	"ASYNC": true, "AT": true, "AUTO_INCREMENT": true, "BEGIN": true,
-	"BETWEEN": true, "BY": true, "CANCEL": true, "CASCADE": true,
-	"CATALOG": true, "COLUMN": true, "COMMIT": true, "CONFLICT": true,
-	"CONSUMER": true, "DATA": true, "DEFER": true, "DELAY": true,
-	"DELETE": true, "DELIVERY": true, "DROP": true, "EARLIEST": true,
-	"EMIT": true, "ENFORCED": true, "ERROR": true, "ESCAPE": true,
-	"EXCLUDING": true, "EXISTS": true, "EXPLAIN": true, "EXPRESSION": true,
-	"EXTEND": true, "FENCE": true, "FENCED": true, "FIELD": true,
-	"FILL": true, "FILTER": true, "FIRST": true, "FORCE": true,
-	"GLOBAL": true, "HEADERS": true, "IF": true, "IGNORE": true, "INDEX": true,
-	"INSERT": true, "JOB": true, "KEY": true, "KILL": true, "LAST": true,
-	"LATEST": true, "LINK": true, "NAK": true, "NAMED": true,
-	"NOTHING": true, "NULLS": true, "ONLY": true, "OPTIONAL": true,
-	"ORDERING": true, "OUTBOX": true, "PAUSE": true, "PURGE": true,
-	"QUERY": true, "QUEUE": true, "READ": true, "REASON": true, "REBUILD": true,
-	"RECEIPT": true, "REDRIVE": true, "REJECT": true, "RENAME": true,
-	"REPLACE": true, "RESUME": true, "REVOKE": true, "ROLE": true,
-	"ROLLBACK": true, "ROW": true, "SCHEDULE": true, "SCHEDULED": true,
-	"SCHEMA": true, "SEEK": true, "SEQ": true, "SET": true,
-	"SHARED": true, "SKIP": true, "START": true, "STEP": true,
-	"STORED": true, "STREAM": true, "STRUCT": true, "SWITCH": true,
-	"TENANT": true, "TERM": true, "TIME": true, "TIMESTAMP": true,
-	"TOKEN": true, "TRIGGER": true, "TRUNCATE": true, "TTL": true,
-	"TYPE": true, "UNFENCE": true, "UPDATE": true, "VALUES": true,
-	"WATCH": true, "ZONE": true,
-}
-
 type shapeInfo struct {
+	roles              []identRole
 	literalOffsets     map[int]bool
 	typedLiteralStarts map[int]bool
-	userIdents         map[int]bool
-	builtinCalls       map[int]bool
 }
 
 type tokenReplacement struct {
@@ -105,8 +55,9 @@ type tokenReplacement struct {
 //   - Consecutive identical-shape tuples in INSERT ... VALUES (including
 //     dead_letters) and EMIT ... VALUES collapse to '...' from the second
 //     tuple onward.
-//   - Keywords (including contextual keywords), builtin function names, and
-//     builtin type names are uppercased.
+//   - Keywords (including contextual keywords), function and table-function
+//     names (including DEAD_LETTERS), and builtin type names are uppercased;
+//     user-defined names keep their original case.
 //   - Comments and trailing ';' are removed and tokens are separated by single
 //     spaces.
 //   - Output is truncated on a UTF-8 rune boundary to MaxNormalizedSQLBytes.
@@ -149,7 +100,7 @@ func normalizedShapeString(parsed *Parsed) string {
 	for i, t := range tokens {
 		posToIdx[t.pos] = i
 	}
-	info := collectShapeInfo(parsed.Statement)
+	info := collectShapeInfo(parsed)
 	repl := map[int]tokenReplacement{}
 	// Collapse typed literals (e.g. DATE '2026-01-01') to a single '?'.
 	for startPos := range info.typedLiteralStarts {
@@ -325,89 +276,13 @@ func findValueTupleSpans(tokens []token, start, count int) [][2]int {
 	return spans
 }
 
-func collectShapeInfo(stmt Statement) shapeInfo {
+func collectShapeInfo(parsed *Parsed) shapeInfo {
 	info := shapeInfo{
+		roles:              parsed.roles,
 		literalOffsets:     map[int]bool{},
 		typedLiteralStarts: map[int]bool{},
-		userIdents:         map[int]bool{},
-		builtinCalls:       map[int]bool{},
 	}
-	funcs := builtinFuncNames()
-	markIdent := func(id *Ident) {
-		if id != nil && !id.Quoted {
-			info.userIdents[id.Pos()] = true
-		}
-	}
-	markObj := func(obj *ObjectName) {
-		if obj == nil {
-			return
-		}
-		markIdent(obj.Schema)
-		markIdent(obj.Name)
-	}
-	markIdents := func(ids []*Ident) {
-		for _, id := range ids {
-			markIdent(id)
-		}
-	}
-	markSettings := func(settings []*Setting) {
-		for _, s := range settings {
-			if s != nil {
-				markIdent(s.Name)
-			}
-		}
-	}
-	markColumnDef := func(col *ColumnDef) {
-		if col != nil {
-			markIdent(col.Name)
-		}
-	}
-	markConstraint := func(c *Constraint) {
-		if c == nil {
-			return
-		}
-		markIdent(c.Name)
-		markIdents(c.Columns)
-	}
-	markLink := func(l *LinkDef) {
-		if l == nil {
-			return
-		}
-		markIdent(l.Name)
-		markIdents(l.Columns)
-		markObj(l.Target)
-		markIdents(l.TargetColumns)
-	}
-	markSchemaElements := func(se SchemaElements) {
-		for _, col := range se.Columns {
-			markColumnDef(col)
-		}
-		for _, c := range se.Constraints {
-			markConstraint(c)
-		}
-		for _, idx := range se.Indexes {
-			if idx != nil {
-				markIdent(idx.Column)
-			}
-		}
-		for _, l := range se.Links {
-			markLink(l)
-		}
-	}
-	markSchemaAlteration := func(a *SchemaAlteration) {
-		if a == nil {
-			return
-		}
-		markIdent(a.Column)
-		markColumnDef(a.ColumnDef)
-		markConstraint(a.Constraint)
-		markIdent(a.ConstraintName)
-		markLink(a.Link)
-		markIdent(a.LinkName)
-		markIdent(a.NewName)
-		markIdents(a.Field)
-	}
-	Walk(stmt, func(n Node) WalkAction {
+	Walk(parsed.Statement, func(n Node) WalkAction {
 		switch x := n.(type) {
 		case *Literal:
 			if x.Kind != LiteralBool && x.Kind != LiteralNull {
@@ -415,237 +290,6 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 			}
 		case *TypedLiteral:
 			info.typedLiteralStarts[x.Pos()] = true
-		case *Call:
-			if x.Name != nil && !x.Name.Quoted {
-				if funcs[upperASCII(x.Name.Name)] {
-					info.builtinCalls[x.Name.Pos()] = true
-				} else {
-					info.userIdents[x.Name.Pos()] = true
-				}
-			}
-		case *TableFunc:
-			if x.Name != nil && !x.Name.Quoted {
-				if funcs[upperASCII(x.Name.Name)] {
-					info.builtinCalls[x.Name.Pos()] = true
-				} else {
-					info.userIdents[x.Name.Pos()] = true
-				}
-			}
-			markIdent(x.Alias)
-			for _, col := range x.Columns {
-				if col != nil {
-					markIdent(col.Name)
-				}
-			}
-		case *TableName:
-			markObj(x.Name)
-			markIdent(x.Alias)
-		case *ColumnRef:
-			markIdents(x.Parts)
-		case *Fold:
-			for _, st := range x.Steps {
-				markIdent(st.Name)
-				var walkProj func([]*ProjectItem)
-				walkProj = func(items []*ProjectItem) {
-					for _, it := range items {
-						if it == nil {
-							continue
-						}
-						markIdents(it.Parts)
-						markIdent(it.Alias)
-						walkProj(it.Items)
-					}
-				}
-				walkProj(st.Project)
-			}
-		case *StructLit:
-			for _, fd := range x.Fields {
-				markIdent(fd.Name)
-			}
-		case *Type:
-			if x.Kind == TypeNamed {
-				markObj(x.Name)
-			}
-			for _, fd := range x.Fields {
-				markIdent(fd.Name)
-			}
-		case *Query:
-			for _, cte := range x.With {
-				if cte != nil {
-					markIdent(cte.Name)
-				}
-			}
-			for _, sel := range x.Selects {
-				if sel == nil {
-					continue
-				}
-				for _, it := range sel.Items {
-					if it != nil {
-						markObj(it.Table)
-						markIdent(it.Alias)
-					}
-				}
-			}
-		case *Insert:
-			markObj(x.Table)
-			markIdents(x.Columns)
-			if x.OnConflict != nil {
-				markIdents(x.OnConflict.Columns)
-				for _, a := range x.OnConflict.Set {
-					if a != nil {
-						markIdent(a.Column)
-					}
-				}
-			}
-			for _, it := range x.Returning {
-				if it != nil {
-					markObj(it.Table)
-					markIdent(it.Alias)
-				}
-			}
-		case *Update:
-			markObj(x.Table)
-			markIdent(x.Alias)
-			for _, a := range x.Set {
-				if a != nil {
-					markIdent(a.Column)
-				}
-			}
-			for _, it := range x.Returning {
-				if it != nil {
-					markObj(it.Table)
-					markIdent(it.Alias)
-				}
-			}
-		case *Delete:
-			markObj(x.Table)
-			markIdent(x.Alias)
-			for _, it := range x.Returning {
-				if it != nil {
-					markObj(it.Table)
-					markIdent(it.Alias)
-				}
-			}
-		case *Emit:
-			markObj(x.Stream)
-			markIdents(x.Columns)
-			for _, it := range x.Returning {
-				if it != nil {
-					markObj(it.Table)
-					markIdent(it.Alias)
-				}
-			}
-		case *Cancel:
-			markObj(x.Target)
-		case *Settle:
-			markObj(x.Target)
-		case *ExtendOn:
-			markObj(x.Target)
-		case *Redrive:
-			for _, it := range x.Returning {
-				if it != nil {
-					markObj(it.Table)
-					markIdent(it.Alias)
-				}
-			}
-		case *SeekConsumer:
-			markObj(x.Consumer)
-		case *TriggerSchedule:
-			markObj(x.Name)
-			for _, it := range x.Returning {
-				if it != nil {
-					markObj(it.Table)
-					markIdent(it.Alias)
-				}
-			}
-		case *PauseTarget:
-			markObj(x.Name)
-		case *ResumeTarget:
-			markObj(x.Name)
-		case *DropOutbox:
-			markObj(x.TenantType)
-			markObj(x.On)
-		case *SetAutoIncrement:
-			markObj(x.Table)
-			markIdent(x.Column)
-		case *CreateSchema:
-			markIdent(x.Name)
-		case *DropSchema:
-			markIdent(x.Name)
-		case *CreateTable:
-			markObj(x.Name)
-			markSchemaElements(x.SchemaElements)
-			markIdent(x.TenantKey)
-		case *AlterTable:
-			markObj(x.Name)
-			markSchemaAlteration(&x.SchemaAlteration)
-		case *DropTable:
-			markObj(x.Name)
-		case *TruncateTable:
-			markObj(x.Table)
-		case *CreateType:
-			markObj(x.Name)
-		case *DropType:
-			markObj(x.Name)
-		case *CreateStream:
-			markObj(x.Name)
-			markSchemaElements(x.SchemaElements)
-			markIdent(x.TenantKey)
-			markSettings(x.Settings)
-		case *AlterStream:
-			markObj(x.Name)
-			markSettings(x.Settings)
-			markSchemaAlteration(x.Alter)
-		case *DropStream:
-			markObj(x.Name)
-		case *TruncateStream:
-			markObj(x.Stream)
-		case *CreateQueue:
-			markObj(x.Name)
-			markSchemaElements(x.SchemaElements)
-			markIdent(x.TenantKey)
-			markSettings(x.Settings)
-		case *AlterQueue:
-			markObj(x.Name)
-			markSettings(x.Settings)
-			markSchemaAlteration(x.Alter)
-		case *DropQueue:
-			markObj(x.Name)
-		case *TruncateQueue:
-			markObj(x.Queue)
-		case *CreateConsumer:
-			markObj(x.Name)
-			markObj(x.Stream)
-			markSettings(x.Settings)
-		case *AlterConsumer:
-			markObj(x.Name)
-			markSettings(x.Settings)
-		case *DropConsumer:
-			markObj(x.Name)
-		case *CreateSchedule:
-			markObj(x.Name)
-			markSettings(x.Settings)
-		case *AlterSchedule:
-			markObj(x.Name)
-			markSettings(x.Settings)
-		case *DropSchedule:
-			markObj(x.Name)
-		case *CreateRole:
-			markIdent(x.Name)
-		case *DropRole:
-			markIdent(x.Name)
-		case *CreateToken:
-			markIdent(x.Name)
-		case *AlterToken:
-			markIdent(x.Name)
-		case *DropToken:
-			markIdent(x.Name)
-		case *CreateTokenIssuer:
-			markIdent(x.Name)
-		case *AlterTokenIssuer:
-			markIdent(x.Name)
-		case *DropTokenIssuer:
-			markIdent(x.Name)
 		}
 		return WalkContinue
 	})
@@ -653,7 +297,6 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 }
 
 func formatShapeRange(src string, tokens []token, start, end int, info shapeInfo, repl map[int]tokenReplacement, redactLiterals bool) string {
-	typesMap := builtinTypeNames()
 	var b strings.Builder
 	var prev tokenKind
 	prevCallLParen := false
@@ -681,18 +324,14 @@ func formatShapeRange(src string, tokens []token, start, end int, info shapeInfo
 			text = "?"
 			isRedacted = true
 		case t.kind == tIdent:
-			upper := upperASCII(t.text)
-			switch {
-			case info.builtinCalls[t.pos]:
-				text = upper
+			switch roleAt(info.roles, t.pos) {
+			case roleName:
+				text = t.text
+			case roleCall:
+				text = upperASCII(t.text)
 				callLParen = true
-			case info.userIdents[t.pos]:
-				text = t.text
-			case typesMap[upper] || contextualKeywords[upper]:
-				text = upper
-			default:
-				text = t.text
-				callLParen = t.text == "dead_letters"
+			case roleKeywordOrType:
+				text = upperASCII(t.text)
 			}
 		default:
 			text = formatSingleToken(src, t)
@@ -740,9 +379,9 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 	case *Revoke:
 		return truncateNormalized(formatGrantDDL("REVOKE", "FROM", s.Spec))
 	case *CreateToken:
-		return truncateNormalized(formatTokenDDL("CREATE TOKEN", "IF NOT EXISTS", s.IfNotExists, s.Name, "WITH", s.Settings))
+		return truncateNormalized(formatTokenDDL(parsed, "CREATE TOKEN", "IF NOT EXISTS", s.IfNotExists, s.Name, "WITH", s.Settings))
 	case *AlterToken:
-		return truncateNormalized(formatTokenDDL("ALTER TOKEN", "", false, s.Name, "SET", s.Settings))
+		return truncateNormalized(formatTokenDDL(parsed, "ALTER TOKEN", "", false, s.Name, "SET", s.Settings))
 	case *DropToken:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN", "IF EXISTS", s.IfExists, s.Name))
 	case *CreateTokenIssuer:
@@ -752,12 +391,12 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		f.quote(s.Issuer, '\'')
 		b.WriteString(" FOR ")
 		b.WriteString(f.b.String())
-		writeTokenIssuerSettings(&b, "WITH", s.Settings)
+		writeTokenIssuerSettings(parsed, &b, "WITH", s.Settings)
 		return truncateNormalized(b.String())
 	case *AlterTokenIssuer:
 		var b strings.Builder
 		b.WriteString(formatNamedRoleDDL("ALTER TOKEN ISSUER", "", false, s.Name))
-		writeTokenIssuerSettings(&b, "SET", s.Settings)
+		writeTokenIssuerSettings(parsed, &b, "SET", s.Settings)
 		return truncateNormalized(b.String())
 	case *DropTokenIssuer:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN ISSUER", "IF EXISTS", s.IfExists, s.Name))
@@ -789,7 +428,7 @@ func formatAuditDDLTokens(parsed *Parsed) NormalizedSQL {
 	if len(tokens) == 0 {
 		return NormalizedSQL{}
 	}
-	info := collectShapeInfo(parsed.Statement)
+	info := shapeInfo{roles: parsed.roles}
 	return truncateNormalized(formatShapeRange(parsed.Text, tokens, 0, len(tokens)-1, info, nil, false))
 }
 
@@ -872,12 +511,13 @@ func formatGrantDDL(verb, dir string, spec GrantSpec) string {
 	return b.String()
 }
 
-func formatTokenDDL(verb, cond string, hasCond bool, name *Ident, clause string, settings []*Setting) string {
+func formatTokenDDL(parsed *Parsed, verb, cond string, hasCond bool, name *Ident, clause string, settings []*Setting) string {
 	var b strings.Builder
 	b.WriteString(formatNamedRoleDDL(verb, cond, hasCond, name))
 	if len(settings) == 0 {
 		return b.String()
 	}
+	formatAllowed := allowedSettingFormatter(parsed)
 	b.WriteByte(' ')
 	b.WriteString(clause)
 	b.WriteString(" (")
@@ -901,11 +541,7 @@ func formatTokenDDL(verb, cond string, hasCond bool, name *Ident, clause string,
 				b.WriteString("'?'")
 			}
 		case strings.EqualFold(key, "role"), strings.EqualFold(key, "expires_at"):
-			if s.Value != nil {
-				b.WriteString(FormatExpr(s.Value))
-			} else {
-				b.WriteString("'?'")
-			}
+			b.WriteString(formatAllowed(s))
 		default:
 			b.WriteString("'?'")
 		}
@@ -914,10 +550,11 @@ func formatTokenDDL(verb, cond string, hasCond bool, name *Ident, clause string,
 	return b.String()
 }
 
-func writeTokenIssuerSettings(b *strings.Builder, clause string, settings []*Setting) {
+func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string, settings []*Setting) {
 	if len(settings) == 0 {
 		return
 	}
+	formatAllowed := allowedSettingFormatter(parsed)
 	b.WriteByte(' ')
 	b.WriteString(clause)
 	b.WriteString(" (")
@@ -932,16 +569,56 @@ func writeTokenIssuerSettings(b *strings.Builder, clause string, settings []*Set
 		b.WriteString(" = ")
 		switch strings.ToLower(s.Name.Name) {
 		case "jwks_url", "audience", "roles", "subject", "role_claim", "tenant_type", "tenant_claim":
-			if s.Value != nil {
-				b.WriteString(FormatExpr(s.Value))
-			} else {
-				b.WriteString("'?'")
-			}
+			b.WriteString(formatAllowed(s))
 		default:
 			b.WriteString("'?'")
 		}
 	}
 	b.WriteByte(')')
+}
+
+// allowedSettingFormatter returns the function that writes the value of a
+// setting of parsed whose text may be shown. The function writes the tokens of
+// the value from the statement text. It writes '?' when the statement has no
+// value, the text does not lex, or the span does not start and end on token
+// boundaries.
+func allowedSettingFormatter(parsed *Parsed) func(*Setting) string {
+	const redacted = "'?'"
+	tokens, ok := lexTokens(parsed.Text)
+	if !ok {
+		return func(*Setting) string { return redacted }
+	}
+	info := shapeInfo{roles: parsed.roles}
+	return func(s *Setting) string {
+		if s.Value == nil {
+			return redacted
+		}
+		first, last, ok := tokenSpan(tokens, s.valueStart, s.valueEnd)
+		if !ok {
+			return redacted
+		}
+		return formatShapeRange(parsed.Text, tokens, first, last, info, nil, false)
+	}
+}
+
+// tokenSpan returns the indexes of the first and the last token of the bytes
+// from start to end. ok is false unless a token starts at start and a token at
+// or after it ends at end.
+func tokenSpan(tokens []token, start, end int) (first, last int, ok bool) {
+	i, found := slices.BinarySearchFunc(tokens, start, func(t token, target int) int {
+		return cmp.Compare(t.pos, target)
+	})
+	if !found {
+		return 0, 0, false
+	}
+	j := i
+	for j < len(tokens) && tokens[j].end <= end {
+		j++
+	}
+	if j == i || tokens[j-1].end != end {
+		return 0, 0, false
+	}
+	return i, j - 1, true
 }
 
 func isValidSHA256Hex(s string) bool {

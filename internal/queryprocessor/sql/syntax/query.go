@@ -299,8 +299,7 @@ func (p *parser) tableFuncColumns() []*TableFuncColumn {
 // with an optional AS.
 func (p *parser) tableRef() TableRef {
 	if p.peek().kind == tIdent && p.peekAt(1).kind == tLParen {
-		name := p.ident("the name of a function")
-		p.markFold(name.At)
+		name := p.callIdent("the name of a function")
 		f := &TableFunc{Name: name}
 		p.advance()
 		p.enter()

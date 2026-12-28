@@ -130,6 +130,76 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 			sql:  "alter table t rename to key;",
 			want: "ALTER TABLE t RENAME TO key",
 		},
+		{
+			name: "create_table_preserves_function_and_contextual_column_names",
+			sql:  "create table t (coalesce int64, nullif string, visible bool, key int64, type string, date date, dead_letters int64, primary key (key));",
+			want: "CREATE TABLE t (coalesce INT64, nullif STRING, visible BOOL, key INT64, type STRING, date DATE, dead_letters INT64, PRIMARY KEY (key))",
+		},
+		{
+			name: "create_table_preserves_quoted_keywords_and_lowercase",
+			sql:  `create table "select" ("lower" int64, primary key ("lower"));`,
+			want: `CREATE TABLE "select" ("lower" INT64, PRIMARY KEY ("lower"))`,
+		},
+		{
+			name:      "create_token_allowed_expr_before_invalid_sha256",
+			sql:       "create token bad with (role = lower('x'), sha256 = 'osmia_tok_SECRET')",
+			want:      "CREATE TOKEN bad WITH (role = LOWER('x'), sha256 = '?')",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "create_token_invalid_sha256_before_allowed_expr",
+			sql:       "create token bad with (sha256 = 'osmia_tok_SECRET', role = lower('x'))",
+			want:      "CREATE TOKEN bad WITH (sha256 = '?', role = LOWER('x'))",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "create_token_array_and_paren_before_invalid_sha256",
+			sql:       "create token bad with (role = array['a','b'], expires_at = ('2027-01-01'), sha256 = 'osmia_tok_SECRET')",
+			want:      "CREATE TOKEN bad WITH (role = ARRAY['a', 'b'], expires_at = ('2027-01-01'), sha256 = '?')",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "create_token_invalid_sha256_before_array_and_paren",
+			sql:       "create token bad with (sha256 = 'osmia_tok_SECRET', role = array['a','b'], expires_at = ('2027-01-01'))",
+			want:      "CREATE TOKEN bad WITH (sha256 = '?', role = ARRAY['a', 'b'], expires_at = ('2027-01-01'))",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "alter_token_expr_and_invalid_sha256_both_orders_and_unknown_end",
+			sql:       "alter token bad set (role = lower('x'), sha256 = 'osmia_tok_SECRET', extra = 'leaked_extra')",
+			want:      "ALTER TOKEN bad SET (role = LOWER('x'), sha256 = '?', extra = '?')",
+			forbidden: []string{"osmia_tok_", "SECRET", "leaked_extra"},
+		},
+		{
+			name:      "alter_token_invalid_sha256_before_expr_and_unknown_first",
+			sql:       "alter token bad set (extra = 'leaked_extra', sha256 = 'osmia_tok_SECRET', role = lower('x'))",
+			want:      "ALTER TOKEN bad SET (extra = '?', sha256 = '?', role = LOWER('x'))",
+			forbidden: []string{"osmia_tok_", "SECRET", "leaked_extra"},
+		},
+		{
+			name:      "create_token_issuer_expr_array_and_invalid_sha256_order_a",
+			sql:       "create token issuer corp for 'https://a.example' with (role_claim = lower('x'), roles = array['a','b'], sha256 = 'osmia_tok_SECRET')",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' WITH (role_claim = LOWER('x'), roles = ARRAY['a', 'b'], sha256 = '?')",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "create_token_issuer_expr_array_and_invalid_sha256_order_b",
+			sql:       "create token issuer corp for 'https://a.example' with (sha256 = 'osmia_tok_SECRET', roles = array['a','b'], role_claim = lower('x'))",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' WITH (sha256 = '?', roles = ARRAY['a', 'b'], role_claim = LOWER('x'))",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "alter_token_issuer_expr_and_unknown_both_orders_a",
+			sql:       "alter token issuer corp set (audience = lower('aud2'), roles = array[lower('a'), 'b'], unknown = 'leaked_val')",
+			want:      "ALTER TOKEN ISSUER corp SET (audience = LOWER('aud2'), roles = ARRAY[LOWER('a'), 'b'], unknown = '?')",
+			forbidden: []string{"leaked_val"},
+		},
+		{
+			name:      "alter_token_issuer_expr_and_unknown_both_orders_b",
+			sql:       "alter token issuer corp set (unknown = 'leaked_val', audience = lower('aud2'), sha256 = 'osmia_tok_SECRET')",
+			want:      "ALTER TOKEN ISSUER corp SET (unknown = '?', audience = LOWER('aud2'), sha256 = '?')",
+			forbidden: []string{"leaked_val", "osmia_tok_", "SECRET"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(tc.sql)
@@ -147,6 +217,91 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNormalizeAuditDDLRedactsNonStringLiteralSHA256(t *testing.T) {
+	digits := strings.Repeat("1", 64)
+	for _, value := range []string{
+		"lower('osmia_tok_SECRET')",
+		"array['osmia_tok_SECRET']",
+		"('osmia_tok_SECRET')",
+		digits,
+	} {
+		for _, stmt := range []struct{ head, want string }{
+			{head: "create token bad with (", want: "CREATE TOKEN bad WITH ("},
+			{head: "alter token bad set (", want: "ALTER TOKEN bad SET ("},
+		} {
+			for _, order := range []struct{ sql, want string }{
+				{sql: "sha256 = " + value + ", role = 'app'", want: "sha256 = '?', role = 'app'"},
+				{sql: "role = 'app', sha256 = " + value, want: "role = 'app', sha256 = '?'"},
+			} {
+				sql := stmt.head + order.sql + ")"
+				p, err := Parse(sql)
+				if err != nil {
+					t.Fatalf("Parse(%q): %v", sql, err)
+				}
+				got := NormalizeAuditDDL(p).IdentName()
+				if want := stmt.want + order.want + ")"; got != want {
+					t.Errorf("NormalizeAuditDDL(%q) = %q, want %q", sql, got, want)
+				}
+				if strings.Contains(got, "SECRET") || strings.Contains(got, digits) {
+					t.Errorf("NormalizeAuditDDL(%q) leaked the sha256 value in %q", sql, got)
+				}
+			}
+		}
+	}
+}
+
+func TestAllowedSettingFormatterRedactsUnresolvedSpan(t *testing.T) {
+	const sql = "create token t with (role = lower('x'))"
+	p, err := Parse(sql)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", sql, err)
+	}
+	create, ok := p.Statement.(*CreateToken)
+	if !ok {
+		t.Fatalf("Parse(%q) = %T, want *CreateToken", sql, p.Statement)
+	}
+	role := *create.Settings[0]
+	if got, want := allowedSettingFormatter(p)(&role), "LOWER('x')"; got != want {
+		t.Fatalf("value of the parsed span = %q, want %q", got, want)
+	}
+	start, end := role.valueStart, role.valueEnd
+	for _, tc := range []struct {
+		name       string
+		start, end int
+	}{
+		{name: "zero", start: 0, end: 0},
+		{name: "end_inside_first_token", start: 0, end: 1},
+		// Two bytes before the end of lower('x') is inside the string token.
+		{name: "end_inside_later_token", start: start, end: end - 2},
+		{name: "start_inside_token", start: start + 1, end: end},
+		{name: "inverted", start: end, end: start},
+		{name: "negative_start", start: -1, end: end},
+		{name: "start_past_text", start: len(sql) + 1, end: len(sql) + 2},
+		{name: "end_past_text", start: start, end: len(sql) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := role
+			s.valueStart, s.valueEnd = tc.start, tc.end
+			if got := allowedSettingFormatter(p)(&s); got != "'?'" {
+				t.Errorf("value of the span (%d, %d) = %q, want '?'", tc.start, tc.end, got)
+			}
+		})
+	}
+	t.Run("missing_value", func(t *testing.T) {
+		s := role
+		s.Value = nil
+		if got := allowedSettingFormatter(p)(&s); got != "'?'" {
+			t.Errorf("value of a setting without a value = %q, want '?'", got)
+		}
+	})
+	t.Run("text_that_does_not_lex", func(t *testing.T) {
+		bad := &Parsed{Text: sql + " 'unterminated", Statement: p.Statement, roles: p.roles}
+		if got, want := NormalizeAuditDDL(bad).IdentName(), "CREATE TOKEN t WITH (role = '?')"; got != want {
+			t.Errorf("NormalizeAuditDDL = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
@@ -193,7 +348,42 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 		{
 			name: "insert_dead_letters_collapses_repeated_shapes",
 			sql:  "insert into dead_letters(w) (a) values (1), (2);",
-			want: "INSERT INTO dead_letters(w) (a) VALUES (?), ...",
+			want: "INSERT INTO DEAD_LETTERS(w) (a) VALUES (?), ...",
+		},
+		{
+			name: "delete_and_redrive_dead_letters_uppercase_target",
+			sql:  "delete from dead_letters(w) where a = 1;",
+			want: "DELETE FROM DEAD_LETTERS(w) WHERE a = ?",
+		},
+		{
+			name: "redrive_dead_letters_uppercase_target",
+			sql:  "redrive from dead_letters(w) limit 10;",
+			want: "REDRIVE FROM DEAD_LETTERS(w) LIMIT ?",
+		},
+		{
+			name: "select_from_dead_letters_table_func_and_table_name",
+			sql:  "select dead_letters, coalesce, nullif, visible, key, type, date from dead_letters(w) where coalesce(a, b) = nullif(c, d) and CAST(type as date) = date '2026-01-01' and CAST(key as task_id) = $k;",
+			want: "SELECT dead_letters, coalesce, nullif, visible, key, type, date FROM DEAD_LETTERS(w) WHERE COALESCE(a, b) = NULLIF(c, d) AND CAST(type AS DATE) = ? AND CAST(key AS task_id) = $k",
+		},
+		{
+			name: "table_named_dead_letters_preserves_case",
+			sql:  "insert into dead_letters (a) values (1), (2);",
+			want: "INSERT INTO dead_letters (a) VALUES (?), ...",
+		},
+		{
+			name: "emit_visible_keyword_vs_column_name",
+			sql:  "emit into s (visible) values (1) visible at date '2026-01-01';",
+			want: "EMIT INTO s (visible) VALUES (?) VISIBLE AT ?",
+		},
+		{
+			name: "quoted_keywords_and_function_names_preserved",
+			sql:  `select "select", "lower", my_func(1) from "select"`,
+			want: `SELECT "select", "lower", MY_FUNC(?) FROM "select"`,
+		},
+		{
+			name: "create_token_shape_preserves_setting_name_role",
+			sql:  "create token app with (role = 'admin')",
+			want: "CREATE TOKEN app WITH (role = ?)",
 		},
 		{
 			name: "insert_values_keeps_distinct_shape",
@@ -388,5 +578,25 @@ func TestStatementShapeOfHashesFullNormalizedStreamBeforeTruncation(t *testing.T
 	}
 	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(wantLexBad))); sLexBad.Fingerprint != wantFP {
 		t.Fatalf("lex-error fingerprint mismatch")
+	}
+}
+
+func TestParsedRolesStrictlyIncreasing(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT dead_letters, coalesce(a, b), nullif(c, d), lower(e) FROM dead_letters(w) AS d WHERE EXISTS (SELECT 1 FROM t WHERE visible = true AND CAST(key AS date) = date '2026-01-01')",
+		"INSERT INTO dead_letters(w) (coalesce, nullif, visible, key, type, date) VALUES (1, 2, 3, 4, 5, 6) ON CONFLICT (key) DO UPDATE SET type = lower(EXCLUDED.type) RETURNING dead_letters",
+		"REDRIVE FROM dead_letters(billing.w) AS d WHERE d.visible = true LIMIT 10 RETURNING d.type",
+		"CREATE TABLE t (coalesce int64, nullif string, visible bool, key int64, type string, date date, dead_letters task_id, primary key (key))",
+		"CREATE TOKEN bad WITH (role = lower('x'), sha256 = 'osmia_tok_SECRET', expires_at = ('2027-01-01'))",
+	} {
+		p, err := Parse(sql)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", sql, err)
+		}
+		for i := 1; i < len(p.roles); i++ {
+			if p.roles[i].offset <= p.roles[i-1].offset {
+				t.Fatalf("Parse(%q): roles not strictly increasing at %d: %+v", sql, i, p.roles)
+			}
+		}
 	}
 }

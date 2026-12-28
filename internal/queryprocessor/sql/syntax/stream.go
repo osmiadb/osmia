@@ -11,6 +11,10 @@ import (
 type Setting struct {
 	Name  *Ident
 	Value Expr
+	// valueStart and valueEnd hold the byte span of Value's tokens in the
+	// statement text, including any outer parentheses.
+	valueStart int
+	valueEnd   int
 }
 
 // EventDef is the definition of the events of a CREATE STREAM or a CREATE
@@ -336,7 +340,9 @@ func (p *parser) settings() []*Setting {
 	for {
 		name := p.ident("the name of a setting")
 		p.expect(tEq)
-		list = append(list, &Setting{Name: name, Value: p.expr()})
+		start := p.peek().pos
+		val := p.expr()
+		list = append(list, &Setting{Name: name, Value: val, valueStart: start, valueEnd: p.last})
 		if p.peek().kind != tComma {
 			break
 		}

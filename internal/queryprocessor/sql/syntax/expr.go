@@ -470,7 +470,6 @@ func (p *parser) primary() Expr {
 			return p.structLit()
 		}
 		if k, ok := typedLiterals[upperASCII(t.text)]; ok && next.kind == tString {
-			p.markFold(t.pos)
 			p.advance()
 			p.advance()
 			return &TypedLiteral{At: t.pos, Type: k, Text: NewLiteralText(next.text)}
@@ -508,10 +507,7 @@ func (p *parser) columnRef() Expr {
 
 // call parses a call of a function, with an optional FILTER (WHERE ...).
 func (p *parser) call() Expr {
-	name := p.ident("the name of a function")
-	if !name.Quoted {
-		p.markFold(name.At)
-	}
+	name := p.callIdent("the name of a function")
 	c := &Call{Name: name}
 	p.expect(tLParen)
 	p.enter()
@@ -544,7 +540,6 @@ func (p *parser) optional() Expr {
 		fail(p.peek().pos, "OPTIONAL is allowed only as a top-level term of WHERE or HAVING")
 	}
 	at := p.advance().pos
-	p.markFold(at)
 	p.expect(tLParen)
 	p.enter()
 	cond := p.optionalPart(p.expr)
@@ -564,7 +559,6 @@ func (p *parser) optionalPart(parse func() Expr) Expr {
 // exists parses EXISTS (subquery).
 func (p *parser) exists() Expr {
 	at := p.advance().pos
-	p.markFold(at)
 	p.expect(tLParen)
 	p.enter()
 	q := p.query()
@@ -638,7 +632,6 @@ func (p *parser) arrayLit() Expr {
 // names with AS, all of them or none.
 func (p *parser) structLit() Expr {
 	at := p.advance().pos
-	p.markFold(at)
 	s := &StructLit{At: at}
 	p.expect(tLParen)
 	p.enter()
@@ -700,9 +693,6 @@ func (p *parser) typ() *Type {
 			fail(t.pos, "expected a type, found a name that is not a type")
 		}
 		return &Type{At: t.pos, Kind: TypeNamed, Name: name}
-	}
-	if t.kind == tIdent {
-		p.markFold(t.pos)
 	}
 	p.advance()
 	typ := &Type{At: t.pos, Kind: kind}

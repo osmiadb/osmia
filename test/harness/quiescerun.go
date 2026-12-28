@@ -262,9 +262,14 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 		return err
 	}
 
-	// Emit delayed, expiring, and cross-shard outbox work while paused, and
-	// advance past cron minute, delayed visible_at, max_age, and ack_wait.
+	// Insert an already-expired TTL row and emit delayed, expiring, and
+	// cross-shard outbox work while paused, and advance past cron minute,
+	// delayed visible_at, max_age, and ack_wait.
+	ttlPausedSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 301, d.now.Add(-time.Hour).UTC().Format(time.RFC3339), "")
+	ttlPausedOp := workload.ExecuteTxOp("", history.Step{SQL: ttlPausedSpec.SQL, Params: ttlPausedSpec.Params}, workload.MarkerStep(d.marker()))
+	ttlPausedOp.MinLatestCatalog = true
 	pausedOps := []workload.TxOp{
+		ttlPausedOp,
 		workload.ExecuteTxOp(d.src,
 			history.Step{
 				SQL:    "EMIT INTO ev_drop (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3",

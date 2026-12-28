@@ -46,7 +46,7 @@ func jobDiskFullScenes() []string {
 }
 
 func jobBackupDestinationScenes() []string {
-	return slices.Concat([]string{SceneBackupUnreachableRecovered, testport.JobDDLCompleted}, check.DMLJobSceneNames())
+	return slices.Concat([]string{SceneBackupUnreachableRecovered, testport.JobDDLCompleted}, check.DMLJobSceneNames(), check.TTLSceneNames())
 }
 
 func (e *jobEnv) jobStateAndProgress(ctx context.Context, jid ids.JobID) (string, uint64, error) {

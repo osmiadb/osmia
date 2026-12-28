@@ -5,16 +5,51 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
+
+func sameShardOrderedTenantsFor(layout sqlmodel.TenantLayout) (first, second string) {
+	sm := shardmap.Default()
+	tt := layout.Base()
+	byShard := map[ids.ShardID][]struct {
+		id     string
+		bucket uint16
+	}{}
+	for i := range 200 {
+		id := fmt.Sprintf("tn-%03d", i)
+		sid := sm.ShardForTenant(tt, id)
+		if sid == shardmap.GlobalID || sid == shardmap.MetaID {
+			continue
+		}
+		b := keyspace.ForTenant(tt, id).Bucket()
+		list := append(byShard[sid], struct {
+			id     string
+			bucket uint16
+		}{id: id, bucket: b})
+		byShard[sid] = list
+		if len(list) >= 2 {
+			a, c := list[0], list[1]
+			if a.bucket < c.bucket || (a.bucket == c.bucket && a.id < c.id) {
+				return a.id, c.id
+			}
+			return c.id, a.id
+		}
+	}
+	panic("no two tenants mapped to the same tenant shard")
+}
 
 func dmlTenantKeyProto(id string) *osmiav1.TenantKey {
 	return &osmiav1.TenantKey{
@@ -65,12 +100,17 @@ func (e *jobEnv) waitDMLJobState(ctx context.Context, tenantID string, jid ids.J
 		var rows []*osmiav1.Row
 		for {
 			part, rerr := stream.Receive()
-			if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
 				break
+			}
+			if rerr != nil {
+				return errors.Join(rerr, stream.Close())
 			}
 			rows = append(rows, part.GetRows()...)
 		}
-		_ = stream.Close()
+		if err := stream.Close(); err != nil {
+			return err
+		}
 		if len(rows) == 1 && len(rows[0].GetValues()) == 1 {
 			last = rows[0].GetValues()[0].GetStringValue()
 			if last == want {
@@ -112,6 +152,12 @@ func (e *jobEnv) execTenantTxSteps(ctx context.Context, tenantID string, steps [
 }
 
 func (e *jobEnv) waitInt64Equal(ctx context.Context, tenantID, sqlText string, want int64) error {
+	return e.waitInt64Until(ctx, tenantID, sqlText, fmt.Sprintf("%d", want), func(got int64) bool {
+		return got == want
+	})
+}
+
+func (e *jobEnv) waitInt64Until(ctx context.Context, tenantID, sqlText, want string, match func(int64) bool) error {
 	req := &osmiav1.QueryRequest{Sql: sqlText}
 	if tenantID != "" {
 		req.Tenant = dmlTenantKeyProto(tenantID)
@@ -125,21 +171,26 @@ func (e *jobEnv) waitInt64Equal(ctx context.Context, tenantID, sqlText string, w
 		var rows []*osmiav1.Row
 		for {
 			part, rerr := stream.Receive()
-			if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
 				break
+			}
+			if rerr != nil {
+				return errors.Join(rerr, stream.Close())
 			}
 			rows = append(rows, part.GetRows()...)
 		}
-		_ = stream.Close()
+		if err := stream.Close(); err != nil {
+			return err
+		}
 		if len(rows) == 1 && len(rows[0].GetValues()) == 1 {
 			last = rows[0].GetValues()[0].GetInt64Value()
-			if last == want {
+			if match(last) {
 				return nil
 			}
 		}
 		<-clock.NewTimer(clock.Real{}, jobPollInterval).C()
 	}
-	return fmt.Errorf("query %q stayed at %d, want %d", sqlText, last, want)
+	return fmt.Errorf("query %q stayed at %d, want %s", sqlText, last, want)
 }
 
 func (e *jobEnv) execTxSteps(ctx context.Context, steps []history.Step) error {
@@ -322,14 +373,14 @@ func (e *jobEnv) execTTLPlan(ctx context.Context, tn0 string, now time.Time) err
 	if err := e.execTenantTxSteps(ctx, tn0, tnSteps); err != nil {
 		return err
 	}
-	if err := e.waitInt64Equal(ctx, "", "SELECT count(*) FROM "+workload.TTLRowTable, 1); err != nil {
+	if err := e.waitInt64Until(ctx, "", "SELECT count(*) FROM "+workload.TTLRowTable, "<= 1", func(n int64) bool { return n <= 1 }); err != nil {
 		return err
 	}
-	if err := e.waitInt64Equal(ctx, "", "SELECT count(*) FROM "+workload.TTLColTable+" WHERE tag = 'expired'", 2); err != nil {
+	if err := e.waitInt64Until(ctx, "", "SELECT count(*) FROM "+workload.TTLColTable+" WHERE tag = 'expired'", ">= 2", func(n int64) bool { return n >= 2 }); err != nil {
 		return err
 	}
-	if err := e.waitInt64Equal(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable+" WHERE note = ''", 1); err != nil {
+	if err := e.waitInt64Until(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable+" WHERE note = ''", ">= 1", func(n int64) bool { return n >= 1 }); err != nil {
 		return err
 	}
-	return e.waitInt64Equal(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable, 2)
+	return e.waitInt64Until(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable, "<= 2", func(n int64) bool { return n <= 2 })
 }

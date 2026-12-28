@@ -269,6 +269,29 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	return nil
 }
 
+func verifyBackupSourceTxAndCatalog(ctx context.Context, dir, dataDir, keepWAL string, env *jobEnv, res *Result) error {
+	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), keepWAL, filepath.Join(dir, "source-tx-readback"))
+	if err != nil {
+		return fmt.Errorf("source read multi commits: %w", err)
+	}
+	ops, err := history.Ops(env.opRec.history())
+	if err != nil {
+		return fmt.Errorf("source build ops: %w", err)
+	}
+	globalCommits, shardOf, localOf, _, err := check.BuildEpochCommits(mr.frames)
+	if err != nil {
+		return fmt.Errorf("source build epoch commits: %w", err)
+	}
+	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
+	if err != nil {
+		return fmt.Errorf("source CheckRunTransactions: %w", err)
+	}
+	res.Violations = append(res.Violations, txc.Violations()...)
+	res.Scenes.Add(txc.Scenes())
+	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, nil)...)
+	return nil
+}
+
 // jobBackupDestinationFaultRun joins online DDL jobs with FaultBackupDestination:
 // a RUNNING job holds a committed CursorAfterRow chunk while the backup
 // destination is unreachable, then the destination heals and drains, then
@@ -357,6 +380,7 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 
 	cloneDir := filepath.Join(dir, "clone")
 	frozenDir := filepath.Join(dir, "frozen-store")
+	tn0, tn1 := sameShardOrderedTenantsFor(srcEnv.layout)
 	var jobID ids.JobID
 	var drained bool
 	srcErr := func() error {
@@ -366,10 +390,10 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		if err := srcEnv.insertIntRows(ctx, "jb_bk", 1030); err != nil {
 			return err
 		}
-		if err := srcEnv.execDMLJobPlan(ctx, "tenant-0", "tenant-1"); err != nil {
+		if err := srcEnv.execDMLJobPlan(ctx, tn0, tn1); err != nil {
 			return fmt.Errorf("DML job plan: %w", err)
 		}
-		if err := srcEnv.execTTLPlan(ctx, "tenant-0", t0); err != nil {
+		if err := srcEnv.execTTLPlan(ctx, tn0, t0); err != nil {
 			return fmt.Errorf("TTL plan: %w", err)
 		}
 		if err := setFault(srcEnv.ctl, testport.Disk, testport.BackfillChunkHold, true); err != nil {
@@ -433,6 +457,13 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		return 0, err
 	}
 	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stopSrc, nil))...)
+	srcWAL := filepath.Join(dir, fmt.Sprintf("%s-%d", removedWALDir, 0))
+	if err := verifyRecoveredJobDir(ctx, dir, "source", srcData, srcWAL, res); err != nil {
+		return 0, err
+	}
+	if err := verifyBackupSourceTxAndCatalog(ctx, dir, srcData, srcWAL, srcEnv, res); err != nil {
+		return 0, err
+	}
 
 	restoreDir := filepath.Join(dir, "restore")
 	if _, err := boot.Restore(ctx, boot.RestoreOptions{

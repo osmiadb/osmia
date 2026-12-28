@@ -63,7 +63,7 @@
 //
 // Outside internal/, archcheck checks cmd/, cmd/osmia-sdk-testserver,
 // test/conformance, test/sdkcontract, test/querygen, test/rangegen,
-// test/boundary, test/harness/history, test/harness/sqlmodel,
+// test/boundary, test/harness/archive, test/harness/history, test/harness/sqlmodel,
 // test/harness/workload, and test/harness/check via rules_harness.go.
 //
 // directives.go scans Go comments under cmd/, internal/, tools/, and test/
@@ -615,6 +615,10 @@ func check(r Rules, pkgs []Package) []string {
 			findings = append(findings, checkModuleImports(prod, rangegenAllowedModule, rangegenModulePolicy)...)
 		case isUnder(p.ImportPath, "test/boundary"):
 			findings = append(findings, checkSuiteImports(p, boundaryAllowedInternal, boundaryPolicy)...)
+		case isUnder(p.ImportPath, "test/harness/archive"):
+			findings = append(findings, checkSuiteImports(p, archiveAllowedInternal, archivePolicy)...)
+			findings = append(findings, checkModuleImports(prod, archiveProdAllowedModule, archiveModulePolicy)...)
+			findings = append(findings, checkModuleImports(tests, archiveAllowedModule, archiveModulePolicy)...)
 		case isUnder(p.ImportPath, "test/harness/history"):
 			findings = append(findings, checkSuiteImports(p, historyAllowedInternal, historyPolicy)...)
 			findings = append(findings, checkModuleImports(p, historyAllowedModule, historyModulePolicy)...)
@@ -626,7 +630,8 @@ func check(r Rules, pkgs []Package) []string {
 			findings = append(findings, checkModuleImports(p, workloadAllowedModule, workloadModulePolicy)...)
 		case isUnder(p.ImportPath, "test/harness/check"):
 			findings = append(findings, checkSuiteImports(p, checkAllowedInternal, checkPolicy)...)
-			findings = append(findings, checkModuleImports(p, checkAllowedModule, checkModulePolicy)...)
+			findings = append(findings, checkModuleImports(prod, checkAllowedModule, checkModulePolicy)...)
+			findings = append(findings, checkModuleImports(tests, checkTestAllowedModule, checkModulePolicy)...)
 		default:
 			if from, ok := strings.CutPrefix(p.ImportPath, prefix); ok {
 				findings = append(findings, checkPackage(r, p, from)...)

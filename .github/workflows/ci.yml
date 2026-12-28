@@ -397,9 +397,9 @@ jobs:
           part: ${{ matrix.part }}
           kind: ${{ matrix.kind }}
           budget: 15m
-          # One pass of harness-processes takes 13 to 22 minutes, and one
-          # pass of harness-short-4 with -race takes 23 to 37 minutes on
-          # slower ubuntu-latest runners.
+          # One pass of harness-processes takes up to 31 minutes. One pass of
+          # harness-short-4 with -race can take more than 35 minutes on a slow
+          # ubuntu-latest runner.
           deadline: ${{ matrix.deadline }}
           artifact: harness-${{ matrix.part }}
       - name: Keep the output of the tests and the runs that the harness kept

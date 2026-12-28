@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"log/slog"
@@ -45,6 +46,56 @@ func listWALSegments(t *testing.T, fsys vfs.FS, dir string) []string {
 	}
 	slices.Sort(segs)
 	return segs
+}
+
+// outageStore is a destination that refuses every new object while down.
+type outageStore struct {
+	objstore.Store
+	down atomic.Bool
+}
+
+var errDestinationDown = errors.New("destination is down")
+
+func (s *outageStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if s.down.Load() {
+		return errDestinationDown
+	}
+	return s.Store.Put(ctx, key, data)
+}
+
+func (s *outageStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if s.down.Load() {
+		return errDestinationDown
+	}
+	return s.Store.PutExclusive(ctx, key, data)
+}
+
+func (s *outageStore) PutExclusiveOnce(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if s.down.Load() {
+		return errDestinationDown
+	}
+	return s.Store.PutExclusiveOnce(ctx, key, data)
+}
+
+func (s *outageStore) StartMultipart(ctx context.Context, key backupfmt.ObjectKey, totalSize int64) (objstore.MultipartUpload, error) {
+	if s.down.Load() {
+		return objstore.MultipartUpload{}, errDestinationDown
+	}
+	return s.Store.StartMultipart(ctx, key, totalSize)
+}
+
+// closeWithDestinationDown stops the node while the destination is down, so the
+// stop leaves the unsent WAL in the data directory.
+func closeWithDestinationDown(t *testing.T, n *Node, store *outageStore, logBuf *bytes.Buffer) {
+	t.Helper()
+	store.down.Store(true)
+	defer store.down.Store(false)
+	if err := n.Close(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logBuf.String(), "backup_behind_at_stop") {
+		t.Fatalf("expected the stop to leave unsent WAL:\n%s", logBuf.String())
+	}
 }
 
 func openBackedUpAuthNode(t *testing.T, fsys vfs.FS, dir string, store objstore.Store, clk *clock.Virtual, logBuf *bytes.Buffer) (*Node, *background.Executor, *queryprocessor.Processor) {
@@ -177,7 +228,7 @@ func TestCreateAdminTokenPreservesUnsentBackupWAL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
 		dir := "/data"
-		store := objstore.NewMem()
+		store := &outageStore{Store: objstore.NewMem()}
 		clk := clock.NewVirtual(clock.Real{})
 		var logs1 bytes.Buffer
 
@@ -199,8 +250,8 @@ func TestCreateAdminTokenPreservesUnsentBackupWAL(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Commit row 2 after the last shipped backup pass and stop without
-		// letting the shipper run again.
+		// Commit row 2 after the last shipped backup pass and stop while the
+		// destination is down.
 		if _, err := clk.Advance(2 * time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -215,9 +266,7 @@ func TestCreateAdminTokenPreservesUnsentBackupWAL(t *testing.T) {
 		if got := n1.shipper.Stats().PendingWALBytes; got == 0 {
 			t.Fatal("expected unsent WAL bytes before stop")
 		}
-		if err := n1.Close(t.Context(), true); err != nil {
-			t.Fatal(err)
-		}
+		closeWithDestinationDown(t, n1, store, &logs1)
 
 		// Rotate admin token offline without contacting the backup store.
 		if _, err := CreateAdminToken(t.Context(), fsys, dir, clk); err != nil {
@@ -428,7 +477,7 @@ func TestCreateAdminTokenWithoutBackupReclaimsClosedSegments(t *testing.T) {
 // destinations that the record of its data directory names.
 func TestServerWithoutBackupReclaimsClosedSegmentsOfABackedUpDirectory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys, dir, store := vfs.NewMem(), "/data", objstore.NewMem()
+		fsys, dir, store := vfs.NewMem(), "/data", &outageStore{Store: objstore.NewMem()}
 		clk := clock.NewVirtual(clock.Real{})
 		var logs bytes.Buffer
 		n1, ex1, lead1 := openBackedUpAuthNode(t, fsys, dir, store, clk, &logs)
@@ -441,9 +490,7 @@ func TestServerWithoutBackupReclaimsClosedSegmentsOfABackedUpDirectory(t *testin
 			"INSERT INTO t (id) VALUES (2)",
 			"INSERT INTO t (id) VALUES (3)",
 		)
-		if err := n1.Close(t.Context(), true); err != nil {
-			t.Fatal(err)
-		}
+		closeWithDestinationDown(t, n1, store, &logs)
 		has, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).HasDestination()
 		if err != nil || !has {
 			t.Fatalf("HasDestination() = (%t, %v), want (true, nil)", has, err)

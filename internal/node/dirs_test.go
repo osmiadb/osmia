@@ -487,6 +487,15 @@ func TestOpenAndCreateAdminTokenRefuseUnfinishedRestoreMark(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "did not finish") || !strings.Contains(err.Error(), "run it again") {
 		t.Fatalf("Open on marked dir = %v, want unfinished restore message", err)
 	}
+	if _, err := Open(Options{
+		FS:              mem,
+		Dir:             dir,
+		Clock:           clk,
+		Stop:            func(context.Context, error) error { return nil },
+		HoldForTakeover: true,
+	}); err == nil || !strings.Contains(err.Error(), "did not finish") || !strings.Contains(err.Error(), "run it again") {
+		t.Fatalf("Open with HoldForTakeover on marked dir = %v, want unfinished restore message", err)
+	}
 	if _, err := CreateAdminToken(t.Context(), mem, dir, clk); err == nil || !strings.Contains(err.Error(), "did not finish") || !strings.Contains(err.Error(), "run it again") {
 		t.Fatalf("CreateAdminToken on marked dir = %v, want unfinished restore message", err)
 	}

@@ -13,8 +13,27 @@ import (
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
+
+// savedRecord reads the backup record that a data directory holds.
+type savedRecord struct {
+	fs  vfs.FS
+	dir string
+}
+
+func (r savedRecord) Path() string { return filepath.Join(r.dir, RecordFile) }
+
+func (r savedRecord) Load() (opt.Val[[]byte], error) {
+	data, err := vfs.ReadFile(r.fs, r.Path())
+	if err != nil {
+		return opt.None[[]byte](), err
+	}
+	return opt.Some(data), nil
+}
+
+func (r savedRecord) Save([]byte) error { return errors.New("the test record is read-only") }
 
 func TestRestoreAndCloneOnMountPointAndIncompleteSource(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
@@ -47,8 +66,18 @@ func TestRestoreAndCloneOnMountPointAndIncompleteSource(t *testing.T) {
 		if err := vfs.MkdirAll(mem, filepath.Join(dst, "lost+found")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Restore(t.Context(), RestoreOptions{FS: mountFS(mem, dst), Store: store, DataDir: dst}); err != nil {
+		res, err := Restore(t.Context(), RestoreOptions{FS: mountFS(mem, dst), Store: store, DataDir: dst})
+		if err != nil {
 			t.Fatalf("Restore into mount point: %v", err)
+		}
+		rec, err := NewRecordStore(savedRecord{fs: mem, dir: dst}).Get()
+		if err != nil {
+			t.Fatalf("read restored backup record: %v", err)
+		}
+		src, ok := rec.Source.Get()
+		if !ok || src.DatabaseID != res.SourceDatabaseID || src.Cut.ToTime != res.CutTime {
+			t.Fatalf("restored BackupSource = %+v (present %v), want database %s cut at %d",
+				src, ok, res.SourceDatabaseID, res.CutTime)
 		}
 		if err := CheckDataDirReady(mem, dst); err != nil {
 			t.Fatalf("CheckDataDirReady: %v", err)

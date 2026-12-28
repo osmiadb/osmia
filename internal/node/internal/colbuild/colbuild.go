@@ -21,8 +21,8 @@
 //     all Data Shards. That starts cumulative-uptime erasure timers
 //     immediately instead of waiting for a maintenance pass or KV Pool turn.
 //   - work holds the shard's apply lock across ColumnarParts and
-//     syncAndCandidate so maintenance cleanup cannot race with StampPending
-//     or install. Lock order is AcquireShard -> apply lock -> uptime.
+//     syncAndCandidate so maintenance cleanup cannot race with StampPending,
+//     StampParts, or install. Lock order is AcquireShard -> apply lock -> uptime.
 //   - Applied coalesces wakes through armed so bursts of applies do not
 //     re-wake the task repeatedly.
 package colbuild

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
@@ -106,6 +108,42 @@ func waitRestorablePast(t *testing.T, cl *client, minTS time.Time) time.Time {
 	})
 	return got
 }
+
+// stepUntilErased advances clk until no backup object holds canary, and fails
+// t when one still does at deadline. The clock moves only after the server has
+// finished the work of the previous step, so that a slow machine cannot use up
+// the time to the deadline before the server acts in it.
+func stepUntilErased(t *testing.T, cl *client, clk *outboxClock, deadline time.Time, canary string, list func() map[string][]byte) {
+	t.Helper()
+	const fine = 48 * time.Hour
+	for {
+		waitRestorablePast(t, cl, clk.now.Add(-time.Second))
+		var prev []string
+		lastChange := clock.Monotonic()
+		eventually(t, "backup destination settles", func() bool {
+			cur := slices.Sorted(maps.Keys(list()))
+			if !slices.Equal(cur, prev) {
+				prev, lastChange = cur, clock.Monotonic()
+				return false
+			}
+			return clock.Monotonic().Sub(lastChange) >= 200*time.Millisecond
+		})
+		hits := findByteMarkers(list(), [][]byte{[]byte(canary)})
+		if len(hits) == 0 {
+			return
+		}
+		if !clk.now.Before(deadline) {
+			t.Fatalf("canary still present at offset=%s: %v", clk.offset(), hits)
+		}
+		if far := deadline.Add(-fine); clk.now.Before(far) {
+			clk.stepToward(12*time.Hour, far)
+		} else {
+			clk.stepToward(4*time.Hour, deadline)
+		}
+	}
+}
+
+var missingWALRange = regexp.MustCompile(`is missing WAL LSN range \[[1-9][0-9]*, [1-9][0-9]*\]`)
 
 func findBackupKeys(root string, match func(rel string) bool) []string {
 	var out []string
@@ -392,8 +430,8 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + gapped, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
-		if r.code != 1 || !strings.Contains(r.stderr, "LSN") {
-			t.Fatalf("exit = %d stderr = %q, want exit 1 naming LSN gap", r.code, r.stderr)
+		if r.code != 1 || !missingWALRange.MatchString(r.stderr) {
+			t.Fatalf("exit = %d stderr = %q, want exit 1 naming the missing LSN range", r.code, r.stderr)
 		}
 	})
 
@@ -736,37 +774,8 @@ func TestBackupErasurePreDeleteRestore(t *testing.T) {
 			// Advance in small steps past range erasure (retention + 8d = 216h)
 			// and single-row erasure (retention + 14d = 360h) so hourly GC
 			// closes and sweeps within the bound.
-			deadlineRange := clk.t0.Add(216 * time.Hour)
-			if !procrunner.Until(processLimit, func() bool {
-				if len(findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rangeCanary)})) == 0 {
-					return true
-				}
-				if !clk.now.Before(deadlineRange) {
-					return false
-				}
-				clk.stepToward(time.Hour, deadlineRange)
-				procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
-				return false
-			}) {
-				t.Fatalf("range canary still present at offset=%s (limit 216h): %v",
-					clk.offset(), findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rangeCanary)}))
-			}
-
-			deadlineRow := clk.t0.Add(360 * time.Hour)
-			if !procrunner.Until(processLimit, func() bool {
-				if len(findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rowCanary)})) == 0 {
-					return true
-				}
-				if !clk.now.Before(deadlineRow) {
-					return false
-				}
-				clk.stepToward(time.Hour, deadlineRow)
-				procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
-				return false
-			}) {
-				t.Fatalf("row canary still present at offset=%s (limit 360h): %v",
-					clk.offset(), findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rowCanary)}))
-			}
+			stepUntilErased(t, cl, clk, clk.t0.Add(216*time.Hour), rangeCanary, listAllWithTmp)
+			stepUntilErased(t, cl, clk, clk.t0.Add(360*time.Hour), rowCanary, listAllWithTmp)
 
 			// Post-bound: pre-delete timestamp is outside [T_min, T_safe] and fails exit 1.
 			postDir := filepath.Join(t.TempDir(), "post")

@@ -201,10 +201,9 @@ func CheckRestore(in Input) (retErr error) {
 		in.Findings.AddViolation("OP-2", "compute shard_map history: %v", err)
 		return nil
 	}
+	// The effective time is the target, lowered to the cut of a takeover that
+	// the target precedes.
 	cutTime := arch.snap.EffectiveTime
-	if req, ok := in.Target.Get(); ok {
-		cutTime = req
-	}
 
 	for _, name := range []string{"ref_kv", "uptime", "token-usage"} {
 		if _, err := in.RestoredFS.Stat(filepath.Join(in.RestoredDir, name)); err == nil {

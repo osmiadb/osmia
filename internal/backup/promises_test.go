@@ -1298,7 +1298,17 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 			}
 			return nil
 		}
-		gl.store = grec
+		// The destination listing also returns an upload whose name is not a
+		// history object.
+		all, err := gs.ListIncomplete(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		unknown := slices.IndexFunc(all, func(u objstore.IncompleteUpload) bool { return u.Key == backupfmt.MarkerKey() })
+		if unknown < 0 {
+			t.Fatal("missing unknown-key upload")
+		}
+		gl.store = &strayUploadStore{Store: grec, stray: all[unknown]}
 		gl.led = ledger.New(grec, gh, urlOf(gs))
 		if err := gl.check(t.Context()); err != nil {
 			t.Fatal(err)
@@ -1595,4 +1605,16 @@ func TestMultiShardGapAndTransientCheckRetry(t *testing.T) {
 			t.Errorf("backup_recovered on second recovery = %d, want 2", got)
 		}
 	})
+}
+
+// strayUploadStore adds one upload to every page of incomplete uploads.
+type strayUploadStore struct {
+	objstore.Store
+	stray objstore.IncompleteUpload
+}
+
+func (s *strayUploadStore) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[objstore.PageCursor], maxKeys int) (objstore.ListIncompletePageResult, error) {
+	page, err := s.Store.ListIncompletePage(ctx, prefix, cursor, maxKeys)
+	page.Uploads = append(page.Uploads, s.stray)
+	return page, err
 }

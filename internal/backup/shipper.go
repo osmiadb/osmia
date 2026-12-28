@@ -655,8 +655,8 @@ func (s *Shipper) syncUnrestorable(ctx context.Context, emit bool, newHoleShard 
 	s.mu.Lock()
 	wasUnrestorable := s.unrestorable
 	nowUnrestorable := len(s.holes) > 0 ||
-		(!last.Commit.Restorable && last.Commit.LastRestorable.IsSome() &&
-			(wasUnrestorable || allShardsHaveBases(s.led.State(), s.host.ShardIDs())))
+		(!last.Commit.Restorable && (wasUnrestorable ||
+			last.Commit.LastRestorable.IsSome() && allShardsHaveBases(s.led.State(), s.host.ShardIDs())))
 	s.unrestorable = nowUnrestorable
 	s.mu.Unlock()
 	if !emit || s.logger == nil {

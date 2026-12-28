@@ -2258,26 +2258,61 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 		}
 	})
 
+	// The tenant entry refers to Global LSN 3, which lies past a hole in a
+	// later commit that is not restorable. Only the replay of the checker can
+	// see that the floor crosses the hole.
 	t.Run("wal_lsn_gap_detected_C1", func(t *testing.T) {
-		objs := buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
+		te1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), RefLSN: opt.Some(logentry.LSN(3)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
+		b, hist, cid, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
 			meta  backupfmt.WalEntryMeta
 			entry logentry.Entry
 		}{
-			shardmap.GlobalID: {{
-				meta:  backupfmt.WalEntryMeta{LSN: 3, Time: t1},
-				entry: logentry.Entry{LSN: 3, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'g'}, Value: []byte("v")}}},
-			}},
+			shardmap.GlobalID: {{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1}, entry: g1}},
+			tenant:            {{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, RefLSN: opt.Some(logentry.LSN(3))}, entry: te1}},
 		}, tBase, tSafe)
-		fsys, dir := materializeRestored(t, buildSynthArchive(t, oldID, sm, nil, tBase, tSafe), sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		late := tSafe + 1
+		g3 := logentry.Entry{LSN: 3, LeaderTime: time.Unix(0, int64(late)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'c'}, Value: []byte("3")}}}
+		enc, err := logentry.EncodeEntry(g3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, err := archivetest.EncodeWALFrames([]archivetest.WALFrameSpec{{Meta: backupfmt.WalEntryMeta{LSN: 3, Time: late}, Entry: enc}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ends := make([]backupfmt.ShardEnd, 0, len(state.Bases))
+		for _, sb := range state.Bases {
+			end := sb.CheckpointLSN
+			switch sb.ShardID {
+			case shardmap.GlobalID:
+				end = 3
+			case tenant:
+				end = 1
+			}
+			ends = append(ends, backupfmt.ShardEnd{ShardID: sb.ShardID, LSN: end})
+		}
+		if _, _, err := b.PutCommit(hist, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(cid),
+			BootSeq:          1,
+			CutTime:          late,
+			Ends:             ends,
+			WAL:              []backupfmt.CommitWAL{{ShardID: shardmap.GlobalID, FirstLSN: 3, LastLSN: 3, Payload: backupfmt.InlineWAL{Frames: frames}}},
+			Bases:            backupfmt.BasesAt{Seq: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		objs := b.Objects()
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		got := joinedViolations(f)
-		if !strings.Contains(got, "LSN") && !strings.Contains(got, "cannot be restored") {
-			t.Fatalf("violations = %q, want LSN gap or unrestorable finding (C1)", got)
+		if want := `shard "global" WAL gap: got LSN 3, want 2`; !strings.Contains(joinedViolations(f), want) {
+			t.Fatalf("violations = %q, want %q (C1)", joinedViolations(f), want)
 		}
 	})
 
@@ -2327,10 +2362,13 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_target_time_respected_C8", func(t *testing.T) {
+	// A takeover cut the first history at t1, so a later target before the
+	// first commit of the successor restores only what was written by t1,
+	// although the parent commit holds an entry at tSafe.
+	t.Run("target_clamped_to_takeover_cut_C8", func(t *testing.T) {
 		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("early")}}}
 		g2 := logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(tSafe)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("late")}}}
-		objs := buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+		b, hist, cid, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
 			meta  backupfmt.WalEntryMeta
 			entry logentry.Entry
 		}{
@@ -2339,30 +2377,64 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 				{meta: backupfmt.WalEntryMeta{LSN: 2, Time: tSafe}, entry: g2},
 			},
 		}, tBase, tSafe)
-		// Materialize full archive up to tSafe, then check with Target=t1: must fail OP-2 because 'late' is after t1!
-		applyAll := func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
-			if sid != shardmap.GlobalID {
-				return
-			}
-			for _, e := range []logentry.Entry{g1, g2} {
-				raw, err := logentry.EncodeEntry(e)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := m.Apply(e.LSN, raw); err != nil {
-					t.Fatal(err)
-				}
-			}
+		target, childCut := tSafe+1, tSafe+2
+		histID, err := archivetest.MakeHistoryID(2)
+		if err != nil {
+			t.Fatal(err)
 		}
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, applyAll, 0)
-		f := checkcore.NewFindings(nil, nil)
-		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(t1), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+		child, err := b.StartHistory(2, 2, histID, opt.Some(backupfmt.Cut{History: hist, Seq: 1, CommitID: cid, ToTime: t1}), opt.None[backupfmt.Floor](), childCut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ends := make([]backupfmt.ShardEnd, 0, len(state.Bases))
+		for _, sb := range state.Bases {
+			ends = append(ends, backupfmt.ShardEnd{ShardID: sb.ShardID, LSN: sb.CheckpointLSN})
+		}
+		if _, _, err := b.PutCommit(child, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    childCut,
+			Restorable: true,
+			Ends:       ends,
+			Bases:      backupfmt.NewBases{State: state},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if len(f.Violations()) == 0 {
-			t.Fatal("CheckRestore ignored explicit Target t1 (C8)")
+		objs := b.Objects()
+
+		check := func(applied ...logentry.Entry) []string {
+			apply := func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+				if sid != shardmap.GlobalID {
+					return
+				}
+				for _, e := range applied {
+					raw, err := logentry.EncodeEntry(e)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := m.Apply(e.LSN, raw); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, apply, 0)
+			f := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckRestore(backupcheck.Input{
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(target), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, v := range f.Violations() {
+				got = append(got, fmt.Sprint(v))
+			}
+			return got
+		}
+		if vs := check(g1); len(vs) != 0 {
+			t.Fatalf("violations for the state at the takeover cut = %q, want none (C8)", vs)
+		}
+		if vs := check(g1, g2); len(vs) == 0 {
+			t.Fatal("CheckRestore accepted an entry past the takeover cut (C8)")
 		}
 	})
 }

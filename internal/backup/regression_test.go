@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -314,7 +315,7 @@ func TestRangeReadDoesNotBlockWALAndResolvesAfterBoot(t *testing.T) {
 }
 
 func TestFailedCommitDoesNotMutateCachedOldestTime(t *testing.T) {
-	store, h := newRecordingStore(objstore.NewMem()), realHost(t)
+	store, h := &failCommitStore{Store: objstore.NewMem()}, realHost(t)
 	l := newLife(t, store, h)
 	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
@@ -330,15 +331,17 @@ func TestFailedCommitDoesNotMutateCachedOldestTime(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	l.cachedOldestTime = opt.None[backupfmt.UnixNanos]()
-	failCommit := true
-	store.onAction = func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
-		if k, ok := key.Get(); ok && op == objstore.OpPutExclusive && isCommit(k) && failCommit {
-			failCommit = false
-			return objstore.ErrUnreachable
-		}
-		return nil
+	// A commit that first holds the bases is not restorable, and the one after
+	// it is.
+	h.clk.Advance(time.Second)
+	l.pass(t)
+	if l.cachedRestorableTo.IsSome() {
+		t.Fatal("a restorable commit landed before the failing one")
 	}
+	h.clk.Advance(time.Second)
+	l.cachedOldestTime = opt.None[backupfmt.UnixNanos]()
+	var candidate []byte
+	store.fail = func(data []byte) { candidate = bytes.Clone(data) }
 	cut, err := h.CloseCut(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -354,9 +357,35 @@ func TestFailedCommitDoesNotMutateCachedOldestTime(t *testing.T) {
 	if !errors.Is(commitErr, objstore.ErrUnreachable) {
 		t.Fatalf("expected commit failure, got %v", commitErr)
 	}
+	_, payload, err := backupfmt.DecodeEnvelope(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, _, err := backupfmt.DecodeCommit(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !commit.Restorable {
+		t.Fatal("the failed commit is not restorable, so it cannot set cachedOldestTime")
+	}
 	if l.cachedOldestTime.IsSome() {
 		t.Fatalf("failed Commit polluted cachedOldestTime = %v", l.cachedOldestTime)
 	}
+}
+
+// failCommitStore fails every commit write once fail is set, after handing it
+// the bytes of the commit.
+type failCommitStore struct {
+	objstore.Store
+	fail func(data []byte)
+}
+
+func (s *failCommitStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if isCommit(key) && s.fail != nil {
+		s.fail(data)
+		return objstore.ErrUnreachable
+	}
+	return s.Store.PutExclusive(ctx, key, data)
 }
 
 func TestGapErrorReportsNearestRestorableBounds(t *testing.T) {
@@ -844,7 +873,20 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 	gLSN := logentry.LSN(len(h.entries[shardmap.GlobalID]))
 	h.entries[shardmap.GlobalID][gLSN-1].data = gRaw
 
-	// Append Meta LSN 2 at lateTime carrying CatalogVersion 2 and ShardMap Epoch 2.
+	// Append two Meta entries at lateTime: the first raises only
+	// CatalogVersion to 2, the second only the ShardMap epoch to 2.
+	catRaw, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:            logentry.LSN(len(h.entries[shardmap.MetaID]) + 1),
+		LeaderTime:     lateTime,
+		CatalogVersion: 2,
+		ShardMapEpoch:  1,
+		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("cat"), Value: []byte("2")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entries[shardmap.MetaID] = append(h.entries[shardmap.MetaID], walEntry{lsn: logentry.LSN(len(h.entries[shardmap.MetaID]) + 1), data: catRaw})
+
 	sm2, err := shardmap.Marshal(makeShardMap(1, 2))
 	if err != nil {
 		t.Fatal(err)
@@ -1206,5 +1248,44 @@ func TestBaseFileReuseSkipsUnchangedFiles(t *testing.T) {
 	}
 	if got := len(store.putKeys); got != 1 {
 		t.Fatalf("second base on unchanged checkpoint uploaded %d objects (%v), want 1 (manifest only; B2)", got, store.putKeys)
+	}
+}
+
+// A hole that clears on one shard before another shard has any base leaves no
+// restorable commit, so the destination has not recovered.
+func TestUnrestorableNotRecoveredBeforeFirstRestorableCommit(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	l := newLife(t, store, h)
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.put(t, shardmap.MetaID, "m", "1")
+	h.put(t, shardmap.MetaID, "m", "2")
+	h.reclaimedBelow[shardmap.MetaID] = logentry.LSN(len(h.entries[shardmap.MetaID]))
+	h.checkpoint(t, h.shards...)
+	restorable := false
+	for i := range 200 {
+		if i%6 == 0 {
+			h.clk.Advance(2 * time.Second)
+		}
+		if _, err := l.Step(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		last, ok := l.led.Last().Get()
+		if ok && (last.Commit.Restorable || last.Commit.LastRestorable.IsSome()) {
+			restorable = true
+		}
+		if restorable || countEvent(l.logs.String(), "backup_unrestorable_started") == 0 {
+			continue
+		}
+		if countEvent(l.logs.String(), "backup_unrestorable_recovered") != 0 || !l.Stats().Unrestorable {
+			t.Fatalf("step %d: recovered before any restorable commit (unrestorable=%t)", i, l.Stats().Unrestorable)
+		}
+	}
+	if !restorable {
+		t.Fatal("no restorable commit landed")
+	}
+	if n := countEvent(l.logs.String(), "backup_unrestorable_recovered"); n != 1 || l.Stats().Unrestorable {
+		t.Fatalf("after the first restorable commit: recovered events = %d, unrestorable = %t", n, l.Stats().Unrestorable)
 	}
 }

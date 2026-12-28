@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup"
@@ -363,6 +364,48 @@ func (sw *backupSidecarWriter) record(eventIndex int, plan workload.BackupPreSen
 	})
 	sw.nextPreSend++
 	return history.WriteBackupSidecarFile(sw.path, sw.sidecar)
+}
+
+func initExistingBackupDataDir(
+	ctx context.Context,
+	dir string,
+	dataDir string,
+	defects []string,
+	authSeed opt.Val[uint64],
+	at time.Time,
+) error {
+	initWAL := filepath.Join(dir, fmt.Sprintf("%s-0", removedWALDir))
+	if err := os.MkdirAll(initWAL, 0o755); err != nil {
+		return fmt.Errorf("create init WAL dir: %w", err)
+	}
+	ctl, err := listenControl()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ctl.close() }()
+	args := serverArgs(dataDir)
+	spec := serverSpec{
+		Args:              args,
+		KeepWAL:           initWAL,
+		SmallThresholds:   true,
+		Defects:           defects,
+		AuthBootstrapSeed: authSeed,
+		Scenes:            filepath.Join(dir, "init.scenes"),
+	}
+	initReq := controlRequest{Op: "clock", Name: testport.OsClock, Set: at.UTC().Format(time.RFC3339Nano)}
+	p, err := startServer(ctx, dir, "init.spec.json", spec, ctl, initReq)
+	if err != nil {
+		return err
+	}
+	_, sigErr := p.signalRunning(syscall.SIGTERM)
+	code, killed, waitErr := p.wait()
+	if err := errors.Join(sigErr, waitErr); err != nil {
+		return fmt.Errorf("stop init server before unreachable backup boot: %w", err)
+	}
+	if killed || code != 0 {
+		return fmt.Errorf("init server before unreachable backup boot exited code=%d killed=%v stderr=%s", code, killed, p.stderr())
+	}
+	return nil
 }
 
 func startBackupServerLife(

@@ -79,6 +79,12 @@ type FS interface {
 	// that file is still empty. It follows the same exclusivity, path-identity,
 	// and symlink rules as Lock.
 	LockCreate(name string) (io.Closer, error)
+	// LockDir takes an exclusive lock on the existing directory at name. It
+	// creates neither name nor any file inside it. It fails when name does not
+	// exist, when name is not a directory, or when another LockDir holds the
+	// directory, also when that LockDir is in the same process. Close releases
+	// the lock.
+	LockDir(name string) (io.Closer, error)
 	// Statfs returns the space of the disk that holds name.
 	Statfs(name string) (DiskSpace, error)
 	RootOpener

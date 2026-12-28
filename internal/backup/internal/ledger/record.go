@@ -19,12 +19,14 @@ import (
 const maxHistories = 8
 
 // Local keeps the record of the data directory. Save makes data durable before
-// it returns, and a data directory that goes back to an earlier state takes the
-// record back with it. Path names the record in errors.
+// it returns, Remove durably deletes the record file (returning nil when it is
+// already absent), and a data directory that goes back to an earlier state
+// takes the record back with it. Path names the record in errors.
 type Local interface {
 	Path() string
 	Load() (opt.Val[[]byte], error)
 	Save(data []byte) error
+	Remove() error
 }
 
 // RecordStore owns the backup record file in one open data directory. It needs
@@ -94,9 +96,22 @@ func (s *RecordStore) HasDestination() (bool, error) {
 	}
 }
 
+// HasOpenStart reports whether the record contains any open start entry.
+func (s *RecordStore) HasOpenStart() (bool, error) {
+	rec, err := s.Get()
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
+		_, isOpen := h.State.(backupfmt.OpenStart)
+		return isOpen
+	}), nil
+}
+
 // Update calls fn on a deep copy of the record, encodes and durably saves the
-// result, and commits a deep copy to memory only if fn, encoding, and Save all
-// succeed. Callers must not perform network I/O inside fn.
+// result (or removes the local record file when the result is empty), and
+// commits a deep copy to memory only if fn, encoding, and the local write or
+// removal all succeed. Callers must not perform network I/O inside fn.
 func (s *RecordStore) Update(fn func(*backupfmt.BackupRecord) error) error {
 	s.lock()
 	defer s.unlock()
@@ -106,6 +121,16 @@ func (s *RecordStore) Update(fn func(*backupfmt.BackupRecord) error) error {
 	next := cloneBackupRecord(s.rec)
 	if err := fn(&next); err != nil {
 		return err
+	}
+	if isEmptyRecord(next) {
+		if !isEmptyRecord(s.rec) {
+			if err := s.local.Remove(); err != nil {
+				return err
+			}
+			s.rec = backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion}
+			s.markSettled.Store(!needsLocalChangeMark(s.rec))
+		}
+		return nil
 	}
 	data, err := encodeRecord(next)
 	if err != nil {
@@ -155,6 +180,11 @@ func (s *RecordStore) MarkLocalChange(at time.Time) error {
 func needsLocalChangeMark(rec backupfmt.BackupRecord) bool {
 	src, hasSrc := rec.Source.Get()
 	return hasSrc && !src.FirstLocalChange.IsSome()
+}
+
+// isEmptyRecord reports whether rec holds nothing worth keeping in a file.
+func isEmptyRecord(rec backupfmt.BackupRecord) bool {
+	return len(rec.Histories) == 0 && !rec.Source.IsSome() && !rec.Superseded.IsSome()
 }
 
 // updateMemory applies fn to a deep copy of the record in memory without

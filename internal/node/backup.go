@@ -5,19 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"path/filepath"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
-	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/metrics"
-	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
+	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -74,31 +70,22 @@ func (h nodeBackupHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) 
 	return sh.log.CommittedLSN(), nil
 }
 
-// recordFile stores the durable backup ledger record inside the data directory.
-type recordFile struct {
-	fs  vfs.FS
-	dir string
-}
-
-func (r recordFile) Path() string { return filepath.Join(r.dir, backup.RecordFile) }
-
-func (r recordFile) Load() (opt.Val[[]byte], error) {
-	data, err := vfs.ReadFile(r.fs, r.Path())
-	if errors.Is(err, fs.ErrNotExist) {
-		return opt.None[[]byte](), nil
+func (n *Node) newDatabaseIdentity(ctx context.Context) (ids.DatabaseHistory, error) {
+	if n.o.Backup != nil {
+		return n.shipper.Claim(ctx, n.o.FS, n.o.Dir)
 	}
+	if n.o.InMemory {
+		return dbid.Random(ctx)
+	}
+	records := backup.NewRecordStore(backup.NewFileRecord(n.o.FS, n.o.Dir))
+	hasOpen, err := records.HasOpenStart()
 	if err != nil {
-		return opt.None[[]byte](), err
+		return ids.DatabaseHistory{}, err
 	}
-	return opt.Some(data), nil
-}
-
-func (r recordFile) Save(data []byte) error {
-	path := r.Path()
-	if err := atomicfile.Write(r.fs, r.dir, path, data); err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("write backup record %s: %w", path, err))
+	if hasOpen {
+		return ids.DatabaseHistory{}, backup.OpenStartWithoutDestinationError()
 	}
-	return nil
+	return dbid.Random(ctx)
 }
 
 // markLocalChange records the first client-initiated change on a restored data
@@ -207,7 +194,7 @@ func initBackupShipper(n *Node, o Options) (*backup.Shipper, error) {
 	}
 	records := n.records
 	if records == nil {
-		records = backup.NewRecordStore(recordFile{fs: n.o.FS, dir: n.o.Dir})
+		records = backup.NewRecordStore(backup.NewFileRecord(n.o.FS, n.o.Dir))
 		n.records = records
 	}
 	dataDir := o.Backup.DataDir

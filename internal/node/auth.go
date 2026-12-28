@@ -201,11 +201,25 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 	if err := backup.CheckDataDirReady(fsys, dir); err != nil {
 		return "", err
 	}
+	hasDB, err := HasDatabase(fsys, dir)
+	if err != nil {
+		return "", err
+	}
+	records := backup.NewRecordStore(backup.NewFileRecord(fsys, dir))
+	if !hasDB {
+		hasOpen, err := records.HasOpenStart()
+		if err != nil {
+			return "", fmt.Errorf("create admin token: %w", err)
+		}
+		if hasOpen {
+			return "", backup.OpenStartWithoutDestinationError()
+		}
+	}
 	walDir := filepath.Join(dir, WALDir)
 	if err := checkExistingDir(fsys, walDir, "WAL directory"); err != nil {
 		return "", err
 	}
-	hasBackup, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).HasDestination()
+	hasBackup, err := records.HasDestination()
 	if err != nil {
 		return "", fmt.Errorf("create admin token: %w", err)
 	}

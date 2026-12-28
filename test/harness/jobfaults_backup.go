@@ -341,6 +341,9 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 
 	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	srcData := filepath.Join(dir, "src")
+	if err := initExistingBackupDataDir(ctx, dir, srcData, defects, opt.Some(srcSeed), t0); err != nil {
+		return 0, err
+	}
 	pSrc, err := startBackupServerLife(ctx, dir, 0, srcData, env, opt.Some(backupURL), defects, opt.Some(srcSeed), ctl0, opt.Some(t0), true)
 	if err != nil {
 		return 0, err

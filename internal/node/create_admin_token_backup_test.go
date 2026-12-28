@@ -435,7 +435,7 @@ func TestCreateAdminTokenRetainsClosedSegmentsAfterWonTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	won.Histories = nil
-	rs := backup.NewRecordStore(recordFile{fs: fsys, dir: dir})
+	rs := backup.NewRecordStore(backup.NewFileRecord(fsys, dir))
 	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
 		*rec = won
 		return nil
@@ -456,7 +456,7 @@ func TestCreateAdminTokenRetainsClosedSegmentsAfterWonTakeover(t *testing.T) {
 			t.Fatalf("closed WAL segment %s was reclaimed: before=%v after=%v", seg, beforeSegs, afterSegs)
 		}
 	}
-	rec, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).Get()
+	rec, err := backup.NewRecordStore(backup.NewFileRecord(fsys, dir)).Get()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +497,7 @@ func TestCreateAdminTokenWithoutBackupReclaimsClosedSegments(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				rs := backup.NewRecordStore(recordFile{fs: fsys, dir: dir})
+				rs := backup.NewRecordStore(backup.NewFileRecord(fsys, dir))
 				if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
 					rec.Source = opt.Some(backupfmt.BackupSource{
 						DestinationID: destID,
@@ -548,7 +548,7 @@ func TestServerWithoutBackupReclaimsClosedSegmentsOfABackedUpDirectory(t *testin
 			"INSERT INTO t (id) VALUES (3)",
 		)
 		closeWithDestinationDown(t, n1, store, &logs)
-		has, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).HasDestination()
+		has, err := backup.NewRecordStore(backup.NewFileRecord(fsys, dir)).HasDestination()
 		if err != nil || !has {
 			t.Fatalf("HasDestination() = (%t, %v), want (true, nil)", has, err)
 		}

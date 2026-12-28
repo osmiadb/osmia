@@ -256,6 +256,12 @@ func TestBackupDestinationOwnership(t *testing.T) {
 				if !hasEvent(p.stdoutLines(), "startup_failed") {
 					t.Fatalf("expected startup_failed event on IgnoreIfNoneMatch rejection, got %v", p.stdoutLines())
 				}
+				if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+					t.Fatalf("data dir not empty after IgnoreIfNoneMatch refusal: entries=%v err=%v", entries, err)
+				}
+				if slices.Contains(srv.Keys(), "pref/log/00000000000000000001") {
+					t.Fatalf("log/1 created on IgnoreIfNoneMatch destination: keys=%v", srv.Keys())
+				}
 			}
 		})
 	}
@@ -264,7 +270,8 @@ func TestBackupDestinationOwnership(t *testing.T) {
 		srv := s3fake.New(s3fake.Options{Bucket: "m30-bkt", ConditionalMode: s3fake.Conditional412})
 		defer srv.Close()
 		seedS3Object(t, srv, "pref/marker", encodeTestMarkerEnvelope(foreignID(), clock.Real{}.Now().UnixNano()))
-		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", t.TempDir(), "--backup-url", "s3://m30-bkt/pref"}, s3Env(srv, false))
+		dir := t.TempDir()
+		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "s3://m30-bkt/pref"}, s3Env(srv, false))
 		code := p.wait(t)
 		if code != 3 {
 			t.Fatalf("exit code = %d, want 3", code)
@@ -272,9 +279,17 @@ func TestBackupDestinationOwnership(t *testing.T) {
 		if !hasEvent(p.stdoutLines(), "backup_destination_in_use") {
 			t.Fatalf("expected backup_destination_in_use log event, got %v", p.stdoutLines())
 		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("data dir not empty after old-format refusal: entries=%v err=%v", entries, err)
+		}
 	})
 
 	t.Run("s3_quiesce_unreachable_then_old_format_C04", func(t *testing.T) {
+		dataDir := t.TempDir()
+		initS := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dataDir, "--quiesce"}, nil))
+		if code := initS.stop(t); code != 0 {
+			t.Fatalf("init server exit = %d, want 0", code)
+		}
 		srv := s3fake.New(s3fake.Options{Bucket: "m30-bkt", ConditionalMode: s3fake.Conditional412})
 		defer srv.Close()
 		srv.SetFault(func(r *http.Request) s3fake.FaultAction {
@@ -283,7 +298,7 @@ func TestBackupDestinationOwnership(t *testing.T) {
 			}
 			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
 		})
-		s, _ := startBackupServer(t, t.TempDir(), "s3://m30-bkt/c04", []string{"--quiesce"}, s3Env(srv, false), false)
+		s, _ := startBackupServer(t, dataDir, "s3://m30-bkt/c04", []string{"--quiesce"}, s3Env(srv, false), false)
 		eventually(t, "backup_failing logged at unreachable boot", func() bool {
 			return hasEvent(s.p.logLines(), "backup_failing")
 		})
@@ -315,6 +330,11 @@ func TestBackupDestinationOwnership(t *testing.T) {
 		if len(foreignFiles) == 0 {
 			t.Fatal("foreign backup directory is empty")
 		}
+		dataDir := t.TempDir()
+		initS := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dataDir, "--quiesce"}, nil))
+		if code := initS.stop(t); code != 0 {
+			t.Fatalf("init server exit = %d, want 0", code)
+		}
 		srv := s3fake.New(s3fake.Options{Bucket: "m30-bkt", ConditionalMode: s3fake.Conditional412})
 		defer srv.Close()
 		srv.SetFault(func(r *http.Request) s3fake.FaultAction {
@@ -323,7 +343,7 @@ func TestBackupDestinationOwnership(t *testing.T) {
 			}
 			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
 		})
-		s, _ := startBackupServer(t, t.TempDir(), "s3://m30-bkt/flog", []string{"--quiesce"}, s3Env(srv, false), false)
+		s, _ := startBackupServer(t, dataDir, "s3://m30-bkt/flog", []string{"--quiesce"}, s3Env(srv, false), false)
 		eventually(t, "backup_failing logged at unreachable boot", func() bool {
 			return hasEvent(s.p.logLines(), "backup_failing")
 		})
@@ -352,12 +372,16 @@ func TestBackupDestinationOwnership(t *testing.T) {
 		if code := s.stop(t); code != 0 {
 			t.Fatalf("first server exit = %d, want 0", code)
 		}
-		p2 := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", t.TempDir(), "--backup-url", "file://" + bdir}, nil)
+		dir2 := t.TempDir()
+		p2 := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir2, "--backup-url", "file://" + bdir}, nil)
 		if code := p2.wait(t); code != 3 {
 			t.Fatalf("second DB exit = %d, want 3", code)
 		}
 		if !hasEvent(p2.stdoutLines(), "backup_destination_in_use") {
 			t.Fatalf("expected backup_destination_in_use event, got %v", p2.stdoutLines())
+		}
+		if entries, err := os.ReadDir(dir2); err != nil || len(entries) != 0 {
+			t.Fatalf("data dir not empty after foreign refusal: entries=%v err=%v", entries, err)
 		}
 	})
 

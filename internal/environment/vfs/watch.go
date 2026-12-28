@@ -226,7 +226,8 @@ func (w *Watch) List(name string) ([]string, error) { return w.fs.List(name) }
 
 func (w *Watch) Stat(name string) (fs.FileInfo, error) { return w.fs.Stat(name) }
 
-func (w *Watch) Lock(name string) (io.Closer, error) { return w.fs.Lock(name) }
+func (w *Watch) Lock(name string) (io.Closer, error)    { return w.fs.Lock(name) }
+func (w *Watch) LockDir(name string) (io.Closer, error) { return w.fs.LockDir(name) }
 
 func (w *Watch) LockExisting(name string) (io.Closer, error) { return w.fs.LockExisting(name) }
 

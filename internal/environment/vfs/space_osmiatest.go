@@ -637,6 +637,10 @@ func (s *SpaceFS) lockAndRecord(name string, fn func(string) (io.Closer, error))
 	return c, nil
 }
 
+func (s *SpaceFS) LockDir(name string) (io.Closer, error) {
+	return s.fs.LockDir(name)
+}
+
 func (s *SpaceFS) Statfs(name string) (DiskSpace, error) {
 	return s.statfsWith(filepath.Clean(name), func() (DiskSpace, error) {
 		return s.fs.Statfs(name)

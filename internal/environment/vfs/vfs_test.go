@@ -523,3 +523,42 @@ func TestMemCloneConcurrentIsolation(t *testing.T) {
 		t.Errorf("base /d/shared = %q, want %q", got, "initial-payload-0123456789")
 	}
 }
+
+func TestLockDir(t *testing.T) {
+	eachDisk(t, func(t *testing.T, fsys vfs.FS, dir string) {
+		missing := filepath.Join(dir, "missing")
+		if _, err := fsys.LockDir(missing); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("LockDir(missing) = %v, want ErrNotExist", err)
+		}
+		if _, err := fsys.Stat(missing); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("LockDir created missing dir: %v", err)
+		}
+
+		filePath := filepath.Join(dir, "plain")
+		f, err := fsys.Create(filePath)
+		must(t, err)
+		must(t, f.Close())
+		if _, err := fsys.LockDir(filePath); err == nil {
+			t.Fatal("LockDir succeeded on regular file")
+		}
+
+		empty := filepath.Join(dir, "empty")
+		must(t, fsys.Mkdir(empty))
+		lk, err := fsys.LockDir(empty)
+		if err != nil {
+			t.Fatalf("first LockDir: %v", err)
+		}
+		if _, err := fsys.LockDir(empty); err == nil {
+			t.Fatal("second concurrent LockDir succeeded")
+		}
+		if names, err := fsys.List(empty); err != nil || len(names) != 0 {
+			t.Fatalf("LockDir left files in %s: %v (err=%v)", empty, names, err)
+		}
+		must(t, lk.Close())
+		lk2, err := fsys.LockDir(empty)
+		if err != nil {
+			t.Fatalf("LockDir after Close: %v", err)
+		}
+		must(t, lk2.Close())
+	})
+}

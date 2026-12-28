@@ -18,12 +18,14 @@ import (
 )
 
 type countingDir struct {
-	mu      sync.Mutex
-	data    []byte
-	loads   int
-	saves   int
-	loadErr error
-	saveErr error
+	mu        sync.Mutex
+	data      []byte
+	loads     int
+	saves     int
+	removes   int
+	loadErr   error
+	saveErr   error
+	removeErr error
 }
 
 func (d *countingDir) Path() string { return "/data/backup-state" }
@@ -49,6 +51,17 @@ func (d *countingDir) Save(data []byte) error {
 	}
 	d.saves++
 	d.data = bytes.Clone(data)
+	return nil
+}
+
+func (d *countingDir) Remove() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.removeErr != nil {
+		return d.removeErr
+	}
+	d.removes++
+	d.data = nil
 	return nil
 }
 
@@ -904,4 +917,48 @@ func TestRecordStoreHasDestination(t *testing.T) {
 			t.Fatalf("HasDestination() = (%t, %v), want (true, nil)", has, err)
 		}
 	})
+}
+
+func TestRecordStoreRemoveOnEmptyAndHasOpenStart(t *testing.T) {
+	d := &countingDir{}
+	rs := NewRecordStore(d)
+	if has, err := rs.HasOpenStart(); err != nil || has {
+		t.Fatalf("empty HasOpenStart = (%v, %v), want (false, nil)", has, err)
+	}
+	own := identity(t, 1, 1, 1)
+	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+		rec.Histories = []backupfmt.LocalHistory{
+			{URL: "test://a", State: backupfmt.OpenStart{Identity: own, SentItemIDs: []backupfmt.ItemID{itemID(t, 1)}}},
+			{URL: "test://b", State: backupfmt.OpenStart{Identity: own, SentItemIDs: []backupfmt.ItemID{itemID(t, 2)}}},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := rs.HasOpenStart(); err != nil || !has {
+		t.Fatalf("HasOpenStart with two opens = (%v, %v), want (true, nil)", has, err)
+	}
+	// Removing one URL leaves the other open start on disk without calling Remove.
+	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+		rec.Histories = withoutOpenStart(rec.Histories, "test://a")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d.removes != 0 || d.data == nil {
+		t.Fatalf("unexpected remove while url b remained: removes=%d data=%v", d.removes, d.data != nil)
+	}
+	// Removing the last open start calls Remove and clears the record.
+	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+		rec.Histories = withoutOpenStart(rec.Histories, "test://b")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d.removes != 1 || d.data != nil {
+		t.Fatalf("after emptying record: removes=%d dataNil=%v, want 1 and true", d.removes, d.data == nil)
+	}
+	if has, err := rs.HasOpenStart(); err != nil || has {
+		t.Fatalf("HasOpenStart after emptying = (%v, %v), want (false, nil)", has, err)
+	}
 }

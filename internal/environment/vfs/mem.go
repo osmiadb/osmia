@@ -374,6 +374,26 @@ func (m *Mem) lock(name string, mode lockMode) (io.Closer, error) {
 	return &memLock{m: m, n: n, path: p}, nil
 }
 
+// LockDir takes an exclusive lock on the existing directory at name.
+func (m *Mem) LockDir(name string) (io.Closer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := clean(name)
+	n, err := m.walk(p)
+	switch {
+	case err != nil:
+	case !n.dir:
+		err = syscall.ENOTDIR
+	case m.locked[n]:
+		err = syscall.EWOULDBLOCK
+	}
+	if err != nil {
+		return nil, pathError("lockdir", name, err)
+	}
+	m.locked[n] = true
+	return &memLock{m: m, n: n, path: p}, nil
+}
+
 // Statfs returns the space of the disk. Total is the largest uint64, because
 // Mem has no limit of size.
 func (m *Mem) Statfs(name string) (DiskSpace, error) {

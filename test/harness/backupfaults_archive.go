@@ -58,7 +58,11 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	defer func() { _ = ctl.close() }()
 
 	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	p, err := startBackupServerLife(ctx, dir, 0, filepath.Join(dir, "data"), env, opt.Some(backupURL), defects, opt.None[uint64](), ctl, opt.Some(t0), true)
+	dataDir := filepath.Join(dir, "data")
+	if err := initExistingBackupDataDir(ctx, dir, dataDir, defects, opt.None[uint64](), t0); err != nil {
+		return 0, err
+	}
+	p, err := startBackupServerLife(ctx, dir, 0, dataDir, env, opt.Some(backupURL), defects, opt.None[uint64](), ctl, opt.Some(t0), true)
 	if err != nil {
 		return 0, err
 	}
@@ -736,10 +740,24 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 0, errors.Join(errors.New("node 1 log/1 missing before contention boot"), serr)
 	}
 
-	// Boot a second database against the same destination, forcing its initial
-	// GET log/1 to miss once so PutExclusive (If-None-Match: *) hits 412.
-	srv.ClearRequests()
-	env2 := isolatedS3Env(srv)
+	// Boot a second database against a destination holding only node 1's log/1
+	// (no log/2 yet), forcing its initial GET log/1 to miss once so
+	// PutExclusiveOnce (If-None-Match: *) hits 412.
+	raceSrv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: condMode})
+	defer raceSrv.Close()
+	if err := seedS3RawObject(ctx, raceSrv, log1Key, origLog1); err != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	raceSrv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
+			if missedMarkerGet.CompareAndSwap(false, true) {
+				return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
+			}
+		}
+		return s3fake.FaultAction{}
+	})
+	env2 := isolatedS3Env(raceSrv)
 	env2["AWS_ACCESS_KEY_ID"] = secondAccessKey
 	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env2, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
 	if err != nil {
@@ -757,9 +775,9 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 0, errors.Join(waitErr, serr)
 	}
 	stdout2 := p2.stdout()
-	afterLog1, hasAfter := srv.RawObject(log1Key)
+	afterLog1, hasAfter := raceSrv.RawObject(log1Key)
 	var sawCondConflict bool
-	for _, rq := range srv.Requests() {
+	for _, rq := range raceSrv.Requests() {
 		if rq.Method == http.MethodPut && rq.Key == log1Key && rq.IfNoneMatch == "*" && rq.Status == wantStatus {
 			sawCondConflict = true
 			break
@@ -799,6 +817,22 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 1, nil
 	}
 	return 0, nil
+}
+
+func seedS3RawObject(ctx context.Context, srv *s3fake.Server, key string, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, srv.URL()+"/"+srv.Bucket()+"/"+key, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("seed %s status = %d, want 200", key, resp.StatusCode)
+	}
+	return nil
 }
 
 func tornKeyRecovered(srv *s3fake.Server, key string) bool {

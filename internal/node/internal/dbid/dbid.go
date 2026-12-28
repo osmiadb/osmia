@@ -36,11 +36,30 @@ type View interface {
 	Close() error
 }
 
-// Committer supplies the Meta leader and apply-wait callbacks used when
-// persisting a newly generated DatabaseHistory.
+// Committer supplies the identity source, Meta leader, and apply-wait
+// callbacks used when persisting a new DatabaseHistory.
 type Committer struct {
+	// NewID returns the identity for a database that has none in Meta.
+	NewID     func(ctx context.Context) (ids.DatabaseHistory, error)
 	Leading   func() (shardcommit.Leader, error)
 	Committed func(ctx context.Context, ans commitrequest.Answer) error
+}
+
+// Random returns a new random DatabaseHistory with history number 1.
+func Random(context.Context) (ids.DatabaseHistory, error) {
+	dbID, err := ids.NewDatabaseID(rand.Reader)
+	if err != nil {
+		return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
+	}
+	histID, err := ids.NewHistoryID(rand.Reader)
+	if err != nil {
+		return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
+	}
+	id, err := ids.NewDatabaseHistory(dbID, 1, histID)
+	if err != nil {
+		return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
+	}
+	return id, nil
 }
 
 // Store holds the DatabaseHistory once loaded or initialized on Meta. Every
@@ -62,9 +81,8 @@ func (s *Store) Get() opt.Val[ids.DatabaseHistory] {
 }
 
 // LoadOrInit reads keyspace.DatabaseIdKey from view (always closing view), or
-// generates and commits a new random DatabaseHistory (new database ID, history
-// number 1, and new history ID) via committer when absent, and stores the
-// resulting identity for subsequent Get calls.
+// obtains and commits a new DatabaseHistory via committer.NewID and committer
+// when absent, and stores the resulting identity for subsequent Get calls.
 func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) (ids.DatabaseHistory, error) {
 	key := keyspace.DatabaseIdKey()
 	val, found, gerr := view.Get(key)
@@ -82,16 +100,15 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode database history from meta: %w", err))
 		}
 	} else {
-		dbID, err := ids.NewDatabaseID(rand.Reader)
-		if err != nil {
-			return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
+		if committer.NewID == nil {
+			return ids.DatabaseHistory{}, errors.New("create initial database history: identity source is nil")
 		}
-		histID, err := ids.NewHistoryID(rand.Reader)
+		var err error
+		id, err = committer.NewID(ctx)
 		if err != nil {
-			return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
+			return ids.DatabaseHistory{}, err
 		}
-		id, err = ids.NewDatabaseHistory(dbID, 1, histID)
-		if err != nil {
+		if err := id.Validate(); err != nil {
 			return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
 		}
 		raw := id.Bytes()

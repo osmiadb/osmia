@@ -126,6 +126,11 @@ var fixedSeeds = []Seed{
 	// failed, and its resend got its own first response replayed. The resend
 	// sent no marker, so the check did not tie the commit to it.
 	14564343830398365475,
+	// OP-4 during backup_destination faults: RESUME BACKGROUND on Meta woke
+	// Data Shard workers before catalog sync replicated control_state, and
+	// Data Shard executors checked Meta's background_paused instead of their
+	// own commit snapshot.
+	13847116774120166211,
 }
 
 // FixedSeeds returns the fixed seeds, in the order of the list.

@@ -20,8 +20,11 @@
 //     Adjudicator entry Ticket and the per-shard sync gate are released, and
 //     cannot fail an already-committed catalog sync.
 //   - Reset drops deltas up to the installed Meta snapshot version and raises
-//     baseVersion, schedules, and drops to that version so lagging Data Shards
-//     catch up via catalog.Diff.
+//     baseVersion, schedules, drops, and controlState to that version so
+//     lagging Data Shards catch up via catalog.Diff.
+//   - RecordDelta tracks controlState alongside schedules and drops; New seeds
+//     controlState from BaseVersion so lagging Data Shards catch up on
+//     ControlState autonomously after restart or leader takeover.
 //   - MetaAdjudicator serializes catalog-changing commits and Alone runs on
 //     Meta through ddlGate, waiting for every Data Shard to apply V_k before
 //     Meta commits V_{k+1}.
@@ -164,13 +167,20 @@ type Syncer struct {
 	// at or after it: the retirement pass catches every Data Shard up to this
 	// version so dropped data is removed without waiting for a later request.
 	drops logentry.LSN
+	// controlState is the last catalog version that modified ControlState
+	// (0x23), or a version at or after it (initialized to BaseVersion): the
+	// retirement pass catches every Data Shard up to this version so
+	// pause/resume changes propagate even if a caller cancels after Meta
+	// commits.
+	controlState logentry.LSN
 }
 
 // DeltaEffects summarizes which background sync passes a recorded Meta catalog
 // delta must wake after Meta applies the entry.
 type DeltaEffects struct {
-	Schedules bool
-	Drops     bool
+	Schedules    bool
+	Drops        bool
+	ControlState bool
 }
 
 // New constructs a Syncer rooted at cfg.BaseVersion.
@@ -192,6 +202,7 @@ func New(cfg Config) *Syncer {
 		consumersReady:  cfg.ConsumersReady,
 		onDroppedTables: cfg.OnDroppedTables,
 		baseVersion:     cfg.BaseVersion,
+		controlState:    cfg.BaseVersion,
 	}
 }
 
@@ -218,6 +229,7 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutatio
 				})
 				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
 					effects.Schedules = true
+					effects.ControlState = true
 				}
 				put, err := putsSchedule(m)
 				if err != nil {
@@ -228,6 +240,10 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutatio
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
+				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
+					effects.Schedules = true
+					effects.ControlState = true
+				}
 				drop, err := s.droppedObject(m.Key)
 				if err != nil {
 					return DeltaEffects{}, err
@@ -256,6 +272,9 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutatio
 	}
 	if effects.Drops {
 		s.drops = max(s.drops, version)
+	}
+	if effects.ControlState {
+		s.controlState = max(s.controlState, version)
 	}
 	return effects, nil
 }
@@ -299,6 +318,14 @@ func (s *Syncer) DropVersion() logentry.LSN {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.drops
+}
+
+// ControlStateVersion returns the catalog version that every Data Shard needs
+// to apply ControlState (0x23) changes from Meta.
+func (s *Syncer) ControlStateVersion() logentry.LSN {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.controlState
 }
 
 func (s *Syncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
@@ -353,6 +380,7 @@ func (s *Syncer) Reset(version logentry.LSN) {
 	s.baseVersion = version
 	s.schedules = max(s.schedules, version)
 	s.drops = max(s.drops, version)
+	s.controlState = max(s.controlState, version)
 }
 
 // LagVersions returns the number of committed Meta catalog versions after

@@ -170,6 +170,9 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 		return ChunkNotLeader{}, nil
 	}
 	paused, err := c.IsBackgroundPaused(ctx)
+	if err == nil && !paused {
+		paused, err = c.IsShardBackgroundPaused(ctx, shardID)
+	}
 	if err != nil {
 		return classifyChunkError(err, maxRows)
 	}
@@ -220,6 +223,13 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	if err != nil {
 		return classifyChunkError(err, maxRows)
+	}
+	ctrl, err := catalog.Get(s.Get).ControlState()
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
+		return ChunkBackgroundPaused{}, s.Close()
 	}
 
 	catReader := s.Catalog().Reader(s.Get)

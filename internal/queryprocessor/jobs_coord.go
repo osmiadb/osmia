@@ -162,8 +162,18 @@ func (c *JobCoordinator) IsDiskFull() bool {
 
 // IsBackgroundPaused reports whether ControlState.BackgroundPaused is set on
 // the Meta Shard's locally applied state without opening a foreground snapshot.
-func (c *JobCoordinator) IsBackgroundPaused(_ context.Context) (paused bool, retErr error) {
-	v, err := c.meta.storage.View()
+func (c *JobCoordinator) IsBackgroundPaused(ctx context.Context) (paused bool, retErr error) {
+	return c.IsShardBackgroundPaused(ctx, shardmap.MetaID)
+}
+
+// IsShardBackgroundPaused reports whether ControlState.BackgroundPaused is set
+// on shardID's locally applied state without opening a foreground snapshot.
+func (c *JobCoordinator) IsShardBackgroundPaused(_ context.Context, shardID ids.ShardID) (paused bool, retErr error) {
+	p, ok := c.processorFor(shardID)
+	if !ok {
+		return false, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+	}
+	v, err := p.storage.View()
 	if err != nil {
 		return false, snapshots.StateStopped()
 	}
@@ -903,6 +913,15 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 		if ctrl.BackgroundPaused {
 			return opt.None[int](), nil
 		}
+		if shardID != shardmap.MetaID {
+			shardPaused, perr := c.IsShardBackgroundPaused(ctx, shardID)
+			if perr != nil {
+				return opt.None[int](), perr
+			}
+			if shardPaused {
+				return opt.None[int](), nil
+			}
+		}
 		type orphanCursor struct {
 			key       []byte
 			activeKey []byte
@@ -979,6 +998,15 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			return opt.None[int](), err
 		}
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
+		// Reading ControlState through tx adds ControlStateKey to req.Reads so
+		// a concurrent pause aborts commitCatalog instead of rebuilding in place.
+		ctrl, err = catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+		if err != nil {
+			return opt.None[int](), abort(tx, err)
+		}
+		if ctrl.BackgroundPaused {
+			return opt.None[int](), tx.Close()
+		}
 		deleted := 0
 		for _, k := range orphanProg {
 			if _, _, gerr := tx.Get(nil, k); gerr != nil {

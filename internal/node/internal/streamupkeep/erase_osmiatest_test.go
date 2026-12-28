@@ -10,16 +10,19 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
@@ -63,17 +66,18 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:         clk,
-			Executor:      ex,
-			DataShards:    []Shard{sh},
-			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
-			WakeRoom:      func(outbox.Room) {},
-			WakeUpkeep:    func() {},
-			WakeEmit:      func(ids.ShardID) {},
-			SyncSchedules: func(context.Context) error { return nil },
-			SyncDrops:     func(context.Context, ids.ShardID) error { return nil },
-			Checkpoint:    func() error { return nil },
-			UptimeWake:    func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
+			Clock:            clk,
+			Executor:         ex,
+			DataShards:       []Shard{sh},
+			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
+			WakeRoom:         func(outbox.Room) {},
+			WakeUpkeep:       func() {},
+			WakeEmit:         func(ids.ShardID) {},
+			SyncSchedules:    func(context.Context) error { return nil },
+			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
+			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
+			Checkpoint:       func() error { return nil },
+			UptimeWake:       func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
@@ -113,6 +117,90 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 		want := clk.Now().Add(stream.TailRotateAge)
 		if !quiet || !next.Equal(want) {
 			t.Fatalf("Quiet() = (quiet=%t, next=%v), want (true, %v) after mid-step ScheduleErase", quiet, next, want)
+		}
+	})
+}
+
+func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T) {
+	testport.SetFault(testport.Clock, testport.DropSyncHold, true)
+	t.Cleanup(func() { testport.SetFault(testport.Clock, testport.DropSyncHold, false) })
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		pool := kv.NewPool(kv.PoolOptions{})
+		t.Cleanup(func() { _ = pool.Close() })
+		m, err := statemachine.Open(vfs.NewMem(), "sm", statemachine.Options{
+			Tables:      kv.Options{OnBroken: func(error) {}, Clock: clk, Pool: pool, Executor: ex},
+			Streams:     stream.Options{OnBroken: func(error) {}, Files: pool.Files(), SegmentSize: 1024},
+			Columnar:    columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(error) {}, OnFatalIO: func(error) {}, Files: pool.Files()},
+			CatalogOnly: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		var ctrlCalls, dropCalls atomic.Int32
+		sh := Shard{
+			ID:           "shard_1",
+			IsGlobal:     false,
+			Machine:      m,
+			CommittedLSN: func() logentry.LSN { return 0 },
+			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
+			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			HasLeader:    func() bool { return true },
+			WaitApplied:  func(context.Context) error { return nil },
+		}
+		r := New(Config{
+			Clock:         clk,
+			Executor:      ex,
+			DataShards:    []Shard{sh},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+			WakeRoom:      func(outbox.Room) {},
+			WakeUpkeep:    func() {},
+			WakeEmit:      func(ids.ShardID) {},
+			SyncSchedules: func(context.Context) error { return nil },
+			SyncControlState: func(_ context.Context, shardID ids.ShardID) error {
+				if shardID != sh.ID {
+					t.Errorf("SyncControlState shardID = %q, want %q", shardID, sh.ID)
+				}
+				if ctrlCalls.Add(1) == 1 {
+					return dberr.New(reasons.LeaderUnavailable, "temporary loss of leadership")
+				}
+				return nil
+			},
+			SyncDrops: func(context.Context, ids.ShardID) error {
+				dropCalls.Add(1)
+				return nil
+			},
+			Checkpoint: func() error { return nil },
+			UptimeWake: func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+				return false, nil
+			},
+			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+				return false, nil
+			},
+			DiskFull: nil,
+		})
+		r.Start()
+		t.Cleanup(func() { _ = r.Close() })
+		ex.RunUntilQuiet()
+		if got := ctrlCalls.Load(); got != 1 {
+			t.Fatalf("SyncControlState calls before retry = %d, want 1", got)
+		}
+		if got := dropCalls.Load(); got != 0 {
+			t.Fatalf("SyncDrops calls with drop_sync_hold = %d, want 0", got)
+		}
+		if _, err := clk.Advance(retryInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := ctrlCalls.Load(); got != 2 {
+			t.Fatalf("SyncControlState calls after retry = %d, want 2", got)
+		}
+		if got := dropCalls.Load(); got != 0 {
+			t.Fatalf("SyncDrops calls after retry with drop_sync_hold = %d, want 0", got)
 		}
 	})
 }

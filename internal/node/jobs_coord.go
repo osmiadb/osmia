@@ -36,6 +36,7 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 			return sh != nil && sh.currentAdj() != nil
 		},
 		IsBackgroundPaused:          coord.IsBackgroundPaused,
+		IsShardBackgroundPaused:     coord.IsShardBackgroundPaused,
 		IsDiskFull:                  n.diskMon.IsDiskFull,
 		ForegroundCount:             coord.ForegroundCount,
 		ListActiveMetaDDLJobs:       coord.ListActiveMetaDDLJobs,

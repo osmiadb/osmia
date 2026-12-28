@@ -47,10 +47,11 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	n.tableTTL = r
 	tbl := queryprocessor.TTLTableTarget{TableID: 999, SchemaName: "public", TableName: "spy", HasRowTTL: true}
 	r.Start(tablettl.Config{
-		Now:                n.o.Clock.Now,
-		ShardLeading:       func(shardID ids.ShardID) bool { return true },
-		IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
-		IsDiskFull:         func() bool { return false },
+		Now:                     n.o.Clock.Now,
+		ShardLeading:            func(shardID ids.ShardID) bool { return true },
+		IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+		IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+		IsDiskFull:              func() bool { return false },
 		ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
 			listCalls.Add(1)
 			return []queryprocessor.TTLTableTarget{tbl}, nil
@@ -101,6 +102,17 @@ func TestWakeTableTTLForApply(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		if got := chunkCalls.Load() - baseChunk; got != wantShards {
 			t.Fatalf("meta control wake chunk delta = %d, want %d", got, wantShards)
+		}
+
+		// Catalog sync applying control_state on a data shard wakes that shard.
+		_, chunkCalls = installSpyTableTTL(t, n)
+		baseChunk = chunkCalls.Load()
+		wakeTableTTLForApply(n, n.dataShards[1], logentry.Entry{
+			Mutations: []logentry.Mutation{logentry.TablePut{Key: append([]byte(nil), keys.ControlState.Tag()...)}},
+		}, true)
+		n.o.Executor.RunUntilQuiet()
+		if got := chunkCalls.Load() - baseChunk; got != 1 {
+			t.Fatalf("data shard control_state catalog sync wake chunk delta = %d, want 1", got)
 		}
 
 		// Delete-only TTLOrigin does NOT wake.

@@ -23,6 +23,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{}, nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
+	if err == nil && !paused {
+		paused, err = cfg.IsShardBackgroundPaused(ctx, w.shardID)
+	}
 	if err != nil {
 		if isLeaderLost(err) {
 			if cfg.ShardLeading(w.shardID) {

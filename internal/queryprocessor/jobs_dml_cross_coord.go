@@ -40,6 +40,14 @@ func (c *JobCoordinator) failCrossTenantDMLJob(
 	return failCrossTenantDMLJobWithBarrier(c, ctx, jobID, chunkStopSeq, reason, message, failedTenant, nil)
 }
 
+type crossFailStatus uint8
+
+const (
+	crossFailNotApplied crossFailStatus = iota
+	crossFailBackgroundPaused
+	crossFailApplied
+)
+
 func failCrossTenantDMLJobWithBarrier(
 	c *JobCoordinator,
 	ctx context.Context,
@@ -53,7 +61,7 @@ func failCrossTenantDMLJobWithBarrier(
 	ctx = inflight.WithoutHandle(ctx)
 	var seen logentry.LSN
 	for {
-		newSeq, catVer, applied, err := failCrossTenantDMLJobOnce(c, ctx, jobID, chunkStopSeq, reason, message, failedTenant, seen)
+		newSeq, catVer, status, err := failCrossTenantDMLJobOnce(c, ctx, jobID, chunkStopSeq, reason, message, failedTenant, seen)
 		if cf, isConflict := errors.AsType[conflictError](err); isConflict && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue
@@ -64,8 +72,12 @@ func failCrossTenantDMLJobWithBarrier(
 			}
 			return nil, err
 		}
-		if !applied {
+		switch status {
+		case crossFailBackgroundPaused:
+			return DMLChunkBackgroundPaused{}, nil
+		case crossFailNotApplied:
 			return DMLChunkStopped{}, nil
+		case crossFailApplied:
 		}
 		barrierCtx := ctx
 		if beforeBarrier != nil {
@@ -90,10 +102,10 @@ func failCrossTenantDMLJobOnce(
 	message string,
 	failedTenant opt.Val[jobfmt.JobTenantRef],
 	seen logentry.LSN,
-) (newSeq uint64, catVer logentry.LSN, applied bool, retErr error) {
+) (newSeq uint64, catVer logentry.LSN, status crossFailStatus, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, crossFailNotApplied, err
 	}
 	tx := c.meta.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 	txOpen := true
@@ -102,19 +114,28 @@ func failCrossTenantDMLJobOnce(
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
+	// Reading ControlState through tx adds ControlStateKey to req.Reads so
+	// a concurrent pause aborts commitCatalog instead of rebuilding in place.
+	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	if err != nil {
+		return 0, 0, crossFailNotApplied, err
+	}
+	if ctrl.BackgroundPaused {
+		return 0, 0, crossFailBackgroundPaused, nil
+	}
 	rec, found, err := readMetaJobInTx(tx, jobID)
 	if err != nil || !found {
-		return 0, 0, false, err
+		return 0, 0, crossFailNotApplied, err
 	}
 	if rec.State() != jobfmt.JobStateRunning || rec.StopSeq != chunkStopSeq {
-		return 0, 0, false, nil
+		return 0, 0, crossFailNotApplied, nil
 	}
 	dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec)
 	if !isDML {
-		return 0, 0, false, nil
+		return 0, 0, crossFailNotApplied, nil
 	}
 	if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
-		return 0, 0, false, nil
+		return 0, 0, crossFailNotApplied, nil
 	}
 	newSeq = rec.StopSeq
 	if newSeq < math.MaxUint64 {
@@ -122,16 +143,16 @@ func failCrossTenantDMLJobOnce(
 	}
 	slotTables, serr := dmlSpec.SlotTableIDs()
 	if serr != nil {
-		return 0, 0, false, dberr.Internal(serr)
+		return 0, 0, crossFailNotApplied, dberr.Internal(serr)
 	}
 	tt, err := setCrossTenantDMLReservations(tx, slotTables, jobID, true, newSeq)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, crossFailNotApplied, err
 	}
 	if tt != ids.NoTenantType {
 		sum, serr := sumCrossTenantProgress(c, ctx, tt, jobID)
 		if serr != nil {
-			return 0, 0, false, serr
+			return 0, 0, crossFailNotApplied, serr
 		}
 		if sum > rec.ProcessedRows {
 			rec.ProcessedRows = sum
@@ -153,21 +174,21 @@ func failCrossTenantDMLJobOnce(
 	}
 	encoded, err := jobfmt.EncodeJobRecord(rec)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, crossFailNotApplied, err
 	}
 	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
-		return 0, 0, false, err
+		return 0, 0, crossFailNotApplied, err
 	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: jobID, kind: jobfmt.JobKindDML})
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, crossFailNotApplied, err
 	}
 	ver := s.Catalog().Version()
 	if cr.committed {
 		ver = cr.catalogVersion
 	}
-	return newSeq, ver, true, nil
+	return newSeq, ver, crossFailApplied, nil
 }
 
 // FinalizeCrossTenantDMLJob atomically folds processedRows into Meta 0x06

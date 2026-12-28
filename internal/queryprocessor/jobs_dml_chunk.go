@@ -161,6 +161,9 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return DMLChunkNotLeader{}, nil
 	}
 	paused, err := c.IsBackgroundPaused(ctx)
+	if err == nil && !paused {
+		paused, err = c.IsShardBackgroundPaused(ctx, shardID)
+	}
 	if err != nil {
 		if isLeaderLost(err) {
 			return DMLChunkNotLeader{}, nil
@@ -204,6 +207,13 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
 	}
+	ctrl, cerr := catalog.Get(s.Get).ControlState()
+	if cerr != nil {
+		return nil, errors.Join(cerr, s.Close())
+	}
+	if ctrl.BackgroundPaused {
+		return DMLChunkBackgroundPaused{}, s.Close()
+	}
 	var shared *snapshots.Handle
 	if p.sharedRefs.IsTenantShard() {
 		rawPrePayload, foundPre, gerr := s.Get(payloadKey)
@@ -234,6 +244,13 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		})
 		if err != nil {
 			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+		}
+		ctrl, cerr = catalog.Get(s.Get).ControlState()
+		if cerr != nil {
+			return nil, errors.Join(cerr, s.Close())
+		}
+		if ctrl.BackgroundPaused {
+			return DMLChunkBackgroundPaused{}, s.Close()
 		}
 	}
 	var accum tenantTxAccum
@@ -869,6 +886,15 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 			return nil, serr
 		}
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
+		// Reading ControlState through tx adds ControlStateKey to req.Reads so
+		// a concurrent pause aborts commitCatalog instead of rebuilding in place.
+		ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+		if cerr != nil {
+			return nil, abort(tx, cerr)
+		}
+		if ctrl.BackgroundPaused {
+			return DMLChunkBackgroundPaused{}, tx.Close()
+		}
 		raw, found, gerr := tx.Get(nil, activeKey)
 		if gerr != nil {
 			return nil, abort(tx, gerr)
@@ -915,7 +941,7 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 		if perr := tx.Put(activeKey, encoded); perr != nil {
 			return nil, abort(tx, perr)
 		}
-		_, cerr := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: task.JobID, kind: jobfmt.JobKindDML})
+		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: task.JobID, kind: jobfmt.JobKindDML})
 		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue

@@ -364,6 +364,14 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 			}
 			return n.syncer.SyncShardsTo(ctx, target, n.global.id)
 		},
+		SyncControlState: func(ctx context.Context, shardID ids.ShardID) error {
+			target := n.syncer.ControlStateVersion()
+			sh := n.byID[shardID]
+			if sh == nil || sh.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, shardID)
+		},
 		SyncDrops: func(ctx context.Context, shardID ids.ShardID) error {
 			target := n.syncer.DropVersion()
 			sh := n.byID[shardID]

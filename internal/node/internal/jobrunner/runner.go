@@ -92,15 +92,16 @@ const (
 //
 //exhaustruct:enforce
 type Config struct {
-	SyncAllTo             func(ctx context.Context, version logentry.LSN) error
-	MetaLeading           func() bool
-	ShardLeading          func(shardID ids.ShardID) bool
-	IsBackgroundPaused    func(ctx context.Context) (bool, error)
-	IsDiskFull            func() bool
-	ForegroundCount       func(shardID ids.ShardID) int
-	ListActiveMetaDDLJobs func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
-	ListShardPendingDDL   func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.PendingDDLTask, error)
-	ReadShardProgress     func(ctx context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error)
+	SyncAllTo               func(ctx context.Context, version logentry.LSN) error
+	MetaLeading             func() bool
+	ShardLeading            func(shardID ids.ShardID) bool
+	IsBackgroundPaused      func(ctx context.Context) (bool, error)
+	IsShardBackgroundPaused func(ctx context.Context, shardID ids.ShardID) (bool, error)
+	IsDiskFull              func() bool
+	ForegroundCount         func(shardID ids.ShardID) int
+	ListActiveMetaDDLJobs   func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
+	ListShardPendingDDL     func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.PendingDDLTask, error)
+	ReadShardProgress       func(ctx context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error)
 	// SweepOrphanProgress returns the number of keys that it deleted, or no
 	// value when it did not sweep.
 	SweepOrphanProgress func(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error)

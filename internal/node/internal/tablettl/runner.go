@@ -88,16 +88,17 @@ const (
 //
 //exhaustruct:enforce
 type Config struct {
-	Now                 func() time.Time
-	ShardLeading        func(shardID ids.ShardID) bool
-	IsBackgroundPaused  func(ctx context.Context) (bool, error)
-	IsDiskFull          func() bool
-	ListShardTTLTables  func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.TTLTableTarget, error)
-	ListTTLTableTenants func(ctx context.Context, shardID ids.ShardID, tableID ids.ObjectID, tenantTypeID ids.TenantTypeID) ([]keyspace.Tenant, error)
-	IsTTLTenantFenced   func(ctx context.Context, shardID ids.ShardID, kt keyspace.Tenant) (bool, error)
-	ExecuteTTLChunk     func(ctx context.Context, shardID ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error)
-	ReportRowSkipped    func(ctx context.Context, shardID ids.ShardID, schemaIdent, tableIdent dberr.Ident, reason metrics.TableTTLSkipReason)
-	ReportError         func(ctx context.Context, shardID ids.ShardID, tableID ids.ObjectID, err error)
+	Now                     func() time.Time
+	ShardLeading            func(shardID ids.ShardID) bool
+	IsBackgroundPaused      func(ctx context.Context) (bool, error)
+	IsShardBackgroundPaused func(ctx context.Context, shardID ids.ShardID) (bool, error)
+	IsDiskFull              func() bool
+	ListShardTTLTables      func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.TTLTableTarget, error)
+	ListTTLTableTenants     func(ctx context.Context, shardID ids.ShardID, tableID ids.ObjectID, tenantTypeID ids.TenantTypeID) ([]keyspace.Tenant, error)
+	IsTTLTenantFenced       func(ctx context.Context, shardID ids.ShardID, kt keyspace.Tenant) (bool, error)
+	ExecuteTTLChunk         func(ctx context.Context, shardID ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error)
+	ReportRowSkipped        func(ctx context.Context, shardID ids.ShardID, schemaIdent, tableIdent dberr.Ident, reason metrics.TableTTLSkipReason)
+	ReportError             func(ctx context.Context, shardID ids.ShardID, tableID ids.ObjectID, err error)
 }
 
 type tableState struct {
@@ -464,6 +465,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 	if !testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused) {
 		paused, err := cfg.IsBackgroundPaused(ctx)
+		if err == nil && !paused {
+			paused, err = cfg.IsShardBackgroundPaused(ctx, w.shardID)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return background.Next{}, nil

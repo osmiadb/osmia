@@ -311,6 +311,9 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 	var seen logentry.LSN
 	for {
 		paused, perr := c.IsBackgroundPaused(ctx)
+		if perr == nil && !paused && shardID != shardmap.MetaID {
+			paused, perr = c.IsShardBackgroundPaused(ctx, shardID)
+		}
 		if perr != nil {
 			return 0, false, perr
 		}
@@ -322,14 +325,14 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 			return 0, false, serr
 		}
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
-		if shardID == shardmap.MetaID {
-			ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
-			if cerr != nil {
-				return 0, false, abort(tx, cerr)
-			}
-			if ctrl.BackgroundPaused {
-				return 0, true, tx.Close()
-			}
+		// Reading ControlState through tx adds ControlStateKey to req.Reads so
+		// a concurrent pause aborts commitCatalog instead of rebuilding in place.
+		ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+		if cerr != nil {
+			return 0, false, abort(tx, cerr)
+		}
+		if ctrl.BackgroundPaused {
+			return 0, true, tx.Close()
 		}
 		var n int
 		for _, ref := range jobs {
@@ -382,7 +385,7 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 		if n == 0 {
 			return 0, false, tx.Close()
 		}
-		_, cerr := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
 		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue

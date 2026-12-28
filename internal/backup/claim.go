@@ -33,33 +33,35 @@ func (e *DirInUseError) Error() string {
 
 func (e *DirInUseError) Unwrap() error { return e.Err }
 
-// OpenStartWithoutDestinationError returns the refusal error when a data
-// directory has an open backup start record without a database identity in
-// Meta and is opened without a backup destination.
-func OpenStartWithoutDestinationError() *DestinationError {
-	return &DestinationError{
-		Msg: "backup record has an open start without a database identity; start the server with its backup destination first, or use an empty directory",
-	}
-}
-
-// CheckNoOpenStart returns OpenStartWithoutDestinationError when records
-// contains an open start entry without a database identity in Meta.
-func CheckNoOpenStart(records *RecordStore) error {
-	hasOpen, err := records.HasOpenStart()
+// CheckNoOpenStart refuses, with a DestinationError, to open the data directory
+// dir without a backup destination when records holds an open start and Meta
+// has no database identity.
+func CheckNoOpenStart(records *RecordStore, dir string) error {
+	open, err := records.OpenStartName()
 	if err != nil {
 		return err
 	}
-	if hasOpen {
-		return OpenStartWithoutDestinationError()
+	name, ok := open.Get()
+	if !ok {
+		return nil
 	}
-	return nil
+	return &DestinationError{Msg: fmt.Sprintf("data directory %q has no database yet, and waits for the first record at backup destination %q; start the server with --backup-url %s first, or use an empty data directory",
+		dir, name, ledger.ShellQuote(destinationURL(name)))}
+}
+
+// destinationURL returns the --backup-url value of a destination name.
+func destinationURL(name string) string {
+	if u, ok := objstore.URLOfName(name); ok {
+		return u
+	}
+	return name
 }
 
 // NewIdentityWithoutDestination returns the identity that newID makes for a
 // database that starts without a backup destination. It holds the claim lock of
 // dir while it checks the record and calls newID, so no Claim on dir runs in
 // between. It returns DirInUseError when another process holds the lock, and
-// OpenStartWithoutDestinationError when the record holds an open start.
+// the error of CheckNoOpenStart when the record holds an open start.
 func NewIdentityWithoutDestination(fsys vfs.FS, dir string, newID func() (ids.DatabaseHistory, error)) (id ids.DatabaseHistory, retErr error) {
 	lock, err := lockDataDir(fsys, dir)
 	if err != nil {
@@ -70,7 +72,7 @@ func NewIdentityWithoutDestination(fsys vfs.FS, dir string, newID func() (ids.Da
 			retErr = errors.Join(retErr, fmt.Errorf("unlock data directory %s: %w", dir, cerr))
 		}
 	}()
-	if err := CheckNoOpenStart(NewRecordStore(NewFileRecord(fsys, dir))); err != nil {
+	if err := CheckNoOpenStart(NewRecordStore(NewFileRecord(fsys, dir)), dir); err != nil {
 		return ids.DatabaseHistory{}, err
 	}
 	return newID()
@@ -120,7 +122,7 @@ func Claim(ctx context.Context, cfg ClaimConfig) (id ids.DatabaseHistory, retErr
 		if err == nil || (ctx.Err() != nil && errors.Is(err, ctx.Err())) || localFailure(err) {
 			return err
 		}
-		return wrapClaimError(ctx, cfg.Logger, err)
+		return wrapClaimError(ctx, cfg.Logger, cfg.URL, cfg.Dir, err)
 	}
 
 	var created []string
@@ -209,11 +211,18 @@ func isDirBusy(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
 
-func wrapClaimError(ctx context.Context, logger *logging.Logger, err error) error {
-	const (
-		recoverHint = "; run osmia restore with this --data-dir to recover that database, or set --backup-url to a destination with no backup"
-		newDestHint = "; set --backup-url to a destination with no backup"
-	)
+func wrapClaimError(ctx context.Context, logger *logging.Logger, name, dir string, err error) error {
+	const newDestHint = "; set --backup-url to a destination with no backup"
+	// holds is the refusal of a destination that has the backup of a database.
+	// Nothing was made in dir, so both commands run on it as it is.
+	holds := func(id ids.DatabaseID) string {
+		url, data := ledger.ShellQuote(destinationURL(name)), ledger.ShellQuote(dir)
+		return fmt.Sprintf("data directory %q has no database, but backup destination %q already holds database %s"+
+			" To restore that database into this directory: osmia restore --from %s --data-dir %s"+
+			" To make the restored directory take over this backup destination afterwards: osmia takeover --to %s --data-dir %s"+
+			" To make a new database instead: specify a new --backup-url that has no backup",
+			dir, name, id, url, data, url, data)
+	}
 	if errors.Is(err, objstore.ErrConditionalCreateUnsupported) {
 		return &DestinationError{
 			Msg: "backup destination does not support conditional create (If-None-Match: *)" + newDestHint + " that supports conditional create",
@@ -230,19 +239,19 @@ func wrapClaimError(ctx context.Context, logger *logging.Logger, err error) erro
 		if logger != nil {
 			logger.Log(ctx, events.BackupDestinationInUse(dberr.Sprintf("unknown"), dberr.Sprintf("%s", dberr.IdentOf(e.Owner))))
 		}
-		return &DestinationError{Msg: e.Error() + recoverHint, Err: err}
+		return &DestinationError{Msg: holds(e.Owner), Err: err}
 	}
 	if e, ok := errors.AsType[*ledger.OtherBranchError](err); ok {
 		if logger != nil {
 			logger.Log(ctx, events.BackupDestinationInUse(dberr.Sprintf("unknown"), dberr.Sprintf("%s", dberr.IdentOf(e.Found.DatabaseID()))))
 		}
-		return &DestinationError{Msg: e.Error() + recoverHint, Err: err}
+		return &DestinationError{Msg: holds(e.Found.DatabaseID()), Err: err}
 	}
 	if e, ok := errors.AsType[*ledger.SupersededError](err); ok {
 		if logger != nil {
 			logger.Log(ctx, events.BackupDestinationInUse(dberr.Sprintf("unknown"), dberr.Sprintf("%s", dberr.IdentOf(e.Found.DatabaseID()))))
 		}
-		return &DestinationError{Msg: e.Error() + recoverHint, Err: err}
+		return &DestinationError{Msg: holds(e.Found.DatabaseID()), Err: err}
 	}
 	if _, ok := errors.AsType[*ledger.MissingFirstItemError](err); ok {
 		if logger != nil {

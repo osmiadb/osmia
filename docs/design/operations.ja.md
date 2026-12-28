@@ -227,6 +227,25 @@
 バックアップの送り先を理由に起動を断るとき、サーバーは理由を `startup_failed` の `error` に書く。直し方のコマンドがあれば、そのまま打てる形で必ず書く。ほかの文面は変わることがある。下の例は、読みやすいように改行している。実際の `error` は 1 行であり、改行は空白 1 つになる。`stderr` には書かない。
 
 ```text
+# 空のディレクトリで、送り先にもうバックアップがある
+data directory "/var/lib/osmia/data" has no database, but backup destination "s3://my-bucket/prod" already holds database 019412a4-7c1b-7000-8000-112233445566
+  To restore that database into this directory: osmia restore --from 's3://my-bucket/prod' --data-dir '/var/lib/osmia/data'
+  To make the restored directory take over this backup destination afterwards: osmia takeover --to 's3://my-bucket/prod' --data-dir '/var/lib/osmia/data'
+  To make a new database instead: specify a new --backup-url that has no backup
+
+# 空のディレクトリで、送り先に届かない
+data directory "/var/lib/osmia/data" has no database, and backup destination "s3://my-bucket/prod" did not answer, so it is unknown whether a backup exists there: <cause>
+
+# 空のディレクトリで、送り先のバックアップの最初の記録だけが消えている
+data directory "/var/lib/osmia/data" has no database, but backup destination "s3://my-bucket/prod" holds records of a backup of database 019412a4-7c1b-7000-8000-112233445566 whose first record is gone; that backup cannot be restored; to make a new database, specify a new --backup-url that has no backup
+
+# 空のディレクトリで、送り先の最初の記録を作る要求に答えがない
+data directory "/var/lib/osmia/data" has no database yet: backup destination "s3://my-bucket/prod" did not answer whether its first record was made: <cause>
+  To go on from here, start the server again with the same --backup-url
+
+# 最初の記録の答えを待っているディレクトリを、--backup-url を付けずに起動した
+data directory "/var/lib/osmia/data" has no database yet, and waits for the first record at backup destination "s3://my-bucket/prod"; start the server with --backup-url 's3://my-bucket/prod' first, or use an empty data directory
+
 # 復元したディレクトリを、引き継ぐ前に復元元の送り先で起動した（復元したときの歴史が、いまの歴史である）
 this data directory was restored from backup destination "s3://my-bucket/prod", and has not taken it over
   To make THIS data directory the active history there: osmia takeover --to 's3://my-bucket/prod' --data-dir '/var/lib/osmia/data'

@@ -190,7 +190,7 @@ func TestVerifyUnused(t *testing.T) {
 			FS: vfs.OS{}, Dir: dir, Clock: clock.Real{},
 		})
 		destErr, ok := errors.AsType[*DestinationError](err)
-		if !ok || !strings.Contains(destErr.Error(), ownerID.DatabaseID().String()) || !strings.Contains(destErr.Error(), "osmia restore") || !strings.Contains(destErr.Error(), "--backup-url") {
+		if !ok || !strings.Contains(destErr.Error(), ownerID.DatabaseID().String()) || !strings.Contains(destErr.Error(), "osmia restore --from '") || !strings.Contains(destErr.Error(), "osmia takeover --to '") || !strings.Contains(destErr.Error(), "--data-dir '"+dir+"'") || !strings.Contains(destErr.Error(), "--backup-url") {
 			t.Fatalf("foreign Claim = %v, want *DestinationError with DB ID %s, osmia restore, and --backup-url", err, ownerID.DatabaseID())
 		}
 		assertDirNames(t, vfs.OS{}, dir, "lost+found")
@@ -356,9 +356,9 @@ func TestClaimLostAnswerResumesSameIdentityWithoutSettling(t *testing.T) {
 		t.Fatal("first Claim succeeded despite lost put answer and failed read")
 	}
 	assertDirNames(t, vfs.OS{}, dir, RecordFile)
-	hasOpen, err := newClaimRecords(vfs.OS{}, dir).HasOpenStart()
-	if err != nil || !hasOpen {
-		t.Fatalf("HasOpenStart after lost answer = (%v, %v), want (true, nil)", hasOpen, err)
+	hasOpen, err := newClaimRecords(vfs.OS{}, dir).OpenStartName()
+	if err != nil || !hasOpen.IsSome() {
+		t.Fatalf("OpenStartName after lost answer = (%v, %v), want (true, nil)", hasOpen, err)
 	}
 	first := decodeFirstItem(t, mem)
 
@@ -375,8 +375,8 @@ func TestClaimLostAnswerResumesSameIdentityWithoutSettling(t *testing.T) {
 	if dh != first.Identity {
 		t.Fatalf("resumed identity = %s, want %s", dh, first.Identity)
 	}
-	hasOpen, err = newClaimRecords(vfs.OS{}, dir).HasOpenStart()
-	if err != nil || !hasOpen {
+	hasOpen, err = newClaimRecords(vfs.OS{}, dir).OpenStartName()
+	if err != nil || !hasOpen.IsSome() {
 		t.Fatalf("Claim settled open start before Meta committed: (%v, %v)", hasOpen, err)
 	}
 }

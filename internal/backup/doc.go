@@ -105,8 +105,8 @@
 //     the directory. Only the holder of the lock removes a directory that it
 //     created, so a claim that cannot take the lock removes nothing. Under the
 //     lock, Claim refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
-//     removes any stale backup-state.tmp, refuses any record that already holds
-//     a KnownLog, reads log/1, the legacy marker, and one bounded ListPage over
+//     removes any stale backup-state.tmp, refuses a record that names an earlier
+//     database, reads log/1, the legacy marker, and one bounded ListPage over
 //     log/0000000000 after log/1, probes conditional create before writing
 //     locally, persists a fresh item ID (reusing any open start identity in the
 //     record) durably in <data-dir>/backup-state, sends log/1 at most once and

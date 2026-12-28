@@ -36,12 +36,13 @@ func (e *MissingFirstItemError) Error() string {
 
 var errNoChange = errors.New("backup record unchanged")
 
-// UnidentifiedLogError reports a local record that knows a log while the
+// UnidentifiedLogError reports a local record of an earlier database (a
+// confirmed log, a restore source, a takeover, or a superseded mark) while the
 // database has no identity in Meta. The destination is not read.
 type UnidentifiedLogError struct{}
 
 func (*UnidentifiedLogError) Error() string {
-	return "the data directory has a backup record of a confirmed log, but its database has no identity"
+	return "the data directory has a backup record of an earlier database, but its database has no identity"
 }
 
 // VerifyUnused performs the read-only destination checks (log/1, legacy marker,
@@ -65,16 +66,15 @@ func (l *Ledger) VerifyUnused(ctx context.Context) error {
 // Claim claims an unused destination for a database that has no identity in
 // Meta yet, or continues an open start already recorded in records. The caller
 // must hold the data directory lock from before Claim is called until it
-// returns. Claim refuses any record that already contains a KnownLog, because
-// Meta already had an identity or another server already booted on this
-// directory. Claim never settles the open start; Boot does so after Meta
+// returns. Claim refuses a record that names an earlier database, because Meta
+// already had an identity or another server already booted on this directory. Claim never settles the open start; Boot does so after Meta
 // durably stores the returned identity.
 func (l *Ledger) Claim(ctx context.Context, now time.Time) (ids.DatabaseHistory, error) {
 	rec, err := l.records.Get()
 	if err != nil {
 		return ids.DatabaseHistory{}, err
 	}
-	if hasAnyKnownLog(rec) {
+	if namesEarlierDatabase(rec) {
 		return ids.DatabaseHistory{}, &UnidentifiedLogError{}
 	}
 
@@ -192,11 +192,21 @@ func findMatchingOpenStart(rec backupfmt.BackupRecord, id backupfmt.ItemID) (bac
 	return backupfmt.OpenStart{}, false
 }
 
-func hasAnyKnownLog(rec backupfmt.BackupRecord) bool {
-	return slices.ContainsFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
-		_, isKnown := h.State.(backupfmt.KnownLog)
-		return isKnown
-	})
+// namesEarlierDatabase reports whether rec holds anything that only a data
+// directory with a database writes. An open start alone does not.
+func namesEarlierDatabase(rec backupfmt.BackupRecord) bool {
+	switch rec.Takeover.(type) {
+	case backupfmt.TakeoverNone, nil:
+	case backupfmt.TakeoverSending, backupfmt.TakeoverAsked, backupfmt.TakeoverWon:
+		return true
+	default:
+		panic(fmt.Sprintf("unknown takeover state %T", rec.Takeover))
+	}
+	return rec.Source.IsSome() || rec.Superseded.IsSome() ||
+		slices.ContainsFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
+			_, isKnown := h.State.(backupfmt.KnownLog)
+			return isKnown
+		})
 }
 
 func removeOpenStart(records *RecordStore, url string) error {

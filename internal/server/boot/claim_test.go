@@ -96,7 +96,7 @@ func TestBootAndCreateAdminTokenRefuseOpenStartWithoutBackupURL(t *testing.T) {
 	// Start without --backup-url (no wal/ yet) must refuse and leave only backup-state.
 	d, _ := bootDeps(dir, "", nil)
 	err = Run(t.Context(), d)
-	if _, ok := errors.AsType[*server.StartupError](err); !ok || !strings.Contains(err.Error(), "start the server with its backup destination first") {
+	if _, ok := errors.AsType[*server.StartupError](err); !ok || !strings.Contains(err.Error(), "start the server with --backup-url ") {
 		t.Fatalf("boot.Run without --backup-url = %v, want *server.StartupError mentioning backup destination", err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -105,7 +105,7 @@ func TestBootAndCreateAdminTokenRefuseOpenStartWithoutBackupURL(t *testing.T) {
 	}
 
 	// Offline create-admin-token must also refuse with the same guidance.
-	if _, err := CreateAdminToken(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "start the server with its backup destination first") {
+	if _, err := CreateAdminToken(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "start the server with --backup-url ") {
 		t.Fatalf("CreateAdminToken = %v, want open-start refusal", err)
 	}
 

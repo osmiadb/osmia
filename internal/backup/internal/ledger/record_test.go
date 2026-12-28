@@ -919,11 +919,11 @@ func TestRecordStoreHasDestination(t *testing.T) {
 	})
 }
 
-func TestRecordStoreRemoveOnEmptyAndHasOpenStart(t *testing.T) {
+func TestRecordStoreRemoveOnEmptyAndOpenStartName(t *testing.T) {
 	d := &countingDir{}
 	rs := NewRecordStore(d)
-	if has, err := rs.HasOpenStart(); err != nil || has {
-		t.Fatalf("empty HasOpenStart = (%v, %v), want (false, nil)", has, err)
+	if has, err := rs.OpenStartName(); err != nil || has.IsSome() {
+		t.Fatalf("empty OpenStartName = (%v, %v), want (false, nil)", has, err)
 	}
 	own := identity(t, 1, 1, 1)
 	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
@@ -935,8 +935,8 @@ func TestRecordStoreRemoveOnEmptyAndHasOpenStart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if has, err := rs.HasOpenStart(); err != nil || !has {
-		t.Fatalf("HasOpenStart with two opens = (%v, %v), want (true, nil)", has, err)
+	if has, err := rs.OpenStartName(); err != nil || !has.IsSome() {
+		t.Fatalf("OpenStartName with two opens = (%v, %v), want (true, nil)", has, err)
 	}
 	// Removing one URL leaves the other open start on disk without calling Remove.
 	if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
@@ -958,7 +958,38 @@ func TestRecordStoreRemoveOnEmptyAndHasOpenStart(t *testing.T) {
 	if d.removes != 1 || d.data != nil {
 		t.Fatalf("after emptying record: removes=%d dataNil=%v, want 1 and true", d.removes, d.data == nil)
 	}
-	if has, err := rs.HasOpenStart(); err != nil || has {
-		t.Fatalf("HasOpenStart after emptying = (%v, %v), want (false, nil)", has, err)
+	if has, err := rs.OpenStartName(); err != nil || has.IsSome() {
+		t.Fatalf("OpenStartName after emptying = (%v, %v), want (false, nil)", has, err)
+	}
+}
+
+func TestNamesEarlierDatabase(t *testing.T) {
+	own := identity(t, 1, 2, 2)
+	draft := backupfmt.TakeoverDraft{
+		URL:           `file dir="/b"`,
+		DestinationID: backupfmt.DestinationIDOf(itemID(t, 1)),
+		LastItemIndex: 1,
+		LastItemID:    itemID(t, 1),
+		HistoryID:     own.HistoryID(),
+	}
+	open := backupfmt.LocalHistory{
+		URL:   "test://open",
+		State: backupfmt.OpenStart{Identity: own, SentItemIDs: []backupfmt.ItemID{itemID(t, 1)}},
+	}
+	for name, tc := range map[string]struct {
+		rec  backupfmt.BackupRecord
+		want bool
+	}{
+		"empty":   {backupfmt.BackupRecord{}, false},
+		"open":    {backupfmt.BackupRecord{Histories: []backupfmt.LocalHistory{open}, Takeover: backupfmt.TakeoverNone{}}, false},
+		"source":  {backupfmt.BackupRecord{Source: opt.Some(backupfmt.BackupSource{DatabaseID: own.DatabaseID()})}, true},
+		"mark":    {backupfmt.BackupRecord{Superseded: opt.Some(backupfmt.SupersededMark{Identity: own})}, true},
+		"sending": {backupfmt.BackupRecord{Takeover: backupfmt.TakeoverSending{Draft: draft}}, true},
+		"asked":   {backupfmt.BackupRecord{Takeover: backupfmt.TakeoverAsked{Draft: draft}}, true},
+		"won":     {backupfmt.BackupRecord{Takeover: backupfmt.TakeoverWon{Draft: draft, Identity: own}}, true},
+	} {
+		if got := namesEarlierDatabase(tc.rec); got != tc.want {
+			t.Errorf("%s: namesEarlierDatabase = %t, want %t", name, got, tc.want)
+		}
 	}
 }

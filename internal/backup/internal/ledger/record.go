@@ -96,16 +96,19 @@ func (s *RecordStore) HasDestination() (bool, error) {
 	}
 }
 
-// HasOpenStart reports whether the record contains any open start entry.
-func (s *RecordStore) HasOpenStart() (bool, error) {
+// OpenStartName returns the destination name of the newest open start entry, or
+// none when the record holds no open start.
+func (s *RecordStore) OpenStartName() (opt.Val[string], error) {
 	rec, err := s.Get()
 	if err != nil {
-		return false, err
+		return opt.None[string](), err
 	}
-	return slices.ContainsFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
-		_, isOpen := h.State.(backupfmt.OpenStart)
-		return isOpen
-	}), nil
+	for _, h := range rec.Histories {
+		if _, isOpen := h.State.(backupfmt.OpenStart); isOpen {
+			return opt.Some(h.URL), nil
+		}
+	}
+	return opt.None[string](), nil
 }
 
 // Update calls fn on a deep copy of the record, encodes and durably saves the
@@ -184,7 +187,14 @@ func needsLocalChangeMark(rec backupfmt.BackupRecord) bool {
 
 // isEmptyRecord reports whether rec holds nothing worth keeping in a file.
 func isEmptyRecord(rec backupfmt.BackupRecord) bool {
-	return len(rec.Histories) == 0 && !rec.Source.IsSome() && !rec.Superseded.IsSome()
+	switch rec.Takeover.(type) {
+	case backupfmt.TakeoverNone, nil:
+		return len(rec.Histories) == 0 && !rec.Source.IsSome() && !rec.Superseded.IsSome()
+	case backupfmt.TakeoverSending, backupfmt.TakeoverAsked, backupfmt.TakeoverWon:
+		return false
+	default:
+		panic(fmt.Sprintf("unknown takeover state %T", rec.Takeover))
+	}
 }
 
 // updateMemory applies fn to a deep copy of the record in memory without

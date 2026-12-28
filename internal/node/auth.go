@@ -207,7 +207,7 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 	}
 	records := backup.NewRecordStore(backup.NewFileRecord(fsys, dir))
 	if !hasDB {
-		if err := backup.CheckNoOpenStart(records); err != nil {
+		if err := backup.CheckNoOpenStart(records, dir); err != nil {
 			return "", fmt.Errorf("create admin token: %w", err)
 		}
 	}

@@ -92,7 +92,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 		}
 		if !hasDB {
 			records := backup.NewRecordStore(backup.NewFileRecord(fsys, d.Config.DataDir))
-			if err := backup.CheckNoOpenStart(records); err != nil {
+			if err := backup.CheckNoOpenStart(records, d.Config.DataDir); err != nil {
 				if halt.Fatal(err) {
 					return d.Halt.Stop(ctx, err)
 				}

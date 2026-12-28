@@ -39,7 +39,8 @@
 //     directory saw at each destination. The caller supplies the own
 //     ids.DatabaseHistory to Boot; Claim either reuses the identity of an open
 //     start in the record or generates a new one.
-//   - Claim refuses any record that already contains a KnownLog, and accepts an
+//   - Claim refuses a record that names an earlier database (a KnownLog, a
+//     restore source, a takeover, or a superseded mark), and accepts an
 //     existing log/1 only when its ID belongs to an open start in the record
 //     (from any URL). It never settles the open start; Boot does so after Meta
 //     stores the identity. A losing claim removes only its URL's open start and

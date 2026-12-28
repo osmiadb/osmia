@@ -160,7 +160,7 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 						t.Fatalf("read backup-state before refusals: %v", err)
 					}
 					// Offline create-admin-token must refuse and change neither backup-state, admin-token, nor Meta WAL.
-					if _, err := CreateAdminToken(t.Context(), fsys, dir, clk); err == nil || !strings.Contains(err.Error(), "start the server with its backup destination first") {
+					if _, err := CreateAdminToken(t.Context(), fsys, dir, clk); err == nil || !strings.Contains(err.Error(), "start the server with --backup-url ") {
 						t.Fatalf("CreateAdminToken = %v, want open-start refusal", err)
 					}
 					if _, err := fsys.Stat(filepath.Join(dir, AdminTokenFileName)); err == nil {
@@ -181,7 +181,7 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 					if cerr := noBackup.Close(t.Context(), false); cerr != nil {
 						t.Fatalf("close noBackup: %v", cerr)
 					}
-					if _, ok := errors.AsType[*backup.DestinationError](err); !ok || !strings.Contains(err.Error(), "start the server with its backup destination first") {
+					if _, ok := errors.AsType[*backup.DestinationError](err); !ok || !strings.Contains(err.Error(), "start the server with --backup-url ") {
 						t.Fatalf("Lead without --backup-url = %v, want open-start *DestinationError", err)
 					}
 					if noBackupLSN != 0 {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -1287,5 +1288,253 @@ func TestUnrestorableNotRecoveredBeforeFirstRestorableCommit(t *testing.T) {
 	}
 	if n := countEvent(l.logs.String(), "backup_unrestorable_recovered"); n != 1 || l.Stats().Unrestorable {
 		t.Fatalf("after the first restorable commit: recovered events = %d, unrestorable = %t", n, l.Stats().Unrestorable)
+	}
+}
+
+type advancingClock struct {
+	base *fakeClock
+	step atomic.Int64
+}
+
+func (c *advancingClock) Now() time.Time {
+	if d := time.Duration(c.step.Load()); d > 0 {
+		c.base.Advance(d)
+	}
+	return c.base.Now()
+}
+
+// setupUnrestorableTip creates a destination whose last commit is unrestorable
+// and follows an earlier restorable commit, with no new base uploaded yet.
+func setupUnrestorableTip(t *testing.T) (*objstore.Mem, *fakeHost, logentry.LSN) {
+	t.Helper()
+	store, h := objstore.NewMem(), realHost(t)
+	l := startLife(t, store, h)
+	l.nextGC = l.now().add(1000 * time.Hour)
+	h.clk.Advance(time.Second)
+	h.put(t, tenant, "x", "restorable")
+	l.pass(t)
+	last, ok := l.led.Last().Get()
+	if !ok || !last.Commit.Restorable {
+		t.Fatalf("expected restorable commit before gap, got ok=%t restorable=%t", ok, last.Commit.Restorable)
+	}
+	h.diskFull = true
+	h.clk.Advance(time.Second)
+	h.put(t, tenant, "x", "gap-1")
+	h.put(t, tenant, "x", "gap-2")
+	h.reclaimedBelow[tenant] = logentry.LSN(len(h.entries[tenant]))
+	l.pass(t)
+	last, ok = l.led.Last().Get()
+	if !ok || last.Commit.Restorable || !last.Commit.LastRestorable.IsSome() {
+		t.Fatalf("expected unrestorable commit with LastRestorable after gap, got ok=%t commit=%+v", ok, last.Commit)
+	}
+	idx := slices.IndexFunc(last.Commit.Ends, func(e backupfmt.ShardEnd) bool { return e.ShardID == tenant })
+	if idx < 0 {
+		t.Fatalf("expected shard %q in last commit ends %+v", tenant, last.Commit.Ends)
+	}
+	return store, h, last.Commit.Ends[idx].LSN
+}
+
+func TestStepDoesNotStopOnSlowUnrestorableRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failRange bool
+	}{
+		{name: "slow_range_read"},
+		{name: "slow_failing_range_read", failRange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store, h, tipLSN := setupUnrestorableTip(t)
+				rec := newRecordingStore(store)
+				var booted atomic.Bool
+				var failOnce atomic.Bool
+				failOnce.Store(tc.failRange)
+				var rangeOpSeen atomic.Bool
+				var inRangeStep atomic.Bool
+				rec.onAction = func(op objstore.Op, _ opt.Val[backupfmt.ObjectKey]) error {
+					if !booted.Load() {
+						return nil
+					}
+					h.clk.Advance(1100 * time.Millisecond)
+					if inRangeStep.Load() && (op == objstore.OpGet || op == objstore.OpGetRange) {
+						rangeOpSeen.Store(true)
+						if failOnce.CompareAndSwap(true, false) {
+							return objstore.ErrUnreachable
+						}
+					}
+					return nil
+				}
+
+				restarted := newLife(t, rec, h)
+				if err := restarted.VerifyDestinationAtBoot(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				booted.Store(true)
+
+				ex := background.New(background.Options{Clock: h.clk, Stepped: true})
+				var sawRangeStep bool
+				var appended bool
+				var wantLSN logentry.LSN
+				task := ex.Register("backup", background.Maintenance, func(ctx context.Context) (background.Next, error) {
+					made, _ := restarted.led.Made()
+					proved, _ := restarted.led.Proved()
+					preNow := restarted.now()
+					preNextWAL := restarted.nextWAL
+					preRange := restarted.resolveRangePending && restarted.nextRange.reached(preNow)
+					willRunRange := preRange &&
+						restarted.led.Ready() &&
+						!restarted.nextLook.reached(preNow) &&
+						restarted.Shipper.pass == nil &&
+						!restarted.gc.waitsForProof(made, proved) &&
+						!preNextWAL.reached(preNow) &&
+						restarted.base == nil &&
+						(len(restarted.baseQueue) == 0 || restarted.host.IsDiskFull()) &&
+						(restarted.gc == nil || !restarted.gcReady()) &&
+						(restarted.gc != nil || !restarted.nextGC.reached(preNow))
+					inRangeStep.Store(willRunRange)
+					next, err := restarted.Step(ctx)
+					wasRange := inRangeStep.Swap(false)
+					if err != nil {
+						return next, err
+					}
+					if !next.More && next.After <= 0 {
+						t.Errorf("Step returned Next=%+v while shipper is open", next)
+					}
+					if wasRange && rangeOpSeen.Load() && !sawRangeStep {
+						if !preNextWAL.reached(restarted.now()) {
+							t.Errorf("expected slow range read to cross nextWAL")
+						}
+						sawRangeStep = true
+						if !next.More {
+							t.Errorf("range read step crossed nextWAL yet returned Next=%+v, want More=true", next)
+						}
+						if !appended {
+							appended = true
+							h.put(t, tenant, "x", "after-restart")
+							var lerr error
+							wantLSN, lerr = h.CommittedLSN(tenant)
+							if lerr != nil {
+								return next, lerr
+							}
+						}
+					}
+					return next, nil
+				}, func(err error) {
+					t.Errorf("backup task failed: %v", err)
+				})
+				restarted.Attach(task)
+				restarted.Start()
+
+				reached := func() bool {
+					if !appended {
+						return false
+					}
+					last, ok := restarted.led.Last().Get()
+					if !ok {
+						return false
+					}
+					for _, e := range last.Commit.Ends {
+						if e.ShardID == tenant && e.LSN >= wantLSN && wantLSN > tipLSN {
+							return true
+						}
+					}
+					return false
+				}
+
+				for range 200 {
+					if reached() {
+						break
+					}
+					if _, ran := ex.Step(); ran {
+						continue
+					}
+					_, wakeAt := ex.Quiet()
+					if wakeAt.IsZero() {
+						t.Fatalf("backup task became idle forever (sawRangeStep=%t, appended=%t)", sawRangeStep, appended)
+					}
+					if d := wakeAt.Sub(h.clk.Now()); d > 0 {
+						h.clk.Advance(d)
+					}
+				}
+				if !sawRangeStep {
+					t.Fatal("test did not exercise a slow range read crossing nextWAL")
+				}
+				if !reached() {
+					t.Fatalf("entry LSN %d did not reach destination (ends=%v)", wantLSN, restarted.ends)
+				}
+				if err := restarted.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := ex.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestStepReturnsMoreWhenClockCrossesNextWAL(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failRange bool
+	}{
+		{name: "normal_return"},
+		{name: "range_failure_return", failRange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store, h, _ := setupUnrestorableTip(t)
+				rec := newRecordingStore(store)
+				clk := &advancingClock{base: h.clk}
+				var failGet atomic.Bool
+				rec.onAction = func(op objstore.Op, _ opt.Val[backupfmt.ObjectKey]) error {
+					if failGet.Load() && (op == objstore.OpGet || op == objstore.OpGetRange) {
+						return objstore.ErrUnreachable
+					}
+					return nil
+				}
+
+				records := NewRecordStore(h)
+				s, err := New(Config{
+					Store:     rec,
+					URL:       urlOf(store),
+					Retention: time.Hour,
+					Records:   records,
+					Host:      h,
+					Clock:     clk,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.VerifyDestinationAtBoot(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				now := s.now()
+				s.nextLook = now.add(time.Hour)
+				s.nextGC = now.add(time.Hour)
+				s.nextWAL = now.add(s.walInterval)
+				if tc.failRange {
+					s.resolveRangePending = true
+					s.nextRange = instant{}
+					failGet.Store(true)
+				} else {
+					s.resolveRangePending = false
+				}
+
+				// First reading (inside step) is +600ms (< 1s walInterval);
+				// second reading (building Next) is +1200ms (>= 1s walInterval).
+				clk.step.Store(int64(600 * time.Millisecond))
+				next, err := s.Step(t.Context())
+				if err != nil {
+					t.Fatalf("Step: %v", err)
+				}
+				if !next.More {
+					t.Fatalf("Step returned Next=%+v when nextWAL became due between clock reads, want More=true", next)
+				}
+				if tc.failRange && !s.failingSubsys[subsysRange] {
+					t.Fatal("range_failure_return did not hit subsysRange failure branch")
+				}
+			})
+		})
 	}
 }

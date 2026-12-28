@@ -15,9 +15,13 @@
 // by a Look begun after the commit was made.
 //
 // A single background.Maintenance task named "backup" is the sole caller of
-// Step. Fields before mu belong exclusively to that task. Stats,
-// VerifyDestinationAtBoot, Start, and Close synchronize through mu, which is
-// never held across store I/O, host calls, logging, or test hooks.
+// Step. Because nothing wakes the task after Start, every non-error Step
+// return on an open Shipper must set More or a positive After duration; all
+// deadline waits go through waitUntil so an already-due pass returns More
+// instead of a zero Next that would park the task permanently. Fields before
+// mu belong exclusively to that task. Stats, VerifyDestinationAtBoot, Start,
+// and Close synchronize through mu, which is never held across store I/O,
+// host calls, logging, or test hooks.
 //
 // # Commits, cuts, and bases
 //

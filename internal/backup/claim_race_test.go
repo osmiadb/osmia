@@ -196,3 +196,54 @@ func TestClaimOnARecordWithAKnownLogSaysToUseAnEmptyDirectory(t *testing.T) {
 		t.Fatalf("an event about the destination: %s", log.String())
 	}
 }
+
+// The leaf cannot be made after the parent was made. The claim holds no lock,
+// so it removes nothing.
+func TestClaimMakeDataDirTrackErrorLeavesCreatedParent(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b")
+	fsys := &vfstest.HookFS{Base: vfs.OS{}, OnMkdir: func(base vfs.FS, name string) error {
+		if name == dir {
+			return &fs.PathError{Op: "mkdir", Path: name, Err: syscall.EACCES}
+		}
+		return base.Mkdir(name)
+	}}
+	if _, err := claimOn(t.Context(), objstore.NewMem(), fsys, dir); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("Claim = %v, want EACCES", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a")); err != nil {
+		t.Fatalf("parent after a claim without a lock: %v", err)
+	}
+}
+
+// A refused claim removes the directory that it made while it still holds the
+// lock, so no other claim can lock a directory that is being removed.
+func TestClaimRemovesCreatedDirsWhileHoldingLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	removes := 0
+	fsys := &vfstest.HookFS{Base: vfs.OS{}, OnRemove: func(base vfs.FS, name string) error {
+		if name == dir {
+			removes++
+			l, err := base.LockDir(dir)
+			if err == nil {
+				t.Error("directory removed while its lock is free")
+				if err := l.Close(); err != nil {
+					return err
+				}
+			} else if !isDirBusy(err) {
+				t.Errorf("LockDir during remove = %v, want busy", err)
+			}
+		}
+		return base.Remove(name)
+	}}
+	refusal := errors.New("refused destination")
+	store := &claimHookStore{Store: objstore.NewMem(), onPutOnce: func(context.Context, backupfmt.ObjectKey, []byte) (bool, error) {
+		return true, refusal
+	}}
+	if _, err := claimOn(t.Context(), store, fsys, dir); !errors.Is(err, refusal) {
+		t.Fatalf("Claim = %v, want the refusal", err)
+	}
+	if removes != 1 {
+		t.Fatalf("removes of the data directory = %d, want 1", removes)
+	}
+}

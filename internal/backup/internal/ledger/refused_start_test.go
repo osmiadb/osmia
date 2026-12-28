@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // copyOf returns a full copy of the place from.
@@ -79,6 +80,34 @@ func isUnsupportedErr(err error) bool {
 }
 func sameRecord(d *dir, b []byte) bool { return bytes.Equal(d.data, b) }
 
+func assertOnlySupersededAdded(t *testing.T, d *dir, before []byte, own ids.DatabaseHistory, by ids.HistoryNumber) {
+	t.Helper()
+	wantRec, err := loadRecord(&dir{data: before})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRec.Superseded = opt.Some(backupfmt.SupersededMark{Identity: own, ByHistory: by})
+	want, err := encodeRecord(wantRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(d.data, want) {
+		gotRec, gerr := loadRecord(d)
+		t.Errorf("record mismatch after superseded refusal (err=%v): got %+v, want %+v", gerr, gotRec, wantRec)
+	}
+}
+
+func assertNoSupersededMark(t *testing.T, d *dir) {
+	t.Helper()
+	rec, err := loadRecord(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Superseded.IsSome() {
+		t.Errorf("superseded mark still present: %+v", rec.Superseded)
+	}
+}
+
 // TestARefusedStartKeepsTheRecord: the place Y is a full copy of X, and somebody
 // goes on at Y. The server of X is started once with the URL of Y. The start is
 // refused, or the process ends in the middle of it, and the record is the same
@@ -123,13 +152,16 @@ func TestARefusedStartKeepsTheRecord(t *testing.T) {
 			if !tc.want(err) || l.Booted() {
 				t.Fatalf("the start at Y = %T (%v), booted=%t; want it refused", err, err, l.Booted())
 			}
-			if !sameRecord(d, before) {
+			if sup, ok := errors.AsType[*SupersededError](err); ok {
+				assertOnlySupersededAdded(t, d, before, own, sup.Found.Number())
+			} else if !sameRecord(d, before) {
 				t.Error("the refused start changed the record")
 			}
 			l, err = openLedger(t, x, d, own, "test://x")
 			if err != nil {
 				t.Fatalf("the start at X = %T: %v", err, err)
 			}
+			assertNoSupersededMark(t, d)
 			commit(t, l, 20)
 			checkGoesOn(t, x, l, d, own)
 		})
@@ -195,13 +227,12 @@ func TestABootAfterARefusedOneBeginsAgain(t *testing.T) {
 	if !isSupersededErr(err) {
 		t.Fatalf("the start at the copy = %T (%v), want *SupersededError", err, err)
 	}
-	if !sameRecord(d, before) {
-		t.Error("the refused start changed the record")
-	}
+	assertOnlySupersededAdded(t, d, before, own, 2)
 	m.Store = x
 	if err := l.Boot(t.Context(), own, now); err != nil {
 		t.Fatalf("the next Boot = %T: %v", err, err)
 	}
+	assertNoSupersededMark(t, d)
 	commit(t, l, 20)
 	checkGoesOn(t, x, l, d, own)
 }
@@ -231,13 +262,12 @@ func TestALookAfterARefusedStartKeepsTheRecord(t *testing.T) {
 	if err := l.Look(t.Context()); !isSupersededErr(err) {
 		t.Fatalf("Look = %T (%v), want *SupersededError", err, err)
 	}
-	if !sameRecord(d, before) {
-		t.Error("the record changed")
-	}
+	assertOnlySupersededAdded(t, d, before, own, 2)
 	l, err = openLedger(t, x, d, own, "test://x")
 	if err != nil {
 		t.Fatalf("the start at X = %T: %v", err, err)
 	}
+	assertNoSupersededMark(t, d)
 	commit(t, l, 20)
 	checkGoesOn(t, x, l, d, own)
 }

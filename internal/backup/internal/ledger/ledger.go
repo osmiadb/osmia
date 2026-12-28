@@ -60,12 +60,18 @@
 //     each read that can refuse the start. A process remembers only that the
 //     probe passed.
 //   - A start that is refused before it sends an ID leaves the record as it
-//     was. Boot keeps what it reads in memory: the URL, the items of the log, a
+//     was, except that a SupersededError writes a superseded mark (the current
+//     identity and the last start number read) into the saved record without
+//     persisting items read during the refused start. Boot, Look, Check, and
+//     Close persist that mark before returning SupersededError; follow only
+//     reports it. A successful Boot removes the mark in one write.
+//   - Boot keeps what it reads in memory: the URL, the items of the log, a
 //     late commit, and the entry of a new destination. It saves the record only
-//     together with an ID that it sends, of log/1 or of a commit, and by then
-//     every check passed. The next Boot begins with the saved record, and with
-//     the commits that the process itself made. A Look of a Ledger that has not
-//     booted saves nothing.
+//     together with an ID that it sends, of log/1 or of a commit (or when
+//     recording or clearing the superseded mark), and by then every check
+//     passed. The next Boot begins with the saved record, and with the commits
+//     that the process itself made. A Look of a Ledger that has not booted
+//     saves nothing except a superseded mark.
 //   - A Boot that succeeds publishes what it accepted to the RecordStore in
 //     memory, without a write, and so does each commit after it. So the next
 //     Boot knows every log item and commit that this one accepted.
@@ -413,13 +419,13 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 	bootID, _ := l.boot.Get()
 	l.own = opt.Some(own)
 	if err := l.choose(ctx, own); err != nil {
-		return err
+		return l.handleSuperseded(own, err)
 	}
 	if err := l.claim(ctx, own, now); err != nil {
-		return err
+		return l.handleSuperseded(own, err)
 	}
 	if err := l.follow(ctx, own); err != nil {
-		return err
+		return l.handleSuperseded(own, err)
 	}
 	if err := l.findLast(ctx); err != nil {
 		return err
@@ -436,6 +442,9 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 		if err := l.look(ctx); err != nil {
 			return err
 		}
+		if err := l.clearSuperseded(); err != nil {
+			return err
+		}
 		return l.finishBoot(last.Commit.BootSeq)
 	}
 	for {
@@ -449,10 +458,68 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 			if err := l.look(ctx); err != nil {
 				return err
 			}
+			if err := l.clearSuperseded(); err != nil {
+				return err
+			}
 			return l.finishBoot(last.Commit.BootSeq)
 		}
 		// A late commit from an earlier process arrived first and now counts.
 	}
+}
+
+var errMarkUnchanged = errors.New("superseded mark unchanged")
+
+// Superseded returns the durable superseded mark when it matches own.
+func (l *Ledger) Superseded(own ids.DatabaseHistory) (backupfmt.SupersededMark, bool) {
+	rec, err := l.records.Get()
+	if err != nil {
+		return backupfmt.SupersededMark{}, false
+	}
+	m, ok := rec.Superseded.Get()
+	if !ok || m.Identity != own {
+		return backupfmt.SupersededMark{}, false
+	}
+	return m, true
+}
+
+func (l *Ledger) handleSuperseded(own ids.DatabaseHistory, err error) error {
+	sup, ok := errors.AsType[*SupersededError](err)
+	if !ok {
+		return err
+	}
+	if merr := l.markSuperseded(own, sup.Found.Number()); merr != nil {
+		return merr
+	}
+	return err
+}
+
+func (l *Ledger) markSuperseded(own ids.DatabaseHistory, by ids.HistoryNumber) error {
+	mark := backupfmt.SupersededMark{Identity: own, ByHistory: by}
+	err := l.records.Update(func(rec *backupfmt.BackupRecord) error {
+		if cur, has := rec.Superseded.Get(); has && cur == mark {
+			return errMarkUnchanged
+		}
+		rec.Superseded = opt.Some(mark)
+		return nil
+	})
+	if errors.Is(err, errMarkUnchanged) {
+		return nil
+	}
+	return err
+}
+
+func (l *Ledger) clearSuperseded() error {
+	err := l.records.Update(func(rec *backupfmt.BackupRecord) error {
+		if !rec.Superseded.IsSome() {
+			return errMarkUnchanged
+		}
+		rec.Superseded = opt.None[backupfmt.SupersededMark]()
+		return nil
+	})
+	if errors.Is(err, errMarkUnchanged) {
+		return nil
+	}
+	return err
 }
 
 func (l *Ledger) bootCommitInput() CommitInput {
@@ -744,6 +811,9 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 	for {
 		itemOpt, err := l.nextItem(ctx, known, own)
 		if err != nil {
+			if sup, isSup := errors.AsType[*SupersededError](err); isSup {
+				return l.lastSupersededAfter(ctx, known.Index+1, own, sup)
+			}
 			return err
 		}
 		item, ok := itemOpt.Get()
@@ -1223,7 +1293,7 @@ func (l *Ledger) look(ctx context.Context) error {
 		return &LostError{msg: fmt.Sprintf("backup destination no longer has log item %d", known.Index)}
 	}
 	if err := l.follow(ctx, own); err != nil {
-		return err
+		return l.handleSuperseded(own, err)
 	}
 	updated, _ := l.Item()
 	if hasMade {
@@ -1265,6 +1335,9 @@ func (l *Ledger) Check(ctx context.Context) error {
 		// Close that is after known.
 		nextOpt, err := l.nextItem(ctx, known, own)
 		if err != nil {
+			if sup, isSup := errors.AsType[*SupersededError](err); isSup {
+				return l.handleSuperseded(own, l.lastSupersededAfter(ctx, known.Index+1, own, sup))
+			}
 			return err
 		}
 		next, ok := nextOpt.Get()
@@ -1273,6 +1346,34 @@ func (l *Ledger) Check(ctx context.Context) error {
 		}
 		known = next
 	}
+}
+
+// lastSupersededAfter reads log items after index and returns first updated
+// to the last start item for own's database. If a later read fails or sees
+// another database, the last start already read counts.
+func (l *Ledger) lastSupersededAfter(ctx context.Context, index backupfmt.LogIndex, own ids.DatabaseHistory, first *SupersededError) *SupersededError {
+	destID, err := l.destinationID()
+	if err != nil {
+		return first
+	}
+	best := first.Found
+	for i := index + 1; ; i++ {
+		nextOpt, err := ReadItem(ctx, l.store, destID, i)
+		if err != nil {
+			break
+		}
+		next, ok := nextOpt.Get()
+		if !ok {
+			break
+		}
+		if next.Item.ItemIdentity().DatabaseID() != own.DatabaseID() {
+			break
+		}
+		if _, isStart := next.Item.(backupfmt.StartItem); isStart {
+			best = next.Item.ItemIdentity()
+		}
+	}
+	return &SupersededError{Found: best, Own: own}
 }
 
 // beginExists reports whether the first open commit of the current history is
@@ -1401,7 +1502,7 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 				return cerr
 			}
 			if err := l.follow(ctx, own); err != nil {
-				return err
+				return l.handleSuperseded(own, err)
 			}
 			l.flushCloses()
 			return nil
@@ -1413,7 +1514,7 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 			return cerr
 		}
 		if err := l.follow(ctx, own); err != nil {
-			return err
+			return l.handleSuperseded(own, err)
 		}
 		updated, hasUpdated := l.Item()
 		if !hasUpdated || updated.Index == known.Index {

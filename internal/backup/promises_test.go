@@ -1175,7 +1175,18 @@ func TestUnreachableAtBootThenEveryRule11Halt(t *testing.T) {
 				t.Errorf("expected backup_failing at unreachable boot: %s", life.logs)
 			}
 			down.Store(false)
-			if _, err := life.Step(t.Context()); err != nil {
+			_, err = life.Step(t.Context())
+			if tc.name == "superseded" {
+				var taken *TakenOverError
+				if !errors.As(err, &taken) || taken.OwnHistory != 1 || taken.NewHistory != 2 {
+					t.Fatalf("first contact Step = %T (%v), want *TakenOverError(1->2)", err, err)
+				}
+				if got := taken.StopRecord().Event(); got != "backup_superseded" {
+					t.Errorf("stop event = %q, want backup_superseded", got)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("first contact Step failed service instead of halting: %v", err)
 			}
 			if life.haltedWith() != opt.Some(tc.wantHalt) {

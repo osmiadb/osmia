@@ -900,6 +900,11 @@ func validateBackupRecord(rec BackupRecord) error {
 			return fmt.Errorf("source cut: %w", err)
 		}
 	}
+	if sup, ok := rec.Superseded.Get(); ok {
+		if err := sup.Validate(); err != nil {
+			return fmt.Errorf("superseded: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -956,6 +961,15 @@ func encodeBackupRecordMsg(rec BackupRecord) (*internalv1.BackupRecord, error) {
 			DatabaseId: dbBytes[:],
 			Current:    encodeHistoryRefMsg(src.Current),
 			Cut:        encodeCutMsg(src.Cut),
+		}
+	}
+	if sup, ok := rec.Superseded.Get(); ok {
+		dbBytes, histBytes := sup.Identity.DatabaseID().Bytes(), sup.Identity.HistoryID().Bytes()
+		msg.Superseded = &internalv1.SupersededMark{
+			DatabaseId:          dbBytes[:],
+			Number:              uint64(sup.Identity.Number()),
+			HistoryId:           histBytes[:],
+			SupersededByHistory: uint64(sup.ByHistory),
 		}
 	}
 	return msg, nil
@@ -1081,8 +1095,35 @@ func decodeBackupRecordMsg(msg *internalv1.BackupRecord) (BackupRecord, error) {
 		}
 		rec.Source = opt.Some(BackupSource{DatabaseID: dbID, Current: current, Cut: cut})
 	}
+	if msg.Superseded != nil {
+		sup, err := decodeSupersededMarkMsg(msg.Superseded)
+		if err != nil {
+			return BackupRecord{}, fmt.Errorf("superseded: %w", err)
+		}
+		rec.Superseded = opt.Some(sup)
+	}
 	if err := validateBackupRecord(rec); err != nil {
 		return BackupRecord{}, err
 	}
 	return rec, nil
+}
+
+func decodeSupersededMarkMsg(msg *internalv1.SupersededMark) (SupersededMark, error) {
+	dbID, err := ids.DatabaseIDFromBytes(msg.DatabaseId)
+	if err != nil {
+		return SupersededMark{}, err
+	}
+	histID, err := ids.HistoryIDFromBytes(msg.HistoryId)
+	if err != nil {
+		return SupersededMark{}, err
+	}
+	identity, err := ids.NewDatabaseHistory(dbID, ids.HistoryNumber(msg.Number), histID)
+	if err != nil {
+		return SupersededMark{}, err
+	}
+	sup := SupersededMark{Identity: identity, ByHistory: ids.HistoryNumber(msg.SupersededByHistory)}
+	if err := sup.Validate(); err != nil {
+		return SupersededMark{}, err
+	}
+	return sup, nil
 }

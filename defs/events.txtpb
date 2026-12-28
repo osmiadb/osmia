@@ -147,6 +147,15 @@ events {
   fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
 }
 events {
+  name: "backup_superseded"
+  level: LEVEL_ERROR
+  message: "another data directory took over the backup destination"
+  description: "The backup destination has a newer history of this database. The server stops with exit code 3, and does not start again with the same destination"
+  fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
+  fields { name: "history_number" type: TYPE_UNSIGNED_INTEGER note: "the number of the history of this server" }
+  fields { name: "superseded_by_history" type: TYPE_UNSIGNED_INTEGER note: "the number of the current history at the destination" }
+}
+events {
   name: "backup_destination_missing"
   level: LEVEL_ERROR
   message: "confirmed backup records disappeared from destination"

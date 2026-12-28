@@ -70,12 +70,20 @@
 //   - Retention runs once an hour, checking the log at round start before any
 //     listing or deletion.
 //   - Each round first handles what the previous Close item closed once at
-//     least gcGrace (1 hour) has passed since that Close item was written:
-//     commits and WAL before Floor.Closed (including WAL no commit named),
-//     base files and manifests sent before the oldest retained base manifest
-//     of their shard that the manifest does not name, and unfinished uploads
-//     under the followed DestinationID from earlier processes or abandoned
-//     attempts of this process.
+//     least gcGrace (1 hour) has passed since that Close item was written.
+//     While the last log item is a start after log/1, the server deletes
+//     nothing during its first hour on the monotonic clock since startup.
+//     Histories are discovered strictly under h/<DestinationID>/ using SkipTo
+//     and AfterHistory so list work scales with histories present rather than
+//     log length. Across histories with indices in the log: the current
+//     history drops closed commits/WAL and unused older base files; open
+//     ancestors also drop commits, WAL, and files sent after the cut's base
+//     manifests; histories before the closed place drop all commits/WAL and
+//     files not named by the oldest retained bases; any other history (such as
+//     a losing draft with the same index as the winner or a history branched
+//     behind) is removed entirely; and indices beyond the log are untouched.
+//     Unfinished uploads follow the same history rules, comparing process boot
+//     numbers only within the current history.
 //   - Deletions wait until a commit made after listing up to 10,000 names is
 //     proved. A round with more names continues immediately without waiting
 //     another hour, and a failed round retries immediately on the next wake.
@@ -89,15 +97,20 @@
 // # Boot verification, permanent halts, and clock reads
 //
 //   - VerifyDestinationAtBoot rejects incompatible formats, foreign databases,
-//     other branches, history conflicts, missing confirmed logs/commits, and
-//     destinations lacking conditional create with DestinationError (exit code
-//     3). When the destination is unreachable at boot, an existing database
-//     starts and checks on first contact.
-//   - A refusal encountered after boot permanently halts shipping and
-//     retention (recording backup_halt_reason and emitting
-//     backup_history_conflict, backup_destination_missing, or
-//     backup_destination_in_use) while continuing Look every 5 seconds and
-//     keeping the service running.
+//     other branches, superseded histories, history conflicts, missing
+//     confirmed logs/commits, and destinations lacking conditional create with
+//     DestinationError (exit code 3). When the destination is unreachable at
+//     boot, an existing database starts and checks on first contact, unless
+//     the record holds a durable superseded mark matching the database
+//     identity, in which case startup is refused with DestinationError.
+//   - A superseded history encountered after boot (including during first
+//     contact, look, GC check, close, or stepHalted) returns TakenOverError
+//     (implementing halt.Ended) after persisting the superseded mark, stopping
+//     the process with backup_superseded and exit code 3. Other refusals
+//     encountered after boot permanently halt shipping and retention
+//     (recording backup_halt_reason and emitting backup_history_conflict,
+//     backup_destination_missing, or backup_destination_in_use) while
+//     continuing Look every 5 seconds and keeping the service running.
 //   - Shipper.now is the sole function reading the wall clock and monotonic
 //     clock in Shipper.
 //

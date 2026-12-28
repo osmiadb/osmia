@@ -599,7 +599,9 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 			if after := countObjects(t, at); after != before {
 				t.Errorf("refused start wrote %d objects", after-before)
 			}
-			if !sameRecord(d, record) {
+			if sup, ok := errors.AsType[*SupersededError](err); ok {
+				assertOnlySupersededAdded(t, d, record, tc.own, sup.Found.Number())
+			} else if !sameRecord(d, record) {
 				t.Error("refused start changed the record")
 			}
 		})

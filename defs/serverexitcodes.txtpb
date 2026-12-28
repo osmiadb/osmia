@@ -7,7 +7,7 @@ exit_codes {
 }
 exit_codes {
   code: 1
-  meaning: "The server stopped itself for one of the reasons in the table of the cases where it stops"
+  meaning: "The server stopped itself for one of the reasons in the table of the cases where it stops, but not because another data directory took over its backup destination"
 }
 exit_codes {
   code: 2
@@ -16,9 +16,9 @@ exit_codes {
 }
 exit_codes {
   code: 3
-  meaning: "The server did not start, because of an error in the settings or in a condition for starting"
+  meaning: "The server did not start, because of an error in the settings or in a condition for starting. Or it stopped itself, because another data directory took over its backup destination"
 }
 exit_codes {
   code: 4
-  meaning: "The server stopped itself for one of the reasons in the table of the cases where it stops, and did not write the line of the reason"
+  meaning: "The server stopped itself for one of the reasons of exit code 1, and did not write the line of the reason"
 }

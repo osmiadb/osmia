@@ -29,10 +29,11 @@
 // table_row state of the state that builds the request: redundant deletes and
 // unchanged puts whose owning table_row is also buffered are omitted from both
 // Mutations and Writes, while the transaction account still counts elided
-// writes conservatively. RowOriginWrites declares both each buffered row
-// write's snapshot origin key (when present) and its target table_row key so
-// concurrent DDL backfills trigger BuildAgain before baseline-relative elision
-// runs.
+// writes conservatively. Request elides against its snapshot; RowOriginWrites
+// declares both each buffered row write's snapshot origin key (when present)
+// and its target table_row key so a concurrent DDL backfill of a declared key
+// after that snapshot returns BuildAgain, and BuildAgain elides again against
+// the new state so no entry commits with an elision from a stale row.
 //
 // The primary snapshot and
 // optional pinned Shard 0 snapshot live behind internal/snapgate.Gate, so

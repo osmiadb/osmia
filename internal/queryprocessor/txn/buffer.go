@@ -485,8 +485,8 @@ func (b *buffer) shouldEmitCell(cellKey []byte, w write, cache *rowMarkCache) (b
 // key of a mutation and its range share one copy of the key.
 //
 // mutations does not consult baseline state.
-func (b *buffer) mutations(keyList []string) ([]logentry.Mutation, []commitrequest.Range) {
-	n := len(keyList)
+func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.Range) {
+	n := len(keys)
 	for _, d := range b.deletes {
 		n += len(d.ranges)
 	}
@@ -498,7 +498,7 @@ func (b *buffer) mutations(keyList []string) ([]logentry.Mutation, []commitreque
 			written = append(written, r.writtenRange())
 		}
 	}
-	for _, k := range keyList {
+	for _, k := range keys {
 		w := b.writes[k]
 		buf := make([]byte, len(k)+1)
 		copy(buf, k)

@@ -957,14 +957,37 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(100)),
 		})
 		eff, err := s.RecordDelta(2, time.Time{}, []logentry.Mutation{pauseMut})
-		if err != nil || !eff.Schedules || s.ScheduleVersion() != 2 {
-			t.Fatalf("RecordDelta(pause) = (%+v, %v), schedVer=%d, want Schedules=true ver=2", eff, err, s.ScheduleVersion())
+		if err != nil || !eff.Schedules || !eff.ControlState || s.ScheduleVersion() != 2 || s.ControlStateVersion() != 2 {
+			t.Fatalf("RecordDelta(pause) = (%+v, %v), schedVer=%d ctrlVer=%d, want Schedules=true ControlState=true ver=2", eff, err, s.ScheduleVersion(), s.ControlStateVersion())
 		}
 		if err := s.WakeUnpaused("global", 2, encodeEntry(2, pauseMut)); err != nil {
 			t.Fatal(err)
 		}
 		if wokeTrans != 0 || len(ready) != 0 || wokeOutbox != 1 {
 			t.Fatalf("after PAUSE BACKGROUND: wokeTrans=%d ready=%v wokeOutbox=%d, want 0 [] 1", wokeTrans, ready, wokeOutbox)
+		}
+
+		delCtrl := logentry.TableDelete{Key: append([]byte(nil), keys.ControlState.Tag()...)}
+		delEff, err := s.RecordDelta(3, time.Time{}, []logentry.Mutation{delCtrl})
+		if err != nil || !delEff.Schedules || !delEff.ControlState || s.ControlStateVersion() != 3 {
+			t.Fatalf("RecordDelta(delete control_state) = (%+v, %v), ctrlVer=%d, want Schedules=true ControlState=true ver=3", delEff, err, s.ControlStateVersion())
+		}
+		s.Reset(7)
+		if s.ControlStateVersion() != 7 {
+			t.Fatalf("ControlStateVersion after Reset(7) = %d, want 7", s.ControlStateVersion())
+		}
+		seeded := New(Config{
+			BaseVersion:     9,
+			Meta:            MetaShard{View: nil, WaitApplied: nil, WaitCatalogApplied: nil, CatalogVersion: nil},
+			DataShards:      nil,
+			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
+			WakeOutboxRetry: func() {},
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			OnDroppedTables: nil,
+		})
+		if seeded.ControlStateVersion() != 9 {
+			t.Fatalf("seeded ControlStateVersion = %d, want 9", seeded.ControlStateVersion())
 		}
 
 		wokeTrans, wokeOutbox, ready = 0, 0, nil

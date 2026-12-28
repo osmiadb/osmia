@@ -59,10 +59,10 @@
 //     (unless carrying a non-empty bounded resume map into the next
 //     contiguous chunk), pass completion, NeedsPass restart, and OCC abort or
 //     BuildAgain.
-//   - shardRetire calls SyncDrops before scanning each shard (unless the
-//     clock fault drop_sync_hold is on) so dropped Streams, Queues,
-//     Consumers, and Schedules propagate with retry even without subsequent
-//     writes.
+//   - shardRetire calls SyncControlState before scanning each shard, and calls
+//     SyncDrops unless the clock fault drop_sync_hold is on, so ControlState
+//     changes and dropped Streams, Queues, Consumers, and Schedules propagate
+//     with retry even without subsequent writes.
 //   - The erase task ("stream rewrite") receives notifications through
 //     Task.Wake (via both ScheduleErase and WakeErase) so stamps arriving
 //     mid-step re-arm the task instead of being dropped; eraseDirty covers
@@ -153,20 +153,21 @@ type Shard struct {
 //
 //exhaustruct:enforce
 type Config struct {
-	Clock         clock.Clock
-	Executor      *background.Executor
-	DataShards    []Shard
-	StopOnFailure func(error)
-	DiskFull      func() bool
-	WakeRoom      func(outbox.Room)
-	WakeUpkeep    func()
-	WakeEmit      func(ids.ShardID)
-	SyncSchedules func(ctx context.Context) error
-	SyncDrops     func(ctx context.Context, shardID ids.ShardID) error
-	Checkpoint    func() error
-	UptimeWake    func(time.Duration) time.Time
-	RunConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
-	RunSchedules  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
+	Clock            clock.Clock
+	Executor         *background.Executor
+	DataShards       []Shard
+	StopOnFailure    func(error)
+	DiskFull         func() bool
+	WakeRoom         func(outbox.Room)
+	WakeUpkeep       func()
+	WakeEmit         func(ids.ShardID)
+	SyncSchedules    func(ctx context.Context) error
+	SyncControlState func(ctx context.Context, shardID ids.ShardID) error
+	SyncDrops        func(ctx context.Context, shardID ids.ShardID) error
+	Checkpoint       func() error
+	UptimeWake       func(time.Duration) time.Time
+	RunConsumers     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
+	RunSchedules     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 }
 
 type shardState struct {
@@ -184,19 +185,20 @@ func (s *shardState) transitionAt() int64 {
 // Runner owns the stream transition and position retirement passes, the cached
 // stream/queue catalog list, and per-shard transition deadlines.
 type Runner struct {
-	clock         clock.Clock
-	executor      *background.Executor
-	stopOnFailure func(error)
-	diskFull      func() bool
-	wakeRoom      func(outbox.Room)
-	wakeUpkeep    func()
-	wakeEmit      func(ids.ShardID)
-	syncSchedules func(ctx context.Context) error
-	syncDrops     func(ctx context.Context, shardID ids.ShardID) error
-	checkpoint    func() error
-	uptimeWake    func(time.Duration) time.Time
-	runConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
-	runSchedules  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
+	clock            clock.Clock
+	executor         *background.Executor
+	stopOnFailure    func(error)
+	diskFull         func() bool
+	wakeRoom         func(outbox.Room)
+	wakeUpkeep       func()
+	wakeEmit         func(ids.ShardID)
+	syncSchedules    func(ctx context.Context) error
+	syncControlState func(ctx context.Context, shardID ids.ShardID) error
+	syncDrops        func(ctx context.Context, shardID ids.ShardID) error
+	checkpoint       func() error
+	uptimeWake       func(time.Duration) time.Time
+	runConsumers     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
+	runSchedules     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 
 	shards      []*shardState
 	byID        map[ids.ShardID]*shardState
@@ -224,23 +226,24 @@ func New(cfg Config) *Runner {
 		byID[sh.ID] = st
 	}
 	return &Runner{
-		clock:         cfg.Clock,
-		executor:      cfg.Executor,
-		stopOnFailure: cfg.StopOnFailure,
-		diskFull:      cfg.DiskFull,
-		wakeRoom:      cfg.WakeRoom,
-		wakeUpkeep:    cfg.WakeUpkeep,
-		wakeEmit:      cfg.WakeEmit,
-		syncSchedules: cfg.SyncSchedules,
-		syncDrops:     cfg.SyncDrops,
-		checkpoint:    cfg.Checkpoint,
-		uptimeWake:    cfg.UptimeWake,
-		runConsumers:  cfg.RunConsumers,
-		runSchedules:  cfg.RunSchedules,
-		shards:        shards,
-		byID:          byID,
-		transitions:   Pass{name: "stream transitions"},
-		retirement:    Pass{name: "position retirement"},
+		clock:            cfg.Clock,
+		executor:         cfg.Executor,
+		stopOnFailure:    cfg.StopOnFailure,
+		diskFull:         cfg.DiskFull,
+		wakeRoom:         cfg.WakeRoom,
+		wakeUpkeep:       cfg.WakeUpkeep,
+		wakeEmit:         cfg.WakeEmit,
+		syncSchedules:    cfg.SyncSchedules,
+		syncControlState: cfg.SyncControlState,
+		syncDrops:        cfg.SyncDrops,
+		checkpoint:       cfg.Checkpoint,
+		uptimeWake:       cfg.UptimeWake,
+		runConsumers:     cfg.RunConsumers,
+		runSchedules:     cfg.RunSchedules,
+		shards:           shards,
+		byID:             byID,
+		transitions:      Pass{name: "stream transitions"},
+		retirement:       Pass{name: "position retirement"},
 	}
 }
 
@@ -694,6 +697,9 @@ func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) 
 	if !sh.HasLeader() {
 		st.held.Store(nil)
 		return false, nil
+	}
+	if err := r.syncControlState(ctx, sh.ID); err != nil {
+		return false, err
 	}
 	if !dropSyncHeld() {
 		if err := r.syncDrops(ctx, sh.ID); err != nil {

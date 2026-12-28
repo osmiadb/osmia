@@ -95,16 +95,18 @@ func TestWakeTableTTLForApply(t *testing.T) {
 		baseChunk := chunkCalls.Load()
 		wantShards := int32(len(n.dataShards))
 
-		// Meta control state does not wake data shards before catalog sync applies it.
+		// Meta control state wakes all data shards urgently (no catalog rescan).
 		wakeTableTTLForApply(n, n.meta, logentry.Entry{
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: append([]byte(nil), keys.ControlState.Tag()...)}},
 		}, false)
 		n.o.Executor.RunUntilQuiet()
-		if got := chunkCalls.Load() - baseChunk; got != 0 {
-			t.Fatalf("meta control wake chunk delta = %d, want 0", got)
+		if got := chunkCalls.Load() - baseChunk; got != wantShards {
+			t.Fatalf("meta control wake chunk delta = %d, want %d", got, wantShards)
 		}
 
 		// Catalog sync applying control_state on a data shard wakes that shard.
+		_, chunkCalls = installSpyTableTTL(t, n)
+		baseChunk = chunkCalls.Load()
 		wakeTableTTLForApply(n, n.dataShards[1], logentry.Entry{
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: append([]byte(nil), keys.ControlState.Tag()...)}},
 		}, true)

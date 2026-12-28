@@ -160,3 +160,16 @@ func touchesJobDataPoint(m logentry.Mutation) bool {
 		return false
 	}
 }
+
+func touchesControlState(m logentry.Mutation) bool {
+	var key []byte
+	switch m := m.(type) {
+	case logentry.TablePut:
+		key = m.Key
+	case logentry.TableDelete:
+		key = m.Key
+	default:
+		return false
+	}
+	return bytes.HasPrefix(key, keys.ControlState.Tag())
+}

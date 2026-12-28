@@ -418,10 +418,10 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 		// change of a Schedule, which Meta applied now.
 		n.streamUpkeep.WakeTransitions()
 	}
-	if effects.Drops {
+	if effects.Drops || effects.ControlState {
 		// The pass of the retirement catches every Data Shard up with the
 		// drop of a Stream, Queue, Consumer, Schedule, or TableDeleteRange
-		// span, which Meta applied now.
+		// span, or with a ControlState change, which Meta applied now.
 		n.streamUpkeep.WakeRetirement()
 	}
 	if catalogChanged && sh != n.meta {
@@ -433,13 +433,17 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 		jobOrControl := slices.ContainsFunc(e.Mutations, touchesJobOrControl)
 		jobDataPoint := slices.ContainsFunc(e.Mutations, touchesJobDataPoint)
 		if sh.id == shardmap.MetaID {
-			if catalogChanged || jobOrControl {
-				n.jobs.WakeMeta()
-			}
-			if jobOrControl {
-				n.jobs.WakeRetention(sh.id)
-			} else if jobDataPoint {
-				n.jobs.InvalidateJobMetrics(sh.id)
+			if slices.ContainsFunc(e.Mutations, touchesControlState) {
+				n.jobs.WakeAll()
+			} else {
+				if catalogChanged || jobOrControl {
+					n.jobs.WakeMeta()
+				}
+				if jobOrControl {
+					n.jobs.WakeRetention(sh.id)
+				} else if jobDataPoint {
+					n.jobs.InvalidateJobMetrics(sh.id)
+				}
 			}
 		} else {
 			if catalogChanged || jobOrControl {

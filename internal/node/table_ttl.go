@@ -138,6 +138,9 @@ func touchesTableTTLUpdate(m logentry.Mutation) bool {
 
 func wakeTableTTLForApply(n *Node, sh *shardUnit, e logentry.Entry, catalogChanged bool) {
 	if sh.id == shardmap.MetaID {
+		if slices.ContainsFunc(e.Mutations, touchesControlState) {
+			n.tableTTL.WakeAllData(false)
+		}
 		return
 	}
 	if e.TTLOrigin {

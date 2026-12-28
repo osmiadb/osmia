@@ -69,15 +69,16 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:         clk,
-			Executor:      ex,
-			DataShards:    []Shard{sh},
-			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
-			WakeRoom:      func(outbox.Room) {},
-			WakeUpkeep:    func() {},
-			WakeEmit:      func(ids.ShardID) {},
-			SyncSchedules: func(context.Context) error { return nil },
-			SyncDrops:     func(context.Context, ids.ShardID) error { return nil },
+			Clock:            clk,
+			Executor:         ex,
+			DataShards:       []Shard{sh},
+			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
+			WakeRoom:         func(outbox.Room) {},
+			WakeUpkeep:       func() {},
+			WakeEmit:         func(ids.ShardID) {},
+			SyncSchedules:    func(context.Context) error { return nil },
+			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
+			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint: func() error {
 				cpCalls.Add(1)
 				return m.Checkpoint()
@@ -126,14 +127,15 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:         clk,
-			Executor:      ex,
-			DataShards:    []Shard{sh},
-			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
-			WakeRoom:      func(outbox.Room) {},
-			WakeUpkeep:    func() {},
-			WakeEmit:      func(ids.ShardID) {},
-			SyncSchedules: func(context.Context) error { return nil },
+			Clock:            clk,
+			Executor:         ex,
+			DataShards:       []Shard{sh},
+			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
+			WakeRoom:         func(outbox.Room) {},
+			WakeUpkeep:       func() {},
+			WakeEmit:         func(ids.ShardID) {},
+			SyncSchedules:    func(context.Context) error { return nil },
+			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops: func(_ context.Context, shardID ids.ShardID) error {
 				if shardID != sh.ID {
 					t.Errorf("SyncDrops shardID = %q, want %q", shardID, sh.ID)

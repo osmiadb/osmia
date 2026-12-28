@@ -1,9 +1,12 @@
 package node
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -13,6 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -426,5 +431,137 @@ func TestResumeRaceHoldsAllDataShardExecutors(t *testing.T) {
 				t.Fatalf("global LSN advanced from %d to %d while paused locally", beforeLSN, got)
 			}
 		})
+	})
+}
+
+func TestNodeConfigWiresIsShardBackgroundPaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n, metaProc, _ := openOP4Node(t, clk)
+		pauseAndSyncAll(t, n, metaProc)
+		resumeMetaOnly(t, n)
+
+		ttlCfg := tableTTLConfig(n, metaProc)
+		metaPaused, err := ttlCfg.IsBackgroundPaused(t.Context())
+		if err != nil || metaPaused {
+			t.Fatalf("tableTTLConfig.IsBackgroundPaused = (%v, %v), want (false, nil)", metaPaused, err)
+		}
+		shardPaused, err := ttlCfg.IsShardBackgroundPaused(t.Context(), shardmap.GlobalID)
+		if err != nil || !shardPaused {
+			t.Fatalf("tableTTLConfig.IsShardBackgroundPaused(global) = (%v, %v), want (true, nil)", shardPaused, err)
+		}
+
+		jrCfg := jobRunnerConfig(n, metaProc)
+		metaPaused, err = jrCfg.IsBackgroundPaused(t.Context())
+		if err != nil || metaPaused {
+			t.Fatalf("jobRunnerConfig.IsBackgroundPaused = (%v, %v), want (false, nil)", metaPaused, err)
+		}
+		shardPaused, err = jrCfg.IsShardBackgroundPaused(t.Context(), shardmap.GlobalID)
+		if err != nil || !shardPaused {
+			t.Fatalf("jobRunnerConfig.IsShardBackgroundPaused(global) = (%v, %v), want (true, nil)", shardPaused, err)
+		}
+	})
+}
+
+func TestMetaControlApplyWakesJobsAndRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n, _, _ := openOP4Node(t, clk)
+		// Applies read n.jobs from their own goroutines.
+		synctest.Wait()
+		if err := n.jobs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var dataWorkerCalls, dataRetentionCalls atomic.Int32
+		r := newJobRunnerShell(n)
+		n.jobs = r
+		r.Start(jobrunner.Config{
+			SyncAllTo:          func(context.Context, logentry.LSN) error { return nil },
+			MetaLeading:        func() bool { return true },
+			ShardLeading:       func(ids.ShardID) bool { return true },
+			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) {
+				return false, nil
+			},
+			IsDiskFull:            func() bool { return false },
+			ForegroundCount:       func(ids.ShardID) int { return 0 },
+			ListActiveMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) { return nil, nil },
+			ListShardPendingDDL: func(context.Context, ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
+				return nil, nil
+			},
+			ReadShardProgress: func(context.Context, ids.ShardID, ids.TenantTypeID, ids.JobID) (jobfmt.JobProgress, bool, error) {
+				var zero jobfmt.JobProgress
+				return zero, false, nil
+			},
+			SweepOrphanProgress: func(context.Context, ids.ShardID) (opt.Val[int], error) {
+				return opt.Some(0), nil
+			},
+			PromoteDDLJob: func(context.Context, ids.JobID, ids.ObjectID, catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, nil
+			},
+			FinalizeDDLJob: func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, nil
+			},
+			FailDDLJob: func(context.Context, ids.JobID, ids.ObjectID, reasons.Error, string) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, nil
+			},
+			UpdateJobProgress: func(context.Context, ids.JobID, uint64) error { return nil },
+			ExecuteDDLChunk: func(context.Context, ids.ShardID, queryprocessor.PendingDDLTask, jobfmt.JobOwner, int, bool) (queryprocessor.ChunkOutcome, error) {
+				return queryprocessor.ChunkAdvanced{}, nil
+			},
+			ReportChunkError:     func(context.Context, ids.ShardID, ids.JobID, error) {},
+			ReportRetentionError: func(context.Context, ids.ShardID, error) {},
+			ReadShardJobSnapshot: func(context.Context, ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
+				return queryprocessor.JobShardSnapshot{}, nil
+			},
+			ReadShardJobSnapshotChunk: func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+				if sid != shardmap.MetaID {
+					dataRetentionCalls.Add(1)
+				}
+				return queryprocessor.JobShardSnapshotChunk{}, nil
+			},
+			DeleteShardJobs: func(context.Context, ids.ShardID, []queryprocessor.FinishedJobRef) (int, bool, error) {
+				return 0, false, nil
+			},
+			ListShardActiveDMLJobs: func(_ context.Context, sid ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+				if sid != shardmap.MetaID {
+					dataWorkerCalls.Add(1)
+				}
+				return nil, nil
+			},
+			ExecuteDMLChunk: func(context.Context, ids.ShardID, queryprocessor.ActiveDMLTask, int) (queryprocessor.DMLChunkOutcome, error) {
+				return queryprocessor.DMLChunkAdvanced{}, nil
+			},
+			ListActiveMetaDMLJobs: func(context.Context) ([]queryprocessor.MetaDMLJob, error) { return nil, nil },
+			ListShardCrossTenantDMLJobs: func(context.Context, ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error) {
+				return nil, nil
+			},
+			ExecuteCrossTenantDMLChunk: func(context.Context, ids.ShardID, queryprocessor.CrossTenantDMLTask, int, queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
+				return queryprocessor.DMLChunkAdvanced{}, nil
+			},
+			FinalizeCrossTenantDMLJob: func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, nil
+			},
+		})
+		// Stop streamUpkeep so autonomous ControlState sync cannot mask Meta's WakeAll.
+		if err := n.streamUpkeep.Close(); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.Resume(background.Autonomous)
+		n.o.Executor.Resume(background.Maintenance)
+		n.o.Executor.RunUntilQuiet()
+		dataWorkerCalls.Store(0)
+		dataRetentionCalls.Store(0)
+
+		resumeMetaOnly(t, n)
+		n.o.Executor.RunUntilQuiet()
+
+		wantShards := int32(len(n.dataShards))
+		if got := dataWorkerCalls.Load(); got != wantShards {
+			t.Fatalf("data shard job worker wake count = %d, want %d", got, wantShards)
+		}
+		if got := dataRetentionCalls.Load(); got != wantShards {
+			t.Fatalf("data shard job retention wake count = %d, want %d", got, wantShards)
+		}
 	})
 }

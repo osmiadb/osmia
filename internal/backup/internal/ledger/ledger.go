@@ -39,11 +39,11 @@
 //     directory saw at each destination. The caller supplies the own
 //     ids.DatabaseHistory to Boot; Claim either reuses the identity of an open
 //     start in the record or generates a new one.
-//   - Claim accepts an existing log/1 only when its ID belongs to an open start
-//     in the record (from any URL, unless this URL already has a KnownLog). It
-//     never settles the open start; Boot does so after Meta stores the
-//     identity. A losing claim removes only its URL's open start and removes
-//     the local record file via Local.Remove when nothing remains.
+//   - Claim refuses any record that already contains a KnownLog, and accepts an
+//     existing log/1 only when its ID belongs to an open start in the record
+//     (from any URL). It never settles the open start; Boot does so after Meta
+//     stores the identity. A losing claim removes only its URL's open start and
+//     removes the local record file via Local.Remove when nothing remains.
 //   - Every name except log/1 and create-check carries the ID of log item 1, the
 //     DestinationID.
 //     A reader ignores names with another ID, and refuses an object that names

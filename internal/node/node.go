@@ -920,6 +920,28 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	if err := n.startTerm(n.meta, states[0]); err != nil {
 		return nil, err
 	}
+	// A won takeover writes the new identity and, for a restored directory,
+	// pauses its unfinished jobs. It runs before the identity is read, so the
+	// identity held in memory is the new one.
+	if err := applyWonTakeover(ctx, n); err != nil {
+		return nil, err
+	}
+	// Resolve or claim the database identity before queryprocessor.Start can
+	// commit catalog bootstrap as Meta LSN 1, so a refused start leaves Meta's
+	// WAL untouched.
+	metaView, err := n.meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := n.dbID.LoadOrInit(ctx, metaView, dbid.Committer{
+		NewID:   n.newDatabaseIdentity,
+		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
+		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			return n.waitShardAppliedLSN(ctx, n.meta, ans.LSN)
+		},
+	}); err != nil {
+		return nil, err
+	}
 	var metaQPM queryprocessor.Metrics
 	if sm := n.metricsAgg.ForShard(n.meta.id); sm != nil {
 		metaQPM = sm
@@ -952,24 +974,6 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		return nil, err
 	}
 	n.meta.proc = metaProc
-
-	// A won takeover writes the new identity before the identity is read.
-	if err := applyWonTakeover(ctx, n); err != nil {
-		return nil, err
-	}
-	metaView, err := n.meta.machine.Views().View()
-	if err != nil {
-		return nil, err
-	}
-	if _, err := n.dbID.LoadOrInit(ctx, metaView, dbid.Committer{
-		NewID:   n.newDatabaseIdentity,
-		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
-		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			return n.waitShardAppliedLSN(ctx, n.meta, ans.LSN)
-		},
-	}); err != nil {
-		return nil, err
-	}
 
 	sm, err := n.router.initOrLoadShardMap(ctx)
 	if err != nil {

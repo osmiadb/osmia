@@ -18,12 +18,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/atomicfile"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"

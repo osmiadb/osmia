@@ -98,20 +98,26 @@
 //
 //   - Claim claims an unused destination for a database that does not yet have
 //     an identity in Meta (or resumes an open start already recorded in
-//     <data-dir>/backup-state). It holds an exclusive LockDir on the data
-//     directory (creating no file inside it) from before the first read of the
-//     record until it returns; a concurrent claim fails with DirInUseError
-//     (exit code 3). Claim reads log/1, the legacy marker, and one bounded
-//     ListPage over log/0000000000 after log/1; probes conditional create
-//     before writing locally; persists a fresh item ID (reusing any open start
-//     identity in the record) durably in <data-dir>/backup-state; sends log/1
-//     at most once and reads it back regardless of result (retrying up to 3
-//     distinct IDs when absent); removes only this URL's open start (deleting
-//     backup-state when empty) when another writer won log/1; and never settles
-//     the start (Boot settles it after Meta stores the identity).
-//   - OpenStartWithoutDestinationError refuses opening a data directory without
-//     --backup-url (or offline create-admin-token) when Meta has no identity
-//     and backup-state holds an open start.
+//     <data-dir>/backup-state). When the data directory exists, Claim holds an
+//     exclusive LockDir on it (creating no file inside it) from before the
+//     first read of the record until it returns; when it does not exist, Claim
+//     performs read-only destination checks first, creates and locks the
+//     directory, proceeds directly to Steps 3 and 4 when this call created an
+//     empty directory, and otherwise runs the full claim under the lock. Under
+//     the lock, Claim
+//     refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
+//     removes any stale backup-state.tmp, refuses any record that already holds
+//     a KnownLog, reads log/1, the legacy marker, and one bounded ListPage over
+//     log/0000000000 after log/1, probes conditional create before writing
+//     locally, persists a fresh item ID (reusing any open start identity in the
+//     record) durably in <data-dir>/backup-state, sends log/1 at most once and
+//     reads it back regardless of result (retrying up to 3 distinct IDs when
+//     absent), removes only this URL's open start (deleting backup-state when
+//     empty) when another writer won log/1, and never settles the start (Boot
+//     settles it after Meta stores the identity).
+//   - CheckNoOpenStart returns OpenStartWithoutDestinationError when opening a
+//     data directory without --backup-url (or offline create-admin-token) and
+//     backup-state holds an open start.
 //   - VerifyDestinationAtBoot rejects incompatible formats, foreign databases,
 //     other branches, superseded histories, history conflicts, missing
 //     confirmed logs/commits, and destinations lacking conditional create with

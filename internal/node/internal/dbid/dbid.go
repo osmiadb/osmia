@@ -47,19 +47,7 @@ type Committer struct {
 
 // Random returns a new random DatabaseHistory with history number 1.
 func Random(context.Context) (ids.DatabaseHistory, error) {
-	dbID, err := ids.NewDatabaseID(rand.Reader)
-	if err != nil {
-		return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
-	}
-	histID, err := ids.NewHistoryID(rand.Reader)
-	if err != nil {
-		return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
-	}
-	id, err := ids.NewDatabaseHistory(dbID, 1, histID)
-	if err != nil {
-		return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
-	}
-	return id, nil
+	return ids.NewInitialDatabaseHistory(rand.Reader)
 }
 
 // Store holds the DatabaseHistory once loaded or initialized on Meta. Every

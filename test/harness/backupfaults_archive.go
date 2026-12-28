@@ -534,12 +534,14 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		}
 	}
 	var (
-		base1Deleted bool
-		allBase3     bool
-		gcDone       bool
-		graceStepped bool
-		postGCDest   archive.Destination
+		base1Deleted     bool
+		allBase3         bool
+		gcDone           bool
+		lastSteppedClose opt.Val[backupfmt.UnixNanos]
+		clockErr         error
+		postGCDest       archive.Destination
 	)
+	tBase3Nanos := backupfmt.UnixNanos(tBase3.UnixNano())
 	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
 		if !ok {
@@ -555,10 +557,21 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		}
 		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(dest, backupPrefix), wantShards)
 		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, dest.DestinationID(), dest.CurrentHistory(), wantShards, base2Latest)
-		if allBase3 && gcDone && !base1Deleted && !graceStepped {
-			// A Close written at tBase3 waits gcGrace (1h) before deleting base 1.
-			graceStepped = true
-			_ = advanceOSClock(p1.control, time.Hour+time.Minute)
+		if allBase3 && gcDone && !base1Deleted {
+			// Wait until a post-base-3 CloseItem is written before advancing the
+			// clock past its gcGrace (1h), so the CloseItem cannot be stamped
+			// after the jump and freeze before aging out base 1.
+			if closeAt, hasClose := dest.LastCloseWrittenAt().Get(); hasClose && closeAt >= tBase3Nanos {
+				prev, hasPrev := lastSteppedClose.Get()
+				if !hasPrev || closeAt > prev {
+					lastSteppedClose = opt.Some(closeAt)
+					target := time.Unix(0, int64(closeAt)).UTC().Add(time.Hour + time.Minute)
+					if _, err := setOSClock(p1.control, target); err != nil {
+						clockErr = err
+						return true
+					}
+				}
+			}
 			return false
 		}
 		if base1Deleted && allBase3 && gcDone {
@@ -567,6 +580,10 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		}
 		return false
 	})
+	if clockErr != nil {
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(clockErr, serr)
+	}
 	if !gcWitnessed {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(fmt.Errorf("retention GC after base 3 not witnessed (base1Deleted=%t allBase3=%t postBase3GC=%t); keys=%v", base1Deleted, allBase3, gcDone, srv.Keys()), serr)
@@ -642,20 +659,12 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		tornKey         atomic.Pointer[string]
 		missedMarkerGet atomic.Bool
 	)
-	// The first node keeps reading log/1 while the second one boots, so the
-	// one missed read has to pick the second node by the key that signs it.
-	const secondAccessKey = "harness-second-ak"
 	histPfx := "/" + bucket + "/" + backupPrefix + "h/"
 	log1Path := "/" + bucket + "/" + backupPrefix + backupfmt.FirstItemKey().String()
 	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, histPfx) && tornKey.Load() == nil {
 			if tornKey.CompareAndSwap(nil, new(strings.TrimPrefix(r.URL.Path, "/"+bucket+"/"))) {
 				return s3fake.FaultAction{CloseConn: true, TearBodyBytes: backupFaultTearBytes}
-			}
-		}
-		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
-			if missedMarkerGet.CompareAndSwap(false, true) {
-				return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
 			}
 		}
 		return s3fake.FaultAction{}
@@ -749,6 +758,9 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
+	// Match the second node by its signing key so the single injected 404 hits
+	// only the second node's initial GET log/1.
+	const secondAccessKey = "harness-second-ak"
 	raceSrv.SetFault(func(r *http.Request) s3fake.FaultAction {
 		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
 			if missedMarkerGet.CompareAndSwap(false, true) {

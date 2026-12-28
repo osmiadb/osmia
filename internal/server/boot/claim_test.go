@@ -2,11 +2,13 @@ package boot
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node"
@@ -22,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 func bootDeps(dataDir, backupURL string, env map[string]string) (server.Deps, *[]int) {
@@ -144,4 +148,113 @@ func TestBootRefusesWhenDirectoryClaimLockHeld(t *testing.T) {
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("entries after locked dir refusal = %v (err=%v), want empty", entries, err)
 	}
+}
+
+func TestBootLateClaimRefusesWhenDirectoryClaimLockHeld(t *testing.T) {
+	bdir := t.TempDir()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, node.WALDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lk, err := vfs.OS{}.LockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lk.Close() }()
+
+	d, codes := bootDeps(dir, "file://"+bdir, nil)
+	err = Run(t.Context(), d)
+	if _, ok := errors.AsType[*server.StartupError](err); !ok || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("boot.Run with wal/ and held LockDir = %v, want *server.StartupError saying in use", err)
+	}
+	if len(*codes) != 0 {
+		t.Fatalf("halt exit codes = %v, want empty", *codes)
+	}
+}
+
+func TestBootSIGTERMDuringClaimExitsCleanly(t *testing.T) {
+	for _, withWAL := range []bool{false, true} {
+		name := "early_claim_without_wal"
+		if withWAL {
+			name = "late_dbid_claim_with_wal"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv := s3fake.New(s3fake.Options{Bucket: "cancel-claim", ConditionalMode: s3fake.Conditional412})
+			defer srv.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			srv.SetFault(func(*http.Request) s3fake.FaultAction {
+				cancel()
+				return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "stopping"}
+			})
+			env := map[string]string{
+				"AWS_REGION":            "us-east-1",
+				"AWS_ACCESS_KEY_ID":     "test-ak",
+				"AWS_SECRET_ACCESS_KEY": "test-sk",
+				"AWS_ENDPOINT_URL_S3":   srv.URL(),
+				"AWS_S3_USE_PATH_STYLE": "true",
+			}
+			dir := t.TempDir()
+			if withWAL {
+				if err := os.Mkdir(filepath.Join(dir, node.WALDir), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d, codes := bootDeps(dir, "s3://cancel-claim/p", env)
+			err := Run(ctx, d)
+			if err != nil {
+				t.Fatalf("boot.Run canceled during claim = %v, want nil (clean exit 0)", err)
+			}
+			if len(*codes) != 0 {
+				t.Fatalf("halt exit codes = %v, want empty", *codes)
+			}
+		})
+	}
+}
+
+func TestBootNoBackupURLFatalErrorOnCorruptOrUnreadableRecord(t *testing.T) {
+	t.Run("corrupt_bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), []byte("corrupt-backup-state"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d, codes := bootDeps(dir, "", nil)
+		err := Run(t.Context(), d)
+		if !slices.Equal(*codes, []int{1}) {
+			t.Fatalf("halt exit codes = %v (err=%v), want [1]", *codes, err)
+		}
+		if _, isStartup := errors.AsType[*server.StartupError](err); isStartup {
+			t.Fatalf("corrupt backup-state returned *server.StartupError: %v", err)
+		}
+		if !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Fatalf("corrupt backup-state err = %v, want ErrDataCorrupted", err)
+		}
+	})
+
+	t.Run("read_error", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), []byte("present"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d, codes := bootDeps(dir, "", nil)
+		d.Disk = &vfstest.HookFS{
+			Base: vfs.OS{},
+			OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+				if filepath.Base(name) == backup.RecordFile {
+					return nil, errors.New("injected read failure")
+				}
+				return base.Open(name)
+			},
+		}
+		err := Run(t.Context(), d)
+		if !slices.Equal(*codes, []int{1}) {
+			t.Fatalf("halt exit codes = %v (err=%v), want [1]", *codes, err)
+		}
+		if _, isStartup := errors.AsType[*server.StartupError](err); isStartup {
+			t.Fatalf("unreadable backup-state returned *server.StartupError: %v", err)
+		}
+		if !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Fatalf("unreadable backup-state err = %v, want ErrDataCorrupted", err)
+		}
+	})
 }

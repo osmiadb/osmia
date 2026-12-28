@@ -3,11 +3,11 @@ package backup
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"path/filepath"
 	"syscall"
 
+	"github.com/osmiadb/osmia/internal/environment/atomicfile"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -37,64 +37,52 @@ func (r fileRecord) Load() (opt.Val[[]byte], error) {
 }
 
 func (r fileRecord) Save(data []byte) error {
-	path := filepath.Join(r.dir, RecordFile)
-	if err := writeAtomicFile(r.fs, r.dir, path, data); err != nil {
+	path := r.Path()
+	if err := atomicfile.Write(r.fs, r.dir, path, data); err != nil {
 		return diskerr.WriteFailed(fmt.Errorf("write backup record %s: %w", path, err))
 	}
 	return nil
 }
 
 func (r fileRecord) Remove() error {
-	path := filepath.Join(r.dir, RecordFile)
-	err := r.fs.Remove(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	path := r.Path()
+	removedRec, err := removeFileIfExists(r.fs, path)
 	if err != nil {
 		return diskerr.WriteFailed(fmt.Errorf("remove backup record %s: %w", path, err))
 	}
-	if err := syncDir(r.fs, r.dir); err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("sync directory %s after removing backup record %s: %w", r.dir, path, err))
-	}
-	return nil
-}
-
-func writeAtomicFile(fsys vfs.FS, dir, path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := fsys.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove stale temp file %s: %w", tmp, err)
-	}
-	f, err := fsys.Create(tmp)
+	removedTmp, err := atomicfile.RemoveTemp(r.fs, path)
 	if err != nil {
-		return fmt.Errorf("create temp file %s: %w", tmp, err)
+		return diskerr.WriteFailed(fmt.Errorf("remove backup record temp file %s: %w", path, err))
 	}
-	werr := writeAllBytes(f, data)
-	serr := f.Sync()
-	cerr := f.Close()
-	if err := errors.Join(werr, serr, cerr); err != nil {
-		_ = fsys.Remove(tmp)
-		return fmt.Errorf("write and sync temp file %s: %w", tmp, err)
-	}
-	if err := fsys.Rename(tmp, path); err != nil {
-		_ = fsys.Remove(tmp)
-		return fmt.Errorf("rename temp file %s to %s: %w", tmp, path, err)
-	}
-	if err := syncDir(fsys, dir); err != nil {
-		return fmt.Errorf("sync directory %s after writing %s: %w", dir, path, err)
+	if removedRec || removedTmp {
+		if err := syncDir(r.fs, r.dir); err != nil {
+			return diskerr.WriteFailed(fmt.Errorf("sync directory %s after removing backup record %s: %w", r.dir, path, err))
+		}
 	}
 	return nil
 }
 
-func writeAllBytes(w io.Writer, b []byte) error {
-	for len(b) > 0 {
-		n, err := w.Write(b)
-		if err != nil {
-			return err
+func removeFileIfExists(fsys vfs.FS, path string) (bool, error) {
+	err := fsys.Remove(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeStaleRecordTemp(fsys vfs.FS, dir string) error {
+	path := filepath.Join(dir, RecordFile)
+	removedTmp, err := atomicfile.RemoveTemp(fsys, path)
+	if err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("remove stale backup record temp file %s: %w", path, err))
+	}
+	if removedTmp {
+		if err := syncDir(fsys, dir); err != nil {
+			return diskerr.WriteFailed(fmt.Errorf("sync directory %s after removing stale backup record temp file: %w", dir, err))
 		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		b = b[n:]
 	}
 	return nil
 }
@@ -119,6 +107,14 @@ func makeDataDirTrack(fsys vfs.FS, dir string) ([]string, error) {
 		if err := fsys.Mkdir(dir); err != nil {
 			if !errors.Is(err, fs.ErrExist) {
 				return created, fmt.Errorf("make the data directory %s: %w", dir, err)
+			}
+			// Verify a concurrent creator made a directory rather than a file.
+			existing, serr := fsys.Stat(dir)
+			if serr != nil {
+				return created, fmt.Errorf("read the data directory %s: %w", dir, serr)
+			}
+			if !existing.IsDir() {
+				return created, fmt.Errorf("the data directory %s is not a directory", dir)
 			}
 		} else {
 			created = append(created, dir)

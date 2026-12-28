@@ -36,29 +36,66 @@ func (e *MissingFirstItemError) Error() string {
 
 var errNoChange = errors.New("backup record unchanged")
 
-// Claim claims an unused destination for a database that has no identity in
-// Meta yet, or continues an open start already recorded in records. When hasDir
-// is true, the caller must hold the data directory lock from before Claim is
-// called until it returns. When hasDir is false, lockDir is invoked right
-// before step 3 writes the first local record. onLostCreated runs only when a
-// losing claim empties and removes the record file. Claim never settles the
-// open start; Boot does so after Meta durably stores the returned identity.
-func (l *Ledger) Claim(
-	ctx context.Context,
-	now time.Time,
-	hasDir bool,
-	lockDir func() error,
-	onLostCreated func() error,
-) (ids.DatabaseHistory, error) {
-	rec := backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion}
-	if hasDir {
-		var err error
-		rec, err = l.records.Get()
-		if err != nil {
-			return ids.DatabaseHistory{}, err
-		}
+// UnusedCheck attests that VerifyUnused passed Steps 1 and 2 for an empty
+// record. It authorizes ClaimEmptyDir to proceed directly to Steps 3 and 4 once
+// the caller holds the lock on a directory verified to be empty.
+type UnusedCheck struct {
+	verified bool
+}
+
+// VerifyUnused performs the read-only destination checks (log/1, legacy marker,
+// later log items, and conditional-create probe) without reading or modifying
+// records. Callers use it before creating a missing data directory so refusals
+// leave nothing behind on disk.
+func (l *Ledger) VerifyUnused(ctx context.Context) (UnusedCheck, error) {
+	firstOpt, err := ReadFirstItem(ctx, l.store)
+	if err != nil {
+		return UnusedCheck{}, err
 	}
-	lost := hasKnownLog(rec, l.url)
+	if first, exists := firstOpt.Get(); exists {
+		return UnusedCheck{}, &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
+	}
+	if err := l.verifyNoMarkerOrLaterItem(ctx); err != nil {
+		return UnusedCheck{}, err
+	}
+	if err := l.probe(ctx); err != nil {
+		return UnusedCheck{}, err
+	}
+	return UnusedCheck{verified: true}, nil
+}
+
+// ClaimEmptyDir performs Steps 3 and 4 after VerifyUnused passed and the caller
+// acquired the lock on a directory verified to be empty. It refuses any record
+// that already contains a KnownLog.
+func (l *Ledger) ClaimEmptyDir(ctx context.Context, check UnusedCheck, now time.Time) (ids.DatabaseHistory, error) {
+	if !check.verified {
+		return ids.DatabaseHistory{}, errors.New("claim backup destination: unused check was not verified")
+	}
+	rec, err := l.records.Get()
+	if err != nil {
+		return ids.DatabaseHistory{}, err
+	}
+	if hasAnyKnownLog(rec) {
+		return ids.DatabaseHistory{}, &LostError{msg: "backup record already knows a log, but Meta has no database identity"}
+	}
+	return l.claimSteps34(ctx, now)
+}
+
+// Claim claims an unused destination for a database that has no identity in
+// Meta yet, or continues an open start already recorded in records. The caller
+// must hold the data directory lock from before Claim is called until it
+// returns. Claim refuses any record that already contains a KnownLog, because
+// Meta already had an identity or another server already booted on this
+// directory. Claim never settles the open start; Boot does so after Meta
+// durably stores the returned identity.
+func (l *Ledger) Claim(ctx context.Context, now time.Time) (ids.DatabaseHistory, error) {
+	rec, err := l.records.Get()
+	if err != nil {
+		return ids.DatabaseHistory{}, err
+	}
+	if hasAnyKnownLog(rec) {
+		return ids.DatabaseHistory{}, &LostError{msg: "backup record already knows a log, but Meta has no database identity"}
+	}
 
 	// Step 1: read log/1, the old-format marker, and one bounded list of
 	// log/0000000000 after log/1 to detect a missing first record.
@@ -67,66 +104,32 @@ func (l *Ledger) Claim(
 		return ids.DatabaseHistory{}, err
 	}
 	if first, exists := firstOpt.Get(); exists {
-		if !lost {
-			if open, ok := findMatchingOpenStart(rec, first.Item.ItemID()); ok {
-				if first.Item.ItemIdentity() != open.Identity {
-					return ids.DatabaseHistory{}, fmt.Errorf("claim backup destination: log item 1 identity %s does not match open start identity %s", first.Item.ItemIdentity(), open.Identity)
-				}
-				return open.Identity, nil
+		if open, ok := findMatchingOpenStart(rec, first.Item.ItemID()); ok {
+			if first.Item.ItemIdentity() != open.Identity {
+				return ids.DatabaseHistory{}, fmt.Errorf("claim backup destination: log item 1 identity %s does not match open start identity %s", first.Item.ItemIdentity(), open.Identity)
 			}
-			if hasDir {
-				emptied, rerr := removeOpenStart(l.records, l.url)
-				var cerr error
-				if emptied && onLostCreated != nil {
-					cerr = onLostCreated()
-				}
-				ferr := &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
-				if rerr != nil || cerr != nil {
-					return ids.DatabaseHistory{}, errors.Join(ferr, rerr, cerr)
-				}
-				return ids.DatabaseHistory{}, ferr
-			}
-			return ids.DatabaseHistory{}, &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
+			return open.Identity, nil
 		}
-		if kl, ok := knownLogForURL(rec, l.url); ok && backupfmt.DestinationIDOf(first.Item.ItemID()) == kl.DestinationID {
-			return ids.DatabaseHistory{}, &LostError{msg: "backup record already knows a log for this URL, but Meta has no database identity"}
+		rerr := removeOpenStart(l.records, l.url)
+		ferr := &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
+		if rerr != nil {
+			return ids.DatabaseHistory{}, errors.Join(ferr, rerr)
 		}
-		return ids.DatabaseHistory{}, &ForeignDatabaseError{Owner: first.Item.ItemIdentity().DatabaseID()}
+		return ids.DatabaseHistory{}, ferr
 	}
-
-	old, err := l.store.Get(ctx, backupfmt.MarkerKey())
-	if err == nil {
-		hdr, _, derr := backupfmt.DecodeEnvelope(old)
-		if derr != nil {
-			return ids.DatabaseHistory{}, fmt.Errorf("read old backup marker: %w", derr)
-		}
-		return ids.DatabaseHistory{}, &OldFormatError{Owner: hdr.DatabaseID}
-	}
-	if !errors.Is(err, objstore.ErrNotFound) {
+	if err := l.verifyNoMarkerOrLaterItem(ctx); err != nil {
 		return ids.DatabaseHistory{}, err
-	}
-	laterOpt, err := findLaterLogItem(ctx, l.store)
-	if err != nil {
-		return ids.DatabaseHistory{}, err
-	}
-	if later, ok := laterOpt.Get(); ok {
-		return ids.DatabaseHistory{}, &MissingFirstItemError{LaterItem: later}
-	}
-	if lost {
-		return ids.DatabaseHistory{}, &LostError{msg: "backup destination has no log, and this data directory wrote to it before"}
 	}
 
 	// Step 2: verify conditional create before writing anything locally.
+	// When VerifyUnused already passed on this Ledger, probe is a no-op.
 	if err := l.probe(ctx); err != nil {
 		return ids.DatabaseHistory{}, err
 	}
+	return l.claimSteps34(ctx, now)
+}
 
-	if !hasDir {
-		if err := lockDir(); err != nil {
-			return ids.DatabaseHistory{}, err
-		}
-	}
-
+func (l *Ledger) claimSteps34(ctx context.Context, now time.Time) (ids.DatabaseHistory, error) {
 	// Steps 3 and 4: persist a fresh item ID (reusing any open start identity
 	// in the record), send log/1 once, and read it back regardless of result.
 	var lastErr error
@@ -158,18 +161,36 @@ func (l *Ledger) Claim(
 			}
 			return open.Identity, nil
 		}
-		emptied, rerr := removeOpenStart(l.records, l.url)
-		var cerr error
-		if emptied && onLostCreated != nil {
-			cerr = onLostCreated()
-		}
+		rerr := removeOpenStart(l.records, l.url)
 		ferr := classifyIdentityError(first.Item.ItemIdentity(), identity)
-		if rerr != nil || cerr != nil {
-			return ids.DatabaseHistory{}, errors.Join(ferr, rerr, cerr)
+		if rerr != nil {
+			return ids.DatabaseHistory{}, errors.Join(ferr, rerr)
 		}
 		return ids.DatabaseHistory{}, ferr
 	}
 	return ids.DatabaseHistory{}, lastErr
+}
+
+func (l *Ledger) verifyNoMarkerOrLaterItem(ctx context.Context) error {
+	old, err := l.store.Get(ctx, backupfmt.MarkerKey())
+	if err == nil {
+		hdr, _, derr := backupfmt.DecodeEnvelope(old)
+		if derr != nil {
+			return fmt.Errorf("read old backup marker: %w", derr)
+		}
+		return &OldFormatError{Owner: hdr.DatabaseID}
+	}
+	if !errors.Is(err, objstore.ErrNotFound) {
+		return err
+	}
+	laterOpt, err := findLaterLogItem(ctx, l.store)
+	if err != nil {
+		return err
+	}
+	if later, ok := laterOpt.Get(); ok {
+		return &MissingFirstItemError{LaterItem: later}
+	}
+	return nil
 }
 
 func findLaterLogItem(ctx context.Context, store objstore.Reader) (opt.Val[backupfmt.ObjectKey], error) {
@@ -193,52 +214,26 @@ func findMatchingOpenStart(rec backupfmt.BackupRecord, id backupfmt.ItemID) (bac
 	return backupfmt.OpenStart{}, false
 }
 
-func knownLogForURL(rec backupfmt.BackupRecord, url string) (backupfmt.KnownLog, bool) {
-	for _, h := range rec.Histories {
-		kl, ok := h.State.(backupfmt.KnownLog)
-		if ok && h.URL == url {
-			return kl, true
-		}
-	}
-	return backupfmt.KnownLog{}, false
+func hasAnyKnownLog(rec backupfmt.BackupRecord) bool {
+	return slices.ContainsFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
+		_, isKnown := h.State.(backupfmt.KnownLog)
+		return isKnown
+	})
 }
 
-func hasKnownLog(rec backupfmt.BackupRecord, url string) bool {
-	_, ok := knownLogForURL(rec, url)
-	return ok
-}
-
-func removeOpenStart(records *RecordStore, url string) (bool, error) {
-	var emptied bool
+func removeOpenStart(records *RecordStore, url string) error {
 	err := records.Update(func(rec *backupfmt.BackupRecord) error {
 		next := withoutOpenStart(rec.Histories, url)
 		if len(next) == len(rec.Histories) {
 			return errNoChange
 		}
 		rec.Histories = next
-		emptied = isEmptyRecord(*rec)
 		return nil
 	})
 	if errors.Is(err, errNoChange) {
-		return false, nil
+		return nil
 	}
-	return emptied, err
-}
-
-func randomDatabaseHistory() (ids.DatabaseHistory, error) {
-	dbID, err := ids.NewDatabaseID(rand.Reader)
-	if err != nil {
-		return ids.DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
-	}
-	histID, err := ids.NewHistoryID(rand.Reader)
-	if err != nil {
-		return ids.DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
-	}
-	dh, err := ids.NewDatabaseHistory(dbID, 1, histID)
-	if err != nil {
-		return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
-	}
-	return dh, nil
+	return err
 }
 
 // appendOpenStart persists a fresh item ID in the open start for url (reusing
@@ -275,7 +270,7 @@ func appendOpenStart(records *RecordStore, url string, forced opt.Val[ids.Databa
 			chosen = rec.Histories[idx].State.(backupfmt.OpenStart).Identity
 		} else {
 			var rerr error
-			chosen, rerr = randomDatabaseHistory()
+			chosen, rerr = ids.NewInitialDatabaseHistory(rand.Reader)
 			if rerr != nil {
 				return rerr
 			}

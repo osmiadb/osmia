@@ -90,12 +90,12 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 			return server.NewStartupError(err)
 		}
 		if !hasDB {
-			hasOpen, err := backup.NewRecordStore(backup.NewFileRecord(fsys, d.Config.DataDir)).HasOpenStart()
-			if err != nil {
+			records := backup.NewRecordStore(backup.NewFileRecord(fsys, d.Config.DataDir))
+			if err := backup.CheckNoOpenStart(records); err != nil {
+				if halt.Fatal(err) {
+					return d.Halt.Stop(ctx, err)
+				}
 				return server.NewStartupError(err)
-			}
-			if hasOpen {
-				return server.NewStartupError(backup.OpenStartWithoutDestinationError())
 			}
 		}
 	}
@@ -129,13 +129,14 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 		}
 		if !hasDB {
 			if _, err := backup.Claim(ctx, backup.ClaimConfig{
-				Store:   backupOpts.Store,
-				URL:     backupOpts.URL,
-				Records: backupOpts.Records,
-				FS:      fsys,
-				Dir:     d.Config.DataDir,
-				Clock:   d.Clock,
-				Logger:  d.Logger,
+				Store:             backupOpts.Store,
+				URL:               backupOpts.URL,
+				Records:           backupOpts.Records,
+				FS:                fsys,
+				Dir:               d.Config.DataDir,
+				Clock:             d.Clock,
+				Logger:            d.Logger,
+				RequireNoDatabase: true,
 			}); err != nil {
 				cerr := ln.Close()
 				if reloader != nil {
@@ -143,6 +144,12 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 				}
 				if halt.Fatal(err) {
 					return d.Halt.Stop(ctx, errors.Join(err, cerr))
+				}
+				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					if cerr != nil {
+						return server.NewStartupError(cerr)
+					}
+					return nil
 				}
 				return server.NewStartupError(errors.Join(err, cerr))
 			}

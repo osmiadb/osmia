@@ -931,8 +931,9 @@ func TestANewDatabaseNeedsAnAnswerOfTheDestination(t *testing.T) {
 		if code := p.wait(t); code != 3 {
 			t.Fatalf("missing log/1 exit = %d, want 3 (logs=%v)", code, p.logLines())
 		}
-		if !hasEvent(p.logLines(), "startup_failed") || !strings.Contains(fmt.Sprint(p.logLines()), "log item 1") {
-			t.Fatalf("expected startup_failed naming log item 1: %v", p.logLines())
+		joined := fmt.Sprint(p.logLines())
+		if !hasEvent(p.logLines(), "startup_failed") || !strings.Contains(joined, "log item 1") || !strings.Contains(joined, "--backup-url") || strings.Contains(joined, "osmia restore") {
+			t.Fatalf("expected startup_failed naming log item 1 and --backup-url without osmia restore: %v", p.logLines())
 		}
 		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 			t.Fatalf("dir not empty after missing log/1 refusal: entries=%v err=%v", entries, err)

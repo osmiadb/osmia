@@ -209,6 +209,7 @@ var defaultRules = Rules{
 	},
 	Platform: []string{
 		"background",
+		"environment/atomicfile",
 		"environment/clock",
 		"environment/vfs",
 		"logging",

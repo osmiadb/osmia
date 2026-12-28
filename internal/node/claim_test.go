@@ -157,21 +157,33 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read backup-state before refusals: %v", err)
 					}
-					// Offline create-admin-token must refuse and change nothing in backup-state or admin-token.
+					// Offline create-admin-token must refuse and change neither backup-state, admin-token, nor Meta WAL.
 					if _, err := CreateAdminToken(t.Context(), fsys, dir, clk); err == nil || !strings.Contains(err.Error(), "start the server with its backup destination first") {
 						t.Fatalf("CreateAdminToken = %v, want open-start refusal", err)
 					}
 					if _, err := fsys.Stat(filepath.Join(dir, AdminTokenFileName)); err == nil {
 						t.Fatal("admin-token file was created despite refusal")
 					}
-					// Opening without --backup-url must refuse too.
+					nCheckAdmin := openNodeForClaimTest(t, fsys, dir, nil)
+					adminLSN := nCheckAdmin.meta.log.CommittedLSN()
+					if cerr := nCheckAdmin.Close(t.Context(), false); cerr != nil {
+						t.Fatalf("close nCheckAdmin: %v", cerr)
+					}
+					if adminLSN != 0 {
+						t.Fatalf("refused CreateAdminToken mutated Meta WAL: CommittedLSN = %d, want 0", adminLSN)
+					}
+					// Opening without --backup-url must refuse and leave Meta WAL at LSN 0.
 					noBackup := openNodeForClaimTest(t, fsys, dir, nil)
 					_, err = noBackup.Lead(t.Context())
+					noBackupLSN := noBackup.meta.log.CommittedLSN()
 					if cerr := noBackup.Close(t.Context(), false); cerr != nil {
 						t.Fatalf("close noBackup: %v", cerr)
 					}
 					if _, ok := errors.AsType[*backup.DestinationError](err); !ok || !strings.Contains(err.Error(), "start the server with its backup destination first") {
 						t.Fatalf("Lead without --backup-url = %v, want open-start *DestinationError", err)
+					}
+					if noBackupLSN != 0 {
+						t.Fatalf("refused Lead without --backup-url mutated Meta WAL: CommittedLSN = %d, want 0", noBackupLSN)
 					}
 					afterState, err := vfs.ReadFile(fsys, filepath.Join(dir, backup.RecordFile))
 					if err != nil || string(afterState) != string(beforeState) {
@@ -179,7 +191,7 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 					}
 				}
 
-				// Restarting with the destination unreachable must fail (Meta still has no identity).
+				// Restarting with the destination unreachable must fail and leave Meta WAL at LSN 0.
 				down := &claimStopStore{
 					Store: mem,
 					onGet: func(context.Context, backupfmt.ObjectKey) ([]byte, bool, error) {
@@ -188,11 +200,15 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 				}
 				nDown := openNodeForClaimTest(t, fsys, dir, &backup.Options{Store: down, URL: "mem://dest", Retention: time.Hour})
 				_, err := nDown.Lead(t.Context())
+				downLSN := nDown.meta.log.CommittedLSN()
 				if cerr := nDown.Close(t.Context(), false); cerr != nil {
 					t.Fatalf("close nDown: %v", cerr)
 				}
 				if _, ok := errors.AsType[*backup.DestinationError](err); !ok || !errors.Is(err, objstore.ErrUnreachable) {
 					t.Fatalf("Lead with unreachable destination and no Meta identity = %v, want *DestinationError(ErrUnreachable)", err)
+				}
+				if downLSN != 0 {
+					t.Fatalf("refused Lead with unreachable destination mutated Meta WAL: CommittedLSN = %d, want 0", downLSN)
 				}
 
 				// Restarting with the destination succeeds and preserves the claimed identity.
@@ -200,6 +216,10 @@ func TestStopAtEachClaimStepAfterNodeOpenAndBeforeMetaIdentity(t *testing.T) {
 				if _, err := nOK.Lead(t.Context()); err != nil {
 					_ = nOK.Close(t.Context(), false)
 					t.Fatalf("Lead with destination: %v", err)
+				}
+				if lsn := nOK.meta.log.CommittedLSN(); lsn < 2 {
+					_ = nOK.Close(t.Context(), false)
+					t.Fatalf("Meta CommittedLSN after successful Lead = %d, want >= 2 (identity + catalog bootstrap)", lsn)
 				}
 				got, ok := nOK.DatabaseHistory().Get()
 				if !ok {

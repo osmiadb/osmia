@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -276,8 +277,12 @@ func TestBackupDestinationOwnership(t *testing.T) {
 		if code != 3 {
 			t.Fatalf("exit code = %d, want 3", code)
 		}
+		joined := fmt.Sprint(p.stdoutLines())
 		if !hasEvent(p.stdoutLines(), "backup_destination_in_use") {
 			t.Fatalf("expected backup_destination_in_use log event, got %v", p.stdoutLines())
+		}
+		if !strings.Contains(joined, "--backup-url") || strings.Contains(joined, "osmia restore") {
+			t.Fatalf("old-format refusal must name --backup-url and not osmia restore, got %v", p.stdoutLines())
 		}
 		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 			t.Fatalf("data dir not empty after old-format refusal: entries=%v err=%v", entries, err)

@@ -266,19 +266,20 @@ type cachedFile struct {
 // Destination holds the parsed, validated view of one backup destination
 // snapshot. All accessors return copies or immutable values.
 type Destination struct {
-	destID     backupfmt.DestinationID
-	identity   ids.DatabaseHistory
-	current    backupfmt.HistoryRef
-	logLen     backupfmt.LogIndex
-	floor      opt.Val[backupfmt.Floor]
-	oldestTime opt.Val[backupfmt.UnixNanos]
-	histories  []HistoryInfo
-	segments   []segment
-	commits    []CommitInfo
-	unused     []string
-	restorable opt.Val[RestorableRange]
-	manifests  map[string]cachedManifest
-	files      map[string]cachedFile
+	destID             backupfmt.DestinationID
+	identity           ids.DatabaseHistory
+	current            backupfmt.HistoryRef
+	logLen             backupfmt.LogIndex
+	floor              opt.Val[backupfmt.Floor]
+	lastCloseWrittenAt opt.Val[backupfmt.UnixNanos]
+	oldestTime         opt.Val[backupfmt.UnixNanos]
+	histories          []HistoryInfo
+	segments           []segment
+	commits            []CommitInfo
+	unused             []string
+	restorable         opt.Val[RestorableRange]
+	manifests          map[string]cachedManifest
+	files              map[string]cachedFile
 }
 
 // DestinationID returns the destination log ID derived from log item 1.
@@ -296,6 +297,10 @@ func (d Destination) LogLen() backupfmt.LogIndex { return d.logLen }
 
 // Floor returns the effective Floor from the log, if any item carried one.
 func (d Destination) Floor() opt.Val[backupfmt.Floor] { return d.floor }
+
+// LastCloseWrittenAt returns the WrittenAt timestamp of the latest CloseItem in
+// the log, if any CloseItem exists.
+func (d Destination) LastCloseWrittenAt() opt.Val[backupfmt.UnixNanos] { return d.lastCloseWrittenAt }
 
 // Histories returns all histories started in the log, oldest first.
 func (d Destination) Histories() []HistoryInfo { return slices.Clone(d.histories) }

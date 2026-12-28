@@ -78,12 +78,8 @@ func (n *Node) newDatabaseIdentity(ctx context.Context) (ids.DatabaseHistory, er
 		return dbid.Random(ctx)
 	}
 	records := backup.NewRecordStore(backup.NewFileRecord(n.o.FS, n.o.Dir))
-	hasOpen, err := records.HasOpenStart()
-	if err != nil {
+	if err := backup.CheckNoOpenStart(records); err != nil {
 		return ids.DatabaseHistory{}, err
-	}
-	if hasOpen {
-		return ids.DatabaseHistory{}, backup.OpenStartWithoutDestinationError()
 	}
 	return dbid.Random(ctx)
 }

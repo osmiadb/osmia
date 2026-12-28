@@ -403,7 +403,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if applied < committed {
 		return nil, fmt.Errorf("start the leader: the state machine applied the entries up to LSN %d, and the log layer committed the entries up to LSN %d", applied, committed)
 	}
-	_, found, err := idCounter(c.Storage)
+	_, catVer, found, err := idCounter(c.Storage)
 	if err != nil {
 		return nil, fmt.Errorf("start the leader: %w", err)
 	}
@@ -507,7 +507,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		p.leases = joblease.NewTracker(c.ShardID, c.ShardID == shardmap.GlobalID, metaLeaseClient{router: p.router}, openLeaseView(p))
 	}
 	if !found && !c.SkipBootstrap {
-		if err := p.bootstrap(ctx, committed); err != nil {
+		if err := p.bootstrap(ctx, committed, catVer); err != nil {
 			return nil, fmt.Errorf("start the leader: %w", err)
 		}
 	}
@@ -518,7 +518,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 // the last state of s. When the state has no catalog, it returns the ID that
 // the entry that starts the catalog gives.
 func HighestObjectID(s Storage) (ids.ObjectID, error) {
-	highest, found, err := idCounter(s)
+	highest, _, found, err := idCounter(s)
 	if err != nil {
 		return 0, err
 	}
@@ -528,21 +528,22 @@ func HighestObjectID(s Storage) (ids.ObjectID, error) {
 	return highest, nil
 }
 
-func idCounter(s Storage) (catalog.ObjectID, bool, error) {
+func idCounter(s Storage) (catalog.ObjectID, ids.CatalogVersion, bool, error) {
 	view, err := s.View()
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
+	catVer := ids.CatalogVersion(view.CatalogVersion())
 	value, found, err := view.Get(catalog.IDCounterKey())
 	err = errors.Join(err, view.Close())
 	if err != nil || !found {
-		return 0, false, err
+		return 0, catVer, false, err
 	}
 	highest, err := catalog.DecodeIDCounter(value)
-	return highest, err == nil, err
+	return highest, catVer, err == nil, err
 }
 
-func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
+func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN, catVer ids.CatalogVersion) error {
 	mutations, err := catalog.Bootstrap()
 	if err != nil {
 		return err
@@ -553,7 +554,7 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 			writes = append(writes, commitrequest.Point(put.Key))
 		}
 	}
-	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), CatalogChange: opt.Some(commitrequest.CatalogChange{}), DiskFullPolicy: commitrequest.DiskFullAllowInternal})
+	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: catVer, CatalogChange: opt.Some(commitrequest.CatalogChange{}), DiskFullPolicy: commitrequest.DiskFullAllowInternal})
 	switch {
 	case err != nil:
 		return err

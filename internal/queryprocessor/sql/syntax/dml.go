@@ -11,8 +11,7 @@ func (p *parser) insert() *Insert {
 	p.expectKeyword("INTO")
 	target := dberr.Sprintf("the name of the table")
 	if p.startsDeadLettersInsert(0) {
-		p.markFold(p.peek().pos)
-		p.advance()
+		p.deadLettersIdent()
 		p.advance()
 		p.enter()
 		ins.DeadLetters = p.expr()
@@ -166,8 +165,7 @@ func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
 	if p.startsDeadLetters(0) {
-		p.markFold(p.peek().pos)
-		p.advance()
+		p.deadLettersIdent()
 		p.advance()
 		p.enter()
 		d.DeadLetters = p.expr()

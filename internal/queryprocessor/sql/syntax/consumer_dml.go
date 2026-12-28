@@ -204,8 +204,7 @@ func (p *parser) redrive() *Redrive {
 	if !p.startsDeadLetters(0) {
 		p.unexpected("dead_letters(...)")
 	}
-	p.markFold(p.peek().pos)
-	p.advance()
+	p.deadLettersIdent()
 	p.advance()
 	p.enter()
 	r.DeadLetters = p.expr()

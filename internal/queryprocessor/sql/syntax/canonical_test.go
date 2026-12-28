@@ -22,8 +22,8 @@ func canonicalOf(t *testing.T, sql string) []byte {
 }
 
 // reparsedCanonical returns the canonical token stream of the query of
-// parsed, as a second parse of the query from its offset finds the folded
-// identifiers, and a third pass of the lexer gives the tokens.
+// parsed, as a second parse of the query from its offset records identifier
+// roles, and a third pass of the lexer gives the tokens.
 func reparsedCanonical(t *testing.T, sql string, parsed *Parsed) []byte {
 	t.Helper()
 	stmt := parsed.Statement
@@ -40,10 +40,6 @@ func reparsedCanonical(t *testing.T, sql string, parsed *Parsed) []byte {
 	} else {
 		p.query()
 	}
-	folded := map[int]bool{}
-	for _, at := range p.folds {
-		folded[at] = true
-	}
 	lex := lexer{src: sql, off: q.Pos()}
 	var out []byte
 	for {
@@ -52,7 +48,7 @@ func reparsedCanonical(t *testing.T, sql string, parsed *Parsed) []byte {
 			return out
 		}
 		text := tk.text
-		if tk.kind == tIdent && folded[tk.pos] || tk.kind == tBytes {
+		if tk.kind == tIdent && roleAt(p.roles, tk.pos) != roleName || tk.kind == tBytes {
 			text = upperASCII(text)
 		}
 		out = append(out, byte(tk.kind))

@@ -41,6 +41,8 @@
 package syntax
 
 import (
+	"cmp"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -86,6 +88,45 @@ type Parsed struct {
 	// of the SELECT of an EXPLAIN, that ParseCanonical gives, and nil for
 	// another statement and from Parse. canonical.go says what it holds.
 	Canonical []byte
+	// roles holds at most one entry per unquoted identifier token consumed as
+	// a user name (roleName) or call (roleCall), in strictly increasing byte
+	// offset order. Unquoted identifier tokens absent from roles are
+	// contextual keywords, built-in type names, or typed-literal keywords.
+	roles []identRole
+}
+
+// identRoleKind classifies how the grammar consumed an unquoted tIdent token.
+type identRoleKind uint8
+
+const (
+	// roleKeywordOrType is the default for unquoted identifier tokens absent
+	// from roles: contextual keywords, built-in type names, and typed-literal
+	// type keywords.
+	roleKeywordOrType identRoleKind = iota
+	// roleName marks an unquoted identifier consumed as a user name.
+	roleName
+	// roleCall marks an unquoted identifier consumed as a function,
+	// table-function, or dead_letters target name.
+	roleCall
+)
+
+// identRole records the lexical role assigned to the unquoted identifier token
+// at byte offset offset.
+type identRole struct {
+	offset int
+	kind   identRoleKind
+}
+
+// roleAt returns the lexical role recorded for the unquoted identifier token
+// at byte offset pos, or roleKeywordOrType when pos is absent.
+func roleAt(roles []identRole, pos int) identRoleKind {
+	i, found := slices.BinarySearchFunc(roles, pos, func(r identRole, target int) int {
+		return cmp.Compare(r.offset, target)
+	})
+	if !found {
+		return roleKeywordOrType
+	}
+	return roles[i].kind
 }
 
 // Error is an error in a statement.
@@ -127,8 +168,9 @@ func Parse(sql string) (*Parsed, *Error) { return parse(sql, false) }
 // pass over the text.
 func ParseCanonical(sql string) (*Parsed, *Error) { return parse(sql, true) }
 
-// parse parses one statement, and records the tokens that the parser
-// consumes and the identifiers that it folds when canonical is true.
+// parse parses one statement, recording each unquoted identifier's lexical
+// role in roles. When canonical is true, it also records consumed tokens for
+// the canonical token stream of a query.
 func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 	if len(sql) > MaxStatementBytes {
 		return nil, &Error{
@@ -152,7 +194,7 @@ func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 		if p.peek().kind != tEOF {
 			p.unexpected("the end of the statement")
 		}
-		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames, ParamTokens: p.paramTokens}
+		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames, ParamTokens: p.paramTokens, roles: p.roles}
 		if canonical {
 			parsed.Canonical = p.canonical(s)
 		}
@@ -291,22 +333,23 @@ type parser struct {
 	// inOptional is true while parsing the inside of an OPTIONAL item, where
 	// no WHERE or HAVING of a subquery permits OPTIONAL again.
 	inOptional bool
-	// record is true while the parser records, in consumed, each token
-	// that it consumes, and in folds the byte offset of each unquoted
-	// identifier token that the grammar interprets case-insensitively
-	// (contextual keywords, built-in type names, and built-in function
-	// names), for the canonical token stream of a query.
+	// roles records at most one entry per unquoted identifier token consumed
+	// as a user name or call, in strictly increasing byte offset order.
+	// record is true while the parser also records each consumed token in
+	// consumed for the canonical token stream of a query.
+	roles    []identRole
 	record   bool
 	consumed []token
-	folds    []int
 }
 
-// markFold records that the grammar interprets the identifier token at the
-// offset pos case-insensitively.
-func (p *parser) markFold(pos int) {
-	if p.record {
-		p.folds = append(p.folds, pos)
+// recordRole appends the lexical role for the unquoted identifier token at pos.
+// Callers invoke it once per consumed token in statement order, so offsets
+// stay strictly increasing without sorting.
+func (p *parser) recordRole(pos int, kind identRoleKind) {
+	if n := len(p.roles); n > 0 && pos <= p.roles[n-1].offset {
+		panic("syntax: identifier role offset is not strictly increasing") // unreachable: tokens are recorded once at consumption
 	}
+	p.roles = append(p.roles, identRole{offset: pos, kind: kind})
 }
 
 // peek returns the next token without consuming it.
@@ -381,9 +424,6 @@ func (p *parser) acceptKeyword(w string) bool {
 	if !isWord(t, w) {
 		return false
 	}
-	if t.kind == tIdent {
-		p.markFold(t.pos)
-	}
 	p.advance()
 	return true
 }
@@ -394,9 +434,6 @@ func (p *parser) expectKeyword(w dberr.ConstMsg) int {
 	t := p.peek()
 	if !isWord(t, string(w)) {
 		p.unexpected(w)
-	}
-	if t.kind == tIdent {
-		p.markFold(t.pos)
 	}
 	return p.advance().pos
 }
@@ -425,14 +462,40 @@ func (p *parser) nests(levels int) {
 func (p *parser) leave() { p.depth-- }
 
 // ident consumes a name: an unquoted identifier that is not a reserved word,
-// or a quoted name.
+// or a quoted name, and records roleName when it is unquoted.
 func (p *parser) ident(want dberr.ConstMsg) *Ident {
 	t := p.peek()
 	if !isName(t) {
 		p.unexpected(want)
 	}
+	if t.kind == tIdent {
+		p.recordRole(t.pos, roleName)
+	}
 	p.advance()
 	return &Ident{At: t.pos, Name: t.text, Quoted: t.kind == tQuotedIdent}
+}
+
+// callIdent consumes a function or table-function name and records roleCall
+// when it is an unquoted identifier.
+func (p *parser) callIdent(want dberr.ConstMsg) *Ident {
+	t := p.peek()
+	if !isName(t) {
+		p.unexpected(want)
+	}
+	if t.kind == tIdent {
+		p.recordRole(t.pos, roleCall)
+	}
+	p.advance()
+	return &Ident{At: t.pos, Name: t.text, Quoted: t.kind == tQuotedIdent}
+}
+
+// deadLettersIdent consumes the already-peeked dead_letters token and records
+// roleCall when it is an unquoted identifier.
+func (p *parser) deadLettersIdent() {
+	t := p.advance()
+	if t.kind == tIdent {
+		p.recordRole(t.pos, roleCall)
+	}
 }
 
 // identList consumes '(' <name>, ... ')'.

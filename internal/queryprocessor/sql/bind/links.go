@@ -202,7 +202,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 		}
 		colIDs[i] = col.ID
 	}
-	targetUnique, colIDs, err := linkTargetKey(d, targetDef, ld, colIDs, linkID, full, targetFull)
+	targetUnique, colIDs, err := linkTargetKey(d, targetDef, ld, colIDs, linkID, full, targetFull, b.s.job)
 	if err != nil {
 		return err
 	}
@@ -277,7 +277,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 // key, without NULL, or the link fails with TYPE_MISMATCH. name is the name of
 // the link, and full and targetFull are the names of src and of the target
 // with their namespaces.
-func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name dberr.Ident, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name dberr.Ident, full, targetFull string, job bool) (catalog.ConstraintID, []catalog.ColumnID, error) {
 	t := src.columns()
 	fullID := qualifiedIdent(full)
 	targetFullID := qualifiedIdent(targetFull)
@@ -327,15 +327,24 @@ func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, 
 		}
 		if targetUnique != 0 {
 			if err := checkPendingUniqueRebuild(targetDef, targetFull, targetUnique, dberr.Sprintf("LINK %s to key column %s", name, dberr.IdentOf(targetDef.Columns[keyPos]))); err != nil {
+				if job {
+					return 0, nil, slotErr(err)
+				}
 				return 0, nil, err
 			}
 		}
 		if srcTable, ok := src.table(); ok {
 			if err := checkPendingLinkColumnDDL(srcTable, full, colIDs[j], dberr.Sprintf("LINK %s on column %s", name, dberr.IdentOf(t.Columns[srcPos]))); err != nil {
+				if job {
+					return 0, nil, slotErr(err)
+				}
 				return 0, nil, err
 			}
 		}
 		if err := checkPendingLinkColumnDDL(targetDef, targetFull, keyCol, dberr.Sprintf("LINK %s to key column %s", name, dberr.IdentOf(targetDef.Columns[keyPos]))); err != nil {
+			if job {
+				return 0, nil, slotErr(err)
+			}
 			return 0, nil, err
 		}
 		srcType := t.Columns[srcPos].Type.NonNull()

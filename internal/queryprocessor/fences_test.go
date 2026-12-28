@@ -518,10 +518,10 @@ func (*fenceTestSnapshot) StreamEvent(logentry.StreamID, uint64) ([]byte, error)
 func (*fenceTestSnapshot) Columnar() (txn.ColumnarReader, bool) { return nil, false }
 func (*fenceTestSnapshot) Close() error                         { return nil }
 
-// TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled verifies that
-// admitBatch reads the tenant fence through the live-checked path and fails
+// TestAdmitBatchRunFailsWhenSnapshotExpiredOrContextCanceled verifies that
+// admitBatchRun reads the tenant fence through the live-checked path and fails
 // without touching the snapshot when it expired or the request context ended.
-func TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
+func TestAdmitBatchRunFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
 	f := newFenceTest(t)
 	cases := []struct {
 		name         string
@@ -547,7 +547,7 @@ func TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
 			req := account.NewRequest(ctx, f.tn, account.User)
 			tx := txn.New(snap, nil, req)
 			defer func() { _ = tx.Close() }()
-			_, _, _, err := f.l.admitBatch(ctx, tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}, auth: DataBatch(internalcap.MintLoopbackDataTx())})
+			_, err := f.l.admitBatchRun(ctx, tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}, auth: DataBatch(internalcap.MintLoopbackDataTx())})
 			if tc.wantSnapshot {
 				wantReason(t, tc.name, err, reasons.SnapshotExpired)
 			} else if !errors.Is(err, context.Canceled) {

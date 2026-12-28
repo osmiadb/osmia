@@ -179,26 +179,26 @@ func authorizeBound(lp auth.LivePrincipal, tn tenant.Key, b *plancache.Bound, li
 	return nil
 }
 
-func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun, allowBindErrOnNotFound bool) error {
+func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun, allowBindErrOnNotFound bool) (authErr, bindErr error) {
 	dc, isData := b.auth.dataCap()
 	if !isData {
-		return nil
+		return nil, nil
 	}
 	if err := dc.CheckTenant(tx.Tenant()); err != nil {
-		return err
+		return err, nil
 	}
 	if dc.Principal().IsLoopback() {
-		return nil
+		return nil, nil
 	}
 	lp, _, err := a.verify(dc.Principal(), func() (catalog.AuthSnapshot, error) {
 		return a.liveSnapshot(ctx)
 	})
 	if err != nil {
-		return err
+		return err, nil
 	}
 	lifecycleOnly, err := checkEntry(entryDataTx, lp, tx.Tenant())
 	if err != nil {
-		return err
+		return err, nil
 	}
 	ver := tx.CatalogVersion()
 	if len(b.prebound) != len(b.steps) || b.preboundVersion != ver || tx.WroteCatalog() {
@@ -212,13 +212,17 @@ func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun, all
 	}
 	for i := range b.steps {
 		if err := authorizeBound(lp, tx.Tenant(), b.prebound[i].cp.Bound, lifecycleOnly, b.parsed[i].Statement.Kind()); err != nil {
-			return AtStep(i, err)
-		}
-		if allowBindErrOnNotFound && b.prebound[i].err != nil {
-			return AtStep(i, b.prebound[i].err)
+			return AtStep(i, err), nil
 		}
 	}
-	return nil
+	if allowBindErrOnNotFound {
+		for i := range b.steps {
+			if b.prebound[i].err != nil {
+				return nil, AtStep(i, b.prebound[i].err)
+			}
+		}
+	}
+	return nil, nil
 }
 
 func (a authorizer) interactiveAuth(ctx context.Context, tx *txn.Tx, dc auth.DataTxCap, stmtKind statements.Kind) (stmtAuth, error) {

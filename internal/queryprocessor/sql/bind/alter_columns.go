@@ -45,7 +45,14 @@ func (b ddlBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (Stateme
 	}
 	fullID := qualifiedIdent(full)
 	colID := dberr.IdentOf(c.Name)
-	if _, dup := def.ColumnIndexByName(name); dup {
+	if pos, dup := def.ColumnIndexByName(name); dup {
+		if b.s.job {
+			if oldTbl, isTable := a.old.table(); isTable {
+				if jid, ok := pendingBackfillColumnJob(oldTbl, def.Columns[pos].ID); ok {
+					return nil, slotErr(jobInProgressErr(jid, full, dberr.Sprintf("ADD COLUMN")))
+				}
+			}
+		}
 		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a column with the name %s", fullID, colID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
@@ -254,7 +261,7 @@ func columnOf(def *catalog.ColumnSchema, name *syntax.Ident, full string) (catal
 // non-StagePublic column owned by an active PendingDDL job fails with
 // JOB_IN_PROGRESS; any other missing or non-StagePublic column fails with
 // OBJECT_NOT_FOUND.
-func alterColumnOf(a *alteration, name *syntax.Ident, what dberr.Msg) (catalog.ColPos, error) {
+func alterColumnOfJob(a *alteration, name *syntax.Ident, what dberr.Msg, job bool) (catalog.ColPos, error) {
 	def := a.def.columns()
 	pos, found := def.ColumnIndexByName(name.Name)
 	if !found {
@@ -264,12 +271,19 @@ func alterColumnOf(a *alteration, name *syntax.Ident, what dberr.Msg) (catalog.C
 	if col.Stage != catalog.StagePublic {
 		if t, isTable := a.old.table(); isTable {
 			if err := checkPendingColumnAlter(t, a.full, col.ID, what); err != nil {
+				if job {
+					return 0, slotErr(err)
+				}
 				return 0, err
 			}
 		}
 		return 0, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(name)))
 	}
 	return pos, nil
+}
+
+func alterColumnOf(a *alteration, name *syntax.Ident, what dberr.Msg) (catalog.ColPos, error) {
+	return alterColumnOfJob(a, name, what, false)
 }
 
 // dependentsExist returns the DEPENDENTS_EXIST error of the drop of the

@@ -21,10 +21,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -141,7 +143,6 @@ func startDMLJobOnce(
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, err
 	}
-	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, nil, acctReq)
 	txOpen := true
 	closeTx := func() error {
@@ -157,12 +158,13 @@ func startDMLJobOnce(
 		}
 	}()
 
-	// Order per specification: auth (Scope ∩ Role), then fence, then idempotency
-	// replay, then bind error / parameter / limit / slot checks.
+	var (
+		cp      plancache.Cached
+		bindErr error
+	)
 	scan := func(lower, upper []byte, fn func(key, value []byte) error) error {
 		return tx.Scan(nil, lower, upper, fn)
 	}
-	cp, bindErr := p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 	loadAuth := func() (catalog.AuthSnapshot, error) {
 		return p.auth.liveSnapshot(ctx)
 	}
@@ -171,52 +173,31 @@ func startDMLJobOnce(
 			return s.Catalog().Auth(s.Scan)
 		}
 	}
-	if err := p.auth.job(loadAuth, req.Cap, tx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
+	adm, err := p.admit(ctx, tx, admitReq{
+		reqKind:   idempotency.RecordOfStartJob,
+		isCatalog: false,
+		probe:     admission.ProbeAlways,
+		key:       keyState,
+		fence:     req.Fence,
+		fenceCaller: func() (keyspace.FenceCaller, error) {
+			return keyspace.FenceCaller{}, dberr.Internal(errors.New("StartJob cannot execute FENCE TENANT"))
+		},
+		authPrincipal: req.Cap.Principal(),
+		probeFn: func(admission.KeyLookup) (error, error) {
+			cp, bindErr = p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+			if aerr := p.auth.job(loadAuth, req.Cap, tx.Tenant(), parsed.Statement.Kind(), cp.Bound); aerr != nil {
+				return aerr, nil
+			}
+			return nil, bindErr
+		},
+	})
+	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	if err := p.admitRead(s.Get, req.Tenant, req.Fence); err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if keyState != nil {
-		br := batchRun{req: acctReq, key: keyState, auth: jobBatchAuth{cap: req.Cap}}
-		pk, perr := p.peekIdempotency(ctx, tx, br, snapCatalog, nil)
-		if perr != nil {
-			return StartJobResult{}, TxMeta{}, perr
-		}
-		switch v := pk.(type) {
-		case peekExpired:
-			keyState.replaced = int64(v.rawLen)
-			if _, _, gerr := tx.Get(nil, keyState.record); gerr != nil {
-				return StartJobResult{}, TxMeta{}, gerr
-			}
-		case peekNone:
-			keyState.replaced = 0
-			if _, _, gerr := tx.Get(nil, keyState.record); gerr != nil {
-				return StartJobResult{}, TxMeta{}, gerr
-			}
-		case peekValid:
-			if uerr := interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[error]{
-				Allowed: func() error { return nil },
-				Unauth:  func(aerr error) error { return aerr },
-				Denied:  func(derr error) error { return derr },
-			}); uerr != nil {
-				recordOutcome(uerr, nil)
-				return StartJobResult{}, TxMeta{}, uerr
-			}
-			if !v.sameRequest {
-				err := idempotency.KeyReused(v.record, keyState.kind)
-				recordOutcome(err, nil)
-				return StartJobResult{}, TxMeta{}, err
-			}
-			keyState.replayed = true
-			if err := keyState.Replay(v.record.Response); err != nil {
-				return StartJobResult{}, TxMeta{}, err
-			}
-			recordOutcome(nil, nil)
-			return StartJobResult{Replayed: true}, TxMeta{}, nil
-		}
+	if adm.replayed {
+		recordOutcome(nil, nil)
+		return StartJobResult{Replayed: true}, TxMeta{}, nil
 	}
 	if bindErr != nil {
 		recordOutcome(bindErr, nil)

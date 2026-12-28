@@ -1,6 +1,7 @@
 package newdir
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -1263,5 +1264,46 @@ func TestAbortAfterStagingRemovedFreesTarget(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 		t.Fatalf("target after Abort = %v, %v", entries, err)
+	}
+}
+
+func TestFailedRemovalOfMovedNameKeepsNamesInMark(t *testing.T) {
+	injected := errors.New("stop")
+	target := filepath.Join(t.TempDir(), "db")
+	staging := StagingPrefix + "0011223344556677"
+	for _, dir := range []string{staging, "shards", "wal"} {
+		if err := os.MkdirAll(filepath.Join(target, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names, err := encodeNamesLine([]string{"shards", "wal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark := append(encodeStagingLine(staging), names...)
+	markPath := filepath.Join(target, MarkFileName)
+	if err := os.WriteFile(markPath, mark, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fsys := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+			r, err := base.OpenRoot(dir)
+			if err != nil {
+				return nil, err
+			}
+			return &hookRoot{Root: r, onRemove: func(name string) error {
+				if name == "shards" {
+					return injected
+				}
+				return r.Remove(name)
+			}}, nil
+		},
+	}
+	if _, err := Prepare(fsys, target, "restore"); !errors.Is(err, injected) {
+		t.Fatalf("Prepare = %v, want %v", err, injected)
+	}
+	if got, err := os.ReadFile(markPath); err != nil || !bytes.Equal(got, mark) {
+		t.Fatalf("mark = %q, %v, want %q", got, err, mark)
 	}
 }

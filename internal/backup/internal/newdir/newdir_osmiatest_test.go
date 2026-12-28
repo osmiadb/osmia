@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // TestEnsureParentDirCleansNonCanonicalSpellings checks that ensureParentDir
@@ -599,5 +601,131 @@ func TestCommitSyncOrder(t *testing.T) {
 	}
 	if targetSyncAfterRemove < removeStaging {
 		t.Fatalf("missing target OpSyncDir after removing staging (remove=%d, targetSync=%d)", removeStaging, targetSyncAfterRemove)
+	}
+}
+
+// TestAbortPowerLossKeepsForeignEntry checks that the mark forgets its names
+// durably before the staging directory goes. A name that was never moved, and
+// that a foreign entry has, must not look moved after a power loss.
+func TestAbortPowerLossKeepsForeignEntry(t *testing.T) {
+	start := vfs.NewMem()
+	target := "/mnt/db"
+	if err := vfs.MkdirAll(start, target); err != nil {
+		t.Fatal(err)
+	}
+	rec := vfs.NewRecording(start)
+	foreign := filepath.Join(target, "wal", "foreign")
+	// The foreign entry appears durably just before the move of wal/.
+	writeDurableForeign := func() {
+		if err := rec.Mkdir(filepath.Dir(foreign)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := rec.Create(foreign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, werr := f.Write([]byte("keep"))
+		if err := errors.Join(werr, f.Sync(), f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{filepath.Dir(foreign), target} {
+			if err := syncDir(rec, dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fsys := &vfstest.HookFS{
+		Base: rec,
+		OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+			r, err := base.OpenRoot(dir)
+			if err != nil || dir != target {
+				return r, err
+			}
+			return &hookRoot{Root: r, onRename: func(oldname, newname string) error {
+				if newname == "wal" {
+					writeDurableForeign()
+				}
+				return r.Rename(oldname, newname)
+			}}, nil
+		},
+	}
+	s, err := Prepare(fsys, target, "restore backup")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	writeStageDB(t, s, "new")
+	if err := s.Commit(); err == nil {
+		t.Fatal("Commit moved over a foreign entry")
+	}
+	abortStart := len(rec.Ops())
+	if err := s.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	for b := abortStart; b <= len(rec.Ops()); b++ {
+		disk, err := rec.Crash(b, vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Prepare may refuse or succeed. It must not delete the entry.
+		if again, err := Prepare(disk, target, "again"); err == nil {
+			if err := again.Abort(); err != nil {
+				t.Fatalf("%s: Abort: %v", crashLabel(b, "foreign"), err)
+			}
+		}
+		if got, err := vfs.ReadFile(disk, foreign); err != nil || string(got) != "keep" {
+			t.Fatalf("%s: foreign entry = %q, %v", crashLabel(b, "foreign"), got, err)
+		}
+	}
+}
+
+// TestPowerLossBeforeMoveKeepsLaterForeignEntry crashes Commit at each boundary
+// before the first move. An entry that takes a listed name after the restart
+// must survive recovery, because it was never moved.
+func TestPowerLossBeforeMoveKeepsLaterForeignEntry(t *testing.T) {
+	start := vfs.NewMem()
+	target := "/mnt/db"
+	if err := vfs.MkdirAll(start, target); err != nil {
+		t.Fatal(err)
+	}
+	rec := vfs.NewRecording(start)
+	s, err := Prepare(rec, target, "restore backup")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	writeStageDB(t, s, "new")
+	commitStart := len(rec.Ops())
+	if err := s.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	firstMove := slices.IndexFunc(rec.Ops(), func(op vfs.Op) bool { return op.Kind == vfs.OpRename })
+	if firstMove < commitStart {
+		t.Fatalf("first move at %d, Commit starts at %d", firstMove, commitStart)
+	}
+	foreign := filepath.Join(target, "wal", "foreign")
+	for b := commitStart; b <= firstMove; b++ {
+		disk, err := rec.Crash(b, vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.Mkdir(filepath.Dir(foreign)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := disk.Create(foreign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, werr := f.Write([]byte("keep"))
+		if err := errors.Join(werr, f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		// Prepare may refuse or succeed. It must not delete the entry.
+		if again, err := Prepare(disk, target, "again"); err == nil {
+			if err := again.Abort(); err != nil {
+				t.Fatalf("%s: Abort: %v", crashLabel(b, "before-move"), err)
+			}
+		}
+		if got, err := vfs.ReadFile(disk, foreign); err != nil || string(got) != "keep" {
+			t.Fatalf("%s: foreign entry = %q, %v", crashLabel(b, "before-move"), got, err)
+		}
 	}
 }

@@ -208,6 +208,49 @@ func TestLockOSDetectsUnlinkedAndReplacedInode(t *testing.T) {
 		}
 	})
 
+	// Another caller locks, writes, and unlocks the new file before the creator
+	// locks it.
+	t.Run("lock_create_refuses_a_file_that_another_caller_wrote", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			failFlock bool
+			want      error
+		}{
+			{"flock succeeds", false, fs.ErrExist},
+			{"flock fails", true, syscall.EBADF},
+		} {
+			p := filepath.Join(t.TempDir(), "mark")
+			_, err := lockOS(p, os.O_CREATE|os.O_EXCL, func(f *os.File) {
+				other, lerr := (OS{}).LockExisting(p)
+				if lerr != nil {
+					t.Errorf("LockExisting: %v", lerr)
+					return
+				}
+				if err := errors.Join(os.WriteFile(p, []byte("records"), 0o600), other.Close()); err != nil {
+					t.Errorf("write as the other caller: %v", err)
+				}
+				if tc.failFlock {
+					if cerr := f.Close(); cerr != nil {
+						t.Errorf("close: %v", cerr)
+					}
+				}
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s: LockCreate = %v, want %v", tc.name, err, tc.want)
+			}
+			if got, err := os.ReadFile(p); err != nil || string(got) != "records" {
+				t.Fatalf("%s: file = %q, %v", tc.name, got, err)
+			}
+			l, err := (OS{}).LockExisting(p)
+			if err != nil {
+				t.Fatalf("%s: LockExisting after refusal: %v", tc.name, err)
+			}
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
 	t.Run("lock_create_keeps_the_file_of_another_holder", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "mark")
 		var holder interface{ Close() error }

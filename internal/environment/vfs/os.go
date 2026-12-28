@@ -128,8 +128,10 @@ func (OS) LockCreate(name string) (io.Closer, error) {
 // lockOS opens name with lockOpenFlags(extraFlags), acquires flock(2), and
 // verifies via f.Stat and os.Lstat that the locked inode is still the entry
 // at name. afterOpen, when non-nil, runs once between open and flock. With
-// O_EXCL, a flock failure other than contention removes the file that the open
-// made.
+// O_EXCL, the file must still be empty once it is locked, or the call returns
+// fs.ErrExist: another caller can lock and write the file between the open and
+// flock. A flock failure other than contention removes the file that the open
+// made, when it is still empty.
 func lockOS(name string, extraFlags int, afterOpen func(*os.File)) (io.Closer, error) {
 	create := extraFlags&os.O_CREATE != 0
 	excl := extraFlags&os.O_EXCL != 0
@@ -166,7 +168,8 @@ func lockOS(name string, extraFlags int, afterOpen func(*os.File)) (io.Closer, e
 			return nil, err
 		}
 		pi, perr := os.Lstat(name)
-		if perr == nil && os.SameFile(fi, pi) {
+		same := perr == nil && os.SameFile(fi, pi)
+		if same && (!excl || pi.Size() == 0) {
 			return f, nil
 		}
 		if cerr := f.Close(); cerr != nil {
@@ -187,7 +190,8 @@ func lockOS(name string, extraFlags int, afterOpen func(*os.File)) (io.Closer, e
 	}
 }
 
-// removeSame removes the entry at name when it is still the file of fi.
+// removeSame removes the entry at name when it is still the file of fi and
+// that file is empty. A file with data belongs to the caller that wrote it.
 func removeSame(name string, fi fs.FileInfo) error {
 	pi, err := os.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -196,7 +200,7 @@ func removeSame(name string, fi fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(fi, pi) {
+	if !os.SameFile(fi, pi) || pi.Size() != 0 {
 		return nil
 	}
 	return os.Remove(name)

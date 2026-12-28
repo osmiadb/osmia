@@ -25,8 +25,9 @@
 //  2. Build inside StagingPrefix<hex> in target through a confined vfs.Root.
 //     Commit syncs every top-level directory, then checks that no top-level
 //     name to be moved collides with an existing entry in target.
-//  3. Append the CRC-32C framed list of top-level names to be moved to
-//     MarkFileName through a confined vfs.Root and sync MarkFileName.
+//  3. Sync the staging directory and target, then append the CRC-32C framed
+//     list of top-level names to be moved to MarkFileName through a confined
+//     vfs.Root and sync MarkFileName.
 //  4. Move each listed top-level name from the staging directory into target
 //     through a vfs.Root confined to target (recording each name only after
 //     its rename succeeds), and sync the staging directory so unlinks from
@@ -59,8 +60,10 @@
 //   - Recovery and cleanup remove entries in one order: the moved names, a sync
 //     of target, the names record of the mark (the mark is cut back to its
 //     header line and synced), the staging directory, and a sync of target. A
-//     failure stops the removal there. The mark therefore never lists names
-//     without the staging directory that shows which of them were not moved.
+//     failure stops the removal there. Recovery and cleanup therefore never
+//     remove the staging directory, which shows the names that were not moved,
+//     while the mark lists names. Step 5 of Commit removes it after all the
+//     listed names are moved.
 //   - Recovery under the lock removes only the names listed in a valid names
 //     record and the staging directory named in a valid header record. If a
 //     marked name exists in both staging and target, it was never moved by the
@@ -431,6 +434,14 @@ func (s *Staging) Commit() (retErr error) {
 	}()
 
 	// Step 3: append the names that will move to the locked mark and sync it.
+	// Recovery takes a listed name that staging does not have as moved, so the
+	// staging directory and its entries are durable before the mark lists them.
+	if err := targetRoot.SyncDir(p.stagingName); err != nil {
+		return fmt.Errorf("%s: sync staging dir before move: %w", s.op, err)
+	}
+	if err := targetRoot.SyncDir("."); err != nil {
+		return fmt.Errorf("%s: sync data directory %s before move: %w", s.op, s.target, err)
+	}
 	line, err := encodeNamesLine(names)
 	if err != nil {
 		return fmt.Errorf("%s: encode mark names: %w", s.op, err)

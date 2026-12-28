@@ -105,7 +105,6 @@ func randomUint64() uint64 {
 	// rand.Read never fails: it stops the process when the operating
 	// system gives no random bytes.
 	var b [8]byte
-	//detcheck:allow leader draws cryptographic randomness for delivery receipt tokens and retry backoff jitter
 	_, _ = rand.Read(b[:])
 	return binary.BigEndian.Uint64(b[:])
 }

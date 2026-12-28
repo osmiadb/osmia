@@ -686,7 +686,6 @@ func (a *Adjudicator) unlock() { <-a.serial }
 // takeToken takes the one token of the channel token. It fails when ctx ends
 // first.
 func takeToken(ctx context.Context, token chan struct{}) error {
-	//detcheck:allow serializes concurrent callers entering the adjudicator and honors caller context cancellation
 	select {
 	case token <- struct{}{}:
 		return nil
@@ -796,7 +795,6 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 	default:
 	}
 	a.unlock()
-	//detcheck:allow a run alone waits for the apply of the entries before it, the end of the term, or the end of its request
 	select {
 	case <-applied:
 	case <-a.appender.waits.stopped():
@@ -1477,7 +1475,6 @@ func (a *Adjudicator) waitRefTickets(ctx context.Context, tn keyspace.Tenant, up
 			applied, stop = t.applied(first.lsn), stopped
 		}
 		t.mu.Unlock()
-		//detcheck:allow a snapshot of a tenant waits for the end of the tickets of the tenant, and honors the context of its request
 		select {
 		case <-released:
 		case <-applied:

@@ -32,7 +32,7 @@ Triggers below apply to lines the diff adds or changes and to boundary cohesion 
 | --- | --- |
 | Compile-time types | Raw `uint64`/`string` for an ID, position, or unit. Sentinel (`-1`, `0`, `""`, nil) for absent. Mode field or synced booleans instead of sealed types. Sticky error field. Type assertion `x.(interface{ ... })`. |
 | One owning package | New state, mutex, loop, lifecycle, key codec, `sync.Once*`, `atomic.*`, mutable map, or unexported interface wrapper in a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`). Unauthorized `MayUse` edge. Pass-through wrapper. Undocumented new invariant. |
-| Compiler and local tools | Cross-package dataflow analyzer (other than `tools/detcheck`'s `go/analysis.Fact` determinism propagation). Suppression comment (`//detcheck:allow`, `//testcheck:allow`, `//nolint`) avoidable in code. Any new `//msgcheck:allow`. Unaudited `IdentName` or `dberr.Named` entry. Runtime check replacing a type or exhaustive `switch`. |
+| Compiler and local tools | Cross-package dataflow analyzer (other than `tools/detcheck`'s `go/analysis.Fact` determinism propagation). Suppression comment (`//detcheck:allow` outside `internal/storage` excluding `statemachine` and `internal/background`, or avoidable `//detcheck:allow`, `//testcheck:allow`, `//nolint`). Any new `//msgcheck:allow`. Unaudited `IdentName` or `dberr.Named` entry. Runtime check replacing a type or exhaustive `switch`. |
 
 Also enforce [run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge) rules: proven defects, broken promises, missing falsifiability, and breaches of `Design` or [AGENTS.md](../../../AGENTS.md).
 

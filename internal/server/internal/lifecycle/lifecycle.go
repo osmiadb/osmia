@@ -190,7 +190,6 @@ func New(d Deps) *Lifecycle {
 func (l *Lifecycle) Start(ln net.Listener) {
 	l.ln = ln
 	l.served = make(chan error, 1)
-	//detcheck:allow the server of net/http, whose end Close or Serve waits for
 	go func() {
 		if l.hs.TLSConfig != nil {
 			l.served <- l.hs.ServeTLS(ln, "", "")

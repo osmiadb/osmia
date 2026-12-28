@@ -91,7 +91,6 @@ func (g *Gate) StartReader(read func()) bool {
 	if g.stopped {
 		return false
 	}
-	//detcheck:allow the receive of the credits of a Consume stream, which the stop of the server waits for
 	g.wg.Go(read)
 	return true
 }

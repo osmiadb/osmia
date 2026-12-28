@@ -285,7 +285,6 @@ func SignDERECDSA(key SigningKey, alg string, headerJSON, payloadJSON []byte) (s
 	if err != nil {
 		return "", err
 	}
-	//detcheck:allow Go stdlib ECDSA ASN.1 signing requires crypto/rand.Reader for the per-signature nonce
 	sig, err := ecdsa.SignASN1(rand.Reader, key.ec, digest)
 	if err != nil {
 		return "", err
@@ -347,7 +346,6 @@ func signBytes(key SigningKey, alg string, data []byte) ([]byte, error) {
 		if key.rsa == nil {
 			return nil, errors.New("jwkstest: algorithm requires an RSA key")
 		}
-		//detcheck:allow Go stdlib RSA-PSS signing requires crypto/rand.Reader for the salt
 		return rsa.SignPSS(rand.Reader, key.rsa, h, digest, &rsa.PSSOptions{
 			SaltLength: rsa.PSSSaltLengthEqualsHash,
 		})
@@ -359,7 +357,6 @@ func signBytes(key SigningKey, alg string, data []byte) ([]byte, error) {
 		if err != nil || wantLen != coordLen {
 			return nil, errors.New("jwkstest: EC key curve does not match algorithm")
 		}
-		//detcheck:allow Go stdlib ECDSA signing requires crypto/rand.Reader for the per-signature nonce
 		r, s, err := ecdsa.Sign(rand.Reader, key.ec, digest)
 		if err != nil {
 			return nil, err

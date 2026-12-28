@@ -106,7 +106,6 @@ func Wait(ctx context.Context, sig Signals, opened <-chan struct{}) (waited time
 				return 0, err
 			}
 		}
-		//detcheck:allow waits for Journal gate room, context cancellation, term end, or disk-full transition
 		select {
 		case <-opened:
 			if err := termError(sig.TermDone); err != nil {

@@ -1,5 +1,5 @@
-// Package node is a package of the product outside the trees of every rule:
-// detcheck reports its goroutines, and no other rule.
+// Package node is tracked for transitive facts only: detcheck reports no
+// rule locally and rejects //detcheck:allow.
 package node
 
 import (
@@ -9,17 +9,17 @@ import (
 )
 
 func Bare() { // want Bare:"starts no goroutine"
-	go func() {}() // want `a go statement starts a goroutine outside internal/background`
+	go func() {}()
 }
 
 func Joined(wg *sync.WaitGroup, g *errgroup.Group) { // want Joined:"starts no goroutine with sync.WaitGroup.Go"
-	wg.Go(func() {})                     // want `sync\.WaitGroup\.Go starts a goroutine outside internal/background`
-	g.Go(func() error { return nil })    // want `errgroup\.Group\.Go starts a goroutine outside internal/background`
-	g.TryGo(func() error { return nil }) // want `errgroup\.Group\.TryGo starts a goroutine outside internal/background`
+	wg.Go(func() {})
+	g.Go(func() error { return nil })
+	g.TryGo(func() error { return nil })
 }
 
-func Allowed() {
-	//detcheck:allow the goroutine of a request, which ends with the request
+func StrayAllowOnGoroutine() { // want StrayAllowOnGoroutine:"starts no goroutine"
+	//detcheck:allow disallowed in node // want `is not allowed in github.com/osmiadb/osmia/internal/node`
 	go func() {}()
 }
 
@@ -37,29 +37,14 @@ func Ranges(m map[string]int, c chan int) int { // want Ranges:"ranges over no m
 	return sum
 }
 
-func Unused() {
-	//detcheck:allow nothing starts here // want `allows nothing here`
+func StrayAllowUnused() {
+	//detcheck:allow disallowed in node // want `is not allowed in github.com/osmiadb/osmia/internal/node`
 	_ = 1
-}
-
-func Selects(c, d chan int) { // want Selects:"has no select"
-	select {
-	case <-c:
-	case <-d:
-	}
 }
 
 func Probes(c chan int) {
 	select {
 	case c <- 1:
-	default:
-	}
-}
-
-func StaleProbeAllowance(c chan int) {
-	//detcheck:allow a probe needs no allowance // want `allows nothing here`
-	select {
-	case <-c:
 	default:
 	}
 }

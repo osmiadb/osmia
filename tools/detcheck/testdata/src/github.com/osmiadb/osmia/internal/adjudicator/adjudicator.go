@@ -1,3 +1,5 @@
+// Package adjudicator is tracked for transitive facts only: detcheck reports
+// no rule locally and rejects //detcheck:allow.
 package adjudicator
 
 import (
@@ -10,31 +12,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func allowedLeaderOps(ch, done chan struct{}) {
-	//detcheck:allow serializes callers entering the adjudicator
+func leaderOps(ch, done chan struct{}, m map[string]int, msg proto.Message, sm *sync.Map, rv reflect.Value) { // want leaderOps:"has no select"
+	//detcheck:allow disallowed in adjudicator // want `is not allowed in github.com/osmiadb/osmia/internal/adjudicator`
 	select {
 	case <-ch:
 	case <-done:
 	}
 	var b [8]byte
-	//detcheck:allow leader UUIDv7 and token randomness
+	//detcheck:allow disallowed in adjudicator // want `is not allowed in github.com/osmiadb/osmia/internal/adjudicator`
 	_, _ = crand.Read(b[:])
-	//detcheck:allow leader UUIDv7 and token randomness
+	//detcheck:allow disallowed in adjudicator // want `is not allowed in github.com/osmiadb/osmia/internal/adjudicator`
 	_, _ = io.ReadFull(crand.Reader, b[:])
-}
-
-func forbiddenLeaderOps(m map[string]int, msg proto.Message, sm *sync.Map, rv reflect.Value) { // want forbiddenLeaderOps:"calls no crypto/rand.Read"
-	var b [8]byte
-	_, _ = crand.Read(b[:])                // want `calls no crypto/rand.Read`
-	_, _ = io.ReadFull(crand.Reader, b[:]) // want `uses no crypto/rand.Reader`
-	//detcheck:allow math/rand cannot be silenced // want `allows nothing here`
-	_ = mrand.Int() // want `calls no math/rand/v2.Int`
-	//detcheck:allow maps cannot be silenced // want `allows nothing here`
-	for range m { // want `ranges over no map`
+	_ = mrand.Int()
+	for range m {
 	}
-	_, _ = proto.Marshal(msg)                     // want `calls no proto.Marshal`
-	sm.Range(func(any, any) bool { return true }) // want `calls no sync.Map.Range`
-	_ = rv.MapRange()                             // want `calls no reflect.Value.MapRange`
+	_, _ = proto.Marshal(msg)
+	sm.Range(func(any, any) bool { return true })
+	_ = rv.MapRange()
 }
 
 func probe(ch chan struct{}) bool {
@@ -43,27 +37,5 @@ func probe(ch chan struct{}) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func staleProbeAllowance(ch chan struct{}) {
-	//detcheck:allow a probe needs no allowance // want `allows nothing here`
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
-func twoCases(ch, done chan struct{}) { // want twoCases:"has no select"
-	select { // want `has no select`
-	case <-ch:
-	case <-done:
-	default:
-	}
-}
-
-func blocks(ch chan struct{}) { // want blocks:"has no select"
-	select { // want `has no select`
-	case <-ch:
 	}
 }

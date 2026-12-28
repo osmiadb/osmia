@@ -260,7 +260,6 @@ func startServer(ln net.Listener, url string, caPool *x509.CertPool, caPEM []byt
 		// for DisconnectMidBody on TLS listeners.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 	}
-	//detcheck:allow the fake JWKS HTTP server runs beside the test, and Close joins its Serve goroutine
 	s.serveWG.Go(func() {
 		if err := s.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.recordErr(err)
@@ -368,7 +367,6 @@ func (s *Server) Close() error {
 
 func generateEphemeralTLS() (*x509.CertPool, []byte, tls.Certificate, error) {
 	now := (clock.Real{}).Now()
-	//detcheck:allow Go stdlib ignores custom readers for ECDSA key generation
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, tls.Certificate{}, err
@@ -382,7 +380,6 @@ func generateEphemeralTLS() (*x509.CertPool, []byte, tls.Certificate, error) {
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	//detcheck:allow Go stdlib requires crypto/rand.Reader for X.509 certificate signing
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	if err != nil {
 		return nil, nil, tls.Certificate{}, err
@@ -395,7 +392,6 @@ func generateEphemeralTLS() (*x509.CertPool, []byte, tls.Certificate, error) {
 	caPool := x509.NewCertPool()
 	caPool.AddCert(caCert)
 
-	//detcheck:allow Go stdlib ignores custom readers for ECDSA key generation
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, tls.Certificate{}, err
@@ -410,7 +406,6 @@ func generateEphemeralTLS() (*x509.CertPool, []byte, tls.Certificate, error) {
 		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
 		DNSNames:     []string{"localhost"},
 	}
-	//detcheck:allow Go stdlib requires crypto/rand.Reader for X.509 certificate signing
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {
 		return nil, nil, tls.Certificate{}, err

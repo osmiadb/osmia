@@ -579,8 +579,9 @@ func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string,
 
 // allowedSettingFormatter returns the function that writes the value of a
 // setting of parsed whose text may be shown. The function writes the tokens of
-// the value from the statement text. It writes '?' when it cannot find exactly
-// those tokens, so a text or a span that does not match the tree shows nothing.
+// the value from the statement text. It writes '?' when the statement has no
+// value, the text does not lex, or the span does not start and end on token
+// boundaries.
 func allowedSettingFormatter(parsed *Parsed) func(*Setting) string {
 	const redacted = "'?'"
 	tokens, ok := lexTokens(parsed.Text)

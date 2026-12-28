@@ -174,6 +174,7 @@ func (s *Service) WakeAll() {
 	for _, sub := range s.all() {
 		for _, sd := range sub.shardsOrder {
 			sd.backoff = false
+			sd.signals++
 			sub.enqueueReadyLocked(sd)
 		}
 		sub.dispatchLocked(opt.None[ids.ShardID]())
@@ -1054,12 +1055,24 @@ func (sub *subscription) stepShard(ctx context.Context, sd *shardDispatcher) (ba
 			sd.reserved = 0
 		}
 		sub.enqueueReadyLocked(sd)
+		sub.dispatchLocked(opt.None[ids.ShardID]())
 		s.mu.Unlock()
 		return background.Next{}, nil
 	}
 	if sd.reserved == 0 {
 		sub.dispatchLocked(opt.Some(sd.id))
 		if sd.reserved == 0 {
+			s.mu.Unlock()
+			return background.Next{}, nil
+		}
+	}
+	if total := sub.credits(); total < sub.inFlightCredits {
+		cut := min(sd.reserved, sub.inFlightCredits-total)
+		sd.reserved -= cut
+		sub.inFlightCredits -= cut
+		if sd.reserved == 0 {
+			sub.enqueueReadyLocked(sd)
+			sub.dispatchLocked(opt.None[ids.ShardID]())
 			s.mu.Unlock()
 			return background.Next{}, nil
 		}
@@ -1207,6 +1220,9 @@ func (sub *subscription) releaseCredits(ctxEnded bool, sd *shardDispatcher, sign
 		sd.emptyMore = false
 		sd.ready = true
 		sub.enqueueReadyLocked(sd)
+		if sd.signals != signals {
+			sub.dispatchLocked(opt.None[ids.ShardID]())
+		}
 		return false
 	case !ctxEnded && isTransientDeliverError(err):
 		sd.emptyMore = false

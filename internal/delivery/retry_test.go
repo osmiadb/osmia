@@ -2353,3 +2353,281 @@ func TestRoundRobinStateMachineModel(t *testing.T) {
 		})
 	}
 }
+
+func deliveredAnswer(receipt string) commitrequest.Answer {
+	return commitrequest.Answer{
+		Kind:       commitrequest.Committed,
+		LSN:        1,
+		Deliveries: []commitrequest.Delivery{{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: receipt, EventID: [16]byte{1}}},
+	}
+}
+
+func newDeliverTest(t *testing.T, stepped bool, full func() bool, commit func(max int) (commitrequest.Answer, error)) (*background.Executor, *Service) {
+	t.Helper()
+	fs := newFakeShards(t)
+	fs.events[fakeStreamID] = map[uint64][]byte{1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false)}
+	fs.commitFn = func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+		if d, ok := op.(commitrequest.ConsumerDeliver); ok {
+			return commit(d.Max)
+		}
+		return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+	}
+	ex := background.New(background.Options{Clock: clock.NewVirtual(clock.Real{}), Stepped: stepped})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Errorf("ex.Close: %v", err)
+		}
+	})
+	svc := New(Config{Shards: fs, Executor: ex, DiskFull: full, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+	t.Cleanup(func() {
+		if err := svc.Stop(); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+	})
+	return ex, svc
+}
+
+func subscribeTestWorker(t *testing.T, svc *Service, name string) *Worker {
+	t.Helper()
+	w, err := svc.Subscribe(t.Context(), name, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func TestRecoverDuringRejectedCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var full atomic.Bool
+		var calls atomic.Int32
+		rel := make(chan struct{})
+		closeRel := sync.OnceFunc(func() { close(rel) })
+		defer closeRel()
+		_, svc := newDeliverTest(t, false, full.Load, func(int) (commitrequest.Answer, error) {
+			switch calls.Add(1) {
+			case 1:
+				full.Store(true)
+				<-rel
+				return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "full")
+			case 2:
+				return deliveredAnswer("r1"), nil
+			default:
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+		})
+		w := subscribeTestWorker(t, svc, "c")
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		// Recover and run WakeAll while Commit is still returning DISK_FULL.
+		full.Store(false)
+		svc.WakeAll()
+		closeRel()
+		synctest.Wait()
+		<-clock.NewTimer(clock.Real{}, time.Hour).C()
+		synctest.Wait()
+		if got := w.Queued(); got != 1 {
+			t.Fatalf("1h after recovery calls=%d queued=%d, want queued=1", calls.Load(), got)
+		}
+	})
+}
+
+func TestRecoverBetweenFullReadAndLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var state atomic.Int32
+		var svc *Service
+		var calls atomic.Int32
+		full := func() bool {
+			// Match only stepShard's unlocked diskFull() read, then simulate
+			// recovery and WakeAll completing before stepShard locks s.mu.
+			if state.Load() == 1 && svc.mu.TryLock() {
+				svc.mu.Unlock()
+				state.Store(0)
+				svc.WakeAll()
+				return true
+			}
+			return false
+		}
+		ex, s := newDeliverTest(t, true, full, func(int) (commitrequest.Answer, error) {
+			if calls.Add(1) == 1 {
+				return deliveredAnswer("r1"), nil
+			}
+			return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+		})
+		svc = s
+		w := subscribeTestWorker(t, svc, "c")
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		state.Store(1)
+		ex.RunUntilQuiet()
+		if got := w.Queued(); got != 1 {
+			t.Fatalf("calls=%d queued=%d, want queued=1", calls.Load(), got)
+		}
+	})
+}
+
+func TestCloseBetweenDispatchAndStep(t *testing.T) {
+	t.Run("full close to zero credits", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var maxes []int
+			ex, svc := newDeliverTest(t, true, nil, func(m int) (commitrequest.Answer, error) {
+				maxes = append(maxes, m)
+				if len(maxes) == 1 {
+					return deliveredAnswer("r1"), nil
+				}
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			})
+			w1, w2 := subscribeTestWorker(t, svc, "c"), subscribeTestWorker(t, svc, "c")
+			defer w2.Close()
+			ex.RunUntilQuiet()
+			if err := w1.AddCredits(5); err != nil {
+				t.Fatal(err)
+			}
+			w1.Close()
+			ex.RunUntilQuiet()
+			if len(maxes) != 0 {
+				t.Fatalf("committed ConsumerDeliver %v with 0 credits, want none", maxes)
+			}
+			assertSubInvariants(t, svc)
+			// The shard must stay ready so a later credit delivers.
+			if err := w2.AddCredits(1); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if !slices.Equal(maxes, []int{1}) || w2.Queued() != 1 {
+				t.Fatalf("after w2.AddCredits(1): maxes=%v queued=%d, want [1] and 1", maxes, w2.Queued())
+			}
+		})
+	})
+
+	t.Run("partial trim", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var full atomic.Bool
+			full.Store(true)
+			var maxes []int
+			ex, svc := newDeliverTest(t, true, full.Load, func(m int) (commitrequest.Answer, error) {
+				maxes = append(maxes, m)
+				if len(maxes) == 1 {
+					return deliveredAnswer("r1"), nil
+				}
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			})
+			w1, w2 := subscribeTestWorker(t, svc, "c"), subscribeTestWorker(t, svc, "c")
+			defer w2.Close()
+			ex.RunUntilQuiet()
+			if err := w1.AddCredits(3); err != nil {
+				t.Fatal(err)
+			}
+			if err := w2.AddCredits(2); err != nil {
+				t.Fatal(err)
+			}
+			// Reserve all 5 credits in one dispatch, then close w1 before stepShard runs.
+			full.Store(false)
+			svc.WakeAll()
+			w1.Close()
+			ex.RunUntilQuiet()
+			if !slices.Equal(maxes, []int{2}) || w2.Queued() != 1 {
+				t.Fatalf("after w1.Close() with w2=2 credits: maxes=%v queued=%d, want [2] and 1", maxes, w2.Queued())
+			}
+			assertSubInvariants(t, svc)
+		})
+	})
+}
+
+func TestWakeInBackoff(t *testing.T) {
+	for _, how := range []string{"Ready", "WakeAll", "attach"} {
+		t.Run(how, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := 0
+				ex, svc := newDeliverTest(t, true, nil, func(int) (commitrequest.Answer, error) {
+					n++
+					return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "transient")
+				})
+				w := subscribeTestWorker(t, svc, "c")
+				defer w.Close()
+				if err := w.AddCredits(1); err != nil {
+					t.Fatal(err)
+				}
+				ex.RunUntilQuiet()
+				if n != 1 {
+					t.Fatalf("initial commits=%d, want 1", n)
+				}
+				switch how {
+				case "Ready":
+					svc.Ready(fakeGlobalShard, []ids.ObjectID{fakeConsumerID})
+				case "WakeAll":
+					svc.WakeAll()
+				case "attach":
+					w2 := subscribeTestWorker(t, svc, "c")
+					defer w2.Close()
+				}
+				ex.RunUntilQuiet()
+				if n != 2 {
+					t.Fatalf("commits after %s in backoff=%d, want 2", how, n)
+				}
+			})
+		})
+	}
+}
+
+func TestShareCountsDelivered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := newFakeShards(t)
+		base.events[fakeTenStream] = map[uint64][]byte{1: encodeTenantTestEvent(t, base.columns[fakeTenStream], "t", "ev", 1)}
+		rem := map[ids.ShardID]int{"s0": 50, "s1": 50, "s2": 50}
+		maxes := map[ids.ShardID]int{}
+		base.commitFn = func(_ context.Context, sh ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			d, ok := op.(commitrequest.ConsumerDeliver)
+			if !ok {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			maxes[sh] = max(maxes[sh], d.Max)
+			k := min(rem[sh], d.Max)
+			rem[sh] -= k
+			a := commitrequest.Answer{Kind: commitrequest.Committed, LSN: 1, More: rem[sh] > 0}
+			for range k {
+				a.Deliveries = append(a.Deliveries, commitrequest.Delivery{Stream: fakeTenStream, Pos: 1, Seq: 1, EventID: [16]byte{1}})
+			}
+			return a, nil
+		}
+		ex := background.New(background.Options{Clock: clock.NewVirtual(clock.Real{}), Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		svc := New(Config{
+			Shards:        &multiTenantShards{fakeShards: base, dataShards: []ids.ShardID{fakeGlobalShard, "s0", "s1", "s2", "s3"}},
+			Executor:      ex,
+			StopOnFailure: func(err error) { t.Errorf("stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w := subscribeTestWorker(t, svc, "tc")
+		defer w.Close()
+		if err := w.AddCredits(4); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		// s0, s1, and s2 are now in deliveredQueue while s3 becomes newly ready in readyQueue.
+		rem["s3"] = 50
+		svc.Ready("s3", []ids.ObjectID{fakeTenCons})
+		clear(maxes)
+		if err := w.AddCredits(8); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		for _, sh := range []ids.ShardID{"s0", "s1", "s2", "s3"} {
+			if maxes[sh] != 2 {
+				t.Fatalf("maxes=%v rem=%v, want max 2 on each shard", maxes, rem)
+			}
+		}
+	})
+}

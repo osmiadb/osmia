@@ -312,8 +312,7 @@ type Shipper struct {
 	basePeriodic      time.Duration
 	watchdogTimeout   time.Duration
 
-	records *ledger.RecordStore
-	led     *ledger.Ledger
+	led *ledger.Ledger
 	// ends, bytes, and holes are the ones of the last commit.
 	ends  map[ids.ShardID]logentry.LSN
 	bytes map[ids.ShardID]int64
@@ -381,7 +380,7 @@ func New(cfg Config) (*Shipper, error) {
 	}
 	s := &Shipper{
 		store: cfg.Store, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
-		onFirstLag: cfg.OnFirstLag, records: cfg.Records, led: led,
+		onFirstLag: cfg.OnFirstLag, led: led,
 		walInterval:       orDefault(cfg.WALInterval, defaultWALInterval),
 		keepaliveInterval: orDefault(cfg.KeepaliveInterval, small(defaultKeepaliveInterval, smallKeepaliveInterval)),
 		gcInterval:        orDefault(cfg.GCInterval, defaultGCInterval),

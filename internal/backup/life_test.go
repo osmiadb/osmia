@@ -22,8 +22,9 @@ var historyT0 = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
 type life struct {
 	*Shipper
-	host *fakeHost
-	logs *bytes.Buffer
+	records *ledger.RecordStore
+	host    *fakeHost
+	logs    *bytes.Buffer
 }
 
 func newLife(t *testing.T, store objstore.Store, host *fakeHost) life {
@@ -34,11 +35,12 @@ func newLife(t *testing.T, store objstore.Store, host *fakeHost) life {
 func newLifeWithRetention(t *testing.T, store objstore.Store, host *fakeHost, retention time.Duration) life {
 	t.Helper()
 	var logs bytes.Buffer
+	records := NewRecordStore(host)
 	s, err := New(Config{
 		Store:     store,
 		URL:       urlOf(store),
 		Retention: retention,
-		Records:   NewRecordStore(host),
+		Records:   records,
 		Host:      host,
 		Clock:     host.clk,
 		Logger:    logging.New(&logs, slog.LevelInfo),
@@ -46,7 +48,7 @@ func newLifeWithRetention(t *testing.T, store objstore.Store, host *fakeHost, re
 	if err != nil {
 		t.Fatal(err)
 	}
-	return life{Shipper: s, host: host, logs: &logs}
+	return life{Shipper: s, records: records, host: host, logs: &logs}
 }
 
 func urlOf(store objstore.Store) string {

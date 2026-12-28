@@ -66,6 +66,9 @@
 //     every check passed. The next Boot begins with the saved record, and with
 //     the commits that the process itself made. A Look of a Ledger that has not
 //     booted saves nothing.
+//   - A Boot that succeeds publishes what it accepted to the RecordStore in
+//     memory, without a write, and so does each commit after it. So the next
+//     Boot knows every log item and commit that this one accepted.
 //
 // # Limits
 //
@@ -283,11 +286,28 @@ func (l *Ledger) flushCloses() {
 	}
 }
 
-func (l *Ledger) finishBoot() {
+// publish shows the active entry, which has a known log, to the other users of
+// records without writing the file. The next save writes it.
+func (l *Ledger) publish() error {
+	entry, _ := l.cur()
+	kl, _ := l.knownLog()
+	return l.records.updateMemory(func(rec *backupfmt.BackupRecord) {
+		placeKnownLog(rec, entry, kl)
+	})
+}
+
+// finishBoot ends a Boot that passed every check. bootSeq is the number of the
+// boot commit.
+func (l *Ledger) finishBoot(bootSeq backupfmt.CommitSeq) error {
+	if err := l.publish(); err != nil {
+		return err
+	}
+	l.bootSeq = opt.Some(bootSeq)
 	l.newDest = l.knowledge.newDest
 	l.knowledge.newDest = false
 	l.saved.newDest = false
 	l.flushCloses()
+	return nil
 }
 
 // TakeNewDestination reports whether Boot completed initializing a new
@@ -416,9 +436,7 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 		if err := l.look(ctx); err != nil {
 			return err
 		}
-		l.bootSeq = opt.Some(last.Commit.BootSeq)
-		l.finishBoot()
-		return nil
+		return l.finishBoot(last.Commit.BootSeq)
 	}
 	for {
 		in := l.bootCommitInput()
@@ -431,9 +449,7 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 			if err := l.look(ctx); err != nil {
 				return err
 			}
-			l.bootSeq = opt.Some(last.Commit.BootSeq)
-			l.finishBoot()
-			return nil
+			return l.finishBoot(last.Commit.BootSeq)
 		}
 		// A late commit from an earlier process arrived first and now counts.
 	}
@@ -632,13 +648,14 @@ func (l *Ledger) claim(ctx context.Context, own ids.DatabaseHistory, now time.Ti
 	if !ok {
 		return nil
 	}
-	if _, isOpen := cur.State.(backupfmt.OpenStart); !isOpen {
+	open, isOpen := cur.State.(backupfmt.OpenStart)
+	if !isOpen {
 		return nil
 	}
 	if err := l.probe(ctx); err != nil {
 		return err
 	}
-	env, err := l.newStart(now)
+	env, err := l.newStart(open, now)
 	if err != nil {
 		return err
 	}
@@ -663,18 +680,10 @@ func (l *Ledger) claim(ctx context.Context, own ids.DatabaseHistory, now time.Ti
 	return l.classifyDestination(ctx, own)
 }
 
-// newStart returns log item 1 for the open start of the active entry, with a new
-// ID that is durable in the record. The save of the first ID also saves the
-// entry. The caller sends the item once.
-func (l *Ledger) newStart(now time.Time) ([]byte, error) {
-	cur, ok := l.cur()
-	if !ok {
-		return nil, errors.New("make start of backup log: ledger has no active destination")
-	}
-	open, ok := cur.State.(backupfmt.OpenStart)
-	if !ok {
-		return nil, errors.New("make start of backup log: active destination has no open start")
-	}
+// newStart returns log item 1 for open, the open start of the active entry, with
+// a new ID that is durable in the record. The save of the first ID also saves
+// the entry. The caller sends the item once.
+func (l *Ledger) newStart(open backupfmt.OpenStart, now time.Time) ([]byte, error) {
 	id, err := backupfmt.NewItemID(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -692,9 +701,6 @@ func (l *Ledger) newStart(now time.Time) ([]byte, error) {
 			existing, ok := h.State.(backupfmt.OpenStart)
 			if !ok || h.URL != l.url {
 				continue
-			}
-			if existing.Identity != open.Identity {
-				return classifyIdentityError(existing.Identity, open.Identity)
 			}
 			kept := existing.SentItemIDs[max(0, len(existing.SentItemIDs)+1-backupfmt.MaxSentItemIDs):]
 			entry.State = backupfmt.OpenStart{
@@ -923,22 +929,7 @@ func (l *Ledger) accept(ctx context.Context, c Commit) error {
 	// During a Boot that has not succeeded, keep the accepted commit only in
 	// l.knowledge so a refused start leaves RecordStore untouched.
 	if l.Booted() {
-		destID := kl.DestinationID
-		lastCommit := kl.LastCommit
-		if err := l.records.updateMemory(func(rec *backupfmt.BackupRecord) {
-			for i, h := range rec.Histories {
-				existing, ok := h.State.(backupfmt.KnownLog)
-				if !ok || existing.DestinationID != destID {
-					continue
-				}
-				existing.LastCommit = lastCommit
-				existing.SentCommitIDs = nil
-				rec.Histories[i].State = existing
-				return
-			}
-		}); err != nil {
-			return err
-		}
+		return l.publish()
 	}
 	return nil
 }

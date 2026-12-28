@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -571,5 +572,201 @@ func TestRefusedBootAfterLateCommitLeavesRecordStoreUntouched(t *testing.T) {
 	}
 	if !reflect.DeepEqual(afterRec, beforeRec) {
 		t.Fatalf("refused Boot mutated in-memory RecordStore: got %#v, want %#v", afterRec, beforeRec)
+	}
+}
+
+func TestRecordStoreRefusesAnInvalidRecord(t *testing.T) {
+	setState := func(st backupfmt.LocalHistoryState) func(*backupfmt.BackupRecord) {
+		return func(rec *backupfmt.BackupRecord) { rec.Histories[0].State = st }
+	}
+	for name, spoil := range map[string]func(*backupfmt.BackupRecord){
+		"nil last item": func(rec *backupfmt.BackupRecord) {
+			kl := rec.Histories[0].State.(backupfmt.KnownLog)
+			kl.LastItem.Item = nil
+			rec.Histories[0].State = kl
+		},
+		"nil pointer last item": func(rec *backupfmt.BackupRecord) {
+			kl := rec.Histories[0].State.(backupfmt.KnownLog)
+			kl.LastItem.Item = (*backupfmt.StartItem)(nil)
+			rec.Histories[0].State = kl
+		},
+		"nil state":             setState(nil),
+		"nil pointer known log": setState((*backupfmt.KnownLog)(nil)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &countingDir{}
+			rs := NewRecordStore(d)
+			seed := testSeedRecord(t)
+			if err := rs.Update(func(rec *backupfmt.BackupRecord) error { *rec = seed; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			data, _, saves := d.snapshot()
+			if err := rs.Update(func(rec *backupfmt.BackupRecord) error { spoil(rec); return nil }); err == nil {
+				t.Fatal("Update took an invalid record")
+			}
+			got, err := rs.Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, testSeedRecord(t)) {
+				t.Errorf("record changed: %+v", got)
+			}
+			if after, _, n := d.snapshot(); n != saves || !bytes.Equal(after, data) {
+				t.Errorf("file changed: %d saves, want %d", n, saves)
+			}
+		})
+	}
+}
+
+// secondBootLoses runs l.Boot again after the object at key is deleted.
+func secondBootLoses(t *testing.T, store objstore.Store, l *Ledger, own ids.DatabaseHistory, key backupfmt.ObjectKey) {
+	t.Helper()
+	if err := store.Delete(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	err := l.Boot(t.Context(), own, now)
+	if _, ok := errors.AsType[*LostError](err); !ok {
+		t.Fatalf("Boot after deleting %s = %T (%v), want *LostError", key, err, err)
+	}
+}
+
+func commitKeyFor(t *testing.T, l *Ledger, seq backupfmt.CommitSeq) backupfmt.ObjectKey {
+	t.Helper()
+	destID, err := l.destinationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist, err := l.currentHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := backupfmt.CommitKey(destID, hist, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestBootAgainFindsADeletedBootCommit(t *testing.T) {
+	store, own := objstore.NewMem(), identity(t, 1, 1, 1)
+	l := mustOpen(t, store, &dir{}, own)
+	secondBootLoses(t, store, l, own, commitKeyFor(t, l, 1))
+}
+
+func TestBootAgainFindsADeletedCloseItemThatBootSaw(t *testing.T) {
+	store, own := objstore.NewMem(), identity(t, 1, 1, 1)
+	// The close item arrives after Boot followed the log, so only the look
+	// after the boot commit sees it.
+	hooked := &afterCommitPutHook{
+		Store: store,
+		hook: func() {
+			p := backupfmt.Place{History: 1, Seq: 1}
+			writeItem(t, store, 2, backupfmt.CloseItem{
+				Version: backupfmt.LogItemVersion, ID: itemID(t, 81), WrittenAt: 10,
+				Identity: own, Current: backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
+				Floor: backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, Retention: 10,
+			})
+		},
+	}
+	l := mustOpen(t, hooked, &dir{}, own)
+	if item, ok := l.Item(); !ok || item.Index != 2 {
+		t.Fatalf("Item = %+v, %t; want index 2", item, ok)
+	}
+	secondBootLoses(t, store, l, own, itemKeyFor(t, store, 2))
+}
+
+func TestBootAgainFindsADeletedCommitThatBootSettled(t *testing.T) {
+	store, own := objstore.NewMem(), identity(t, 1, 1, 1)
+	w := &wire{Store: store, fate: func(key backupfmt.ObjectKey) fate {
+		if obj, ok := backupfmt.ParseHistoryObject(key); ok {
+			if _, isCommit := obj.(backupfmt.CommitObject); isCommit {
+				return late
+			}
+		}
+		return onTime
+	}}
+	l, err := openLedger(t, w, &dir{}, own, "test://x")
+	if err == nil {
+		t.Fatal("Boot without an answer to the boot commit succeeded")
+	}
+	w.fate = func(backupfmt.ObjectKey) fate { return onTime }
+	if err := l.Boot(t.Context(), own, now); err != nil {
+		t.Fatal(err)
+	}
+	if last, ok := l.Last().Get(); !ok || last.Commit.Place.Seq != 1 {
+		t.Fatalf("Last = %+v, %t; want the settled commit 1", last, ok)
+	}
+	secondBootLoses(t, store, l, own, commitKeyFor(t, l, 1))
+}
+
+func TestBootPublishesTheActiveEntryWithoutAWrite(t *testing.T) {
+	d := &countingDir{}
+	l := newLedger(t, objstore.NewMem(), d, "test://x")
+	if err := l.Boot(t.Context(), identity(t, 1, 1, 1), now); err != nil {
+		t.Fatal(err)
+	}
+	// One save for the ID of log item 1, and one for the ID of the boot commit.
+	if _, _, saves := d.snapshot(); saves != 2 {
+		t.Errorf("saves = %d, want 2", saves)
+	}
+	rec, err := l.records.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, ok := l.cur()
+	if !ok || len(rec.Histories) != 1 || !reflect.DeepEqual(rec.Histories[0], cur) {
+		t.Errorf("record = %+v, want the active entry %+v", rec.Histories, cur)
+	}
+	if kl, ok := l.knownLog(); !ok || !kl.LastCommit.IsSome() {
+		t.Errorf("active entry has no last commit: %+v", kl)
+	}
+}
+
+func TestAStartDoesNotTakeTheIDsOfAnotherURL(t *testing.T) {
+	d, own := &countingDir{}, identity(t, 1, 1, 1)
+	other := backupfmt.LocalHistory{
+		URL:   "test://b",
+		State: backupfmt.OpenStart{Identity: own, SentItemIDs: []backupfmt.ItemID{itemID(t, 3)}},
+	}
+	records := NewRecordStore(d)
+	if err := records.Update(func(rec *backupfmt.BackupRecord) error {
+		rec.Histories = []backupfmt.LocalHistory{other}
+		rec.Source = opt.Some(testSource(t, 1, 1, 1))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The create of log item 1 gets no answer and does not arrive, so the open
+	// start stays.
+	w := &wire{Store: objstore.NewMem(), fate: func(key backupfmt.ObjectKey) fate {
+		if key == backupfmt.FirstItemKey() {
+			return late
+		}
+		return onTime
+	}}
+	if err := New(w, records, "test://a").Boot(t.Context(), own, now); err == nil {
+		t.Fatal("Boot without log item 1 succeeded")
+	}
+	rec, err := records.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Histories) != 2 || !reflect.DeepEqual(rec.Histories[1], other) {
+		t.Fatalf("record = %+v, want a new open start before %+v", rec.Histories, other)
+	}
+	if open, ok := rec.Histories[0].State.(backupfmt.OpenStart); !ok || len(open.SentItemIDs) != 1 {
+		t.Errorf("open start = %+v, want one sent ID", rec.Histories[0].State)
+	}
+}
+
+func TestAStartThatCannotSaveItsIDSendsNothing(t *testing.T) {
+	saveErr := errors.New("disk full")
+	d, store := &countingDir{saveErr: saveErr}, objstore.NewMem()
+	l := newLedger(t, store, d, "test://x")
+	if err := l.Boot(t.Context(), identity(t, 1, 1, 1), now); !errors.Is(err, saveErr) {
+		t.Fatalf("Boot = %v, want %v", err, saveErr)
+	}
+	if _, err := store.Get(t.Context(), backupfmt.FirstItemKey()); !errors.Is(err, objstore.ErrNotFound) {
+		t.Errorf("log item 1: %v, want not found", err)
 	}
 }

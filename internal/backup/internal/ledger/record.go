@@ -35,7 +35,8 @@ type Local interface {
 //   - Update is durable when it returns. If the callback, encoding, or local
 //     write fails, the in-memory record remains unchanged.
 //   - updateMemory mutates only in-memory state without syncing the file and is
-//     used exclusively by Ledger.accept so a commit stays one synced write.
+//     used exclusively by Ledger to publish accepted knowledge, so a commit
+//     stays one synced write.
 type RecordStore struct {
 	local Local
 	// mu is a capacity-1 channel lock so contention is durably blocked in
@@ -90,7 +91,9 @@ func (s *RecordStore) Update(fn func(*backupfmt.BackupRecord) error) error {
 }
 
 // updateMemory applies fn to a deep copy of the record in memory without
-// writing the local file. Ledger.accept is its only caller.
+// writing the local file. Ledger.publish is its only caller: accept publishes
+// each commit of a booted Ledger, and finishBoot publishes what a successful
+// Boot accepted.
 func (s *RecordStore) updateMemory(fn func(*backupfmt.BackupRecord)) error {
 	s.lock()
 	defer s.unlock()
@@ -166,11 +169,12 @@ func loadRecord(local Local) (backupfmt.BackupRecord, error) {
 
 // encodeRecord wraps rec in the backup object envelope.
 func encodeRecord(rec backupfmt.BackupRecord) ([]byte, error) {
-	dbID, err := recordDatabaseID(rec)
+	// EncodeBackupRecord validates rec, so it goes first.
+	payload, err := backupfmt.EncodeBackupRecord(rec)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := backupfmt.EncodeBackupRecord(rec)
+	dbID, err := recordDatabaseID(rec)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +187,9 @@ func recordDatabaseID(rec backupfmt.BackupRecord) (ids.DatabaseID, error) {
 		case backupfmt.OpenStart:
 			return st.Identity.DatabaseID(), nil
 		case backupfmt.KnownLog:
-			return st.LastItem.Item.ItemIdentity().DatabaseID(), nil
+			if st.LastItem.Item != nil {
+				return st.LastItem.Item.ItemIdentity().DatabaseID(), nil
+			}
 		}
 	}
 	if src, ok := rec.Source.Get(); ok {

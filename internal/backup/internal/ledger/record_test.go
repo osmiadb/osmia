@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -23,6 +25,8 @@ type countingDir struct {
 	loadErr error
 	saveErr error
 }
+
+func (d *countingDir) Path() string { return "/data/backup-state" }
 
 func (d *countingDir) Load() (opt.Val[[]byte], error) {
 	d.mu.Lock()
@@ -769,4 +773,102 @@ func TestAStartThatCannotSaveItsIDSendsNothing(t *testing.T) {
 	if _, err := store.Get(t.Context(), backupfmt.FirstItemKey()); !errors.Is(err, objstore.ErrNotFound) {
 		t.Errorf("log item 1: %v, want not found", err)
 	}
+}
+
+// wantCorruptRecord fails the test unless err is an error of corrupted data
+// that names the record.
+func wantCorruptRecord(t *testing.T, err error, path string) {
+	t.Helper()
+	if !errors.Is(err, diskerr.ErrDataCorrupted) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("error = %v, want corrupted data that names %s", err, path)
+	}
+}
+
+func TestRecordStoreHasDestination(t *testing.T) {
+	t.Run("missing file", func(t *testing.T) {
+		has, err := NewRecordStore(&countingDir{}).HasDestination()
+		if err != nil || has {
+			t.Fatalf("HasDestination() = (%t, %v), want (false, nil)", has, err)
+		}
+	})
+
+	t.Run("read failure propagates and is not cached", func(t *testing.T) {
+		loadErr := errors.New("read failed")
+		d := &countingDir{loadErr: loadErr}
+		rs := NewRecordStore(d)
+		has, err := rs.HasDestination()
+		if has || !errors.Is(err, loadErr) {
+			t.Fatalf("HasDestination() = (%t, %v), want (false, %v)", has, err, loadErr)
+		}
+		wantCorruptRecord(t, err, d.Path())
+		d.mu.Lock()
+		d.loadErr = nil
+		d.mu.Unlock()
+		if has, err := rs.HasDestination(); has || err != nil {
+			t.Fatalf("HasDestination() after recovery = (%t, %v), want (false, nil)", has, err)
+		}
+	})
+
+	t.Run("corrupt bytes", func(t *testing.T) {
+		for name, raw := range map[string][]byte{
+			"empty":   {},
+			"garbage": []byte("corrupt-backup-state"),
+		} {
+			t.Run(name, func(t *testing.T) {
+				d := &countingDir{data: raw}
+				has, err := NewRecordStore(d).HasDestination()
+				if has {
+					t.Fatalf("HasDestination() = (%t, %v), want false", has, err)
+				}
+				wantCorruptRecord(t, err, d.Path())
+			})
+		}
+	})
+
+	t.Run("source only without destinations", func(t *testing.T) {
+		rs := NewRecordStore(&countingDir{})
+		if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+			rec.Source = opt.Some(testSource(t, 1, 1, 1))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		has, err := rs.HasDestination()
+		if err != nil || has {
+			t.Fatalf("HasDestination() = (%t, %v), want (false, nil)", has, err)
+		}
+	})
+
+	t.Run("open start", func(t *testing.T) {
+		rs := NewRecordStore(&countingDir{})
+		own := identity(t, 1, 1, 1)
+		if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+			rec.Histories = []backupfmt.LocalHistory{{
+				URL:   "test://open",
+				State: backupfmt.OpenStart{Identity: own, SentItemIDs: []backupfmt.ItemID{itemID(t, 1)}},
+			}}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		has, err := rs.HasDestination()
+		if err != nil || !has {
+			t.Fatalf("HasDestination() = (%t, %v), want (true, nil)", has, err)
+		}
+	})
+
+	t.Run("known log", func(t *testing.T) {
+		rs := NewRecordStore(&countingDir{})
+		seed := testSeedRecord(t)
+		if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
+			*rec = seed
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		has, err := rs.HasDestination()
+		if err != nil || !has {
+			t.Fatalf("HasDestination() = (%t, %v), want (true, nil)", has, err)
+		}
+	})
 }

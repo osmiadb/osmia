@@ -2,6 +2,7 @@ package newdir
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -41,7 +42,7 @@ func writeStageDB(t *testing.T, s *Staging, payload string) {
 			t.Fatalf("Sync/Close(%q): %v", rel, err)
 		}
 	}
-	for _, rel := range []string{"shards/meta", "shards/global", "shards", "wal"} {
+	for _, rel := range []string{"shards/meta", "shards/global"} {
 		if err := r.SyncDir(rel); err != nil {
 			t.Fatalf("SyncDir(%q): %v", rel, err)
 		}
@@ -1012,5 +1013,255 @@ func TestSymlinkMarkRefusedUntouched(t *testing.T) {
 	got, err := os.ReadFile(outside)
 	if err != nil || string(got) != "untouched" {
 		t.Fatalf("outside file altered: got=%q err=%v", got, err)
+	}
+}
+
+type failOpenRoot struct{ vfs.Root }
+
+func (r failOpenRoot) Open(name string) (vfs.File, error) {
+	return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EIO}
+}
+
+// failFirstMarkRead returns an OnOpenRoot hook. It makes the first root that
+// it opens while armed fail every Open.
+func failFirstMarkRead(armed *bool) func(vfs.FS, string) (vfs.Root, error) {
+	return func(base vfs.FS, dir string) (vfs.Root, error) {
+		r, err := base.OpenRoot(dir)
+		if err != nil || !*armed {
+			return r, err
+		}
+		*armed = false
+		return failOpenRoot{r}, nil
+	}
+}
+
+func TestMarkReadFailureRemovesCreatedMark(t *testing.T) {
+	t.Run("finished_database", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "db")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		armed := false
+		fsys := &vfstest.HookFS{
+			Base: vfs.OS{},
+			// Another caller commits between the listing and the lock.
+			OnLockCreate: func(base vfs.FS, name string) (io.Closer, error) {
+				s, err := Prepare(vfs.OS{}, target, "winner")
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeStageDB(t, s, "winner")
+				if err := s.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				armed = true
+				return base.LockCreate(name)
+			},
+			OnOpenRoot: failFirstMarkRead(&armed),
+		}
+		if _, err := Prepare(fsys, target, "loser"); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Prepare = %v, want EIO", err)
+		}
+		verifyStageDB(t, vfs.OS{}, target, "winner")
+	})
+
+	t.Run("created_target", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "db")
+		armed := true
+		fsys := &vfstest.HookFS{Base: vfs.OS{}, OnOpenRoot: failFirstMarkRead(&armed)}
+		if _, err := Prepare(fsys, target, "restore"); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Prepare = %v, want EIO", err)
+		}
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("created target left behind: %v", err)
+		}
+	})
+}
+
+func TestLockFailureRemovesCreatedTarget(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "db")
+	fsys := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnLockCreate: func(_ vfs.FS, name string) (io.Closer, error) {
+			return nil, &os.PathError{Op: "lock", Path: name, Err: syscall.ENOLCK}
+		},
+	}
+	if _, err := Prepare(fsys, target, "restore"); !errors.Is(err, syscall.ENOLCK) {
+		t.Fatalf("Prepare = %v, want ENOLCK", err)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("created target left behind: %v", err)
+	}
+}
+
+// stopPoint is a step of the removal of an unfinished build.
+type stopPoint int
+
+const (
+	stopAtFirstSync stopPoint = iota + 1
+	stopAtSecondSync
+	stopAtMarkRemoval
+)
+
+// stoppingRoot fails the step at of a removal once armed.
+func stoppingRoot(r vfs.Root, at stopPoint, armed *bool, injected error) *hookRoot {
+	syncs := 0
+	return &hookRoot{
+		Root: r,
+		onSync: func(name string) error {
+			if *armed && name == "." {
+				syncs++
+				if at == stopAtFirstSync && syncs == 1 || at == stopAtSecondSync && syncs == 2 {
+					return injected
+				}
+			}
+			return r.SyncDir(name)
+		},
+		onRemove: func(name string) error {
+			if *armed && at == stopAtMarkRemoval && name == MarkFileName {
+				return injected
+			}
+			return r.Remove(name)
+		},
+	}
+}
+
+func writeForeign(t *testing.T, target, name string) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(target, name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, name, "foreign"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkForeignSurvivesPrepare(t *testing.T, target, name string) {
+	t.Helper()
+	// Prepare may refuse or succeed. It must not delete the entry.
+	s, err := Prepare(vfs.OS{}, target, "again")
+	if err == nil {
+		if err := s.Abort(); err != nil {
+			t.Fatalf("Abort: %v", err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(target, name, "foreign"))
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("foreign entry = %q, %v", got, err)
+	}
+}
+
+func TestStoppedAbortThenRecoveryPreservesForeignEntry(t *testing.T) {
+	injected := errors.New("stop")
+	// shards/ moves first, so its rename fails before any entry moved.
+	for _, foreign := range []string{"shards", "wal"} {
+		for _, at := range []stopPoint{stopAtFirstSync, stopAtSecondSync, stopAtMarkRemoval} {
+			t.Run(fmt.Sprintf("%s/stop_%d", foreign, at), func(t *testing.T) {
+				target := filepath.Join(t.TempDir(), "db")
+				armed := false
+				fsys := &vfstest.HookFS{
+					Base: vfs.OS{},
+					OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+						r, err := base.OpenRoot(dir)
+						if err != nil || dir != target {
+							return r, err
+						}
+						h := stoppingRoot(r, at, &armed, injected)
+						h.onRename = func(oldname, newname string) error {
+							if newname == foreign {
+								writeForeign(t, target, foreign)
+								armed = true
+							}
+							return r.Rename(oldname, newname)
+						}
+						return h, nil
+					},
+				}
+				s, err := Prepare(fsys, target, "restore")
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeStageDB(t, s, "new")
+				if err := s.Commit(); err == nil {
+					t.Fatal("Commit moved over a foreign entry")
+				}
+				if err := s.Abort(); !errors.Is(err, injected) {
+					t.Fatalf("Abort = %v, want %v", err, injected)
+				}
+				checkForeignSurvivesPrepare(t, target, foreign)
+			})
+		}
+	}
+}
+
+func TestStoppedRecoveryThenRecoveryPreservesForeignEntry(t *testing.T) {
+	injected := errors.New("stop")
+	target := filepath.Join(t.TempDir(), "db")
+	staging := StagingPrefix + "0011223344556677"
+	if err := os.MkdirAll(filepath.Join(target, staging, "wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	names, err := encodeNamesLine([]string{"wal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark := append(encodeStagingLine(staging), names...)
+	if err := os.WriteFile(filepath.Join(target, MarkFileName), mark, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	armed := true
+	fsys := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+			r, err := base.OpenRoot(dir)
+			if err != nil {
+				return nil, err
+			}
+			return stoppingRoot(r, stopAtSecondSync, &armed, injected), nil
+		},
+	}
+	if _, err := Prepare(fsys, target, "restore"); !errors.Is(err, injected) {
+		t.Fatalf("Prepare = %v, want %v", err, injected)
+	}
+	writeForeign(t, target, "wal")
+	checkForeignSurvivesPrepare(t, target, "wal")
+}
+
+func TestAbortAfterStagingRemovedFreesTarget(t *testing.T) {
+	injected := errors.New("stop")
+	target := filepath.Join(t.TempDir(), "db")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	armed := true
+	fsys := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+			r, err := base.OpenRoot(dir)
+			if err != nil || dir != target {
+				return r, err
+			}
+			return &hookRoot{Root: r, onRemove: func(name string) error {
+				if armed && name == MarkFileName {
+					armed = false
+					return injected
+				}
+				return r.Remove(name)
+			}}, nil
+		},
+	}
+	s, err := Prepare(fsys, target, "restore")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeStageDB(t, s, "new")
+	if err := s.Commit(); !errors.Is(err, injected) {
+		t.Fatalf("Commit = %v, want %v", err, injected)
+	}
+	if err := s.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("target after Abort = %v, %v", entries, err)
 	}
 }

@@ -74,8 +74,9 @@ type FS interface {
 	// on it. It fails with fs.ErrExist when a file or directory already
 	// exists at name (or replaces the created file before locking completes),
 	// and returns fs.ErrNotExist when the created file is unlinked before
-	// locking completes. It follows the same exclusivity, path-identity, and
-	// symlink rules as Lock.
+	// locking completes. When the lock itself fails for a reason other than
+	// another holder, it removes the file that it made. It follows the same
+	// exclusivity, path-identity, and symlink rules as Lock.
 	LockCreate(name string) (io.Closer, error)
 	// Statfs returns the space of the disk that holds name.
 	Statfs(name string) (DiskSpace, error)

@@ -339,6 +339,13 @@ func TestAbortPowerLossEveryBoundary(t *testing.T) {
 			}
 			writeStageDB(t, s, "aborted")
 			if tc.stageStep != "building" {
+				// The step 2 syncs of Commit.
+				for _, name := range []string{"shards", "wal"} {
+					if err := s.Root().SyncDir(name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stagingPath := s.Dir()
 				if err := s.closeRoot(); err != nil {
 					t.Fatal(err)
 				}
@@ -363,7 +370,7 @@ func TestAbortPowerLossEveryBoundary(t *testing.T) {
 				moved := []string{"shards"}
 				switch tc.stageStep {
 				case "mid_move":
-					s.phase = phaseMoving{stagingName: stageName, stagingPath: s.Dir(), moved: moved}
+					s.phase = phaseMoving{stagingName: stageName, stagingPath: stagingPath, moved: moved}
 				case "after_staging_removed":
 					if err := tRoot.Rename(filepath.Join(stageName, "wal"), "wal"); err != nil {
 						_ = tRoot.Close()
@@ -382,7 +389,7 @@ func TestAbortPowerLossEveryBoundary(t *testing.T) {
 						_ = tRoot.Close()
 						t.Fatal(err)
 					}
-					s.phase = phaseMoving{moved: moved}
+					s.phase = phaseMoving{stagingName: stageName, stagingPath: stagingPath, moved: moved}
 				}
 				if err := tRoot.Close(); err != nil {
 					t.Fatal(err)

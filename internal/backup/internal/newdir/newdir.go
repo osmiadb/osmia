@@ -56,15 +56,19 @@
 //   - When a brand-new empty mark created by LockCreate finds target non-empty
 //     under the lock, cleanup removes that newly created empty mark, syncs
 //     target, and refuses without leaving a mark behind.
+//   - Recovery and cleanup remove entries in one order: the moved names, a sync
+//     of target, the names record of the mark (the mark is cut back to its
+//     header line and synced), the staging directory, and a sync of target. A
+//     failure stops the removal there. The mark therefore never lists names
+//     without the staging directory that shows which of them were not moved.
 //   - Recovery under the lock removes only the names listed in a valid names
 //     record and the staging directory named in a valid header record. If a
 //     marked name exists in both staging and target, it was never moved by the
 //     stopped restore or clone, so recovery refuses without modifying either.
-//   - Cleanup removes only the names whose rename into target succeeded, the
-//     staging directory (if any), syncs target before unlinking MarkFileName
-//     (and skips unlinking if any removal or that sync fails), unlinks
-//     MarkFileName, syncs target again, and removes target itself (with
-//     Remove, never RemoveAll) only if this Prepare created target. If
+//   - Cleanup removes only the names whose rename into target succeeded and the
+//     staging directory (if any), unlinks MarkFileName (unless a step before it
+//     failed), syncs target again, and removes target itself (with Remove, never
+//     RemoveAll) only if this Prepare created target. If
 //     MarkFileName has already been removed by step 6 and the final sync
 //     fails, cleanup leaves the published directory intact.
 package newdir
@@ -178,7 +182,7 @@ type phaseBuilding struct {
 }
 
 // phaseMoving holds the top-level names whose rename into target succeeded,
-// and the staging directory while it still exists.
+// and the staging directory that the mark names, which step 5 removes.
 type phaseMoving struct {
 	stagingName string
 	stagingPath string
@@ -242,12 +246,9 @@ func Prepare(fsys vfs.FS, dataDir, op string) (stage *Staging, retErr error) {
 		phase:         phaseClosed{},
 	}
 
-	lock, createdMark, mayRemoveTarget, err := acquireMarkLock(fsys, target, markPath, op, createdTarget)
+	lock, createdMark, err := acquireMarkLock(fsys, target, markPath, op, createdTarget)
 	if err != nil {
-		if mayRemoveTarget {
-			return nil, errors.Join(err, s.removeCreatedTarget())
-		}
-		return nil, err
+		return nil, errors.Join(err, s.removeCreatedTarget())
 	}
 	s.lock = lock
 	s.phase = phaseMarkOnly{keepMark: !createdMark}
@@ -257,10 +258,8 @@ func Prepare(fsys vfs.FS, dataDir, op string) (stage *Staging, retErr error) {
 		return nil, errors.Join(fmt.Errorf("%s: open target root %s: %w", op, target, err), s.cleanup())
 	}
 
-	keepMark, err := recoverLocked(fsys, targetRoot, target, markPath, createdMark)
-	if err != nil {
+	if err := recoverLocked(fsys, targetRoot, target, markPath, createdMark); err != nil {
 		cerr := targetRoot.Close()
-		s.phase = phaseMarkOnly{keepMark: keepMark}
 		return nil, errors.Join(fmt.Errorf("%s: %w", op, err), wrapCloseErr(op, target, cerr), s.cleanup())
 	}
 
@@ -289,9 +288,8 @@ func wrapCloseErr(op, target string, err error) error {
 	return fmt.Errorf("%s: close target root %s: %w", op, target, err)
 }
 
-func acquireMarkLock(fsys vfs.FS, target, markPath, op string, createdTarget bool) (lock io.Closer, createdMark, mayRemoveTarget bool, err error) {
+func acquireMarkLock(fsys vfs.FS, target, markPath, op string, createdTarget bool) (lock io.Closer, createdMark bool, err error) {
 	skipPreList := createdTarget
-	mayRemoveTarget = createdTarget
 	for {
 		var hadMark bool
 		if skipPreList {
@@ -299,7 +297,7 @@ func acquireMarkLock(fsys vfs.FS, target, markPath, op string, createdTarget boo
 		} else {
 			hadMark, err = classifyExistingDir(fsys, target)
 			if err != nil {
-				return nil, false, false, fmt.Errorf("%s: %w", op, err)
+				return nil, false, fmt.Errorf("%s: %w", op, err)
 			}
 		}
 		if hadMark {
@@ -307,30 +305,28 @@ func acquireMarkLock(fsys vfs.FS, target, markPath, op string, createdTarget boo
 			if errors.Is(err, fs.ErrNotExist) {
 				// Another caller finished Commit or Abort and unlinked the
 				// mark before we locked it. Re-classify without creating one.
-				mayRemoveTarget = false
 				continue
 			}
 			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-				return nil, false, false, fmt.Errorf("%s: data directory %s is in use by another restore or clone: %w", op, target, err)
+				return nil, false, fmt.Errorf("%s: data directory %s is in use by another restore or clone: %w", op, target, err)
 			}
 			if err != nil {
-				return nil, false, false, fmt.Errorf("%s: lock mark file %s: %w", op, markPath, err)
+				return nil, false, fmt.Errorf("%s: lock mark file %s: %w", op, markPath, err)
 			}
-			return lock, false, false, nil
+			return lock, false, nil
 		}
 		lock, err = fsys.LockCreate(markPath)
 		if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
 			// A racing caller created or unlinked the mark; re-classify.
-			mayRemoveTarget = false
 			continue
 		}
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, false, false, fmt.Errorf("%s: data directory %s is in use by another restore or clone: %w", op, target, err)
+			return nil, false, fmt.Errorf("%s: data directory %s is in use by another restore or clone: %w", op, target, err)
 		}
 		if err != nil {
-			return nil, false, mayRemoveTarget, fmt.Errorf("%s: lock mark file %s: %w", op, markPath, err)
+			return nil, false, fmt.Errorf("%s: lock mark file %s: %w", op, markPath, err)
 		}
-		return lock, true, mayRemoveTarget, nil
+		return lock, true, nil
 	}
 }
 
@@ -463,7 +459,6 @@ func (s *Staging) Commit() (retErr error) {
 	if err := targetRoot.Remove(p.stagingName); err != nil {
 		return fmt.Errorf("%s: remove staging dir %s: %w", s.op, p.stagingPath, err)
 	}
-	s.phase = phaseMoving{moved: moved}
 	if err := targetRoot.SyncDir("."); err != nil {
 		return fmt.Errorf("%s: sync data directory %s after removing staging dir: %w", s.op, s.target, err)
 	}
@@ -494,7 +489,6 @@ func (s *Staging) cleanup() error {
 		keepMark       bool
 		needTargetRoot bool
 		stagingName    string
-		stagingPath    string
 		moved          []string
 	)
 	switch p := s.phase.(type) {
@@ -515,11 +509,9 @@ func (s *Staging) cleanup() error {
 			}
 		}
 		stagingName = p.stagingName
-		stagingPath = p.stagingPath
 		needTargetRoot = true
 	case phaseMoving:
 		stagingName = p.stagingName
-		stagingPath = p.stagingPath
 		moved = p.moved
 		needTargetRoot = true
 	default:
@@ -533,25 +525,10 @@ func (s *Staging) cleanup() error {
 			cleanupClean = false
 			errs = errors.Join(errs, fmt.Errorf("%s: open target root %s for cleanup: %w", s.op, s.target, err))
 		} else {
-			for _, name := range moved {
-				if rerr := removeAllRoot(targetRoot, name); rerr != nil {
-					cleanupClean = false
-					errs = errors.Join(errs, fmt.Errorf("%s: remove %q from %s: %w", s.op, name, s.target, rerr))
-				}
-			}
 			if stagingName != "" {
-				if rerr := removeAllRoot(targetRoot, stagingName); rerr != nil {
+				if rerr := removeUnfinished(targetRoot, s.target, stagingName, moved); rerr != nil {
 					cleanupClean = false
-					errs = errors.Join(errs, fmt.Errorf("%s: remove staging dir %s: %w", s.op, stagingPath, rerr))
-				}
-			}
-			if cleanupClean {
-				// Sync target after removing moved entries and staging dir and
-				// before removing MarkFileName so power loss cannot persist
-				// mark removal without those removals.
-				if serr := targetRoot.SyncDir("."); serr != nil {
-					cleanupClean = false
-					errs = errors.Join(errs, fmt.Errorf("%s: sync data directory %s before removing mark: %w", s.op, s.target, serr))
+					errs = errors.Join(errs, fmt.Errorf("%s: %w", s.op, rerr))
 				}
 			}
 			if cleanupClean {
@@ -582,8 +559,8 @@ func (s *Staging) removeCreatedTarget() error {
 	}
 	s.createdTarget = false
 	if rerr := s.fs.Remove(s.target); rerr != nil {
-		// Cleanup already removed every entry owned by this Staging, so
-		// ENOTEMPTY means a foreign entry appeared in target and must stay.
+		// This Staging has no entry left in target, so ENOTEMPTY means that
+		// another caller's or a foreign entry is there and must stay.
 		if errors.Is(rerr, fs.ErrNotExist) || errors.Is(rerr, syscall.ENOTEMPTY) {
 			return nil
 		}
@@ -680,33 +657,31 @@ func requireEmptyFilesystemDir(fsys vfs.FS, dir, name string) error {
 	return nil
 }
 
-func recoverLocked(fsys vfs.FS, targetRoot vfs.Root, target, markPath string, createdMark bool) (keepMark bool, err error) {
+func recoverLocked(fsys vfs.FS, targetRoot vfs.Root, target, markPath string, createdMark bool) error {
 	data, err := readFileRoot(targetRoot, MarkFileName)
 	if err != nil {
-		return true, fmt.Errorf("read mark file %s: %w", markPath, err)
+		return fmt.Errorf("read mark file %s: %w", markPath, err)
 	}
 	switch st := parseMark(data).(type) {
 	case markEmpty:
 		if createdMark {
-			if err := checkOnlyMarkAndFSDirs(fsys, target); err != nil {
-				return false, err
-			}
+			return checkOnlyMarkAndFSDirs(fsys, target)
 		}
-		return true, nil
+		return nil
 	case markBadHeader:
 		// Step 3 appends and syncs names only after a valid header is durable,
 		// so nothing was moved yet. Unrelated entries stay; step 3's collision
 		// check protects foreign entries such as shards/.
-		return true, nil
+		return nil
 	case markStagingOnly:
-		return true, cleanMarkedEntries(targetRoot, target, st.staging, nil)
+		return cleanMarkedEntries(targetRoot, target, st.staging, nil)
 	case markBadNames:
 		// Step 3 failed before syncing names, so nothing was moved yet.
-		return true, cleanMarkedEntries(targetRoot, target, st.staging, nil)
+		return cleanMarkedEntries(targetRoot, target, st.staging, nil)
 	case markReady:
-		return true, cleanMarkedEntries(targetRoot, target, st.staging, st.names)
+		return cleanMarkedEntries(targetRoot, target, st.staging, st.names)
 	default:
-		return true, fmt.Errorf("unexpected mark state %T", st)
+		return fmt.Errorf("unexpected mark state %T", st)
 	}
 }
 
@@ -726,19 +701,47 @@ func cleanMarkedEntries(root vfs.Root, target, staging string, names []string) e
 			}
 		}
 	}
+	return removeUnfinished(root, target, staging, names)
+}
+
+// removeUnfinished removes the names moved into target and then the staging
+// directory. The mark forgets its names before the staging directory goes,
+// because without that directory a name that was never moved looks moved.
+func removeUnfinished(root vfs.Root, target, staging string, names []string) error {
 	var errs error
 	for _, name := range names {
-		if rerr := removeAllRoot(root, name); rerr != nil {
-			errs = errors.Join(errs, fmt.Errorf("remove leftover %q in %s: %w", name, target, rerr))
+		if err := removeAllRoot(root, name); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("remove %q from %s: %w", name, target, err))
 		}
 	}
-	if rerr := removeAllRoot(root, staging); rerr != nil {
-		errs = errors.Join(errs, fmt.Errorf("remove leftover staging dir %q in %s: %w", staging, target, rerr))
+	if errs != nil {
+		return errs
 	}
-	if serr := root.SyncDir("."); serr != nil {
-		errs = errors.Join(errs, fmt.Errorf("sync data directory %s after recovery: %w", target, serr))
+	if err := root.SyncDir("."); err != nil {
+		return fmt.Errorf("sync data directory %s after removing moved entries: %w", target, err)
 	}
-	return errs
+	if err := forgetNames(root, staging); err != nil {
+		return fmt.Errorf("remove the names from the mark file in %s: %w", target, err)
+	}
+	if err := removeAllRoot(root, staging); err != nil {
+		return fmt.Errorf("remove staging dir %q in %s: %w", staging, target, err)
+	}
+	if err := root.SyncDir("."); err != nil {
+		return fmt.Errorf("sync data directory %s after removing staging dir: %w", target, err)
+	}
+	return nil
+}
+
+// forgetNames cuts the mark back to its header line. The header is a prefix of
+// the mark, so a power loss leaves the old mark or the header, not a torn one.
+func forgetNames(root vfs.Root, staging string) error {
+	f, err := root.OpenReadWrite(MarkFileName)
+	if err != nil {
+		return err
+	}
+	terr := f.Truncate(int64(len(encodeStagingLine(staging))))
+	serr := f.Sync()
+	return errors.Join(terr, serr, f.Close())
 }
 
 func createMarkedStaging(fsys vfs.FS, targetRoot vfs.Root, target, markPath, op string) (string, string, error) {

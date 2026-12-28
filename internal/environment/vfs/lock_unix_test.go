@@ -157,6 +157,78 @@ func TestLockOSDetectsUnlinkedAndReplacedInode(t *testing.T) {
 		}
 	})
 
+	// A closed file makes flock fail for a reason other than contention.
+	t.Run("lock_create_removes_its_file_when_flock_fails", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "mark")
+		_, err := lockOS(p, os.O_CREATE|os.O_EXCL, func(f *os.File) {
+			if cerr := f.Close(); cerr != nil {
+				t.Errorf("close: %v", cerr)
+			}
+		})
+		if !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("LockCreate = %v, want EBADF", err)
+		}
+		if _, serr := os.Lstat(p); !errors.Is(serr, fs.ErrNotExist) {
+			t.Fatalf("failed LockCreate left its file: %v", serr)
+		}
+	})
+
+	t.Run("flock_failure_keeps_files_that_the_call_did_not_make", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			flags   int
+			replace bool
+		}{
+			{"Lock", os.O_CREATE, false},
+			{"LockExisting", 0, false},
+			{"LockCreate after replace", os.O_CREATE | os.O_EXCL, true},
+		} {
+			p := filepath.Join(t.TempDir(), "mark")
+			if !tc.replace {
+				if err := os.WriteFile(p, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := lockOS(p, tc.flags, func(f *os.File) {
+				if tc.replace {
+					if err := errors.Join(os.Remove(p), os.WriteFile(p, []byte("keep"), 0o600)); err != nil {
+						t.Errorf("replace: %v", err)
+					}
+				}
+				if cerr := f.Close(); cerr != nil {
+					t.Errorf("close: %v", cerr)
+				}
+			})
+			if !errors.Is(err, syscall.EBADF) {
+				t.Fatalf("%s = %v, want EBADF", tc.name, err)
+			}
+			if got, err := os.ReadFile(p); err != nil || string(got) != "keep" {
+				t.Fatalf("%s: file = %q, %v", tc.name, got, err)
+			}
+		}
+	})
+
+	t.Run("lock_create_keeps_the_file_of_another_holder", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "mark")
+		var holder interface{ Close() error }
+		_, err := lockOS(p, os.O_CREATE|os.O_EXCL, func(_ *os.File) {
+			var lerr error
+			holder, lerr = (OS{}).LockExisting(p)
+			if lerr != nil {
+				t.Errorf("LockExisting: %v", lerr)
+			}
+		})
+		if holder != nil {
+			t.Cleanup(func() { _ = holder.Close() })
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			t.Fatalf("LockCreate = %v, want EWOULDBLOCK/EAGAIN", err)
+		}
+		if _, serr := os.Lstat(p); serr != nil {
+			t.Fatalf("file of the holder: %v", serr)
+		}
+	})
+
 	t.Run("lock_methods_refuse_symlinks", func(t *testing.T) {
 		outside := filepath.Join(t.TempDir(), "secret")
 		if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {

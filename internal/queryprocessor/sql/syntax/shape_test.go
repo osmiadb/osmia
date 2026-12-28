@@ -219,6 +219,91 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 	}
 }
 
+func TestNormalizeAuditDDLRedactsNonStringLiteralSHA256(t *testing.T) {
+	digits := strings.Repeat("1", 64)
+	for _, value := range []string{
+		"lower('osmia_tok_SECRET')",
+		"array['osmia_tok_SECRET']",
+		"('osmia_tok_SECRET')",
+		digits,
+	} {
+		for _, stmt := range []struct{ head, want string }{
+			{head: "create token bad with (", want: "CREATE TOKEN bad WITH ("},
+			{head: "alter token bad set (", want: "ALTER TOKEN bad SET ("},
+		} {
+			for _, order := range []struct{ sql, want string }{
+				{sql: "sha256 = " + value + ", role = 'app'", want: "sha256 = '?', role = 'app'"},
+				{sql: "role = 'app', sha256 = " + value, want: "role = 'app', sha256 = '?'"},
+			} {
+				sql := stmt.head + order.sql + ")"
+				p, err := Parse(sql)
+				if err != nil {
+					t.Fatalf("Parse(%q): %v", sql, err)
+				}
+				got := NormalizeAuditDDL(p).IdentName()
+				if want := stmt.want + order.want + ")"; got != want {
+					t.Errorf("NormalizeAuditDDL(%q) = %q, want %q", sql, got, want)
+				}
+				if strings.Contains(got, "SECRET") || strings.Contains(got, digits) {
+					t.Errorf("NormalizeAuditDDL(%q) leaked the sha256 value in %q", sql, got)
+				}
+			}
+		}
+	}
+}
+
+func TestAllowedSettingFormatterRedactsUnresolvedSpan(t *testing.T) {
+	const sql = "create token t with (role = lower('x'))"
+	p, err := Parse(sql)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", sql, err)
+	}
+	create, ok := p.Statement.(*CreateToken)
+	if !ok {
+		t.Fatalf("Parse(%q) = %T, want *CreateToken", sql, p.Statement)
+	}
+	role := *create.Settings[0]
+	if got, want := allowedSettingFormatter(p)(&role), "LOWER('x')"; got != want {
+		t.Fatalf("value of the parsed span = %q, want %q", got, want)
+	}
+	start, end := role.valueStart, role.valueEnd
+	for _, tc := range []struct {
+		name       string
+		start, end int
+	}{
+		{name: "zero", start: 0, end: 0},
+		{name: "end_inside_first_token", start: 0, end: 1},
+		// Two bytes before the end of lower('x') is inside the string token.
+		{name: "end_inside_later_token", start: start, end: end - 2},
+		{name: "start_inside_token", start: start + 1, end: end},
+		{name: "inverted", start: end, end: start},
+		{name: "negative_start", start: -1, end: end},
+		{name: "start_past_text", start: len(sql) + 1, end: len(sql) + 2},
+		{name: "end_past_text", start: start, end: len(sql) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := role
+			s.valueStart, s.valueEnd = tc.start, tc.end
+			if got := allowedSettingFormatter(p)(&s); got != "'?'" {
+				t.Errorf("value of the span (%d, %d) = %q, want '?'", tc.start, tc.end, got)
+			}
+		})
+	}
+	t.Run("missing_value", func(t *testing.T) {
+		s := role
+		s.Value = nil
+		if got := allowedSettingFormatter(p)(&s); got != "'?'" {
+			t.Errorf("value of a setting without a value = %q, want '?'", got)
+		}
+	})
+	t.Run("text_that_does_not_lex", func(t *testing.T) {
+		bad := &Parsed{Text: sql + " 'unterminated", Statement: p.Statement, roles: p.roles}
+		if got, want := NormalizeAuditDDL(bad).IdentName(), "CREATE TOKEN t WITH (role = '?')"; got != want {
+			t.Errorf("NormalizeAuditDDL = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

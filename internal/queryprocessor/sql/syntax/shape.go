@@ -517,8 +517,7 @@ func formatTokenDDL(parsed *Parsed, verb, cond string, hasCond bool, name *Ident
 	if len(settings) == 0 {
 		return b.String()
 	}
-	tokens, _ := lexTokens(parsed.Text)
-	info := shapeInfo{roles: parsed.roles}
+	formatAllowed := allowedSettingFormatter(parsed)
 	b.WriteByte(' ')
 	b.WriteString(clause)
 	b.WriteString(" (")
@@ -542,7 +541,7 @@ func formatTokenDDL(parsed *Parsed, verb, cond string, hasCond bool, name *Ident
 				b.WriteString("'?'")
 			}
 		case strings.EqualFold(key, "role"), strings.EqualFold(key, "expires_at"):
-			b.WriteString(formatAllowedSettingValue(parsed, tokens, info, s))
+			b.WriteString(formatAllowed(s))
 		default:
 			b.WriteString("'?'")
 		}
@@ -555,8 +554,7 @@ func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string,
 	if len(settings) == 0 {
 		return
 	}
-	tokens, _ := lexTokens(parsed.Text)
-	info := shapeInfo{roles: parsed.roles}
+	formatAllowed := allowedSettingFormatter(parsed)
 	b.WriteByte(' ')
 	b.WriteString(clause)
 	b.WriteString(" (")
@@ -571,7 +569,7 @@ func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string,
 		b.WriteString(" = ")
 		switch strings.ToLower(s.Name.Name) {
 		case "jwks_url", "audience", "roles", "subject", "role_claim", "tenant_type", "tenant_claim":
-			b.WriteString(formatAllowedSettingValue(parsed, tokens, info, s))
+			b.WriteString(formatAllowed(s))
 		default:
 			b.WriteString("'?'")
 		}
@@ -579,24 +577,37 @@ func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string,
 	b.WriteByte(')')
 }
 
-func formatAllowedSettingValue(parsed *Parsed, tokens []token, info shapeInfo, s *Setting) string {
-	if s.Value == nil {
-		return "'?'"
+// allowedSettingFormatter returns the function that writes the value of a
+// setting of parsed whose text may be shown. The function writes the tokens of
+// the value from the statement text. It writes '?' when it cannot find exactly
+// those tokens, so a text or a span that does not match the tree shows nothing.
+func allowedSettingFormatter(parsed *Parsed) func(*Setting) string {
+	const redacted = "'?'"
+	tokens, ok := lexTokens(parsed.Text)
+	if !ok {
+		return func(*Setting) string { return redacted }
 	}
-	if first, last, ok := tokenSpan(tokens, s.valueStart, s.valueEnd); ok {
+	info := shapeInfo{roles: parsed.roles}
+	return func(s *Setting) string {
+		if s.Value == nil {
+			return redacted
+		}
+		first, last, ok := tokenSpan(tokens, s.valueStart, s.valueEnd)
+		if !ok {
+			return redacted
+		}
 		return formatShapeRange(parsed.Text, tokens, first, last, info, nil, false)
 	}
-	return FormatExpr(s.Value)
 }
 
+// tokenSpan returns the indexes of the first and the last token of the bytes
+// from start to end. ok is false unless a token starts at start and a token at
+// or after it ends at end.
 func tokenSpan(tokens []token, start, end int) (first, last int, ok bool) {
-	if end <= start || len(tokens) == 0 {
-		return 0, 0, false
-	}
 	i, found := slices.BinarySearchFunc(tokens, start, func(t token, target int) int {
 		return cmp.Compare(t.pos, target)
 	})
-	if !found || i >= len(tokens) {
+	if !found {
 		return 0, 0, false
 	}
 	j := i

@@ -4,18 +4,22 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -41,33 +45,7 @@ func (e *jobEnv) waitInt64AtLeast(ctx context.Context, sqlText string, want int6
 }
 
 func sameShardOrderedTenants() (first, second string) {
-	sm := shardmap.Default()
-	tt := ids.TenantTypeID(sqlmodel.TenantType)
-	byShard := map[ids.ShardID][]struct {
-		id     string
-		bucket uint16
-	}{}
-	for i := range 200 {
-		id := fmt.Sprintf("tn-%03d", i)
-		sid := sm.ShardForTenant(tt, id)
-		if sid == shardmap.GlobalID || sid == shardmap.MetaID {
-			continue
-		}
-		b := keyspace.ForTenant(tt, id).Bucket()
-		list := append(byShard[sid], struct {
-			id     string
-			bucket uint16
-		}{id: id, bucket: b})
-		byShard[sid] = list
-		if len(list) >= 2 {
-			a, c := list[0], list[1]
-			if a.bucket < c.bucket || (a.bucket == c.bucket && a.id < c.id) {
-				return a.id, c.id
-			}
-			return c.id, a.id
-		}
-	}
-	panic("no two tenants mapped to the same tenant shard")
+	return sameShardOrderedTenantsFor(sqlmodel.DefaultTenantLayout())
 }
 
 // 1. DefectDMLChunkDropLastRow -> jobcheck JB-2 (omitted PUT) with > 512 B column.
@@ -404,12 +382,17 @@ func (e *jobEnv) waitDMLJobStateFenced(ctx context.Context, tenantID, fenceToken
 		var rows []*osmiav1.Row
 		for {
 			part, rerr := stream.Receive()
-			if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
 				break
+			}
+			if rerr != nil {
+				return errors.Join(rerr, stream.Close())
 			}
 			rows = append(rows, part.GetRows()...)
 		}
-		_ = stream.Close()
+		if err := stream.Close(); err != nil {
+			return err
+		}
 		if len(rows) == 1 && len(rows[0].GetValues()) == 1 {
 			last = rows[0].GetValues()[0].GetStringValue()
 			if last == want {
@@ -465,5 +448,64 @@ func TestDMLJobRacingRegistrationDropCascade(t *testing.T) {
 	}
 	if len(res.Violations) > 0 {
 		t.Fatalf("racing registration + DROP CASCADE violations (kept=%s): %+v", res.Kept, res.Violations)
+	}
+}
+
+type failingQueryDB struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+	err error
+}
+
+func (f failingQueryDB) Query(_ context.Context, _ *osmiav1.QueryRequest, _ osmiav1connect.DatabaseServiceQueryServerStream) error {
+	return f.err
+}
+
+func TestWaitHelpersReturnQueryError(t *testing.T) {
+	wantErr := connect.NewError(connect.CodeNotFound, "table no_such_table does not exist")
+	rpc := connect.NewServer()
+	osmiav1connect.RegisterDatabaseServiceHandler(rpc, failingQueryDB{err: wantErr})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, rpc)
+	srv := httptest.NewUnstartedServer(mux)
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	srv.Config.Protocols = &protocols
+	srv.Start()
+	client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
+	if err != nil {
+		srv.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		client.close()
+		http.DefaultClient.CloseIdleConnections()
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	env := &jobEnv{client: client}
+	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000d01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"waitInt64Until", func() error {
+			return env.waitInt64Until(t.Context(), "", "SELECT count(*) FROM no_such_table", "1", func(n int64) bool { return n == 1 })
+		}},
+		{"waitDMLJobState", func() error { return env.waitDMLJobState(t.Context(), "", jid, "SUCCEEDED") }},
+		{"waitDMLJobStateFenced", func() error { return env.waitDMLJobStateFenced(t.Context(), "tenant-0", "tok", jid, "SUCCEEDED") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.call()
+			if got == nil || !strings.Contains(got.Error(), "no_such_table") {
+				t.Fatalf("%s err = %v, want server error mentioning no_such_table", tc.name, got)
+			}
+			if connect.CodeOf(got) != connect.CodeNotFound {
+				t.Fatalf("%s code = %v, want %v", tc.name, connect.CodeOf(got), connect.CodeNotFound)
+			}
+		})
 	}
 }

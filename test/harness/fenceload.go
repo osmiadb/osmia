@@ -176,7 +176,7 @@ func fenceRun(s Seed, kind fenceFault, defects []string) serverRun {
 		lives = []serverLife{{load: true}, {flip: &Flip{Seed: rng.Uint64()}, want: corrupted}, {want: corrupted, restore: true}, {small: true}}
 	case fenceNoFault, fenceKill:
 	}
-	return serverRun{seed: s, defects: defects, lives: lives, script: d.script, drive: d.run, restart: d.restart}
+	return serverRun{seed: s, defects: defects, includeTTL: kind == fenceCut, lives: lives, script: d.script, drive: d.run, restart: d.restart}
 }
 
 // fenceDrive is the drive of a run of the fences.
@@ -213,7 +213,7 @@ type fencePlan struct {
 	fence, fenceKill, unfenceKill         workload.TxOp
 	refusedBatch, withToken, keyed        workload.TxOp
 	refusedTx, orgWrite, siblingEmit      workload.TxOp
-	fencedEmit                            workload.TxOp
+	fencedEmit, fencedTTL                 workload.TxOp
 	purgeFence, purgeUnfence              workload.TxOp
 	orgFence, orgReplace, orgKeep, orgOff workload.TxOp
 	orgRefused, tenantWrite, tenantAfter  workload.TxOp
@@ -311,6 +311,11 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	pl.orgWrite = batch(org, "")
 	pl.siblingEmit = emitting(sib, "", fenceEvents)
 	pl.fencedEmit = emitting(f, t1, fenceEvents)
+	if d.kind == fenceCut {
+		ttlSpec := workload.PlanTTLOp(workload.TTLOpFenceInsert, f, 201, "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z")
+		pl.fencedTTL = batch(f, t1, history.Step{SQL: ttlSpec.SQL, Params: ttlSpec.Params})
+		pl.fencedTTL.MinLatestCatalog = true
+	}
 	replace := fence(f, t2, " REPLACE $p1")
 	replace.Steps()[0].Params = replaceParam
 	pl.race1 = race("replace", t1, replace)
@@ -378,13 +383,17 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 			})
 		}
 	}
-	return []workload.TxOp{
+	ops := []workload.TxOp{
 		batch(f, "", insert(), insert()),
 		batch(sib, "", insert()),
 		batch(org, ""),
 		emitting(f, "", fenceEvents),
 		emitting(sib, "", fenceEvents),
 	}
+	if d.kind == fenceCut {
+		ops = append(workload.TTLPlan(p), ops...)
+	}
+	return ops
 }
 
 // run runs the drive on the server srv, with the worker of other requests
@@ -665,6 +674,11 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 	}
 	if _, err := d.send(ctx, pl.race0); err != nil {
 		return err
+	}
+	if d.kind == fenceCut {
+		if _, err := d.send(ctx, pl.fencedTTL); err != nil {
+			return err
+		}
 	}
 	t1 := d.tokens[0]
 	for _, msg := range kept {

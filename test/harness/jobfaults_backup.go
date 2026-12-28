@@ -258,6 +258,7 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	jf := checkcore.NewFindings(nil, nil)
 	if err := jobcheck.Check(jobcheck.Input{
 		ShardMap:  shardmap.Default(),
+		Layout:    sqlmodel.AuthTenantLayout(),
 		RawFrames: rawJobFrames,
 		Findings:  jf,
 	}); err != nil {
@@ -265,6 +266,29 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	}
 	res.Violations = append(res.Violations, jf.Violations()...)
 	res.Scenes.Add(jf.Scenes())
+	return nil
+}
+
+func verifyBackupSourceTxAndCatalog(ctx context.Context, dir, dataDir, keepWAL string, env *jobEnv, res *Result) error {
+	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), keepWAL, filepath.Join(dir, "source-tx-readback"))
+	if err != nil {
+		return fmt.Errorf("source read multi commits: %w", err)
+	}
+	ops, err := history.Ops(env.opRec.history())
+	if err != nil {
+		return fmt.Errorf("source build ops: %w", err)
+	}
+	globalCommits, shardOf, localOf, _, err := check.BuildEpochCommits(mr.frames)
+	if err != nil {
+		return fmt.Errorf("source build epoch commits: %w", err)
+	}
+	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
+	if err != nil {
+		return fmt.Errorf("source CheckRunTransactions: %w", err)
+	}
+	res.Violations = append(res.Violations, txc.Violations()...)
+	res.Scenes.Add(txc.Scenes())
+	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, nil)...)
 	return nil
 }
 
@@ -356,14 +380,21 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 
 	cloneDir := filepath.Join(dir, "clone")
 	frozenDir := filepath.Join(dir, "frozen-store")
+	tn0, tn1 := sameShardOrderedTenantsFor(srcEnv.layout)
 	var jobID ids.JobID
 	var drained bool
 	srcErr := func() error {
-		if err := srcEnv.execCatalog(ctx, "CREATE TABLE jb_bk (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
+		if err := srcEnv.execCatalog(ctx, workload.CreateTenantType, "CREATE TABLE jb_bk (id INT64, v INT64, PRIMARY KEY (id))"); err != nil {
 			return err
 		}
 		if err := srcEnv.insertIntRows(ctx, "jb_bk", 1030); err != nil {
 			return err
+		}
+		if err := srcEnv.execDMLJobPlan(ctx, tn0, tn1); err != nil {
+			return fmt.Errorf("DML job plan: %w", err)
+		}
+		if err := srcEnv.execTTLPlan(ctx, tn0, t0); err != nil {
+			return fmt.Errorf("TTL plan: %w", err)
 		}
 		if err := setFault(srcEnv.ctl, testport.Disk, testport.BackfillChunkHold, true); err != nil {
 			return err
@@ -426,6 +457,13 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		return 0, err
 	}
 	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stopSrc, nil))...)
+	srcWAL := filepath.Join(dir, fmt.Sprintf("%s-%d", removedWALDir, 0))
+	if err := verifyRecoveredJobDir(ctx, dir, "source", srcData, srcWAL, res); err != nil {
+		return 0, err
+	}
+	if err := verifyBackupSourceTxAndCatalog(ctx, dir, srcData, srcWAL, srcEnv, res); err != nil {
+		return 0, err
+	}
 
 	restoreDir := filepath.Join(dir, "restore")
 	if _, err := boot.Restore(ctx, boot.RestoreOptions{

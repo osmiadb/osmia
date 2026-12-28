@@ -193,17 +193,18 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string)
 	}
 	ackWait := strconv.FormatInt(int64(workload.BackupConsumerAckWait/time.Second), 10) + " seconds"
 	run := serverRun{
-		seed:    s,
-		defects: defects,
+		seed:       s,
+		defects:    defects,
+		includeTTL: true,
 		lives: []serverLife{
 			{load: true, clockAt: t0},
 			{quiesce: true, clockAt: tLife1, control: true},
 			{clockAt: tLife2, control: true},
 		},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-			return []workload.TxOp{
+			return append(workload.TTLPlan(p),
 				p.DDLOp([]history.Step{{SQL: "CREATE SCHEDULE IF NOT EXISTS " + workload.BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '" + ackWait + "', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}}),
-			}
+			)
 		},
 		drive: func(ctx context.Context, srv scriptServer) error {
 			return d.runLife0(ctx, srv)
@@ -261,9 +262,14 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 		return err
 	}
 
-	// Emit delayed, expiring, and cross-shard outbox work while paused, and
-	// advance past cron minute, delayed visible_at, max_age, and ack_wait.
+	// Insert an already-expired TTL row and emit delayed, expiring, and
+	// cross-shard outbox work while paused, and advance past cron minute,
+	// delayed visible_at, max_age, and ack_wait.
+	ttlPausedSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 301, d.now.Add(-time.Hour).UTC().Format(time.RFC3339), "")
+	ttlPausedOp := workload.ExecuteTxOp("", history.Step{SQL: ttlPausedSpec.SQL, Params: ttlPausedSpec.Params}, workload.MarkerStep(d.marker()))
+	ttlPausedOp.MinLatestCatalog = true
 	pausedOps := []workload.TxOp{
+		ttlPausedOp,
 		workload.ExecuteTxOp(d.src,
 			history.Step{
 				SQL:    "EMIT INTO ev_drop (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3",

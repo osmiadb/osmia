@@ -605,6 +605,9 @@ func (dt *dmlTracker) applyDataFrame(st *dmlShardState, fr RawFrame) error {
 					st.names[name] = target.ID
 				case catalog.KindType:
 					st.typeNames[name] = target.ID
+					if i := slices.IndexFunc(sqlmodel.TenantTypes, func(tt sqlmodel.TenantTypeDef) bool { return tt.Name == name }); i >= 0 && ids.TenantTypeID(target.ID) != dt.layout.Base()+ids.TenantTypeID(i) {
+						dt.addViolation("TX-5", "shard %s LSN %d tenant type %s has object ID %d, want %d for layout base %d", st.shard, fr.LSN, name, target.ID, dt.layout.Base()+ids.TenantTypeID(i), dt.layout.Base())
+					}
 				case catalog.KindStream, catalog.KindQueue:
 					st.streamNames[name] = target.ID
 				case catalog.KindNamespace, catalog.KindConsumer, catalog.KindSchedule:

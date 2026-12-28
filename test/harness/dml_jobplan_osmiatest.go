@@ -5,15 +5,51 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
+
+func sameShardOrderedTenantsFor(layout sqlmodel.TenantLayout) (first, second string) {
+	sm := shardmap.Default()
+	tt := layout.Base()
+	byShard := map[ids.ShardID][]struct {
+		id     string
+		bucket uint16
+	}{}
+	for i := range 200 {
+		id := fmt.Sprintf("tn-%03d", i)
+		sid := sm.ShardForTenant(tt, id)
+		if sid == shardmap.GlobalID || sid == shardmap.MetaID {
+			continue
+		}
+		b := keyspace.ForTenant(tt, id).Bucket()
+		list := append(byShard[sid], struct {
+			id     string
+			bucket uint16
+		}{id: id, bucket: b})
+		byShard[sid] = list
+		if len(list) >= 2 {
+			a, c := list[0], list[1]
+			if a.bucket < c.bucket || (a.bucket == c.bucket && a.id < c.id) {
+				return a.id, c.id
+			}
+			return c.id, a.id
+		}
+	}
+	panic("no two tenants mapped to the same tenant shard")
+}
 
 func dmlTenantKeyProto(id string) *osmiav1.TenantKey {
 	return &osmiav1.TenantKey{
@@ -64,12 +100,17 @@ func (e *jobEnv) waitDMLJobState(ctx context.Context, tenantID string, jid ids.J
 		var rows []*osmiav1.Row
 		for {
 			part, rerr := stream.Receive()
-			if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
 				break
+			}
+			if rerr != nil {
+				return errors.Join(rerr, stream.Close())
 			}
 			rows = append(rows, part.GetRows()...)
 		}
-		_ = stream.Close()
+		if err := stream.Close(); err != nil {
+			return err
+		}
 		if len(rows) == 1 && len(rows[0].GetValues()) == 1 {
 			last = rows[0].GetValues()[0].GetStringValue()
 			if last == want {
@@ -90,18 +131,60 @@ func (e *jobEnv) execCatalogSteps(ctx context.Context, steps []history.Step) err
 }
 
 func (e *jobEnv) execTenantTxSQL(ctx context.Context, tenantID string, sqls ...string) error {
-	steps := make([]history.Step, 0, len(sqls)+1)
-	steps = append(steps, workload.MarkerStepIn(tenantID, e.nextMarker()))
-	for _, s := range sqls {
-		steps = append(steps, history.Step{SQL: s})
+	steps := make([]history.Step, len(sqls))
+	for i, s := range sqls {
+		steps[i] = history.Step{SQL: s}
 	}
-	txReq := history.ExecuteTxRequest{Steps: steps}
+	return e.execTenantTxSteps(ctx, tenantID, steps)
+}
+
+func (e *jobEnv) execTenantTxSteps(ctx context.Context, tenantID string, steps []history.Step) error {
+	all := make([]history.Step, 0, len(steps)+1)
+	all = append(all, workload.MarkerStepIn(tenantID, e.nextMarker()))
+	all = append(all, steps...)
+	txReq := history.ExecuteTxRequest{Steps: all}
 	return sendM33TxRequest(ctx, e.client, e.life, history.Request{
 		EntryPoint: history.EntryGRPC,
 		Tenant:     opt.Some(tenantID),
 		Tag:        opt.Some("dml.job.tenant"),
 		Body:       txReq,
 	}, txReq, e.opRec, true)
+}
+
+func (e *jobEnv) waitInt64Until(ctx context.Context, tenantID, sqlText, want string, match func(int64) bool) error {
+	req := &osmiav1.QueryRequest{Sql: sqlText}
+	if tenantID != "" {
+		req.Tenant = dmlTenantKeyProto(tenantID)
+	}
+	var last int64
+	for range jobPollTries {
+		stream, err := e.client.db.Query(ctx, req)
+		if err != nil {
+			return err
+		}
+		var rows []*osmiav1.Row
+		for {
+			part, rerr := stream.Receive()
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				return errors.Join(rerr, stream.Close())
+			}
+			rows = append(rows, part.GetRows()...)
+		}
+		if err := stream.Close(); err != nil {
+			return err
+		}
+		if len(rows) == 1 && len(rows[0].GetValues()) == 1 {
+			last = rows[0].GetValues()[0].GetInt64Value()
+			if match(last) {
+				return nil
+			}
+		}
+		<-clock.NewTimer(clock.Real{}, jobPollInterval).C()
+	}
+	return fmt.Errorf("query %q stayed at %d, want %s", sqlText, last, want)
 }
 
 func (e *jobEnv) execTxSteps(ctx context.Context, steps []history.Step) error {
@@ -220,4 +303,78 @@ func (e *jobEnv) execDMLJobPlan(ctx context.Context, tn0, tn1 string) error {
 		}
 	}
 	return resumeBG()
+}
+
+// execTTLPlan creates the table TTL workload stream and tables, inserts
+// expired and future rows anchored to now (so callers with distinct clocks
+// such as 2026-06-01 or 2100-02-01 keep future rows alive), and waits for the
+// background TTL worker to expire the past rows so all table TTL oracle scenes
+// fire before shutdown or backup.
+func (e *jobEnv) execTTLPlan(ctx context.Context, tn0 string, now time.Time) error {
+	pastTS := now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	futureTS := now.Add(48 * time.Hour).UTC().Format(time.RFC3339)
+	if err := e.execCatalogSteps(ctx, workload.TTLCreateSteps()); err != nil {
+		return err
+	}
+	rowSteps := []history.Step{
+		{
+			SQL:    "INSERT INTO " + workload.TTLRowTable + " (id, exp, kind, big) VALUES ($p1, TIMESTAMP '" + pastTS + "', $p2, $p3)",
+			Params: []history.Value{history.Int64Value(1), history.StringValue("emit"), workload.TTLBigBytes('e')},
+		},
+		{
+			SQL:    "INSERT INTO " + workload.TTLRowTable + " (id, exp, kind, big) VALUES ($p1, TIMESTAMP '" + pastTS + "', $p2, $p3)",
+			Params: []history.Value{history.Int64Value(2), history.StringValue("skip"), workload.TTLBigBytes('s')},
+		},
+		{
+			SQL:    "INSERT INTO " + workload.TTLRowTable + " (id, exp, kind, big) VALUES ($p1, TIMESTAMP '" + futureTS + "', $p2, $p3)",
+			Params: []history.Value{history.Int64Value(3), history.StringValue("emit"), workload.TTLBigBytes('f')},
+		},
+	}
+	if err := e.execTxSteps(ctx, rowSteps); err != nil {
+		return err
+	}
+	colSteps := []history.Step{
+		{
+			SQL:    "INSERT INTO " + workload.TTLColTable + " (id, exp, big, tag, keep_big, uq) VALUES ($p1, TIMESTAMP '" + pastTS + "', $p2, $p3, $p4, $p5)",
+			Params: []history.Value{history.Int64Value(1), workload.TTLBigBytes('b'), history.StringValue("active"), workload.TTLBigString("k"), history.StringValue("u1")},
+		},
+		{
+			SQL:    "INSERT INTO " + workload.TTLColTable + " (id, exp, big, tag, keep_big, uq) VALUES ($p1, TIMESTAMP '" + pastTS + "', $p2, $p3, $p4, $p5)",
+			Params: []history.Value{history.Int64Value(2), history.BytesValue([]byte{0x01, 0x02}), history.StringValue("expired"), history.StringValue("stay"), history.NullValue()},
+		},
+		{
+			SQL:    "INSERT INTO " + workload.TTLColTable + " (id, exp, big, tag, keep_big, uq) VALUES ($p1, TIMESTAMP '" + futureTS + "', $p2, $p3, $p4, $p5)",
+			Params: []history.Value{history.Int64Value(3), workload.TTLBigBytes('z'), history.StringValue("future"), workload.TTLBigString("q"), history.StringValue("u3")},
+		},
+	}
+	if err := e.execTxSteps(ctx, colSteps); err != nil {
+		return err
+	}
+	tnSteps := []history.Step{
+		{
+			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, col_exp, note, big) VALUES ('" + tn0 + "', $p1, TIMESTAMP '" + pastTS + "', TIMESTAMP '" + pastTS + "', $p2, $p3)",
+			Params: []history.Value{history.Int64Value(1), history.StringValue("both"), workload.TTLBigBytes('m')},
+		},
+		{
+			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, col_exp, note, big) VALUES ('" + tn0 + "', $p1, $p2, TIMESTAMP '" + pastTS + "', $p3, $p4)",
+			Params: []history.Value{history.Int64Value(2), history.NullValue(), history.StringValue("clear"), workload.TTLBigBytes('n')},
+		},
+		{
+			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, col_exp, note, big) VALUES ('" + tn0 + "', $p1, TIMESTAMP '" + futureTS + "', TIMESTAMP '" + futureTS + "', $p2, $p3)",
+			Params: []history.Value{history.Int64Value(3), history.StringValue("future"), workload.TTLBigBytes('p')},
+		},
+	}
+	if err := e.execTenantTxSteps(ctx, tn0, tnSteps); err != nil {
+		return err
+	}
+	if err := e.waitInt64Until(ctx, "", "SELECT count(*) FROM "+workload.TTLRowTable, "<= 1", func(n int64) bool { return n <= 1 }); err != nil {
+		return err
+	}
+	if err := e.waitInt64Until(ctx, "", "SELECT count(*) FROM "+workload.TTLColTable+" WHERE tag = 'expired'", ">= 2", func(n int64) bool { return n >= 2 }); err != nil {
+		return err
+	}
+	if err := e.waitInt64Until(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable+" WHERE note = ''", ">= 1", func(n int64) bool { return n >= 1 }); err != nil {
+		return err
+	}
+	return e.waitInt64Until(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable, "<= 2", func(n int64) bool { return n <= 2 })
 }

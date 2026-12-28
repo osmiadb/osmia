@@ -431,6 +431,43 @@ func TestDMLCheckFailedStopBarrierAndInsertSelectOnConflict(t *testing.T) {
 	}
 }
 
+func TestJobCheckTenantLayoutMismatch(t *testing.T) {
+	authBase := ids.ObjectID(sqlmodel.AuthTenantLayout().Base())
+	nv, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindType, ID: authBase})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm := shardmap.Map{Ranges: []shardmap.BucketRange{{Start: 0, End: keyspace.BucketCount, ShardID: "shard_1"}}}
+	frames := []RawFrame{
+		{
+			ShardID: "shard_1",
+			LSN:     1,
+			IsSync:  true,
+			Entry: logentry.Entry{
+				LSN:            1,
+				CatalogVersion: 1,
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: keyspace.NameKey(catalog.PublicID, sqlmodel.TenantTypeName), Value: nv},
+				},
+			},
+		},
+	}
+	fAuth := checkcore.NewFindings(nil, nil)
+	if err := Check(Input{ShardMap: sm, Layout: sqlmodel.AuthTenantLayout(), RawFrames: frames, Findings: fAuth}); err != nil {
+		t.Fatalf("AuthTenantLayout Check: %v", err)
+	}
+	if vs := fAuth.Violations(); len(vs) != 0 {
+		t.Fatalf("AuthTenantLayout violations = %+v, want none", vs)
+	}
+	fDefault := checkcore.NewFindings(nil, nil)
+	if err := Check(Input{ShardMap: sm, RawFrames: frames, Findings: fDefault}); err != nil {
+		t.Fatalf("default Layout Check: %v", err)
+	}
+	if !hasInvariant(fDefault.Violations(), "TX-5", "tenant type h_tenant has object ID") {
+		t.Fatalf("default Layout violations = %+v, want TX-5 tenant type h_tenant mismatch", fDefault.Violations())
+	}
+}
+
 func mustEncodeParam(t *testing.T, v types.Value) []byte {
 	t.Helper()
 	b, err := codec.EncodeParamValue(v)

@@ -371,17 +371,20 @@ jobs:
     if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.harness == 'true' }}
     runs-on: ubuntu-latest
     # A limit for a broken tool, not tied to the amount of work.
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
         include:
           - part: harness-processes
             kind: test-osmiatest
+            deadline: 35m
           - part: harness-short-new
             kind: test-osmiatest
+            deadline: 35m
           - part: harness-short-4
             kind: race-harness
+            deadline: 45m
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
@@ -394,9 +397,10 @@ jobs:
           part: ${{ matrix.part }}
           kind: ${{ matrix.kind }}
           budget: 15m
-          # One pass of harness-processes took 13 to 15 minutes, and a
-          # runner can be more than twice as slow as another.
-          deadline: 35m
+          # One pass of harness-processes takes 13 to 22 minutes, and one
+          # pass of harness-short-4 with -race takes 23 to 37 minutes on
+          # slower ubuntu-latest runners.
+          deadline: ${{ matrix.deadline }}
           artifact: harness-${{ matrix.part }}
       - name: Keep the output of the tests and the runs that the harness kept
         if: failure()

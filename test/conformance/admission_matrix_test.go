@@ -109,14 +109,15 @@ func TestAdmissionMatrix(t *testing.T) {
 	}); out.code != connect.CodeFailedPrecondition || out.reason != "TENANT_FENCED" {
 		t.Fatalf("sb1 ExecuteTx = %s, want TENANT_FENCED", out)
 	}
-	if out, _, _ := startJobWithHeaders(t, writer, &osmiav1.StartJobRequest{
+	outSB1Job, sb1Job, _ := startJobWithHeaders(t, writer, &osmiav1.StartJobRequest{
 		Tenant:         tnSB1,
 		FenceToken:     ta,
 		Sql:            "START JOB UPDATE r SET v = 2 WHERE id = 999",
 		IdempotencyKey: "k-sb1-job",
 		IdempotencyTtl: durationpb.New(time.Hour),
-	}); out.code != 0 {
-		t.Fatalf("seed sb1 job: %s", out)
+	})
+	if outSB1Job.code != 0 || sb1Job.GetJobId() == "" {
+		t.Fatalf("seed sb1 job: (%s, %+v)", outSB1Job, sb1Job)
 	}
 	if out, _, _ := startJobWithHeaders(t, other, &osmiav1.StartJobRequest{
 		Tenant:         tnSB1,
@@ -138,6 +139,7 @@ func TestAdmissionMatrix(t *testing.T) {
 	}
 
 	// 2. SB-2: BeginTx succeeds when initial fence passes, and UNFENCE same-digest StartJob DML replays.
+	waitTenantJobState(t, admin, "sb1", ta, sb1Job.GetJobId(), "SUCCEEDED")
 	if out := writer.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Tenant:     tnSB1,
 		FenceToken: ta,

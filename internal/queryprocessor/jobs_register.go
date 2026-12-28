@@ -129,14 +129,12 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	loadAuth := func() (catalog.AuthSnapshot, error) {
 		return s.Catalog().Auth(s.Scan)
 	}
-	adm, err := p.admit(ctx, tx, admitReq{
-		reqKind:       idempotency.RecordOfStartJob,
-		isCatalog:     true,
-		probe:         admission.ProbeAlways,
-		key:           keyState,
-		fence:         req.Fence,
-		authPrincipal: req.Cap.Principal(),
-		probeFn: func(admission.KeyLookup) (error, error) {
+	adm, err := p.admit(ctx, tx, admitJobEntry{
+		key:       keyState,
+		fence:     req.Fence,
+		isCatalog: true,
+		cap:       req.Cap,
+		probe: func(admission.KeyLookup) (error, error) {
 			var rawBindErr error
 			cp, rawBindErr = p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 			slotErr, bindErr = splitBindSlotErr(rawBindErr)

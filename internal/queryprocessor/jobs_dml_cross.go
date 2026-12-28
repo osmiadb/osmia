@@ -179,14 +179,12 @@ func startCrossTenantDMLJobOnce(
 	loadAuth := func() (catalog.AuthSnapshot, error) {
 		return s.Catalog().Auth(s.Scan)
 	}
-	adm, err := p.admit(ctx, tx, admitReq{
-		reqKind:       idempotency.RecordOfStartJob,
-		isCatalog:     true,
-		probe:         admission.ProbeAlways,
-		key:           keyState,
-		fence:         req.Fence,
-		authPrincipal: req.Cap.Principal(),
-		probeFn: func(admission.KeyLookup) (error, error) {
+	adm, err := p.admit(ctx, tx, admitJobEntry{
+		key:       keyState,
+		fence:     req.Fence,
+		isCatalog: true,
+		cap:       req.Cap,
+		probe: func(admission.KeyLookup) (error, error) {
 			cp, bindErr = p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 			if aerr := p.auth.job(loadAuth, req.Cap, tenant.Key{}, parsed.Statement.Kind(), cp.Bound); aerr != nil {
 				return aerr, nil

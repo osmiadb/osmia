@@ -26,10 +26,16 @@ import (
 // the request, what the statements do to the fence, and a fence of the
 // tenant:
 //
-//   - A Query, the check of StartJob, and a read-only transaction check the
-//     fence of their snapshot, and do nothing to the fence. So they run
-//     only while the tenant is not fenced and the request has no token, or
-//     the tenant is fenced with the token of the request.
+//   - A Query and a read-only transaction check the fence of their snapshot,
+//     and do nothing to the fence. So they run only while the tenant is not
+//     fenced and the request has no token, or the tenant is fenced with the
+//     token of the request.
+//   - A single-tenant DML StartJob checks the fence of its snapshot, and does
+//     nothing to the fence. Like a batch, a request with a token that the
+//     fence refuses because the tenant is not fenced replays a valid record
+//     that a request with the same token wrote, and returns
+//     IDEMPOTENCY_KEY_REUSED (or the bind error of the incoming statement) for
+//     a mismatched request using that key.
 //   - A ControlJob checks the fence of the last entry. PAUSE JOB and KILL
 //     JOB without a token stop a job, and pass every fence.
 //   - A batch checks the fence of the snapshot of each run, with what its

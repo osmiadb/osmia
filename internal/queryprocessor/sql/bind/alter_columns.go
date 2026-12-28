@@ -257,10 +257,10 @@ func columnOf(def *catalog.ColumnSchema, name *syntax.Ident, full string) (catal
 	return pos, nil
 }
 
-// alterColumnOf resolves name as a StagePublic column of a. On a table, a
+// alterColumnOfJob resolves name as a StagePublic column of a. On a table, a
 // non-StagePublic column owned by an active PendingDDL job fails with
-// JOB_IN_PROGRESS; any other missing or non-StagePublic column fails with
-// OBJECT_NOT_FOUND.
+// JOB_IN_PROGRESS (wrapped in SlotError when job is true); any other missing
+// or non-StagePublic column fails with OBJECT_NOT_FOUND.
 func alterColumnOfJob(a *alteration, name *syntax.Ident, what dberr.Msg, job bool) (catalog.ColPos, error) {
 	def := a.def.columns()
 	pos, found := def.ColumnIndexByName(name.Name)

@@ -173,17 +173,12 @@ func startDMLJobOnce(
 			return s.Catalog().Auth(s.Scan)
 		}
 	}
-	adm, err := p.admit(ctx, tx, admitReq{
-		reqKind:   idempotency.RecordOfStartJob,
-		isCatalog: false,
-		probe:     admission.ProbeAlways,
+	adm, err := p.admit(ctx, tx, admitJobEntry{
 		key:       keyState,
 		fence:     req.Fence,
-		fenceCaller: func() (keyspace.FenceCaller, error) {
-			return keyspace.FenceCaller{}, dberr.Internal(errors.New("StartJob cannot execute FENCE TENANT"))
-		},
-		authPrincipal: req.Cap.Principal(),
-		probeFn: func(admission.KeyLookup) (error, error) {
+		isCatalog: false,
+		cap:       req.Cap,
+		probe: func(admission.KeyLookup) (error, error) {
 			cp, bindErr = p.plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 			if aerr := p.auth.job(loadAuth, req.Cap, tx.Tenant(), parsed.Statement.Kind(), cp.Bound); aerr != nil {
 				return aerr, nil
